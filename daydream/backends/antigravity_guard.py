@@ -22,8 +22,18 @@ from pathlib import Path
 _MCP_TOOL = "call_mcp_tool"
 _SHELL_TOOL = "run_command"
 _REASON_MAX_CHARS = 512
-# Separators between chained commands. A lone ``|`` or ``&`` is left alone: ``|&`` and ``2>&1`` are not chains.
-_CHAINED = re.compile(r"&&|\|\||[;\n]")
+
+
+def _split_chained(command: str, separator: re.Pattern[str]) -> list[str]:
+    """Split *command* on unquoted separators captured in group 1 of *separator*."""
+    parts: list[str] = []
+    start = 0
+    for match in separator.finditer(command):
+        if match.group(1) is not None:
+            parts.append(command[start : match.start()])
+            start = match.end()
+    parts.append(command[start:])
+    return parts
 
 
 def _strings(value: object) -> Iterator[str]:
@@ -44,12 +54,21 @@ def _decide(payload: object, policy: object) -> str | None:
         return "the guard policy is malformed"
     allowed, root_text = policy.get("allowed_tools"), policy.get("protected_root")
     mcp_server, denied_commands = policy.get("mcp_server"), policy.get("denied_commands")
+    chain_separator = policy.get("chain_separator")
     # Relative strings resolve against the invocation's own working directory. The payload's ``cwd`` is one
     # of agy's workspace roots, which can be the run directory itself, so it is never used.
     base = policy.get("working_directory")
     if (not isinstance(allowed, list) or not isinstance(root_text, str) or not root_text
             or not isinstance(base, str) or not base
-            or not isinstance(denied_commands, list) or not (mcp_server is None or isinstance(mcp_server, str))):
+            or not isinstance(denied_commands, list)
+            or not (mcp_server is None or isinstance(mcp_server, str))):
+        return "the guard policy is malformed"
+    separator: re.Pattern[str] | None = None
+    if denied_commands:
+        if not isinstance(chain_separator, str) or not chain_separator:
+            return "the guard policy is malformed"
+        separator = re.compile(chain_separator)
+    elif chain_separator is not None:
         return "the guard policy is malformed"
     if not isinstance(payload, dict) or not isinstance(call := payload.get("toolCall"), dict):
         return "the hook payload is malformed"
@@ -72,12 +91,13 @@ def _decide(payload: object, policy: object) -> str | None:
     command = args.get("CommandLine")
     if name == _SHELL_TOOL and not isinstance(command, str):
         return "the command line is malformed"
-    if isinstance(command, str):
-        # The rules anchor at a command's start, so each chained command is checked as well as the whole line.
-        for part in (command, *_CHAINED.split(command)):
-            for entry in denied_commands:
-                if re.compile(entry["pattern"]).search(part):
-                    return str(entry["reason"])
+    if isinstance(command, str) and separator is not None:
+        # Match every rule per quote-aware chained segment so patterns never bleed across separators.
+        segments = _split_chained(command, separator)
+        for entry in denied_commands:
+            pattern = re.compile(entry["pattern"])
+            if any(pattern.search(part) for part in segments):
+                return str(entry["reason"])
     return None
 
 

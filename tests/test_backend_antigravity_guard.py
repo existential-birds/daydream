@@ -56,6 +56,9 @@ def _payload(name: Any, args: Any, cwd: Any) -> dict[str, Any]:
     ("run_command", {"CommandLine": "make test 2>&1 && git commit -m 'fix & tidy'"}, None),
     ("run_command", {"CommandLine": "rm -rf /"}, "dangerous command blocked"),
     ("run_command", {"CommandLine": "cd / && rm -rf --no-preserve-root /"}, "dangerous command blocked"),
+    ("run_command", {"CommandLine": "rm -rf build && cd /"}, None),
+    ("run_command", {"CommandLine": 'echo "a; b & c"'}, None),
+    ("run_command", {"CommandLine": 'git commit -m "fix\nfind / is blocked"'}, None),
     ("run_command", {"CommandLine": "make build |& tee log; ls"}, None),
     ("run_command", {"CommandLine": "sleep 600 &"}, "background command blocked"),
     ("run_command", {"CommandLine": "cat $(echo {root})/guard-policy.json"}, "private run directory"),
@@ -88,7 +91,11 @@ def test_guard_decides_each_tool_call_under_the_generated_policy(
     {"allowed_tools": "read_file", "protected_root": "/r", "working_directory": "/ws", "mcp_server": None,
      "denied_commands": []},
     {"allowed_tools": ["run_command"], "protected_root": "/r", "working_directory": "/ws", "mcp_server": None,
-     "denied_commands": [{"pattern": "(", "reason": "x"}]},
+     "chain_separator": "(;)", "denied_commands": [{"pattern": "(", "reason": "x"}]},
+    {"allowed_tools": ["run_command"], "protected_root": "/r", "working_directory": "/ws", "mcp_server": None,
+     "chain_separator": None, "denied_commands": [{"pattern": "rm", "reason": "x"}]},
+    {"allowed_tools": ["run_command"], "protected_root": "/r", "working_directory": "/ws", "mcp_server": None,
+     "chain_separator": "", "denied_commands": []},
     {"allowed_tools": ["read_file"], "protected_root": "", "working_directory": "/ws", "mcp_server": None,
      "denied_commands": []},
     {"allowed_tools": ["read_file"], "protected_root": "/r", "mcp_server": None, "denied_commands": []},
@@ -171,13 +178,15 @@ def test_run_directory_files_match_the_invocation_profile(monkeypatch: pytest.Mo
     assert review_policy == {
         "allowed_tools": ["view_file", "grep_search", "find_by_name", "list_dir", "read_file"],
         "protected_root": str(review.path), "working_directory": str(tmp_path.resolve()), "mcp_server": None,
-        "denied_commands": []}
+        "chain_separator": None, "denied_commands": []}
+    assert decide(_payload("read_file", {"Path": "calc.py"}, str(tmp_path)), review_policy) is None
     hosted_policy = json.loads(files(hosted)["guard-policy.json"])
     assert hosted_policy["mcp_server"] == "daydream" and "call_mcp_tool" in hosted_policy["allowed_tools"]
     edit_policy = json.loads(files(edit)["guard-policy.json"])
     assert {"run_command", "write_file", "edit_file", "multi_replace_file_content", "command_status"} <= set(
         edit_policy["allowed_tools"])
-    assert "call_mcp_tool" not in edit_policy["allowed_tools"] and len(edit_policy["denied_commands"]) == 4
+    assert "call_mcp_tool" not in edit_policy["allowed_tools"] and len(edit_policy["denied_commands"]) == 2
+    assert isinstance(edit_policy["chain_separator"], str) and edit_policy["chain_separator"]
 
     assert json.loads(files(hosted)[".agents/mcp_config.json"]) == {"mcpServers": {"daydream": {
         "url": "http://127.0.0.1:9/mcp", "headers": {"Authorization": f"Bearer {_BEARER}"}}}}
