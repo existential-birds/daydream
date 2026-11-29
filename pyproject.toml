@@ -4,7 +4,7 @@ version = "0.38.1"
 description = "Automated code review and fix loop using Claude"
 requires-python = ">=3.14"
 dependencies = [
-    "claude-agent-sdk==0.2.185",
+    "claude-agent-sdk==0.2.189",
     # Claude and Codex host tools serve lowlevel MCP 2.x Server constructor handlers (`on_list_tools`/`on_call_tool`)
     # and read per-call `params.meta` for Claude tool-call correlation.
     "mcp>=2.3.0,<3",
@@ -14,7 +14,7 @@ dependencies = [
     "rich>=15.0.0",
     "pyfiglet>=1.0",
     "pydantic>=2.14.4",
-    "httpx>=0.28",
+    "httpx>=0.29.0",
     "PyJWT>=2.15.0",
     "jsonschema>=4.0",
     # Held at 0.25.2: 0.26.0 has a native Point-getter use-after-free that
@@ -26,7 +26,7 @@ dependencies = [
     "tree-sitter-typescript==0.23.2",
     "tree-sitter-go==0.25.0",
     "tree-sitter-rust==0.24.2",
-    "pyyaml>=6.0",
+    "pyyaml>=6.0.4",
     "traceloop-sdk==0.63.1",
     "opentelemetry-api>=1.45.2,<2",
     "opentelemetry-sdk>=1.42,<2",
@@ -38,11 +38,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-hub = ["huggingface_hub>=2.4.0"]
+hub = ["huggingface_hub>=2.5.0"]
 
 [dependency-groups]
 dev = [
-    "grpcio>=1.85.3",
+    "grpcio>=1.85.4",
     "grpc-stubs>=1.53",
     "opentelemetry-proto>=1.42,<2",
     "mypy>=2.4.1",
