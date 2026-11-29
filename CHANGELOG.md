@@ -43,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Shared always-on dangerous-command guards for Claude and Antigravity now match per quote-aware
+  chained command (closing the chained-command gap on Claude, cross-chain false positives on
+  both backends, and quoted-separator background false positives on Antigravity) and recognize
+  inline environment assignments and common execution wrappers (`sudo`, `env`, `nice`, `time`,
+  `command`, `exec`) ([#1976](https://github.com/existential-birds/daydream/issues/1976)).
 - Repeated `SIGINT`/`SIGTERM` deliveries during shutdown (such as `uv run` forwarding `SIGINT` 200 ms
   after a process-group interrupt, or pressing Ctrl-C twice) no longer abort `asyncio.Runner.close()`
   mid-teardown and hang interpreter shutdown waiting on AnyIO worker threads

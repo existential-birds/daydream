@@ -20,7 +20,11 @@ from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 
-from daydream.backends._command_guards import BACKGROUND_COMMAND_PATTERN, DANGEROUS_COMMAND_PATTERNS
+from daydream.backends._command_guards import (
+    BACKGROUND_COMMAND_PATTERN,
+    CHAIN_SEPARATOR_PATTERN,
+    DANGEROUS_COMMAND_PATTERN,
+)
 from daydream.backends._mcp_host import HOST_SERVER
 
 _MCP_TOOL = "call_mcp_tool"
@@ -91,8 +95,7 @@ def create_run_directory(cwd: Path, *, read_only: bool, review_instructions: str
         _write_private(guard, resources.files("daydream.backends").joinpath("antigravity_guard.py").read_text(
             encoding="utf-8"))
         denied_commands = [] if read_only else [
-            *({"pattern": pattern.pattern, "reason": "dangerous command blocked (always-on guard)"}
-              for pattern in DANGEROUS_COMMAND_PATTERNS),
+            {"pattern": DANGEROUS_COMMAND_PATTERN.pattern, "reason": "dangerous command blocked (always-on guard)"},
             {"pattern": BACKGROUND_COMMAND_PATTERN.pattern,
              "reason": "background command blocked (always-on guard): daydream reads this turn's final text as "
                        "the result, so a command left running with '&' never reports. Run it in the foreground "
@@ -104,6 +107,7 @@ def create_run_directory(cwd: Path, *, read_only: bool, review_instructions: str
             "protected_root": str(root),
             "working_directory": str(cwd.resolve()),
             "mcp_server": HOST_SERVER if host_tools else None,
+            "chain_separator": None if read_only else CHAIN_SEPARATOR_PATTERN.pattern,
             "denied_commands": denied_commands,
         }, indent=2))
         _write_private(agents / "hooks.json", json.dumps({HOST_SERVER: {"PreToolUse": [{"matcher": ".*", "hooks": [{
