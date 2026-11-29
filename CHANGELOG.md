@@ -7,39 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-11-29
+
 ### Added
 
 - Host-owned OpenRouter Decisions (`POST /api/alpha/decisions`) client for Jev / System 1
   (`typesafe/jev-1.13`, opt-in via `DAYDREAM_SYSTEM1_ENABLED=1`) with `noul`/`choice`/`score`
   primitives, context-ceiling preflight, prompt-injection and security hard-deny path guards,
   fail-open fallback, trajectory billing, and the offline `daydream corpus calibrate-system1`
-  shadow-calibration harness ([#1969](https://github.com/existential-birds/daydream/issues/1969)).
+  shadow-calibration harness ([#1969](https://github.com/existential-birds/daydream/issues/1969), #1980).
 - System 1 pre-dispatch ranking for committed reviews: orders discovery targets and batches
   highest-risk first and attaches bounded advisory hints for `historical_context` and confined
   import/test supporting files without exposing raw author prose
-  ([#1970](https://github.com/existential-birds/daydream/issues/1970)).
+  ([#1970](https://github.com/existential-birds/daydream/issues/1970), #1980).
 - System 1 target triage for committed reviews: risk-weighted tool-call budget allocation,
   optional `discovery_fast` routing (`DAYDREAM_SYSTEM1_FAST_REVIEW_*` / `[phases.review_fast]`),
   and opt-in non-behavioral fast-path skipping (`DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL=1`) with
-  validated host attribution ([#1971](https://github.com/existential-birds/daydream/issues/1971)).
+  validated host attribution ([#1971](https://github.com/existential-birds/daydream/issues/1971), #1980).
 - System 1 pre-challenge claim triage for committed reviews: opt-in asymmetric fast-rejection
   (`DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS=1`, never confirming findings), same-file duplicate
   clustering, 2-tier `challenge_fast` arbiter routing (`DAYDREAM_SYSTEM1_FAST_ARBITER_*` /
   `[phases.arbiter_fast]`) with pre-inlined local context, and single-round calibrated severity
-  normalization on confirmation ([#1972](https://github.com/existential-birds/daydream/issues/1972)).
+  normalization on confirmation ([#1972](https://github.com/existential-birds/daydream/issues/1972), #1980).
 - Deterministic import-graph coupling-aware batch packing for committed reviews (keeping
   target inventory and `planned_work_id` invariant), plus System 1 cross-assignment gating
   (`DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT=1`) and ranked coupled batch-pair focus
-  ([#1973](https://github.com/existential-birds/daydream/issues/1973)).
+  ([#1973](https://github.com/existential-birds/daydream/issues/1973), #1980).
 - System 1 semantic pre-checks for `--diagram auto` (bypassing explicit forced modes and
   recording explicit skip reasons) and Improve `vet` pre-triage (signal-ordered batching and
   opt-in `DAYDREAM_SYSTEM1_IMPROVE_PREFILTER=1` noise filtering retained in
-  `vet-system1-prefilter.json`) ([#1974](https://github.com/existential-birds/daydream/issues/1974)).
+  `vet-system1-prefilter.json`) ([#1974](https://github.com/existential-birds/daydream/issues/1974), #1980).
 
 ### Changed
 
 - Updated the verified Pi host-tools baseline from Pi `1.4.0` to Pi `1.6.0` (retaining Node `24.18.1`
-  and compaction defaults `reserveTokens=16384`, `keepRecentTokens=20000`).
+  and compaction defaults `reserveTokens=16384`, `keepRecentTokens=20000`) (#1980).
 
 ### Fixed
 
@@ -47,14 +49,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chained command (closing the chained-command gap on Claude, cross-chain false positives on
   both backends, and quoted-separator background false positives on Antigravity) and recognize
   inline environment assignments and common execution wrappers (`sudo`, `env`, `nice`, `time`,
-  `command`, `exec`) ([#1976](https://github.com/existential-birds/daydream/issues/1976)).
+  `command`, `exec`) ([#1976](https://github.com/existential-birds/daydream/issues/1976), #1985).
 - Repeated `SIGINT`/`SIGTERM` deliveries during shutdown (such as `uv run` forwarding `SIGINT` 200 ms
   after a process-group interrupt, or pressing Ctrl-C twice) no longer abort `asyncio.Runner.close()`
   mid-teardown and hang interpreter shutdown waiting on AnyIO worker threads
-  ([#1975](https://github.com/existential-birds/daydream/issues/1975)).
+  ([#1975](https://github.com/existential-birds/daydream/issues/1975), #1984).
 - The Pi backend retries a turn when the provider closes the connection mid-request, as Node's fetch
   reports it (`Connection error.: other side closed (UND_ERR_SOCKET)`). It was classed as an unknown,
-  permanent failure and ended the review; OpenRouter does this about once in 80 requests.
+  permanent failure and ended the review; OpenRouter does this about once in 80 requests (#1983).
 
 ## [0.38.1] - 2026-11-24
 
@@ -3629,7 +3631,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.38.1...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.39.0...HEAD
+[0.39.0]: https://github.com/existential-birds/daydream/compare/v0.38.1...v0.39.0
 [0.38.1]: https://github.com/existential-birds/daydream/compare/v0.38.0...v0.38.1
 [0.38.0]: https://github.com/existential-birds/daydream/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/existential-birds/daydream/compare/v0.36.0...v0.37.0
