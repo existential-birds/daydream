@@ -7,20 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-01
+
 ### Added
 
 - `daydream.git_ops.SourceTooLargeError` (subclass of `GitError`) is now raised when immutable source preparation or
   diffing exceeds objective size or file-count limits (`_MAX_BLOB_BYTES`, `_MAX_SOURCE_BYTES`, `_MAX_FILES`,
   `_MAX_OBJECT_BYTES`, and decoded diff byte limits), while metadata corruption, unsafe paths, digest mismatches, and
   general subprocess errors continue raising plain `GitError`
-  ([daydream-cloud#326](https://github.com/existential-birds/daydream-cloud/issues/326)).
+  ([daydream-cloud#326](https://github.com/existential-birds/daydream-cloud/issues/326), #2002).
 
 ### Fixed
 
 - `.artifact.lock` now records the active holder's `pid`, `session_id`, and `started_at` (with `O_NOFOLLOW` and `0o600`
   permissions, cleared before `LOCK_UN` on release) so lock contention names the active holder and advises waiting
   for the active review to finish or running against a separate `git worktree`
-  ([#2000](https://github.com/existential-birds/daydream/issues/2000)).
+  ([#2000](https://github.com/existential-birds/daydream/issues/2000), #2001).
 
 ## [0.40.0] - 2026-12-01
 
@@ -3704,7 +3706,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.40.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.41.0...HEAD
+[0.41.0]: https://github.com/existential-birds/daydream/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/existential-birds/daydream/compare/v0.39.1...v0.40.0
 [0.39.1]: https://github.com/existential-birds/daydream/compare/v0.39.0...v0.39.1
 [0.39.0]: https://github.com/existential-birds/daydream/compare/v0.38.1...v0.39.0
