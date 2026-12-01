@@ -11,10 +11,8 @@ from daydream.prompt_budget import (
 def test_pi_diff_reference_has_separate_admission(tmp_path: Path) -> None:
     diff = tmp_path / "diff.patch"
     diff.write_text("UNIQUE_DIFF_SENTINEL\n" + "x" * 3_690_129)
-    intent = tmp_path / "intent.md"
-    intent.write_text("Confirmed intent")
     backend = PiBackend(model="fixture")
-    prepared = prepare_sanctioned_inputs(backend, tmp_path, {"diff": diff, "intent": intent}, read_only=True)
+    prepared = prepare_sanctioned_inputs(backend, tmp_path, {"diff": diff}, read_only=True)
     assert str(diff) in prepared.render()
     assert "UNIQUE_DIFF_SENTINEL" not in prepared.render()
     assert prepared.inputs[0].text is None
