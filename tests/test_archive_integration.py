@@ -27,8 +27,7 @@ from daydream.trajectory import (
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 
-def _finalize_strict_archive(recorder: EvidenceRecorder, snapshot: RunWriteSnapshot, config: Any, target: Path, *,
-    destinations: tuple[Any, ...] = (), dump_path: Path | None = None,
+def _finalize_strict_archive(recorder: EvidenceRecorder, snapshot: RunWriteSnapshot, config: Any, target: Path,
 ) -> None:
     """Run strict finalization; the re-attested target tree must exclude the archive directory."""
     session_id = recorder.session_id
@@ -47,13 +46,13 @@ def _finalize_strict_archive(recorder: EvidenceRecorder, snapshot: RunWriteSnaps
         ),
         artifacts=ArtifactTreeSnapshot(
             session_id=session_id, workspace_key="workspace", root=target, manifest=manifest_tree(target),
-            destinations=destinations,
+            destinations=(),
         ),
         artifact_provenance=ArtifactEvidenceProvenance(
             workspace_key="workspace", session_id=session_id, public_source=target,
             # Live-root-relative routes retain their paths inside the frozen copy.
             live_root=target,
-        ), config=config, work=None, dump_path=dump_path,
+        ), config=config, work=None,
     )
 
 

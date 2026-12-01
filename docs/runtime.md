@@ -266,8 +266,8 @@ native settlement/cleanup, completeness, output, capture and delivery are separa
 Explicit unsupported exports fail before dispatch. Immutable PR exports use the
 same artifact session as described below. The ordinary CLI, embedded and bot
 routes run this program as the review step of the `deep` flow and write its sealed
-result to `.daydream/deep/committed-review.json`, where the archive and
-`--dump-artifacts` retain it; `run_committed_review` keeps publishing
+result to `.daydream/deep/committed-review.json`, where the
+[run bundle](#run-bundle-destination) retains it; `run_committed_review` keeps publishing
 `.daydream/committed-review.json`. Each sealed result has a [summary](#committed-review-summary)
 beside it. External delivery remains separate integration work.
 
@@ -1395,9 +1395,8 @@ transaction under `transactions/` or `unreconciled/` keeps every byte and does n
 toward the bound. A session whose reconciliation failed applies no retention, and a
 checkout without public run evidence, such as a hosted review's, is left alone. Removal
 never follows links and refuses an unsafe tree whole, leaving it in place with a warning;
-retention never fails a run. A pruned public run has another copy only if its run was
-archived to `~/.daydream/archive/`: archiving is on unless `--no-archive`, and a failed
-archive is reported without stopping publication. Retention touches nothing
+retention never fails a run. A pruned public run has another copy only in its
+[run bundle](#run-bundle-destination), if one was retained. Retention touches nothing
 outside the two `runs/` directories: not the dataset store, archives or other workspaces.
 
 Evidence documents are written to disk as the run proceeds, never held whole in RAM.
@@ -1436,24 +1435,36 @@ recorder encodes each record once, straight to an ASCII-escaped OTLP/JSON line, 
 appends it; no document is rewritten. [The finalization measurement](../scripts/measure_finalization_memory.py)
 reports each stage's peak memory and runtime and the archive's bytes read.
 
-Finalization reports local JSONL capture, configured upload, archive/evaluation,
+Finalization reports local JSONL capture, configured upload, run bundle/evaluation,
 and public installation separately. Capture and upload run last, so a record's
-outcome is the run's final one: a run that archive integrity or public installation
+outcome is the run's final one: a run that bundle integrity or public installation
 fails is recorded as failed, and nothing is stored or uploaded before that failure.
 Valid frozen analysis can be archived with explicitly unavailable live-source
 quality (null metrics and an unavailable diagnostic); a valid operational workspace can still supply
 quality independently of public-source availability when its current Git routing
 matches the captured worktree and common directories. Genuine evaluation or
-integrity failures continue to abort atomic archive installation. Body failures
+integrity failures continue to abort the run bundle. Body failures
 and cancellation remain primary when finalization also fails.
 
 Pass generated model inputs through exact sanctioned paths or bounded inline
 contents; private storage is discovery isolation, not an OS sandbox. Never broaden
 read roots or reconstruct public paths. Explicit `--trajectory` receives a copy of the
-root evidence document; an external path supports live atomic updates; other explicit exports wait for finalization. Diagnostic dumps
-preserve assembled bytes, including sensitive/binary content; publication scanning
-is independent. Archive indexes require the current complete schema or an empty
-index; preserve unsupported indexes and use a fresh directory.
+root evidence document; an external path supports live atomic updates; other explicit exports wait for finalization.
+Archive indexes require the current complete schema or an empty index; preserve
+unsupported indexes and use a fresh directory.
+
+### Run bundle destination
+
+A finalized run bundle (evidence, review output, artifacts, manifest and evaluation)
+has exactly one destination. With `--dump-artifacts DIR` it is assembled in the
+session's private stage and merged into DIR, preserving unrelated files, instead of
+the local archive: no `~/.daydream/archive/` entry or index row is created, the
+manifest's `archive_path` is empty, and `--no-archive` is redundant. Otherwise it is
+installed under `~/.daydream/archive/` unless `--no-archive`. A failed assembly leaves
+nothing partial in either destination; integrity failures and a dump stage that cannot
+be emptied stop publication, and other failures are reported without stopping it.
+Dumps preserve assembled bytes, including sensitive/binary content; publication
+scanning is independent.
 
 ## Diagrams
 

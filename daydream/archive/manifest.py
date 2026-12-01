@@ -241,7 +241,7 @@ def build_manifest_from_snapshot(
     summary: RunSummary,
     git_ctx: GitContext,
     status: str,
-    archive_path: Path,
+    archive_path: Path | None,
     evaluation: Mapping[str, Any] | None = None,
     source_path: str | None = None,
     fix_failures: Mapping[str, str] | None = None,
@@ -309,7 +309,7 @@ def build_manifest_from_snapshot(
         total_prompt_tokens=final_metrics.get("total_prompt_tokens") or None,
         total_completion_tokens=final_metrics.get("total_completion_tokens") or None,
         total_cached_tokens=final_metrics.get("total_cached_tokens") or None,
-        archive_path=str(archive_path),
+        archive_path="" if archive_path is None else str(archive_path),
     )
 
     # Prefer immutable lifecycle timing; evaluation fills only an unavailable span.

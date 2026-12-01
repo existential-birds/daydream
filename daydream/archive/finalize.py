@@ -1,4 +1,4 @@
-"""Finalize frozen run bundles and publish optional archive outputs."""
+"""Finalize a frozen run bundle into its one destination: a dump stage or the local archive."""
 
 from __future__ import annotations
 
@@ -56,18 +56,6 @@ def get_archive_dir() -> Path:
     archive_dir.mkdir(parents=True, exist_ok=True)
     (archive_dir / RUNS_DIRNAME).mkdir(exist_ok=True)
     return archive_dir
-
-
-def _discard_or_note(path: Path, exc: BaseException, stage: str, *, recreate: bool = False) -> None:
-    """Remove one owned private path, noting a failure on the pending error."""
-    try:
-        shutil.rmtree(path)
-        if recreate:
-            path.mkdir(mode=0o700)
-    except OSError as cleanup_error:
-        exc.add_note(
-            f"strict {stage} cleanup retained private evidence ({type(cleanup_error).__name__})"
-        )
 
 
 def _validate_evaluation(
@@ -139,7 +127,7 @@ def finalize_archive_run(
     progress: Callable[[str], None] | None = None,
     code_workspace: CodeWorkspace | None = None,
 ) -> None:
-    """Strictly archive one immutable run or raise a closed typed error."""
+    """Strictly assemble one immutable run bundle for the dump or archive, or raise a closed typed error."""
     recorder_provenance = run.recorder_provenance
     write_snapshot = run.trajectories
     session_id = recorder_provenance.session_id
@@ -155,25 +143,30 @@ def finalize_archive_run(
 
     if not config.archive and not config.dump_artifacts:
         return
+    # A dump replaces the archive: assemble straight into its private stage,
+    # which the session merges into the public destination afterward.
+    dump_dir = dump_path if config.dump_artifacts else None
+    if config.dump_artifacts and dump_dir is None:
+        raise ArchivePublicationError("dump finalization path is missing")
+    archive_dir: Path | None = None
     run_dir: Path | None = None
-    assembly_dir: Path | None = None
-    assembly_created = False
-    archive_installed = False
-    dump_started = False
+    owned: Path | None = None
     try:
         from daydream.archive.provenance import capture_executable_provenance
 
         if progress is not None:
-            progress("Assembling run archive")
-        archive_dir = get_archive_dir()
-        run_dir = run_directory(archive_dir, session_id)
-        assembly_dir = run_dir.with_name(f".{run_dir.name}.finalizing")
-        run_dir.parent.mkdir(parents=True, exist_ok=True)
-        for owned in (run_dir, assembly_dir):
-            if owned.exists() or owned.is_symlink():
-                raise ArchiveFinalizationError("archive session destination already exists")
-        assembly_dir.mkdir()
-        assembly_created = True
+            progress("Assembling run bundle")
+        if dump_dir is not None:
+            assembly_dir = owned = dump_dir
+        else:
+            archive_dir = get_archive_dir()
+            run_dir = run_directory(archive_dir, session_id)
+            assembly_dir = run_dir.with_name(f".{run_dir.name}.finalizing")
+            for existing in (run_dir, assembly_dir):
+                if existing.exists() or existing.is_symlink():
+                    raise ArchiveFinalizationError("archive session destination already exists")
+            assembly_dir.mkdir()
+            owned = assembly_dir
         _copy_snapshot_bundle(
             run=run,
             artifacts=artifacts,
@@ -203,7 +196,7 @@ def finalize_archive_run(
         if config.run_eval and recorder_provenance.run_flow is not DaydreamRunFlow.DIAGRAM:
             if progress is not None:
                 progress("Evaluating run")
-            # Evaluation failure aborts the archive; revalidate its frozen input afterward.
+            # Evaluation failure aborts the bundle; revalidate its frozen input afterward.
             try:
                 from daydream.eval.analyzer import analyze_session
 
@@ -251,42 +244,31 @@ def finalize_archive_run(
             json.dumps(manifest.to_dict(), indent=2),
             encoding="utf-8",
         )
-        if config.dump_artifacts:
-            if progress is not None:
-                progress("Preparing artifact dump")
-            if dump_path is None:
-                raise ArchivePublicationError("dump finalization path is missing")
-            # Mark copying started before I/O so publication failures clean the stage.
-            dump_started = True
-            try:
-                shutil.copytree(assembly_dir, dump_path, dirs_exist_ok=True)
-            except Exception as exc:
-                raise ArchivePublicationError("dump publication failed") from exc
         _validate_frozen_artifacts(artifacts)
+        if archive_dir is None or run_dir is None:
+            return
 
         if progress is not None:
             progress("Publishing run archive")
         os.replace(assembly_dir, run_dir)
-        assembly_created = False
-        archive_installed = True
+        owned = run_dir
 
         upsert_run(archive_dir, manifest)
     except BaseException as exc:
-        owned_paths: tuple[Path | None, ...] = (
-            assembly_dir if assembly_created else None,
-            run_dir if archive_installed else None,
-        )
-        for private in owned_paths:
-            if private is not None and private.is_dir() and not private.is_symlink():
-                _discard_or_note(private, exc, "archive")
-        if (
-            dump_started and dump_path is not None and dump_path.is_dir()
-            and (isinstance(exc, (ArchiveIntegrityError, ArchivePublicationError)) or not isinstance(exc, Exception))
-        ):
-            _discard_or_note(dump_path, exc, "dump", recreate=True)
+        dumping = dump_dir is not None
+        if owned is not None and owned.is_dir() and not owned.is_symlink():
+            try:
+                shutil.rmtree(owned)
+                if dumping:
+                    # The session merges this stage afterward, so it must be empty, never partial.
+                    owned.mkdir(mode=0o700)
+            except OSError as cleanup_error:
+                exc.add_note(f"strict {'dump' if dumping else 'archive'} cleanup retained private evidence "
+                             f"({type(cleanup_error).__name__})")
+                if dumping and isinstance(exc, Exception):
+                    raise ArchivePublicationError("failed dump stage could not be discarded") from exc
         if isinstance(exc, ArchiveFinalizationError) or not isinstance(exc, Exception):
             raise
         if isinstance(exc, TrajectoryDocumentIntegrityError):
-            # Every trajectory read precedes the dump, so no dump stage needs discarding.
             raise ArchiveIntegrityError("frozen trajectory document changed before archive") from exc
         raise ArchiveFinalizationError("archive finalization failed") from exc
