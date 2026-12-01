@@ -11,7 +11,7 @@ import anyio
 import pytest
 
 import daydream.exploration_runner as er
-from daydream.backends import AgentEvent, Backend, ResultEvent, TextEvent
+from daydream.backends import AgentEvent, Backend, ResultEvent, TextEvent, ToolStartEvent
 from daydream.exploration import ExplorationContext, FileInfo
 from daydream.exploration_runner import (
     pre_scan,
@@ -29,6 +29,7 @@ from daydream.prompts.grounding import (
     CWD_GROUNDING_INSTRUCTION,
     UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY,
 )
+from daydream.review_budget import review_deadline_scope
 from tests.conftest import _feature_repo
 from tests.harness.backend import Responder, ScriptedBackend
 from tests.harness.git_helpers import git as _git
@@ -158,6 +159,22 @@ def test_skip_tier_runs_no_subagents_and_one_specialist_failure_cancels_no_sibli
     ctx = anyio.run(lambda: specialist_pre_scan(cast(Backend, _specialist_backend(responder=every)), tmp_path,
                                                 _py_ts_diff()))
     assert not ctx.completed and ctx.conventions == [] and ctx.affected_files
+    # A budget stop leaves exploration incomplete and keeps only fully valid partial output, while a sibling that
+    # finished still contributes; the tool-call allowance scales with the review's diff size, as the wall does.
+    async def scan(partial: dict[str, Any], review_diff: str = "") -> ExplorationContext:
+        def over_budget(*args: Any, **kwargs: Any) -> Any:
+            return None if args[2] != PATTERN_SCANNER_SCHEMA else [TextEvent(json.dumps(partial)), *(
+                ToolStartEvent(id=f"read-{n}", name="Read", input={})
+                for n in range(er.EXPLORATION_TOOL_CALL_LIMIT + 1))]
+        with review_deadline_scope(2700, diff=review_diff, scale_deadline=True):
+            return await specialist_pre_scan(cast(Backend, _specialist_backend(responder=over_budget)), tmp_path,
+                                             _py_ts_diff())
+    valid = _VALID_ENVELOPE["pattern_scanner"]
+    kept = anyio.run(scan, valid)
+    assert not kept.completed and kept.conventions and kept.dependencies
+    dropped = anyio.run(scan, {**valid, "unconfirmed": True})  # Shape salvage would keep its conventions.
+    assert not dropped.completed and dropped.conventions == [] and dropped.dependencies
+    assert anyio.run(scan, valid, "+line\n" * 1_001).completed
     # A malformed specialist section contributes nothing rather than failing its siblings.
     malformed = er._parse_envelope({**_VALID_ENVELOPE, "dependency_tracer": "not an object"})
     assert malformed.dependencies == [] and malformed.conventions

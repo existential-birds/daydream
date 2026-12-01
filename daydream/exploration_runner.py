@@ -23,6 +23,7 @@ from daydream.exploration import (
     FileInfo,
     merge_contexts,
 )
+from daydream.json_utils import validates_schema
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.prompts.exploration_subagents import (
     DEPENDENCY_TRACER_SCHEMA,
@@ -34,8 +35,7 @@ from daydream.prompts.exploration_subagents import (
     build_test_mapper_prompt,
     mapping_source_files,
 )
-from daydream.review_budget import BudgetLedger, ReviewLimits, review_scale_for_scope
-from daydream.review_evidence import FinalizationContext
+from daydream.review_budget import BudgetLedger, review_deadline, review_scale_for_scope
 from daydream.run_context import RunContext, bind_resolved_run_context, resolve_run_context
 from daydream.trajectory import (
     DaydreamPhase,
@@ -60,16 +60,15 @@ Tier: TypeAlias = Literal["skip", "single", "parallel"]
 
 _SPECIALIST_TIMEOUT_SECONDS = 300  # 5 minutes
 
-# Slow reasoning models can spend several minutes mapping dependencies. Allow
-# synthesis time as well as investigation, with outer grace for stream cleanup.
-_PRE_SCAN_REVIEW_LIMITS = ReviewLimits(900, 120, 16)
-_PRE_SCAN_TIMEOUT_SECONDS = (
-    _PRE_SCAN_REVIEW_LIMITS.investigation_s + _PRE_SCAN_REVIEW_LIMITS.finalization_s + 30
-)
-
-# Cap unbounded surveys at 50 tool calls: on large repos they otherwise exhaust
-# their context window and lose track of the task (D-06 graceful degradation).
+# Cap exploration at 50 tool calls: on large repos it otherwise exhausts its
+# context window and loses track of the task (D-06 graceful degradation).
 EXPLORATION_TOOL_CALL_LIMIT = 50
+
+# Slow reasoning models can spend several minutes mapping dependencies, so a
+# specialist's wall allowance covers investigation and synthesis; the outer
+# timeout adds grace for stream cleanup. Both scale with the review's diff size.
+_PRE_SCAN_WALL_S = 1020
+_PRE_SCAN_TIMEOUT_SECONDS = _PRE_SCAN_WALL_S + 30
 
 _PRE_SCAN_STRATEGIES = (
     "exploration.pattern_scan", "exploration.dependency_trace", "exploration.test_mapping",
@@ -290,6 +289,7 @@ async def pre_scan(
 
     results: dict[str, Any] = {}
     specialist_failed = False
+    scale = review_scale_for_scope()
 
     recorder = get_current_recorder()
     limiter = anyio.CapacityLimiter(
@@ -313,20 +313,15 @@ async def pre_scan(
                     backend, repo_root, prompt, output_schema=schema,
                     phase=DaydreamPhase.EXPLORATION,
                     read_only=True,
-                    review_limits=_PRE_SCAN_REVIEW_LIMITS,
-                    finalization_context=FinalizationContext(
-                        task=f"Finalize exploration mapping: {name}",
-                        assigned_files=tuple(f.path for f in static_files),
-                        output_semantics="Return only the requested conventions, dependency edges, or test mappings "
-                        "in the schema. Do not review defects. Omit unconfirmed mappings; empty arrays are valid.",
-                        supplied_context=(("change diff", diff_text),),
-                    ),
-                    budget=BudgetLedger("exploration", wall_s=DEFAULT_WALL_BUDGET_S * review_scale_for_scope()),
+                    # The review's shared discovery deadline also bounds each specialist.
+                    budget=BudgetLedger("exploration", deadline=review_deadline(discovery=True),
+                                        wall_s=_PRE_SCAN_WALL_S * scale,
+                                        limit=EXPLORATION_TOOL_CALL_LIMIT * scale),
                     run_context=run_context,
                 )
-                if budget_reason:
-                    specialist_failed = True
-                if isinstance(structured, dict):
+                # A budget stop leaves exploration incomplete and keeps only fully valid output.
+                specialist_failed |= budget_reason is not None
+                if isinstance(structured, dict) and (budget_reason is None or validates_schema(structured, schema)):
                     results[name] = structured
                 else:
                     specialist_failed = True
@@ -382,7 +377,7 @@ async def pre_scan(
         phase=DaydreamPhase.EXPLORATION,
         descriptors=descriptors,
     ) as dispatch:
-        with anyio.move_on_after(_PRE_SCAN_TIMEOUT_SECONDS * review_scale_for_scope()) as timeout_scope:
+        with anyio.move_on_after(_PRE_SCAN_TIMEOUT_SECONDS * scale) as timeout_scope:
             async with anyio.create_task_group() as tg:
                 for name, prompt, schema in plan:
                     tg.start_soon(_run_specialist, name, prompt, schema, dispatch)

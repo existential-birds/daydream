@@ -208,8 +208,8 @@ reads them.
 Every [stop record](runtime.md#budget-ledger) appears on the trace once as `daydream.stop.*`
 attributes, nested facts flattened one level (`daydream.stop.error.status`) and absent facts
 omitted. The stop that ends an agent invocation is recorded on its agent span, including one
-that ends in an exception; a review-finalization turn's stop and a dispatch the host refuses
-before any agent runs are `daydream.stop` events with the same attributes on the active span.
+that ends in an exception; a dispatch the host refuses before any agent runs is a
+`daydream.stop` event with the same attributes on the active span.
 A span a stop ended carries its code as status. Local evidence writes each invocation's
 record once, as a `stop` phase event.
 

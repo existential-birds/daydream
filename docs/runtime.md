@@ -1069,7 +1069,7 @@ host result bound. Native tools are `Read`, `Grep`, `Glob` and `Bash`; strict MC
 configuration excludes other servers, and native `StructuredOutput` is not offered.
 The dangerous-command and background-Bash guards stay on; the read-only guard also
 allows exactly the three host names, never a wildcard (`allowed_tools` only preapproves
-under the bypass permission mode). Improve's audit root, finalization, continuation,
+under the bypass permission mode). Improve's audit root, continuation,
 agents, writes and persisted sessions are refused before any client starts. The
 assignment's system instructions become Claude's system prompt, one command-line argument
 under the same platform bound as Codex's; the first message reaches the CLI on standard input.
@@ -1261,7 +1261,7 @@ environment becomes the child's `HOME`.
 - Failures: `result.error: "interrupted"` is cancellation; `authentication failed or timed
   out` is a non-retryable configuration error; a stderr `AGY_ERROR: {...}` line supplies
   `retryable`.
-- Not offered: Improve, `agents`, finalization, an audit root, a budget preamble or a
+- Not offered: Improve, `agents`, an audit root, a budget preamble or a
   capacity preflight. `persist_session=False` returns no continuation, but `agy` still
   stores the conversation in its home.
 

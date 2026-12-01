@@ -40,7 +40,7 @@ def _prepare_existing_phase_inputs(
     capture_without_session: bool = False,
     required_inputs: Mapping[str, Path] | None = None,
 ) -> PreparedSanctionedInputs | None:
-    """Capture existing named inputs, shared exploration files, and bounded-review finalization inputs."""
+    """Capture existing named inputs, shared exploration files, and required inputs."""
     if not artifact_session_active() and not capture_without_session:
         return None
     captured = dict(inputs)

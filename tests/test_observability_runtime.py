@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +22,7 @@ from daydream.backends import (
     CostEvent,
     DiagnosticEvent,
     MetricsEvent,
+    PiRequestConfig,
     RequestEvent,
     ResultEvent,
     TextEvent,
@@ -197,10 +199,16 @@ async def test_startup_failure_and_retry_keep_dispatch_facts_failed_billing_and_
 @pytest.mark.anyio
 async def test_metadata_policy_omits_all_content_and_exception_strings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A custom request-config subclass exports no request-config fields, so its private fields cannot leak."""
+    @dataclass(frozen=True)
+    class CustomConfig(PiRequestConfig):
+        private_data: str = "PRIVATE CONFIG"
+
     monkeypatch.setenv("LANGSMITH_API_KEY", "opaque-secret")
     exporter, registry = _memory_tracing()
     backend = ScriptedBackend(script=[[
-                RequestEvent("PRIVATE PROMPT", system_prompt="PRIVATE SYSTEM"), TextEvent("PRIVATE TEXT"),
+                RequestEvent("PRIVATE PROMPT", system_prompt="PRIVATE SYSTEM", config=CustomConfig(read_only=True)),
+                TextEvent("PRIVATE TEXT"),
                 DiagnosticEvent("parser_gap", "PRIVATE DIAGNOSTIC", {"raw": "PRIVATE METADATA"}),
                 ThinkingEvent("PRIVATE REASON"), ToolStartEvent("tool", "Read", {"arg": "PRIVATE INPUT"}),
                 ToolResultEvent("tool", "PRIVATE OUTPUT", True), CostEvent(0.1, 2, 3),
@@ -228,6 +236,7 @@ async def test_metadata_policy_omits_all_content_and_exception_strings(tmp_path:
         span for span in exporter.get_finished_spans() if (span.attributes or {}).get("daydream.span.kind") == "attempt"
     )
     assert (attempt.attributes or {})["gen_ai.usage.output_tokens"] == 3
+    assert not any(key.startswith("daydream.request.config.") for key in attempt.attributes or {})
     events = [dict(event.attributes or {}) for event in attempt.events if event.name == "daydream.backend_diagnostic"]
     assert events == [{"daydream.backend_diagnostic.code": "parser_gap"}]
     assert attempt.status.description == "error"

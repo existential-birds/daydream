@@ -361,7 +361,7 @@ async def test_audit_execute_rejects_unsafe_invocation_before_client(patch_sdk: 
     host_refusals: list[tuple[ClaudeBackend, dict[str, Any]]] = [
         (backend, {"read_only": True, "persist_session": False}),
         *((ordinary, {"read_only": True, "persist_session": False, **unsafe}) for unsafe in (
-            {"finalization": True}, {"agents": {"helper": object()}},
+            {"agents": {"helper": object()}},
             {"continuation": ContinuationToken(backend="claude", data={"session_id": "old"})})),
         (ordinary, {"read_only": False, "persist_session": False}), (ordinary, {"read_only": True}),
     ]

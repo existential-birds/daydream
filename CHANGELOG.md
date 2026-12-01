@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Exploration pre-scan specialists run under one plain budget ledger: 50 tool calls and a 1020-second wall
+  allowance, both scaled by the review's diff size and bounded by its shared discovery deadline. A specialist
+  that hits its budget no longer gets a tool-less turn to synthesize a mapping: exploration is marked incomplete
+  and only fully valid output it already produced is kept. Specialists previously had 16 tool calls
+  ([#1993](https://github.com/existential-birds/daydream/issues/1993)).
+
+### Removed
+
+- The `run_agent(review_limits=..., finalization_context=...)` rescue protocol (`ReviewLimits`,
+  `review_limits_for_scope`, `daydream/review_evidence.py`, `REVIEW_STOPPING_GUIDANCE`) and backend finalization
+  mode (`finalization=` on Claude, Codex and Pi, `supports_finalization`, sanctioned-input `finalization_text`).
+  New request evidence no longer records the `finalization` control or Pi's `no_tools` control; nothing reads them
+  back, so archived evidence that carries them still loads
+  ([#1993](https://github.com/existential-birds/daydream/issues/1993)).
+
 ### Removed
 
 - **Breaking (0.y.z):** committed-review execution entries no longer record `observed_starts` or `overshoot`; each

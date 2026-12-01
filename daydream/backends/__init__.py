@@ -471,7 +471,6 @@ class EffectiveRequestConfig:
     adapters instead omit unsafe runtime evidence and emit fixed diagnostics.
     """
 
-    finalization: bool | None = field(default=None, kw_only=True)
     temperature: float | None = None
     read_only: bool | None = None
     persist_session: bool | None = None
@@ -526,7 +525,6 @@ class PiRequestConfig(EffectiveRequestConfig):
 
     selected_tools_count: int | None = None
     selected_tools_present: bool | None = None
-    no_tools: bool | None = field(default=None, kw_only=True)
     no_skills: bool | None = None
     schema_emulated: bool | None = None
     no_extensions: bool | None = field(default=None, kw_only=True)
@@ -927,8 +925,6 @@ class Backend(Protocol):
     - audit_root_isolation/audit_root: tool-layer confinement to an exact Improve
       snapshot. Callers require AUDIT_ROOT_ISOLATION and canonical root equality;
       this does not claim an OS sandbox.
-    - supports_finalization: permits invocation-local finalization=True with reduced
-      reasoning and native tool controls. Codex still requires a host zero-tool guard.
     - supports_budget_preamble: accepts the ledger's absolute deadline and
       tool_call_budget so the backend's own system prompt can state this turn's
       real allowances rather than its module defaults. The host enforces the

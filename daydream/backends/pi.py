@@ -316,14 +316,6 @@ def render_pi_preamble(wall_budget_s: float | None, tool_call_budget: int | None
 
 
 
-_PI_FINALIZATION_PREAMBLE = """\
-Serialize the completed task using only the supplied context and completed evidence.
-Return exactly the requested output format. Tools are disabled. Do not investigate,
-research, test, or infer missing evidence. An empty findings result is successful
-when no defect is substantiated; preserve truthful incomplete coverage.
-"""
-
-
 _PI_DEFAULT_FANOUT_CONCURRENCY = 10
 
 STREAM_DROP_SIGNATURES = (
@@ -606,7 +598,6 @@ def native_pi_provider(
 class PiBackend:
     """Translate the Pi JSONL event stream into normalized AgentEvent records."""
 
-    supports_finalization = True
     supports_host_tools = True
     supports_review_instructions = True
     supports_budget_preamble = True
@@ -819,7 +810,6 @@ class PiBackend:
         agents: dict[str, Any] | None = None,
         read_only: bool = False,
         persist_session: bool = True,
-        finalization: bool = False,
         review_instructions: str | None = None,
         validate_structured_output: bool = True,
         deadline: float | None = None,
@@ -832,9 +822,7 @@ class PiBackend:
         Pi tokens resume via --session-id when persistence is enabled;
         persist_session=False uses --no-session and suppresses continuation.
 
-        read_only allows read/find/ls/grep. finalization disables tools, substitutes
-        serialization instructions, and caps thinking at low while preserving lower
-        settings.
+        read_only allows read/find/ls/grep.
         The absolute ``deadline`` (else the host-tool ledger's) and tool_call_budget
         state the allowances the caller enforces; the preamble renders the remaining
         seconds. A read cut short by that deadline raises BudgetExhausted. Stdout
@@ -859,7 +847,7 @@ class PiBackend:
         if self._hosted_read_only:
             from daydream.hosted_review import HOSTED_PI_TOOLS
 
-            if (not read_only or persist_session or finalization or host_tools is None
+            if (not read_only or persist_session or host_tools is None
                     or output_schema is None or not validate_structured_output or continuation is not None
                     or self._review_context is None):
                 raise _unsupported_hosted_policy(
@@ -871,7 +859,7 @@ class PiBackend:
         args: list[str] = ["pi", "--mode", "json"]
         if self._hosted_read_only:
             args.extend(["--no-approve", "--no-mcp", "--no-prompt-templates", "--no-themes"])
-        native_output = output_schema is not None and validate_structured_output and not finalization
+        native_output = output_schema is not None and validate_structured_output
         if host_tools is not None:
             if not native_output:
                 raise PiError("Host admission requires a tools-enabled native terminal schema",
@@ -917,8 +905,6 @@ class PiBackend:
             thinking = frozen_settings.get("defaultThinkingLevel")
             if thinking is None and native_pi_settings(cwd, agent_dir=None).get("defaultThinkingLevel") is not None:
                 raise PiError("Case Pi thinking conflicts with unavailable operator effort", category="AUTH_CONFIG")
-        if finalization:
-            thinking = thinking if thinking in {"off", "minimal", "low"} else "low"
         if provider:
             args.extend(["--provider", provider])
         if thinking:
@@ -941,14 +927,10 @@ class PiBackend:
         # Pi's built-in system prompt is minimal; append the daydream preamble
         # so the default DeepSeek model gets the same tool-efficiency / budget-awareness
         # guidance that Claude Code and Codex inject natively via their CLIs.
-        system_prompt = (
-            _PI_FINALIZATION_PREAMBLE
-            if finalization
-            else render_pi_preamble(
-                None if budget_deadline is None else max(0.0, budget_deadline - clock.monotonic()),
-                tool_call_budget)
-        )
-        if review_instructions and not finalization:
+        system_prompt = render_pi_preamble(
+            None if budget_deadline is None else max(0.0, budget_deadline - clock.monotonic()),
+            tool_call_budget)
+        if review_instructions:
             system_prompt += (
                 "\n\nBOUNDED REPOSITORY REVIEW:\n" + review_instructions
                 + "\nKeep searches repository-scoped to the working directory and assigned "
@@ -960,18 +942,13 @@ class PiBackend:
                 "findings result is valid. Do not spend remaining time reconsidering "
                 "closed candidates or searching for a reason to avoid an empty result."
             )
-        args.extend([
-            "--system-prompt" if finalization else "--append-system-prompt",
-            system_prompt,
-        ])
+        args.extend(["--append-system-prompt", system_prompt])
 
         # Charged nonterminal host tools precede the terminal submission tool.
         selected_tools = [*_PI_READ_ONLY_TOOLS.split(","),
                           *(sorted(host_tools.host_tools) if host_tools is not None else ()),
                           *(["structured_output"] if native_output else [])]
-        if finalization:
-            args.append("--no-tools")
-        elif read_only:
+        if read_only:
             args.extend(["--tools", ",".join(selected_tools)])
 
         resume_id: str | None = None
@@ -1181,17 +1158,12 @@ class PiBackend:
             reasoning_effort=thinking,
             output_schema=output_schema,
             config=PiRequestConfig(
-                finalization=finalization,
                 read_only=read_only,
                 persist_session=persist_session,
                 continuation_mode="resume" if resume_id is not None else "fresh",
                 model_mode="single",
-                selected_tools_count=(
-                    0 if finalization else
-                    len(selected_tools) if read_only else None
-                ),
-                selected_tools_present=read_only and not finalization,
-                no_tools=finalization,
+                selected_tools_count=len(selected_tools) if read_only else None,
+                selected_tools_present=read_only,
                 no_skills=True,
                 schema_emulated=output_schema is not None and not native_output,
                 no_extensions=read_only and (native_output or host_tools is not None or review_context is not None),
@@ -1297,7 +1269,7 @@ class PiBackend:
                 extension = attachments.enter_context(as_file(files("daydream.backends").joinpath(resource)))
                 args.extend(["--extension", str(extension)])
             args.append(f"@{_write_prompt_attachment(full_prompt, attachments)}")
-            if review_instructions and not finalization:
+            if review_instructions:
                 # Pi resolves existing system-prompt paths directly (without @).
                 # Review instructions are caller-controlled and need the same
                 # size-independent transport as the user prompt.
