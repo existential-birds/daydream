@@ -1749,8 +1749,7 @@ def _remove_capture(capture: CapturedSource) -> None:
 def _host_entry(assignment: str, stop: StopRecord, *, cleanup_complete: bool = True) -> dict[str, Any]:
     """Host evidence that no dispatched work owns: a run-wide failure or a refused dispatch of ``assignment``."""
     return {"assignment": assignment, "work_id": None, "accepted": False, "settled": cleanup_complete,
-            "cleanup_complete": cleanup_complete, "stop": stop.to_dict(),
-            "allocation": None, "observed_starts": None, "overshoot": None}
+            "cleanup_complete": cleanup_complete, "stop": stop.to_dict(), "allocation": None}
 
 
 def _split(total: int, count: int) -> list[int]:
@@ -1773,7 +1772,7 @@ class _Schedule:
     earlier phases below it: the investigation ledger holds half the calls until half the
     window, and its local ledger leaves the cross-assignment floor. Each dispatch charges
     its own child ledger, so charges roll up while siblings never share a count; unspent
-    capacity carries forward and overshoot is observed, never charged.
+    capacity carries forward and denied starts are never charged.
     """
 
     def __init__(self, review: Review, backends: dict[str, Backend], tool_calls: int,
@@ -2254,9 +2253,5 @@ class _Schedule:
                 "cleanup_complete": binding.cleanup_complete,
                 "stop": stop.to_dict() if stop is not None else None,
                 "allocation": budget.limit,
-                "observed_starts": budget.observed,
-                # Denied and over-limit starts are observed overshoot, never charged to later reserves;
-                # a retried attempt's refunded starts are neither.
-                "overshoot": max(0, budget.observed - budget.refunded - budget.charged),
             }
             review.execution.append(entry)

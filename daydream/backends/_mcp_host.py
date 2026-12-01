@@ -131,7 +131,7 @@ class McpHostEndpoint(HostToolEndpoint):
                 raise HostToolRejected("This attempt's host-tool authority is closed; the call was not served",
                                        code="authority_closed")
             if binding.accepted:
-                # Acceptance ended the assignment: observe overshoot without charging or failing it.
+                # Acceptance ended the assignment: deny the start without charging or failing it.
                 binding.observe_start(call_id, name)
                 raise HostToolRejected("structured_output was accepted and this assignment has ended; "
                                        "the call was not served", code="authority_closed")
@@ -142,7 +142,7 @@ class McpHostEndpoint(HostToolEndpoint):
             if name != NATIVE_SUBMIT:
                 return False, self.result_blocks(binding.call(call_id, name, arguments))
             result = binding.submit(call_id, arguments)
-            # Acceptance closes authority at once: later starts become observed overshoot.
+            # Acceptance closes authority at once: later starts are denied, never charged.
             binding.close_authority()
             return False, self.result_blocks(dict(result))
         except (HostToolRejected, HostToolFatal) as exc:

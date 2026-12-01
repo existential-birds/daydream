@@ -612,7 +612,7 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
         assert interrupted == {
             "assignment": "challenge", "work_id": "work:2", "accepted": False, "settled": False,
             "cleanup_complete": True, "stop": StopRecord(ReasonCode.INTERRUPTION, "committed:challenge").to_dict(),
-            "allocation": 5, "observed_starts": 0, "overshoot": 0,
+            "allocation": 5,
         }
         assert all(not binding.authority_open and binding.cleanup_complete for binding in bindings)
         report = (repo / ".review-output.md").read_text()
@@ -738,15 +738,22 @@ async def test_local_capture_corruption_retains_challenged_findings_and_unfinish
     assert [call['kind'] for call in calls] == ['discovery', 'challenge']
     # A blank author description is not supplied: no assignment carries it and nothing records it.
     assert not any('historical_context' in record for record in (value['settings'], *(c['profile'] for c in calls)))
-    # Deliberate bumps (#1628's work records and capacity evidence, claim severity, then stop records) are
-    # restart-only.
-    assert RESULT_VERSIONS == {'committed': 14, 'immutable': 15, 'local': 16, 'worktree': 17}
+    # Deliberate bumps (#1628's work records and capacity evidence, claim severity, stop records, then
+    # allocation-only execution entries) are restart-only.
+    assert RESULT_VERSIONS == {'committed': 18, 'immutable': 19, 'local': 20, 'worktree': 21}
     assert value['schema_version'] == RESULT_VERSIONS['local'] and value['terminal_result']['schema_version'] == 2
     validate_committed_result(value)
     relabeled = deepcopy(value)
     relabeled['schema_version'] = RESULT_VERSIONS['committed']
     with pytest.raises(ValueError, match='result version does not match captured source identity'):
         validate_committed_result(relabeled)
+    # An earlier version, whose execution entries carried start counts, is refused rather than migrated.
+    earlier = deepcopy(value)
+    earlier['schema_version'] = 16
+    for entry in earlier['execution']:
+        entry.update(observed_starts=0, overshoot=0)
+    with pytest.raises(ValueError, match='unsupported committed review result version; restart review'):
+        validate_committed_result(earlier)
     # A committed subject plus tracked uncommitted edits is its own version, bound to its marker as local is to
     # source_id: no other version may carry the marker, and that version cannot drop it.
     review_inputs.revision['tracked_worktree_edits'] = True
@@ -2227,7 +2234,7 @@ async def test_progressive_batches_are_atomic_and_earlier_admissions_survive(
 async def test_denied_over_limit_discovery_start_cannot_spend_protected_challenge_reserve(
     review_inputs: StageInputFactory, monkeypatch: pytest.MonkeyPatch, artifact_runtime_root: Path,
 ) -> None:
-    """A denied over-limit start is observed overshoot; it must not shrink challenge.
+    """A denied over-limit start is never charged; it must not shrink challenge.
 
     Previously challenge received the shared ledger's remainder, so discovery's
     rejected extra start (charged before the limit check) consumed one protected call.
@@ -2300,8 +2307,7 @@ async def test_denied_over_limit_discovery_start_cannot_spend_protected_challeng
             "<code>reviewer_tool_call_budget</code> and <code>reviewer_investigation_budget_s</code> by the "
             "<code>scale</code> its <code>settings.limits</code> record.\n"
             ) in (review_inputs.work.source / ".review-output.md").read_text()
-    discovery = result.to_dict()["execution"][0]
-    assert (discovery["allocation"], discovery["observed_starts"], discovery["overshoot"]) == (5, 6, 1)
+    assert result.to_dict()["execution"][0]["allocation"] == 5
     # The refused challenge re-dispatch is the whole review ledger's stop, retained as its execution entry.
     refused = StopRecord(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed", bound="committed", limit=10, spent=10)
     assert [dict(event.attributes or {}) for span in exporter.get_finished_spans() for event in span.events
@@ -3070,7 +3076,7 @@ def _clean(review: Review, work_id: str, code: ReasonCode | None = None) -> None
     stop = StopRecord(code, f"committed:{review.work[work_id].kind}").to_dict() if code is not None else None
     review.execution.append({"assignment": review.work[work_id].kind, "work_id": work_id,
                              "accepted": code is None, "settled": code is None, "cleanup_complete": True,
-                             "stop": stop, "allocation": 4, "observed_starts": 1, "overshoot": 0})
+                             "stop": stop, "allocation": 4})
 
 
 async def test_unfinished_challenge_revisions_transfer_to_a_fresh_challenge(
@@ -3293,15 +3299,10 @@ async def test_committed_review_completes_through_native_host_tools(
     assert {kind: (context["backend"], context["phase"]) for kind, context in contexts.items()} == {
         "discovery": (backend, "review"), "challenge": (backend, "arbiter")}
     assert all(len(context["configuration_identity"]) == 64 for context in contexts.values())
-    assert [{key: entry[key] for key in ("assignment", "accepted", "settled", "cleanup_complete", "stop",
-                                         "observed_starts", "overshoot")} for entry in value["execution"]] == [
-        # The first attempt ended unsubmitted after four starts (five on Codex), which the retry's dispatch
-        # refunded. Codex also starts two tools of its own and admits a batch, each counted once, and its one
-        # host call after acceptance is observed without being charged.
-        {"assignment": "discovery", "accepted": True, "settled": True, "cleanup_complete": True, "stop": None,
-         "observed_starts": 6 if backend == "claude" else 12, "overshoot": 0 if backend == "claude" else 1},
-        {"assignment": "challenge", "accepted": True, "settled": True, "cleanup_complete": True, "stop": None,
-         "observed_starts": 1, "overshoot": 0}]
+    assert [{key: entry[key] for key in ("assignment", "accepted", "settled", "cleanup_complete", "stop")}
+            for entry in value["execution"]] == [
+        {"assignment": "discovery", "accepted": True, "settled": True, "cleanup_complete": True, "stop": None},
+        {"assignment": "challenge", "accepted": True, "settled": True, "cleanup_complete": True, "stop": None}]
     trajectory = root_trajectory(repo)
     assert trajectory["session_id"] == value["run_id"]
     calls = [call["function_name"] for step in trajectory["steps"] for call in step.get("tool_calls") or []]

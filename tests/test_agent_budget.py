@@ -331,7 +331,7 @@ async def test_host_admitted_starts_stay_charged_unless_a_retry_refunds_them(
     assert residual == [2, 2, 1]  # the retry regained the failed attempt's call
     assert [binding.calls for binding in bindings] == [2, 1, 0]
     assert backend.cancel_calls == 0
-    assert (scope.observed, scope.charged, scope.refunded) == (3, 2, 1)
+    assert scope.charged == 2
     trajectory = read_trajectory(recorder.path)
     calls = [call for step in trajectory["steps"] for call in step.get("tool_calls") or []]
     assert [call["tool_call_id"] for call in calls] == ["read-1"]
@@ -423,8 +423,9 @@ async def test_protected_submission_denials_do_not_trip_the_stream_ceiling(
             host_tools=binding,
         )
     assert (output, reason) == ("done", None) and binding.accepted and len(attempts) == 1 + retry
-    assert (binding.calls, binding.denied_starts, ledger.observed) == (5, 2, 5)
-    assert (ledger.charged, ledger.refunded) == ((1, 2) if retry else (3, 0))
+    # Denied starts are never charged and never shrink the allocation; a retry refunds its failed attempt.
+    assert (binding.calls, binding.denied_starts) == (5, 2)
+    assert (ledger.charged, ledger.remaining_tool_calls) == ((1, 2) if retry else (3, 0))
 
 
 async def test_a_deadline_that_cuts_the_ladder_during_backoff_keeps_the_failure_on_its_stop(
@@ -448,7 +449,7 @@ async def test_a_deadline_that_cuts_the_ladder_during_backoff_keeps_the_failure_
     assert reason == StopRecord(WALL, "fix", bound="fix", limit=400.0, spent=400.0, attempts=1,
                                 error=_RETRYABLE_FACTS)
     assert backend.call_count == 1                  # the retry never got to dispatch
-    assert (ledger.charged, ledger.refunded) == (1, 0)
+    assert ledger.charged == 1
     assert _budget_stop(recorder)[1] == reason.to_dict()  # local evidence writes the same record once
 
 

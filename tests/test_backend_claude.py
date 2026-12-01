@@ -859,14 +859,13 @@ async def test_host_tools_complete_through_both_sdk_startup_routes(
     assert invalid["is_error"] and 'at $["verdict"]: choose an allowed value' in _result_text(invalid)
     assert '"final":"concern"' in _result_text(final)
     # Every native start charged the one ledger: guard-denied, CLI-refused and rejected ones too.
-    # A start after acceptance is denied and observed once as overshoot, never charged.
+    # A start after acceptance is denied, never charged.
     assert installed == [{"note": "first batch"}, {"verdict": "concern"}]
     assert (binding.accepted_result, binding.calls, ledger.charged, binding.cleanup_complete) == (
         {"final": "concern"}, 5, 5, True)
     if route == "ordinary":
         (late,) = _tool_results(main_requests[6])
         assert late["is_error"] and "assignment has ended" in _result_text(late)
-    assert ledger.observed == (6 if route == "ordinary" else 5)
     # Only exact host names are preapproved; strict MCP config excludes every other server.
     options = captured[0]
     assert set(options.allowed_tools) == {"Bash", "Glob", "Grep", "Read", *_HOST_NAMES}
@@ -896,7 +895,7 @@ async def test_retired_host_callbacks_change_nothing_and_uncorrelated_calls_fail
     """A retired attempt's hook and MCP handler cannot charge, admit or revoke a newer attempt.
 
     This drives the exact callbacks the SDK invokes; the real CLI journeys above prove
-    readiness. Acceptance ends the assignment, so a later start is observed overshoot.
+    readiness. Acceptance ends the assignment, so a later start is denied, never charged.
     Unexpected host failures fail the binding closed instead of escaping: a raising SDK
     hook would let the start run.
     """
@@ -929,15 +928,14 @@ async def test_retired_host_callbacks_change_nothing_and_uncorrelated_calls_fail
     async with binding.attempt(claude_backend._ClaudeHostEndpoint) as second:
         assert _is_denied(await first.admit(start, "late", {}))
         assert (await call(first, "early")).is_error
-        assert (ledger.charged, ledger.observed, binding.fatal_error, binding.authority_open) == (1, 1, None, True)
+        assert (ledger.charged, binding.fatal_error, binding.authority_open) == (1, None, True)
         assert await second.admit(start, "fresh", {}) == {}
         assert await second.admit(start, "sibling", {}) == {}
         assert not (await call(second, "fresh")).is_error and binding.accepted and not binding.authority_open
         # A sibling admitted before acceptance is refused without failing the accepted assignment.
         assert (await call(second, "sibling")).is_error and binding.fatal_error is None
-        assert _is_denied(await second.admit(start, "overshoot", {}))
-    assert (ledger.charged, ledger.observed, installed, binding.cleanup_complete) == (3, 4, [{"verdict": "clean"}],
-                                                                                       True)
+        assert _is_denied(await second.admit(start, "after-acceptance", {}))
+    assert (ledger.charged, installed, binding.cleanup_complete) == (3, [{"verdict": "clean"}], True)
     # An MCP call without the CLI's tool identity (omitted or empty _meta) cannot correlate with its charged start.
     for empty_meta in (False, True):
         uncorrelated = HostToolBinding(deadline=clock.monotonic() + 30, accept=accept)

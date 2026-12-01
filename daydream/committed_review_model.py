@@ -194,7 +194,8 @@ def all_claims_host_rejected(claims: list[dict[str, Any]]) -> bool:
 # Work records, attribution, per-execution capacity evidence, the cross_assignment phase (#1628) and claim severity.
 # A committed result over tracked uncommitted edits (#1828) is its own variant, as a captured local source is.
 # Each execution entry carries its stop record and the terminal result its cause (#1959).
-RESULT_VERSIONS = {"committed": 14, "immutable": 15, "local": 16, "worktree": 17}
+# Execution entries keep only the dispatch allocation, without start counts (#1992).
+RESULT_VERSIONS = {"committed": 18, "immutable": 19, "local": 20, "worktree": 21}
 REQUIRED_PHASES = ["challenge", "cross_assignment"]
 # Investigation kinds decide owned targets and propose new concerns; challenge judges claim revisions.
 INVESTIGATION_KINDS = frozenset({"discovery", "follow_up", "cross_assignment"})
@@ -237,7 +238,6 @@ _WORK_SCHEMA = strict_object({
     "admitted_claims": {"type": "array", "items": _REVISION_REF},
     "verdicts": {"type": "array", "items": _REVISION_REF},
 })
-_COUNT = {"type": ["integer", "null"], "minimum": 0}
 COMMITTED_RESULT_SCHEMA = strict_object({
     "schema_version": {"const": RESULT_VERSIONS["committed"]},
     "run_id": _TEXT,
@@ -259,8 +259,8 @@ COMMITTED_RESULT_SCHEMA = strict_object({
         "assignment": _TEXT, "work_id": {"type": ["string", "null"], "maxLength": 512},
         **{key: {"type": "boolean"} for key in ("accepted", "settled", "cleanup_complete")},
         "stop": {"anyOf": [{"type": "null"}, STOP_SCHEMA]},
-        # Dispatch allocation, every observed native start, and starts beyond the charged allocation.
-        **{key: _COUNT for key in ("allocation", "observed_starts", "overshoot")},
+        # The dispatch's tool-call allocation.
+        "allocation": {"type": ["integer", "null"], "minimum": 0},
     })},
 })
 IMMUTABLE_COMMITTED_RESULT_SCHEMA = strict_object({

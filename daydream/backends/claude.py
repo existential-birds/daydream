@@ -834,7 +834,7 @@ class _ClaudeHostEndpoint(HostToolEndpoint):
             if not self.current():
                 return _read_only_deny("This attempt's host-tool authority is closed; no further tool runs")
             if binding.accepted:
-                # Acceptance ended the assignment: observe overshoot without charging or failing it.
+                # Acceptance ended the assignment: deny the start without charging or failing it.
                 binding.observe_start(tool_use_id, None)
                 return _read_only_deny("structured_output was accepted and this assignment has ended; "
                                        "make no further tool calls")
@@ -870,7 +870,7 @@ class _ClaudeHostEndpoint(HostToolEndpoint):
             if params.name != host_policy.NATIVE_SUBMIT:
                 return _host_tool_result(binding.call(call_id, params.name, arguments))
             result = binding.submit(call_id, arguments)
-            # Acceptance closes authority at once: later or sibling starts become observed overshoot.
+            # Acceptance closes authority at once: later or sibling starts are denied, never charged.
             binding.close_authority()
             return _host_tool_result(dict(result))
         except (HostToolRejected, HostToolFatal) as exc:
