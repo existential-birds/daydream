@@ -1107,6 +1107,7 @@ async def test_artifact_lock_contention_falls_back_on_missing_partial_or_corrupt
         (b'{"pid": 42, "session_id":', fallback),
         (b"\xff\xfe", fallback),
         (b"[123]", fallback),
+        (b"[" * 1500 + b"]" * 1500, fallback),
         (b'{"pid": true, "session_id": "active-run"}',
          f"artifact workspace is locked by another process (run active-run); {suffix}"),
         (b'{"pid": 4242, "session_id": "bad\\nrun"}',
@@ -1132,11 +1133,17 @@ async def test_artifact_lock_contention_falls_back_on_missing_partial_or_corrupt
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
 
-    # Reacquire overwrites leftover corrupt bytes cleanly and clears them on close.
-    async with open_artifact_session(_work(source), session_id="after-corrupt", owner=owner):
+    # Reacquire overwrites leftover corrupt bytes cleanly, bounds long session IDs, and clears on close.
+    long_session_id = "long-" + "x" * 140
+    async with open_artifact_session(_work(source), session_id=long_session_id, owner=owner):
         lock_metadata = _load_json(lock_path)
         assert lock_metadata["pid"] == os.getpid()
-        assert lock_metadata["session_id"] == "after-corrupt"
+        assert lock_metadata["session_id"] == long_session_id[:128]
+        with pytest.raises(ArtifactVisibilityError) as caught:
+            async with open_artifact_session(_work(source), session_id="contender", owner=owner):
+                pass
+        assert f"PID {os.getpid()}" in str(caught.value)
+        assert f"run {long_session_id[:128]}" in str(caught.value)
     assert lock_path.read_bytes() == b""
 
 

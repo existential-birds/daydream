@@ -1082,7 +1082,7 @@ _LOCK_SESSION_ID_LIMIT = 128
 
 def _write_lock_metadata(lock_fd: int, *, pid: int, session_id: str, started_at: str) -> None:
     payload = json.dumps(
-        {"pid": pid, "session_id": session_id, "started_at": started_at},
+        {"pid": pid, "session_id": session_id[:_LOCK_SESSION_ID_LIMIT], "started_at": started_at},
         separators=(",", ":"),
     ).encode("utf-8")
     os.ftruncate(lock_fd, 0)
@@ -1107,7 +1107,7 @@ def _read_lock_metadata(lock_fd: int) -> tuple[int | None, str | None]:
     try:
         raw = os.pread(lock_fd, _LOCK_METADATA_LIMIT, 0)
         data = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return None, None
     if not isinstance(data, dict):
         return None, None
