@@ -458,9 +458,9 @@ def dataset_hub(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 @pytest.fixture(autouse=True)
 def _isolate_trace_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Strip tracing endpoints and credentials for every test."""
+    """Strip host tracing endpoints, credentials and System 1 settings for every test."""
     for key in os.environ:
-        if key.startswith(("OTEL_", "LANGSMITH_", "HH_", "DAYDREAM_TRACE_", "_OTEL_")):
+        if key.startswith(("OTEL_", "LANGSMITH_", "HH_", "DAYDREAM_TRACE_", "_OTEL_", "DAYDREAM_SYSTEM1_")):
             monkeypatch.delenv(key)
 
 

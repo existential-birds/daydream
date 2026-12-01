@@ -444,11 +444,6 @@ class Review:
                 if c["revised_by"] == work_id and c["disposition"] == "unresolved"
                 and (uid, c["revision"]) not in self._claim_owner}
 
-    @property
-    def decomposed(self) -> bool:
-        """More than one investigation context held local discovery responsibility."""
-        return sum(work.kind in {"discovery", "follow_up"} for work in self.work.values()) > 1
-
     def set_system1_calibrated_severities(self, severities: Mapping[tuple[str, int], str]) -> None:
         """Record host System 1 calibrated severity estimates keyed by ``(uid, revision)``."""
         if self._sealed:
@@ -1010,7 +1005,8 @@ class Review:
                        partial_evidence=bool(stops)
                        and bool((identifiers - self._host_decided) & self._decisions.keys()),
                        target_decisions=self._shard_decisions(index, self._decisions))
-            if self.decomposed and self._cross_assignment_host_noop is None:
+            # The plan, not the work dispatched so far, decides whether cross_assignment is owed.
+            if (settings.get("assignment_policy") or {}).get("decomposed") and self._cross_assignment_host_noop is None:
                 cross = [r for r in current if r["kind"] == "cross_assignment"]
                 stops = owned({"cross_assignment"}) or (set() if cross else {incomplete})
                 upstream |= stops

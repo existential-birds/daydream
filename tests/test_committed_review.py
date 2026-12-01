@@ -2330,6 +2330,8 @@ _STOP_PATHS: dict[str, tuple[str, dict[str, str], dict[str, Any] | None]] = {
         "limit": _WINDOW, "spent": _WINDOW, "attempts": 1, "error": None, "progress": _OUTPUT_ARRIVING}),
     # A follow-up refused at the local deadline is evidence once the cross-assignment finishes its targets.
     "recovered-refusal": ("split", {"discovery": "partial"}, None),
+    # A decomposed plan sealed before any dispatch, as a hosted planner measures it, owes its cross-assignment.
+    "undispatched-split-plan": ("split", {"dispatch": "none"}, None),
     "tool-allocation": ("unsplit", {"discovery": "exhaust"}, {
         "code": "host_tool_budget_exhaustion", "owner": "committed:discovery", "bound": "committed:local",
         "limit": 5, "spent": 4, "attempts": 1, "error": None, "progress": _OUTPUT_ARRIVING | {"idle_s": 0.0}}),
@@ -2466,11 +2468,12 @@ async def test_each_stop_path_seals_one_cause_with_its_bound_and_observed_facts(
     program = committed_review.ReviewProgram(review, schedule, settings, backends, fake.monotonic() + _WINDOW)
     assert schedule.decompose is (shape == "split")
     try:
-        async with anyio.create_task_group() as group:
-            group.start_soon(program.dispatch, None)
-            if "interrupt" in ends.values():
-                await interrupted.wait()
-                group.cancel_scope.cancel()
+        if ends.get("dispatch") != "none":
+            async with anyio.create_task_group() as group:
+                group.start_soon(program.dispatch, None)
+                if "interrupt" in ends.values():
+                    await interrupted.wait()
+                    group.cancel_scope.cancel()
     finally:
         if end_is_veto:
             set_registry(previous_registry)

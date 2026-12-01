@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Sealing a decomposed committed-review plan before its cross-assignment runs no longer fails validation: the planned
+  assignment policy, not the work dispatched so far, decides whether cross-assignment is owed.
+
 ## [0.39.0] - 2026-11-29
 
 ### Added
