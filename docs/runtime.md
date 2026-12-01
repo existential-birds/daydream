@@ -1027,7 +1027,7 @@ once: a submission that matches no admitted call, or a host tool's call, rejecte
 no call is left keeps the fatal outcome. Past 32 denied starts the binding fails closed
 with `capacity_exhausted`, and the assignment deadline applies throughout; a binding
 without a protected start keeps the fatal outcome for a rejection on its last start.
-`capacity()` reports both counts; the ledger never charges denied starts. Pi and Claude deny prospectively at admission,
+`capacity()` reports both counts. Pi and Claude deny prospectively at admission,
 so a denied start never reduces later reserves. Codex and Antigravity deny their host calls the same way,
 but the tools they run themselves have already run when they are observed
 ([Codex host tools](#codex-host-tools), [Antigravity host tools](#antigravity-host-tools)). Osprey serves no host tools and only observes starts.

@@ -748,12 +748,8 @@ async def test_local_capture_corruption_retains_challenged_findings_and_unfinish
     with pytest.raises(ValueError, match='result version does not match captured source identity'):
         validate_committed_result(relabeled)
     # An earlier version, whose execution entries carried start counts, is refused rather than migrated.
-    earlier = deepcopy(value)
-    earlier['schema_version'] = 16
-    for entry in earlier['execution']:
-        entry.update(observed_starts=0, overshoot=0)
     with pytest.raises(ValueError, match='unsupported committed review result version; restart review'):
-        validate_committed_result(earlier)
+        validate_committed_result({**value, 'schema_version': 16})
     # A committed subject plus tracked uncommitted edits is its own version, bound to its marker as local is to
     # source_id: no other version may carry the marker, and that version cannot drop it.
     review_inputs.revision['tracked_worktree_edits'] = True
