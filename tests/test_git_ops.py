@@ -568,7 +568,9 @@ def test_immutable_source_too_large_error_classification(
             immutable._inventory(repo, three_files)
     with monkeypatch.context() as scoped:
         scoped.setattr(immutable, "_MAX_SOURCE_BYTES", 120)
-        with pytest.raises(SourceTooLargeError, match="output exceeds the supported size"):
+        with pytest.raises(
+            SourceTooLargeError, match="immutable source inventory unavailable: .*output exceeds the supported size"
+        ):
             immutable._inventory(repo, three_files)
 
     # 4. Diff stdout > _MAX_SOURCE_BYTES (tree total <= _MAX_SOURCE_BYTES, diff of old+new > _MAX_SOURCE_BYTES).
@@ -580,21 +582,23 @@ def test_immutable_source_too_large_error_classification(
     with monkeypatch.context() as scoped:
         scoped.setattr(immutable, "_MAX_BLOB_BYTES", 1000)
         scoped.setattr(immutable, "_MAX_SOURCE_BYTES", 400)
-        with pytest.raises(SourceTooLargeError, match="output exceeds the supported size"):
+        with pytest.raises(
+            SourceTooLargeError, match="immutable review diff unavailable: .*output exceeds the supported size"
+        ):
             immutable.immutable_review_diff(diff_repo, diff_base, diff_head)
 
     # 5. Decoded diff > _MAX_SOURCE_BYTES (invalid UTF-8 bytes expand 1->3 bytes via U+FFFD replacement).
     _git(diff_repo, "rm", "diffed.txt")
     empty_base = _commit(diff_repo, "remove diffed")
-    write_and_stage(diff_repo, "nonutf8.bin", b"\xff" * 180)
+    write_and_stage(diff_repo, "nonutf8.bin", b"\xff" * 400)
     nonutf8_head = _commit(diff_repo, "add non-utf8 bytes")
     with monkeypatch.context() as scoped:
         scoped.setattr(immutable, "_MAX_BLOB_BYTES", 1000)
-        scoped.setattr(immutable, "_MAX_SOURCE_BYTES", 350)
+        scoped.setattr(immutable, "_MAX_SOURCE_BYTES", 700)
         with pytest.raises(SourceTooLargeError, match="immutable review diff exceeds the supported size"):
             immutable.immutable_review_diff(diff_repo, empty_base, nonutf8_head)
 
-    # 6. Bundle > _MAX_OBJECT_BYTES and _validate_object_population _git output limit.
+    # 6. Bundle > _MAX_OBJECT_BYTES and _validate_object_population count + _git output limits.
     bundle = tmp_path / "test.bundle"
     _git(diff_repo, "update-ref", "refs/heads/base", empty_base)
     _git(diff_repo, "update-ref", "refs/heads/head", nonutf8_head)
@@ -619,12 +623,27 @@ def test_immutable_source_too_large_error_classification(
     })
     with monkeypatch.context() as scoped:
         scoped.setattr(immutable, "_MAX_OBJECT_BYTES", len(bundle_bytes) - 1)
-        with pytest.raises(SourceTooLargeError, match="bounded regular file"):
+        with pytest.raises(SourceTooLargeError, match="immutable source regular file exceeds the supported size"):
             immutable.materialize_immutable_source(identity, bundle, tmp_path / "mat-oversized")
     with monkeypatch.context() as scoped:
         scoped.setattr(immutable, "_MAX_FILES", 0)
         with pytest.raises(SourceTooLargeError, match="object population exceeds the supported size"):
             immutable._validate_object_population(diff_repo)
+    # Generate enough objects that cat-file --batch-all-objects exceeds the 4096-byte floor when _MAX_FILES=0.
+    import_stream = "".join(
+        f"blob\ndata {len(payload)}\n{payload}" for idx in range(90) for payload in (f"obj-{idx}\n",)
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet"], cwd=diff_repo, input=import_stream.encode(), capture_output=True, check=True,
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(immutable, "_MAX_FILES", 0)
+        with pytest.raises(
+            SourceTooLargeError, match="reconstructed object population exceeds the supported size"
+        ) as too_large:
+            immutable._validate_object_population(diff_repo)
+        assert isinstance(too_large.value.__cause__, GitError)
+        assert "output exceeds the supported size" in str(too_large.value.__cause__)
 
     # 7. Negative controls: non-size errors remain exact GitError (NOT SourceTooLargeError).
     # 7a. Oversized 4 KiB control file (HEAD) stays plain GitError even with tiny _MAX_OBJECT_BYTES.

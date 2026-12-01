@@ -86,7 +86,7 @@ def _run_source_git(repo: Path, args: list[str], *, error_context: str) -> bytes
         ).stdout
     except GitError as exc:
         if type(exc) is GitError and str(exc).endswith("output exceeds the supported size"):
-            raise SourceTooLargeError(str(exc)) from exc
+            raise SourceTooLargeError(f"{error_context}: {exc}") from exc
         raise
 
 
@@ -145,8 +145,9 @@ def _regular_file(path: Path, *, limit: int, source_limit: bool = False) -> Iter
             if not stat.S_ISREG(info.st_mode):
                 raise GitError("immutable source evidence must be a bounded regular file")
             if info.st_size > limit:
-                error_type = SourceTooLargeError if source_limit else GitError
-                raise error_type("immutable source evidence must be a bounded regular file")
+                if source_limit:
+                    raise SourceTooLargeError("immutable source regular file exceeds the supported size")
+                raise GitError("immutable source evidence must be a bounded regular file")
             yield stream, info.st_size
     except OSError as exc:
         raise GitError("immutable source evidence is unavailable") from exc
