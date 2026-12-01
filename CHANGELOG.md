@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `BudgetLedger` holds only budget state: the write-only `reserved` field and the `investigation` mode flag are removed,
+  along with `carve(reserved=...)`. `run_agent` now treats a call with `review_system_instructions` as a committed-review
+  dispatch (absolute deadline required, dispatch-time allocation snapshots, staged output, 128 KiB per-turn text cap),
+  so committed-review behaviour is unchanged. Internal API only
+  ([#1991](https://github.com/existential-birds/daydream/issues/1991)).
+
 ## [0.39.1] - 2026-11-30
 
 ### Fixed

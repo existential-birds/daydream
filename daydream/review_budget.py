@@ -214,10 +214,7 @@ class BudgetLedger:
     attempt's charges; elapsed time and compaction never renew anything. A carved child
     charges and refunds its ancestors too, so parallel siblings never share a count, and
     remembers which ledger set its deadline, so a stop names the limit that applied.
-    ``reserved`` records calls already withheld from ``limit`` for later work.
     ``start_floor`` refuses a dispatch whose remaining calls cannot fit minimum work.
-    ``investigation`` marks a reviewer's cumulative ledger, whose dispatch-time
-    snapshots are rendered to the model.
     """
 
     owner: str
@@ -225,8 +222,6 @@ class BudgetLedger:
     limit: int | None = None
     wall_s: float | None = None
     start_floor: int = 0
-    reserved: int = 0
-    investigation: bool = False
     parent: BudgetLedger | None = field(default=None, repr=False)
     charged: int = 0
     observed: int = 0
@@ -262,7 +257,7 @@ class BudgetLedger:
         return self
 
     def carve(self, owner: str, *, limit: int | None = None, deadline: float | None = None,
-              reserved: int = 0, start_floor: int | None = None) -> BudgetLedger:
+              start_floor: int | None = None) -> BudgetLedger:
         """Allocate a child within this ledger's remaining calls and deadline."""
         self.anchor()
         remaining = self.remaining_tool_calls
@@ -271,9 +266,9 @@ class BudgetLedger:
         if remaining is not None:
             limit = remaining if limit is None else min(limit, remaining)
         child = BudgetLedger(
-            owner, deadline=self.deadline, limit=limit, reserved=reserved,
+            owner, deadline=self.deadline, limit=limit,
             start_floor=self.start_floor if start_floor is None else start_floor,
-            investigation=self.investigation, parent=self, started=clock.monotonic(),
+            parent=self, started=clock.monotonic(),
         )
         if deadline is not None and (self.deadline is None or deadline <= self.deadline):
             child.deadline = deadline

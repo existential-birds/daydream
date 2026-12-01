@@ -777,7 +777,7 @@ async def test_host_tools_complete_through_both_sdk_startup_routes(
 
     monkeypatch.setattr(claude_backend, client_name, Recording)
     installed: list[Any] = []
-    ledger = BudgetLedger("host", deadline=clock.monotonic() + 60, limit=8, investigation=True)
+    ledger = BudgetLedger("host", deadline=clock.monotonic() + 60, limit=8)
     binding = _host_binding(repo, ledger, installed)
     recorder = make_recorder(tmp_path)
 

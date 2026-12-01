@@ -284,8 +284,7 @@ async def test_host_admitted_starts_stay_charged_unless_a_retry_refunds_them(
     scope, so later work cannot spend them again.
     Without a host submission, schema-valid assistant prose never becomes the result.
     """
-    scope = BudgetLedger("stage:scope", deadline=anyio.current_time() + 60, limit=2, investigation=True,
-                         start_floor=1)
+    scope = BudgetLedger("stage:scope", deadline=anyio.current_time() + 60, limit=2, start_floor=1)
     schema = {"type": "object"}
     bindings: list[HostToolBinding] = []
     residual: list[int | None] = []
@@ -324,7 +323,7 @@ async def test_host_admitted_starts_stay_charged_unless_a_retry_refunds_them(
                 with pytest.raises(_RetryableBackendError) if index == 0 else contextlib.nullcontext():
                     output, _, reason = await run_agent(
                         backend, tmp_path, "review", phase=DaydreamPhase.REVIEW, budget=ledger,
-                        output_schema=schema, host_tools=bindings[-1],
+                        output_schema=schema, host_tools=bindings[-1], review_system_instructions="Assignment",
                     )
                     assert (reason.code if reason else None) == (TOOL if index == 2 else None)
                     if index == 1:
@@ -390,7 +389,7 @@ async def test_protected_submission_denials_do_not_trip_the_stream_ceiling(
     after denials previously stopped at the budget's observed-start gate although the
     protected submission start was still unused.
     """
-    ledger = BudgetLedger("review", deadline=anyio.current_time() + 60, limit=3, investigation=True, start_floor=1)
+    ledger = BudgetLedger("review", deadline=anyio.current_time() + 60, limit=3, start_floor=1)
     binding = HostToolBinding(budget=ledger, accept=lambda payload: payload, protected_submission=True)
 
     attempts: list[int] = []
@@ -421,7 +420,7 @@ async def test_protected_submission_denials_do_not_trip_the_stream_ceiling(
     with anyio.fail_after(10):
         output, _, reason = await run_agent(
             backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
-            host_tools=binding,
+            host_tools=binding, review_system_instructions="Assignment",
         )
     assert (output, reason) == ("done", None) and binding.accepted and len(attempts) == 1 + retry
     assert (binding.calls, binding.denied_starts, ledger.observed) == (5, 2, 5)
@@ -616,7 +615,8 @@ async def test_pi_attempt_preamble_tracks_preparation_and_retry_spend(
     monkeypatch.setattr("daydream.backends._transport.asyncio.create_subprocess_exec", spawn)
     result, _, reason = await run_agent(
         backend, tmp_path, "Assigned work", phase=DaydreamPhase.DEEP, read_only=True, sanctioned_inputs=prepared,
-        budget=BudgetLedger("stage", deadline=1300, limit=96, investigation=True, start_floor=1) if bounded else None,
+        budget=BudgetLedger("stage", deadline=1300, limit=96, start_floor=1) if bounded else None,
+        review_system_instructions="Assignment" if bounded else None,
     )
     assert reason is None and result
     assert len(prompts) == 2
@@ -689,7 +689,8 @@ async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None
                                       ResultEvent(structured_output=None, continuation=None)])
     output, _, reason = await run_agent(
         backend, tmp_path, "review", phase=DaydreamPhase.REVIEW, output_schema={"type": "object"},
-        budget=BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=40, start_floor=1, investigation=True),
+        budget=BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=40, start_floor=1),
+        review_system_instructions="Assignment",
     )
     assert reason is None
     assert isinstance(output, str) and len(output) == limit and "overflow-tail" not in output

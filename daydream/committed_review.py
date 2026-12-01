@@ -1790,8 +1790,7 @@ class _Schedule:
         self._cross_plan: Any = None
         self._challenge_search_max: float = 0.15
         self._work_routes: dict[str, str] = {}
-        self.ledger = BudgetLedger("committed", deadline=deadline, limit=tool_calls, investigation=True,
-                                   start_floor=1)
+        self.ledger = BudgetLedger("committed", deadline=deadline, limit=tool_calls, start_floor=1)
         window = deadline - started
         investigation_calls = tool_calls // 2
         self.batches = [tuple(part["target_id"] for part in batch) for batch in review.inputs.assignment_batches]
@@ -1802,13 +1801,12 @@ class _Schedule:
             investigation_calls - cross_calls >= _MIN_WORK_CALLS * len(self.batches))
         cross_deadline = started + window / 2
         local_deadline = started + window * (3 / 8 if self.decompose else 1 / 2)
-        # Each phase ledger records the calls withheld from it for later required work.
+        # Each phase ledger's tighter limit and deadline withhold calls and time for later required work.
         cross_floor = cross_calls if self.decompose else 0
         self.investigation = self.ledger.carve("committed:investigation", limit=investigation_calls,
-                                               deadline=cross_deadline, reserved=tool_calls - investigation_calls)
+                                               deadline=cross_deadline)
         self.local = self.investigation.carve(
-            "committed:local", limit=investigation_calls - cross_floor, deadline=local_deadline,
-            reserved=self.investigation.reserved + cross_floor)
+            "committed:local", limit=investigation_calls - cross_floor, deadline=local_deadline)
         challenge = {"challenge_tool_calls": tool_calls - investigation_calls,
                      "challenge_s": round(deadline - cross_deadline, 3), "finalization_s": _FINALIZATION_S}
         self.cross_reserves = challenge
@@ -2135,7 +2133,7 @@ class _Schedule:
             remaining_parent = _remaining(parent)
             base_cap = remaining_parent if allocation is None else allocation
             effective_allocation = min(base_cap, max(_MIN_WORK_CALLS, FAST_CHALLENGE_CALL_CAP))
-        budget = parent.carve(f"committed:{kind}", limit=effective_allocation, reserved=parent.reserved)
+        budget = parent.carve(f"committed:{kind}", limit=effective_allocation)
         if self._prefetch_hints is not None or self._challenge_triage is not None:
             self._work_routes[work_id] = route_key
         repo = review.inputs.work.repo
