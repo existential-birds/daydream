@@ -114,16 +114,16 @@ class _FinalizationOutcomes:
 
     capture: str = "not requested"
     upload: str = "not requested"
-    archive: str = "not requested"
+    bundle: str = "not requested"
     publication: str = "not attempted"
 
     @property
     def successful(self) -> bool:
-        return "failed" not in (self.capture, self.upload, self.archive, self.publication)
+        return "failed" not in (self.capture, self.upload, self.bundle, self.publication)
 
     def report(self, progress: Callable[[str], None]) -> None:
         for name, status in (("Local JSONL capture", self.capture), ("Configured upload", self.upload),
-                             ("Archive/evaluation", self.archive), ("Public publication", self.publication)):
+                             ("Run bundle/evaluation", self.bundle), ("Public publication", self.publication)):
             progress(f"{name}: {status}")
 
 
@@ -356,8 +356,9 @@ def _finalize_run_artifacts(
         outcomes.capture = "not attempted"
         if config.trajectory_hub_repo:
             outcomes.upload = "not attempted"
-    if config.archive or config.dump_artifacts:
-        outcomes.archive = "not attempted"
+    bundled = config.archive or bool(config.dump_artifacts)
+    if bundled:
+        outcomes.bundle = "not attempted"
     progress("Freezing run evidence")
     # The record and its upload follow every step that can still fail the run, so its outcome is final.
     if selected is None:
@@ -396,8 +397,8 @@ def _finalize_run_artifacts(
     )
     try:
         try:
-            if config.archive or config.dump_artifacts:
-                outcomes.archive = "failed"
+            if bundled:
+                outcomes.bundle = "failed"
             finalize_archive_run(
                 run=ArchiveRunSnapshot(recorder_provenance, identity, selected), artifacts=snapshot,
                 artifact_provenance=run_artifacts.session.provenance, config=config,
@@ -409,12 +410,12 @@ def _finalize_run_artifacts(
         except ArchiveFinalizationError as exc:
             # Exception text can include credentials, repository content, or private
             # runtime paths. Collection diagnostics report only the error category.
-            print_error(console, "Data Collection", f"Archive/evaluation failed ({type(exc).__name__}).")
+            print_error(console, "Data Collection", f"Run bundle/evaluation failed ({type(exc).__name__}).")
             if dump_path is not None and dump_path.is_dir() and not any(dump_path.iterdir()):
                 dump_path.rmdir()
         else:
-            if config.archive or config.dump_artifacts:
-                outcomes.archive = "retained"
+            if bundled:
+                outcomes.bundle = "retained"
         disposition = ArtifactDisposition.COMPLETE if successful else ArtifactDisposition.PARTIAL_EVIDENCE
         progress("Publishing run outputs")
         outcomes.publication = "failed"

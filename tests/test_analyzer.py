@@ -11,7 +11,10 @@ from typing import Any, Literal
 import pytest
 
 from daydream import _tree_sitter_safety as safety
-from daydream.artifact_visibility import ArtifactEvidenceProvenance, ArtifactVisibilityError
+from daydream.archive import finalize_archive_run
+from daydream.archive.manifest import archive_recorder_provenance_from_snapshot
+from daydream.artifact_visibility import ArtifactEvidenceProvenance, ArtifactTreeSnapshot, ArtifactVisibilityError
+from daydream.artifacts.filesystem import manifest_tree
 from daydream.artifacts.ownership import CodeWorkspace
 from daydream.backends import MetricsEvent, ResultEvent, TextEvent
 from daydream.deep.records import RECORD_SOURCE_UIDS_KEY
@@ -26,10 +29,13 @@ from daydream.eval.analyzer import (
     analyze_shipped_duplication,
 )
 from daydream.git_ops import search_files
+from daydream.run_snapshot import ArchiveRunSnapshot, ManifestRunIdentity, RunPhaseCapabilities
 from daydream.trajectory import (
     DOCUMENT_SUFFIX,
     RUN_DOCUMENT_NAME,
     DaydreamPhase,
+    DaydreamRunFlow,
+    EvidenceRecorder,
     RunWriteSnapshot,
     summarize_run,
 )
@@ -46,6 +52,35 @@ def _snapshot(store: Path, root: dict[str, Any], *forks: dict[str, Any], cutoff_
                  for index, payload in enumerate((root, *forks))]
     return RunWriteSnapshot(status=status, cutoff_at=cutoff_at, root_trajectory_id=root["trajectory_id"],
                             documents=tuple(documents))
+
+
+def _finalize_strict_archive(recorder: EvidenceRecorder, snapshot: RunWriteSnapshot, config: Any, target: Path,
+) -> None:
+    """Run strict finalization; the re-attested target tree must exclude the archive directory."""
+    session_id = recorder.session_id
+    finalize_archive_run(run=ArchiveRunSnapshot(recorder_provenance=archive_recorder_provenance_from_snapshot(
+                write_snapshot=snapshot, run_flow=recorder.run_flow,
+            ),
+            identity=ManifestRunIdentity(backend="claude", review_backend=None, review_model=None,
+                fix_backend="claude" if recorder.run_flow is DaydreamRunFlow.NORMAL else None,
+                test_backend="claude" if recorder.run_flow is DaydreamRunFlow.NORMAL else None,
+                review_only=False, profile=None,
+                phases=RunPhaseCapabilities(merge=recorder.run_flow is DaydreamRunFlow.NORMAL,
+                    fix=recorder.run_flow is DaydreamRunFlow.NORMAL, test=recorder.run_flow is DaydreamRunFlow.NORMAL,
+                    push=False, remote_ci=False,
+                ),
+            ), trajectories=snapshot,
+        ),
+        artifacts=ArtifactTreeSnapshot(
+            session_id=session_id, workspace_key="workspace", root=target, manifest=manifest_tree(target),
+            destinations=(),
+        ),
+        artifact_provenance=ArtifactEvidenceProvenance(
+            workspace_key="workspace", session_id=session_id, public_source=target,
+            # Live-root-relative routes retain their paths inside the frozen copy.
+            live_root=target,
+        ), config=config, work=None,
+    )
 
 
 def test_evaluation_uses_frozen_bytes_status_and_cutoff(tmp_path: Path) -> None:
@@ -72,7 +107,6 @@ def test_evaluation_uses_frozen_bytes_status_and_cutoff(tmp_path: Path) -> None:
 
 def test_training_signals_preserve_independent_fork_outcomes_in_archive(tmp_path: Path, archive_dir: Path) -> None:
     from daydream.run_config import RunConfig
-    from tests.test_archive_integration import _finalize_strict_archive
 
     call = {"tool_call_id": "call-1", "function_name": "Read", "arguments": {}}
     step = {"step_id": 1, "tool_calls": [call]}
@@ -146,7 +180,6 @@ async def test_analyze_costs_assigns_nested_forks_their_own_metrics(tmp_path: Pa
     """
     from daydream.backends import DiagnosticEvent, ToolResultEvent, ToolStartEvent
     from daydream.run_config import RunConfig
-    from tests.test_archive_integration import _finalize_strict_archive
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()

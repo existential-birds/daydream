@@ -251,13 +251,6 @@ async def _run_private(config: RunConfig, tmp_path: Path) -> int:
     """Drive the real ``runner.run`` against a per-test private artifact root."""
     return await runner.run(config, private_roots=private_root_locations(base=tmp_path / "private"))
 
-def _assert_one_published_run(repo: Path, archive_dir: Path) -> tuple[Path, Path]:
-    public_runs = list((repo / ".daydream" / "runs").iterdir())
-    archived_runs = list((archive_dir / "runs").iterdir())
-    assert len(public_runs) == len(archived_runs) == 1
-    return public_runs[0], archived_runs[0]
-
-
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.parametrize("failure_mode", [
     "none", "source-replaced", "source-missing-worktree", "git-redirect-capture-worktree",
@@ -268,10 +261,11 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
 ) -> None:
     """Finalization publishes frozen evidence after the model; lost or redirected sources are never touched.
 
-    ``none`` is the only runner proof that the public run, archive, external trajectory, and
-    dump are byte-equal to the frozen trajectory, and that the selected local trace stays only
-    in the private run directory; the other rows prove a replacement checkout or foreign Git
-    metadata at the original path is left byte-identical.
+    ``none`` is the only runner proof that the public run, external trajectory, and dump are
+    byte-equal to the frozen trajectory, that a dump replaces the local archive even with
+    ``archive=True``, and that the selected local trace stays only in the private run directory;
+    the other rows archive and prove a replacement checkout or foreign Git metadata at the
+    original path is left byte-identical.
     """
     from daydream.eval.analyzer import analyze_session
     from tests.test_artifact_visibility import _Entry, _manifest, _walk_entry
@@ -293,20 +287,21 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
         assert evaluation_release.wait(timeout=10), "test did not release evaluation"
         return analyze_session(*args, **kwargs)
 
+    dump = tmp_path / "dump"
     if failure_mode == "none":
         monkeypatch.setattr("daydream.eval.analyzer.analyze_session", pause_evaluation)
+        dump.mkdir()
+        (dump / "prior.txt").write_text("prior dump")
     store_path = tmp_path / "records"
     external_trajectory = tmp_path / "external trajectory.json"
     external_trajectory.write_text("operator baseline\n", encoding="utf-8")
-    dump = tmp_path / "dump"
-    dump.mkdir()
-    (dump / "prior.txt").write_text("prior dump")
     (repo / ".review-output.md").write_text("prior review")
     (repo / "support.env").write_text("copied for the flow's own steps\n")
     config = RunConfig(
         target=str(repo), base="main", flow_name="artifact-probe", trajectory_path=external_trajectory,
         extra_copy=[Path("support.env")],
-        run_eval=True, dump_artifacts=str(dump), archive=True, non_interactive=True,
+        run_eval=True, dump_artifacts=str(dump) if failure_mode == "none" else None, archive=True,
+        non_interactive=True,
         dataset_capture=source_loss or git_redirect,
         dataset_store_path=store_path,
         force_worktree=force_worktree,
@@ -388,7 +383,6 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
                     assert "Finalization complete" not in active_progress
                     assert result == []
                     assert not (repo / ".daydream").exists()
-                    assert not list((archive_dir / "runs").glob("[!.]*"))
                     live_trajectories = list(
                         (tmp_path / "private" / "runtime").glob("*/runs/*/live/.daydream/runs/*/evidence.otlp.jsonl")
                     )
@@ -417,7 +411,7 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
         assert retained_foreign == foreign_entries
         assert not list((archive_dir / "runs").glob("[!.]*"))
         assert "Finalization complete" not in progress
-        assert "Local JSONL capture: retained" in progress and "Archive/evaluation: failed" in progress
+        assert "Local JSONL capture: retained" in progress and "Run bundle/evaluation: failed" in progress
         assert "Public publication: installed" in progress
         assert str(foreign_repo) not in progress and foreign_head not in progress
         assert (repo / ".review-output.md").read_text() == "Completed review\n"
@@ -450,7 +444,7 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
             assert evaluation["quality"]["unavailable"] is True
             assert evaluation["quality"]["erosion"] is evaluation["quality"]["verbosity"] is None
             assert json.loads((archived[0] / "manifest.json").read_text())["git"]["head_sha"] == original_head
-            assert "Archive/evaluation: retained" in progress
+            assert "Run bundle/evaluation: retained" in progress
             assert "artifact source is unavailable" in captured.out.lower()
         else:
             assert (repo / "replacement.txt").read_bytes() == b"replacement checkout\x00\xff"
@@ -458,7 +452,6 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
         assert "Public publication: failed" in progress or "Public publication: not attempted" in progress
         assert "Run evidence could not be persisted" not in captured.out
         assert external_trajectory.read_bytes().decode() == documents[0]["otlp_jsonl"]
-        assert (dump / "prior.txt").read_text() == "prior dump"
         # The session transaction stays for recovery; only an in-place run parked the tree and journalled it.
         retained = (tmp_path / "private" / "runtime").glob("*/transactions/*/source-identity.json")
         assert [path.parent.joinpath("journal.json").is_file() for path in retained] == [not force_worktree]
@@ -466,7 +459,7 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
     assert re.search(r"Finalization complete after \d+\.\ds", progress)
     assert result == [0] and "Data Collection" not in captured.out
     assert (repo / ".review-output.md").read_text() == "Completed review\n"
-    public_run, archived_run = _assert_one_published_run(repo, archive_dir)
+    public_run, = (repo / ".daydream" / "runs").iterdir()
     local_trace, = (tmp_path / "private" / "runtime").glob(f"*/runs/{public_run.name}/otel-trace.jsonl")
     assert list(tmp_path.rglob("otel-trace.jsonl")) == [local_trace]
     assert local_trace.stat().st_mode & 0o777 == 0o600
@@ -477,19 +470,21 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
     (agent,), (attempt,) = kind_of(spans, "agent"), kind_of(spans, "attempt")
     assert "PROBE" in attributes(agent)["traceloop.entity.input"]
     assert json.loads(attributes(attempt)["traceloop.entity.output"]) == "controlled output"
-    archived_bytes = (archived_run / RUN_DOCUMENT_NAME).read_bytes()
-    assert archived_bytes == frozen_trajectory
-    evaluation = json.loads((archived_run / "evaluation.json").read_text())
+    dumped_bytes = (dump / RUN_DOCUMENT_NAME).read_bytes()
+    assert dumped_bytes == frozen_trajectory
+    evaluation = json.loads((dump / "evaluation.json").read_text())
     assert evaluation["quality"]["scoped_files"] == 1
     assert list(evaluation["quality"]["per_file"]) == ["app.py"]
-    assert "Finalization: Publishing run archive." in progress
+    assert "Run bundle/evaluation: retained" in progress
+    assert "Publishing run archive" not in progress
     assert "Finalization: Publishing run outputs." in progress
-    assert (public_run / RUN_DOCUMENT_NAME).read_bytes() == archived_bytes
-    assert external_trajectory.read_bytes() == archived_bytes
-    assert (dump / RUN_DOCUMENT_NAME).read_bytes() == archived_bytes
-    manifest = json.loads((archived_run / "manifest.json").read_text())
+    assert (public_run / RUN_DOCUMENT_NAME).read_bytes() == dumped_bytes
+    assert external_trajectory.read_bytes() == dumped_bytes
+    assert (dump / "prior.txt").read_text() == "prior dump"
+    assert not (archive_dir / "runs").exists() and not (archive_dir / "index.db").exists()
+    manifest = json.loads((dump / "manifest.json").read_text())
     assert manifest["session_id"] == public_run.name
-    assert manifest["archive_status"] == "complete"
+    assert manifest["archive_status"] == "complete" and manifest["archive_path"] == ""
 
 # --- Stage 4.1b dispatch tests ---------------------------------------------
 
@@ -547,7 +542,7 @@ async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
     public_runs = list((repo / ".daydream" / "runs").iterdir())
     assert len(public_runs) == 1
     assert read_trajectory((public_runs[0] / RUN_DOCUMENT_NAME))["extra"]["partial"] is True
-    _, archived_run = _assert_one_published_run(repo, archive_dir)
+    archived_run, = (archive_dir / "runs").iterdir()
     assert json.loads((archived_run / "manifest.json").read_text())["archive_status"] == "partial"
 
     # A review cancelled on the ordinary route seals what it admitted before the cancellation escapes:

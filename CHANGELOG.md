@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (0.y.z):** `--dump-artifacts DIR` now replaces the local archive as the run bundle's only destination:
+  the bundle is assembled for and merged into DIR, with no `~/.daydream/archive/` entry or `index.db` row, and the
+  dump manifest's `archive_path` is `""`. `--no-archive` alongside a dump is redundant, and a failed dump assembly
+  now leaves DIR untouched and is reported like any other bundle failure instead of failing the run (a stage that
+  cannot be emptied still fails it). The finalization receipt `Archive/evaluation` is renamed `Run bundle/evaluation`.
+  Callers that want both outputs must archive in a separate run; benchmark harnesses can drop their
+  `DAYDREAM_ARCHIVE_DIR` redirection
+  ([#1988](https://github.com/existential-birds/daydream/issues/1988)).
+
 - `BudgetLedger` holds only budget state: the write-only `reserved` field and the `investigation` mode flag are removed,
   along with `carve(reserved=...)`. `run_agent` now treats a call with `review_system_instructions` as a committed-review
   dispatch (absolute deadline required, dispatch-time allocation snapshots, staged output, 128 KiB per-turn text cap),
@@ -39,6 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   New request evidence no longer records the `finalization` control or Pi's `no_tools` control; nothing reads them
   back, so archived evidence that carries them still loads
   ([#1993](https://github.com/existential-birds/daydream/issues/1993)).
+
+### Fixed
+
+- `--base` help now names the actual default (the target PR's base with `--comment`, or with `--findings-out` unless
+  `--diagram-only`; else the base of `--branch`'s open PR, if any; otherwise `origin/HEAD`, else `main`, else
+  `master`), and `--test-command` help says the command is split with shell-style quoting and run without a shell
+  from the repository root ([#1989](https://github.com/existential-birds/daydream/issues/1989)).
 
 ## [0.39.1] - 2026-11-30
 

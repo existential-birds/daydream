@@ -52,7 +52,8 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
     parser.add_argument(
         "--no-archive",
         action="store_true",
-        help="Disable automatic archival to ~/.daydream/archive/" if full_help else argparse.SUPPRESS,
+        help="Disable automatic archival to ~/.daydream/archive/ (--dump-artifacts already skips it)"
+        if full_help else argparse.SUPPRESS,
     )
     parser.add_argument(
         "--capture-data", action="store_true", dest="dataset_capture",
@@ -81,7 +82,8 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
         "--dump-artifacts",
         metavar="DIR",
         help="Merge the finalized run bundle (evidence documents, review output, deep artifacts, diffs, "
-             "findings, manifest, evaluation) into DIR for CI upload. Preserves unrelated destination "
+             "findings, manifest, evaluation) into DIR for CI upload instead of the local archive "
+             "(no ~/.daydream/archive entry or index row). Preserves unrelated destination "
              "files. Always copies exact assembled bytes, including credentials and binary files, "
              "without scanning or sanitizing. "
              "Works on every flow."

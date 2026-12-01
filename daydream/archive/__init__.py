@@ -1,8 +1,9 @@
 """Publish frozen run artifacts, a manifest, and a cross-project SQLite index.
 
-``finalize_archive_run`` assembles a complete attested bundle transactionally
-under ``get_archive_dir()/runs/{session_id}``; failure raises
-``ArchiveFinalizationError`` and removes this attempt's archive outputs.
+``finalize_archive_run`` assembles a complete attested bundle for exactly one
+destination: the private ``--dump-artifacts`` stage when a dump is requested,
+otherwise transactionally under ``get_archive_dir()/runs/{session_id}``.
+Failure raises ``ArchiveFinalizationError`` and removes this attempt's outputs.
 """
 
 from daydream.archive.errors import (

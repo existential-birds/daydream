@@ -89,7 +89,7 @@ async def _run_real_phases_deep(
     multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch, archive_dir: Path, no_ci_remote: NoCIRemote, *,
     remote_name: str = "origin.git", pr_repo: str | None = None,
     fix_edit_line: str = "# daydream recommended change\n",
-    untracked_fix: str | None = None, dataset_store: Path | None = None, dump_path: Path | None = None,
+    untracked_fix: str | None = None, dataset_store: Path | None = None,
 ) -> tuple[Path, int]:
     """Run real internal phases against a bare remote; return ``(remote, exit_code)``.
 
@@ -107,7 +107,6 @@ async def _run_real_phases_deep(
             multi_stack_target, backend="pi", review_backend="codex",
             pr_number=no_ci_remote.pr_number, pr_repo=pr_repo or no_ci_remote.base_repository,
             dataset_capture=dataset_store is not None, dataset_store_path=dataset_store,
-            dump_artifacts=None if dump_path is None else str(dump_path),
         )
     )
     # Review context stays on the reviewer's own instances: no turn that may edit the checkout runs on one.
@@ -118,16 +117,15 @@ async def _run_real_phases_deep(
 
 async def test_default_deep_run_populates_eval_captures_patch_and_current_merge_phase_state(
     multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch, archive_dir: Path, no_ci_remote: NoCIRemote,
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Archive and push tracked/generated fixes while leaving pre-existing notes untracked."""
     head_before = git_ops.head_sha(multi_stack_target)
     base_before = git_ops.resolve_diff_merge_base(multi_stack_target, "main", head_before)
     original_diff = git_ops.diff(multi_stack_target, "main")
     store = LocalRecordStore(archive_dir.parent / "records")
-    dump_dir = tmp_path / "uploaded-artifacts"
     remote, exit_code = await _run_real_phases_deep(
-        multi_stack_target, monkeypatch, archive_dir, no_ci_remote, dataset_store=store.root, dump_path=dump_dir)
+        multi_stack_target, monkeypatch, archive_dir, no_ci_remote, dataset_store=store.root)
     assert exit_code == 0
     join = capsys.readouterr().out.split("Verdict Join", 1)[1].split("Total", 1)[0]
     assert "Matched" in join
@@ -187,11 +185,8 @@ async def test_default_deep_run_populates_eval_captures_patch_and_current_merge_
     assert recommended_text != diff_text
     assert "# daydream recommended change" in recommended_text
     assert "# daydream recommended change" not in diff_text
-    # The sealed result and its summary live beside the other deep artifacts, so the archive and the dump retain them.
-    for filename in ("manifest.json", RUN_DOCUMENT_NAME, "diff.patch", "evaluation.json", "deep/committed-review.json",
-                     "deep/review-summary.json"):
-        assert (dump_dir / filename).is_file()
-        assert (dump_dir / filename).read_bytes() == (run_dir / filename).read_bytes()
+    # The sealed result and its summary live beside the other deep artifacts, so the run bundle retains them.
+    assert (run_dir / "deep/review-summary.json").is_file()
     assert json.loads((run_dir / "deep/committed-review.json").read_text())["run_id"] == manifest["session_id"]
     captured = read_records(store).runs[0]
     # The record lists each phase a review and fix can run, with what it resolved to; no retired phase is listed.
