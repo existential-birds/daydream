@@ -331,7 +331,7 @@ async def test_host_admitted_starts_stay_charged_unless_a_retry_refunds_them(
     assert residual == [2, 2, 1]  # the retry regained the failed attempt's call
     assert [binding.calls for binding in bindings] == [2, 1, 0]
     assert backend.cancel_calls == 0
-    assert (scope.observed, scope.charged, scope.refunded) == (3, 2, 1)
+    assert scope.charged == 2
     trajectory = read_trajectory(recorder.path)
     calls = [call for step in trajectory["steps"] for call in step.get("tool_calls") or []]
     assert [call["tool_call_id"] for call in calls] == ["read-1"]
@@ -381,13 +381,13 @@ async def test_ledger_failures_end_the_attempt_as_budget_stops(
 async def test_protected_submission_denials_do_not_trip_the_stream_ceiling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool,
 ) -> None:
-    """Denied protected-slot starts are observed once without aborting the submission attempt.
+    """Denied protected-slot starts are counted once without aborting the submission attempt.
 
     The native compaction journey proves the stream ceiling end to end; this owns the
-    cases it cannot force: a denied start lost from the stream is observed exactly once,
+    cases it cannot force: a denied start lost from the stream is counted exactly once,
     and a retryable failure after denials still reaches the protected start. A retry
-    after denials previously stopped at the budget's observed-start gate although the
-    protected submission start was still unused.
+    after denials previously stopped at a budget gate that counted denied starts although
+    the protected submission start was still unused.
     """
     ledger = BudgetLedger("review", deadline=anyio.current_time() + 60, limit=3, start_floor=1)
     binding = HostToolBinding(budget=ledger, accept=lambda payload: payload, protected_submission=True)
@@ -423,8 +423,9 @@ async def test_protected_submission_denials_do_not_trip_the_stream_ceiling(
             host_tools=binding,
         )
     assert (output, reason) == ("done", None) and binding.accepted and len(attempts) == 1 + retry
-    assert (binding.calls, binding.denied_starts, ledger.observed) == (5, 2, 5)
-    assert (ledger.charged, ledger.refunded) == ((1, 2) if retry else (3, 0))
+    # Denied starts are never charged and never shrink the allocation; a retry refunds its failed attempt.
+    assert (binding.calls, binding.denied_starts) == (5, 2)
+    assert (ledger.charged, ledger.remaining_tool_calls) == ((1, 2) if retry else (3, 0))
 
 
 async def test_a_deadline_that_cuts_the_ladder_during_backoff_keeps_the_failure_on_its_stop(
@@ -448,7 +449,7 @@ async def test_a_deadline_that_cuts_the_ladder_during_backoff_keeps_the_failure_
     assert reason == StopRecord(WALL, "fix", bound="fix", limit=400.0, spent=400.0, attempts=1,
                                 error=_RETRYABLE_FACTS)
     assert backend.call_count == 1                  # the retry never got to dispatch
-    assert (ledger.charged, ledger.refunded) == (1, 0)
+    assert ledger.charged == 1
     assert _budget_stop(recorder)[1] == reason.to_dict()  # local evidence writes the same record once
 
 

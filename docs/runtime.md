@@ -489,7 +489,7 @@ investigation unfinished. `evidence_incomplete` marks only unfinished work with 
 behind it. The terminal result's `cause` is the first of those stops and run-wide failures in
 execution order, `null` when the pipeline completed or no stop is behind its failure; its
 code is always one of `reason_codes`, which remains the sorted projection. Result versions
-14 to 17 carry stops; earlier versions are refused, not converted.
+18 to 21 carry stops; earlier versions are refused, not converted.
 
 The reviewer's assignments come from one canonical change: the full diff and its hunk
 index are captured once with their identities, revalidated before every admission,
@@ -557,7 +557,7 @@ audit-workspace population policy. Fixing-flow migration is outside this contrac
 fixing reviews the checkout as is, including its tracked working-tree edits. When such
 edits exist the run says so before it reviews, and its coverage and committed result
 mark `analyzed_revision` with `tracked_worktree_edits: true`, with terminal/coverage
-version 3 and committed result schema 13; a clean checkout keeps version 1, schema 10
+version 3 and committed result schema 21; a clean checkout keeps version 1, schema 18
 and no marker. Before taking the diff the host freezes the tracked working tree and
 index as a dangling `git stash create` commit, leaving files, refs and the stash list
 untouched, then diffs the pinned merge base against that snapshot: one block per path
@@ -666,13 +666,13 @@ recorded gitlink commit. Nested dirty files are not captured. This materializati
 is not an OS sandbox. Native configuration/trust/authentication
 still resolve in the original project, while native cwd/read/search use the capture.
 
-Local program results use schema 12 and terminal/coverage version 2; committed
-results 10, immutable results 11 and their committed terminal version 1, and results 13
+Local program results use schema 20 and terminal/coverage version 2; committed
+results 18, immutable results 19 and their committed terminal version 1, and results 21
 with terminal version 3 for a fixing run over tracked uncommitted edits, stay distinct.
-Only schema 13 carries `tracked_worktree_edits`, and it always does.
+Only schema 21 carries `tracked_worktree_edits`, and it always does.
 Results 1–3 predate bounded navigation and sharded per-target coverage, 4–6 predate
-work records and 7–9 predate claim severity; they are rejected with a restart instruction
-rather than converted.
+work records, 7–9 predate claim severity, 10–13 predate stop records and 14–17 carry
+execution start counts; they are rejected with a restart instruction rather than converted.
 Mismatched versions/identities and local-to-PR relabeling are explicitly rejected.
 Every review starts fresh: nothing restores a stopped
 review, because retained evidence cannot restore assignment authority. Replace
@@ -890,10 +890,9 @@ Without host tools,
 `run_agent` charges each observed tool start; a `HostToolBinding` charges the same
 ledger when it admits a native start (Pi's `/admit`, Claude's PreToolUse hook) before
 the start runs, and its deadline reads the ledger.
-Starts refused for the protected submission slot or over the limit are observed,
-never charged. A final submission rejected on that slot is charged and then refunded
-([protected submission](#pi-host-tool-lifetime-and-limits)), so a committed execution
-entry's `observed_starts` can exceed its `allocation` while its `overshoot` stays 0.
+Starts refused for the protected submission slot or over the limit are denied, never
+charged, and never shrink later allocations. A final submission rejected on that slot is
+charged and then refunded ([protected submission](#pi-host-tool-lifetime-and-limits)).
 
 Renewal rule: compaction or summarization never renews a budget. When a retryable
 provider failure leads to a retry, the failed attempt's tool calls are refunded when
@@ -1027,9 +1026,8 @@ once: a submission that matches no admitted call, or a host tool's call, rejecte
 no call is left keeps the fatal outcome. Past 32 denied starts the binding fails closed
 with `capacity_exhausted`, and the assignment deadline applies throughout; a binding
 without a protected start keeps the fatal outcome for a rejection on its last start.
-`capacity()` reports both counts; the ledger observes denied starts without charging them. Pi and Claude deny prospectively at admission,
-so a denied start is still observed and reported as [overshoot](observability.md#committed-review-evidence)
-that never reduces later reserves. Codex and Antigravity deny their host calls the same way,
+`capacity()` reports both counts. Pi and Claude deny prospectively at admission,
+so a denied start never reduces later reserves. Codex and Antigravity deny their host calls the same way,
 but the tools they run themselves have already run when they are observed
 ([Codex host tools](#codex-host-tools), [Antigravity host tools](#antigravity-host-tools)). Osprey serves no host tools and only observes starts.
 
@@ -1091,7 +1089,7 @@ under the same platform bound as Codex's; the first message reaches the CLI on s
   validation) is admitted when its tool result arrives, so it is charged once like any start.
 - Terminal rule: the CLI runs a generation's first tool before later blocks arrive, so
   Claude cannot require a sole terminal call. Acceptance closes authority at once; later
-  starts are denied without charge or failure and observed once as overshoot, and a
+  starts are denied without charge or failure, and a
   sibling call admitted before acceptance is refused without failing the assignment.
 - Settlement: a successful result after acceptance settles; a native error keeps the
   admission and usage and is not retried. A successful result with nothing accepted and
@@ -1163,8 +1161,8 @@ refused before any process or server starts, and the disposable read-only checko
   tool allowance before and after acceptance, and the first one past the allowance stops
   the invocation. With a protected submission the last start is reserved, so
   Codex-owned starts that would take it are not charged: they run, are recorded as
-  denied starts and overshoot, and stop the invocation only at the shared denial bound.
-  Host calls refused after acceptance are observed, never charged, and are bounded only
+  denied starts, and stop the invocation only at the shared denial bound.
+  Host calls refused after acceptance are never charged, and are bounded only
   by the deadline. Other Codex item types are not counted.
 - Terminal rule: acceptance closes authority at once; a later host call is refused
   without charge or failure. Codex may still generate output and run its own tools before

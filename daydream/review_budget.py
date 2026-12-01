@@ -209,8 +209,8 @@ class BudgetLedger:
 
     ``deadline`` is absolute on ``clock.monotonic()``. A relative ``wall_s`` is anchored
     once, when ``run_agent`` starts after admission, and is never re-based. ``charged``
-    counts authorized tool starts against ``limit``; ``observed`` also counts refused
-    and over-limit starts. A retry after a retryable provider failure refunds that
+    counts authorized tool starts against ``limit``; refused and over-limit starts are
+    never charged. A retry after a retryable provider failure refunds that
     attempt's charges; elapsed time and compaction never renew anything. A carved child
     charges and refunds its ancestors too, so parallel siblings never share a count, and
     remembers which ledger set its deadline, so a stop names the limit that applied.
@@ -224,8 +224,6 @@ class BudgetLedger:
     start_floor: int = 0
     parent: BudgetLedger | None = field(default=None, repr=False)
     charged: int = 0
-    observed: int = 0
-    refunded: int = 0
     started: float | None = None
     attempts: int = field(default=0, init=False)
     stopped: StopRecord | None = field(default=None, init=False)
@@ -294,17 +292,12 @@ class BudgetLedger:
         return self.deadline is not None and clock.monotonic() >= self.deadline
 
     def charge(self) -> bool:
-        """Observe one tool start and charge it, unless the allocation is spent."""
+        """Charge one tool start, unless the allocation is spent."""
         exhausted = self.remaining_tool_calls == 0
-        for ledger in self._chain():
-            ledger.observed += 1
-            ledger.charged += not exhausted
+        if not exhausted:
+            for ledger in self._chain():
+                ledger.charged += 1
         return not exhausted
-
-    def deny(self) -> None:
-        """Observe one start refused without charge."""
-        for ledger in self._chain():
-            ledger.observed += 1
 
     def dispatch(self) -> int:
         """Count one dispatched attempt; the returned count is its refund point."""
@@ -316,7 +309,6 @@ class BudgetLedger:
         amount = max(0, self.charged - since)
         for ledger in self._chain():
             ledger.charged -= amount
-            ledger.refunded += amount
 
     def stop(self, code: ReasonCode, *, error: BaseException | None = None,
              progress: BackendLifecycleSnapshot | None = None) -> StopRecord:

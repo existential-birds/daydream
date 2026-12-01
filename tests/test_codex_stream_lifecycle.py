@@ -243,20 +243,20 @@ async def test_codex_process_outcomes_require_completion_and_zero_exit(
                 ("127.0.0.1", urlsplit(observation["host"]["overrides"]["mcp_servers.daydream.url"]).port))
         outcomes[name] = (bound.accepted_result, bound.native_settled, bound.cleanup_complete, bound.closed, stop,
                           [event.structured_output for event in events if isinstance(event, ResultEvent)],
-                          (bound.budget.charged, bound.budget.observed))
+                          bound.budget.charged)
     accepted = {"final": {"ok": True}}
     assert outcomes == {
         # The accepted submission is the settled result.
-        "settled": (accepted, True, True, True, None, [accepted], (1, 1)),
+        "settled": (accepted, True, True, True, None, [accepted], 1),
         # The failed exit keeps its accepted submission unsettled.
-        "failed exit": (accepted, False, True, True, "PROCESS_EXIT", [], (1, 1)),
+        "failed exit": (accepted, False, True, True, "PROCESS_EXIT", [], 1),
         # A callback after the attempt was revoked changes nothing, so the completed turn submitted
         # nothing: a retryable truncation, and the binding may open another attempt.
-        "revoked": (None, False, True, False, "STREAM_TRUNCATION", [None], (0, 0)),
+        "revoked": (None, False, True, False, "STREAM_TRUNCATION", [None], 0),
         # Codex-owned starts after acceptance stay charged; one past the allowance stops the invocation.
-        "overrun": ({"final": {"ok": True, "shells": 2}}, False, True, True, "capacity_exhausted", [], (2, 3)),
+        "overrun": ({"final": {"ok": True, "shells": 2}}, False, True, True, "capacity_exhausted", [], 2),
         # Nothing was submitted or charged, and the endpoint's cleanup did not wait for the check.
-        "ended during a check": (None, False, True, False, None, [], (0, 0)),
+        "ended during a check": (None, False, True, False, None, [], 0),
     }
     checked.set()
     native_failure = {"type": "item.completed", "item": {

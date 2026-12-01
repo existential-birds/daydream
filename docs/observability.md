@@ -192,8 +192,7 @@ concurrent local work uses forked sibling trajectories. Challenge work records u
 `challenge` phase (earlier releases recorded it under `verify`) and all other work under `review`;
 `verify` belongs to the fix flow's verification. Claim UID/revision, verdict
 `work_id` and captured source identify challenge evidence. Execution entries carry
-`work_id`, `allocation`, `observed_starts` (every observed start) and `overshoot`
-(observed starts that were neither charged nor refunded); superseded attempts remain
+`work_id` and `allocation`, the dispatch's tool-call allocation; superseded attempts remain
 evidence. `settings.native_contexts` holds opaque native
 configuration identities and phase associations; actual generation settings remain
 separate trajectory observations. Credentials stay private and refreshable.

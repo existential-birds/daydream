@@ -296,10 +296,10 @@ async def test_binding_charges_one_ledger_that_only_a_refund_renews() -> None:
         with pytest.raises(HostToolCallBudgetExceeded, match="allocation exhausted") as repeated:
             binding.submit("corrected", _RESULT)
         assert repeated.value is exhausted.value
-    assert binding.calls == ledger.observed == parent.observed == 3 and ledger.charged == 2
+    assert binding.calls == 3 and (ledger.charged, parent.charged) == (2, 2)
     assert installed == [] and binding.cleanup_complete
     ledger.refund(snapshot)
-    assert (ledger.charged, ledger.refunded, parent.charged, parent.remaining_tool_calls) == (0, 2, 0, 5)
+    assert (ledger.charged, parent.charged, parent.remaining_tool_calls) == (0, 0, 5)
     assert binding.deadline == deadline
 
     # Arguments that cannot be canonical JSON are a correctable rejection, never an admitted start.
@@ -851,7 +851,7 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
         if case == "unprotected":
             assert members[0] == {"id": "member-read", "allowed": True}
             assert members[1]["outcome"] == "fatal" and members[1]["code"] == "capacity_exhausted"
-            assert not binding.authority_open and binding.calls == binding.budget.observed == 97
+            assert not binding.authority_open and binding.calls == 97
             assert binding.budget.charged == 96
             return
         for member in members:
@@ -865,7 +865,7 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
             # Only a final submission's own start is refunded. One refused at its admission is,
             with pytest.raises(HostToolRejected, match="Invalid structured_output arguments"):
                 binding.admit("unkeyable", NATIVE_SUBMIT, float("nan"), terminal=True)
-            assert (binding.remaining_tool_calls, binding.budget.refunded) == (1, 1)
+            assert (binding.remaining_tool_calls, binding.budget.charged) == (1, 95)
             # but while the next one is admitted and pending, a rejection that is not its own stays fatal
             # and refunds nothing: a submission matching no admitted call, or an earlier host tool's call.
             binding.admit("final", NATIVE_SUBMIT, invalid, terminal=True)
@@ -874,7 +874,7 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
                     binding.submit("stray", float("nan"))
                 else:
                     binding.call("read-0", "review_source", {"undeclared": 1})
-            assert (binding.budget.charged, binding.budget.refunded) == (96, 1)
+            assert binding.budget.charged == 96
             return
         if case != "protected":
             # Denied starts and rejected final submissions share the one bound, whichever event passes it.
@@ -908,10 +908,10 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
                 # The reserved start is kept: the charge is refunded and the rejection stays correctable.
                 assert response["outcome"] == "correctable" and response["accepted"] is False
                 assert "choose complete" in response["error"] and binding.authority_open
-                assert (binding.remaining_tool_calls, binding.denied_starts, binding.budget.refunded) == (1, 3, 1)
+                assert (binding.remaining_tool_calls, binding.denied_starts, binding.budget.charged) == (1, 3, 95)
         assert response["accepted"]
-        # The refunded start is observed but neither charged nor overshoot; the two denials are overshoot.
-        assert (binding.budget.observed, binding.budget.charged, binding.remaining_tool_calls) == (99, 96, 0)
+        # Neither the refunded start nor the two denials stays charged: only the accepted submission is.
+        assert (binding.budget.charged, binding.remaining_tool_calls) == (96, 0)
         extra = (await client.post("/admit", json={"id": "extra", "name": "read", "arguments": None})).json()
         # Past the allowance a start is terminal, never another denial; acceptance already crossed.
         assert extra["outcome"] == "indeterminate" and extra["code"] == "capacity_exhausted"

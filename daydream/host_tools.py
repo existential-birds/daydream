@@ -350,7 +350,7 @@ class HostToolBinding:
 
         Pi awaits this admission before it emits the start. A protected binding keeps
         its last start for the terminal submission: any other start that would take it
-        is observed and correctably denied, never charged.
+        is correctably denied, never charged.
         """
         self._check_open()
         if not _valid_call_id(call_id) or not isinstance(name, str) or not name or len(name) > 256:
@@ -367,7 +367,6 @@ class HostToolBinding:
                 and not self.possibly_accepted and not (name == NATIVE_SUBMIT and terminal is True)):
             # The last start belongs to structured_output: refuse this one without
             # charging it or closing authority, so the model can still submit.
-            self.budget.deny()
             self.denied_starts += 1
             self.rejections += 1
             if self.denied_starts > PROTECTED_DENIAL_LIMIT:
@@ -404,18 +403,13 @@ class HostToolBinding:
     def observe_start(self, call_id: Any, name: Any) -> None:
         """Count once a native start that admits no domain work, such as one refused natively.
 
-        With authority open it is admitted like any start (charged, or only observed for a
-        protected or ungranted start) and an exhausted allowance fails closed. After closure
-        or acceptance it is observed overshoot, never charged.
+        With authority open it is admitted like any start (charged, or denied without charge
+        for a protected start) and an exhausted allowance fails closed. With authority closed,
+        including after acceptance, it is never charged.
         """
-        if call_id in self._admitted:
-            return
-        if not self.authority_open or self.fatal_error is not None:
-            self._admitted.add(call_id)
-            self.budget.deny()
-            return
-        with suppress(HostToolRejected):
-            self.admit(call_id, name, None)
+        if self.authority_open and call_id not in self._admitted:
+            with suppress(HostToolRejected):
+                self.admit(call_id, name, None)
 
     def submit(self, call_id: Any, arguments: Any) -> dict[str, Any]:
         """Synchronously accept once, immediately after the final authority/deadline check."""

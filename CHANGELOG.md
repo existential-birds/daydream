@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking (0.y.z):** committed-review execution entries no longer record `observed_starts` or `overshoot`; each
+  keeps its `allocation`. Committed result versions move to 18 (committed), 19 (immutable), 20 (local) and 21
+  (worktree), and results of earlier versions (14 to 17 and before) are refused with "unsupported committed review
+  result version; restart review" rather than migrated: rerun the review to produce a current result. The unused
+  `BudgetLedger.observed` and `BudgetLedger.refunded` counters and `BudgetLedger.deny()` are removed as well. Denied
+  and over-limit starts are still never charged and never shrink later allocations
+  ([#1992](https://github.com/existential-birds/daydream/issues/1992)).
+
 ### Changed
 
 - `BudgetLedger` holds only budget state: the write-only `reserved` field and the `investigation` mode flag are removed,
