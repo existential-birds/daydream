@@ -489,8 +489,7 @@ investigation unfinished. `evidence_incomplete` marks only unfinished work with 
 behind it. The terminal result's `cause` is the first of those stops and run-wide failures in
 execution order, `null` when the pipeline completed or no stop is behind its failure; its
 code is always one of `reason_codes`, which remains the sorted projection. Result versions
-18 to 21 carry stops and record only each execution's `allocation`, without start counts;
-earlier versions are refused, not converted.
+18 to 21 carry stops; earlier versions are refused, not converted.
 
 The reviewer's assignments come from one canonical change: the full diff and its hunk
 index are captured once with their identities, revalidated before every admission,

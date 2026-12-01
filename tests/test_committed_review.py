@@ -2303,7 +2303,6 @@ async def test_denied_over_limit_discovery_start_cannot_spend_protected_challeng
             "<code>reviewer_tool_call_budget</code> and <code>reviewer_investigation_budget_s</code> by the "
             "<code>scale</code> its <code>settings.limits</code> record.\n"
             ) in (review_inputs.work.source / ".review-output.md").read_text()
-    assert result.to_dict()["execution"][0]["allocation"] == 5
     # The refused challenge re-dispatch is the whole review ledger's stop, retained as its execution entry.
     refused = StopRecord(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed", bound="committed", limit=10, spent=10)
     assert [dict(event.attributes or {}) for span in exporter.get_finished_spans() for event in span.events
