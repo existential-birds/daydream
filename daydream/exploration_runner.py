@@ -319,7 +319,7 @@ async def pre_scan(
                                         limit=EXPLORATION_TOOL_CALL_LIMIT * scale),
                     run_context=run_context,
                 )
-                # A budget stop leaves exploration incomplete and keeps only fully valid output.
+                # A stop (budget or policy veto) leaves exploration incomplete and keeps only fully valid output.
                 specialist_failed |= budget_reason is not None
                 if isinstance(structured, dict) and (budget_reason is None or validates_schema(structured, schema)):
                     results[name] = structured

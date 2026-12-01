@@ -17,8 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Exploration pre-scan specialists run under one plain budget ledger: 50 tool calls and a 1020-second wall
   allowance, both scaled by the review's diff size and bounded by its shared discovery deadline. A specialist
-  that hits its budget no longer gets a tool-less turn to synthesize a mapping: exploration is marked incomplete
-  and only fully valid output it already produced is kept. Specialists previously had 16 tool calls
+  that stops (a budget limit or a policy veto) no longer gets a tool-less turn to synthesize a mapping:
+  exploration is marked incomplete and only fully valid output it already produced is kept. Specialists
+  previously had 16 tool calls, and their prompts no longer carry an investigation-allowance notice or stopping
+  guidance; Pi still states the allowance in its budget preamble
   ([#1993](https://github.com/existential-birds/daydream/issues/1993)).
 
 ### Removed
