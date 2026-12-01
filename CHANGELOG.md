@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `daydream.git_ops.SourceTooLargeError` (subclass of `GitError`) is now raised when immutable source preparation or
+  diffing exceeds objective size or file-count limits (`_MAX_BLOB_BYTES`, `_MAX_SOURCE_BYTES`, `_MAX_FILES`,
+  `_MAX_OBJECT_BYTES`, and decoded diff byte limits), while metadata corruption, unsafe paths, digest mismatches, and
+  general subprocess errors continue raising plain `GitError`
+  ([daydream-cloud#326](https://github.com/existential-birds/daydream-cloud/issues/326)).
+
 ### Fixed
 
 - `.artifact.lock` now records the active holder's `pid`, `session_id`, and `started_at` (with `O_NOFOLLOW` and `0o600`

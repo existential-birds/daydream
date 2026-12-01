@@ -20,6 +20,7 @@ from daydream import git_ops
 from daydream.git_ops import (
     GitError,
     NotAWorktreeError,
+    SourceTooLargeError,
     github as git_github,
     immutable,
     mutations as git_mutations,
@@ -519,8 +520,170 @@ def test_immutable_diff_bounds_physical_metadata_before_borrowing_objects(
     for name in ("first", "second"):
         (metadata / name).write_bytes(b"x" * (1024 * 1024 + 1))
     monkeypatch.setattr(immutable, "_MAX_OBJECT_BYTES", 2 * 1024 * 1024)
-    with pytest.raises(GitError, match="object population exceeds the supported size"):
+    with pytest.raises(SourceTooLargeError, match="object population exceeds the supported size") as raised:
         immutable.immutable_review_diff(repo, head, head)
+    assert isinstance(raised.value, GitError)
+
+
+def test_immutable_source_too_large_error_classification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Objective immutable bounds raise SourceTooLargeError; metadata, path, and subprocess errors stay GitError."""
+    import hashlib
+
+    from daydream.immutable_review import ImmutableReviewInput
+
+    assert issubclass(SourceTooLargeError, GitError)
+
+    repo = _make_repo_with_main(tmp_path / "repo")
+    base_tiny = _git(repo, "rev-parse", "HEAD")
+
+    # 1. Oversized blob in base_sha (removed in head_sha) and in head_sha.
+    write_and_stage(repo, "big.bin", b"a" * 64)
+    with_big = _commit(repo, "add 64-byte blob")
+    _git(repo, "rm", "big.bin")
+    without_big = _commit(repo, "remove 64-byte blob")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(immutable, "_MAX_BLOB_BYTES", 32)
+        for pair in ((with_big, without_big), (base_tiny, with_big)):
+            with pytest.raises(SourceTooLargeError, match="files exceed the supported size") as too_large:
+                immutable.immutable_review_diff(repo, *pair)
+            assert isinstance(too_large.value, GitError)
+
+    # 2. Total tree > _MAX_SOURCE_BYTES (each blob within _MAX_BLOB_BYTES).
+    for idx in range(3):
+        write_and_stage(repo, f"part-{idx}.txt", b"x" * 200)
+    three_files = _commit(repo, "three 200-byte files")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(immutable, "_MAX_BLOB_BYTES", 300)
+        scoped.setattr(immutable, "_MAX_SOURCE_BYTES", 500)
+        with pytest.raises(SourceTooLargeError, match="files exceed the supported size"):
+            immutable.immutable_review_diff(repo, base_tiny, three_files)
+
+    # 3. File count > _MAX_FILES (inventory raw count, _inventory output limit, and _validate_object_population).
+    with monkeypatch.context() as scoped:
+        scoped.setattr(immutable, "_MAX_FILES", 2)
+        with pytest.raises(SourceTooLargeError, match="file count exceeds the supported size"):
+            immutable._inventory(repo, three_files)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(immutable, "_MAX_SOURCE_BYTES", 120)
+        with pytest.raises(
+            SourceTooLargeError, match="immutable source inventory unavailable: .*output exceeds the supported size"
+        ):
+            immutable._inventory(repo, three_files)
+
+    # 4. Diff stdout > _MAX_SOURCE_BYTES (tree total <= _MAX_SOURCE_BYTES, diff of old+new > _MAX_SOURCE_BYTES).
+    diff_repo = _make_repo_with_main(tmp_path / "diff-repo")
+    write_and_stage(diff_repo, "diffed.txt", b"a" * 250 + b"\n")
+    diff_base = _commit(diff_repo, "diff base")
+    write_and_stage(diff_repo, "diffed.txt", b"b" * 250 + b"\n")
+    diff_head = _commit(diff_repo, "diff head")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(immutable, "_MAX_BLOB_BYTES", 1000)
+        scoped.setattr(immutable, "_MAX_SOURCE_BYTES", 400)
+        with pytest.raises(
+            SourceTooLargeError, match="immutable review diff unavailable: .*output exceeds the supported size"
+        ):
+            immutable.immutable_review_diff(diff_repo, diff_base, diff_head)
+
+    # 5. Decoded diff > _MAX_SOURCE_BYTES (invalid UTF-8 bytes expand 1->3 bytes via U+FFFD replacement).
+    _git(diff_repo, "rm", "diffed.txt")
+    empty_base = _commit(diff_repo, "remove diffed")
+    write_and_stage(diff_repo, "nonutf8.bin", b"\xff" * 400)
+    nonutf8_head = _commit(diff_repo, "add non-utf8 bytes")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(immutable, "_MAX_BLOB_BYTES", 1000)
+        scoped.setattr(immutable, "_MAX_SOURCE_BYTES", 700)
+        with pytest.raises(SourceTooLargeError, match="immutable review diff exceeds the supported size"):
+            immutable.immutable_review_diff(diff_repo, empty_base, nonutf8_head)
+
+    # 6. Bundle > _MAX_OBJECT_BYTES and _validate_object_population count + _git output limits.
+    bundle = tmp_path / "test.bundle"
+    _git(diff_repo, "update-ref", "refs/heads/base", empty_base)
+    _git(diff_repo, "update-ref", "refs/heads/head", nonutf8_head)
+    _git(diff_repo, "bundle", "create", str(bundle), "refs/heads/base", "refs/heads/head")
+    bundle_bytes = bundle.read_bytes()
+    diff_key = hashlib.sha256(immutable.immutable_review_diff(diff_repo, empty_base, nonutf8_head).encode()).hexdigest()
+    identity = ImmutableReviewInput.from_dict({
+        "schema_version": 1,
+        "provenance": {
+            "repository": "o/r", "pr_number": 1, "head_sha": nonutf8_head,
+            "requested_base_sha": empty_base, "comparison_base_sha": empty_base,
+            "title": "t", "body": "b", "context": "c",
+        },
+        "materialization": {
+            "kind": "synthetic", "head_sha": nonutf8_head, "requested_base_sha": empty_base,
+            "comparison_base_sha": empty_base,
+            "head_tree_sha": _git(diff_repo, "rev-parse", f"{nonutf8_head}^{{tree}}"),
+            "comparison_tree_sha": _git(diff_repo, "rev-parse", f"{empty_base}^{{tree}}"),
+            "review_diff_key": diff_key,
+            "bundle_sha256": hashlib.sha256(bundle_bytes).hexdigest(),
+        },
+    })
+    with monkeypatch.context() as scoped:
+        scoped.setattr(immutable, "_MAX_OBJECT_BYTES", len(bundle_bytes) - 1)
+        with pytest.raises(SourceTooLargeError, match="immutable source regular file exceeds the supported size"):
+            immutable.materialize_immutable_source(identity, bundle, tmp_path / "mat-oversized")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(immutable, "_MAX_FILES", 0)
+        with pytest.raises(SourceTooLargeError, match="object population exceeds the supported size"):
+            immutable._validate_object_population(diff_repo)
+    # Generate enough objects that cat-file --batch-all-objects exceeds the 4096-byte floor when _MAX_FILES=0.
+    import_stream = "".join(
+        f"blob\ndata {len(payload)}\n{payload}" for idx in range(90) for payload in (f"obj-{idx}\n",)
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet"], cwd=diff_repo, input=import_stream.encode(), capture_output=True, check=True,
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(immutable, "_MAX_FILES", 0)
+        with pytest.raises(
+            SourceTooLargeError, match="reconstructed object population exceeds the supported size"
+        ) as too_large:
+            immutable._validate_object_population(diff_repo)
+        assert isinstance(too_large.value.__cause__, GitError)
+        assert "output exceeds the supported size" in str(too_large.value.__cause__)
+
+    # 7. Negative controls: non-size errors remain exact GitError (NOT SourceTooLargeError).
+    # 7a. Oversized 4 KiB control file (HEAD) stays plain GitError even with tiny _MAX_OBJECT_BYTES.
+    control_repo = _make_repo_with_main(tmp_path / "control")
+    (control_repo / ".git" / "HEAD").write_text("ref: refs/heads/" + "a" * 5000 + "\n")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(immutable, "_MAX_OBJECT_BYTES", 1024)
+        with pytest.raises(GitError, match="bounded regular file") as plain_error:
+            immutable._source_head(control_repo / ".git", control_repo / ".git")
+        assert type(plain_error.value) is GitError
+
+    # 7b. Bundle digest mismatch stays plain GitError.
+    bad_digest_dict = identity.to_dict()
+    bad_digest_dict["materialization"]["bundle_sha256"] = "0" * 64
+    bad_digest = ImmutableReviewInput.from_dict(bad_digest_dict)
+    with pytest.raises(GitError, match="bundle digest mismatch") as plain_error:
+        immutable.materialize_immutable_source(bad_digest, bundle, tmp_path / "mat-bad-digest")
+    assert type(plain_error.value) is GitError
+
+    # 7c. Unsafe paths (.. and .git), non-UTF-8 paths, and missing-commit subprocess errors stay plain GitError.
+    blob_sha = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"], cwd=diff_repo, input=b"x\n", capture_output=True, check=True,
+    ).stdout.decode().strip()
+    for bad_name in (b"..", b".git", b"bad-\xff-name.txt"):
+        raw_tree = b"100644 " + bad_name + b"\0" + bytes.fromhex(blob_sha)
+        tree_sha = subprocess.run(
+            ["git", "hash-object", "-t", "tree", "-w", "--stdin", "--literally"],
+            cwd=diff_repo, input=raw_tree, capture_output=True, check=True,
+        ).stdout.decode().strip()
+        bad_commit = _git(diff_repo, "commit-tree", tree_sha, "-p", empty_base, "-m", "unsafe entry")
+        with pytest.raises(GitError) as plain_error:
+            if bad_name == b"bad-\xff-name.txt":
+                immutable.immutable_review_diff(diff_repo, empty_base, bad_commit)
+            else:
+                immutable._inventory(diff_repo, bad_commit)
+        assert type(plain_error.value) is GitError
+
+    with pytest.raises(GitError, match="immutable source inventory unavailable") as plain_error:
+        immutable.immutable_review_diff(diff_repo, empty_base, "0" * 40)
+    assert type(plain_error.value) is GitError
 
 
 def test_bounded_git_capture_reaps_failures_and_retries_only_timeouts(

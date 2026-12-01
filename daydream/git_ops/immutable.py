@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, NoReturn
 
 from daydream.git_ops import process
-from daydream.git_ops.models import GitError
+from daydream.git_ops.models import GitError, SourceTooLargeError
 from daydream.immutable_review import ImmutableReviewInput
 from daydream.repository_paths import git_observed_path_is_confined
 
@@ -78,17 +78,28 @@ def redaction_environment() -> Mapping[str, str]:
     return os.environ if current is None else current[1]
 
 
+def _run_source_git(repo: Path, args: list[str], *, error_context: str) -> bytes:
+    try:
+        return process._run_git(
+            repo, args, capture_bytes=True, timeout=30,
+            error_context=error_context, max_output_bytes=_MAX_SOURCE_BYTES,
+        ).stdout
+    except GitError as exc:
+        if type(exc) is GitError and str(exc).endswith("output exceeds the supported size"):
+            raise SourceTooLargeError(f"{error_context}: {exc}") from exc
+        raise
+
+
 def immutable_review_diff(repo: Path, base_sha: str, head_sha: str) -> str:
     """Decode the review diff using captured-head attributes and inert configuration."""
     args = _diff_args(base_sha, head_sha)
     with _immutable_diff_source(repo, base_sha, head_sha) as view:
-        diff = process.decode_diff(process._run_git(
-            view, ["--attr-source=" + head_sha, "diff", *args], capture_bytes=True, timeout=30,
+        diff = process.decode_diff(_run_source_git(
+            view, ["--attr-source=" + head_sha, "diff", *args],
             error_context="immutable review diff unavailable",
-            max_output_bytes=_MAX_SOURCE_BYTES,
-        ).stdout)
+        ))
     if len(diff.encode()) > _MAX_SOURCE_BYTES:
-        raise GitError("immutable review diff exceeds the supported size")
+        raise SourceTooLargeError("immutable review diff exceeds the supported size")
     return diff
 
 
@@ -126,12 +137,16 @@ def _immutable_diff_source(repo: Path, base_sha: str, head_sha: str) -> Iterator
 
 
 @contextmanager
-def _regular_file(path: Path, *, limit: int) -> Iterator[tuple[BinaryIO, int]]:
+def _regular_file(path: Path, *, limit: int, source_limit: bool = False) -> Iterator[tuple[BinaryIO, int]]:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            if not stat.S_ISREG(info.st_mode):
+                raise GitError("immutable source evidence must be a bounded regular file")
+            if info.st_size > limit:
+                if source_limit:
+                    raise SourceTooLargeError("immutable source regular file exceeds the supported size")
                 raise GitError("immutable source evidence must be a bounded regular file")
             yield stream, info.st_size
     except OSError as exc:
@@ -253,11 +268,12 @@ def _exclusive_file(root: Path, relative: str) -> Iterator[BinaryIO]:
                 raise
 
 
-def _regular(path: Path, *, limit: int) -> bytes:
-    with _regular_file(path, limit=limit) as (stream, size):
+def _regular(path: Path, *, limit: int, source_limit: bool = False) -> bytes:
+    with _regular_file(path, limit=limit, source_limit=source_limit) as (stream, size):
         content = stream.read(size + 1)
     if len(content) > limit:
-        raise GitError("immutable source evidence exceeds the supported size")
+        error_type = SourceTooLargeError if source_limit else GitError
+        raise error_type("immutable source evidence exceeds the supported size")
     return content
 
 
@@ -325,11 +341,11 @@ def _object_files(common: Path) -> Iterator[tuple[Path, Path]]:
         for name in files:
             path = parent / name
             relative = path.relative_to(objects)
-            with _regular_file(path, limit=_MAX_OBJECT_BYTES) as (_, size):
+            with _regular_file(path, limit=_MAX_OBJECT_BYTES, source_limit=True) as (_, size):
                 total += size
             count += 1
             if total > _MAX_OBJECT_BYTES or count > _MAX_FILES:
-                raise GitError("immutable source object population exceeds the supported size")
+                raise SourceTooLargeError("immutable source object population exceeds the supported size")
             if relative.parts[0] == "info":
                 continue
             if relative.parts[:2] == ("pack", "multi-pack-index.d"):
@@ -361,7 +377,7 @@ def _copy_objects(common: Path, target: Path) -> None:
                     raise _SourceChanged("immutable source object changed during copying")
                 total += before.st_size
                 if total > _MAX_OBJECT_BYTES:
-                    raise GitError("immutable source object population exceeds the supported size")
+                    raise SourceTooLargeError("immutable source object population exceeds the supported size")
                 remaining = before.st_size
                 while remaining:
                     chunk = source.read(min(_CHUNK_BYTES, remaining))
@@ -386,8 +402,15 @@ def _git(repo: Path, *args: str, retries: int = 0) -> str:
 
 def _validate_object_population(repo: Path) -> None:
     """Inspect reconstructed sizes without asking Git to inflate object bodies."""
-    objects = _git(repo, "cat-file", "--batch-all-objects",
-                   "--batch-check=%(objectname) %(objecttype) %(objectsize)")
+    try:
+        objects = _git(repo, "cat-file", "--batch-all-objects",
+                       "--batch-check=%(objectname) %(objecttype) %(objectsize)")
+    except GitError as exc:
+        if type(exc) is GitError and str(exc).endswith("output exceeds the supported size"):
+            raise SourceTooLargeError(
+                "immutable source reconstructed object population exceeds the supported size"
+            ) from exc
+        raise
     total = count = 0
     for line in objects.splitlines():
         fields = line.split(" ")
@@ -397,7 +420,7 @@ def _validate_object_population(repo: Path) -> None:
         total += int(fields[2])
         count += 1
         if total > _MAX_OBJECT_BYTES or count > _MAX_FILES:
-            raise GitError("immutable source reconstructed object population exceeds the supported size")
+            raise SourceTooLargeError("immutable source reconstructed object population exceeds the supported size")
 
 
 def validate_synthetic_history(
@@ -414,11 +437,11 @@ def validate_synthetic_history(
 
 
 def _inventory(repo: Path, head: str, *, max_blob_bytes: int | None = None) -> list[tuple[str, str, str]]:
-    raw = process._run_git(repo, ["ls-tree", "-r", "-z", "-l", head], capture_bytes=True,
-                           timeout=30, error_context="immutable source inventory unavailable",
-                           max_output_bytes=_MAX_SOURCE_BYTES).stdout
+    raw = _run_source_git(
+        repo, ["ls-tree", "-r", "-z", "-l", head], error_context="immutable source inventory unavailable",
+    )
     if raw.count(b"\0") > _MAX_FILES:
-        raise GitError("immutable source file count exceeds the supported size")
+        raise SourceTooLargeError("immutable source file count exceeds the supported size")
     result = []
     total = 0
     for entry in raw.split(b"\0"):
@@ -439,7 +462,7 @@ def _inventory(repo: Path, head: str, *, max_blob_bytes: int | None = None) -> l
             size = int(raw_size)
             total += size
             if size > (_MAX_BLOB_BYTES if max_blob_bytes is None else max_blob_bytes) or total > _MAX_SOURCE_BYTES:
-                raise GitError("immutable source files exceed the supported size")
+                raise SourceTooLargeError("immutable source files exceed the supported size")
         result.append((mode, oid, name))
     return result
 
@@ -526,7 +549,7 @@ def _verify_tree(source: Path, entries: Sequence[tuple[str, str, str]], algorith
 def _bundle_bytes(local: Mapping[str, Any], bundle: Path | None) -> bytes | None:
     if (local["bundle_sha256"] is None) != (bundle is None):
         raise GitError("immutable frozen bundle evidence is missing or unexpected")
-    bundle_bytes = None if bundle is None else _regular(bundle, limit=_MAX_OBJECT_BYTES)
+    bundle_bytes = None if bundle is None else _regular(bundle, limit=_MAX_OBJECT_BYTES, source_limit=True)
     if bundle_bytes is not None and hashlib.sha256(bundle_bytes).hexdigest() != local["bundle_sha256"]:
         raise GitError("immutable frozen bundle digest mismatch")
     return bundle_bytes

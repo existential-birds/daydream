@@ -52,6 +52,7 @@ from daydream.git_ops.models import (
     RateLimitError as RateLimitError,
     RawIndexSnapshot as RawIndexSnapshot,
     SnapshotPreparationError as SnapshotPreparationError,
+    SourceTooLargeError as SourceTooLargeError,
     WorktreeRollbackSnapshot as WorktreeRollbackSnapshot,
     WrongBranchError as WrongBranchError,
 )
