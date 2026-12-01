@@ -93,9 +93,9 @@ def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
     parser.add_argument(
         "--base",
         metavar="BASE",
-        help="Base ref to compare against (default: the target PR's base with --comment or "
-             "--findings-out, or with --branch when it has an open PR; otherwise origin/HEAD, "
-             "else main, else master).",
+        help="Base ref to compare against (default: the target PR's base with --comment, or "
+             "with --findings-out unless --diagram-only; else the base of --branch's open PR, "
+             "if any; otherwise origin/HEAD, else main, else master).",
     )
 
     # Modifiers

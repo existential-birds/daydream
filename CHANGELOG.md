@@ -51,10 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `--base` help now names the actual default (the target PR's base with `--comment`, `--findings-out` or a `--branch`
-  that has an open PR; otherwise `origin/HEAD`, else `main`, else `master`), and `--test-command` help says the command
-  is split with shell-style quoting and run without a shell from the repository root
-  ([#1989](https://github.com/existential-birds/daydream/issues/1989)).
+- `--base` help now names the actual default (the target PR's base with `--comment`, or with `--findings-out` unless
+  `--diagram-only`; else the base of `--branch`'s open PR, if any; otherwise `origin/HEAD`, else `main`, else
+  `master`), and `--test-command` help says the command is split with shell-style quoting and run without a shell
+  from the repository root ([#1989](https://github.com/existential-birds/daydream/issues/1989)).
 
 ## [0.39.1] - 2026-11-30
 
