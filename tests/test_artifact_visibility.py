@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import errno
+import fcntl
 import functools
 import hashlib
 import inspect
@@ -1052,22 +1053,33 @@ async def test_artifact_session_recovers_real_process_death_at_durable_transitio
         with _case_note(location), _child_at_marker(
             marker, "production-transaction", str(source), str(source), str(artifact_runtime_root),
             "PUBLIC_PARKED", location, str(marker),
-        ):
+        ) as holder:
             assert not (source / ".daydream").exists() and not (source / ".review-output.md").exists()
             parked, = (state_root.glob("transactions/detach-production-crash-*/parked") if location == "private"
                        else source.parent.glob(f".{source.name}.daydream-park-detach-production-crash-*"))
             assert _manifest(parked) == expected
             # The parked owner still holds the workspace lock; a live contender must not interleave.
-            with pytest.raises(ArtifactVisibilityError, match="locked by another process"):
+            with pytest.raises(ArtifactVisibilityError, match="locked by another process") as caught:
                 async with open_artifact_session(_work(source, repo=second_repo), session_id="contender"):
                     pass
+            contention = str(caught.value)
+            assert f"PID {holder.pid}" in contention
+            assert "run production-crash" in contention
+            assert "wait for the active review to finish" in contention and "git worktree" in contention
 
+        lock_path = state_root / ".artifact.lock"
         async with open_artifact_session(_work(source, repo=second_repo), session_id="recovery-parked",
         ) as recovered:
+            lock_metadata = _load_json(lock_path)
+            assert lock_metadata["pid"] == os.getpid()
+            assert lock_metadata["session_id"] == "recovery-parked"
+            assert isinstance(lock_metadata["started_at"], str) and lock_metadata["started_at"]
+            assert stat.S_IMODE(lock_path.lstat().st_mode) == 0o600
             assert (recovered.daydream_dir / "deep" / "prior.md").read_bytes() == b"prior reasoning\n"
             assert requested.read_bytes() == b"prior explicit bytes"
             recovered.register_destination(requested, label=OutputLabel.FINDINGS_OUTPUT)
             assert not requested.exists()
+        assert lock_path.read_bytes() == b""
 
         assert requested.read_bytes() == b"prior explicit bytes"
         # Bytes, modes and empty directories remain exact.
@@ -1080,14 +1092,65 @@ async def test_artifact_session_recovers_real_process_death_at_durable_transitio
     assert runtime_canary.read_bytes() == b"runtime sibling"
 
 
+async def test_artifact_lock_contention_falls_back_on_missing_partial_or_corrupt_metadata(
+    source: Path, artifact_runtime_root: Path,
+) -> None:
+    """Contention tolerates empty, partial, or corrupt lock metadata without truncating or raising JSON/OS errors."""
+    owner = _owner(source)
+    state_root = artifact_runtime_root / _workspace_key(source)
+    state_root.mkdir(parents=True, exist_ok=True)
+    lock_path = state_root / ".artifact.lock"
+    suffix = "wait for the active review to finish or run against a separate git worktree"
+    fallback = f"artifact workspace is locked by another process; {suffix}"
+    cases = (
+        (b"", fallback),
+        (b'{"pid": 42, "session_id":', fallback),
+        (b"\xff\xfe", fallback),
+        (b"[123]", fallback),
+        (b'{"pid": true, "session_id": "active-run"}',
+         f"artifact workspace is locked by another process (run active-run); {suffix}"),
+        (b'{"pid": 4242, "session_id": "bad\\nrun"}',
+         f"artifact workspace is locked by another process (PID 4242); {suffix}"),
+        (b'{"pid": 4242, "session_id": "' + b"x" * 129 + b'"}',
+         f"artifact workspace is locked by another process (PID 4242); {suffix}"),
+    )
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for payload, expected_message in cases:
+            os.ftruncate(lock_fd, 0)
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            if payload:
+                os.write(lock_fd, payload)
+            with pytest.raises(ArtifactVisibilityError) as caught:
+                async with open_artifact_session(_work(source), session_id="contender", owner=owner):
+                    pass
+            assert str(caught.value) == expected_message
+            # Contender never opened with O_TRUNC or overwrote the holder's bytes.
+            assert lock_path.read_bytes() == payload
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+    # Reacquire overwrites leftover corrupt bytes cleanly and clears them on close.
+    async with open_artifact_session(_work(source), session_id="after-corrupt", owner=owner):
+        lock_metadata = _load_json(lock_path)
+        assert lock_metadata["pid"] == os.getpid()
+        assert lock_metadata["session_id"] == "after-corrupt"
+    assert lock_path.read_bytes() == b""
+
+
 async def test_artifact_session_rejects_existing_session_and_malformed_transaction(
     source: Path, artifact_runtime_root: Path,
 ) -> None:
+    state_root = artifact_runtime_root / _workspace_key(source)
     async with open_artifact_session(_work(source), session_id="fixed-session"):
         pass
+    assert (state_root / ".artifact.lock").read_bytes() == b""
     with pytest.raises(ArtifactVisibilityError, match="session id already exists"):
         async with open_artifact_session(_work(source), session_id="fixed-session"):
             pass
+    assert (state_root / ".artifact.lock").read_bytes() == b""
     # Public evidence whose private run directory retention dropped still claims its id.
     earlier = source / ".daydream" / "runs" / "public-only" / RUN_DOCUMENT_NAME
     earlier.parent.mkdir(parents=True)
