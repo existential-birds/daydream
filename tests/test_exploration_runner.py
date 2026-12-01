@@ -11,6 +11,7 @@ import anyio
 import pytest
 
 import daydream.exploration_runner as er
+from daydream.agent import run_agent
 from daydream.backends import AgentEvent, Backend, ResultEvent, TextEvent, ToolStartEvent
 from daydream.exploration import ExplorationContext, FileInfo
 from daydream.exploration_runner import (
@@ -165,14 +166,13 @@ def test_skip_tier_runs_no_subagents_and_one_specialist_failure_cancels_no_sibli
     # finished still contributes. Each specialist's call and wall allowances scale with the review's diff size,
     # and the review's shared discovery deadline also bounds it.
     budgets: list[Any] = []
-    real_run_agent = er.run_agent
 
     async def recording_run_agent(*args: Any, **kwargs: Any) -> Any:
         try:
-            return await real_run_agent(*args, **kwargs)
+            return await run_agent(*args, **kwargs)
         finally:
             budgets.append(kwargs["budget"])
-    monkeypatch.setattr(er, "run_agent", recording_run_agent)
+    monkeypatch.setattr("daydream.exploration_runner.run_agent", recording_run_agent)
 
     async def scan(partial: dict[str, Any], review_diff: str = "", review_s: float = 2700) -> ExplorationContext:
         def over_budget(*args: Any, **kwargs: Any) -> Any:
