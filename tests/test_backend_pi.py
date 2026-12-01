@@ -1288,7 +1288,7 @@ async def test_shell_free_read_only_search_guidance_names_only_native_tools(tmp_
     quoted = "<pr_description>\n" + "\n".join(variants) + "\n</pr_description>"
     await run_agent(backend, tmp_path, "Review\n" + quoted, phase=DaydreamPhase.REVIEW, read_only=read_only,
                     persist_session=False, review_system_instructions="Assignment\n" + quoted,
-                    budget=BudgetLedger("probe", wall_s=600, limit=5, investigation=True))
+                    budget=BudgetLedger("probe", wall_s=600, limit=5))
     prompt, instructions = seen[0]
     expected = {"pi-read-only": variants[1], "antigravity-read-only": variants[2]}.get(backend_kind, variants[0])
     # The quoted text arrives byte for byte, and the host's own copy of this backend's guidance follows it.

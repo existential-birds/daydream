@@ -227,8 +227,8 @@ async def test_codex_schema_output_comes_only_from_the_final_agent_message(
         result, token, reason = await run_agent(
             CodexBackend(model="fixture-model"), tmp_path, "review", phase=DaydreamPhase.REVIEW,
             output_schema=schema, require_full_schema=True,
-            budget=BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=40, start_floor=1,
-                                investigation=True) if staged else None,
+            budget=BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=40, start_floor=1) if staged else None,
+            review_system_instructions="Assignment" if staged else None,
         )
     if final_text:
         assert result == {"issues": [1]}

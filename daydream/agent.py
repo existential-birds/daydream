@@ -283,10 +283,11 @@ async def run_agent(
     executor. The outer scope owns exactly the result the phase receives.
     ``budget`` is the invocation's one ledger: an absolute deadline and a charged
     tool-call count. Its relative wall allowance is anchored here, after admission,
-    so queue time is never charged. Reviewer (investigation) ledgers are cumulative
-    across invocations and may use optional bounded review_evidence; failure/cutoff
-    blocks automatic serialization. Host tools charge the same ledger. The third value
-    is the invocation's :class:`StopRecord`, or ``None`` when the turn ended on its own; an
+    so queue time is never charged. ``review_system_instructions`` marks a committed-review
+    dispatch: its ledger must have an absolute deadline, and its dispatch-time allocation
+    snapshots are rendered to the model. Bounded ``review_limits`` calls may use
+    review_evidence; failure/cutoff blocks automatic serialization. Host tools charge the
+    same ledger. The third value is the invocation's :class:`StopRecord`, or ``None`` when the turn ended on its own; an
     invocation that raises leaves its stop on the ledger's ``stopped``.
     """
     if host_tools is not None:
@@ -299,11 +300,9 @@ async def run_agent(
         elif budget is not host_tools.budget:
             raise ValueError("host tools must charge the invocation's budget ledger")
     budget = (budget if budget is not None else BudgetLedger(phase.value)).anchor().begin()
-    investigation = budget.investigation
-    if investigation and budget.deadline is None:
-        raise ValueError("an investigation ledger requires an absolute deadline")
-    if review_system_instructions is not None and not investigation:
-        raise ValueError("review_system_instructions requires an investigation ledger")
+    committed = review_system_instructions is not None
+    if committed and budget.deadline is None:
+        raise ValueError("a committed-review dispatch requires an absolute deadline")
     if sanctioned_inputs is not None:
         # Callers may already have rendered this suffix. Move it after the
         # host's budget/finalization instructions without duplicating inputs.
@@ -311,13 +310,13 @@ async def run_agent(
         if rendered_suffix and prompt.endswith(rendered_suffix):
             prompt = prompt.removesuffix(rendered_suffix)
     context = resolve_run_context(run_context)
-    if investigation and review_limits is not None:
-        raise ValueError("an investigation ledger replaces review_limits")
+    if committed and review_limits is not None:
+        raise ValueError("a committed-review dispatch replaces review_limits")
     evidence = ReviewEvidence(output_schema) if review_limits is not None else None
     review_instructions = review_system_instructions
     turn = budget
     hard_deadline = budget.deadline
-    if investigation:
+    if committed:
         budget_instructions = (
             "Reviewer dispatch-time snapshot: hard wall allowance: "
             f"{budget.remaining_s() or 0.0:g} seconds until the absolute deadline; "
@@ -342,12 +341,12 @@ async def run_agent(
             f"Investigation allowance: at most {max(0.0, investigation_deadline - started):g} seconds and "
             f"{turn.limit} tool calls. " + REVIEW_STOPPING_GUIDANCE
         )
-    if investigation or review_limits is not None:
+    if committed or review_limits is not None:
         prompt += "\n\n" + budget_instructions
         review_instructions = "\n\n".join(
             item for item in (review_system_instructions, budget_instructions) if item
         )
-    search_turn = read_only or review_limits is not None or investigation
+    search_turn = read_only or review_limits is not None or committed
     if search_turn and phase in {
         DaydreamPhase.REVIEW, DaydreamPhase.DEEP, DaydreamPhase.EXPLORATION, DaydreamPhase.VERIFY,
         DaydreamPhase.CHALLENGE,
@@ -381,6 +380,7 @@ async def run_agent(
                 run_context=context,
                 review_evidence=evidence,
                 review_instructions=review_instructions,
+                committed=committed,
                 review_stage_scope_id=review_stage_scope_id,
                 host_tools=host_tools,
             )
@@ -434,7 +434,7 @@ async def run_agent(
             # Budget-limited outputs use full validation, never shape-only salvage.
             if output_schema is not None and not evidence.valid(result[0]):
                 result = ("", None, reason)
-        if output_schema is not None and not investigation and not isinstance(result[0], str):
+        if output_schema is not None and not committed and not isinstance(result[0], str):
             present_result(context.policy, result[0])
         observed.output(result[0])
         observed.finish(1 if result[2] else 0, reason=result[2].code if result[2] else None)
@@ -499,6 +499,7 @@ async def _run_agent(
     run_context: RunContext,
     review_evidence: ReviewEvidence | None = None,
     review_instructions: str | None = None,
+    committed: bool = False,
     finalization: bool = False,
     review_stage_scope_id: str | None = None,
     host_tools: HostToolBinding | None = None,
@@ -529,7 +530,6 @@ async def _run_agent(
     # The last backend failure, kept even when a deadline later ends the call.
     last_error: BaseException | None = None
     lifecycle: BackendLifecycleCollector | None = None
-    investigation = budget.investigation
     tool_supervisor = get_registry().tool_supervisor_if_registered()
 
     with run_context.backend_registration(backend):
@@ -635,7 +635,7 @@ async def _run_agent(
                         execute_kwargs["deadline"] = effective_deadline
                         execute_kwargs["tool_call_budget"] = remaining_calls
                     attempt_prompt = prompt
-                    if investigation and attempt > 0:
+                    if committed and attempt > 0:
                         retry_budget_update = (
                             "\n\nRetry dispatch-time snapshot (supersedes the earlier invocation allocation): "
                             f"current invocation allocation: {remaining_calls} tool calls. "
@@ -734,7 +734,7 @@ async def _run_agent(
                                         and event.output_schema is not None
                                         and event.config.schema_emulated is False)
                                 elif isinstance(event, TextEvent) and not native_output:
-                                    if not investigation:
+                                    if not committed:
                                         output_parts.append(event.text)
                                     elif event.text:
                                         size = len(event.text.encode())
@@ -999,9 +999,8 @@ async def _run_agent(
             review_evidence.checkpoint = None
     output = resolve_output(
         structured_result, raw, native_output=native_output, text_overflow=text_overflow,
-        output_schema=(result_schema if result_schema is not None else
-                       review_evidence.schema if investigation and review_evidence is not None
-                       else output_schema), validate_structured_output=validate_structured_output,
-        require_full_schema=require_full_schema, staged=investigation,
+        output_schema=result_schema if result_schema is not None else output_schema,
+        validate_structured_output=validate_structured_output,
+        require_full_schema=require_full_schema, staged=committed,
     )
     return output, result_continuation, stop
