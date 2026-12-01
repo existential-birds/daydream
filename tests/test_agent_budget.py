@@ -381,13 +381,13 @@ async def test_ledger_failures_end_the_attempt_as_budget_stops(
 async def test_protected_submission_denials_do_not_trip_the_stream_ceiling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool,
 ) -> None:
-    """Denied protected-slot starts are observed once without aborting the submission attempt.
+    """Denied protected-slot starts are counted once without aborting the submission attempt.
 
     The native compaction journey proves the stream ceiling end to end; this owns the
-    cases it cannot force: a denied start lost from the stream is observed exactly once,
+    cases it cannot force: a denied start lost from the stream is counted exactly once,
     and a retryable failure after denials still reaches the protected start. A retry
-    after denials previously stopped at the budget's observed-start gate although the
-    protected submission start was still unused.
+    after denials previously stopped at a budget gate that counted denied starts although
+    the protected submission start was still unused.
     """
     ledger = BudgetLedger("review", deadline=anyio.current_time() + 60, limit=3, start_floor=1)
     binding = HostToolBinding(budget=ledger, accept=lambda payload: payload, protected_submission=True)

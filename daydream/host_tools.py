@@ -404,16 +404,12 @@ class HostToolBinding:
         """Count once a native start that admits no domain work, such as one refused natively.
 
         With authority open it is admitted like any start (charged, or denied without charge
-        for a protected start) and an exhausted allowance fails closed. After closure or
-        acceptance it is denied, never charged.
+        for a protected start) and an exhausted allowance fails closed. With authority closed,
+        including after acceptance, it is never charged.
         """
-        if call_id in self._admitted:
-            return
-        if not self.authority_open or self.fatal_error is not None:
-            self._admitted.add(call_id)
-            return
-        with suppress(HostToolRejected):
-            self.admit(call_id, name, None)
+        if self.authority_open and call_id not in self._admitted:
+            with suppress(HostToolRejected):
+                self.admit(call_id, name, None)
 
     def submit(self, call_id: Any, arguments: Any) -> dict[str, Any]:
         """Synchronously accept once, immediately after the final authority/deadline check."""

@@ -835,7 +835,6 @@ class _ClaudeHostEndpoint(HostToolEndpoint):
                 return _read_only_deny("This attempt's host-tool authority is closed; no further tool runs")
             if binding.accepted:
                 # Acceptance ended the assignment: deny the start without charging or failing it.
-                binding.observe_start(tool_use_id, None)
                 return _read_only_deny("structured_output was accepted and this assignment has ended; "
                                        "make no further tool calls")
             # Exact native host names bind to their binding names; other starts keep their own.

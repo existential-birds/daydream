@@ -1163,7 +1163,7 @@ refused before any process or server starts, and the disposable read-only checko
   the invocation. With a protected submission the last start is reserved, so
   Codex-owned starts that would take it are not charged: they run, are recorded as
   denied starts, and stop the invocation only at the shared denial bound.
-  Host calls refused after acceptance are observed, never charged, and are bounded only
+  Host calls refused after acceptance are never charged, and are bounded only
   by the deadline. Other Codex item types are not counted.
 - Terminal rule: acceptance closes authority at once; a later host call is refused
   without charge or failure. Codex may still generate output and run its own tools before

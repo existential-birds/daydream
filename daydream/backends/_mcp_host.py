@@ -132,7 +132,6 @@ class McpHostEndpoint(HostToolEndpoint):
                                        code="authority_closed")
             if binding.accepted:
                 # Acceptance ended the assignment: deny the start without charging or failing it.
-                binding.observe_start(call_id, name)
                 raise HostToolRejected("structured_output was accepted and this assignment has ended; "
                                        "the call was not served", code="authority_closed")
             # A client may forward a name this server never listed: a charged, correctable rejection.
