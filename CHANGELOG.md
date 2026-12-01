@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `.artifact.lock` now records the active holder's `pid`, `session_id`, and `started_at` (with `O_NOFOLLOW` and `0o600`
+  permissions, cleared before `LOCK_UN` on release) so lock contention names the active holder and advises waiting
+  for the active review to finish or running against a separate `git worktree`
+  ([#2000](https://github.com/existential-birds/daydream/issues/2000)).
+
 ## [0.40.0] - 2026-12-01
 
 ### Changed

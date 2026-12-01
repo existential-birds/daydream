@@ -1380,6 +1380,13 @@ replacing a primary failure.
 
 Each run's private directory, `~/.daydream/runtime/<workspace>/runs/<run id>/`, holds
 the `live/` tree, the `frozen/` copy with `frozen-manifest.json`, and the local trace.
+One checkout runs one active session at a time: session open acquires an exclusive
+non-blocking `fcntl.flock` on `~/.daydream/runtime/<workspace>/.artifact.lock` (opened
+with `O_NOFOLLOW`, mode `0o600`, and never `O_TRUNC`), records holder `pid`, `session_id`,
+and `started_at` JSON metadata, and clears that metadata before `LOCK_UN` on release. A
+concurrent contender reads the holder metadata (tolerating empty or malformed contents),
+names the active `PID` and `run` when available, and directs the caller to wait for the
+active review to finish or run against a separate checkout (`git worktree add <path> <ref>`).
 Run directories are created and finalized only under the exclusive workspace lock, and
 recovery reads transactions, never run directories. So the
 closing session, once it has reconciled and before it releases that lock, bounds the

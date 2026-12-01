@@ -53,6 +53,20 @@ including nonignored untracked files. PR comments exclude local edits and use a
 Wait for finalization before reading artifacts. Incomplete reviews retain findings
 and are labeled incomplete. `daydream setup` installs a self-hosted GitHub bot.
 
+One checkout runs one active review at a time because its
+[artifact workspace lock](docs/runtime.md#artifacts-and-recovery) covers the whole session.
+Wait for the active review to finish, or run concurrent reviews or backends on the same
+branch from a separate `git worktree`:
+
+```bash
+git worktree add --detach ../project-codex HEAD
+daydream --review --backend codex --base main --dump-artifacts /tmp/codex-artifacts ../project-codex
+```
+
+`git worktree add --detach ../project-codex HEAD` checks out committed `HEAD` (not
+uncommitted or untracked edits), so commit or copy local changes first if you want a
+concurrent worktree review to cover the same diff.
+
 ## Research
 
 Add `--capture-data` to retain immutable run records locally. Capture is opt-in;

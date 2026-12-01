@@ -7,6 +7,7 @@ root and callers may address it only through the exact workspace identity."""
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import secrets
 import stat
@@ -14,6 +15,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack, asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import replace
+from datetime import datetime, timezone
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -961,7 +963,7 @@ class ArtifactSession:
 
     def _close(self) -> None:
         self._state = _SessionState.CLOSED
-        fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+        _release_lock(self._lock_fd)
         os.close(self._lock_fd)
         if self._owns_workspace:
             self.ownership.close()
@@ -1074,6 +1076,70 @@ def _park_public(source: ownership.SourceOwnership, transaction: Path, session_i
     return parked
 
 
+_LOCK_METADATA_LIMIT = 4096
+_LOCK_SESSION_ID_LIMIT = 128
+
+
+def _write_lock_metadata(lock_fd: int, *, pid: int, session_id: str, started_at: str) -> None:
+    payload = json.dumps(
+        {"pid": pid, "session_id": session_id[:_LOCK_SESSION_ID_LIMIT], "started_at": started_at},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    os.ftruncate(lock_fd, 0)
+    os.lseek(lock_fd, 0, os.SEEK_SET)
+    view = memoryview(payload)
+    while view:
+        view = view[os.write(lock_fd, view):]
+
+
+def _clear_lock_metadata(lock_fd: int) -> None:
+    with suppress(OSError):
+        os.ftruncate(lock_fd, 0)
+        os.lseek(lock_fd, 0, os.SEEK_SET)
+
+
+def _release_lock(lock_fd: int) -> None:
+    _clear_lock_metadata(lock_fd)
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+
+
+def _read_lock_metadata(lock_fd: int) -> tuple[int | None, str | None]:
+    try:
+        raw = os.pread(lock_fd, _LOCK_METADATA_LIMIT, 0)
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    raw_pid = data.get("pid")
+    pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
+    raw_session_id = data.get("session_id")
+    session_id = (
+        raw_session_id
+        if (
+            isinstance(raw_session_id, str)
+            and 0 < len(raw_session_id) <= _LOCK_SESSION_ID_LIMIT
+            and raw_session_id.strip()
+            and raw_session_id.isprintable()
+        )
+        else None
+    )
+    return pid, session_id
+
+
+def _format_lock_contention_message(pid: int | None, session_id: str | None) -> str:
+    details: list[str] = []
+    if pid is not None:
+        details.append(f"PID {pid}")
+    if session_id is not None:
+        details.append(f"run {session_id}")
+    holder = f" ({', '.join(details)})" if details else ""
+    return (
+        f"artifact workspace is locked by another process{holder}; "
+        "wait for the active review to finish or run against a separate git worktree"
+    )
+
+
 def _open_layout(
     work: WorkContext, session_id: str, owner: PrivateWorkspaceOwner, models_outside_checkout: bool,
 ) -> ArtifactSession:
@@ -1108,6 +1174,7 @@ def _open_layout(
                 metadata = lock_path.lstat()
                 if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
                     raise ArtifactVisibilityError("artifact workspace lock is unsafe")
+            # Never pass O_TRUNC here: a contender must not wipe holder metadata before flock fails.
             lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         except (OSError, ArtifactVisibilityError) as exc:
             raise ArtifactVisibilityError("artifact workspace lock is unsafe") from exc
@@ -1117,8 +1184,17 @@ def _open_layout(
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ArtifactVisibilityError("artifact workspace is locked by another process") from exc
-        held.callback(fcntl.flock, lock_fd, fcntl.LOCK_UN)
+            holder_pid, holder_session_id = _read_lock_metadata(lock_fd)
+            raise ArtifactVisibilityError(
+                _format_lock_contention_message(holder_pid, holder_session_id)
+            ) from exc
+        held.callback(_release_lock, lock_fd)
+        _write_lock_metadata(
+            lock_fd,
+            pid=os.getpid(),
+            session_id=session_id,
+            started_at=datetime.now(timezone.utc).isoformat(),
+        )
         transaction: Path | None = None
         try:
             source_owner.validate()
