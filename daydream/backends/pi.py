@@ -818,7 +818,8 @@ class PiBackend:
     ) -> AsyncGenerator[AgentEvent, None]:
         """Yield Pi events; a turn error raises PiError and nonempty agents are unsupported.
 
-        Tools-enabled schema calls use the exact-schema output tool; excluded modes retain assistant-text serialization.
+        Schema calls use the exact-schema output tool unless validation is opted out, which keeps assistant-text
+        serialization.
         Pi tokens resume via --session-id when persistence is enabled;
         persist_session=False uses --no-session and suppresses continuation.
 
@@ -862,7 +863,7 @@ class PiBackend:
         native_output = output_schema is not None and validate_structured_output
         if host_tools is not None:
             if not native_output:
-                raise PiError("Host admission requires a tools-enabled native terminal schema",
+                raise PiError("Host admission requires a native terminal schema",
                               category="HOST_TOOLS", retryable=False)
             assert output_schema is not None
             host_tools.configure_schema(output_schema)

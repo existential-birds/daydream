@@ -286,7 +286,7 @@ async def run_agent(
         if not getattr(backend, "supports_host_tools", False):
             raise NotImplementedError(f"{type(backend).__name__} does not support host tools")
         if continuation is not None:
-            raise ValueError("host tools require a fresh tools-enabled invocation")
+            raise ValueError("host tools require a fresh invocation")
         if budget is None:
             budget = host_tools.budget
         elif budget is not host_tools.budget:

@@ -1113,7 +1113,7 @@ HTTP with JSON responses, `POST` only) offering `review_source`, `review_admit` 
 `structured_output` at their exact bound schemas. The adapter registers it with additive
 `-c` overrides on that one command; Daydream writes nothing to the Codex home and no
 credential file. The native `--output-schema` is not used: the accepted host submission
-is the only result. Finalization, continuation, agents and writable invocations are
+is the only result. Continuation, agents and writable invocations are
 refused before any process or server starts, and the disposable read-only checkout is kept.
 
 - Registration: the server URL, a bearer token read from the child environment,
