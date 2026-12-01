@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-01
+
 ### Changed
 
 - **Breaking (0.y.z):** `--dump-artifacts DIR` now replaces the local archive as the run bundle's only destination:
@@ -16,13 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot be emptied still fails it). The finalization receipt `Archive/evaluation` is renamed `Run bundle/evaluation`.
   Callers that want both outputs must archive in a separate run; benchmark harnesses can drop their
   `DAYDREAM_ARCHIVE_DIR` redirection
-  ([#1988](https://github.com/existential-birds/daydream/issues/1988)).
+  ([#1988](https://github.com/existential-birds/daydream/issues/1988), #1998).
 
 - `BudgetLedger` holds only budget state: the write-only `reserved` field and the `investigation` mode flag are removed,
   along with `carve(reserved=...)`. `run_agent` now treats a call with `review_system_instructions` as a committed-review
   dispatch (absolute deadline required, dispatch-time allocation snapshots, staged output, 128 KiB per-turn text cap),
   so committed-review behaviour is unchanged. Internal API only
-  ([#1991](https://github.com/existential-birds/daydream/issues/1991)).
+  ([#1991](https://github.com/existential-birds/daydream/issues/1991), #1995).
 
 - Exploration pre-scan specialists run under one plain budget ledger: 50 tool calls and a 1020-second wall
   allowance, both scaled by the review's diff size and bounded by its shared discovery deadline. A specialist
@@ -30,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exploration is marked incomplete and only fully valid output it already produced is kept. Specialists
   previously had 16 tool calls, and their prompts no longer carry an investigation-allowance notice or stopping
   guidance; Pi still states the allowance in its budget preamble
-  ([#1993](https://github.com/existential-birds/daydream/issues/1993)).
+  ([#1993](https://github.com/existential-birds/daydream/issues/1993), #1997).
 
 ### Removed
 
@@ -40,21 +42,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result version; restart review" rather than migrated: rerun the review to produce a current result. The unused
   `BudgetLedger.observed` and `BudgetLedger.refunded` counters and `BudgetLedger.deny()` are removed as well. Denied
   and over-limit starts are still never charged and never shrink later allocations
-  ([#1992](https://github.com/existential-birds/daydream/issues/1992)).
+  ([#1992](https://github.com/existential-birds/daydream/issues/1992), #1996).
 
 - The `run_agent(review_limits=..., finalization_context=...)` rescue protocol (`ReviewLimits`,
   `review_limits_for_scope`, `daydream/review_evidence.py`, `REVIEW_STOPPING_GUIDANCE`) and backend finalization
   mode (`finalization=` on Claude, Codex and Pi, `supports_finalization`, sanctioned-input `finalization_text`).
   New request evidence no longer records the `finalization` control or Pi's `no_tools` control; nothing reads them
   back, so archived evidence that carries them still loads
-  ([#1993](https://github.com/existential-birds/daydream/issues/1993)).
+  ([#1993](https://github.com/existential-birds/daydream/issues/1993), #1997).
 
 ### Fixed
 
 - `--base` help now names the actual default (the target PR's base with `--comment`, or with `--findings-out` unless
   `--diagram-only`; else the base of `--branch`'s open PR, if any; otherwise `origin/HEAD`, else `main`, else
   `master`), and `--test-command` help says the command is split with shell-style quoting and run without a shell
-  from the repository root ([#1989](https://github.com/existential-birds/daydream/issues/1989)).
+  from the repository root ([#1989](https://github.com/existential-birds/daydream/issues/1989), #1998).
 
 ## [0.39.1] - 2026-11-30
 
@@ -3687,7 +3689,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.39.1...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.40.0...HEAD
+[0.40.0]: https://github.com/existential-birds/daydream/compare/v0.39.1...v0.40.0
 [0.39.1]: https://github.com/existential-birds/daydream/compare/v0.39.0...v0.39.1
 [0.39.0]: https://github.com/existential-birds/daydream/compare/v0.38.1...v0.39.0
 [0.38.1]: https://github.com/existential-birds/daydream/compare/v0.38.0...v0.38.1
