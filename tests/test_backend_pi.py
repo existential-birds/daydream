@@ -845,7 +845,6 @@ async def _pi_request_event_config_matches_exact_argv_case(monkeypatch: pytest.M
         Path("/tmp"),
         "structured please",
         output_schema=schema,
-        finalization=mode == "finalization",
         validate_structured_output=mode != "validation-opt-out",
         read_only=True,
         persist_session=False,
@@ -864,14 +863,11 @@ async def _pi_request_event_config_matches_exact_argv_case(monkeypatch: pytest.M
     config = request.config
     assert isinstance(config, PiRequestConfig)
     assert config.read_only is True
-    if mode == "finalization":
-        assert "--no-tools" in flat_args and config.selected_tools_count == 0
-    else:
-        assert flat_args[flat_args.index("--tools") + 1] == "read,find,ls,grep" + (
-            ",structured_output" if mode == "native" else ""
-        )
-        assert config.selected_tools_count == (5 if mode == "native" else 4)
-        assert config.selected_tools_present is True
+    assert flat_args[flat_args.index("--tools") + 1] == "read,find,ls,grep" + (
+        ",structured_output" if mode == "native" else ""
+    )
+    assert config.selected_tools_count == (5 if mode == "native" else 4)
+    assert config.selected_tools_present is True
     assert config.no_skills is True and "--no-skills" in flat_args
     assert config.schema_emulated is (mode not in {"native", "no-schema"})
     assert config.persist_session is False and "--no-session" in flat_args
@@ -882,15 +878,14 @@ async def _pi_request_event_config_matches_exact_argv_case(monkeypatch: pytest.M
     assert config.model_mode == "single"
     # System preamble is invocation-level content, never a config value.
     assert request.system_prompt is not None
-    if mode != "finalization":
-        assert "Attempt dispatch-time snapshot:" in request.system_prompt
-        assert "tool-call allocation is uncapped" in request.system_prompt
-        # No review mode the preamble names is gone: it speaks of no staged review.
-        assert "staged" not in request.system_prompt
+    assert "Attempt dispatch-time snapshot:" in request.system_prompt
+    assert "tool-call allocation is uncapped" in request.system_prompt
+    # No review mode the preamble names is gone: it speaks of no staged review.
+    assert "staged" not in request.system_prompt
 
 
 async def test_pi_request_event_config_matches_exact_argv() -> None:
-    for mode in ["native", "no-schema", "finalization", "validation-opt-out"]:
+    for mode in ["native", "no-schema", "validation-opt-out"]:
         with pytest.MonkeyPatch.context() as mp:
             try:
                 await _pi_request_event_config_matches_exact_argv_case(monkeypatch=mp, mode=mode)

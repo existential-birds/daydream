@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `BudgetLedger` holds only budget state: the write-only `reserved` field and the `investigation` mode flag are removed,
+  along with `carve(reserved=...)`. `run_agent` now treats a call with `review_system_instructions` as a committed-review
+  dispatch (absolute deadline required, dispatch-time allocation snapshots, staged output, 128 KiB per-turn text cap),
+  so committed-review behaviour is unchanged. Internal API only
+  ([#1991](https://github.com/existential-birds/daydream/issues/1991)).
+
+- Exploration pre-scan specialists run under one plain budget ledger: 50 tool calls and a 1020-second wall
+  allowance, both scaled by the review's diff size and bounded by its shared discovery deadline. A specialist
+  that stops (a budget limit or a policy veto) no longer gets a tool-less turn to synthesize a mapping:
+  exploration is marked incomplete and only fully valid output it already produced is kept. Specialists
+  previously had 16 tool calls, and their prompts no longer carry an investigation-allowance notice or stopping
+  guidance; Pi still states the allowance in its budget preamble
+  ([#1993](https://github.com/existential-birds/daydream/issues/1993)).
+
 ### Removed
 
 - **Breaking (0.y.z):** committed-review execution entries no longer record `observed_starts` or `overshoot`; each
@@ -17,13 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and over-limit starts are still never charged and never shrink later allocations
   ([#1992](https://github.com/existential-birds/daydream/issues/1992)).
 
-### Changed
-
-- `BudgetLedger` holds only budget state: the write-only `reserved` field and the `investigation` mode flag are removed,
-  along with `carve(reserved=...)`. `run_agent` now treats a call with `review_system_instructions` as a committed-review
-  dispatch (absolute deadline required, dispatch-time allocation snapshots, staged output, 128 KiB per-turn text cap),
-  so committed-review behaviour is unchanged. Internal API only
-  ([#1991](https://github.com/existential-birds/daydream/issues/1991)).
+- The `run_agent(review_limits=..., finalization_context=...)` rescue protocol (`ReviewLimits`,
+  `review_limits_for_scope`, `daydream/review_evidence.py`, `REVIEW_STOPPING_GUIDANCE`) and backend finalization
+  mode (`finalization=` on Claude, Codex and Pi, `supports_finalization`, sanctioned-input `finalization_text`).
+  New request evidence no longer records the `finalization` control or Pi's `no_tools` control; nothing reads them
+  back, so archived evidence that carries them still loads
+  ([#1993](https://github.com/existential-birds/daydream/issues/1993)).
 
 ## [0.39.1] - 2026-11-30
 

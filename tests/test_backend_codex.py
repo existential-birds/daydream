@@ -495,7 +495,7 @@ async def test_codex_read_only_resume_is_refused(linked_worktree: tuple[Path, Pa
         # and their instructions are never dropped silently without them.
         binding = HostToolBinding(deadline=asyncio.get_running_loop().time() + 30, accept=lambda value: value)
         unsupported: tuple[dict[str, Any], ...] = (
-            {"host_tools": binding}, {"host_tools": binding, "read_only": True, "finalization": True},
+            {"host_tools": binding},
             {"host_tools": binding, "read_only": True, "continuation": token},
             {"host_tools": binding, "read_only": True, "agents": {"explorer": {}}},
             {"host_tools": binding, "read_only": True, "output_schema": None}, {"review_instructions": "policy"})

@@ -1069,7 +1069,7 @@ host result bound. Native tools are `Read`, `Grep`, `Glob` and `Bash`; strict MC
 configuration excludes other servers, and native `StructuredOutput` is not offered.
 The dangerous-command and background-Bash guards stay on; the read-only guard also
 allows exactly the three host names, never a wildcard (`allowed_tools` only preapproves
-under the bypass permission mode). Improve's audit root, finalization, continuation,
+under the bypass permission mode). Improve's audit root, continuation,
 agents, writes and persisted sessions are refused before any client starts. The
 assignment's system instructions become Claude's system prompt, one command-line argument
 under the same platform bound as Codex's; the first message reaches the CLI on standard input.
@@ -1113,7 +1113,7 @@ HTTP with JSON responses, `POST` only) offering `review_source`, `review_admit` 
 `structured_output` at their exact bound schemas. The adapter registers it with additive
 `-c` overrides on that one command; Daydream writes nothing to the Codex home and no
 credential file. The native `--output-schema` is not used: the accepted host submission
-is the only result. Finalization, continuation, agents and writable invocations are
+is the only result. Continuation, agents and writable invocations are
 refused before any process or server starts, and the disposable read-only checkout is kept.
 
 - Registration: the server URL, a bearer token read from the child environment,
@@ -1261,7 +1261,7 @@ environment becomes the child's `HOME`.
 - Failures: `result.error: "interrupted"` is cancellation; `authentication failed or timed
   out` is a non-retryable configuration error; a stderr `AGY_ERROR: {...}` line supplies
   `retryable`.
-- Not offered: Improve, `agents`, finalization, an audit root, a budget preamble or a
+- Not offered: Improve, `agents`, an audit root, a budget preamble or a
   capacity preflight. `persist_session=False` returns no continuation, but `agy` still
   stores the conversation in its home.
 

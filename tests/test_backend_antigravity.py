@@ -90,7 +90,7 @@ async def test_recorded_read_only_turn_becomes_events_and_per_step_usage(
     request = events[0]
     assert isinstance(request, RequestEvent) and request.model_name is None
     assert request_config_controls(request.config) == {
-        "finalization": None, "temperature": None, "read_only": True, "persist_session": True,
+        "temperature": None, "read_only": True, "persist_session": True,
         "continuation_mode": "fresh", "model_mode": "single", "tools_count": 4, "native_output_schema": False,
         "host_mcp": False, "dedicated_home": False}
     version = next(event for event in events if isinstance(event, DiagnosticEvent))

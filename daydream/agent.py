@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 from daydream import clock
 from daydream.agent_output import StructuredOutputFailure as StructuredOutputFailure, resolve_output
 from daydream.agent_retry import _plan_retry_delay, _resolve_retry_settings, _retry_hint
-from daydream.artifact_visibility import ArtifactVisibilityError, artifact_session_active, assert_model_cwd_clean
+from daydream.artifact_visibility import artifact_session_active, assert_model_cwd_clean
 from daydream.backends import (
     AgentEvent,
     AgentEventStream,
@@ -40,27 +40,22 @@ from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.diagnostics import exception_text, sanitize_verbose_message
 from daydream.extensions import get_registry
 from daydream.host_tools import HostToolBinding
-from daydream.observability.spans import agent_scope, attempt_scope, record_stop
+from daydream.observability.spans import agent_scope, attempt_scope
 from daydream.outage_circuit import CIRCUIT_CLOSED, CIRCUIT_HALF_OPEN
 from daydream.prompt_budget import PreparedSanctionedInputs
 from daydream.prompts.grounding import (
     READ_ONLY_ANTIGRAVITY_SEARCH_GUIDANCE,
     READ_ONLY_PI_SEARCH_GUIDANCE,
     REPOSITORY_SEARCH_GUIDANCE,
-    REVIEW_STOPPING_GUIDANCE,
 )
 from daydream.retry_policy import FailureClass, classify_failure
 from daydream.review_budget import (
     BUDGET_REASON_CODES,
     BudgetLedger,
     ReasonCode,
-    ReviewLimits,
     StopRecord,
     reason_for_exception,
-    review_deadline,
-    review_limits_for_scope,
 )
-from daydream.review_evidence import FinalizationContext, ReviewEvidence
 from daydream.run_context import (
     RunContext,
     bind_run_context,
@@ -271,8 +266,6 @@ async def run_agent(
     require_full_schema: bool = False,
     sanctioned_inputs: PreparedSanctionedInputs | None = None,
     run_context: RunContext | None = None,
-    review_limits: ReviewLimits | None = None,
-    finalization_context: FinalizationContext | None = None,
     review_system_instructions: str | None = None,
     review_stage_scope_id: str | None = None,
     host_tools: HostToolBinding | None = None,
@@ -285,16 +278,15 @@ async def run_agent(
     tool-call count. Its relative wall allowance is anchored here, after admission,
     so queue time is never charged. ``review_system_instructions`` marks a committed-review
     dispatch: its ledger must have an absolute deadline, and its dispatch-time allocation
-    snapshots are rendered to the model. Bounded ``review_limits`` calls may use
-    review_evidence; failure/cutoff blocks automatic serialization. Host tools charge the
-    same ledger. The third value is the invocation's :class:`StopRecord`, or ``None`` when the turn ended on its own; an
-    invocation that raises leaves its stop on the ledger's ``stopped``.
+    snapshots are rendered to the model. Host tools charge the same ledger. The third
+    value is the invocation's :class:`StopRecord`, or ``None`` when the turn ended on its
+    own; an invocation that raises leaves its stop on the ledger's ``stopped``.
     """
     if host_tools is not None:
         if not getattr(backend, "supports_host_tools", False):
             raise NotImplementedError(f"{type(backend).__name__} does not support host tools")
-        if continuation is not None or review_limits is not None:
-            raise ValueError("host tools require a fresh tools-enabled invocation without review finalization")
+        if continuation is not None:
+            raise ValueError("host tools require a fresh invocation")
         if budget is None:
             budget = host_tools.budget
         elif budget is not host_tools.budget:
@@ -305,17 +297,12 @@ async def run_agent(
         raise ValueError("a committed-review dispatch requires an absolute deadline")
     if sanctioned_inputs is not None:
         # Callers may already have rendered this suffix. Move it after the
-        # host's budget/finalization instructions without duplicating inputs.
+        # host's budget instructions without duplicating inputs.
         rendered_suffix = sanctioned_inputs.render_prompt("")
         if rendered_suffix and prompt.endswith(rendered_suffix):
             prompt = prompt.removesuffix(rendered_suffix)
     context = resolve_run_context(run_context)
-    if committed and review_limits is not None:
-        raise ValueError("a committed-review dispatch replaces review_limits")
-    evidence = ReviewEvidence(output_schema) if review_limits is not None else None
     review_instructions = review_system_instructions
-    turn = budget
-    hard_deadline = budget.deadline
     if committed:
         budget_instructions = (
             "Reviewer dispatch-time snapshot: hard wall allowance: "
@@ -323,30 +310,11 @@ async def run_agent(
             f"current invocation allocation: {budget.remaining_tool_calls} tool calls. "
             "Future-stage reserves are already excluded from this allocation; do not subtract them again. "
         )
-    if review_limits is not None:
-        review_limits = review_limits_for_scope(review_limits)
-        started = clock.monotonic()
-        bounds = [started + review_limits.investigation_s + review_limits.finalization_s]
-        if budget.deadline is not None:
-            bounds.append(budget.deadline)
-        shared = review_deadline(discovery=review_limits.discovery)
-        if shared is not None:
-            bounds.append(shared)
-        hard_deadline = min(bounds)
-        investigation_deadline = max(
-            started, min(started + review_limits.investigation_s, hard_deadline - review_limits.finalization_s),
-        )
-        turn = budget.carve(budget.owner, limit=review_limits.tool_calls, deadline=investigation_deadline)
-        budget_instructions = (
-            f"Investigation allowance: at most {max(0.0, investigation_deadline - started):g} seconds and "
-            f"{turn.limit} tool calls. " + REVIEW_STOPPING_GUIDANCE
-        )
-    if committed or review_limits is not None:
         prompt += "\n\n" + budget_instructions
         review_instructions = "\n\n".join(
             item for item in (review_system_instructions, budget_instructions) if item
         )
-    search_turn = read_only or review_limits is not None or committed
+    search_turn = read_only or committed
     if search_turn and phase in {
         DaydreamPhase.REVIEW, DaydreamPhase.DEEP, DaydreamPhase.EXPLORATION, DaydreamPhase.VERIFY,
         DaydreamPhase.CHALLENGE,
@@ -370,7 +338,7 @@ async def run_agent(
         observed.content("traceloop.entity.input", {"prompt": prompt, "output_schema": output_schema})
         try:
             result = await _run_agent(
-                backend, cwd, prompt, phase=phase, budget=turn, output_schema=output_schema,
+                backend, cwd, prompt, phase=phase, budget=budget, output_schema=output_schema,
                 result_schema=result_schema, progress_callback=progress_callback,
                 continuation=continuation, agents=agents, read_only=read_only,
                 persist_session=persist_session,
@@ -378,62 +346,15 @@ async def run_agent(
                 require_full_schema=require_full_schema,
                 sanctioned_inputs=sanctioned_inputs,
                 run_context=context,
-                review_evidence=evidence,
                 review_instructions=review_instructions,
-                committed=committed,
                 review_stage_scope_id=review_stage_scope_id,
                 host_tools=host_tools,
             )
         finally:
             # One record per stop, including one that ends in an exception.
-            if turn.stopped is not None:
-                observed.attrs(turn.stopped.attributes())
-                _retain_stop(phase, turn.stopped)
-        if (evidence is not None and review_limits is not None and result[2] is not None
-                and result[2].code in BUDGET_REASON_CODES):
-            partial, token, reason = result
-            if evidence.valid(partial):
-                result = (partial, token, reason)
-            elif evidence.checkpoint is not None:
-                result = (evidence.checkpoint, token, reason)
-            elif hard_deadline is not None and clock.monotonic() < hard_deadline:
-                try:
-                    captured = (
-                        sanctioned_inputs.finalization_text(
-                            backend, cwd, read_only,
-                            input_priority=finalization_context.input_priority if finalization_context else (),
-                        )
-                        if sanctioned_inputs is not None else ""
-                    )
-                    final_prompt = evidence.finalization_prompt(
-                        finalization_context or FinalizationContext(task=phase.value), captured,
-                    )
-                    final_budget = BudgetLedger(budget.owner, limit=0, deadline=min(
-                        hard_deadline, clock.monotonic() + review_limits.finalization_s)).anchor()
-                    try:
-                        finalized, _, final_reason = await _run_agent(
-                            backend, cwd, final_prompt, phase=phase, budget=final_budget,
-                            output_schema=output_schema, progress_callback=progress_callback,
-                            require_full_schema=require_full_schema,
-                            read_only=read_only, persist_session=persist_session, finalization=True,
-                            sanctioned_inputs=sanctioned_inputs, run_context=context,
-                        )
-                    finally:
-                        # The investigation stop stays on the span's attributes; this one is an event.
-                        if final_budget.stopped is not None:
-                            record_stop(final_budget.stopped)
-                            _retain_stop(phase, final_budget.stopped)
-                    if final_reason is None and (
-                        evidence.valid(finalized) or (output_schema is None and isinstance(finalized, str))
-                    ):
-                        result = (finalized, None, reason)
-                except ArtifactVisibilityError:
-                    raise
-                except Exception:  # finalization must not erase the original incomplete result
-                    _logger.warning("Review finalization failed; retaining incomplete output")
-            # Budget-limited outputs use full validation, never shape-only salvage.
-            if output_schema is not None and not evidence.valid(result[0]):
-                result = ("", None, reason)
+            if budget.stopped is not None:
+                observed.attrs(budget.stopped.attributes())
+                _retain_stop(phase, budget.stopped)
         if output_schema is not None and not committed and not isinstance(result[0], str):
             present_result(context.policy, result[0])
         observed.output(result[0])
@@ -497,10 +418,7 @@ async def _run_agent(
     require_full_schema: bool = False,
     sanctioned_inputs: PreparedSanctionedInputs | None = None,
     run_context: RunContext,
-    review_evidence: ReviewEvidence | None = None,
     review_instructions: str | None = None,
-    committed: bool = False,
-    finalization: bool = False,
     review_stage_scope_id: str | None = None,
     host_tools: HostToolBinding | None = None,
 ) -> tuple[str | Any, ContinuationToken | None, StopRecord | None]:
@@ -516,9 +434,10 @@ async def _run_agent(
     attempt's progress.
 
     Structured primary and extracted results share the salvage gate. Callers that
-    validate downstream may opt out; bounded review finalization is handled by
-    the public run_agent wrapper.
+    validate downstream may opt out. ``review_instructions`` exists only for a
+    committed-review dispatch, which stages its output.
     """
+    committed = review_instructions is not None
     output_parts: list[str] = []
     assistant_turn_bytes, assistant_turn_overflow = 0, False
     completed_assistant_text: str | None = None
@@ -572,8 +491,6 @@ async def _run_agent(
                 if remaining_calls is not None:
                     remaining_calls += pending_refund  # what this retry gets once it dispatches
                 refund_point = budget.charged
-                if review_evidence is not None:
-                    review_evidence.reset()
                 # A retried attempt starts with no stop: one observed before an escaped failure is not its own.
                 stop_code, stop, budget.stopped = None, None, None
                 # Never dispatch an attempt once the deadline is spent: the
@@ -616,8 +533,6 @@ async def _run_agent(
                     }
                     if host_tools is not None:
                         execute_kwargs["host_tools"] = host_tools
-                    if finalization and getattr(backend, "supports_finalization", False):
-                        execute_kwargs["finalization"] = True
                     # Host-tool adapters serve committed-review instructions as the system prompt.
                     supports_review_instructions = (host_tools is not None
                                                     or bool(getattr(backend, "supports_review_instructions", False)))
@@ -725,8 +640,6 @@ async def _run_agent(
                                 if deadline_expired and not (native_output and isinstance(event, ToolStartEvent)):
                                     stop_code = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
                                     break
-                                if review_evidence is not None:
-                                    review_evidence.observe(event)
                                 if isinstance(event, RequestEvent):
                                     # A host-tool submission is the only output; prose never becomes it.
                                     native_output = host_tools is not None or (
@@ -995,8 +908,6 @@ async def _run_agent(
 
     if native_output and stop is not None:
         structured_result = None
-        if review_evidence is not None:
-            review_evidence.checkpoint = None
     output = resolve_output(
         structured_result, raw, native_output=native_output, text_overflow=text_overflow,
         output_schema=result_schema if result_schema is not None else output_schema,

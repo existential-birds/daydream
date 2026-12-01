@@ -6,27 +6,16 @@ import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from daydream import clock
-from daydream.config import REVIEWER_TOOL_CALL_BUDGET
 from daydream.output_schema import strict_object
 from daydream.retry_policy import FailureClass, classify_failure
 
 if TYPE_CHECKING:
     from daydream.backends.lifecycle import BackendLifecycleSnapshot
-
-
-@dataclass(frozen=True)
-class ReviewLimits:
-    """Investigation bounds plus a separate, bounded evidence finalization turn."""
-
-    investigation_s: float = 480
-    finalization_s: float = 120
-    tool_calls: int = REVIEWER_TOOL_CALL_BUDGET
-    discovery: bool = True
 
 
 _review_deadline: ContextVar[tuple[float, float] | None] = ContextVar("review_deadline", default=None)
@@ -44,17 +33,6 @@ def review_scale_for_diff(diff: str) -> int:
     if lines > 1_000 or size > 64 * 1024:
         return 3
     return 1
-
-
-def review_limits_for_scope(limits: ReviewLimits) -> ReviewLimits:
-    """Scale a role's time and call allowances together, once, by the run's diff-size tier."""
-    scale = _review_scale.get()
-    return replace(
-        limits,
-        investigation_s=limits.investigation_s * scale,
-        finalization_s=limits.finalization_s * scale,
-        tool_calls=limits.tool_calls * scale,
-    )
 
 
 def review_scale_for_scope() -> int:

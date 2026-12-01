@@ -15,6 +15,7 @@ _ISSUES_SCHEMA = result_array_schema("issues", {"id": {"type": "integer"}, "desc
 def test_schema_selection_reports_content_free_rejections() -> None:
     """Selection is driven by the boundary's acceptance predicate, never span size."""
     assert extract_json("") is None
+    assert extract_json("```json\n42\n```") == 42  # Only a stripped fence leaves a bare scalar to parse.
     sel = extract_json_by_schema('["module", "moduleVersion", "surface"]',
                                  schema=_ISSUES_SCHEMA, accept=validates_schema)
     assert sel.value is None

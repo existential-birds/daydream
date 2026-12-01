@@ -111,46 +111,6 @@ class PreparedSanctionedInputs:
             text = text.replace(common_parent, "sanctioned artifact storage")
         return text
 
-    def finalization_text(
-        self, backend: object, cwd: Path, read_only: bool, *, input_priority: tuple[str, ...] = (),
-    ) -> str:
-        """Read bounded prefixes for tool-less output, validating the whole input first.
-
-        Exact-path captures retain identity/hash; recheck that identity before exposing
-        any newly captured bytes."""
-        self.revalidate(backend, cwd, read_only)
-        blocks: list[str] = []
-        remaining = 24000
-        aggregate = 0
-        priorities = {label: index for index, label in enumerate(input_priority)}
-        inputs = sorted(self.inputs, key=lambda item: priorities.get(item.label, len(priorities)))
-        for item in inputs:
-            if item.pointer_only:
-                blocks.append(
-                    f"Reference {item.label!r}: {item.path} (not captured; use completed investigation evidence)"
-                )
-                continue
-            if remaining <= 0:
-                blocks.append("[remaining sanctioned inputs omitted; coverage incomplete]")
-                break
-            limit = min(remaining, 12000)
-            current = _capture_input(item.label, item.path, self.transport, aggregate, text_budget=limit,
-                                     staged_review=self.staged_review)
-            aggregate += current.size
-            if replace(current, text=item.text, prompt_visible=item.prompt_visible,
-                       inline_advisory=item.inline_advisory) != item:
-                raise SanctionedInputUnavailable(f"sanctioned input {item.label!r} changed before finalization")
-            text = current.text or ""
-            block = f"Input {item.label!r} (sha256={item.sha256}):\n{text}"
-            remaining -= len(block.encode("utf-8"))
-            blocks.append(block)
-            if len(text.encode("utf-8")) < item.size:
-                blocks.append("[input truncated; missing bytes do not establish coverage]")
-        rendered = truncate_utf8_to_budget("\n\n".join(blocks), 24000, "[sanctioned context truncated]")
-        if self.transport is SanctionedInputTransport.INLINE and self.inputs:
-            rendered = self._scrub_private_paths(rendered)
-        return rendered
-
     def revalidate(self, backend: object, cwd: Path, read_only: bool) -> None:
         """Fail closed if call identity or any captured file changed."""
         if backend is not self.backend_identity:

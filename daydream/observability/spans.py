@@ -332,8 +332,8 @@ def record_stop(stop: StopRecord) -> None:
     """Add a stop that no agent span carries as an event on the active span.
 
     ``run_agent`` writes the stop that ends an invocation as ``daydream.stop.*``
-    attributes on its agent span; a finalization turn's stop and a dispatch the host
-    refuses before any agent runs are ``daydream.stop`` events with those keys.
+    attributes on its agent span; a dispatch the host refuses before any agent runs is a
+    ``daydream.stop`` event with those keys.
     """
     _record_active_event("daydream.stop", stop.attributes())
 

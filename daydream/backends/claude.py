@@ -673,15 +673,6 @@ def _build_audit_root_guard(
     return _guard
 
 
-async def _finalization_guard(
-    input_data: Any, tool_use_id: Any, context: Any,
-) -> HookJSONOutput:
-    """Deny investigation while preserving the SDK schema serialization tool."""
-    if isinstance(input_data, dict) and input_data.get("tool_name") == "StructuredOutput":
-        return {}
-    return _read_only_deny("finalization allows only structured output serialization")
-
-
 async def _read_only_guard(input_data: Any, tool_use_id: Any, context: Any) -> HookJSONOutput:
     """Allow only inspection tools and allowlisted Bash; malformed/unknown tools deny.
 
@@ -946,7 +937,6 @@ def _model_usage_totals(raw: dict[str, Any] | None) -> dict[str, ModelUsageTotal
 class ClaudeBackend:
     """Translate Claude SDK messages into the unified AgentEvent stream."""
 
-    supports_finalization = True
     supports_host_tools = True
 
     def __init__(
@@ -1011,7 +1001,6 @@ class ClaudeBackend:
         agents: dict[str, AgentDefinition] | None = None,
         read_only: bool = False,
         persist_session: bool = True,
-        finalization: bool = False,
         review_instructions: str | None = None,
         host_tools: HostToolBinding | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
@@ -1021,19 +1010,17 @@ class ClaudeBackend:
         foreign tokens cold-start. Preserve specialist agent names verbatim.
 
         read_only is enforced by PreToolUse hooks: allowed_tools does not restrict
-        tools under bypassPermissions. finalization removes investigative tools and
-        uses low effort for this invocation, retaining guards and StructuredOutput.
-        persist_session=False suppresses the terminal continuation token.
+        tools under bypassPermissions. persist_session=False suppresses the terminal continuation token.
 
         host_tools serves the binding's tools and terminal ``structured_output``
         from a fresh invocation-local SDK MCP server; ``review_instructions`` become
         its system prompt. Its result is the host-accepted submission, never prose.
         """
         if host_tools is not None:
-            if (self.audit_root is not None or finalization or continuation is not None or agents
+            if (self.audit_root is not None or continuation is not None or agents
                     or not read_only or persist_session or output_schema is None):
                 raise ValueError("Claude host tools require a fresh, nonpersistent read-only invocation with a "
-                                 "terminal schema, without audit isolation, finalization, continuation or agents")
+                                 "terminal schema, without audit isolation, continuation or agents")
             host_tools.configure_schema(output_schema)
         elif review_instructions is not None:
             raise ValueError("Claude review instructions are served only with host tools")
@@ -1056,7 +1043,7 @@ class ClaudeBackend:
                 raise ClaudeAgentError("audit isolation does not allow agents")
             persist_session = False
 
-        effort = _claude_effort("low") if finalization else self.reasoning_effort
+        effort = self.reasoning_effort
         # The host tool is the only submission authority; native StructuredOutput stays for other contracts.
         output_format = (
             {"type": "json_schema", "schema": output_schema}
@@ -1119,20 +1106,6 @@ class ClaudeBackend:
             "PreToolUse": [HookMatcher(matcher=_READ_ONLY_HOOK_MATCHER, hooks=pre_tool_use_hooks)]
         }
 
-        if finalization:
-            # `allowed_tools=[]` is a permission preapproval list, not tool
-            # removal under bypassPermissions. SDK tools=[] emits --tools "";
-            # the strict empty MCP config excludes externally configured tools.
-            # Keep existing guards and allow only the native schema serializer.
-            options.tools = []
-            options.allowed_tools = []
-            options.mcp_servers = {}
-            options.strict_mcp_config = True
-            assert options.hooks is not None
-            options.hooks.setdefault("PreToolUse", []).append(
-                HookMatcher(matcher=_READ_ONLY_HOOK_MATCHER, hooks=[_finalization_guard])
-            )
-
         # Resume the prior conversation when the caller threaded a claude-minted
         # token through. Options stay otherwise byte-stable so prefix caching
         # survives.
@@ -1183,14 +1156,13 @@ class ClaudeBackend:
             reasoning_effort=effort,
             output_schema=output_schema,
             config=ClaudeRequestConfig(
-                finalization=finalization,
                 tools_count=len(options.tools) if isinstance(options.tools, list) else None,
                 read_only=read_only,
                 persist_session=persist_session,
                 continuation_mode="resume" if resume_applied else "fresh",
                 model_mode="multi_or_dynamic" if agents_nonempty else "single",
                 permission_mode="bypassPermissions",
-                allowed_tools_count=len(allowed_tools) if finalization or allowed_tools else None,
+                allowed_tools_count=len(allowed_tools) if allowed_tools else None,
                 allowed_tools_present=bool(allowed_tools),
                 audit_tools_count=audit_tools_count,
                 audit_tools_present=audit_tools_present,

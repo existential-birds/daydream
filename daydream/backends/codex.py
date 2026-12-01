@@ -543,7 +543,6 @@ class CodexBackend:
     Translates Codex JSONL events into the unified AgentEvent stream.
     """
 
-    supports_finalization = True
     supports_host_tools = True
 
     # Codex operates in a disposable read-only clone of the workspace, so it
@@ -589,7 +588,7 @@ class CodexBackend:
     async def execute(
         self, cwd: Path, prompt: str, output_schema: dict[str, Any] | None = None,
         continuation: ContinuationToken | None = None, agents: dict[str, Any] | None = None,
-        read_only: bool = False, persist_session: bool = True, finalization: bool = False,
+        read_only: bool = False, persist_session: bool = True,
         review_instructions: str | None = None, host_tools: HostToolBinding | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
         """Observe the adapter delivery boundary while preserving invocation-local cleanup.
@@ -602,9 +601,9 @@ class CodexBackend:
         async with AsyncExitStack() as attempt:
             host: McpHostEndpoint | None = None
             if host_tools is not None:
-                if finalization or continuation is not None or agents or not read_only or output_schema is None:
+                if continuation is not None or agents or not read_only or output_schema is None:
                     raise ValueError("Codex host tools require a fresh read-only invocation with a terminal "
-                                     "schema, without finalization, continuation or agents")
+                                     "schema, without continuation or agents")
                 host_tools.configure_schema(output_schema)
                 if lifecycle is not None:
                     binding, collector = host_tools, lifecycle
@@ -618,7 +617,7 @@ class CodexBackend:
                 raise ValueError("Codex review instructions are served only with host tools")
             # The process is reaped before its endpoint's transport is released.
             stream = await attempt.enter_async_context(aclosing(self._execute(
-                cwd, prompt, output_schema, continuation, agents, read_only, persist_session, finalization,
+                cwd, prompt, output_schema, continuation, agents, read_only, persist_session,
                 review_instructions, host)))
             async for event in stream:
                 if lifecycle is not None:
@@ -634,7 +633,6 @@ class CodexBackend:
         agents: dict[str, Any] | None = None,
         read_only: bool = False,
         persist_session: bool = True,
-        finalization: bool = False,
         review_instructions: str | None = None,
         host: McpHostEndpoint | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
@@ -650,9 +648,7 @@ class CodexBackend:
         Keep native session identity but omit continuation for deleted checkouts.
         The default uses danger-full-access in the caller's cwd.
 
-        finalization caps effort at low, preserving lower levels. Codex has no tool
-        disable control, so callers retain the host zero-tool guard. persist_session=False
-        passes --ephemeral and never resumes or returns a continuation. Turn failures raise
+        persist_session=False passes --ephemeral and never resumes or returns a continuation. Turn failures raise
         CodexError; stdout silence raises retryable StreamStalledError and run_agent retries
         with a fresh subprocess.
 
@@ -874,8 +870,6 @@ class CodexBackend:
             if not persist_session:
                 args.append("--ephemeral")
             effort = self.reasoning_effort
-            if finalization:
-                effort = effort if effort in {"none", "minimal", "low"} else "low"
             if effort:
                 args.extend(["-c", f'model_reasoning_effort="{effort}"'])
             if schema_path:
@@ -940,7 +934,6 @@ class CodexBackend:
                 reasoning_effort=effort,
                 session_id=codex_resume_thread,
                 config=CodexRequestConfig(
-                    finalization=finalization,
                     sandbox_mode=(
                         "read-only" if read_only else "danger-full-access"
                     ),

@@ -169,10 +169,15 @@ def test_prepare_sanctioned_exact_inputs_enforces_resource_caps(tmp_path: Path) 
 def test_revalidate_fails_closed_on_vanished_or_over_budget_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Revalidation fails closed: a vanished input is re-captured once and surfaces the real error;
-    the unchanged-identity fast path enforces aggregate limits without rereading the file."""
+    """Revalidation fails closed: another backend or call mode is refused; a vanished input is re-captured
+    once and surfaces the real error; the unchanged-identity fast path enforces aggregate limits without
+    rereading the file."""
     artifact, backend, prepared = _captured_artifact(tmp_path)
     captured = prepared.inputs[0]
+    with pytest.raises(SanctionedInputUnavailable, match="backend changed"):
+        prepared.revalidate(ScriptedBackend(), tmp_path, read_only=False)
+    with pytest.raises(SanctionedInputUnavailable, match="call mode changed"):
+        prepared.revalidate(backend, tmp_path, read_only=True)
     artifact.unlink()
     capture_calls = _count_capture_calls(monkeypatch)
     with pytest.raises(SanctionedInputUnavailable, match="unavailable"):
