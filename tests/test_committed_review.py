@@ -1141,7 +1141,7 @@ def _object_population_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rou
         identity = ImmutableReviewInput.from_dict(value)
     monkeypatch.setattr(immutable, "_MAX_OBJECT_BYTES", 2 * 1024 * 1024)
     monkeypatch.setattr(immutable, "_MAX_FILES", 8)
-    with pytest.raises(git_ops.GitError, match="reconstructed object population exceeds the supported size"):
+    with pytest.raises(git_ops.SourceTooLargeError, match="reconstructed object population exceeds the supported size"):
         if route == "alternate":
             value = identity.to_dict()["materialization"]
             immutable.immutable_review_diff(repo, value["comparison_base_sha"], value["head_sha"])
@@ -1150,7 +1150,9 @@ def _object_population_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rou
                 pytest.fail("oversized object population reached source admission")
     assert not (tmp_path / "prepared").exists()
     if bundle is not None:
-        with pytest.raises(git_ops.GitError, match="reconstructed object population exceeds the supported size"):
+        with pytest.raises(
+            git_ops.SourceTooLargeError, match="reconstructed object population exceeds the supported size"
+        ):
             immutable.materialize_immutable_source(identity, bundle, tmp_path / "tree")
         assert not (tmp_path / "tree").exists()
 
@@ -1719,10 +1721,13 @@ async def _immutable_evidence_case(
         "in-place-checkout": "must be the tree materialize_immutable_source writes",
     }.get(fault, "differs from the captured head tree")
     bounded_source = fault in {"base-source-size", "source-total-size"}
+    expected_exc: type[Exception] = (
+        git_ops.SourceTooLargeError if bounded_source else ValueError if fault == "authority" else git_ops.GitError
+    )
     if bounded_source:
         tracemalloc.start()
     try:
-        with pytest.raises((ValueError, git_ops.GitError), match=expected):
+        with pytest.raises(expected_exc, match=expected) as raised:
             await run_committed_review(CommittedReviewRequest(
                 source, value["materialization"]["requested_base_sha"], hosted_policy=policy,
                 immutable_input=identity, immutable_bundle=bundle))
@@ -1732,6 +1737,8 @@ async def _immutable_evidence_case(
             tracemalloc.stop()
     if bounded_source:
         assert peak < 16 * 1024 * 1024
+    elif fault != "authority":
+        assert type(raised.value) is git_ops.GitError
     assert attempts == [] and not policy.output_dir.exists()
     if fault == "authority":
         assert not policy.private_base.exists()  # Authority admission precedes immutable source preparation.

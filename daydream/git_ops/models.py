@@ -98,6 +98,10 @@ class SnapshotPreparationError(GitError):
     """A standalone repository snapshot could not be established safely."""
 
 
+class SourceTooLargeError(GitError):
+    """Immutable source trees or diff exceed Daydream's supported size bounds."""
+
+
 @dataclass(frozen=True)
 class GitPathState:
     """Binary-safe identity for one exact repository path."""
