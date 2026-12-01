@@ -885,8 +885,8 @@ and one charged tool-call count. `run_agent` takes it as `budget=` and has no ot
 time, tool-call or turn limit; no backend receives a turn limit. A relative `wall_s` is
 anchored once when `run_agent` starts after admission, so queue time is not charged,
 and is never re-based. A carved child allocation charges and refunds its ancestors
-too. A child's tighter limit and deadline withhold capacity for later work; `start_floor`
-refuses a dispatch whose remaining calls cannot fit its minimum work. Without host tools,
+too. `start_floor` refuses a dispatch whose remaining calls cannot fit its minimum work.
+Without host tools,
 `run_agent` charges each observed tool start; a `HostToolBinding` charges the same
 ledger when it admits a native start (Pi's `/admit`, Claude's PreToolUse hook) before
 the start runs, and its deadline reads the ledger.

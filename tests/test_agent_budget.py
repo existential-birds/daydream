@@ -420,7 +420,7 @@ async def test_protected_submission_denials_do_not_trip_the_stream_ceiling(
     with anyio.fail_after(10):
         output, _, reason = await run_agent(
             backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
-            host_tools=binding, review_system_instructions="Assignment",
+            host_tools=binding,
         )
     assert (output, reason) == ("done", None) and binding.accepted and len(attempts) == 1 + retry
     assert (binding.calls, binding.denied_starts, ledger.observed) == (5, 2, 5)
@@ -616,7 +616,6 @@ async def test_pi_attempt_preamble_tracks_preparation_and_retry_spend(
     result, _, reason = await run_agent(
         backend, tmp_path, "Assigned work", phase=DaydreamPhase.DEEP, read_only=True, sanctioned_inputs=prepared,
         budget=BudgetLedger("stage", deadline=1300, limit=96, start_floor=1) if bounded else None,
-        review_system_instructions="Assignment" if bounded else None,
     )
     assert reason is None and result
     assert len(prompts) == 2

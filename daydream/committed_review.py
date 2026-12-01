@@ -1801,7 +1801,6 @@ class _Schedule:
             investigation_calls - cross_calls >= _MIN_WORK_CALLS * len(self.batches))
         cross_deadline = started + window / 2
         local_deadline = started + window * (3 / 8 if self.decompose else 1 / 2)
-        # Each phase ledger's tighter limit and deadline withhold calls and time for later required work.
         cross_floor = cross_calls if self.decompose else 0
         self.investigation = self.ledger.carve("committed:investigation", limit=investigation_calls,
                                                deadline=cross_deadline)

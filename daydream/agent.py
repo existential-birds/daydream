@@ -284,11 +284,10 @@ async def run_agent(
     ``budget`` is the invocation's one ledger: an absolute deadline and a charged
     tool-call count. Its relative wall allowance is anchored here, after admission,
     so queue time is never charged. ``review_system_instructions`` marks a committed-review
-    dispatch: its ledger must be absolute and is cumulative across invocations, and its
-    dispatch-time allocation snapshots are rendered to the model. Bounded ``review_limits``
-    calls may use review_evidence; failure/cutoff blocks automatic serialization. Host
-    tools charge the same ledger. The third value
-    is the invocation's :class:`StopRecord`, or ``None`` when the turn ended on its own; an
+    dispatch: its ledger must have an absolute deadline, and its dispatch-time allocation
+    snapshots are rendered to the model. Bounded ``review_limits`` calls may use
+    review_evidence; failure/cutoff blocks automatic serialization. Host tools charge the
+    same ledger. The third value is the invocation's :class:`StopRecord`, or ``None`` when the turn ended on its own; an
     invocation that raises leaves its stop on the ledger's ``stopped``.
     """
     if host_tools is not None:
