@@ -42,7 +42,7 @@ from daydream.backends.pi import (
     PiBackend,
     PiError,
 )
-from daydream.host_tools import HostToolBinding, UnsubmittedTurn
+from daydream.host_tools import HostTool, HostToolBinding, HostToolEndpoint, UnsubmittedTurn
 from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext
 from daydream.trajectory import DaydreamPhase
@@ -882,6 +882,10 @@ async def _pi_request_event_config_matches_exact_argv_case(monkeypatch: pytest.M
     assert "tool-call allocation is uncapped" in request.system_prompt
     # No review mode the preamble names is gone: it speaks of no staged review.
     assert "staged" not in request.system_prompt
+    assert request.tools is not None
+    assert [tool["name"] for tool in request.tools] == [
+        "read", "find", "ls", "grep", *(["structured_output"] if mode == "native" else []),
+    ]
 
 
 async def test_pi_request_event_config_matches_exact_argv() -> None:
@@ -892,6 +896,191 @@ async def test_pi_request_event_config_matches_exact_argv() -> None:
             except BaseException as exc:
                 exc.add_note(f"case: {mode}")
                 raise
+
+
+async def test_pi_request_event_hygiene_and_tool_schemas(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pi RequestEvent captures pre-attachment system_prompt and exact ordered read-only tool schemas."""
+    # Positional construction through timestamp stays intact with trailing optional fields.
+    assert RequestEvent("p", "sys", "m", "prov", "sid", "high", None, "2026-01-01T00:00:00Z").tools is None
+
+    agent_dir = tmp_path / "pi-agent-secret-dir"
+    agent_dir.mkdir()
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+    monkeypatch.setenv("PI_PROVIDER", "zai")
+    monkeypatch.setenv("PI_API_KEY", "sk-pi-env-secret-canary")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    schema = {"type": "object", "properties": {"findings": {"type": "array"}}, "required": ["findings"]}
+    review_source_schema = {
+        "type": "object",
+        "properties": {"target_id": {"type": ["string", "null"]}},
+        "required": ["target_id"],
+    }
+    review_admit_schema = {
+        "type": "object",
+        "properties": {"decisions": {"type": "array"}},
+        "required": ["decisions"],
+    }
+    custom_schema = {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
+
+    def _run_host_tools(with_custom: bool) -> HostToolBinding:
+        tools: dict[str, HostTool] = {
+            "review_source": HostTool(schema=review_source_schema, callback=lambda _args: {"ok": True}),
+            "review_admit": HostTool(schema=review_admit_schema, callback=lambda _args: {"ok": True}, mutating=True),
+        }
+        if with_custom:
+            tools["custom_lookup"] = HostTool(schema=custom_schema, callback=lambda _args: {"ok": True})
+        return HostToolBinding(
+            deadline=anyio.current_time() + 60,
+            accept=lambda value: value,
+            host_tools=tools,
+        )
+
+    for case in ("host_tools_native", "custom_host_tool", "non_native_read_only", "writable"):
+        captured: dict[str, Any] = {}
+        with_host_tools = case in {"host_tools_native", "custom_host_tool"}
+        binding = _run_host_tools(with_custom=(case == "custom_host_tool")) if with_host_tools else None
+        read_only = case != "writable"
+        validate_output = case != "non_native_read_only"
+
+        async def spawn(*args: str, env: dict[str, str], **kwargs: Any) -> Any:
+            if args[1:] == ("--version",):
+                return make_mock_process(["1.6.0"])
+            system_arg = args[args.index("--append-system-prompt") + 1]
+            captured["system_arg"] = system_arg
+            captured["system_file_text"] = Path(system_arg).read_text(encoding="utf-8")
+            if with_host_tools:
+                packet = json.loads(Path(env["DAYDREAM_PI_HOST_PACKET"]).read_text(encoding="utf-8"))
+                captured["host_packet"] = packet
+                async with httpx.AsyncClient(
+                    base_url=packet["url"], trust_env=False, headers={"Authorization": packet["authorization"]},
+                ) as client:
+                    await client.post(
+                        "/ready",
+                        json={
+                            "tool_name": packet["tool_name"],
+                            "schema": packet["schema"],
+                            "host_tools": packet["host_tools"],
+                        },
+                    )
+                    await client.post(
+                        "/admit",
+                        json={"id": "submit", "name": "structured_output", "arguments": {"findings": []},
+                              "terminal": True},
+                    )
+                    await client.post("/submit", json={"id": "submit", "arguments": {"findings": []}})
+            submit_call = {"type": "toolCall", "id": "submit", "name": "structured_output",
+                           "arguments": {"findings": []}}
+            reply = (
+                {"role": "assistant", "content": [submit_call], "stopReason": "toolUse"}
+                if with_host_tools
+                else {"role": "assistant", "content": [{"type": "text", "text": "ok"}], "stopReason": "stop"}
+            )
+            frames = [
+                {"type": "session", "id": "pi_ses_hygiene"},
+                *(({"type": "daydream_host_tools_ready"},) if with_host_tools else ()),
+                {"type": "agent_start"},
+                {"type": "turn_start"},
+                {"type": "message_start", "message": {"role": "assistant"}},
+                {"type": "message_end", "message": reply},
+                *(
+                    [
+                        {"type": "tool_execution_start", "toolCallId": "submit", "toolName": "structured_output",
+                         "args": {"findings": []}},
+                        {"type": "tool_execution_end", "toolCallId": "submit", "toolName": "structured_output",
+                         "isError": False, "result": {"content": [], "details": {"findings": []}}},
+                        {"type": "message_end", "message": {"role": "toolResult", "toolName": "structured_output",
+                                                            "toolCallId": "submit", "isError": False,
+                                                            "details": {"findings": []}}},
+                    ]
+                    if with_host_tools
+                    else []
+                ),
+                {"type": "turn_end", "message": reply},
+                {"type": "agent_end", "messages": []},
+                {"type": "agent_settled"},
+            ]
+            return make_mock_process([json.dumps(frame) for frame in frames])
+
+        with patch("daydream.backends._transport.asyncio.create_subprocess_exec", side_effect=spawn):
+            events = [
+                event
+                async for event in PiBackend(model="glm-5.2").execute(
+                    tmp_path,
+                    "Review",
+                    output_schema=schema,
+                    validate_structured_output=validate_output,
+                    read_only=read_only,
+                    persist_session=False,
+                    review_instructions="Inspect changed files only.",
+                    host_tools=binding,
+                )
+            ]
+
+        request = next(event for event in events if isinstance(event, RequestEvent))
+        assert request.system_prompt is not None
+        assert request.system_prompt == captured["system_file_text"]
+        assert "BOUNDED REPOSITORY REVIEW:\nInspect changed files only." in request.system_prompt
+        for forbidden in (
+            captured["system_arg"],
+            "daydream-pi-prompt-",
+            str(agent_dir),
+            "sk-pi-env-secret-canary",
+            "PI_API_KEY",
+            "ZAI_API_KEY",
+        ):
+            assert forbidden not in request.system_prompt
+        if with_host_tools:
+            packet = captured["host_packet"]
+            for secret in (packet["url"], packet["authorization"]):
+                assert secret not in request.system_prompt
+
+        if case == "writable":
+            assert request.tools is None
+            continue
+
+        assert request.tools is not None
+        serialized_tools = json.dumps(request.tools)
+        assert "sk-pi-env-secret-canary" not in serialized_tools
+        assert str(agent_dir) not in serialized_tools
+        if with_host_tools:
+            packet = captured["host_packet"]
+            assert packet["url"] not in serialized_tools and packet["authorization"] not in serialized_tools
+
+        expected_names = ["read", "find", "ls", "grep"]
+        if case == "host_tools_native":
+            expected_names.extend(["review_admit", "review_source", "structured_output"])
+        elif case == "custom_host_tool":
+            expected_names.extend(["custom_lookup", "review_admit", "review_source", "structured_output"])
+        assert [tool["name"] for tool in request.tools] == expected_names
+        assert all(set(tool) == {"name", "description", "parameters"} for tool in request.tools)
+
+        by_name = {tool["name"]: tool for tool in request.tools}
+        assert by_name["read"]["parameters"]["required"] == ["path"]
+        assert set(by_name["read"]["parameters"]["properties"]) == {"path", "offset", "limit"}
+        assert by_name["find"]["parameters"]["required"] == ["pattern"]
+        assert "required" not in by_name["ls"]["parameters"]
+        assert by_name["grep"]["parameters"]["required"] == ["pattern"]
+        assert "ignoreCase" in by_name["grep"]["parameters"]["properties"]
+        if with_host_tools:
+            assert binding is not None
+            assert "Read-only host lookup of the frozen captured review" in by_name["review_source"]["description"]
+            assert by_name["review_source"]["parameters"] == review_source_schema
+            assert "Admit a bounded batch of decisions/claims" in by_name["review_admit"]["description"]
+            assert by_name["review_admit"]["parameters"] == review_admit_schema
+            assert by_name["structured_output"]["description"] == (
+                "Submit the final result. Call this tool alone as your final action."
+            )
+            assert by_name["structured_output"]["parameters"] == schema
+            if case == "custom_host_tool":
+                assert by_name["custom_lookup"]["description"] == HostToolEndpoint(binding).description(
+                    "custom_lookup"
+                )
+                assert by_name["custom_lookup"]["parameters"] == custom_schema
+            # Returned schemas are deep copies: caller mutation does not alias host_tools or stock definitions.
+            by_name["read"]["parameters"]["required"].append("mutated")
+            by_name["review_source"]["parameters"]["required"].append("mutated")
+            assert "mutated" not in review_source_schema["required"]
 
 
 @pytest.mark.parametrize("real_spawn", [True, False])

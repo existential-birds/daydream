@@ -11,11 +11,13 @@ from typing import Any, cast
 
 import pytest
 
-from daydream.dataset import LocalRecordStore, StoreError, parse_run
+from daydream.backends import PiRequestConfig, RequestEvent, ResultEvent, TextEvent
+from daydream.dataset import LocalRecordStore, StoreError, evidence_document_view, parse_run, portable_evidence_document
 from daydream.dataset_capture import capture_run_record
 from daydream.run_config import RunConfig
+from daydream.trajectory import DaydreamPhase
 from tests.harness.dataset import observation, read_records, run_record
-from tests.harness.trajectory import portable_document
+from tests.harness.trajectory import make_recorder, observe_text_and_result, portable_document
 
 
 @pytest.fixture
@@ -290,3 +292,55 @@ def test_download_source_read_refuses_unsafe_provenance(
     path.write_text("[]")
     with pytest.raises(StoreError, match="invalid_download_source|unsafe_storage_path"):
         store.select_snapshot(observed_before="2100-01-01T00:00:00Z")
+
+
+async def test_commit_run_preserves_request_contexts_and_step_redaction_flags(tmp_path: Path) -> None:
+    """LocalRecordStore _TrajectoryChecks admits and preserves request_contexts and step redaction flags."""
+    recorder = make_recorder(tmp_path / "rec", session_id="run-ctx")
+    async with recorder:
+        async with recorder.invocation(phase=DaydreamPhase.REVIEW) as root_inv:
+            root_inv.observe(RequestEvent(
+                prompt="root",
+                system_prompt="root prompt TOKEN=sk-store-root-secret",
+                tools=[{"name": "read", "description": "Read", "parameters": {"type": "object"}}],
+                config=PiRequestConfig(read_only=True),
+            ))
+            observe_text_and_result(root_inv, "root step OPENAI_API_KEY=sk-store-step-secret")
+        async with recorder.fork("child") as child:
+            async with child.invocation(phase=DaydreamPhase.FIX) as child_inv:
+                child_inv.observe(RequestEvent(
+                    prompt="child",
+                    system_prompt="child prompt",
+                    tools=[{"name": "find", "description": "Bearer sk-store-tool-secret",
+                            "parameters": {"type": "object"}}],
+                    config=PiRequestConfig(read_only=True),
+                ))
+                child_inv.observe(TextEvent("child step clean"))
+                child_inv.observe(ResultEvent(structured_output=None, continuation=None))
+
+    documents = [
+        portable_evidence_document(recorder.path.read_bytes(), trajectory_id="run-ctx", session_id="run-ctx"),
+        portable_evidence_document(child.path.read_bytes(), trajectory_id=child.trajectory_id, session_id="run-ctx"),
+    ]
+    envelope = run_record("run-ctx", trajectories={"status": "available", "value": {
+        "root_trajectory_id": "run-ctx", "status": "complete", "cutoff_at": "2026-10-04T12:01:00Z",
+    }})
+    store = LocalRecordStore(tmp_path / "store")
+    assert store.commit_run(envelope, iter(documents)).committed
+
+    stored = store.read_records()["runs"][0]
+    root_doc, child_doc = stored["trajectories"]["value"]["documents"]
+    assert "sk-store-" not in json.dumps(stored)
+    root_view = evidence_document_view(root_doc)
+    child_view = evidence_document_view(child_doc)
+
+    assert len(root_view["extra"]["request_contexts"]) == 1
+    root_req = root_view["extra"]["subtrajectories"][0]["requests"][0]
+    assert root_req["context_sha256"] in root_view["extra"]["request_contexts"]
+    assert root_view["steps"][0]["extra"]["redacted"] is True
+    assert root_view["steps"][0]["extra"]["redacted_surfaces"] == ["message"]
+
+    assert len(child_view["extra"]["request_contexts"]) == 1
+    child_req = child_view["extra"]["subtrajectories"][0]["requests"][0]
+    assert child_req["context_sha256"] in child_view["extra"]["request_contexts"]
+    assert "redacted" not in child_view["steps"][0]["extra"]

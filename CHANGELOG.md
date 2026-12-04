@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Content-addressed `daydream.request.context` evidence records (post-redaction SHA-256 `context_sha256`,
+  `system_prompt_sha256`, and `tools_sha256` referenced from `daydream.subtrajectory.requests[]` and surfaced via
+  `read_document_view` `extra.request_contexts`, with pre-substitution `system_prompt` and ordered effective `tools`
+  from `PiBackend` when `read_only=True`) and structured `extra.redacted`, `extra.redacted_surfaces`, and
+  `extra.redaction_failed` step/context provenance flags
+  ([#2007](https://github.com/existential-birds/daydream/issues/2007)).
+
 ## [0.41.0] - 2026-12-01
 
 ### Added

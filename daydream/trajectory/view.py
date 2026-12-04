@@ -15,6 +15,7 @@ evidence: an unsealed document without a snapshot has no end time and no totals.
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from daydream.trajectory.billing import GENERIC_MODEL_LABELS
@@ -27,12 +28,36 @@ PHASE_EVENT = "daydream.phase_event"
 SUBTRAJECTORY_EVENT = "daydream.subtrajectory"
 PROFILE_EVENT = "daydream.profile"
 SNAPSHOT_EVENT = "daydream.evidence.snapshot"
+REQUEST_CONTEXT_EVENT = "daydream.request.context"
 
 
 def _upgrade(step: dict[str, Any], model_name: str) -> dict[str, Any]:
     if step.get("source") == "agent" and (step.get("model_name") or "") in GENERIC_MODEL_LABELS:
         return {**step, "model_name": model_name}
     return step
+
+
+def _merge_request_context_extra(existing_extra: Any, incoming_extra: dict[str, Any]) -> dict[str, Any]:
+    """Merge redaction provenance flags onto a content-addressed request context."""
+    merged: dict[str, Any] = copy.deepcopy(existing_extra) if isinstance(existing_extra, dict) else {}
+    for key, val in incoming_extra.items():
+        if key not in ("redacted", "redacted_surfaces", "redaction_failed"):
+            merged[key] = copy.deepcopy(val)
+    if merged.get("redacted") is True or incoming_extra.get("redacted") is True:
+        merged["redacted"] = True
+    seen_surfaces: list[str] = []
+    for source in (merged.get("redacted_surfaces"), incoming_extra.get("redacted_surfaces")):
+        if isinstance(source, (list, tuple)):
+            for item in source:
+                if isinstance(item, str) and item not in seen_surfaces:
+                    seen_surfaces.append(item)
+    if seen_surfaces or "redacted_surfaces" in merged or "redacted_surfaces" in incoming_extra:
+        canonical = [s for s in ("system_prompt", "tools") if s in seen_surfaces]
+        extras = [s for s in seen_surfaces if s not in ("system_prompt", "tools")]
+        merged["redacted_surfaces"] = [*canonical, *extras]
+    if merged.get("redaction_failed") is True or incoming_extra.get("redaction_failed") is True:
+        merged["redaction_failed"] = True
+    return merged
 
 
 def reduce_journal(contents: JournalContents) -> dict[str, Any]:
@@ -45,6 +70,7 @@ def reduce_journal(contents: JournalContents) -> dict[str, Any]:
     steps: dict[int, dict[str, Any]] = {}
     phase_events: list[dict[str, Any]] = []
     subtrajectories: list[dict[str, Any]] = []
+    request_contexts: dict[str, dict[str, Any]] = {}
     profile: dict[str, Any] | None = None
     snapshot: dict[str, Any] | None = None
     finished_after_snapshot: set[str] = set()
@@ -62,6 +88,24 @@ def reduce_journal(contents: JournalContents) -> dict[str, Any]:
             subtrajectories.append(body)
             if snapshot is not None and isinstance(body.get("invocation_id"), str):
                 finished_after_snapshot.add(body["invocation_id"])
+        elif name == REQUEST_CONTEXT_EVENT and isinstance(body, dict):
+            context_sha256 = body.get("context_sha256")
+            if isinstance(context_sha256, str) and context_sha256:
+                incoming_extra = body.get("extra") if isinstance(body.get("extra"), dict) and body["extra"] else None
+                existing = request_contexts.get(context_sha256)
+                if existing is None:
+                    context_entry: dict[str, Any] = {
+                        "context_sha256": context_sha256,
+                        "system_prompt_sha256": body.get("system_prompt_sha256"),
+                        "tools_sha256": body.get("tools_sha256"),
+                        "system_prompt": copy.deepcopy(body.get("system_prompt")),
+                        "tools": copy.deepcopy(body.get("tools")),
+                    }
+                    if incoming_extra is not None:
+                        context_entry["extra"] = _merge_request_context_extra(None, incoming_extra)
+                    request_contexts[context_sha256] = context_entry
+                elif incoming_extra is not None:
+                    existing["extra"] = _merge_request_context_extra(existing.get("extra"), incoming_extra)
         elif name == PROFILE_EVENT:
             profile = body
         elif name == SNAPSHOT_EVENT:
@@ -97,6 +141,8 @@ def reduce_journal(contents: JournalContents) -> dict[str, Any]:
         extra["phase_events"] = phase_events
     if subtrajectories or active:
         extra["subtrajectories"] = [*subtrajectories, *active]
+    if request_contexts:
+        extra["request_contexts"] = request_contexts
     if partial:
         extra["partial"] = True
     return {

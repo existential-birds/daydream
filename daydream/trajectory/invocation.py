@@ -7,8 +7,11 @@ document's evidence journal once the invocation finishes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import threading
+import weakref
 from dataclasses import dataclass, field
 from functools import singledispatchmethod
 from typing import TYPE_CHECKING, Any
@@ -40,17 +43,50 @@ from daydream.backends.lifecycle import (
     BackendLifecycleSnapshot,
     current_backend_lifecycle,
 )
+from daydream.json_utils import canonical_json
 from daydream.redaction import redact_value as redact_value
 from daydream.trajectory.billing import GENERIC_MODEL_LABELS, UsageLedger
 from daydream.trajectory.generation import _GenerationLedger
-from daydream.trajectory.redactor import redact_result_content, redact_step
+from daydream.trajectory.redactor import (
+    merge_step_redaction_extra,
+    redact_request_context,
+    redact_result_content_tracked,
+    redact_step,
+)
 from daydream.trajectory.types import DaydreamPhase as DaydreamPhase
+from daydream.trajectory.view import REQUEST_CONTEXT_EVENT
 
 if TYPE_CHECKING:
     from daydream.trajectory.recorder import EvidenceRecorder
 _console = ui.create_console()
 
 Step = dict[str, Any]
+
+_SEEN_CONTEXTS_LOCK = threading.RLock()
+_SEEN_CONTEXTS_BY_RECORDER: dict[int, tuple[weakref.ref[Any], set[str]]] = {}
+
+
+def _mark_context_seen(recorder: Any, context_key: str) -> bool:
+    """Return True once per distinct *context_key* for this *recorder* instance."""
+    rec_id = id(recorder)
+    with _SEEN_CONTEXTS_LOCK:
+        entry = _SEEN_CONTEXTS_BY_RECORDER.get(rec_id)
+        if entry is not None and entry[0]() is recorder:
+            seen = entry[1]
+        else:
+            seen = set()
+
+            def _cleanup(dead_ref: weakref.ref[Any]) -> None:
+                with _SEEN_CONTEXTS_LOCK:
+                    current = _SEEN_CONTEXTS_BY_RECORDER.get(rec_id)
+                    if current is not None and current[0] is dead_ref:
+                        _SEEN_CONTEXTS_BY_RECORDER.pop(rec_id, None)
+
+            _SEEN_CONTEXTS_BY_RECORDER[rec_id] = (weakref.ref(recorder, _cleanup), seen)
+        if context_key in seen:
+            return False
+        seen.add(context_key)
+        return True
 
 
 def _reasoning_extra(reasoning_tokens: int | None) -> dict[str, Any] | None:
@@ -417,16 +453,87 @@ class Invocation:
             host["open_dict"]["_observation_results"].append(result)
         else:
             index = host["closed_index"]
-            self.steps[index] = _with_observation_result(self.steps[index], redact_result_content(result))
+            redacted_result, changed, failed = redact_result_content_tracked(result)
+            updated_step = _with_observation_result(self.steps[index], redacted_result)
+            if changed or failed:
+                updated_step = {
+                    **updated_step,
+                    "extra": merge_step_redaction_extra(
+                        updated_step.get("extra"), surfaces={"observation"}, failed=failed
+                    ),
+                }
+            self.steps[index] = updated_step
 
     @_dispatch.register
     def _observe_request(self, event: RequestEvent) -> None:
-        # No prompt, environment, credential or native settings file contents.
+        # request_entry records only metadata and post-redaction digests (never raw prompt/tool text);
+        # daydream.request.context persists redacted system_prompt/tools. No env, credential, or native
+        # settings file contents are recorded.
         backend = {PiRequestConfig: 'pi', CodexRequestConfig: 'codex', ClaudeRequestConfig: 'claude',
                    OspreyRequestConfig: 'osprey', AntigravityRequestConfig: 'antigravity'}.get(type(event.config))
-        self._requests.append({"backend": backend,
-            "model": event.model_name, "provider": event.provider_name, "reasoning_effort": event.reasoning_effort,
-            "controls": request_config_controls(event.config)})
+        request_entry: dict[str, Any] = {
+            "backend": backend,
+            "model": event.model_name,
+            "provider": event.provider_name,
+            "reasoning_effort": event.reasoning_effort,
+            "controls": request_config_controls(event.config),
+        }
+        if event.system_prompt is not None or event.tools is not None:
+            redacted_ctx = redact_request_context(event.system_prompt, event.tools)
+            system_prompt_sha256 = (
+                hashlib.sha256(redacted_ctx.system_prompt.encode("utf-8")).hexdigest()
+                if redacted_ctx.system_prompt is not None
+                else None
+            )
+            tools_sha256 = (
+                hashlib.sha256(canonical_json(redacted_ctx.tools).encode("utf-8")).hexdigest()
+                if redacted_ctx.tools is not None
+                else None
+            )
+            context_sha256 = hashlib.sha256(
+                canonical_json({
+                    "system_prompt": redacted_ctx.system_prompt,
+                    "tools": redacted_ctx.tools,
+                }).encode("utf-8")
+            ).hexdigest()
+            request_entry["context_sha256"] = context_sha256
+            request_entry["system_prompt_sha256"] = system_prompt_sha256
+            request_entry["tools_sha256"] = tools_sha256
+            if redacted_ctx.redacted:
+                request_entry["redacted"] = True
+                request_entry["redacted_surfaces"] = list(redacted_ctx.redacted_surfaces)
+                if redacted_ctx.redaction_failed:
+                    request_entry["redaction_failed"] = True
+            context_key = (
+                f"{context_sha256}:{int(redacted_ctx.redacted)}:"
+                f"{','.join(redacted_ctx.redacted_surfaces)}:{int(redacted_ctx.redaction_failed)}"
+            )
+            if self.recorder is not None and _mark_context_seen(self.recorder, context_key):
+                body: dict[str, Any] = {
+                    "context_sha256": context_sha256,
+                    "system_prompt_sha256": system_prompt_sha256,
+                    "tools_sha256": tools_sha256,
+                    "system_prompt": redacted_ctx.system_prompt,
+                    "tools": redacted_ctx.tools,
+                }
+                if redacted_ctx.redacted:
+                    extra: dict[str, Any] = {
+                        "redacted": True,
+                        "redacted_surfaces": list(redacted_ctx.redacted_surfaces),
+                    }
+                    if redacted_ctx.redaction_failed:
+                        extra["redaction_failed"] = True
+                    body["extra"] = extra
+                self.recorder._record(
+                    REQUEST_CONTEXT_EVENT,
+                    body,
+                    {
+                        "daydream.trajectory.id": self.recorder.trajectory_id,
+                        "daydream.invocation.id": self.invocation_id,
+                        "daydream.request.context_sha256": context_sha256,
+                    },
+                )
+        self._requests.append(request_entry)
 
     @_dispatch.register
     def _observe_metrics(self, event: MetricsEvent) -> None:
