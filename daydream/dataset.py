@@ -322,30 +322,43 @@ def _run_envelope(
     try:
         if isinstance(raw, os.PathLike):
             line1, handle = _open_run_record_path(Path(os.fspath(raw)), max_record_bytes=max_record_bytes)
-            with _invalid("RunRecord"):
-                if not line1:
-                    raise ValueError("record")
-                value = json.loads(line1)
-                if not isinstance(value, dict):
-                    raise ValueError("schema_version")
-                section = value.get("trajectories")
-                payload = section.get("value") if isinstance(section, dict) else None
-                can_stream = (
-                    documents is None
-                    and isinstance(section, dict)
-                    and section.get("status") == "available"
-                    and isinstance(payload, dict)
-                    and "documents" not in payload
-                    and line1.endswith(b"\n")
-                )
-                if not can_stream:
-                    if handle.read(1):
-                        raise ValueError("record")
+            if not line1:
+                raise _InvalidRecord("invalid RunRecord: record")
+            try:
+                with _invalid("RunRecord"):
+                    value = json.loads(line1)
+            except _InvalidRecord:
+                if max_record_bytes is not None:
+                    remaining = max_record_bytes - len(line1)
+                    rest = handle.read(remaining + 1)
+                    if len(line1) + len(rest) > max_record_bytes:
+                        raise StoreError("record_too_large") from None
                 else:
-                    documents = _PathDocumentStream(
-                        handle, total_bytes=len(line1), max_record_bytes=max_record_bytes,
+                    rest = handle.read()
+                with _invalid("RunRecord"):
+                    value = json.loads(line1 + rest)
+            else:
+                with _invalid("RunRecord"):
+                    if not isinstance(value, dict):
+                        raise ValueError("schema_version")
+                    section = value.get("trajectories")
+                    payload = section.get("value") if isinstance(section, dict) else None
+                    can_stream = (
+                        documents is None
+                        and isinstance(section, dict)
+                        and section.get("status") == "available"
+                        and isinstance(payload, dict)
+                        and "documents" not in payload
+                        and line1.endswith(b"\n")
                     )
-                    keep_handle = True
+                    if not can_stream:
+                        if handle.read(1):
+                            raise ValueError("record")
+                    else:
+                        documents = _PathDocumentStream(
+                            handle, total_bytes=len(line1), max_record_bytes=max_record_bytes,
+                        )
+                        keep_handle = True
         elif isinstance(raw, (str, bytes)):
             if isinstance(raw, str):
                 try:
@@ -361,24 +374,26 @@ def _run_envelope(
                 if nl == -1 or nl == len(raw_bytes) - 1:
                     value = json.loads(raw_bytes)
                 else:
-                    if documents is not None or not raw_bytes.endswith(b"\n"):
-                        raise ValueError("record")
                     line1 = raw_bytes[:nl]
-                    if not line1.strip():
-                        raise ValueError("record")
-                    value = json.loads(line1)
-                    if not isinstance(value, dict):
-                        raise ValueError("schema_version")
-                    section = value.get("trajectories")
-                    payload = section.get("value") if isinstance(section, dict) else None
-                    if (
-                        not isinstance(section, dict)
-                        or section.get("status") != "available"
-                        or not isinstance(payload, dict)
-                        or "documents" in payload
-                    ):
-                        raise ValueError("record")
-                    documents = _iter_jsonl_documents(raw_bytes, nl + 1)
+                    try:
+                        value = json.loads(line1)
+                    except ValueError:
+                        value = json.loads(raw_bytes)
+                    else:
+                        if not isinstance(value, dict):
+                            raise ValueError("schema_version")
+                        if documents is not None or not raw_bytes.endswith(b"\n"):
+                            raise ValueError("record")
+                        section = value.get("trajectories")
+                        payload = section.get("value") if isinstance(section, dict) else None
+                        if (
+                            not isinstance(section, dict)
+                            or section.get("status") != "available"
+                            or not isinstance(payload, dict)
+                            or "documents" in payload
+                        ):
+                            raise ValueError("record")
+                        documents = _iter_jsonl_documents(raw_bytes, nl + 1)
         else:
             with _invalid("RunRecord"):
                 value = dict(raw)

@@ -147,3 +147,24 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     assert raw["original_task"]["value"]["diff"] == original_diff
     assert raw["original_task"]["value"]["analyzed_revision"]["head_sha"] == original_head
     assert all(document["session_id"] == raw["run_id"] for document in documents)
+
+    from daydream.dataset_capture import build_hosted_run_record_envelope
+    from daydream.trajectory import RunWriteSnapshot
+    from daydream.workspace import WorkContext
+
+    hosted_failed = build_hosted_run_record_envelope(
+        run_id="run-failed-pipe",
+        payload={
+            "analyzed_revision": {"head_sha": original_head, "merge_base_sha": original_head,
+                                  "diff_key": hashlib.sha256(b"").hexdigest()},
+            "findings": [], "assignments": [], "settings": {},
+            "terminal_result": {"pipeline_state": "failed", "analysis_state": "incomplete"},
+        },
+        diff="", target_dir=repo,
+        work=WorkContext(repo=repo, source=repo, base_branch="main", base_sha=original_head,
+                         head_branch="main", head_sha=original_head, is_ephemeral=False, run_id="run-failed-pipe"),
+        config=RunConfig(pr_repo="owner/repo", pr_number=1), identity=None,
+        selected=RunWriteSnapshot(status="complete", cutoff_at="2026-10-04T12:01:00Z",
+                                  root_trajectory_id="run-failed-pipe", documents=()),
+    )
+    assert hosted_failed["outcome"] == "failed"

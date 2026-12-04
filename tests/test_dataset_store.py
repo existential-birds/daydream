@@ -309,6 +309,25 @@ def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp
     assert next((bytes_store.root / "runs").iterdir()).read_text(encoding="utf-8") == expected
     assert next((path_store.root / "runs").iterdir()).read_text(encoding="utf-8") == expected
 
+    # Indented/pretty-printed single JSON inputs (str, bytes, Path) parse and commit to the identical shard.
+    pretty_env_str = json.dumps(envelope, indent=2)
+    pretty_env_bytes = pretty_env_str.encode("utf-8")
+    pretty_env_path = tmp_path / "pretty-envelope.json"
+    pretty_env_path.write_bytes(pretty_env_bytes)
+    pretty_raw_str = json.dumps(raw, indent=2)
+    pretty_raw_bytes = pretty_raw_str.encode("utf-8")
+    pretty_raw_path = tmp_path / "pretty-raw.json"
+    pretty_raw_path.write_bytes(pretty_raw_bytes)
+    for label, pretty_raw_source, pretty_env_source in (
+        ("str", pretty_raw_str, pretty_env_str),
+        ("bytes", pretty_raw_bytes, pretty_env_bytes),
+        ("path", pretty_raw_path, pretty_env_path),
+    ):
+        assert parse_run(pretty_raw_source) == restored
+        pretty_store = LocalRecordStore(tmp_path / f"pretty-{label}")
+        assert pretty_store.commit_run(pretty_env_source, documents).committed
+        assert next((pretty_store.root / "runs").iterdir()).read_text(encoding="utf-8") == expected
+
     # Multi-line JSONL negative cases: missing child, bad sha256, truncated line, blank interior line, trailing docs.
     no_traj_line = json.dumps(run_record(trajectories={"status": "unproduced"})).encode("utf-8")
     root_line = json.dumps(root, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

@@ -248,6 +248,7 @@ def build_hosted_run_record_envelope(
         outcome: Literal["success", "failed", "interrupted"] = "interrupted"
     elif (
         unsupported is not None
+        or terminal["pipeline_state"] == "failed"
         or terminal["analysis_state"] == "failed"
         or selected is None
         or capture_validation_error is not None
