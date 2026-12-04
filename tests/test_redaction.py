@@ -12,7 +12,14 @@ import pytest
 
 from daydream import redaction as redaction_mod
 from daydream.trajectory import now_iso, redact_structured_text, redact_value, redactor as redactor_mod
-from daydream.trajectory.redactor import redact_step
+from daydream.trajectory.redactor import (
+    RedactedRequestContext,
+    merge_step_redaction_extra,
+    redact_request_context,
+    redact_result_content,
+    redact_result_content_tracked,
+    redact_step,
+)
 
 Step = dict[str, Any]
 
@@ -57,9 +64,14 @@ def test_redactor_fails_closed_per_rule_per_key_and_per_field(monkeypatch: pytes
                       ((_BoomPattern(), "[REDACTED_API_KEY]"), *redaction_mod._REDACTION_RULES[1:]))
         assert redaction_mod.redact_text("OPENAI_API_KEY=sk-leakthis123") == "[REDACTION_FAILED]"
         out = redact_step(_user_step("OPENAI_API_KEY=sk-leakthis123"))
-        assert isinstance(out["message"], str)
-        assert "sk-leakthis123" not in out["message"]
-        assert "[REDACTION_FAILED]" in out["message"]
+        assert out["message"] == "[REDACTION_FAILED]"
+        assert out["extra"] == {
+            "daydream_phase": "review",
+            "daydream_run_flow": "normal",
+            "redacted": True,
+            "redacted_surfaces": ["message"],
+            "redaction_failed": True,
+        }
 
     # A failing nested argument loses only that key; siblings and the caller's mapping survive.
     arguments = {'edits': [{'path': '/Users/alice/repo/file.py', 'edit_type': 'replace'},
@@ -81,6 +93,13 @@ def test_redactor_fails_closed_per_rule_per_key_and_per_field(monkeypatch: pytes
     assert result['count'] == 42 and result['flags'] == ['a', 'b'] and result['config'] == arguments['config']
     assert result['edits'] == '[REDACTION_FAILED]'
     assert arguments == original
+    assert step["extra"] == {
+        "daydream_phase": "review",
+        "daydream_run_flow": "normal",
+        "redacted": True,
+        "redacted_surfaces": ["tool_calls"],
+        "redaction_failed": True,
+    }
 
     # A failure deep in the step pipeline wipes every text-bearing field.
     def _boom(value: object) -> str:
@@ -103,6 +122,13 @@ def test_redactor_fails_closed_per_rule_per_key_and_per_field(monkeypatch: pytes
     assert out["tool_calls"][0]["arguments"] == {"_redaction": "[REDACTION_FAILED]"}
     assert out.get("observation") is not None
     assert out["observation"]["results"][0]["content"] == "[REDACTION_FAILED]"
+    assert out["extra"] == {
+        "daydream_phase": "review",
+        "daydream_run_flow": "normal",
+        "redacted": True,
+        "redacted_surfaces": ["message", "reasoning_content", "tool_calls", "observation"],
+        "redaction_failed": True,
+    }
 
 
 def test_redactor_scrubs_text_content_parts() -> None:
@@ -126,6 +152,12 @@ def test_redactor_scrubs_text_content_parts() -> None:
     assert image_source["path"] == "screenshot.png"
     assert out["message"][2]["type"] == "text"
     assert out["message"][2]["text"] == "clean text"
+    assert out["extra"] == {
+        "daydream_phase": "review",
+        "daydream_run_flow": "normal",
+        "redacted": True,
+        "redacted_surfaces": ["message"],
+    }
 
 
 _PKCS1_PEM = (
@@ -522,3 +554,253 @@ def test_credential_rotation_diagnostic_redacts_independent_documents_and_preser
             'superclient_secret = "[REDACTED_CREDENTIAL]"',
         ),
     ]
+
+
+def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    """redact_step stamps canonical surfaces only when modified and isolates result/fail-closed errors."""
+    # Clean step without extra does not gain an empty extra dict.
+    minimal_clean = {"step_id": 1, "timestamp": now_iso(), "source": "user", "message": "plain"}
+    assert "extra" not in redact_step(minimal_clean)
+
+    # Clean step with extra, missing optional subkeys, and pre-existing [REDACTION_FAILED] stays unflagged.
+    existing_clean = {
+        "step_id": 2,
+        "timestamp": now_iso(),
+        "source": "agent",
+        "message": [{"type": "text"}, {"type": "text", "text": "[REDACTION_FAILED]"}],
+        "reasoning_content": "ordinary reasoning",
+        "tool_calls": [{"tool_call_id": "t0", "function_name": "noop"}],
+        "observation": {"results": [{"source_call_id": "t0", "content": None}]},
+        "extra": {"daydream_phase": "review"},
+    }
+    clean_out = redact_step(existing_clean)
+    assert clean_out["message"][0] == {"type": "text"} and "text" not in clean_out["message"][0]
+    assert clean_out["extra"] == {"daydream_phase": "review"}
+
+    # Message-only redaction stamps only ["message"] without redaction_failed.
+    msg_out = redact_step(_user_step("OPENAI_API_KEY=sk-msg-secret-123"))
+    assert msg_out["extra"] == {
+        "daydream_phase": "review",
+        "daydream_run_flow": "normal",
+        "redacted": True,
+        "redacted_surfaces": ["message"],
+    }
+
+    # Multi-surface redaction without message change keeps canonical order.
+    multi_out = redact_step(
+        _agent_step(
+            message="clean message",
+            reasoning_content="thought sk-reason-secret-123",
+            tool_calls=[{"tool_call_id": "tc1", "function_name": "f", "arguments": {"token": "secret-val"}}],
+            observation={"results": [{"source_call_id": "tc1", "content": "Authorization: Bearer secret-obs"}]},
+        )
+    )
+    assert multi_out["extra"] == {
+        "daydream_phase": "review",
+        "daydream_run_flow": "normal",
+        "redacted": True,
+        "redacted_surfaces": ["reasoning_content", "tool_calls", "observation"],
+    }
+
+    # redact_result_content(_tracked) handles clean inputs and isolates str/list exceptions.
+    assert redact_result_content({"source_call_id": "a", "content": "clean"}) == {
+        "source_call_id": "a",
+        "content": "clean",
+    }
+    assert redact_result_content_tracked({"source_call_id": "b", "content": [{"type": "text", "text": "ok"}]}) == (
+        {"source_call_id": "b", "content": [{"type": "text", "text": "ok"}]},
+        False,
+        False,
+    )
+    assert redact_result_content_tracked({"source_call_id": "c", "content": 123}) == (
+        {"source_call_id": "c", "content": 123},
+        False,
+        False,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(redactor_mod, "redact_structured_text", lambda _v: (_ for _ in ()).throw(RuntimeError("boom")))
+        assert redact_result_content_tracked({"source_call_id": "d", "content": "sk-secret"}) == (
+            {"source_call_id": "d", "content": "[REDACTION_FAILED]"},
+            True,
+            True,
+        )
+        assert redact_result_content_tracked(
+            {"source_call_id": "e", "content": [{"type": "text", "text": "sk-secret"}]}
+        ) == ({"source_call_id": "e", "content": "[REDACTION_FAILED]"}, True, True)
+
+    # Newly introduced [REDACTION_FAILED] leaves without exceptions set redaction_failed=True across surfaces.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            redactor_mod,
+            "redact_structured_text",
+            lambda v: "[REDACTION_FAILED]" if "trigger" in v else v,
+        )
+        patch.setattr(
+            redactor_mod,
+            "redact_value",
+            lambda v, _s=False: {"added": "[REDACTION_FAILED]"} if isinstance(v, list) else v,
+        )
+        leaf_out = redact_step(
+            {
+                **_agent_step(
+                    reasoning_content="trigger reasoning",
+                    tool_calls=[{"tool_call_id": "tc2", "function_name": "f", "arguments": {"items": [1, 2]}}],
+                    observation={"results": [{"source_call_id": "tc2", "content": "trigger obs"}]},
+                ),
+                "message": [{"type": "text", "text": "trigger msg"}],
+            }
+        )
+        assert leaf_out["extra"] == {
+            "daydream_phase": "review",
+            "daydream_run_flow": "normal",
+            "redacted": True,
+            "redacted_surfaces": ["message", "reasoning_content", "tool_calls", "observation"],
+            "redaction_failed": True,
+        }
+        # Wiping a longer string that already mentions [REDACTION_FAILED] to "[REDACTION_FAILED]" still counts.
+        orig_with_marker = "Prompt discussing [REDACTION_FAILED] and secret trigger"
+        assert redact_result_content_tracked({"source_call_id": "f", "content": orig_with_marker}) == (
+            {"source_call_id": "f", "content": "[REDACTION_FAILED]"},
+            True,
+            True,
+        )
+        wiped_step = redact_step(_user_step(orig_with_marker))
+        assert wiped_step["message"] == "[REDACTION_FAILED]"
+        assert wiped_step["extra"]["redacted"] is True
+        assert wiped_step["extra"]["redacted_surfaces"] == ["message"]
+        assert wiped_step["extra"]["redaction_failed"] is True
+
+    # Top-level crash on a minimal step wipes only present surfaces.
+    with monkeypatch.context() as patch:
+        patch.setattr(redactor_mod, "redact_structured_text", lambda _v: (_ for _ in ()).throw(RuntimeError("boom")))
+        crashed = redact_step(minimal_clean)
+        assert crashed["message"] == "[REDACTION_FAILED]"
+        assert crashed["extra"] == {
+            "redacted": True,
+            "redacted_surfaces": ["message"],
+            "redaction_failed": True,
+        }
+
+    # merge_step_redaction_extra merges late surfaces in canonical order without losing prior metadata.
+    merged = merge_step_redaction_extra(
+        {"daydream_phase": "review", "redacted": True, "redacted_surfaces": ["message"]},
+        surfaces={"observation"},
+        failed=False,
+    )
+    assert merged == {
+        "daydream_phase": "review",
+        "redacted": True,
+        "redacted_surfaces": ["message", "observation"],
+    }
+
+
+def test_redact_request_context_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """redact_request_context normalizes, scrubs, detects leaf failures, and never raises."""
+    assert redact_request_context(None, None) == RedactedRequestContext(None, None, False, (), False)
+
+    # Clean inputs (including tuple sequence normalization and pre-existing [REDACTION_FAILED]) stay unflagged.
+    clean_tools: Any = ({"name": "read", "description": "[REDACTION_FAILED]", "parameters": {"required": ("path",)}},)
+    clean_ctx = redact_request_context("[REDACTION_FAILED] clean prompt", clean_tools)
+    assert clean_ctx == RedactedRequestContext(
+        system_prompt="[REDACTION_FAILED] clean prompt",
+        tools=[{"name": "read", "description": "[REDACTION_FAILED]", "parameters": {"required": ["path"]}}],
+        redacted=False,
+        redacted_surfaces=(),
+        redaction_failed=False,
+    )
+
+    # Secrets in system_prompt and tool description/parameters stamp canonical surfaces.
+    prompt_only = redact_request_context("OPENAI_API_KEY=sk-prompt-secret-1", None)
+    assert prompt_only.redacted is True
+    assert prompt_only.redacted_surfaces == ("system_prompt",)
+    assert prompt_only.redaction_failed is False
+    assert "sk-prompt-secret-1" not in (prompt_only.system_prompt or "")
+
+    tools_only = redact_request_context(
+        "clean",
+        [{"name": "read", "description": "Bearer sk-tool-secret-1", "parameters": {"api_key": "sk-param-secret-1"}}],
+    )
+    assert tools_only.redacted is True
+    assert tools_only.redacted_surfaces == ("tools",)
+    assert tools_only.redaction_failed is False
+    assert "sk-tool-secret-1" not in json.dumps(tools_only.tools)
+    assert "sk-param-secret-1" not in json.dumps(tools_only.tools)
+
+    both = redact_request_context(
+        "TOKEN=sk-both-prompt",
+        [{"name": "read", "description": "Authorization: Bearer sk-both-tool", "parameters": {"type": "object"}}],
+    )
+    assert both.redacted is True and both.redacted_surfaces == ("system_prompt", "tools") and not both.redaction_failed
+
+    # Simulated failures in redact_structured_text / redact_value fail closed without raising.
+    with monkeypatch.context() as patch:
+        patch.setattr(redactor_mod, "redact_structured_text", lambda _v: (_ for _ in ()).throw(RuntimeError("boom")))
+        patch.setattr(redactor_mod, "redact_value", lambda _v: (_ for _ in ()).throw(RuntimeError("boom")))
+        failed = redact_request_context("secret prompt", [{"name": "read", "description": "d", "parameters": {}}])
+        assert failed == RedactedRequestContext(
+            system_prompt="[REDACTION_FAILED]",
+            tools=[{"_redaction": "[REDACTION_FAILED]"}],
+            redacted=True,
+            redacted_surfaces=("system_prompt", "tools"),
+            redaction_failed=True,
+        )
+
+    # Non-list / newly introduced [REDACTION_FAILED] leaf in tools also fails closed.
+    with monkeypatch.context() as patch:
+        patch.setattr(redactor_mod, "redact_structured_text", lambda _v: 123)
+        patch.setattr(redactor_mod, "redact_value", lambda _v: "not-a-list")
+        bad_types = redact_request_context("prompt", [{"name": "read", "description": "d", "parameters": {}}])
+        assert bad_types.system_prompt == "[REDACTION_FAILED]"
+        assert bad_types.tools == [{"_redaction": "[REDACTION_FAILED]"}]
+        assert bad_types.redaction_failed is True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            redactor_mod,
+            "redact_structured_text",
+            lambda v: "[REDACTION_FAILED]" if "secret" in v else v,
+        )
+        patch.setattr(
+            redactor_mod,
+            "redact_value",
+            lambda _v: [{"name": "read", "description": "[REDACTION_FAILED]", "parameters": {}}],
+        )
+        leaf_fail = redact_request_context(
+            "Prompt discussing [REDACTION_FAILED] and secret",
+            [{"name": "read", "description": "clean", "parameters": {}}],
+        )
+        assert leaf_fail == RedactedRequestContext(
+            system_prompt="[REDACTION_FAILED]",
+            tools=[{"_redaction": "[REDACTION_FAILED]"}],
+            redacted=True,
+            redacted_surfaces=("system_prompt", "tools"),
+            redaction_failed=True,
+        )
+
+    # Non-finite JSON values (NaN) and non-iterable tools fail closed only on tools; outer fallback wipes both.
+    nan_tools = redact_request_context(None, [{"name": "read", "description": "d", "parameters": {"n": float("nan")}}])
+    assert nan_tools == RedactedRequestContext(
+        system_prompt=None,
+        tools=[{"_redaction": "[REDACTION_FAILED]"}],
+        redacted=True,
+        redacted_surfaces=("tools",),
+        redaction_failed=True,
+    )
+    bad_tools = redact_request_context("clean", object())  # type: ignore[arg-type]
+    assert bad_tools == RedactedRequestContext(
+        system_prompt="clean",
+        tools=[{"_redaction": "[REDACTION_FAILED]"}],
+        redacted=True,
+        redacted_surfaces=("tools",),
+        redaction_failed=True,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(redactor_mod, "_REQUEST_CONTEXT_SURFACE_ORDER", None)
+        outer = redact_request_context("secret", [{"name": "read", "description": "d", "parameters": {}}])
+        assert outer == RedactedRequestContext(
+            system_prompt="[REDACTION_FAILED]",
+            tools=[{"_redaction": "[REDACTION_FAILED]"}],
+            redacted=True,
+            redacted_surfaces=("system_prompt", "tools"),
+            redaction_failed=True,
+        )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import hashlib
 import json
 import os
 import signal
@@ -27,6 +29,7 @@ from daydream.backends import (
     TurnEndEvent,
 )
 from daydream.cli import _signal_handler
+from daydream.json_utils import canonical_json
 from daydream.trajectory import (
     DaydreamPhase,
     EvidenceRecorder,
@@ -36,9 +39,11 @@ from daydream.trajectory import (
     TrajectoryDocumentSnapshot,
     flush_active_signal_recorders,
     get_current_recorder,
+    redactor as redactor_mod,
 )
+from daydream.trajectory.invocation import _SEEN_CONTEXTS_BY_RECORDER
 from daydream.trajectory.journal import read_journal
-from daydream.trajectory.view import SNAPSHOT_EVENT
+from daydream.trajectory.view import REQUEST_CONTEXT_EVENT, SNAPSHOT_EVENT, read_document_view
 from daydream.ui import get_shutdown_panel, set_shutdown_panel
 from tests.harness.trajectory import (
     make_recorder,
@@ -330,6 +335,10 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
     assert usage['prompt_tokens'] == usage['cached_tokens'] == 0 and 'completion_tokens' not in usage
     assert len(requests) == 1 and requests[0]['backend'] == 'pi' and requests[0]['controls']['read_only']
     assert requests[0]['provider'] == 'public-provider' and requests[0]['reasoning_effort'] == 'medium'
+    assert 'context_sha256' not in requests[0]
+    assert 'system_prompt_sha256' not in requests[0]
+    assert 'tools_sha256' not in requests[0]
+    assert 'request_contexts' not in final_parent['extra']
     final_bytes = parent.path.read_text() + (root.path.read_text() if identified else '')
     assert '-canary' not in json.dumps(requests) + final_bytes
 
@@ -562,3 +571,166 @@ async def test_explicit_document_writer_failure_never_replaces_primary(tmp_path:
         propagated = caught
     assert propagated is primary
     assert any('evidence finalization' in note for note in primary.__notes__)
+
+
+async def test_request_context_deduplication_redaction_digests_and_forks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """daydream.request.context deduplicates per document using post-redaction SHA-256 digests."""
+    raw_prompt = "System guidance OPENAI_API_KEY=sk-ctx-prompt-canary"
+    raw_tools = [
+        {"name": "read", "description": "Read Authorization: Bearer sk-ctx-tool-canary",
+         "parameters": {"type": "object"}},
+    ]
+    modified_tools = [
+        {"name": "read", "description": "Read Authorization: Bearer sk-ctx-tool-canary",
+         "parameters": {"type": "object"}},
+        {"name": "find", "description": "Find files", "parameters": {"type": "object"}},
+    ]
+
+    # Pre-redaction digests must never match recorded content-addressed keys.
+    pre_prompt_sha = hashlib.sha256(raw_prompt.encode("utf-8")).hexdigest()
+    pre_tools_sha = hashlib.sha256(canonical_json(raw_tools).encode("utf-8")).hexdigest()
+
+    recorder = make_recorder(tmp_path / "main")
+    async with recorder:
+        async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv1:
+            inv1.observe(RequestEvent(prompt="p1", system_prompt=raw_prompt, tools=raw_tools,
+                                      config=PiRequestConfig(read_only=True)))
+            inv1.observe(RequestEvent(prompt="p2", system_prompt=raw_prompt, tools=raw_tools,
+                                      config=PiRequestConfig(read_only=True)))
+            observe_text_and_result(inv1, "turn 1")
+        async with recorder.invocation(phase=DaydreamPhase.FIX) as inv2:
+            inv2.observe(RequestEvent(prompt="p3", system_prompt=raw_prompt, tools=raw_tools,
+                                      config=PiRequestConfig(read_only=True)))
+            inv2.observe(RequestEvent(prompt="p4", system_prompt=raw_prompt, tools=modified_tools,
+                                      config=PiRequestConfig(read_only=True)))
+            observe_text_and_result(inv2, "turn 2")
+        async with recorder.fork("child") as child:
+            async with child.invocation(phase=DaydreamPhase.REVIEW) as child_inv:
+                child_inv.observe(RequestEvent(prompt="cp1", system_prompt=raw_prompt, tools=raw_tools,
+                                               config=PiRequestConfig(read_only=True)))
+                child_inv.observe(RequestEvent(prompt="cp2", system_prompt=raw_prompt, tools=raw_tools,
+                                               config=PiRequestConfig(read_only=True)))
+                observe_text_and_result(child_inv, "child turn")
+
+    root_raw = recorder.path.read_bytes()
+    assert b"sk-ctx-prompt-canary" not in root_raw and b"sk-ctx-tool-canary" not in root_raw
+    root_ctx_records = [r for r in read_journal(root_raw).records if r.event_name == REQUEST_CONTEXT_EVENT]
+    assert len(root_ctx_records) == 2
+
+    root_view = read_document_view(root_raw)
+    contexts = root_view["extra"]["request_contexts"]
+    assert len(contexts) == 2
+
+    reqs_inv1 = root_view["extra"]["subtrajectories"][0]["requests"]
+    reqs_inv2 = root_view["extra"]["subtrajectories"][1]["requests"]
+    assert len(reqs_inv1) == 2 and len(reqs_inv2) == 2
+    assert reqs_inv1[0]["context_sha256"] == reqs_inv1[1]["context_sha256"] == reqs_inv2[0]["context_sha256"]
+    assert reqs_inv1[0]["system_prompt_sha256"] == reqs_inv2[1]["system_prompt_sha256"]
+    assert reqs_inv1[0]["context_sha256"] != reqs_inv2[1]["context_sha256"]
+    assert reqs_inv1[0]["tools_sha256"] != reqs_inv2[1]["tools_sha256"]
+
+    first_ctx = contexts[reqs_inv1[0]["context_sha256"]]
+    assert first_ctx["extra"] == {"redacted": True, "redacted_surfaces": ["system_prompt", "tools"]}
+    expected_prompt_sha = hashlib.sha256(first_ctx["system_prompt"].encode("utf-8")).hexdigest()
+    expected_tools_sha = hashlib.sha256(canonical_json(first_ctx["tools"]).encode("utf-8")).hexdigest()
+    expected_ctx_sha = hashlib.sha256(
+        canonical_json({"system_prompt": first_ctx["system_prompt"], "tools": first_ctx["tools"]}).encode("utf-8")
+    ).hexdigest()
+    assert first_ctx["system_prompt_sha256"] == expected_prompt_sha != pre_prompt_sha
+    assert first_ctx["tools_sha256"] == expected_tools_sha != pre_tools_sha
+    assert first_ctx["context_sha256"] == expected_ctx_sha
+
+    # Child fork emits its own single daydream.request.context record for the repeated pair.
+    child_raw = child.path.read_bytes()
+    child_ctx_records = [r for r in read_journal(child_raw).records if r.event_name == REQUEST_CONTEXT_EVENT]
+    assert len(child_ctx_records) == 1
+    child_view = read_document_view(child_raw)
+    assert list(child_view["extra"]["request_contexts"]) == [expected_ctx_sha]
+
+    # Empty (system_prompt=None, tools=None) emits zero context records and preserves requests[] shape.
+    empty_rec = make_recorder(tmp_path / "empty")
+    async with empty_rec:
+        async with empty_rec.invocation(phase=DaydreamPhase.REVIEW) as empty_inv:
+            empty_inv.observe(RequestEvent(prompt="p", system_prompt=None, tools=None,
+                                           config=PiRequestConfig(read_only=True)))
+            observe_text_and_result(empty_inv, "done")
+    empty_raw = empty_rec.path.read_bytes()
+    assert [r for r in read_journal(empty_raw).records if r.event_name == REQUEST_CONTEXT_EVENT] == []
+    empty_view = read_document_view(empty_raw)
+    assert "request_contexts" not in empty_view["extra"]
+    empty_req = empty_view["extra"]["subtrajectories"][0]["requests"][0]
+    assert "context_sha256" not in empty_req
+    assert "system_prompt_sha256" not in empty_req
+    assert "tools_sha256" not in empty_req
+
+    # Redaction failure inside request context stamps redaction_failed=True on daydream.request.context.
+    async def _run_fail_rec() -> tuple[int, bytes]:
+        fail_rec = make_recorder(tmp_path / "fail")
+        rec_id = id(fail_rec)
+        async with fail_rec:
+            async with fail_rec.invocation(phase=DaydreamPhase.REVIEW) as fail_inv:
+                with monkeypatch.context() as patcher:
+                    patcher.setattr(
+                        redactor_mod,
+                        "redact_structured_text",
+                        lambda _v: (_ for _ in ()).throw(RuntimeError("boom")),
+                    )
+                    fail_inv.observe(RequestEvent(prompt="p", system_prompt="secret", tools=None,
+                                                  config=PiRequestConfig(read_only=True)))
+                observe_text_and_result(fail_inv, "done")
+        return rec_id, fail_rec.path.read_bytes()
+
+    fail_rec_id, fail_raw = await _run_fail_rec()
+    gc.collect()
+    assert fail_rec_id not in _SEEN_CONTEXTS_BY_RECORDER
+    fail_view = read_document_view(fail_raw)
+    (fail_ctx,) = fail_view["extra"]["request_contexts"].values()
+    assert fail_ctx["system_prompt"] == "[REDACTION_FAILED]"
+    assert fail_ctx["tools"] is None and fail_ctx["tools_sha256"] is None
+    assert fail_ctx["extra"] == {
+        "redacted": True,
+        "redacted_surfaces": ["system_prompt"],
+        "redaction_failed": True,
+    }
+
+
+async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Late ToolResultEvent on a closed step updates extra redaction flags only when modified or failed."""
+    recorder = make_recorder(tmp_path)
+    async with recorder:
+        async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
+            inv.observe(TextEvent("running tools"))
+            inv.observe(ToolStartEvent(id="t-clean", name="read", input={"path": "a.py"}))
+            inv.observe(ToolStartEvent(id="t-secret", name="read", input={"path": "b.py"}))
+            inv.observe(ToolStartEvent(id="t-fail", name="read", input={"path": "c.py"}))
+            inv.observe(TurnEndEvent())
+
+            # Clean late observation leaves closed step extra untouched.
+            inv.observe(ToolResultEvent(id="t-clean", output="clean output", is_error=False))
+            assert "redacted" not in inv.steps[0]["extra"]
+
+            # Secret in late observation sets redacted=True and surfaces=["observation"].
+            inv.observe(ToolResultEvent(id="t-secret", output="TOKEN=sk-late-obs-canary", is_error=False))
+            assert inv.steps[0]["extra"]["redacted"] is True
+            assert inv.steps[0]["extra"]["redacted_surfaces"] == ["observation"]
+            assert "redaction_failed" not in inv.steps[0]["extra"]
+
+            # Failure in late observation sets redaction_failed=True without wiping prior results.
+            with monkeypatch.context() as patcher:
+                patcher.setattr(
+                    redactor_mod, "redact_structured_text", lambda _v: (_ for _ in ()).throw(RuntimeError("boom"))
+                )
+                inv.observe(ToolResultEvent(id="t-fail", output="TOKEN=sk-late-fail-canary", is_error=False))
+            assert inv.steps[0]["extra"]["redacted"] is True
+            assert inv.steps[0]["extra"]["redacted_surfaces"] == ["observation"]
+            assert inv.steps[0]["extra"]["redaction_failed"] is True
+
+    raw = recorder.path.read_bytes()
+    assert b"sk-late-obs-canary" not in raw and b"sk-late-fail-canary" not in raw
+    view = read_document_view(raw)
+    results = view["steps"][0]["observation"]["results"]
+    assert [r["content"] for r in results] == ["clean output", "TOKEN=[REDACTED_ENV_VAR]", "[REDACTION_FAILED]"]

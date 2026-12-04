@@ -631,6 +631,7 @@ class RequestEvent:
     provider_source: EvidenceSource | None = None
     session_source: EvidenceSource | None = None
     timestamp_source: Literal["host_observed", "native"] = "host_observed"
+    tools: list[dict[str, Any]] | None = None
 
 
 @dataclass

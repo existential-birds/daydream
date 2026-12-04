@@ -12,6 +12,7 @@ configuration context while its stock read/search tools use captured source.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -23,7 +24,7 @@ import tempfile
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import AsyncExitStack, ExitStack
 from dataclasses import dataclass
 from functools import partial
@@ -75,7 +76,7 @@ from daydream.backends._transport import (
 )
 from daydream.backends.lifecycle import current_backend_lifecycle
 from daydream.config import DEFAULT_PI_MODEL
-from daydream.host_tools import HostToolBinding, UnsubmittedTurn
+from daydream.host_tools import HostToolBinding, HostToolEndpoint, UnsubmittedTurn
 from daydream.redaction import _PEM_HEADER, _PEM_KEY_REDACTED_MARKER, redact_structured_text
 from daydream.retry_policy import classify_failure, decode_retry_seconds
 from daydream.review_budget import BudgetExhausted
@@ -184,6 +185,146 @@ def _pi_compaction_metadata(event: dict[str, Any], generation_id: str | None) ->
 
 # Read-only tool subset. Excludes the mutating edit/bash/write tools.
 _PI_READ_ONLY_TOOLS = "read,find,ls,grep"
+
+# Pinned to @earendil-works/pi-coding-agent 1.6.0 read-only tool definitions.
+_PI_READ_ONLY_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "read": {
+        "name": "read",
+        "description": (
+            "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). "
+            "Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB "
+            "(whichever is hit first). Use offset/limit for large files. When you need the full file, "
+            "continue with offset until complete."
+        ),
+        "parameters": {
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file to read (relative or absolute)"},
+                "offset": {"type": "number", "description": "Line number to start reading from (1-indexed)"},
+                "limit": {"type": "number", "description": "Maximum number of lines to read"},
+            },
+        },
+    },
+    "find": {
+        "name": "find",
+        "description": (
+            "Search for files by glob pattern. Returns matching file paths relative to the search "
+            "directory. Respects .gitignore. Output is truncated to 1000 results or 50KB "
+            "(whichever is hit first)."
+        ),
+        "parameters": {
+            "type": "object",
+            "required": ["pattern"],
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": (
+                        "Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. "
+                        "Without '/', e.g. '*.ts', it matches file names at any depth"
+                    ),
+                },
+                "path": {"type": "string", "description": "Directory to search in (default: current directory)"},
+                "limit": {"type": "number", "description": "Maximum number of results (default: 1000)"},
+            },
+        },
+    },
+    "ls": {
+        "name": "ls",
+        "description": (
+            "List directory contents. Returns entries sorted alphabetically, with '/' suffix for "
+            "directories. Includes dotfiles. Output is truncated to 500 entries or 50KB "
+            "(whichever is hit first)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Directory to list (default: current directory)"},
+                "limit": {"type": "number", "description": "Maximum number of entries to return (default: 500)"},
+            },
+        },
+    },
+    "grep": {
+        "name": "grep",
+        "description": (
+            "Search file contents for a pattern. Returns matching lines with file paths and line "
+            "numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB "
+            "(whichever is hit first). Long lines are truncated to 500 chars."
+        ),
+        "parameters": {
+            "type": "object",
+            "required": ["pattern"],
+            "properties": {
+                "pattern": {"type": "string", "description": "Search pattern (regex or literal string)"},
+                "path": {"type": "string", "description": "Directory or file to search (default: current directory)"},
+                "glob": {
+                    "type": "string",
+                    "description": (
+                        "Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. "
+                        "Without '/', e.g. '*.ts', it matches file names at any depth"
+                    ),
+                },
+                "ignoreCase": {"type": "boolean", "description": "Case-insensitive search (default: false)"},
+                "literal": {
+                    "type": "boolean",
+                    "description": "Treat pattern as literal string instead of regex (default: false)",
+                },
+                "context": {
+                    "type": "number",
+                    "description": "Number of lines to show before and after each match (default: 0)",
+                },
+                "limit": {"type": "number", "description": "Maximum number of matches to return (default: 100)"},
+            },
+        },
+    },
+}
+
+_PI_HOST_TOOL_DESCRIPTIONS: dict[str, str] = {
+    "review_source": (
+        "Read-only host lookup of the frozen captured review: target_id=null and path=null page the target "
+        "catalog; target_id returns exact captured change bytes with its source_options; path lists that changed "
+        "path's targets; historical_context returns a captured author field the assignment lists. Pass null for "
+        "the other selectors and the returned cursor for the next page. Every call is charged and reports current "
+        "host capacity."
+    ),
+    "review_admit": (
+        "Admit a bounded batch of decisions/claims (or verdicts) into the host review without ending the "
+        "assignment. Use structured_output for the final batch. Every call is charged and returns a compact "
+        "receipt and current capacity."
+    ),
+}
+
+_PI_STRUCTURED_OUTPUT_DESCRIPTION = "Submit the final result. Call this tool alone as your final action."
+
+
+def _effective_tool_definitions(
+    selected_tools: Sequence[str],
+    host_tools: HostToolBinding | None,
+    output_schema: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Build ordered JSON-compatible tool schemas matching Pi's effective ``--tools`` list."""
+    endpoint = HostToolEndpoint(host_tools) if host_tools is not None else None
+    definitions: list[dict[str, Any]] = []
+    for name in selected_tools:
+        if name in _PI_READ_ONLY_TOOL_SCHEMAS:
+            definitions.append(copy.deepcopy(_PI_READ_ONLY_TOOL_SCHEMAS[name]))
+        elif name == "structured_output":
+            definitions.append({
+                "name": "structured_output",
+                "description": _PI_STRUCTURED_OUTPUT_DESCRIPTION,
+                "parameters": copy.deepcopy(output_schema) if output_schema is not None else {"type": "object"},
+            })
+        elif host_tools is not None and name in host_tools.host_tools:
+            description = _PI_HOST_TOOL_DESCRIPTIONS.get(name)
+            if description is None:
+                assert endpoint is not None
+                description = endpoint.description(name) or ""
+            definitions.append({
+                "name": name,
+                "description": description,
+                "parameters": copy.deepcopy(host_tools.host_tools[name].schema),
+            })
+    return definitions
 
 
 def _unsupported_hosted_policy(message: str) -> ValueError:
@@ -1172,6 +1313,7 @@ class PiBackend:
             model_source=None if review_context and self._model_override is None else "configured",
             provider_source="configured" if provider is not None else None,
             session_source="host_generated" if resume_id is None else "configured",
+            tools=_effective_tool_definitions(selected_tools, host_tools, output_schema) if read_only else None,
         )
 
         attachments = AsyncExitStack()

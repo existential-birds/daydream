@@ -15,6 +15,7 @@ evidence: an unsealed document without a snapshot has no end time and no totals.
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from daydream.trajectory.billing import GENERIC_MODEL_LABELS
@@ -27,6 +28,7 @@ PHASE_EVENT = "daydream.phase_event"
 SUBTRAJECTORY_EVENT = "daydream.subtrajectory"
 PROFILE_EVENT = "daydream.profile"
 SNAPSHOT_EVENT = "daydream.evidence.snapshot"
+REQUEST_CONTEXT_EVENT = "daydream.request.context"
 
 
 def _upgrade(step: dict[str, Any], model_name: str) -> dict[str, Any]:
@@ -45,6 +47,7 @@ def reduce_journal(contents: JournalContents) -> dict[str, Any]:
     steps: dict[int, dict[str, Any]] = {}
     phase_events: list[dict[str, Any]] = []
     subtrajectories: list[dict[str, Any]] = []
+    request_contexts: dict[str, dict[str, Any]] = {}
     profile: dict[str, Any] | None = None
     snapshot: dict[str, Any] | None = None
     finished_after_snapshot: set[str] = set()
@@ -62,6 +65,19 @@ def reduce_journal(contents: JournalContents) -> dict[str, Any]:
             subtrajectories.append(body)
             if snapshot is not None and isinstance(body.get("invocation_id"), str):
                 finished_after_snapshot.add(body["invocation_id"])
+        elif name == REQUEST_CONTEXT_EVENT and isinstance(body, dict):
+            context_sha256 = body.get("context_sha256")
+            if isinstance(context_sha256, str) and context_sha256:
+                context_entry: dict[str, Any] = {
+                    "context_sha256": context_sha256,
+                    "system_prompt_sha256": body.get("system_prompt_sha256"),
+                    "tools_sha256": body.get("tools_sha256"),
+                    "system_prompt": copy.deepcopy(body.get("system_prompt")),
+                    "tools": copy.deepcopy(body.get("tools")),
+                }
+                if isinstance(body.get("extra"), dict) and body["extra"]:
+                    context_entry["extra"] = copy.deepcopy(body["extra"])
+                request_contexts.setdefault(context_sha256, context_entry)
         elif name == PROFILE_EVENT:
             profile = body
         elif name == SNAPSHOT_EVENT:
@@ -97,6 +113,8 @@ def reduce_journal(contents: JournalContents) -> dict[str, Any]:
         extra["phase_events"] = phase_events
     if subtrajectories or active:
         extra["subtrajectories"] = [*subtrajectories, *active]
+    if request_contexts:
+        extra["request_contexts"] = request_contexts
     if partial:
         extra["partial"] = True
     return {
