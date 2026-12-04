@@ -69,8 +69,14 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
 - **Consumers.** Archive, evaluation, `daydream summarize`, PR run info and dataset
   capture read documents through one checked read that reduces them to a view.
   Dataset run records (`daydream.run.v5`) embed each document's exact lines with their
-  source SHA-256. [`daydream.benchmarks.harbor`](../daydream/benchmarks/harbor.py)
-  exports Harbor-compatible ATIF for benchmarks; ordinary runs never import it.
+  source SHA-256. Hosted committed reviews also stream a multi-line `daydream.run.v5`
+  file to `hosted.output_dir / "run-record.jsonl"` (or `run-record.jsonl.partial` when
+  interrupted, cancelled, or partial) with the envelope on line 1 and the root plus
+  every `forks/` document on subsequent lines; `daydream evidence unpack RUN_RECORD OUT_DIR`
+  materializes and verifies that run directory, and
+  [`daydream.benchmarks.harbor`](../daydream/benchmarks/harbor.py) accepts either a
+  run directory or a `run-record.jsonl` / `.partial` file directly when exporting
+  Harbor-compatible ATIF for benchmarks (ordinary runs never import it).
 
 `local` writes `otel-trace.jsonl` (mode 0600) in the run's private directory,
 `~/.daydream/runtime/<workspace>/runs/<session_id>/`, once the artifact session opens.

@@ -12,10 +12,19 @@ from typing import Any, cast
 import pytest
 
 from daydream.backends import PiRequestConfig, RequestEvent, ResultEvent, TextEvent
-from daydream.dataset import LocalRecordStore, StoreError, evidence_document_view, parse_run, portable_evidence_document
+from daydream.dataset import (
+    LocalRecordStore,
+    StoreError,
+    evidence_document_view,
+    materialize_run_directory,
+    parse_run,
+    portable_evidence_document,
+)
 from daydream.dataset_capture import capture_run_record
 from daydream.run_config import RunConfig
 from daydream.trajectory import DaydreamPhase
+from daydream.trajectory.layout import run_document_path, siblings_directory
+from daydream.trajectory.verify import verify_run_evidence
 from tests.harness.dataset import observation, read_records, run_record
 from tests.harness.trajectory import make_recorder, observe_text_and_result, portable_document
 
@@ -283,6 +292,101 @@ def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp
     with pytest.raises(StoreError, match="invalid_or_unknown_record_schema"):
         faulted.commit_run(envelope, iter(absent))
     assert list((faulted.root / "runs").iterdir()) == []
+
+    # Multi-line run-record.jsonl (bytes and Path) commits identically to envelope+documents.
+    jsonl_lines = [envelope, *documents]
+    jsonl_bytes = (
+        "\n".join(json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False) for item in jsonl_lines)
+        + "\n"
+    ).encode("utf-8")
+    jsonl_path = tmp_path / "run-record.jsonl"
+    jsonl_path.write_bytes(jsonl_bytes)
+    assert parse_run(jsonl_bytes) == restored and parse_run(jsonl_path) == restored
+    bytes_store = LocalRecordStore(tmp_path / "jsonl-bytes")
+    path_store = LocalRecordStore(tmp_path / "jsonl-path")
+    assert bytes_store.commit_run(jsonl_bytes).committed and path_store.commit_run(jsonl_path).committed
+    assert not bytes_store.commit_run(jsonl_bytes).committed and not path_store.commit_run(jsonl_path).committed
+    assert next((bytes_store.root / "runs").iterdir()).read_text(encoding="utf-8") == expected
+    assert next((path_store.root / "runs").iterdir()).read_text(encoding="utf-8") == expected
+
+    # Indented/pretty-printed single JSON inputs (str, bytes, Path) parse and commit to the identical shard.
+    pretty_env_str = json.dumps(envelope, indent=2)
+    pretty_env_bytes = pretty_env_str.encode("utf-8")
+    pretty_env_path = tmp_path / "pretty-envelope.json"
+    pretty_env_path.write_bytes(pretty_env_bytes)
+    pretty_raw_str = json.dumps(raw, indent=2)
+    pretty_raw_bytes = pretty_raw_str.encode("utf-8")
+    pretty_raw_path = tmp_path / "pretty-raw.json"
+    pretty_raw_path.write_bytes(pretty_raw_bytes)
+    for label, pretty_raw_source, pretty_env_source in (
+        ("str", pretty_raw_str, pretty_env_str),
+        ("bytes", pretty_raw_bytes, pretty_env_bytes),
+        ("path", pretty_raw_path, pretty_env_path),
+    ):
+        assert parse_run(pretty_raw_source) == restored
+        pretty_store = LocalRecordStore(tmp_path / f"pretty-{label}")
+        assert pretty_store.commit_run(pretty_env_source, documents).committed
+        assert next((pretty_store.root / "runs").iterdir()).read_text(encoding="utf-8") == expected
+
+    # Multi-line JSONL negative cases: missing child, bad sha256, truncated line, blank interior line, trailing docs.
+    no_traj_line = json.dumps(run_record(trajectories={"status": "unproduced"})).encode("utf-8")
+    root_line = json.dumps(root, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    missing_child_root = _document("run-1", "run-1", subtrajectories=({
+        "trajectory_id": "run-1:child", "phase": "review",
+        "invocations": [{
+            "trajectory_id": "run-1:child", "invocation_id": "child-1", "step_ids": [1], "phase": "review",
+        }],
+    },))
+    missing_child_root_line = json.dumps(
+        missing_child_root, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    bad_child_line = json.dumps(child | {"sha256": "0" * 64}).encode("utf-8")
+    line1 = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    for idx, bad_bytes in enumerate((
+        line1 + b"\n" + missing_child_root_line + b"\n",
+        line1 + b"\n" + root_line + b"\n" + bad_child_line + b"\n",
+        jsonl_bytes[:-1],
+        jsonl_bytes.replace(b"\n", b"\n\n", 1),
+        no_traj_line + b"\n" + root_line + b"\n",
+    )):
+        bad_path = tmp_path / f"bad-{idx}.jsonl"
+        bad_path.write_bytes(bad_bytes)
+        for source in (bad_bytes, bad_path):
+            with pytest.raises(StoreError, match="invalid_or_unknown_record_schema"):
+                faulted.commit_run(source)
+    symlink_path = tmp_path / "link-record.jsonl"
+    symlink_path.symlink_to(jsonl_path)
+    with pytest.raises(StoreError, match="unsafe_storage_path"):
+        faulted.commit_run(symlink_path)
+    short_jsonl = LocalRecordStore(tmp_path / "short-jsonl", max_record_bytes=len(jsonl_bytes) - 1)
+    for source in (jsonl_bytes, jsonl_path):
+        with pytest.raises(StoreError, match="record_too_large"):
+            short_jsonl.commit_run(source)
+    assert not short_jsonl.root.exists()
+
+    # materialize_run_directory round-trips into evidence.otlp.jsonl + forks/*.otlp.jsonl safely.
+    mat_root = tmp_path.resolve() / "mat"
+    mat_root.mkdir()
+    unpacked = mat_root / "unpacked"
+    assert materialize_run_directory(jsonl_path, unpacked) == unpacked
+    assert stat.S_IMODE(unpacked.stat().st_mode) == 0o700
+    assert stat.S_IMODE(run_document_path(unpacked).stat().st_mode) == 0o600
+    fork_files = list(siblings_directory(unpacked).glob("*.otlp.jsonl"))
+    assert len(fork_files) == 1 and stat.S_IMODE(fork_files[0].stat().st_mode) == 0o600
+    report = verify_run_evidence(unpacked)
+    assert report.complete and [doc.trajectory_id for doc in report.documents] == ["run-1", "run-1:child"]
+    with pytest.raises(ValueError, match="materialization destination is not empty"):
+        materialize_run_directory(jsonl_path, unpacked)
+    file_dest = mat_root / "file-dest"
+    file_dest.write_text("occupied")
+    with pytest.raises(ValueError, match="materialization destination is not empty"):
+        materialize_run_directory(jsonl_path, file_dest)
+    symlink_dest = mat_root / "symlink-dest"
+    symlink_dest.symlink_to(mat_root / "nonexistent", target_is_directory=True)
+    with pytest.raises(StoreError, match="unsafe_storage_path"):
+        materialize_run_directory(jsonl_path, symlink_dest)
+    with pytest.raises(ValueError, match="run record has no trajectory documents"):
+        materialize_run_directory(no_traj_line + b"\n", mat_root / "no-docs")
 
 
 def test_download_source_read_refuses_unsafe_provenance(

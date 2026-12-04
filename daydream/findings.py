@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
@@ -308,6 +309,52 @@ def build_committed_findings_artifact(
 def _committed_issue(claim: dict[str, Any], line: int | None) -> ParsedIssue:
     issue, = pr_review.parsed_issues_from_items([{**committed_finding_item(claim), 'line': line}])
     return issue
+
+
+def classify_committed_findings(
+    target_dir: Path, payload: Mapping[str, Any], *, snapshot_diff: str,
+) -> list[dict[str, Any]]:
+    """Project confirmed committed findings onto canonical items via local diff placement."""
+    if not payload["findings"]:
+        return []
+    from daydream.committed_review_model import fragment_spans, head_line
+    from daydream.deep.records import item_source_uids
+
+    revision = payload["analyzed_revision"]
+    pr = PRInfo(0, revision["head_sha"], revision["merge_base_sha"], "", "", "local", "local", "")
+    spans = fragment_spans(payload["assignments"])
+
+    def _build_issues() -> tuple[list[ParsedIssue], dict[int, tuple[str, list[str]]]]:
+        issues: list[ParsedIssue] = []
+        meta_by_id: dict[int, tuple[str, list[str]]] = {}
+        for finding in payload["findings"]:
+            issue = _committed_issue(finding, head_line(finding, spans))
+            issues.append(issue)
+            meta_by_id[id(issue)] = (finding["item_uid"], item_source_uids(finding))
+        return issues, meta_by_id
+
+    issues, meta_by_id = _build_issues()
+    try:
+        classified = pr_review.classify(target_dir, pr, issues, snapshot_diff=snapshot_diff)
+    except git_ops.GitError:
+        issues, meta_by_id = _build_issues()
+        classified = pr_review.classify(target_dir, pr, issues, snapshot_diff=snapshot_diff, frozen_only=True)
+
+    def _entry(issue: ParsedIssue, *, placement: str, line: int | None) -> dict[str, Any]:
+        item_uid, source_uids = meta_by_id[id(issue)]
+        return {
+            "item_uid": item_uid,
+            "source_uids": source_uids,
+            **_finding_dict(issue, placement=placement, line=line),
+        }
+
+    items = [
+        _entry(issue, placement="inline", line=entry.line)
+        for entry, issue in zip(classified.inline, classified.inline_issues, strict=True)
+    ]
+    items.extend(_entry(issue, placement="file", line=None) for issue in classified.file_level)
+    items.extend(_entry(issue, placement="body", line=None) for issue in classified.body_only)
+    return items
 
 
 def committed_export_bytes(coverage: dict[str, Any], immutable_input: dict[str, Any] | None,

@@ -47,20 +47,40 @@ _EXT_USAGE = (
 
 
 def _handle_evidence_command(argv: list[str]) -> int:
-    """``daydream evidence verify RUN_DIR``: print a JSON completeness report; 1 when incomplete."""
+    """Handle ``daydream evidence verify`` and ``daydream evidence unpack``."""
     import json
 
+    from daydream.dataset import StoreError, materialize_run_directory
+    from daydream.diagnostics import sanitize_verbose_message
     from daydream.trajectory.verify import verify_run_evidence
 
     parser = argparse.ArgumentParser(
         prog="daydream evidence",
-        description="Verify a run directory's local OpenTelemetry evidence: every document's seal, "
+        description="Verify or unpack a run's local OpenTelemetry evidence: every document's seal, "
                     "record count and SHA-256.",
     )
     sub = parser.add_subparsers(dest="action", required=True)
     verify = sub.add_parser("verify", help="Verify one run directory (runs/<session_id>/).")
     verify.add_argument("run_dir", type=Path, metavar="RUN_DIR")
+    unpack = sub.add_parser("unpack", help="Materialize a run-record.jsonl file into a run directory.")
+    unpack.add_argument("run_record", type=Path, metavar="RUN_RECORD")
+    unpack.add_argument("out_dir", type=Path, metavar="OUT_DIR")
     args = parser.parse_args(argv)
+    if args.action == "unpack":
+        try:
+            materialized = materialize_run_directory(args.run_record, args.out_dir)
+        except (StoreError, ValueError, OSError) as exc:
+            detail = (
+                exc.code
+                if isinstance(exc, StoreError)
+                else f"{type(exc).__name__}: {sanitize_verbose_message(exc)}"
+            )
+            print_error(console, "Evidence unpack failed", detail)
+            return 1
+        report = verify_run_evidence(materialized)
+        summary = {"run_dir": str(args.out_dir), "complete": report.complete, "documents": len(report.documents)}
+        print(json.dumps(summary, indent=2))
+        return 0
     report = verify_run_evidence(args.run_dir)
     print(json.dumps(report.to_dict(), indent=2))
     return 0 if report.complete else 1

@@ -16,14 +16,16 @@ because ATIF requires a step; the evidence itself never contains it. Exported
 trajectories are validated with Harbor's (vendored) validator; an export never
 creates benchmark completion receipts or findings.
 
-Run ``python -m daydream.benchmarks.harbor RUN_DIR OUT_DIR`` on a run directory
-holding ``evidence.otlp.jsonl`` and its ``forks/`` siblings.
+Run ``python -m daydream.benchmarks.harbor INPUT OUT_DIR`` on a run directory
+holding ``evidence.otlp.jsonl`` and its ``forks/`` siblings, or directly on a
+``run-record.jsonl`` (or ``.partial``) file.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +33,7 @@ from typing import Any, Literal
 
 from daydream.benchmarks.atif import TrajectoryValidator
 from daydream.benchmarks.atif.models import Agent, FinalMetrics, Step, Trajectory
+from daydream.dataset import StoreError, materialize_run_directory
 from daydream.trajectory import (
     DOCUMENT_SUFFIX,
     RUN_DOCUMENT_NAME,
@@ -158,12 +161,37 @@ def export_run_directory(run_dir: Path) -> AtifExport:
     return _split(views, root_view["session_id"])
 
 
+def export_run_record(run_record: Path) -> AtifExport:
+    """Materialize a ``run-record.jsonl`` (or ``.partial``) file and export it as ATIF."""
+    with tempfile.TemporaryDirectory() as td:
+        run_dir = Path(td).resolve() / "run"
+        try:
+            materialize_run_directory(run_record, run_dir)
+        except (StoreError, ValueError) as exc:
+            raise AtifExportError(f"cannot export run record: {exc}") from exc
+        return export_run_directory(run_dir)
+
+
+def export_path(path: Path) -> AtifExport:
+    """Export either a materialized run directory or a ``run-record.jsonl`` file."""
+    if path.is_dir():
+        return export_run_directory(path)
+    if path.is_file():
+        return export_run_record(path)
+    raise AtifExportError(f"evidence path does not exist: {path}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m daydream.benchmarks.harbor", description=__doc__.splitlines()[0])
-    parser.add_argument("run_dir", type=Path, help="run directory holding evidence.otlp.jsonl")
+    parser.add_argument(
+        "run_dir",
+        type=Path,
+        metavar="INPUT",
+        help="run directory holding evidence.otlp.jsonl or a run-record.jsonl file",
+    )
     parser.add_argument("out_dir", type=Path, help="directory receiving trajectory.json and subagent files")
     args = parser.parse_args(argv)
-    print(write_export(export_run_directory(args.run_dir), args.out_dir))
+    print(write_export(export_path(args.run_dir), args.out_dir))
     return 0
 
 

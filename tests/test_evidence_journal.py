@@ -82,9 +82,11 @@ def test_write_and_encoding_faults_stop_capture_before_the_seal(
 
 
 async def test_evidence_verify_reads_back_every_document(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """``daydream evidence verify`` reports each document's digest and fails on a damaged fork."""
+    """``daydream evidence verify`` and ``unpack`` round-trip every document and fail on damaged/invalid inputs."""
     from daydream.cli import _command_handlers
-    from daydream.trajectory import DaydreamPhase, run_document_path
+    from daydream.dataset import portable_evidence_document, write_run_record_stream
+    from daydream.trajectory import DaydreamPhase, read_document_view, run_document_path, siblings_directory
+    from tests.harness.dataset import run_record
     from tests.harness.trajectory import make_recorder, observe_text_and_result
 
     run_dir = tmp_path / "runs" / "run"
@@ -93,12 +95,43 @@ async def test_evidence_verify_reads_back_every_document(tmp_path: Path, capsys:
         async with recorder.fork("reviewer") as child:
             async with child.invocation(phase=DaydreamPhase.REVIEW) as invocation:
                 observe_text_and_result(invocation)
-    verify = _command_handlers()["evidence"]
-    assert verify(["verify", str(run_dir)]) == 0
+    evidence = _command_handlers()["evidence"]
+    assert evidence(["verify", str(run_dir)]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["complete"]
     assert [document["trajectory_id"] for document in report["documents"]] == ["run", "run:reviewer"]
+
+    # Round-trip through run-record.jsonl -> daydream evidence unpack -> daydream evidence verify.
+    doc_paths = [run_document_path(run_dir), *sorted(siblings_directory(run_dir).glob("*.otlp.jsonl"))]
+    portable_docs = []
+    for doc_path in doc_paths:
+        raw_bytes = doc_path.read_bytes()
+        portable_docs.append(portable_evidence_document(
+            raw_bytes, trajectory_id=read_document_view(raw_bytes)["trajectory_id"], session_id="run",
+        ))
+    record_path = tmp_path / "run-record.jsonl"
+    write_run_record_stream(
+        record_path,
+        run_record(run_id="run", trajectories={"status": "available", "value": {
+            "root_trajectory_id": "run", "status": "complete", "cutoff_at": "2026-10-04T12:01:00Z"}}),
+        portable_docs,
+    )
+    unpacked = tmp_path.resolve() / "unpacked"
+    assert evidence(["unpack", str(record_path), str(unpacked)]) == 0
+    unpacked_report = json.loads(capsys.readouterr().out)
+    assert unpacked_report == {"run_dir": str(unpacked), "complete": True, "documents": 2}
+    assert evidence(["verify", str(unpacked)]) == 0
+    verified = json.loads(capsys.readouterr().out)
+    assert verified["complete"] and [doc["trajectory_id"] for doc in verified["documents"]] == ["run", "run:reviewer"]
+    # Invalid unpack inputs (non-empty target, corrupt record, missing file) return 1.
+    assert evidence(["unpack", str(record_path), str(unpacked)]) == 1
+    bad_record = tmp_path / "bad.jsonl"
+    bad_record.write_text("{not-json\n")
+    assert evidence(["unpack", str(bad_record), str(tmp_path.resolve() / "unused-1")]) == 1
+    assert evidence(["unpack", str(tmp_path / "missing.jsonl"), str(tmp_path.resolve() / "unused-2")]) == 1
+    capsys.readouterr()
+
     child.path.write_bytes(child.path.read_bytes()[:-5])
-    assert verify(["verify", str(run_dir)]) == 1
+    assert evidence(["verify", str(run_dir)]) == 1
     damaged = json.loads(capsys.readouterr().out)["documents"][1]
     assert not damaged["complete"] and "truncated" in damaged["problem"]

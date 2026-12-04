@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from `PiBackend` when `read_only=True`) and structured `extra.redacted`, `extra.redacted_surfaces`, and
   `extra.redaction_failed` step/context provenance flags
   ([#2007](https://github.com/existential-birds/daydream/issues/2007)).
+- Hosted committed reviews now stage a complete multi-document `daydream.run.v5` `run-record.jsonl` (or
+  `run-record.jsonl.partial` on interrupted/partial runs) in `hosted.output_dir`, streaming the root
+  `evidence.otlp.jsonl` and all `forks/*.otlp.jsonl` documents alongside `original_task.diff`, canonical `findings`, and
+  `provenance`. `LocalRecordStore.commit_run` admits multi-line `run-record.jsonl` inputs directly while preserving
+  single-line canonical shards, `daydream evidence unpack RUN_RECORD OUT_DIR` materializes run directories offline, and
+  `daydream.benchmarks.harbor` exports `run-record.jsonl` directly to `ATIF-v1.7`
+  ([#2006](https://github.com/existential-birds/daydream/issues/2006)).
 
 ## [0.41.0] - 2026-12-01
 
