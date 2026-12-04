@@ -37,6 +37,29 @@ def _upgrade(step: dict[str, Any], model_name: str) -> dict[str, Any]:
     return step
 
 
+def _merge_request_context_extra(existing_extra: Any, incoming_extra: dict[str, Any]) -> dict[str, Any]:
+    """Merge redaction provenance flags onto a content-addressed request context."""
+    merged: dict[str, Any] = copy.deepcopy(existing_extra) if isinstance(existing_extra, dict) else {}
+    for key, val in incoming_extra.items():
+        if key not in ("redacted", "redacted_surfaces", "redaction_failed"):
+            merged[key] = copy.deepcopy(val)
+    if merged.get("redacted") is True or incoming_extra.get("redacted") is True:
+        merged["redacted"] = True
+    seen_surfaces: list[str] = []
+    for source in (merged.get("redacted_surfaces"), incoming_extra.get("redacted_surfaces")):
+        if isinstance(source, (list, tuple)):
+            for item in source:
+                if isinstance(item, str) and item not in seen_surfaces:
+                    seen_surfaces.append(item)
+    if seen_surfaces or "redacted_surfaces" in merged or "redacted_surfaces" in incoming_extra:
+        canonical = [s for s in ("system_prompt", "tools") if s in seen_surfaces]
+        extras = [s for s in seen_surfaces if s not in ("system_prompt", "tools")]
+        merged["redacted_surfaces"] = [*canonical, *extras]
+    if merged.get("redaction_failed") is True or incoming_extra.get("redaction_failed") is True:
+        merged["redaction_failed"] = True
+    return merged
+
+
 def reduce_journal(contents: JournalContents) -> dict[str, Any]:
     """Reduce decoded, verified records to the document view."""
     records = contents.records
@@ -68,16 +91,21 @@ def reduce_journal(contents: JournalContents) -> dict[str, Any]:
         elif name == REQUEST_CONTEXT_EVENT and isinstance(body, dict):
             context_sha256 = body.get("context_sha256")
             if isinstance(context_sha256, str) and context_sha256:
-                context_entry: dict[str, Any] = {
-                    "context_sha256": context_sha256,
-                    "system_prompt_sha256": body.get("system_prompt_sha256"),
-                    "tools_sha256": body.get("tools_sha256"),
-                    "system_prompt": copy.deepcopy(body.get("system_prompt")),
-                    "tools": copy.deepcopy(body.get("tools")),
-                }
-                if isinstance(body.get("extra"), dict) and body["extra"]:
-                    context_entry["extra"] = copy.deepcopy(body["extra"])
-                request_contexts.setdefault(context_sha256, context_entry)
+                incoming_extra = body.get("extra") if isinstance(body.get("extra"), dict) and body["extra"] else None
+                existing = request_contexts.get(context_sha256)
+                if existing is None:
+                    context_entry: dict[str, Any] = {
+                        "context_sha256": context_sha256,
+                        "system_prompt_sha256": body.get("system_prompt_sha256"),
+                        "tools_sha256": body.get("tools_sha256"),
+                        "system_prompt": copy.deepcopy(body.get("system_prompt")),
+                        "tools": copy.deepcopy(body.get("tools")),
+                    }
+                    if incoming_extra is not None:
+                        context_entry["extra"] = _merge_request_context_extra(None, incoming_extra)
+                    request_contexts[context_sha256] = context_entry
+                elif incoming_extra is not None:
+                    existing["extra"] = _merge_request_context_extra(existing.get("extra"), incoming_extra)
         elif name == PROFILE_EVENT:
             profile = body
         elif name == SNAPSHOT_EVENT:

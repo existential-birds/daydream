@@ -626,6 +626,9 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
     reqs_inv1 = root_view["extra"]["subtrajectories"][0]["requests"]
     reqs_inv2 = root_view["extra"]["subtrajectories"][1]["requests"]
     assert len(reqs_inv1) == 2 and len(reqs_inv2) == 2
+    assert reqs_inv1[0]["redacted"] is True
+    assert reqs_inv1[0]["redacted_surfaces"] == ["system_prompt", "tools"]
+    assert "redaction_failed" not in reqs_inv1[0]
     assert reqs_inv1[0]["context_sha256"] == reqs_inv1[1]["context_sha256"] == reqs_inv2[0]["context_sha256"]
     assert reqs_inv1[0]["system_prompt_sha256"] == reqs_inv2[1]["system_prompt_sha256"]
     assert reqs_inv1[0]["context_sha256"] != reqs_inv2[1]["context_sha256"]
@@ -665,12 +668,41 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
     assert "system_prompt_sha256" not in empty_req
     assert "tools_sha256" not in empty_req
 
-    # Redaction failure inside request context stamps redaction_failed=True on daydream.request.context.
+    # Literal redacted text followed by a real secret producing the same context_sha256 preserves
+    # per-request redaction provenance and merges redaction flags on the shared request_contexts entry.
+    merge_rec = make_recorder(tmp_path / "merge")
+    clean_tools = [{"name": "read", "description": "Authorization: Bearer [REDACTED_CREDENTIAL]",
+                    "parameters": {"type": "object"}}]
+    secret_tools = [{"name": "read", "description": "Authorization: Bearer sk-merge-tool-canary",
+                     "parameters": {"type": "object"}}]
+    async with merge_rec:
+        async with merge_rec.invocation(phase=DaydreamPhase.REVIEW) as merge_inv:
+            merge_inv.observe(RequestEvent(prompt="m1", system_prompt="OPENAI_API_KEY=[REDACTED_ENV_VAR]",
+                                           tools=clean_tools, config=PiRequestConfig(read_only=True)))
+            merge_inv.observe(RequestEvent(prompt="m2", system_prompt="OPENAI_API_KEY=sk-merge-prompt-canary",
+                                           tools=clean_tools, config=PiRequestConfig(read_only=True)))
+            merge_inv.observe(RequestEvent(prompt="m3", system_prompt="OPENAI_API_KEY=[REDACTED_ENV_VAR]",
+                                           tools=secret_tools, config=PiRequestConfig(read_only=True)))
+            observe_text_and_result(merge_inv, "done")
+    merge_raw = merge_rec.path.read_bytes()
+    assert b"sk-merge-" not in merge_raw
+    merge_view = read_document_view(merge_raw)
+    merge_reqs = merge_view["extra"]["subtrajectories"][0]["requests"]
+    assert merge_reqs[0]["context_sha256"] == merge_reqs[1]["context_sha256"] == merge_reqs[2]["context_sha256"]
+    assert "redacted" not in merge_reqs[0] and "redacted_surfaces" not in merge_reqs[0]
+    assert merge_reqs[1]["redacted"] is True and merge_reqs[1]["redacted_surfaces"] == ["system_prompt"]
+    assert merge_reqs[2]["redacted"] is True and merge_reqs[2]["redacted_surfaces"] == ["tools"]
+    (merged_ctx,) = merge_view["extra"]["request_contexts"].values()
+    assert merged_ctx["extra"] == {"redacted": True, "redacted_surfaces": ["system_prompt", "tools"]}
+
+    # Redaction failure inside request context stamps redaction_failed=True on requests[] and merges onto context.
     async def _run_fail_rec() -> tuple[int, bytes]:
         fail_rec = make_recorder(tmp_path / "fail")
         rec_id = id(fail_rec)
         async with fail_rec:
             async with fail_rec.invocation(phase=DaydreamPhase.REVIEW) as fail_inv:
+                fail_inv.observe(RequestEvent(prompt="p0", system_prompt="[REDACTION_FAILED]", tools=None,
+                                              config=PiRequestConfig(read_only=True)))
                 with monkeypatch.context() as patcher:
                     patcher.setattr(
                         redactor_mod,
@@ -686,6 +718,12 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
     gc.collect()
     assert fail_rec_id not in _SEEN_CONTEXTS_BY_RECORDER
     fail_view = read_document_view(fail_raw)
+    fail_reqs = fail_view["extra"]["subtrajectories"][0]["requests"]
+    assert fail_reqs[0]["context_sha256"] == fail_reqs[1]["context_sha256"]
+    assert "redacted" not in fail_reqs[0] and "redaction_failed" not in fail_reqs[0]
+    assert fail_reqs[1]["redacted"] is True
+    assert fail_reqs[1]["redacted_surfaces"] == ["system_prompt"]
+    assert fail_reqs[1]["redaction_failed"] is True
     (fail_ctx,) = fail_view["extra"]["request_contexts"].values()
     assert fail_ctx["system_prompt"] == "[REDACTION_FAILED]"
     assert fail_ctx["tools"] is None and fail_ctx["tools_sha256"] is None

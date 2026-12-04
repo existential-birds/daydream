@@ -66,8 +66,8 @@ _SEEN_CONTEXTS_LOCK = threading.RLock()
 _SEEN_CONTEXTS_BY_RECORDER: dict[int, tuple[weakref.ref[Any], set[str]]] = {}
 
 
-def _mark_context_seen(recorder: Any, context_sha256: str) -> bool:
-    """Return True once per distinct *context_sha256* for this *recorder* instance."""
+def _mark_context_seen(recorder: Any, context_key: str) -> bool:
+    """Return True once per distinct *context_key* for this *recorder* instance."""
     rec_id = id(recorder)
     with _SEEN_CONTEXTS_LOCK:
         entry = _SEEN_CONTEXTS_BY_RECORDER.get(rec_id)
@@ -83,9 +83,9 @@ def _mark_context_seen(recorder: Any, context_sha256: str) -> bool:
                         _SEEN_CONTEXTS_BY_RECORDER.pop(rec_id, None)
 
             _SEEN_CONTEXTS_BY_RECORDER[rec_id] = (weakref.ref(recorder, _cleanup), seen)
-        if context_sha256 in seen:
+        if context_key in seen:
             return False
-        seen.add(context_sha256)
+        seen.add(context_key)
         return True
 
 
@@ -466,7 +466,9 @@ class Invocation:
 
     @_dispatch.register
     def _observe_request(self, event: RequestEvent) -> None:
-        # No prompt, environment, credential or native settings file contents.
+        # request_entry records only metadata and post-redaction digests (never raw prompt/tool text);
+        # daydream.request.context persists redacted system_prompt/tools. No env, credential, or native
+        # settings file contents are recorded.
         backend = {PiRequestConfig: 'pi', CodexRequestConfig: 'codex', ClaudeRequestConfig: 'claude',
                    OspreyRequestConfig: 'osprey', AntigravityRequestConfig: 'antigravity'}.get(type(event.config))
         request_entry: dict[str, Any] = {
@@ -497,7 +499,16 @@ class Invocation:
             request_entry["context_sha256"] = context_sha256
             request_entry["system_prompt_sha256"] = system_prompt_sha256
             request_entry["tools_sha256"] = tools_sha256
-            if self.recorder is not None and _mark_context_seen(self.recorder, context_sha256):
+            if redacted_ctx.redacted:
+                request_entry["redacted"] = True
+                request_entry["redacted_surfaces"] = list(redacted_ctx.redacted_surfaces)
+                if redacted_ctx.redaction_failed:
+                    request_entry["redaction_failed"] = True
+            context_key = (
+                f"{context_sha256}:{int(redacted_ctx.redacted)}:"
+                f"{','.join(redacted_ctx.redacted_surfaces)}:{int(redacted_ctx.redaction_failed)}"
+            )
+            if self.recorder is not None and _mark_context_seen(self.recorder, context_key):
                 body: dict[str, Any] = {
                     "context_sha256": context_sha256,
                     "system_prompt_sha256": system_prompt_sha256,
