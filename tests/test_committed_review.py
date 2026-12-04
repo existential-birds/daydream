@@ -1523,6 +1523,223 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
     assert list((operator_policy.private_base / "immutable-inputs").iterdir()) == []
 
 
+@pytest.mark.parametrize("mode", ["complete", "cancelled", "partial-fallback"])
+async def test_hosted_decomposed_run_record_and_interrupted_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, mode: str,
+) -> None:
+    """Decomposed multi-fork hosted reviews stream complete run-record.jsonl and degrade safely on cancellation."""
+    from daydream.backends import ResultEvent
+    from daydream.benchmarks.harbor import main as harbor_main
+    from daydream.dataset import LocalRecordStore
+    from daydream.git_ops.immutable import materialize_immutable_source
+    from daydream.trajectory import read_document_view
+    from tests.harness.trajectory import observe_text_and_result
+
+    original = tmp_path / "original"
+    base_files = {f"m{index:02d}.py": "VALUE = 1\n" for index in range(17)}
+    seed_feature_branch(original, base=base_files, feature={name: "VALUE = 0\n" for name in base_files})
+    bundle = tmp_path / "captured.bundle"
+    identity = synthetic_bundle_input(original, bundle)
+    imm_dict = identity.to_dict()
+    source = tmp_path.resolve() / "tree"
+    materialize_immutable_source(identity, bundle, source)
+
+    def claim_for(part: dict[str, Any], title: str) -> dict[str, Any]:
+        option = next(opt for opt in part["source_options"] if opt["side"] == "new")
+        return {
+            "uid": "", "revision": 0, "source_uids": [], "title": title,
+            "payload": {
+                "claim": f"{part['file']} writes zero.", "trigger": f"Callers read {part['file']}.",
+                "consequence": "Downstream division fails.", "grounds": "Captured diff assigns VALUE = 0.",
+                "file": part["file"], "line": 1, "severity": "high",
+                "evidence_refs": [{"source_id": option["source_id"], "basis": "supplied_diff", "source_range": None}],
+            },
+        }
+
+    challenge_started = asyncio.Event()
+
+    async def execute(backend: Any, cwd: Path, prompt: str, **kwargs: Any) -> tuple[Any, None, None]:
+        assignment = _assignment(prompt)
+        kind = assignment["kind"]
+        work_id = assignment["work"]["work_id"]
+        binding = kwargs["host_tools"]
+        recorder = get_current_recorder()
+        assert recorder is not None
+        async with binding.session(), recorder.invocation(phase=kwargs["phase"]) as inv:
+            inv.observe(MetricsEvent(
+                prompt_tokens=5, completion_tokens=2, cached_tokens=None,
+                cost_usd=0.001, message_id=f"msg-{work_id}", model_name="pi-test",
+            ))
+            if kind == "challenge":
+                if mode in {"cancelled", "partial-fallback"} and work_id == "work:7":
+                    inv.observe(TextEvent(text="Interrupted challenge"))
+                    if mode == "partial-fallback":
+                        registry = recorder._signal_registry
+                        assert registry is not None and registry._completed
+                        next(iter(registry._completed.values())).path.write_bytes(b"{corrupt\n")
+                    challenge_started.set()
+                    await asyncio.Event().wait()
+                value: dict[str, Any] = {
+                    "verdicts": [{
+                        "uid": claim["uid"], "revision": claim["revision"], "verdict": "confirmed",
+                        "grounds": "Counterevidence search confirmed the defect.", "evidence_refs": [],
+                    } for claim in assignment["claims"]],
+                    "claims": [],
+                }
+            elif kind == "cross_assignment":
+                value = {"targets": [], "claims": []}
+            else:
+                lookup = binding.host_tools["review_source"].callback
+                parts = [lookup(_query(target_id=tid))["target"] for tid in assignment["work"]["targets"]["ids"]]
+                decisions = [{
+                    "target_id": part["target_id"], "status": "reviewed", "reason": "Inspected.",
+                    "evidence_refs": [{"source_id": part["source_options"][0]["source_id"],
+                                       "basis": "supplied_diff", "source_range": None}],
+                } for part in parts]
+                claims = []
+                for part in parts:
+                    if part["file"] == "m00.py":
+                        claims.append(claim_for(part, "Zero in m00"))
+                    elif part["file"] == "m16.py":
+                        claims.append(claim_for(part, "Zero in m16"))
+                if mode == "complete" and work_id == "work:1":
+                    _charged(binding, "review_admit", {"targets": decisions[:1], "claims": claims})
+                    inv.observe(TextEvent(text="Discovery work:1 interrupted before submit"))
+                    inv.observe(ResultEvent(structured_output=None, continuation=None))
+                    raise PiError("transient discovery failure forcing follow-up")
+                value = {"targets": decisions, "claims": claims}
+            binding.admit("submit", "structured_output", value, terminal=True)
+            accepted = binding.submit("submit", value)
+            binding.native_settled = True
+            observe_text_and_result(inv, f"{kind} {work_id}")
+        return accepted, None, None
+
+    async def readiness(self: PiBackend) -> None:
+        return None
+
+    monkeypatch.setattr(PiBackend, "validate_hosted_policy", readiness)
+    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
+    policy = replace(
+        operator_policy,
+        output_dir=tmp_path.resolve() / "output",
+        private_base=tmp_path.resolve() / "private",
+    )
+    request = CommittedReviewRequest(
+        source, imm_dict["materialization"]["requested_base_sha"],
+        hosted_policy=policy, immutable_input=identity, immutable_bundle=bundle,
+    )
+    complete_record = policy.output_dir / "run-record.jsonl"
+    partial_record = policy.output_dir / "run-record.jsonl.partial"
+
+    if mode != "complete":
+        task = asyncio.create_task(run_committed_review(request))
+        started = asyncio.create_task(challenge_started.wait())
+        ready, _ = await asyncio.wait({task, started}, timeout=20, return_when=asyncio.FIRST_COMPLETED)
+        if started not in ready:
+            started.cancel()
+            await asyncio.gather(started, return_exceptions=True)
+            if task.done():
+                pytest.fail(f"Challenge never started: {task.result().to_dict()['execution']}")
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            pytest.fail("Challenge did not start within the test deadline")
+        task.cancel("caller interrupted hosted review")
+        with pytest.raises(asyncio.CancelledError, match="caller interrupted hosted review"):
+            await task
+        assert partial_record.is_file() and not complete_record.exists()
+        lines = partial_record.read_bytes().splitlines()
+        envelope = json.loads(lines[0])
+        assert envelope["schema_version"] == "daydream.run.v5" and envelope["outcome"] == "interrupted"
+        assert envelope["original_task"]["status"] == "available"
+        assert envelope["provenance"]["immutable_input"]["bundle_sha256"] == (
+            imm_dict["materialization"]["bundle_sha256"]
+        )
+        store = LocalRecordStore(tmp_path.resolve() / f"store-{mode}")
+        assert store.commit_run(partial_record).committed
+        assert store.commit_run(partial_record.read_bytes()).committed is False
+        if mode == "partial-fallback":
+            assert len(lines) == 1
+            assert envelope["trajectories"] == {
+                "status": "failed", "value": None, "reason": "partial_evidence_unavailable",
+            }
+            assert envelope["completeness"]["trajectory"] == "failed"
+        else:
+            assert len(lines) >= 7
+            assert envelope["trajectories"]["status"] == "available"
+            assert envelope["trajectories"]["value"]["status"] == "partial"
+            assert envelope["completeness"]["trajectory"] == "partial"
+            harbor_out = tmp_path.resolve() / "harbor-partial"
+            assert harbor_main([str(partial_record), str(harbor_out)]) == 0
+            assert json.loads((harbor_out / "trajectory.json").read_text())["schema_version"] == "ATIF-v1.7"
+        assert not (source / ".daydream").exists() and not (source / ".lock").exists()
+        return
+
+    result = await run_committed_review(request)
+    value = result.to_dict()
+    assert result.complete and result.output_installed
+    assert value["settings"]["assignment_policy"] == {
+        "name": "broad", "decomposed": True, "planned_assignments": 5, "cross_assignment": "required",
+    }
+    assert any(w["kind"] == "follow_up" for w in value["work"])
+    assert sum(w["kind"] == "challenge" for w in value["work"]) >= 2
+    assert complete_record.is_file() and not partial_record.exists()
+
+    raw_lines = complete_record.read_bytes().splitlines()
+    assert len(raw_lines) >= 9
+    envelope = json.loads(raw_lines[0])
+    docs = [json.loads(line) for line in raw_lines[1:]]
+    assert envelope["schema_version"] == "daydream.run.v5" and envelope["outcome"] == "success"
+    orig = envelope["original_task"]["value"]
+    assert orig["input_scope"] == "committed" and orig["untracked_files_included"] is False
+    assert orig["dirty_tracked"] is False
+    assert orig["diff_sha256"] == hashlib.sha256(orig["diff"].encode()).hexdigest()
+    assert orig["repository"]["repo_slug"] == "captured/repository"
+    assert sorted(orig["changed_files"]) == sorted(base_files)
+    items = envelope["findings"]["value"]["items"]
+    assert len(items) == 2
+    assert all(
+        item["item_uid"] and item["source_uids"] and len(item["fingerprint"]) == 64
+        and item["severity"] == "high" and item["placement"] == "inline" and item["line"] == 1
+        and item["title"] and item["body"]
+        for item in items
+    )
+    assert envelope["findings"]["value"]["terminal_coverage"] == value["terminal_result"]
+    prov = envelope["provenance"]
+    assert prov["producer"]["version"] and prov["profile"]["profile_name"] == policy.profile.name
+    assert prov["effective_configuration"] is not None and prov["hosted_policy"]["backend"] == "pi"
+    assert prov["immutable_input"]["envelope_sha256"] == hashlib.sha256(identity.json_text.encode()).hexdigest()
+    assert prov["immutable_input"]["bundle_sha256"] == imm_dict["materialization"]["bundle_sha256"]
+    assert envelope["trajectories"]["status"] == "available"
+    assert envelope["trajectories"]["value"]["status"] == "complete"
+    assert "documents" not in envelope["trajectories"]["value"]
+
+    run_id = envelope["run_id"]
+    assert docs[0]["trajectory_id"] == run_id
+    assert [d["trajectory_id"] for d in docs] == sorted(
+        (d["trajectory_id"] for d in docs), key=lambda tid: (tid != run_id, tid),
+    )
+    fork_views = [read_document_view(doc["otlp_jsonl"].encode("ascii")) for doc in docs[1:]]
+    assert sum(
+        any(s.get("extra", {}).get("daydream_phase") == "challenge" for s in view["steps"])
+        for view in fork_views
+    ) >= 2
+
+    store_path = LocalRecordStore(tmp_path.resolve() / "store-path")
+    store_bytes = LocalRecordStore(tmp_path.resolve() / "store-bytes")
+    assert store_path.commit_run(complete_record).committed
+    assert not store_path.commit_run(complete_record).committed
+    assert store_bytes.commit_run(complete_record.read_bytes()).committed
+    assert not store_bytes.commit_run(complete_record.read_bytes()).committed
+    assert next((store_path.root / "runs").iterdir()).read_bytes() == next(
+        (store_bytes.root / "runs").iterdir()
+    ).read_bytes()
+    for forbidden_root in (source, policy.agent_dir, policy.private_base):
+        assert not policy.output_dir.is_relative_to(forbidden_root)
+        assert not forbidden_root.is_relative_to(policy.output_dir)
+    assert not (source / ".daydream").exists() and not (source / ".lock").exists()
+
+
 async def test_immutable_envelope_rejects_unsupported_or_inconsistent_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy,
 ) -> None:

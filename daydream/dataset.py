@@ -1,20 +1,22 @@
 """Versioned JSONL evidence and content-pinned private local snapshots."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, cast
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator
@@ -22,9 +24,10 @@ from pydantic import JsonValue, TypeAdapter
 
 from daydream.artifacts.filesystem import _create_private_directory, _projection_path
 from daydream.artifacts.models import ArtifactVisibilityError
-from daydream.json_utils import _publish_staged, atomic_write_bytes, canonical_json
+from daydream.json_utils import _fsync_directory, _publish_staged, atomic_write_bytes, canonical_json
 from daydream.training.adjudication.precedence import effective_adjudication
 from daydream.training.labeler_versions import reply_evidence_digest
+from daydream.trajectory.layout import DOCUMENT_SUFFIX, run_document_path, sibling_document_path, siblings_directory
 from daydream.trajectory.view import read_document_view
 
 
@@ -191,34 +194,220 @@ def _parse(raw: Mapping[str, Any] | str | bytes, version: str) -> Record:
         return dict(json.loads(canonical_json(value)))
 
 
+def _iter_jsonl_documents(raw_bytes: bytes, start: int) -> Iterator[dict[str, Any]]:
+    pos = start
+    length = len(raw_bytes)
+    while pos < length:
+        end = raw_bytes.find(b"\n", pos)
+        if end < 0:
+            raise _InvalidRecord("invalid RunRecord: record")
+        line = raw_bytes[pos:end]
+        pos = end + 1
+        if not line.strip():
+            raise _InvalidRecord("invalid RunRecord: record")
+        with _invalid("RunRecord"):
+            doc = json.loads(line)
+            if not isinstance(doc, dict):
+                raise ValueError("record")
+        yield doc
+
+
+def _iter_path_documents(
+    handle: BinaryIO, *, total_bytes: int, max_record_bytes: int | None,
+) -> Generator[dict[str, Any]]:
+    try:
+        saw_line = False
+        while True:
+            if max_record_bytes is not None:
+                remaining = max_record_bytes - total_bytes
+                line = handle.readline(remaining + 1)
+                total_bytes += len(line)
+                if not line:
+                    break
+                if total_bytes > max_record_bytes:
+                    raise StoreError("record_too_large")
+            else:
+                line = handle.readline()
+                if not line:
+                    break
+            saw_line = True
+            if not line.endswith(b"\n"):
+                raise _InvalidRecord("invalid RunRecord: record")
+            body = line[:-1]
+            if not body.strip():
+                raise _InvalidRecord("invalid RunRecord: record")
+            with _invalid("RunRecord"):
+                doc = json.loads(body)
+                if not isinstance(doc, dict):
+                    raise ValueError("record")
+            yield doc
+        if not saw_line:
+            raise _InvalidRecord("invalid RunRecord: record")
+    finally:
+        handle.close()
+
+
+class _PathDocumentStream:
+    """Lazy line-by-line document iterator owning an open file handle."""
+
+    def __init__(self, handle: BinaryIO, *, total_bytes: int, max_record_bytes: int | None) -> None:
+        self._handle = handle
+        self._iter = _iter_path_documents(handle, total_bytes=total_bytes, max_record_bytes=max_record_bytes)
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        return self
+
+    def __next__(self) -> dict[str, Any]:
+        return next(self._iter)
+
+    def close(self) -> None:
+        try:
+            self._iter.close()
+        finally:
+            self._handle.close()
+
+
+def _open_run_record_path(path: Path, *, max_record_bytes: int | None) -> tuple[bytes, BinaryIO]:
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise StoreError("unsafe_storage_path")
+    if max_record_bytes is not None and metadata.st_size > max_record_bytes:
+        raise StoreError("record_too_large")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StoreError("unsafe_storage_path") from None
+        raise
+    try:
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise StoreError("unsafe_storage_path")
+        if max_record_bytes is not None and opened.st_size > max_record_bytes:
+            raise StoreError("record_too_large")
+        if max_record_bytes is not None:
+            line1 = handle.readline(max_record_bytes + 1)
+            if len(line1) > max_record_bytes:
+                raise StoreError("record_too_large")
+        else:
+            line1 = handle.readline()
+    except BaseException:
+        handle.close()
+        raise
+    return line1, handle
+
+
 def _run_envelope(
-    raw: Mapping[str, Any] | str | bytes, documents: Iterable[Any] | None = None,
+    raw: Mapping[str, Any] | str | bytes | os.PathLike[str],
+    documents: Iterable[Any] | None = None,
+    *,
+    max_record_bytes: int | None = None,
 ) -> tuple[Record, Iterable[Any] | None]:
     """Validate a run record with its trajectory documents split out for streaming.
 
     ``documents`` supplies them separately for a record whose trajectory value omits
-    them. The returned envelope holds a unique placeholder where they splice back in.
+    them. Multi-line JSONL ``str``/``bytes`` and ``os.PathLike`` inputs stream lines
+    2..N lazily. The returned envelope holds a unique placeholder where they splice back in.
     """
-    with _invalid("RunRecord"):
-        value = json.loads(raw) if isinstance(raw, (str, bytes)) else dict(raw)
-        if not isinstance(value, dict):
-            raise ValueError("schema_version")
-        section = value.get("trajectories")
-        payload = section.get("value") if isinstance(section, dict) else None
-        if isinstance(section, dict) and isinstance(payload, dict):
-            if documents is None and isinstance(payload.get("documents"), list):
-                documents = payload["documents"]
-            elif documents is not None and "documents" in payload:
+    if max_record_bytes is not None and max_record_bytes <= 0:
+        raise ValueError("max_record_bytes must be positive")
+    handle: BinaryIO | None = None
+    keep_handle = False
+    try:
+        if isinstance(raw, os.PathLike):
+            line1, handle = _open_run_record_path(Path(os.fspath(raw)), max_record_bytes=max_record_bytes)
+            with _invalid("RunRecord"):
+                if not line1:
+                    raise ValueError("record")
+                value = json.loads(line1)
+                if not isinstance(value, dict):
+                    raise ValueError("schema_version")
+                section = value.get("trajectories")
+                payload = section.get("value") if isinstance(section, dict) else None
+                can_stream = (
+                    documents is None
+                    and isinstance(section, dict)
+                    and section.get("status") == "available"
+                    and isinstance(payload, dict)
+                    and "documents" not in payload
+                    and line1.endswith(b"\n")
+                )
+                if not can_stream:
+                    if handle.read(1):
+                        raise ValueError("record")
+                else:
+                    documents = _PathDocumentStream(
+                        handle, total_bytes=len(line1), max_record_bytes=max_record_bytes,
+                    )
+                    keep_handle = True
+        elif isinstance(raw, (str, bytes)):
+            if isinstance(raw, str):
+                try:
+                    raw_bytes = raw.encode("utf-8")
+                except UnicodeError:
+                    raise _InvalidRecord("invalid RunRecord: record") from None
+            else:
+                raw_bytes = raw
+            if max_record_bytes is not None and len(raw_bytes) > max_record_bytes:
+                raise StoreError("record_too_large")
+            with _invalid("RunRecord"):
+                nl = raw_bytes.find(b"\n")
+                if nl == -1 or nl == len(raw_bytes) - 1:
+                    value = json.loads(raw_bytes)
+                else:
+                    if documents is not None or not raw_bytes.endswith(b"\n"):
+                        raise ValueError("record")
+                    line1 = raw_bytes[:nl]
+                    if not line1.strip():
+                        raise ValueError("record")
+                    value = json.loads(line1)
+                    if not isinstance(value, dict):
+                        raise ValueError("schema_version")
+                    section = value.get("trajectories")
+                    payload = section.get("value") if isinstance(section, dict) else None
+                    if (
+                        not isinstance(section, dict)
+                        or section.get("status") != "available"
+                        or not isinstance(payload, dict)
+                        or "documents" in payload
+                    ):
+                        raise ValueError("record")
+                    documents = _iter_jsonl_documents(raw_bytes, nl + 1)
+        else:
+            with _invalid("RunRecord"):
+                value = dict(raw)
+
+        with _invalid("RunRecord"):
+            if not isinstance(value, dict):
+                raise ValueError("schema_version")
+            section = value.get("trajectories")
+            payload = section.get("value") if isinstance(section, dict) else None
+            if isinstance(section, dict) and isinstance(payload, dict):
+                if documents is None and isinstance(payload.get("documents"), list):
+                    documents = payload["documents"]
+                elif documents is not None and "documents" in payload:
+                    raise ValueError("record")
+                if documents is not None:
+                    # Each document is validated as it streams; the schema sees one stand-in object.
+                    value["trajectories"] = {**section, "value": {**payload, "documents": [{}]}}
+            elif documents is not None:
                 raise ValueError("record")
-            if documents is not None:
-                # Each document is validated as it streams; the schema sees one stand-in object.
-                value["trajectories"] = {**section, "value": {**payload, "documents": [{}]}}
-        elif documents is not None:
-            raise ValueError("record")
-    envelope = _parse(value, RUN_SCHEMA_VERSION)
-    if documents is not None:
-        envelope["trajectories"]["value"]["documents"] = f"documents-{uuid4().hex}"
-    return envelope, documents
+        envelope = _parse(value, RUN_SCHEMA_VERSION)
+        if documents is not None:
+            envelope["trajectories"]["value"]["documents"] = f"documents-{uuid4().hex}"
+        return envelope, documents
+    except BaseException:
+        keep_handle = False
+        raise
+    finally:
+        if handle is not None and not keep_handle:
+            handle.close()
 
 
 def _write_run_text(envelope: Record, documents: Iterable[Any] | None, write: Callable[[str], None]) -> None:
@@ -232,20 +421,24 @@ def _write_run_text(envelope: Record, documents: Iterable[Any] | None, write: Ca
         write(text)
         return
     trajectories = envelope["trajectories"]["value"]
-    prefix, suffix = text.split(json.dumps(trajectories["documents"], ensure_ascii=False))
     checks = _TrajectoryChecks(envelope["run_id"], trajectories["root_trajectory_id"])
-    write(prefix + "[")
-    for index, document in enumerate(documents):
+    try:
+        prefix, suffix = text.split(json.dumps(trajectories["documents"], ensure_ascii=False))
+        write(prefix + "[")
+        for index, document in enumerate(documents):
+            with _invalid("RunRecord"):
+                checks.admit(document)
+                text = canonical_json(document)
+            if index:
+                write(",")
+            write(text)
+            del document, text  # a loop variable would keep this document alive while the next is read
         with _invalid("RunRecord"):
-            checks.admit(document)
-            text = canonical_json(document)
-        if index:
-            write(",")
-        write(text)
-        del document, text  # a loop variable would keep this document alive while the next is read
-    with _invalid("RunRecord"):
-        checks.finish()
-    write("]" + suffix)
+            checks.finish()
+        write("]" + suffix)
+    finally:
+        if isinstance(documents, _PathDocumentStream):
+            documents.close()
 
 
 def _parse_typed(raw: Mapping[str, Any] | str | bytes, *, versions: tuple[str, ...], name: str) -> Record:
@@ -263,8 +456,20 @@ def _parse_typed(raw: Mapping[str, Any] | str | bytes, *, versions: tuple[str, .
     return _parse(value, version)
 
 
-def parse_run(raw: Mapping[str, Any] | str | bytes) -> Record:
-    envelope, documents = _run_envelope(raw)
+def iter_run_record_documents(
+    source: os.PathLike[str] | Mapping[str, Any] | str | bytes,
+    *,
+    max_record_bytes: int | None = None,
+) -> tuple[Record, Iterator[dict[str, Any]] | None]:
+    """Validate a run record and stream its trajectory documents lazily."""
+    envelope, documents = _run_envelope(source, max_record_bytes=max_record_bytes)
+    if documents is None:
+        return envelope, None
+    return envelope, cast(Iterator[dict[str, Any]], iter(documents))
+
+
+def parse_run(raw: Mapping[str, Any] | str | bytes | os.PathLike[str]) -> Record:
+    envelope, documents = iter_run_record_documents(raw)
     parts: list[str] = []
     _write_run_text(envelope, documents, parts.append)
     return dict(json.loads("".join(parts)))
@@ -435,6 +640,186 @@ class _TrajectoryChecks:
         known[invocation_id] = invocation
 
 
+def write_run_record_stream(
+    dst: Path | os.PathLike[str],
+    envelope: Mapping[str, Any],
+    documents: Iterable[Mapping[str, Any]] | None = None,
+    *,
+    max_record_bytes: int | None = None,
+) -> Path:
+    """Validate and atomically stream a multi-line ``daydream.run.v5`` JSONL record."""
+    if max_record_bytes is not None and max_record_bytes <= 0:
+        raise ValueError("max_record_bytes must be positive")
+    validated_envelope, resolved_documents = _run_envelope(envelope, documents)
+    line1_envelope = dict(validated_envelope)
+    if resolved_documents is not None:
+        trajectories = dict(line1_envelope["trajectories"])
+        payload = dict(trajectories["value"])
+        payload.pop("documents", None)
+        trajectories["value"] = payload
+        line1_envelope["trajectories"] = trajectories
+    line1_bytes = (canonical_json(line1_envelope) + "\n").encode("utf-8")
+    size = len(line1_bytes)
+    if max_record_bytes is not None and size > max_record_bytes:
+        raise StoreError("record_too_large")
+    dst_path = Path(os.fspath(dst))
+    dst_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, raw_tmp = tempfile.mkstemp(dir=dst_path.parent, suffix=".tmp")
+    tmp = Path(raw_tmp)
+    try:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(line1_bytes)
+            if resolved_documents is not None:
+                checks = _TrajectoryChecks(
+                    line1_envelope["run_id"],
+                    line1_envelope["trajectories"]["value"]["root_trajectory_id"],
+                )
+                for document in resolved_documents:
+                    with _invalid("RunRecord"):
+                        checks.admit(document)
+                        chunk = (canonical_json(document) + "\n").encode("utf-8")
+                    size += len(chunk)
+                    if max_record_bytes is not None and size > max_record_bytes:
+                        raise StoreError("record_too_large")
+                    handle.write(chunk)
+                    del document, chunk
+                with _invalid("RunRecord"):
+                    checks.finish()
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        _publish_staged(dst_path, tmp, dir_fsync=True, mode=0o600)
+        return dst_path
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _fork_filename(trajectory_id: str, run_id: str) -> str:
+    raw = trajectory_id.removeprefix(f"{run_id}:")
+    slug = re.sub(r"[^a-z0-9-]+", "-", raw.lower())
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")[:80].rstrip("-")
+    if not slug:
+        slug = "fork"
+    digest = hashlib.sha256(trajectory_id.encode("utf-8")).hexdigest()[:16]
+    return f"{slug}--{digest}{DOCUMENT_SUFFIX}"
+
+
+def _write_exclusive_private_file(target: Path, data: bytes) -> None:
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        handle = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        handle.write(data)
+        handle.flush()
+        os.fchmod(handle.fileno(), 0o600)
+        os.fsync(handle.fileno())
+
+
+def materialize_run_directory(
+    source: os.PathLike[str] | Mapping[str, Any] | str | bytes,
+    out_dir: Path | os.PathLike[str],
+    *,
+    max_record_bytes: int | None = None,
+) -> Path:
+    """Materialize a run record's verified evidence documents into ``out_dir``."""
+    dest = Path(os.fspath(out_dir)).expanduser().absolute()
+    try:
+        _projection_path(dest)
+        if dest.parent == dest:
+            raise ArtifactVisibilityError("materialization destination must have a parent directory")
+        for index, component in enumerate((dest, *dest.parents)):
+            try:
+                metadata = component.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ArtifactVisibilityError("materialization destination could not be inspected") from exc
+            if stat.S_ISLNK(metadata.st_mode):
+                raise ArtifactVisibilityError("materialization destination ancestry contains a symlink")
+            if index > 0 and not stat.S_ISDIR(metadata.st_mode):
+                raise ArtifactVisibilityError("materialization destination ancestry is not a directory")
+    except ArtifactVisibilityError:
+        raise StoreError("unsafe_storage_path") from None
+
+    try:
+        dest_meta = dest.lstat()
+    except FileNotFoundError:
+        dest_meta = None
+    if dest_meta is not None:
+        if not stat.S_ISDIR(dest_meta.st_mode) or any(dest.iterdir()):
+            raise ValueError("materialization destination is not empty")
+
+    if not dest.parent.exists():
+        try:
+            _create_private_directory(dest.parent, exist_ok=True)
+        except ArtifactVisibilityError:
+            raise StoreError("unsafe_storage_path") from None
+
+    documents: Iterator[dict[str, Any]] | None = None
+    stage_dir: Path | None = None
+    try:
+        envelope, documents = iter_run_record_documents(source, max_record_bytes=max_record_bytes)
+        if documents is None:
+            raise ValueError("run record has no trajectory documents")
+
+        stage_dir = Path(tempfile.mkdtemp(dir=dest.parent, prefix=f".{dest.name}.tmp-"))
+        os.chmod(stage_dir, 0o700)
+        run_id = envelope["run_id"]
+        checks = _TrajectoryChecks(run_id, envelope["trajectories"]["value"]["root_trajectory_id"])
+        forks_dir = siblings_directory(stage_dir)
+        wrote_fork = False
+        for doc in documents:
+            with _invalid("RunRecord"):
+                checks.admit(doc)
+            raw = doc["otlp_jsonl"].encode("ascii")
+            if doc["trajectory_id"] == run_id:
+                target = run_document_path(stage_dir)
+            else:
+                if not wrote_fork:
+                    forks_dir.mkdir(mode=0o700, exist_ok=True)
+                    os.chmod(forks_dir, 0o700)
+                    wrote_fork = True
+                target = sibling_document_path(stage_dir, _fork_filename(doc["trajectory_id"], run_id))
+            _write_exclusive_private_file(target, raw)
+            del doc, raw
+        with _invalid("RunRecord"):
+            checks.finish()
+        if wrote_fork:
+            _fsync_directory(forks_dir)
+        _fsync_directory(stage_dir)
+
+        try:
+            current = dest.lstat()
+        except FileNotFoundError:
+            current = None
+        if current is not None:
+            if stat.S_ISLNK(current.st_mode):
+                raise StoreError("unsafe_storage_path")
+            if not stat.S_ISDIR(current.st_mode):
+                raise ValueError("materialization destination is not empty")
+            try:
+                dest.rmdir()
+            except OSError:
+                raise ValueError("materialization destination is not empty") from None
+        os.replace(stage_dir, dest)
+        os.chmod(dest, 0o700)
+        _fsync_directory(dest.parent)
+        return dest
+    finally:
+        if isinstance(documents, _PathDocumentStream):
+            documents.close()
+        if stage_dir is not None and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+
 _DEFAULT_MAX_RECORD_BYTES = 64 * 1024 * 1024
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _RECORD_NAME = re.compile(r"[0-9a-f]{64}\.jsonl")
@@ -509,7 +894,9 @@ class LocalRecordStore:
         self.max_record_bytes = max_record_bytes
 
     def commit_run(
-        self, record: Mapping[str, Any] | str | bytes, documents: Iterable[Mapping[str, Any]] | None = None,
+        self,
+        record: Mapping[str, Any] | str | bytes | os.PathLike[str],
+        documents: Iterable[Mapping[str, Any]] | None = None,
     ) -> CommitResult:
         """Commit one immutable run; an identical retry is a no-op.
 
@@ -519,10 +906,12 @@ class LocalRecordStore:
         """
         self._check_size(record)
         try:
-            envelope, documents = _run_envelope(record, documents)
+            envelope, resolved_documents = _run_envelope(record, documents, max_record_bytes=self.max_record_bytes)
         except _REJECTED:
             raise StoreError("invalid_or_unknown_record_schema") from None
-        return self._commit_run(envelope, documents)
+        except OSError:
+            raise StoreError("persistence_failed") from None
+        return self._commit_run(envelope, resolved_documents)
 
     def append_observation(self, record: Mapping[str, Any] | str | bytes) -> CommitResult:
         """Append history without overwriting prior decisions or source evidence."""
@@ -594,7 +983,15 @@ class LocalRecordStore:
             raise StoreError("invalid_download_source") from None
 
     def _check_size(self, value: Any) -> None:
-        size = len(value.encode() if isinstance(value, str) else value) if isinstance(value, (str, bytes)) else 0
+        if isinstance(value, str):
+            try:
+                size = len(value.encode("utf-8"))
+            except UnicodeError:
+                raise StoreError("invalid_or_unknown_record_schema") from None
+        elif isinstance(value, bytes):
+            size = len(value)
+        else:
+            size = 0
         if size > self.max_record_bytes:
             raise StoreError("record_too_large")
 
@@ -674,49 +1071,53 @@ class LocalRecordStore:
         """
         identity = envelope["run_id"]
         path = self._shard("runs", identity)
-        with self._locked() as recovered:
-            stage = tempfile.NamedTemporaryFile("wb", dir=path.parent, suffix=".tmp", delete=False)
-            fcntl.flock(stage, fcntl.LOCK_EX)
-        staged = Path(stage.name)
-        digest = hashlib.sha256()
-        size = 0
+        try:
+            with self._locked() as recovered:
+                stage = tempfile.NamedTemporaryFile("wb", dir=path.parent, suffix=".tmp", delete=False)
+                fcntl.flock(stage, fcntl.LOCK_EX)
+            staged = Path(stage.name)
+            digest = hashlib.sha256()
+            size = 0
 
-        def write(text: str) -> None:
-            nonlocal size
-            chunk = text.encode("utf-8")
-            size += len(chunk)
-            if size >= self.max_record_bytes:  # the trailing newline must still fit
-                raise StoreError("record_too_large")
-            digest.update(chunk)
-            stage.write(chunk)
+            def write(text: str) -> None:
+                nonlocal size
+                chunk = text.encode("utf-8")
+                size += len(chunk)
+                if size >= self.max_record_bytes:  # the trailing newline must still fit
+                    raise StoreError("record_too_large")
+                digest.update(chunk)
+                stage.write(chunk)
 
-        with stage:
-            try:
+            with stage:
                 try:
-                    _write_run_text(envelope, documents, write)
-                    stage.write(b"\n")
-                    stage.flush()
-                    os.fsync(stage.fileno())
-                except _REJECTED:
-                    raise StoreError("invalid_or_unknown_record_schema") from None
-                except OSError:
-                    raise StoreError("persistence_failed") from None
-                recorded = digest.copy()
-                recorded.update(b"\n")
-                with self._locked() as also_recovered:
-                    diagnostics = recovered + also_recovered
-                    if path.exists():
-                        if not self._holds(path, size + 1, recorded.hexdigest()):
-                            raise StoreError("immutable_identity_conflict")
-                        return CommitResult(identity, digest.hexdigest(), False, diagnostics)
                     try:
-                        _publish_staged(path, staged, dir_fsync=True, mode=0o600)
+                        _write_run_text(envelope, documents, write)
+                        stage.write(b"\n")
+                        stage.flush()
+                        os.fsync(stage.fileno())
+                    except _REJECTED:
+                        raise StoreError("invalid_or_unknown_record_schema") from None
                     except OSError:
-                        path.unlink(missing_ok=True)
-                        raise
-                    return CommitResult(identity, digest.hexdigest(), True, diagnostics)
-            finally:
-                staged.unlink(missing_ok=True)  # before closing the stage releases its lock
+                        raise StoreError("persistence_failed") from None
+                    recorded = digest.copy()
+                    recorded.update(b"\n")
+                    with self._locked() as also_recovered:
+                        diagnostics = recovered + also_recovered
+                        if path.exists():
+                            if not self._holds(path, size + 1, recorded.hexdigest()):
+                                raise StoreError("immutable_identity_conflict")
+                            return CommitResult(identity, digest.hexdigest(), False, diagnostics)
+                        try:
+                            _publish_staged(path, staged, dir_fsync=True, mode=0o600)
+                        except OSError:
+                            path.unlink(missing_ok=True)
+                            raise
+                        return CommitResult(identity, digest.hexdigest(), True, diagnostics)
+                finally:
+                    staged.unlink(missing_ok=True)  # before closing the stage releases its lock
+        finally:
+            if isinstance(documents, _PathDocumentStream):
+                documents.close()
 
     @staticmethod
     def _holds(path: Path, size: int, sha256: str) -> bool:

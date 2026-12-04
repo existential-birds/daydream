@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -22,6 +22,7 @@ from daydream.timeutil import now_iso_utc
 
 if TYPE_CHECKING:
     from daydream.artifact_visibility import ArtifactSession, ArtifactTreeSnapshot
+    from daydream.immutable_review import ImmutableReviewInput
     from daydream.run_artifacts import _RunArtifacts
     from daydream.run_config import RunConfig
     from daydream.run_snapshot import ManifestRunIdentity
@@ -190,4 +191,312 @@ def capture_run_record(
             "trajectory": "unproduced" if selected is None else selected.status,
             "terminal_review": "unproduced" if coverage is None else "available"},
     }, documents)
+
+
+def _is_hosted_partial(
+    *,
+    payload: Mapping[str, Any],
+    selected: RunWriteSnapshot | None,
+    capture_validation_error: BaseException | None,
+    cancellation: BaseException | None,
+    unsupported: BaseException | None,
+) -> bool:
+    return (
+        cancellation is not None
+        or unsupported is not None
+        or selected is None
+        or selected.status == "partial"
+        or capture_validation_error is not None
+        or payload["terminal_result"]["pipeline_state"] == "cancelled"
+    )
+
+
+def build_hosted_run_record_envelope(
+    *,
+    run_id: str,
+    payload: Mapping[str, Any],
+    diff: str,
+    target_dir: Path,
+    work: WorkContext,
+    config: RunConfig,
+    identity: ManifestRunIdentity | None,
+    selected: RunWriteSnapshot | None,
+    capture_validation_error: BaseException | None = None,
+    immutable_input: ImmutableReviewInput | None = None,
+    cancellation: BaseException | None = None,
+    unsupported: BaseException | None = None,
+    is_partial: bool | None = None,
+) -> dict[str, Any]:
+    """Build line 1 of a hosted committed-review ``daydream.run.v5`` record."""
+    from daydream.dataset import RUN_SCHEMA_VERSION
+    from daydream.findings import classify_committed_findings
+    from daydream.run_config import resolved_phase_settings
+
+    partial_run = (
+        _is_hosted_partial(
+            payload=payload,
+            selected=selected,
+            capture_validation_error=capture_validation_error,
+            cancellation=cancellation,
+            unsupported=unsupported,
+        )
+        if is_partial is None
+        else is_partial
+    )
+    terminal = payload["terminal_result"]
+    if cancellation is not None or terminal["pipeline_state"] == "cancelled":
+        outcome: Literal["success", "failed", "interrupted"] = "interrupted"
+    elif (
+        unsupported is not None
+        or terminal["analysis_state"] == "failed"
+        or selected is None
+        or capture_validation_error is not None
+    ):
+        outcome = "failed"
+    else:
+        outcome = "success"
+
+    revision = payload["analyzed_revision"]
+    analyzed_revision: dict[str, Any] = {
+        "head_sha": revision["head_sha"],
+        "merge_base_sha": revision["merge_base_sha"],
+        "diff_key": revision["diff_key"],
+    }
+    imm_dict = None if immutable_input is None else immutable_input.to_dict()
+    if imm_dict is not None:
+        imm_prov = imm_dict["provenance"]
+        imm_mat = imm_dict["materialization"]
+        analyzed_revision["pr_base_sha"] = imm_prov["requested_base_sha"]
+        repository = {
+            "repo_slug": imm_prov["repository"],
+            "remote_url": None,
+            "host": None,
+        }
+        pr_info: dict[str, Any] = {
+            "number": imm_prov["pr_number"],
+            "repo": imm_prov["repository"],
+        }
+    else:
+        try:
+            remote = git_ops.remote_url(work.source)
+        except git_ops.GitError:
+            remote = None
+        slug, canonical = normalize_remote_url(remote) if remote else (config.pr_repo, None)
+        repository = {
+            "repo_slug": slug,
+            "remote_url": canonical,
+            "host": urlparse(canonical).hostname if canonical else None,
+        }
+        pr_info = {
+            "number": config.pr_number,
+            "repo": config.pr_repo,
+        }
+
+    original_task = {
+        "status": "available",
+        "value": {
+            "analyzed_revision": analyzed_revision,
+            "diff": diff,
+            "diff_sha256": hashlib.sha256(diff.encode()).hexdigest(),
+            "repository": repository,
+            "pr": pr_info,
+            "changed_files": _diff_changed_files(diff),
+            "input_scope": "committed",
+            "dirty_tracked": False if imm_dict is not None else None,
+            "untracked_files_included": False,
+        },
+        "reason": None,
+    }
+
+    if selected is not None:
+        trajectories: dict[str, Any] = {
+            "status": "available",
+            "value": {
+                "root_trajectory_id": selected.root_trajectory_id,
+                "status": "partial" if partial_run else "complete",
+                "cutoff_at": selected.cutoff_at,
+            },
+            "reason": None,
+        }
+    else:
+        trajectories = {
+            "status": "failed" if capture_validation_error is not None else "unproduced",
+            "value": None,
+            "reason": None,
+        }
+
+    canonical_items = classify_committed_findings(target_dir, payload, snapshot_diff=diff)
+
+    profile_meta: dict[str, Any] | None = None
+    if identity is not None and identity.profile is not None:
+        profile = identity.profile
+        profile_meta = {
+            "profile_schema_version": profile.schema_version,
+            "profile_name": profile.name,
+            "profile_source_kind": profile.source_kind,
+            "profile_digest": profile.digest,
+        }
+    elif config.review_profile is not None:
+        rp = config.review_profile
+        profile_meta = {
+            "profile_schema_version": rp.profile.schema_version,
+            "profile_name": rp.name,
+            "profile_source_kind": rp.source_kind,
+            "profile_digest": rp.digest,
+        }
+
+    imm_provenance: dict[str, Any] | None = None
+    if imm_dict is not None:
+        assert immutable_input is not None
+        imm_provenance = {
+            "schema_version": imm_dict["schema_version"],
+            "envelope_sha256": hashlib.sha256(immutable_input.json_text.encode("utf-8")).hexdigest(),
+            "kind": imm_mat["kind"],
+            "repository": imm_prov["repository"],
+            "pr_number": imm_prov["pr_number"],
+            "head_sha": imm_mat["head_sha"],
+            "requested_base_sha": imm_mat["requested_base_sha"],
+            "comparison_base_sha": imm_mat["comparison_base_sha"],
+            "head_tree_sha": imm_mat["head_tree_sha"],
+            "comparison_tree_sha": imm_mat["comparison_tree_sha"],
+            "review_diff_key": imm_mat["review_diff_key"],
+            "bundle_sha256": imm_mat["bundle_sha256"],
+            "original_head_sha": imm_prov["head_sha"],
+            "original_requested_base_sha": imm_prov["requested_base_sha"],
+            "original_comparison_base_sha": imm_prov["comparison_base_sha"],
+            "historical_context": payload["settings"].get("historical_context"),
+        }
+
+    provenance: dict[str, Any] = {
+        "producer": capture_executable_provenance().to_dict(),
+        "repository_context": {
+            "branch": work.head_branch,
+            "base_branch": work.base_branch,
+            "source_path": str(work.source),
+        },
+        "effective_configuration": None if identity is None else asdict(identity),
+        "flow": "committed-review",
+        "profile": profile_meta,
+        "resolved_phases": resolved_phase_settings(config, ("review", "arbiter")),
+        "hosted_policy": payload["settings"].get("hosted_policy"),
+        "immutable_input": imm_provenance,
+        "collection_diagnostics": {},
+    }
+
+    return {
+        "schema_version": RUN_SCHEMA_VERSION,
+        "run_id": run_id,
+        "captured_at": selected.cutoff_at if selected is not None else now_iso_utc(),
+        "trace_id": current_run_trace_id(),
+        "outcome": outcome,
+        "original_task": original_task,
+        "final_state": {
+            "status": "available",
+            "value": {"head_sha": revision["head_sha"]},
+            "reason": None,
+        },
+        "recommended_patch": {"status": "unproduced", "value": None, "reason": None},
+        "trajectories": trajectories,
+        "findings": {
+            "status": "available",
+            "value": {
+                "items": canonical_items,
+                "terminal_coverage": terminal,
+            },
+            "reason": None,
+        },
+        "verification": {"status": "unproduced", "value": None, "reason": None},
+        "provenance": provenance,
+        "completeness": {
+            "artifact_acquisition": "complete",
+            "trajectory": "unproduced" if selected is None else ("partial" if partial_run else "complete"),
+            "terminal_review": "available",
+        },
+    }
+
+
+def stage_hosted_run_record(
+    dst: Path,
+    *,
+    run_id: str,
+    payload: Mapping[str, Any],
+    diff: str,
+    target_dir: Path,
+    work: WorkContext,
+    config: RunConfig,
+    identity: ManifestRunIdentity | None,
+    selected: RunWriteSnapshot | None,
+    capture_validation_error: BaseException | None = None,
+    immutable_input: ImmutableReviewInput | None = None,
+    cancellation: BaseException | None = None,
+    unsupported: BaseException | None = None,
+    is_partial: bool | None = None,
+) -> bool:
+    """Stream a hosted ``daydream.run.v5`` JSONL record to ``dst`` without LocalRecordStore or Hub.
+
+    Returns ``True`` when ``selected.documents`` were streamed into the record, or ``False`` when
+    ``selected is None`` or a partial run degraded to ``trajectories.status = "failed"``.
+    """
+    from daydream.dataset import portable_evidence_document, write_run_record_stream
+
+    partial_run = (
+        _is_hosted_partial(
+            payload=payload,
+            selected=selected,
+            capture_validation_error=capture_validation_error,
+            cancellation=cancellation,
+            unsupported=unsupported,
+        )
+        if is_partial is None
+        else is_partial
+    )
+    envelope = build_hosted_run_record_envelope(
+        run_id=run_id,
+        payload=payload,
+        diff=diff,
+        target_dir=target_dir,
+        work=work,
+        config=config,
+        identity=identity,
+        selected=selected,
+        capture_validation_error=capture_validation_error,
+        immutable_input=immutable_input,
+        cancellation=cancellation,
+        unsupported=unsupported,
+        is_partial=partial_run,
+    )
+    if selected is None:
+        write_run_record_stream(dst, envelope, None, max_record_bytes=None)
+        return False
+
+    documents = (
+        portable_evidence_document(
+            document.validated(run_id)[0],
+            trajectory_id=document.trajectory_id,
+            session_id=run_id,
+        )
+        for document in selected.documents
+    )
+    if not partial_run:
+        write_run_record_stream(dst, envelope, documents, max_record_bytes=None)
+        return True
+
+    try:
+        write_run_record_stream(dst, envelope, documents, max_record_bytes=None)
+    except (ValueError, OSError):
+        degraded = {
+            **envelope,
+            "trajectories": {
+                "status": "failed",
+                "value": None,
+                "reason": "partial_evidence_unavailable",
+            },
+            "completeness": {
+                **envelope["completeness"],
+                "trajectory": "failed",
+            },
+        }
+        write_run_record_stream(dst, degraded, None, max_record_bytes=None)
+        return False
+    return True
 

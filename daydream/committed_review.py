@@ -24,6 +24,7 @@ import jsonschema
 from daydream import agent, clock, git_ops
 from daydream.artifact_visibility import (
     ArtifactDisposition,
+    ArtifactVisibilityError,
     OutputLabel,
     open_artifact_session,
     private_root_locations,
@@ -103,7 +104,7 @@ from daydream.run_config import (
 )
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.runner import _resolve_backend
-from daydream.trajectory import RUN_DOCUMENT_NAME, DaydreamPhase, DaydreamRunFlow, phase_scope
+from daydream.trajectory import RUN_DOCUMENT_NAME, DaydreamPhase, DaydreamRunFlow, partial_document_path, phase_scope
 from daydream.trajectory.lifecycle import maybe_fork
 from daydream.workspace import WorkContext, open_workspace
 
@@ -1602,6 +1603,8 @@ async def _run_committed_review(
         report_path, result_path = session.review_output, session.daydream_dir / "committed-review.json"
         summary_path = session.daydream_dir / "review-summary.json"
         findings_path: Path | None = None
+        run_record_path: Path | None = None
+        run_record_partial_path: Path | None = None
         if hosted is None:
             session.register_destination(source / ".daydream", label=OutputLabel.PUBLIC_DAYDREAM)
             session.register_destination(source / ".review-output.md", label=OutputLabel.PUBLIC_REVIEW_OUTPUT)
@@ -1618,10 +1621,19 @@ async def _run_committed_review(
             summary_route = session.register_destination(
                 hosted.output_dir / "review-summary.json", label=OutputLabel.FINDINGS_OUTPUT,
             )
+            run_record_route = session.register_destination(
+                hosted.output_dir / "run-record.jsonl", label=OutputLabel.FINDINGS_OUTPUT,
+            )
+            run_record_partial_route = session.register_destination(
+                partial_document_path(hosted.output_dir / "run-record.jsonl"), label=OutputLabel.FINDINGS_OUTPUT,
+            )
             assert report_route.write_path is not None and result_route.write_path is not None
             assert summary_route.write_path is not None
+            assert run_record_route.write_path is not None and run_record_partial_route.write_path is not None
             report_path, result_path, summary_path = (
                 report_route.write_path, result_route.write_path, summary_route.write_path)
+            run_record_path, run_record_partial_path = (
+                run_record_route.write_path, run_record_partial_route.write_path)
             if request.immutable_input is not None:
                 findings_route = session.register_destination(
                     hosted.output_dir / "findings.json", label=OutputLabel.FINDINGS_OUTPUT,
@@ -1717,7 +1729,45 @@ async def _run_committed_review(
                             build_committed_findings_artifact(captured_root, payload, snapshot_diff=diff),
                         )
                     selected = capture.final or capture.partial
-                    frozen = session.freeze(selected) if selected is not None else session.freeze_unproduced()
+                    if hosted is not None:
+                        assert run_record_path is not None and run_record_partial_path is not None
+                        from daydream.dataset_capture import stage_hosted_run_record
+
+                        is_partial = (
+                            cancellation is not None
+                            or unsupported is not None
+                            or selected is None
+                            or selected.status == "partial"
+                            or capture.validation_error is not None
+                            or payload["terminal_result"]["pipeline_state"] == "cancelled"
+                        )
+                        used_snapshot = stage_hosted_run_record(
+                            run_record_partial_path if is_partial else run_record_path,
+                            run_id=run_id,
+                            payload=payload,
+                            diff=diff,
+                            target_dir=captured_root,
+                            work=work,
+                            config=config,
+                            identity=capture.manifest_identity,
+                            selected=selected,
+                            capture_validation_error=capture.validation_error,
+                            immutable_input=request.immutable_input,
+                            cancellation=cancellation,
+                            unsupported=unsupported,
+                            is_partial=is_partial,
+                        )
+                        if selected is not None and used_snapshot:
+                            try:
+                                frozen = session.freeze(selected)
+                            except ArtifactVisibilityError:
+                                if not is_partial or session.layout.frozen_root.exists():
+                                    raise
+                                frozen = session.freeze_unproduced()
+                        else:
+                            frozen = session.freeze_unproduced()
+                    else:
+                        frozen = session.freeze(selected) if selected is not None else session.freeze_unproduced()
                     if clock.monotonic() >= finish:
                         raise TimeoutError("finalization allowance exhausted before installation")
                     session.finalize_frozen(

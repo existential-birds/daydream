@@ -732,10 +732,16 @@ and [budget ledger](#budget-ledger). Tool admission intersects grants before eff
 submission may change only the assigned in-memory Review state.
 
 Trusted host writers publish `review-output.md`, `committed-review.json`, its
-[summary](#committed-review-summary) `review-summary.json` and a copy of
+[summary](#committed-review-summary) `review-summary.json`, `run-record.jsonl` (or
+`run-record.jsonl.partial` when interrupted, cancelled, or partial), and a copy of
 the root [evidence document](observability.md#local-evidence) `evidence.otlp.jsonl` (or
 its partial counterpart) under `output_dir` using the same
-private session and conflict-safe installation. Existing source public artifacts
+private session and conflict-safe installation. `run-record.jsonl` is a multi-line
+`daydream.run.v5` JSONL stream holding the run envelope (canonical `findings`,
+`original_task`, and `provenance`) on line 1 and the root plus every `forks/`
+document on subsequent lines; if a partial run's prefix fails integrity,
+`run-record.jsonl.partial` falls back to line 1 with `trajectories.status = "failed"`
+so sealing never fails. Existing source public artifacts
 are restored unchanged. Diagnostics stay under `private_base`; output destinations
 do not become model write grants. Recorded policy/configuration identities omit
 credentials and callback capabilities. This additive API retains the committed result
@@ -795,8 +801,8 @@ checkout passed with a bundle is refused before native work. Without a bundle,
 `source` is the operator's checkout whose HEAD, raw bytes and modes are validated
 before its objects and bytes are copied into private storage.
 The host's output directory receives `review-output.md`, `committed-review.json`,
-`review-summary.json`, strict `findings.json` and trajectory evidence through the same
-artifact session.
+`review-summary.json`, strict `findings.json`, `run-record.jsonl` (or `.partial`),
+and trajectory evidence through the same artifact session.
 
 The envelope has two strict groups:
 
