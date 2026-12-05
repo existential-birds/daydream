@@ -159,6 +159,12 @@ these sections:
 8. **Estimated size**
 
 Label it `refactor` and the matching `area:*` labels, plus `breaking-change` when it
-applies. End the body with the repository's generated-by footer. Create the issue
-through the REST API (`gh api repos/{owner}/{repo}/issues -F body=@file`), then
-offer [prepare-implement](../prepare-implement/SKILL.md) for delivery.
+applies. End the body with the repository's generated-by footer. Write the body to a
+file outside the repository, then create the issue through the REST API:
+
+    gh api repos/{owner}/{repo}/issues -f title='refactor(<scope>)!: <decision>' \
+      -F body=@<body-file> -f 'labels[]=refactor' -f 'labels[]=area:<area>' \
+      -f 'labels[]=breaking-change' --jq .html_url
+
+Drop the `breaking-change` label, and the `!` from the title, when no public contract
+breaks. Then offer [prepare-implement](../prepare-implement/SKILL.md) for delivery.
