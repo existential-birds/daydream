@@ -250,6 +250,11 @@ the opportunity and provenance, then
 its implementation. These specialized workflows preserve discovery and benchmark
 evidence; they are separate from ordinary issue implementation.
 
+To choose the next codebase-improvement item, run
+[abstraction-hunt](.agents/skills/abstraction-hunt/SKILL.md). It finds and verifies
+the one abstraction most worth eliminating and files a refactor issue for the
+workflow above.
+
 ## Where the agent guidance lives
 
 Repository architecture and runtime guidance — invariants, backend protocol,
