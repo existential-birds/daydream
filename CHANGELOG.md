@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DAYDREAM_EXT_API = 12` (was 11) and stop passing or assigning `run_context`; the keyword never changed behaviour,
   because `run_flow` already bound the same object. `phase_fix` now takes a list of items and their numbers and
   replaces `phase_fix_batched`, and `phase_test_once` drops its unused `backend` and `continuation` parameters and
-  returns `(evidence, output)` ([#2011](https://github.com/existential-birds/daydream/issues/2011), #2012).
+  returns `(evidence, output)` ([#2011](https://github.com/existential-birds/daydream/issues/2011), #2013).
 
 ## [0.42.0] - 2026-12-04
 
