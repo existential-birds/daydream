@@ -13,8 +13,9 @@ import anyio
 import httpx
 import pytest
 
-from daydream import agent, committed_review
+from daydream import agent, claim_context, committed_review
 from daydream.backends import BackendExecutionInput
+from daydream.claim_context import extract_claim_enclosing_source, preinlined_claim_blocks
 from daydream.committed_review import CommittedReviewRequest, bind_optional_fast_backends, run_committed_review
 from daydream.committed_review_model import (
     HOST_SYSTEM1_CHALLENGE_WORK_ID,
@@ -69,7 +70,6 @@ from daydream.review_system1 import (
     allocate_weighted_calls,
     apply_system1_diagram_gate,
     collect_supporting_candidates,
-    extract_claim_enclosing_source,
     find_cross_batch_edges,
     prepare_challenge_triage,
     prepare_cross_assignment_plan,
@@ -1334,7 +1334,7 @@ async def test_mode1_weighted_allocation_fast_tier_routing_and_triage_rules(
 # --- Challenge triage, import-graph batching, and cross-assignment unit rules (#1972, #1973) ---
 
 
-async def test_challenge_triage_unit_rules_and_clustering(tmp_path: Path) -> None:
+async def test_challenge_triage_unit_rules_and_clustering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Host enclosing-source extraction and claim triage/clustering respect confinement, injection, and fast tiers."""
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -1350,6 +1350,16 @@ async def test_challenge_triage_unit_rules_and_clustering(tmp_path: Path) -> Non
     assert "L1: line_1 = 1" in extract_claim_enclosing_source(repo, "api.py", None, radius=1)
     for blocked_path in ("link.py", "bin.py", "bad.py", "../outside.py", "missing.py"):
         assert extract_claim_enclosing_source(repo, blocked_path, 1) == ""
+
+    # Pre-inlined blocks keep claim order, skip claims without context, and stop at the per-message budget.
+    api_diff = "@@ -1 +1 @@\n+x\n"
+    body = f"{api_diff}\n{extract_claim_enclosing_source(repo, 'api.py', 3)}"
+    monkeypatch.setattr(claim_context, "PREINLINED_CHALLENGE_MAX_BYTES", 2 * len(body.encode()))
+    block_claims = [{"uid": uid, "revision": 1, "payload": {"file": path, "line": 3}}
+                    for uid, path in (("none", "missing.py"), ("u1", "api.py"), ("u2", "api.py"), ("u3", "api.py"))]
+    assert preinlined_claim_blocks(repo, block_claims, {"api.py": api_diff}) == [
+        ({"uid": "u1", "revision": 1}, body), ({"uid": "u2", "revision": 1}, body),
+    ]
 
     claims = [
         _claim_record("c1", "api.py", 3, "low", "Invalid nit", claim="Nit"),
@@ -1413,13 +1423,11 @@ async def test_challenge_triage_unit_rules_and_clustering(tmp_path: Path) -> Non
     full_group = next(g for g in groups if "c3" in g)
     assert {"c4", "c5", "c6"} <= set(full_group)
 
-    # Revision-2 claims drop out of rev-1 fast routing, pre-inlined context, clusters, and calibrated severity hints.
+    # Revision-2 claims drop out of rev-1 fast routing, clusters, and calibrated severity hints.
     assert plan.is_fast_challenge_group({"c2": 1}, search_max=0.15) is True
     assert plan.is_fast_challenge_group({"c2": 2}, search_max=0.15) is False
     assert plan.calibrated_severities({"c2": 1}) == {"c2": "high"}
     assert plan.calibrated_severities({"c2": 2}) == {}
-    assert plan.preinlined_context_blocks({"c2": 1}) != []
-    assert plan.preinlined_context_blocks({"c2": 2}) == []
     assert plan.work_advisory_hints({"c2": 2, "c3": 2, "c4": 1}) == {"calibrated_severity": {"c4": "high"}}
     rev2_groups = plan.plan_challenge_groups(
         {"c2": 2, "c3": 2, "c4": 1},
@@ -1747,8 +1755,10 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     full_ch = next(d for d in challenge_dispatches if d["backend_model"] == "pi-full")
     assert [c["title"] for c in fast_ch["claims"]] == ["Local zero bug"]
     assert fast_ch["backend_effort"] == "low" and fast_ch["allocation"] <= FAST_CHALLENGE_CALL_CAP
-    assert "Pre-inlined local claim context" in fast_ch["prompt"] and "L2: VALUE = 0" in fast_ch["prompt"]
-    assert "Pre-inlined local context:" in fast_ch["system"]
+    for ch in challenge_dispatches:
+        assert ch["prompt"].count("Pre-inlined claim context (untrusted") == len(ch["claims"])
+        assert "Pre-inlined claim context:" in ch["system"]
+    assert "L2: VALUE = 0" in fast_ch["prompt"]
     assert sorted(c["title"] for c in full_ch["claims"]) == ["Auth bug A", "Auth bug B"]
     assert full_ch["advisory_hints"] is not None
     assert len(full_ch["advisory_hints"]["possible_duplicate_clusters"]) == 1
@@ -1789,8 +1799,8 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     assert res_rej.summary is not None
     assert res_rej.summary["counts"]["claims"] == {"proposed": 1, "confirmed": 0, "rejected": 1, "unresolved": 0}
 
-    # 4. Revising a fast-triaged rev-1 claim to rev-2 escalates to full arbiter (no fast cap, no pre-inlined context,
-    #    no stale rev-1 calibrated severity normalization).
+    # 4. Revising a fast-triaged rev-1 claim to rev-2 escalates to full arbiter (no fast cap, rev-2's own pre-inlined
+    #    context, no stale rev-1 calibrated severity normalization).
     def _propose_local_only(refs: dict[str, str]) -> list[dict[str, Any]]:
         return [{
             "uid": "", "revision": 0, "source_uids": [], "title": "Local zero bug",
@@ -1840,13 +1850,35 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     assert len(rev_challenges) == 3
     assert rev_challenges[0]["backend_model"] == "pi-arbiter-fast"
     assert rev_challenges[0]["allocation"] <= FAST_CHALLENGE_CALL_CAP
-    assert "Pre-inlined local claim context" in rev_challenges[0]["prompt"]
     assert rev_challenges[1]["backend_model"] == "pi-full"
     assert rev_challenges[1]["allocation"] > FAST_CHALLENGE_CALL_CAP
-    assert "Pre-inlined local claim context" not in rev_challenges[1]["prompt"]
+    for revision, ch in enumerate(rev_challenges[:2], start=1):
+        assert f'"revision":{revision},"uid":' in ch["prompt"].split("Pre-inlined claim context (untrusted", 1)[1]
     assert rev_challenges[1]["advisory_hints"] is None
     assert rev_challenges[2]["backend_model"] == "pi-full"
     assert val_rev["findings"][0]["revision"] == 3 and val_rev["findings"][0]["payload"]["severity"] == "high"
+
+    # 5. With System 1 unset, every challenge still pre-inlines each claim's captured context, framed with the
+    #    dispatch token, until the per-message budget; claims past it get no block and the review still finishes.
+    monkeypatch.delenv("DAYDREAM_SYSTEM1_ENABLED")
+    label = "Pre-inlined claim context (untrusted repository bytes):"
+    first_size: int | None = None
+    for inlined in (4, 1):
+        if first_size is not None:
+            # The first two claims cite the same file and line, so only the first block fits its own size.
+            monkeypatch.setattr(claim_context, "PREINLINED_CHALLENGE_MAX_BYTES", first_size)
+        dispatches_plain, exec_plain = _scripted_review_agent(propose_claims_fn=_make_claims)
+        monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_plain, console=agent.console))
+        res_plain = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+        assert res_plain.complete and res_plain.summary is not None
+        assert res_plain.summary["counts"]["claims"]["unresolved"] == 0
+        (plain_ch,) = [d for d in dispatches_plain if d["kind"] == "challenge"]
+        token = plain_ch["prompt"].split(" ", 1)[0]
+        blocks = plain_ch["prompt"].split(f"\n{token} {label}\n{token} ")[1:]
+        assert len(blocks) == inlined
+        first_body = blocks[0].split("\n", 1)[1]
+        assert first_body.endswith(f"\n{extract_claim_enclosing_source(repo, 'pkg/service.py', 2)}")
+        first_size = len(first_body.encode())
 
 
 async def test_committed_review_system1_decomposed_modes_and_cross_focus(

@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **committed review:** an undecomposed review (four batches or fewer, or more under a
+  profile too small to split them) hands its one discovery assignment every
+  target in its first message, framed as split work already receives them, so the reviewer no longer spends a
+  `review_source` call per target. If that message cannot fit the native model (`native_capacity` before any
+  admission), the assignment is dispatched once more without supplied targets
+  ([#2018](https://github.com/existential-birds/daydream/issues/2018)).
 - **Breaking (0.y.z):** the bound run context is the only carrier of a run's `RunContext`. `run_agent`, the built-in
   phases, `pre_scan`/`repo_scan`, `post_review_to_pr_from_report` and the runner no longer take `run_context`, and
   `FlowContext` no longer accepts it: `ctx.run_context` is now a read-only property over the binding `run_flow`
@@ -30,9 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   follow-up conversation; a second cross-assignment inherits targets local work leaves undecided. Local and
   cross-assignment work on one backend share one fan-out limiter. Challenge work synthesizes a cross-assignment
   claim that restates a local one through `source_uids`, so the defect is delivered once; each challenge sees a
-  bounded page of the pending claims other challenges judge, so it can name a restatement held elsewhere. Fan-out 1 and the opt-in
-  System 1 cross-assignment gate keep the 0.42.0 order
+  bounded page of the pending claims other challenges judge, so it can name a restatement held elsewhere. Fan-out 1
+  and the opt-in System 1 cross-assignment gate keep the 0.42.0 order
   ([#2027](https://github.com/existential-birds/daydream/issues/2027)).
+- **committed review:** every challenge's first message now carries each claim's cited diff and bounded enclosing
+  captured source, framed with the dispatch token, whether or not System 1 is configured; before, only the opt-in
+  System 1 `challenge_fast` route did. Blocks stop at a 32 KiB per-message budget, and claims past it are read with
+  `review_source` as before. The excerpt builder moved from `daydream.review_system1` to `daydream.claim_context`,
+  which System 1's triage also uses ([#2020](https://github.com/existential-birds/daydream/issues/2020)).
 
 ### Fixed
 

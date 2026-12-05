@@ -339,14 +339,27 @@ time on Pi, eight on Claude and Codex and two on Antigravity, each in a forked t
 `settings.assignment_policy` records `name` (always `broad`), `decomposed`,
 `planned_assignments` and `cross_assignment` (`required` or `not_applicable`).
 
-Split discovery and follow-up work holds at most one batch, so its first message
-supplies each of its targets as a `review_source` call returns it: the target's
-description and `source_options` as JSON, then its captured change bytes. A target is
-one part, at most 24 KiB of rendered change on Pi and Claude and 12,288 bytes on Codex,
-so each arrives whole. Its starts go to investigation instead of fetching its own
-targets. References to them keep `basis: "supplied_diff"`, and Pi's
-native capacity preflight counts them. One broad assignment, the cross-assignment and
-every challenge are supplied no targets and navigate with `review_source`.
+Discovery and follow-up work's first message supplies each of its targets, in target
+order, as a `review_source` call returns it: the target's description and
+`source_options` as JSON, then its captured change bytes. A target is one part, at most
+24 KiB of rendered change on Pi and Claude and 12,288 bytes on Codex, so each arrives
+whole. Split work holds one batch; one broad assignment holds every batch, more than one
+allowance when the profile is too small to split them. Such work spends its starts on
+investigation instead of fetching its own targets. References to them keep
+`basis: "supplied_diff"`, and Pi's native capacity preflight counts them. If one broad
+assignment stops on `native_capacity` before admitting anything, the host supersedes it
+once with a discovery assignment over the same targets whose first message and
+instructions supply none, so it navigates with `review_source`; both execution entries
+are kept. The cross-assignment and every challenge are supplied no targets.
+
+Every challenge's first message instead pre-inlines, for its claims in order, the claim
+file's cited diff (at most 6,144 bytes) and the line-numbered enclosing captured source
+within 30 lines of the claim's line (at most 4,096 bytes), each block framed as host lines
+with the dispatch token and the claim's `uid` and `revision`, whether or not System 1 is
+configured. Challenge dispatch and System 1's pre-challenge triage share one builder in
+`daydream/claim_context.py`. A message carries at most
+`PREINLINED_CHALLENGE_MAX_BYTES` (32 KiB) of blocks: once the next block would exceed it, that
+claim and every later one get no block and are read with `review_source`.
 
 The supplied bytes are untrusted repository content in a message of the host's, where a
 lookup result keeps them in a block of their own, so a changed file could otherwise draw
@@ -545,7 +558,7 @@ pending claims with bounded host-extracted diff and enclosing source excerpts:
 - **2-tier arbiter escalation & duplicate clustering**: high-confidence same-file duplicate
   claims are kept in the same challenge context; self-contained local claims route to an
   optional `challenge_fast` tier (`DAYDREAM_SYSTEM1_FAST_ARBITER_*` / `[phases.arbiter_fast]`)
-  with tight call caps and pre-inlined untrusted context, while cross-file, uncertain, or
+  with tight call caps, while cross-file, uncertain, or
   injection-flagged claims escalate to full `[phases.arbiter]`.
 - **Single-round calibrated severity normalization**: when a confirming challenge verdict
   adjusts only `severity` (and optionally `title`) to match the host System 1 calibrated

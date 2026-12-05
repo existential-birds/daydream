@@ -2912,8 +2912,9 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
                                lookup(_query(target_id=target)) for target in targets],
                            "author_context": assignment["profile"].get("historical_context")})
         try:
-            if scenario == "native-capacity" and work_id == "work:1":
-                # The assignment cannot fit the native model before provider work; the host splits it.
+            if scenario in {"native-capacity", "undecomposed"} and work_id == "work:1":
+                # The assignment cannot fit the native model before provider work: the host splits split work, and
+                # dispatches whole work once more without its supplied targets.
                 binding.fail(HostToolFatal("native limits cannot fit this assignment", code="native_capacity"))
                 raise PiError("native capacity preflight failed")
             async with binding.session():
@@ -3145,7 +3146,7 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
         # The long path is a target of its own, and the bytes that are not UTF-8 reach the model in place.
         assert _LONG_PATH in credited and any("+VALUE = 2\n # caf\ufffd\n" in returned["content"]
                                               for d in dispatches for returned in d["returned"])
-    # Every first message carries its assignment on a host line, and split local work is also handed each
+    # Every first message carries its assignment on a host line, and local work is also handed each
     # of its targets as review_source returns it. Only the instructions announce the token that begins each
     # host line, so only the host can draw a header or a description line: the change's own copies of both
     # arrive as bytes without it, and the line separator in a file's name arrives escaped. Apart from that
@@ -3154,7 +3155,8 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
     tokens: list[str] = []
     standing_texts: set[tuple[str, str]] = set()
     for d in dispatches:
-        supplied = d["returned"] if split and d["kind"] in {"discovery", "follow_up"} else []
+        fallback = scenario == "undecomposed" and d["work_id"] == "work:2"
+        supplied = d["returned"] if d["kind"] in {"discovery", "follow_up"} and not fallback else []
         standing, _, token = d["system"].rpartition("\nThis dispatch's host token: ")
         token = token.removesuffix("\n")
         standing_texts.add((d["kind"], standing))
@@ -3174,7 +3176,7 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
         if any(_FORGED in returned["content"] for returned in supplied):
             assert {_SUPPLIED, _FORGED} <= set(d["prompt"].split("\n"))
     assert len(set(tokens)) == len(tokens)  # One token per dispatch.
-    assert len(standing_texts) == len({d["kind"] for d in dispatches})
+    assert len(standing_texts) == len({d["kind"] for d in dispatches}) + (scenario == "undecomposed")
     limits = value["settings"]["limits"]
     scaled = {key: limits[key] for key in ("scale", "tool_calls", "effective_tool_calls", "investigation_s")}
     if not split:
@@ -3191,9 +3193,14 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
             assert allocations == [("work:1", "discovery", 180)]
             assert limits["effective_investigation_s"] == pytest.approx(7200)
             return
-        # Five batches double 8 calls, but discovery's 8 less the cross floor of 2 cannot give each two.
+        # Five batches double 8 calls, but discovery's 8 less the cross floor of 2 cannot give each two. The
+        # capacity stop charged nothing; its one re-dispatch supersedes it with every target.
         assert scaled == {"scale": 2, "tool_calls": 8, "effective_tool_calls": 16, "investigation_s": 90}
-        assert allocations == [("work:1", "discovery", 8)]
+        assert allocations == [("work:1", "discovery", 8), ("work:2", "discovery", 8)]
+        assert [(e["work_id"], _code(e)) for e in value["execution"]] == [
+            ("work:1", "backend_failure"), ("work:2", None)]
+        assert (work["work:1"]["state"], work["work:2"]["parents"]) == ("superseded", ["work:1"])
+        assert work["work:2"]["targets"] == work["work:1"]["targets"]
         return
     assert value["settings"]["assignment_policy"] == {"name": "broad", "decomposed": True,
                                                      "planned_assignments": batches, "cross_assignment": "required"}
@@ -3742,6 +3749,10 @@ async def test_committed_review_completes_through_native_host_tools(
     for system, prompt in delivered:
         assert "at most four selectors, and evidence_refs=[] records up to four of a target's sources." in system
         kind = _assignment(prompt)["kind"]
+        # Whole discovery is handed both targets in its first message, each as review_source returns it; a
+        # challenge is handed claim context instead.
+        assert prompt.count(_SUPPLIED) == (2 if kind == "discovery" else 0)
+        assert kind != "discovery" or "+VALUE = 0\n" in prompt
         strategy = system.split("\nReview strategy:\n", 1)[1].rpartition("\nThis dispatch's host token: ")[0]
         assert strategy == strategies["challenge" if kind == "challenge" else "discovery.generic_fallback"].content
         assert "arbiter" not in strategy
