@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaces `phase_fix_batched`; `phase_test_once` and `phase_commit_push` drop the `backend` they discarded, and
   `phase_test_once` also drops `continuation` and returns `(evidence, output)`
   ([#2011](https://github.com/existential-birds/daydream/issues/2011), #2013).
+- **committed review:** every challenge's first message now carries each claim's cited diff and bounded enclosing
+  captured source, framed with the dispatch token, whether or not System 1 is configured; before, only the opt-in
+  System 1 `challenge_fast` route did. Blocks stop at a 32 KiB per-message budget, and claims past it are read with
+  `review_source` as before. The excerpt builder moved from `daydream.review_system1` to `daydream.claim_context`,
+  which System 1's triage also uses ([#2020](https://github.com/existential-birds/daydream/issues/2020)).
 
 ## [0.42.0] - 2026-12-04
 
