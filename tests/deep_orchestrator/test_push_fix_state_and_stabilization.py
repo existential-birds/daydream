@@ -329,7 +329,7 @@ async def test_stabilization_audit_write_failure_stops_before_retest(tmp_path: P
     failure = json.loads((ctx.data["dd"] / "stabilization-failed.json").read_text())
     assert "audit disk full" in failure["reason"]
 
-def test_final_red_override_requires_fresh_interactive_prompt(tmp_path: Path) -> None:
+def test_final_red_override_requires_fresh_interactive_prompt() -> None:
 
     prompts: list[dict[str, Any]] = []
 
@@ -339,15 +339,12 @@ def test_final_red_override_requires_fresh_interactive_prompt(tmp_path: Path) ->
             )
             return True
 
-    repo = _base_repo(tmp_path, "red-override")
-    ctx = _direct_fix_context(repo, [], changed_files=set())
-
     with bind_run_context(RecordingContext(InteractionPolicy())):
-        assert _authorize_final_red_override(ctx) is True
+        assert _authorize_final_red_override() is True
     assert len(prompts) == 1
     assert prompts[0]["safe_default"] is False
     assert "still red" in prompts[0]["question"]
 
     with bind_run_context(RunContext(InteractionPolicy(assume="yes"))):
-        assert _authorize_final_red_override(ctx) is False
+        assert _authorize_final_red_override() is False
     assert len(prompts) == 1

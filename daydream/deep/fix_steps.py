@@ -683,11 +683,11 @@ def _no_execution_stop(
     return Stop(1)
 
 
-def _authorize_final_red_override(ctx: FlowContext) -> bool:
+def _authorize_final_red_override() -> bool:
     """Require a fresh interactive decision for a changed-tree red retest."""
     run_context = resolve_run_context()
-    policy = run_context.policy
-    if policy.assume is not None or not policy.interactive:
+    # An assumed answer never overrides a red retest; unattended runs keep the safe default.
+    if run_context.policy.assume is not None:
         return False
     return run_context.confirm(
         safe_default=False,
@@ -779,7 +779,7 @@ async def finalize_retained_tree_after_test(
                 return _no_execution_stop(
                     ctx, evidence.diagnostic, state, attempts=attempts, repairs=list(result.repairs),
                 )
-            ignored = False if evidence.passed else _authorize_final_red_override(ctx)
+            ignored = False if evidence.passed else _authorize_final_red_override()
             ran_test = True
             # This extra pass runs no repair turn of its own, but it rewrites the
             # same verdict file: the heal loop's records are re-emitted rather
