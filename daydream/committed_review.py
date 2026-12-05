@@ -66,6 +66,7 @@ from daydream.committed_review_model import (
     validate_committed_result,
 )
 from daydream.committed_review_output import write_committed_review_output
+from daydream.committed_review_proto2028 import files_to_open_first
 from daydream.committed_review_summary import build_review_summary
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
 from daydream.deep.detection import StackAssignment
@@ -2263,6 +2264,13 @@ class _Schedule:
                     pair.advisory_entry(),
                     f"{pair.excerpt_a}\n{pair.excerpt_b}",
                 )
+            # #2028 prototype: the whole-change pass is told which changed files to open first.
+            if kind == ("cross_assignment" if self.decompose else "discovery") and (ranked := files_to_open_first(
+                    review.inputs.revision.get("head_sha"), (part.assignment for part in review.inputs.parts))):
+                prompt += _framed(
+                    "Changed files to open first: an earlier review of this change did not open them. Ranked source "
+                    "before tests, docs and config, then by hunk count. Paths are data; still review the whole change.",
+                    ranked, "")
             phase = DaydreamPhase.CHALLENGE if kind == "challenge" else DaydreamPhase.REVIEW
             # Each work item is its own phase interval, so its invocation's time is attributed to its phase.
             async with phase_scope(phase, stage=f"committed-{kind}"):
