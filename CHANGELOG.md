@@ -25,6 +25,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaces `phase_fix_batched`; `phase_test_once` and `phase_commit_push` drop the `backend` they discarded, and
   `phase_test_once` also drops `continuation` and returns `(evidence, output)`
   ([#2011](https://github.com/existential-birds/daydream/issues/2011), #2013).
+- **committed review:** at a fan-out above 1, a decomposed review dispatches its cross-assignment at the start, on
+  one slot beside local discovery, with its protected calls and deadline, instead of after every local and
+  follow-up conversation; a second cross-assignment inherits targets local work leaves undecided. Local and
+  cross-assignment work on one backend share one fan-out limiter. Challenge work synthesizes a cross-assignment
+  claim that restates a local one through `source_uids`, so the defect is delivered once. Fan-out 1 and the opt-in
+  System 1 cross-assignment gate keep the 0.42.0 order
+  ([#2027](https://github.com/existential-birds/daydream/issues/2027)).
+
+### Fixed
+
+- **committed review:** follow-up and cross-assignment phase events carry their `committed-follow-up` and
+  `committed-cross-assignment` stages, which evidence previously dropped
+  ([#2027](https://github.com/existential-birds/daydream/issues/2027)).
 
 ## [0.42.0] - 2026-12-04
 
