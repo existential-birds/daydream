@@ -57,9 +57,8 @@ from daydream.review_budget import (
     reason_for_exception,
 )
 from daydream.run_context import (
-    RunContext,
-    bind_run_context,
     current_run_context,
+    ensure_run_context,
     resolve_gate as resolve_gate,
     resolve_run_context,
 )
@@ -265,7 +264,6 @@ async def run_agent(
     validate_structured_output: bool = True,
     require_full_schema: bool = False,
     sanctioned_inputs: PreparedSanctionedInputs | None = None,
-    run_context: RunContext | None = None,
     review_system_instructions: str | None = None,
     review_stage_scope_id: str | None = None,
     host_tools: HostToolBinding | None = None,
@@ -301,7 +299,6 @@ async def run_agent(
         rendered_suffix = sanctioned_inputs.render_prompt("")
         if rendered_suffix and prompt.endswith(rendered_suffix):
             prompt = prompt.removesuffix(rendered_suffix)
-    context = resolve_run_context(run_context)
     review_instructions = review_system_instructions
     if committed:
         budget_instructions = (
@@ -332,7 +329,7 @@ async def run_agent(
     if sanctioned_inputs is not None:
         prompt = sanctioned_inputs.render_prompt(prompt)
     backend_name = type(backend).__name__.removesuffix("Backend").lower()
-    with bind_run_context(context), agent_scope(
+    with ensure_run_context() as context, agent_scope(
         phase.value, backend=backend_name, model=backend.model
     ) as observed:
         observed.content("traceloop.entity.input", {"prompt": prompt, "output_schema": output_schema})
@@ -345,7 +342,6 @@ async def run_agent(
                 validate_structured_output=validate_structured_output,
                 require_full_schema=require_full_schema,
                 sanctioned_inputs=sanctioned_inputs,
-                run_context=context,
                 review_instructions=review_instructions,
                 review_stage_scope_id=review_stage_scope_id,
                 host_tools=host_tools,
@@ -417,7 +413,6 @@ async def _run_agent(
     validate_structured_output: bool = True,
     require_full_schema: bool = False,
     sanctioned_inputs: PreparedSanctionedInputs | None = None,
-    run_context: RunContext,
     review_instructions: str | None = None,
     review_stage_scope_id: str | None = None,
     host_tools: HostToolBinding | None = None,
@@ -450,6 +445,7 @@ async def _run_agent(
     last_error: BaseException | None = None
     lifecycle: BackendLifecycleCollector | None = None
     tool_supervisor = get_registry().tool_supervisor_if_registered()
+    run_context = resolve_run_context()
 
     with run_context.backend_registration(backend):
         try:

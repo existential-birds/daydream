@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import wraps
 from threading import RLock
-from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -43,8 +42,6 @@ _active_registrations: dict[object, _BackendRegistration] = {}
 _current_context: ContextVar[RunContext | None] = ContextVar(
     "daydream_run_context", default=None
 )
-_P = ParamSpec("_P")
-_T = TypeVar("_T")
 
 
 class RunContext:
@@ -165,10 +162,8 @@ def current_run_context() -> RunContext | None:
     return _current_context.get()
 
 
-def resolve_run_context(context: RunContext | None = None) -> RunContext:
-    """Resolve an explicit, bound, or fresh standalone run context."""
-    if context is not None:
-        return context
+def resolve_run_context() -> RunContext:
+    """Return the bound context, or a fresh standalone context when none is bound."""
     bound = current_run_context()
     if bound is not None:
         return bound
@@ -185,18 +180,11 @@ def bind_run_context(context: RunContext) -> Iterator[RunContext]:
         _current_context.reset(token)
 
 
-def bind_resolved_run_context(
-    function: Callable[_P, Awaitable[_T]],
-) -> Callable[_P, Coroutine[Any, Any, _T]]:
-    """Bind a standalone async entry's explicit or ambient runtime for its body."""
-
-    @wraps(function)
-    async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-        run_context = resolve_run_context(cast("RunContext | None", kwargs.get("run_context")))
-        with bind_run_context(run_context):
-            return await function(*args, **kwargs)
-
-    return wrapped
+@contextmanager
+def ensure_run_context() -> Iterator[RunContext]:
+    """Yield the bound context, binding one fresh standalone context for this scope if none is bound."""
+    with bind_run_context(resolve_run_context()) as context:
+        yield context
 
 
 def active_backends() -> tuple[Backend, ...]:

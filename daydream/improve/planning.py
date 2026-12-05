@@ -92,7 +92,7 @@ def _selection_prompt(
 async def _step_select(ctx: FlowContext) -> Stop | None:
     """Persist the user's plan selection or the silent unattended default."""
     default_findings: list[dict[str, Any]] = ctx.data["defects"]
-    run_context = resolve_run_context(ctx.run_context)
+    run_context = resolve_run_context()
     interactive = run_context.policy.interactive
     publish_all = not interactive and _automatic_issue_publishing(ctx)
     default_numbers = list(range(1, len(default_findings) + 1)) if publish_all else _default_selection(default_findings)

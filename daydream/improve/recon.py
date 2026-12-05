@@ -345,7 +345,7 @@ async def _step_recon(ctx: FlowContext) -> Stop | None:
                 trajectory.DaydreamPhase.EXPLORATION, stage="repo-survey"
             ):
                 exploration = await repo_scan(
-                    backend, target, strategies={survey_key: survey_strategy}, run_context=ctx.run_context,
+                    backend, target, strategies={survey_key: survey_strategy},
                 )
         recon, _, _ = await run_agent(
             backend,
@@ -359,7 +359,6 @@ async def _step_recon(ctx: FlowContext) -> Stop | None:
             validate_structured_output=False,
             budget=BudgetLedger("recon", wall_s=DEFAULT_WALL_BUDGET_S, limit=EXPLORATION_TOOL_CALL_LIMIT)
             if combined else None,
-            run_context=ctx.run_context,
         )
 
     total_candidates = 0

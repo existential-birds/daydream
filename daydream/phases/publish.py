@@ -30,7 +30,7 @@ from daydream.phases.test_evidence import (
     reuse_target,
     test_command_fact,
 )
-from daydream.run_context import RunContext, bind_resolved_run_context, resolve_run_context
+from daydream.run_context import resolve_run_context
 from daydream.test_execution import (
     MissingTestCommandError,
     TestExecutionIdentity,
@@ -300,7 +300,6 @@ def _validate_reuse_offer(
         )
 
 
-@bind_resolved_run_context
 async def _do_commit(
     backend: Backend,
     work: WorkContext,
@@ -315,7 +314,6 @@ async def _do_commit(
     recipe: TestRecipe | None = None,
     evidence: TestAttemptEvidence | None = None,
     retained_tree_key: str | None = None,
-    run_context: RunContext | None = None,
 ) -> CommitPushResult:
     """Commit exactly the retained, tested tree through ordinary repository hooks.
 
@@ -330,12 +328,11 @@ async def _do_commit(
     """
     del backend  # host-native commit: no agent turn (issue #726)
     _validate_reuse_offer(evidence, retained_tree_key)
-    run_context = resolve_run_context(run_context)
 
     if interactive:
         # Resolve both interaction axes here for every commit path: --yes commits,
         # unattended defaults decline, otherwise prompt with a decline default.
-        decision = run_context.confirm(
+        decision = resolve_run_context().confirm(
             safe_default=False,
             question="Commit and push changes? [y/N]",
             default="n",
@@ -471,7 +468,6 @@ async def _do_commit(
     return CommitPushResult(committed=True, push=push_receipt)
 
 
-@bind_resolved_run_context
 async def phase_commit_push(
     backend: Backend,
     work: WorkContext,
@@ -484,7 +480,6 @@ async def phase_commit_push(
     recipe: TestRecipe | None = None,
     evidence: TestAttemptEvidence | None = None,
     retained_tree_key: str | None = None,
-    run_context: RunContext | None = None,
 ) -> PushReceipt | None:
     """Gate commit/push of the retained tree through normal hooks and exact-state checks.
 
@@ -495,7 +490,6 @@ async def phase_commit_push(
     Declining leaves fixes uncommitted but still requires successful validation;
     validation errors propagate to the orchestrator's failed commit step.
     """
-    run_context = resolve_run_context(run_context)
     agent.console.print()
     ui.print_info(agent.console, "Committing and pushing changes...")
     result = await _do_commit(
@@ -508,7 +502,6 @@ async def phase_commit_push(
         recipe=recipe,
         evidence=evidence,
         retained_tree_key=retained_tree_key,
-        run_context=run_context,
     )
     if result.push is not None:
         ui.print_success(agent.console, "Changes pushed; verifying remote CI...")

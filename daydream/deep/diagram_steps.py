@@ -338,7 +338,6 @@ async def _diagram_turn(
                 read_only=True,
                 budget=BudgetLedger("diagram", wall_s=DEFAULT_WALL_BUDGET_S, deadline=deadline),
                 sanctioned_inputs=sanctioned_inputs,
-                run_context=ctx.run_context,
             )
     except SanctionedInputUnavailable:
         raise

@@ -47,7 +47,7 @@ async def test_cleanup_removes_the_review_report_only_when_enabled(
     from dataclasses import replace
 
     from daydream.deep.fix_steps import _perform_cleanup
-    from daydream.run_context import InteractionPolicy, RunContext
+    from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
     from tests.deep_orchestrator.support import _base_repo, _direct_fix_context
 
     ctx = _direct_fix_context(_base_repo(tmp_path, "cleanup"), [], changed_files=set())
@@ -55,8 +55,8 @@ async def test_cleanup_removes_the_review_report_only_when_enabled(
     for cleanup, assume, kept in ((False, "yes", True), (None, None, True), (None, "yes", False), (True, None, False)):
         report.write_text("review\n")
         ctx.config = replace(ctx.config, cleanup=cleanup)
-        ctx.run_context = RunContext(InteractionPolicy(assume=assume, interactive=False))
-        await _perform_cleanup(ctx)
+        with bind_run_context(RunContext(InteractionPolicy(assume=assume, interactive=False))):
+            await _perform_cleanup(ctx)
         assert report.exists() is kept, (cleanup, assume)
 
 

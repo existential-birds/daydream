@@ -37,7 +37,7 @@ from daydream.reviews.rendering import (
     format_comment_body,
 )
 from daydream.run_config import RunConfig
-from daydream.run_context import InteractionPolicy, RunContext
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.runner import _write_findings_for_parsed
 from daydream.ui import NEON_THEME
 from tests.harness.fake_gh import FakeGh
@@ -335,10 +335,6 @@ class _FakeConsole:
         pass
 
 
-def _assumed_context(answer: str) -> RunContext:
-    return RunContext(InteractionPolicy(assume=answer))
-
-
 def _stub_post(monkeypatch: pytest.MonkeyPatch, pr: PRInfo, classified: pr_review.ClassifiedIssues,
                ) -> dict[str, pr_review.ClassifiedReviewPlan]:
     """Stub every ``pr_review._post`` seam and return the dict that receives the submitted plan."""
@@ -349,10 +345,9 @@ def _stub_post(monkeypatch: pytest.MonkeyPatch, pr: PRInfo, classified: pr_revie
     return captured
 
 
-def _post_kwargs(answer: str | None = "yes", **overrides: Any) -> dict[str, Any]:
-    """The console/run-context/renderers/run-info every ``pr_review._post`` call shares."""
-    return {"console": _FakeConsole(), "run_context": _assumed_context(answer) if answer is not None else None,
-            "renderers": BUILTIN_RENDERERS, "run_info": _RUN_INFO, **overrides}
+def _post_kwargs(**overrides: Any) -> dict[str, Any]:
+    """The console/renderers/run-info every ``pr_review._post`` call shares."""
+    return {"console": _FakeConsole(), "renderers": BUILTIN_RENDERERS, "run_info": _RUN_INFO, **overrides}
 
 
 async def _post_payload_approves_when_clean_and_enabled_case(
@@ -367,9 +362,10 @@ async def _post_payload_approves_when_clean_and_enabled_case(
     )
     captured = _stub_post(monkeypatch, pr, clean)
 
-    status = await pr_review._post(
-        tmp_path, [_POST_ISSUE], **_post_kwargs(approve_on_clean=True, review_complete=complete)
-    )
+    with bind_run_context(RunContext(InteractionPolicy(assume="yes"))):
+        status = await pr_review._post(
+            tmp_path, [_POST_ISSUE], **_post_kwargs(approve_on_clean=True, review_complete=complete)
+        )
     assert captured["plan"].event is (pr_review.ReviewEvent.APPROVE if complete else pr_review.ReviewEvent.COMMENT)
     assert status == pr_review.PostStatus.POSTED
 
@@ -495,12 +491,13 @@ async def test_complete_pinned_comment_review_supersedes_its_unfinished_notice(
     merged.write_text(json.dumps({"items": []}))
     context = RunContext(InteractionPolicy(assume="yes"), github_identity=GitHubIdentity("octocat"))
     for complete in (False, True):
-        status = await pr_review.post_review_to_pr_from_report(
-            git_repo, merged, console=_FakeConsole(),  # type: ignore[arg-type]
-            post=True, renderers=BUILTIN_RENDERERS, run_info=_RUN_INFO, run_context=context, captured_pr=pinned,
-            snapshot_diff=git_ops.diff_paths(git_repo, base, head, ["."]), review_complete=complete,
-            publication_dir=git_repo,
-        )
+        with bind_run_context(context):
+            status = await pr_review.post_review_to_pr_from_report(
+                git_repo, merged, console=_FakeConsole(),  # type: ignore[arg-type]
+                post=True, renderers=BUILTIN_RENDERERS, run_info=_RUN_INFO, captured_pr=pinned,
+                snapshot_diff=git_ops.diff_paths(git_repo, base, head, ["."]), review_complete=complete,
+                publication_dir=git_repo,
+            )
         posts = fake_gh.calls("POST", "/repos/o/r/pulls/7/reviews")
         if not complete:
             assert status is pr_review.PostStatus.NOTHING_TO_POST and not fake_gh.calls("GET") and not posts

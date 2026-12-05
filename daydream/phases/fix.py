@@ -25,7 +25,6 @@ from daydream.repository_paths import (
     git_observed_path_is_confined,
 )
 from daydream.review_budget import BudgetLedger, StopRecord
-from daydream.run_context import RunContext, bind_resolved_run_context, resolve_run_context
 from daydream.trajectory import (
     DaydreamPhase,
 )
@@ -366,7 +365,6 @@ class FixOptions(TypedDict, total=False):
     console_lock: anyio.Lock | None
     exploration_dir: Path | None
     test_map: dict[str, str] | None
-    run_context: RunContext | None
     deadline: float | None
 
 
@@ -400,10 +398,8 @@ async def _fix_findings(
     console_lock: anyio.Lock | None = None,
     exploration_dir: Path | None = None,
     test_map: dict[str, str] | None = None,
-    run_context: RunContext | None = None,
     deadline: float | None = None,
 ) -> StopRecord | None:
-    run_context = resolve_run_context(run_context)
     if edit_scope is None or read_scope is None:
         raise TypeError("Fix phases require explicit edit_scope and read_scope")
     file_ref = _preflight_finding_file_refs(work.repo, items)
@@ -442,7 +438,6 @@ async def _fix_findings(
         budget=BudgetLedger("fix", wall_s=phase_config.DEFAULT_WALL_BUDGET_S * count, deadline=deadline),
         progress_callback=_console_progress_callback(console_lock),
         sanctioned_inputs=sanctioned_inputs,
-        run_context=run_context,
     )
     if count > 1 and stop is not None:
         raise RuntimeError(
@@ -456,7 +451,6 @@ async def _fix_findings(
     return stop
 
 
-@bind_resolved_run_context
 async def phase_fix(
     backend: Backend, work: WorkContext, item: dict[str, Any], item_num: int, total: int,
     **options: Unpack[FixOptions],
@@ -465,7 +459,6 @@ async def phase_fix(
     return await _fix_findings(backend, work, [item], [item_num], total, **options)
 
 
-@bind_resolved_run_context
 async def phase_fix_batched(
     backend: Backend, work: WorkContext, items: list[dict[str, Any]], item_nums: list[int], total: int,
     **options: Unpack[FixOptions],

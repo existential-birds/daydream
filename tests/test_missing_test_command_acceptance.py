@@ -19,7 +19,7 @@ from daydream import git_ops
 from daydream.config_file import load_file_config
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.phases import phase_test_and_heal
-from daydream.run_context import InteractionPolicy, RunContext
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.runner import run
 from daydream.test_execution import (
     ResolvedFact,
@@ -184,13 +184,13 @@ async def test_public_test_phase_returns_no_execution_without_repair(
             recipe = load_test_recipe(persisted)
             assert (recipe is None) is (recipe_state == "stale"), recipe_state
         backend, fixer = ScriptedBackend(), ScriptedBackend()
-        result = await phase_test_and_heal(
-            backend, work_context(target, run_id="configuration-no-execution"), config=config,
-            session_id="configuration-no-execution", capture_tree_key=capture,
-            footprint=AuthorizedFixFootprint(frozenset({"services/taste/parser.go"}), 1),
-            repair_backend=fixer, recipe=recipe, allow_standalone=True,
-            run_context=RunContext(InteractionPolicy(assume="yes", interactive=False)),
-        )
+        with bind_run_context(RunContext(InteractionPolicy(assume="yes", interactive=False))):
+            result = await phase_test_and_heal(
+                backend, work_context(target, run_id="configuration-no-execution"), config=config,
+                session_id="configuration-no-execution", capture_tree_key=capture,
+                footprint=AuthorizedFixFootprint(frozenset({"services/taste/parser.go"}), 1),
+                repair_backend=fixer, recipe=recipe, allow_standalone=True,
+            )
         assert not result.passed and not result.proceed and not result.ignored, recipe_state
         assert result.retries == 0 and result.repairs == (), recipe_state
         assert result.diagnostic is not None, recipe_state

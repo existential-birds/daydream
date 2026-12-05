@@ -37,7 +37,7 @@ from daydream.run_artifacts import (
     capture_manifest_run_identity,
 )
 from daydream.run_config import RunConfig
-from daydream.run_context import RunContext, current_run_context
+from daydream.run_context import current_run_context
 from daydream.trajectory import (
     RUN_DOCUMENT_NAME,
     DaydreamRunFlow,
@@ -495,18 +495,14 @@ def silence_runner_ui(silence_console: Callable[..., None]) -> None:
 
 _DISPATCH_TARGETS = ("_run_loop_deep", "_run_improve")
 
-def _make_recording_dispatch(
-    called: list[str], on_call: Callable[[str, Any, Any, RunContext], None] | None = None,
-) -> Any:
+def _make_recording_dispatch(called: list[str]) -> Any:
     def _record(name: str) -> Any:
         async def stub(
             work: Any, config: Any, _run_artifacts: Any = None, *,
-            run_context: RunContext, github_execution: GitHubExecutionInput, backend_factory: BackendFactory | None,
+            github_execution: GitHubExecutionInput, backend_factory: BackendFactory | None,
         ) -> int:
-            assert run_context is current_run_context()
+            assert current_run_context() is not None
             called.append(name)
-            if on_call is not None:
-                on_call(name, work, config, run_context)
             return 0
         return stub
     return _record

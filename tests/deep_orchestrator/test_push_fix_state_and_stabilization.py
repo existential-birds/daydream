@@ -24,7 +24,7 @@ from daydream.deep.remote_ci_steps import _resolve_remote_ci_target, _step_remot
 from daydream.extensions.api import Stop
 from daydream.git_ops import GitError
 from daydream.phases import PushReceipt, TestAndHealResult, TestAttemptEvidence
-from daydream.run_context import InteractionPolicy, RunContext
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from tests.deep_orchestrator.support import (
     _base_repo,
     _direct_fix_context,
@@ -94,12 +94,12 @@ async def test_fix_cycle_malformed_item_stops_before_backend_and_clears_stale_te
         (repo / "link.py").symlink_to("a.py")
     item = {**_merge_item(1, "a.py", "high"), **malformed}
     ctx = _direct_fix_context(repo, [item], changed_files={"a.py"})
-    ctx.run_context = RunContext(InteractionPolicy(assume="yes"))
     stale = ctx.data["dd"] / "test-verdict.json"
     stale.write_text(json.dumps({"session_id": "prior", "passed": True}))
     index_before = git_ops.snapshot_index(repo)
     bytes_before = (repo / "a.py").read_bytes()
-    result = await _step_fix_gate(ctx)
+    with bind_run_context(RunContext(InteractionPolicy(assume="yes"))):
+        result = await _step_fix_gate(ctx)
 
     assert isinstance(result, Stop) and result.exit_code == 1
     assert not stale.exists()
@@ -117,13 +117,13 @@ async def test_fix_cycle_nonempty_index_stops_before_backend_without_mutation(
     _git(repo, "add", "a.py")
     item = _merge_item(1, "a.py", "high")
     ctx = _direct_fix_context(repo, [item], changed_files={"a.py"})
-    ctx.run_context = RunContext(InteractionPolicy(assume="yes"))
     stale = ctx.data["dd"] / "test-verdict.json"
     stale_bytes = b'{"session_id":"prior","passed":true}\n'
     stale.write_bytes(stale_bytes)
     index_before = git_ops.snapshot_index(repo)
     bytes_before = (repo / "a.py").read_bytes()
-    result = await _step_fix_gate(ctx)
+    with bind_run_context(RunContext(InteractionPolicy(assume="yes"))):
+        result = await _step_fix_gate(ctx)
 
     assert isinstance(result, Stop) and result.exit_code == 1
     assert "fix_cycle_state" not in ctx.data
@@ -341,13 +341,13 @@ def test_final_red_override_requires_fresh_interactive_prompt(tmp_path: Path) ->
 
     repo = _base_repo(tmp_path, "red-override")
     ctx = _direct_fix_context(repo, [], changed_files=set())
-    ctx.run_context = RecordingContext(InteractionPolicy())
 
-    assert _authorize_final_red_override(ctx) is True
+    with bind_run_context(RecordingContext(InteractionPolicy())):
+        assert _authorize_final_red_override(ctx) is True
     assert len(prompts) == 1
     assert prompts[0]["safe_default"] is False
     assert "still red" in prompts[0]["question"]
 
-    ctx.run_context = RunContext(InteractionPolicy(assume="yes"))
-    assert _authorize_final_red_override(ctx) is False
+    with bind_run_context(RunContext(InteractionPolicy(assume="yes"))):
+        assert _authorize_final_red_override(ctx) is False
     assert len(prompts) == 1

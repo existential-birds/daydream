@@ -17,7 +17,6 @@ from daydream.deep.evidence_reuse import (
 from daydream.git_ops import GitError
 from daydream.phases.repair_outcome import RepairOutcome
 from daydream.review_budget import ReasonCode, StopRecord
-from daydream.run_context import RunContext, bind_resolved_run_context
 from daydream.test_execution import (
     FactSource,
     ResolvedFact,
@@ -262,7 +261,6 @@ class TestAndHealResult:
     repairs: tuple[RepairAttemptEvidence, ...] = ()
     diagnostic: TestCommandDiagnostic | None = None
 
-@bind_resolved_run_context
 async def phase_test_once(
     backend: Backend,
     work: WorkContext,
@@ -273,10 +271,9 @@ async def phase_test_once(
     continuation: ContinuationToken | None = None,
     command_override: list[str] | None = None,
     recipe: TestRecipe | None = None,
-    run_context: RunContext | None = None,
 ) -> tuple[TestAttemptEvidence, ContinuationToken | None, str]:
     """Execute canonical or explicitly admitted argv; configuration stops never dispatch."""
-    del backend, continuation, run_context
+    del backend, continuation
     fact = (
         validate_test_command_fact(ResolvedFact(tuple(command_override), "admitted"))
         if command_override is not None else test_command_fact(config, recipe)

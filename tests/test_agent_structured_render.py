@@ -15,7 +15,7 @@ from daydream.backends import (
     ToolResultEvent,
     ToolStartEvent,
 )
-from daydream.run_context import InteractionPolicy, RunContext
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase
 from tests.harness.backend import ScriptedBackend
 
@@ -43,10 +43,10 @@ async def test_log_mode_emission_redacts_sentinels_on_agent_path(
             ResultEvent(structured_output=payload, continuation=None),
         ], model="mock-model",
     )
-    result, _, _ = await run_agent(
-        backend, tmp_path, "scan", phase=DaydreamPhase.REVIEW, output_schema={"type": "object"},
-        run_context=RunContext(InteractionPolicy(log_mode=True)),
-    )
+    with bind_run_context(RunContext(InteractionPolicy(log_mode=True))):
+        result, _, _ = await run_agent(
+            backend, tmp_path, "scan", phase=DaydreamPhase.REVIEW, output_schema={"type": "object"},
+        )
     assert result == payload          # returned object is raw/unchanged
     out = capsys.readouterr().out
     assert "[REDACTED_API_KEY]" in out  # markers present
@@ -60,11 +60,11 @@ async def test_log_presents_only_resolved_result_once(tmp_path: Path, capsys: py
     payload = {"issues": [{"id": 1, "description": "Accepted " + sentinel}]}
     backend = ScriptedBackend(events=[TextEvent(text=json.dumps(payload)),
                                       ResultEvent(structured_output=primary, continuation=None)])
-    result, _, _ = await run_agent(
-        backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
-        output_schema={"type": "object", "required": ["issues"], "properties": {"issues": {"type": "array"}}},
-        run_context=RunContext(InteractionPolicy(log_mode=True)),
-    )
+    with bind_run_context(RunContext(InteractionPolicy(log_mode=True))):
+        result, _, _ = await run_agent(
+            backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
+            output_schema={"type": "object", "required": ["issues"], "properties": {"issues": {"type": "array"}}},
+        )
     assert result == payload
     output = capsys.readouterr().out
     assert output.count("[result]") == 1 and "[result] {\"issues\": [" in output
