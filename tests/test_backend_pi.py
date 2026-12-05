@@ -44,7 +44,7 @@ from daydream.backends.pi import (
 )
 from daydream.host_tools import HostTool, HostToolBinding, HostToolEndpoint, UnsubmittedTurn
 from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
-from daydream.run_context import InteractionPolicy, RunContext
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase
 from tests.harness.fake_cli_process import (
     install_fake_cli_process,
@@ -792,14 +792,15 @@ async def test_pi_truncated_streams_and_exits_classify_without_misattributing_re
         backend = PiBackend(model="fixture-model")
         backend.retry_attempts = 4
         binding = HostToolBinding(deadline=anyio.current_time() + 60, accept=lambda value: value)
-        invocation = run_agent(backend, tmp_path, "Review", phase=DaydreamPhase.REVIEW, output_schema=schema,
-                               host_tools=binding, run_context=run_context)
-        if submits[-1]:
-            assert (await invocation)[0] == {"done": True}
-        else:
-            with pytest.raises(UnsubmittedTurn) as unsubmitted:
-                await invocation
-            assert unsubmitted.value.reason_code == "missing_output"
+        with bind_run_context(run_context):
+            invocation = run_agent(backend, tmp_path, "Review", phase=DaydreamPhase.REVIEW, output_schema=schema,
+                                   host_tools=binding)
+            if submits[-1]:
+                assert (await invocation)[0] == {"done": True}
+            else:
+                with pytest.raises(UnsubmittedTurn) as unsubmitted:
+                    await invocation
+                assert unsubmitted.value.reason_code == "missing_output"
         # Each conversation is fresh and dispatches with the circuit closed.
         assert conversations == [(submitted, "closed") for submitted in submits]
         assert run_context.outage_circuit.state() == "closed"

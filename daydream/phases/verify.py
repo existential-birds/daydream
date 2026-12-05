@@ -19,7 +19,6 @@ from daydream.phases.schemas import (
     RECOMMENDATION_VERDICTS_SCHEMA,
 )
 from daydream.review_budget import BudgetLedger
-from daydream.run_context import RunContext, bind_resolved_run_context, resolve_run_context
 from daydream.test_execution import (
     load_test_recipe,
 )
@@ -54,7 +53,6 @@ async def _run_verifier(
     work: WorkContext,
     prompt: str,
     schema: dict[str, Any],
-    run_context: RunContext,
 ) -> Any:
     """Run one read-only VERIFY turn and return its JSON-decoded result."""
     result, _, _ = await agent.run_agent(
@@ -65,12 +63,10 @@ async def _run_verifier(
         budget=BudgetLedger("verify", wall_s=phase_config.DEFAULT_WALL_BUDGET_S),
         phase=DaydreamPhase.VERIFY,
         read_only=True,
-        run_context=run_context,
     )
     return _json_or_none(result)
 
 
-@bind_resolved_run_context
 async def phase_verify_recommendations(
     backend: Backend,
     work: WorkContext,
@@ -78,10 +74,8 @@ async def phase_verify_recommendations(
     *,
     deep_dir: Path,
     strategy: str | None = None,
-    run_context: RunContext | None = None,
 ) -> dict[str, Any]:
     """Classify the gate-validated canonical items and persist the verdicts returned for them."""
-    run_context = resolve_run_context(run_context)
     output_path = DeepArtifact.VERDICTS.at(deep_dir)
 
     prompt = get_registry().prompt("verify")(
@@ -93,7 +87,7 @@ async def phase_verify_recommendations(
     prompt = append_extended_facts(prompt, load_test_recipe(deep_dir))
 
     candidate = await _run_verifier(
-        backend, work, prompt, RECOMMENDATION_VERDICTS_SCHEMA, run_context,
+        backend, work, prompt, RECOMMENDATION_VERDICTS_SCHEMA,
     )
     payload = _coerce_verdicts_payload(candidate)
     payload["verdicts"] = _asked_verdicts(payload["verdicts"], items)
@@ -109,7 +103,6 @@ def _asked_verdicts(fresh_verdicts: list[dict[str, Any]], items: list[dict[str, 
     return [verdict for verdict in fresh_verdicts if verdict.get("issue_id") in asked]
 
 
-@bind_resolved_run_context
 async def phase_fix_verify(
     backend: Backend,
     work: WorkContext,
@@ -117,7 +110,6 @@ async def phase_fix_verify(
     changed_hunks: str,
     *,
     round_number: int = 1,
-    run_context: RunContext | None = None,
 ) -> list[dict[str, Any]]:
     """Read-only audit of the supplied retained patch, with one outcome per canonical finding.
 
@@ -131,7 +123,6 @@ async def phase_fix_verify(
     outcomes during post-test stabilization. Empty changed_hunks remains a valid
     input; the prompt limits inspection to the supplied hunks.
     """
-    run_context = resolve_run_context(run_context)
     if not items:
         return []
 
@@ -151,7 +142,7 @@ async def phase_fix_verify(
     )
 
     candidate = await _run_verifier(
-        backend, work, prompt, FIX_VERIFY_VERDICTS_SCHEMA, run_context,
+        backend, work, prompt, FIX_VERIFY_VERDICTS_SCHEMA,
     )
     payload = _coerce_verdicts_payload(candidate)
     by_id: dict[int, dict[str, Any]] = {}

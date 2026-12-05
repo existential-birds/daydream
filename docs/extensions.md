@@ -1,14 +1,14 @@
 # Extension contract (`daydream_ext`)
 
 Read before changing extension behavior or implementing a fork extension.
-Current API: **11**, the only version accepted. Exact exported types/methods live in
+Current API: **12**, the only version accepted. Exact exported types/methods live in
 [api.py](../daydream/extensions/api.py), [registry.py](../daydream/extensions/registry.py),
 and [builtins.py](../daydream/extensions/builtins.py); consult builder signatures
 for prompt names/kwargs instead of maintaining another inventory.
 
 ## Implement and validate
 
-1. Create `daydream_ext/__init__.py` with `DAYDREAM_EXT_API = 11` and
+1. Create `daydream_ext/__init__.py` with `DAYDREAM_EXT_API = 12` and
    `register(registry)`. Built-ins are seeded first; registries are per-run.
 2. After creating the package, run `uv sync --reinstall-package daydream` for
    editable discovery. Fork wheels include it through Hatch configuration.
@@ -234,9 +234,9 @@ for guarded operations; no separate path/identity or validation callback is need
 Existing session routing/validation methods and standalone analysis paths remain
 available.
 
-Pass `ctx.run_context` to agents/built-in phases. Use `confirm`/`choice` with safe
-defaults for unattended runs. GitHub helpers receive `ctx.github_execution.auth`
-explicitly; keep that capability outside data, logs, and serializers. Only the
+The run context is bound for every step, so agents and built-in phases inherit it.
+Use `ctx.run_context.confirm`/`choice` with safe defaults for unattended runs. GitHub
+helpers receive `ctx.github_execution.auth` explicitly; keep that capability outside data, logs, and serializers. Only the
 nonsecret login may appear in ordinary identity metadata.
 
 ## Stable `ctx.data` keys

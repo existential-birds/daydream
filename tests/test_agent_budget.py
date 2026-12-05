@@ -37,7 +37,7 @@ from daydream.host_tools import (
 )
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
-from daydream.run_context import InteractionPolicy, RunContext
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.supervision import RuleBasedToolSupervisor
 from daydream.trajectory import DaydreamPhase, RunWriteSnapshot
 from daydream.ui.agent_stream import AgentDisplay
@@ -256,7 +256,7 @@ async def test_run_agent_cancellation_closes_only_its_invocation(
     with anyio.fail_after(5):
         task = asyncio.create_task(run_agent(
             backend, tmp_path, "hi", phase=DaydreamPhase.REVIEW, host_tools=binding,
-            progress_callback=progress, run_context=RunContext(InteractionPolicy(log_mode=False)),
+            progress_callback=progress,
         ))
         await entered.wait()
         task.cancel()
@@ -458,14 +458,12 @@ async def test_initial_failed_attempt_that_spends_the_deadline_keeps_its_failure
 ) -> None:
     """An initial failed attempt that spends the wall budget is a deadline stop that keeps its failure."""
     fake = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
-    run_context = RunContext(InteractionPolicy(interactive=False))
     backend = _retryable_failing_backend(advance=fake.advance, advance_s=1_800.0)
     recorder = make_recorder(tmp_path)
     with anyio.fail_after(5):
         async with recorder:
             output, _, reason = await run_agent(
                 backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=BudgetLedger("fix", wall_s=1_800.0),
-                run_context=run_context,
             )
     assert output == "" and reason == StopRecord(WALL, "fix", bound="fix", limit=1_800.0, spent=1_800.0,
                                                   attempts=1, error=_RETRYABLE_FACTS)
@@ -475,10 +473,10 @@ async def test_initial_failed_attempt_that_spends_the_deadline_keeps_its_failure
     assert str(fake.monotonic_value) not in recorder.path.read_text(encoding="utf-8")  # no reusable monotonic
 
 
-async def _expect_retryable_failure(backend: ScriptedBackend, tmp_path: Path, run_context: RunContext) -> None:
+async def _expect_retryable_failure(backend: ScriptedBackend, tmp_path: Path) -> None:
     """Drive one invocation to its circuit-suppressed failure."""
     with pytest.raises(_RetryableBackendError):
-        await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, run_context=run_context)
+        await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
 
 
 async def test_concurrent_invocations_share_one_run_scoped_circuit(
@@ -502,26 +500,28 @@ async def test_concurrent_invocations_share_one_run_scoped_circuit(
     backends = [
         _retryable_failing_backend(advance=fake.advance, advance_s=1.0) for _ in range(3)
     ]
-    async with anyio.create_task_group() as tg:
-        for backend in backends:
-            tg.start_soon(_expect_retryable_failure, backend, tmp_path, run_context)
-    assert sum(b.call_count for b in backends) <= 3 + 1  # threshold + the one probe
-    assert len(slept) <= 3
-    assert run_context.outage_circuit.state() in {"open", "half_open"}
-    assert RunContext(InteractionPolicy(interactive=False)).outage_circuit.state() == "closed"
-    # Reviewers that never submit, each retried once, leave the circuit closed; the provider failures that
-    # follow one more unsubmitted turn still get the whole threshold of retries.
-    unsubmitted = UnsubmittedTurn("no accepted submission")
-    policy = RetryPolicy(attempts=20, base_delay_s=0.0, max_delay_s=0.0)
-    for _ in range(RETRY_CIRCUIT_FAILURE_THRESHOLD):
-        silent = ScriptedBackend(events=[unsubmitted], model="mock-model", retry_policy=policy)
-        with pytest.raises(UnsubmittedTurn):
-            await run_agent(silent, tmp_path, "go", phase=DaydreamPhase.FIX, run_context=run_context)
-        assert silent.call_count == 2 and run_context.outage_circuit.state() == "closed"
-    flaky = ScriptedBackend(model="mock-model", retry_policy=policy, script=[
-        [unsubmitted], *[[_RetryableBackendError("transient")]] * RETRY_CIRCUIT_FAILURE_THRESHOLD,
-        [TextEvent(text="recovered")]])
-    output, _, _ = await run_agent(flaky, tmp_path, "go", phase=DaydreamPhase.FIX, run_context=run_context)
+    # Children inherit the binding, so the siblings and the later turns share one circuit.
+    with bind_run_context(run_context):
+        async with anyio.create_task_group() as tg:
+            for backend in backends:
+                tg.start_soon(_expect_retryable_failure, backend, tmp_path)
+        assert sum(b.call_count for b in backends) <= 3 + 1  # threshold + the one probe
+        assert len(slept) <= 3
+        assert run_context.outage_circuit.state() in {"open", "half_open"}
+        assert RunContext(InteractionPolicy(interactive=False)).outage_circuit.state() == "closed"
+        # Reviewers that never submit, each retried once, leave the circuit closed; the provider failures that
+        # follow one more unsubmitted turn still get the whole threshold of retries.
+        unsubmitted = UnsubmittedTurn("no accepted submission")
+        policy = RetryPolicy(attempts=20, base_delay_s=0.0, max_delay_s=0.0)
+        for _ in range(RETRY_CIRCUIT_FAILURE_THRESHOLD):
+            silent = ScriptedBackend(events=[unsubmitted], model="mock-model", retry_policy=policy)
+            with pytest.raises(UnsubmittedTurn):
+                await run_agent(silent, tmp_path, "go", phase=DaydreamPhase.FIX)
+            assert silent.call_count == 2 and run_context.outage_circuit.state() == "closed"
+        flaky = ScriptedBackend(model="mock-model", retry_policy=policy, script=[
+            [unsubmitted], *[[_RetryableBackendError("transient")]] * RETRY_CIRCUIT_FAILURE_THRESHOLD,
+            [TextEvent(text="recovered")]])
+        output, _, _ = await run_agent(flaky, tmp_path, "go", phase=DaydreamPhase.FIX)
     assert output == "recovered" and flaky.call_count == RETRY_CIRCUIT_FAILURE_THRESHOLD + 2
 
 
@@ -544,12 +544,10 @@ async def test_a_granted_half_open_probe_is_never_counted_as_its_own_failed_prob
     probe_ladder = _retryable_failing_backend(advance=fake.advance, advance_s=0.0)
     setattr(probe_ladder, "retry_policy", RetryPolicy(attempts=1, base_delay_s=0.0, max_delay_s=0.0))
     recorder = make_recorder(tmp_path)
-    with anyio.fail_after(5):
+    with anyio.fail_after(5), bind_run_context(run_context):
         async with recorder:
             with contextlib.suppress(Exception):
-                await run_agent(
-                    probe_ladder, tmp_path, "go", phase=DaydreamPhase.FIX, run_context=run_context,
-                )
+                await run_agent(probe_ladder, tmp_path, "go", phase=DaydreamPhase.FIX)
     _traj, meta = _budget_stop(recorder)
     assert probe_ladder.call_count == 2
     assert (meta["code"], meta["attempts"], meta["error"]["retryable"]) == ("backend_failure", 2, True)
@@ -560,12 +558,10 @@ async def test_a_granted_half_open_probe_is_never_counted_as_its_own_failed_prob
     sibling = _retryable_failing_backend(advance=fake.advance, advance_s=0.0)
     setattr(sibling, "retry_policy", RetryPolicy(attempts=20, base_delay_s=0.0, max_delay_s=0.0))
     sibling_recorder = make_recorder(tmp_path)
-    with anyio.fail_after(5):
+    with anyio.fail_after(5), bind_run_context(run_context):
         async with sibling_recorder:
             with contextlib.suppress(Exception):
-                await run_agent(
-                    sibling, tmp_path, "go", phase=DaydreamPhase.FIX, run_context=run_context,
-                )
+                await run_agent(sibling, tmp_path, "go", phase=DaydreamPhase.FIX)
     _sibling_traj, sibling_meta = _budget_stop(sibling_recorder)
     assert (sibling_meta["code"], sibling_meta["attempts"]) == ("backend_failure", 1)
     assert run_context.outage_circuit.state() == "open"

@@ -114,7 +114,6 @@ async def _step_exploration(ctx: FlowContext) -> None:
                         "exploration.test_mapping": ctx.strategy("exploration.test_mapping"),
                         "exploration.repository_survey": ctx.strategy("exploration.repository_survey"),
                     },
-                    run_context=ctx.run_context,
                 )
             # Osprey resolves an omitted model from its own config and reports
             # the authoritative value in session_start, during safe_explore.

@@ -55,7 +55,7 @@ from daydream.reviews.rendering import (
     format_comment_body as format_comment_body,
     resolve_review_renderers as resolve_review_renderers,
 )
-from daydream.run_context import RunContext, bind_resolved_run_context, resolve_run_context
+from daydream.run_context import resolve_run_context
 from daydream.severity import normalize_severity
 from daydream.ui import print_error, print_info, print_success, print_warning
 
@@ -63,7 +63,6 @@ if TYPE_CHECKING:
     from rich.console import Console
 
 
-@bind_resolved_run_context
 async def post_review_to_pr_from_report(
     target_dir: Path,
     merged_items_path: Path,
@@ -82,7 +81,6 @@ async def post_review_to_pr_from_report(
     review_complete: bool = True,
     findings_readable: bool = True,
     publication_dir: Path | None = None,
-    run_context: RunContext | None = None,
     auth: GitHubAuth = INHERIT_GITHUB_AUTH,
 ) -> PostStatus:
     """Post canonical findings.
@@ -90,7 +88,6 @@ async def post_review_to_pr_from_report(
     Callers supply captured run-info and renderers. An explicit pr_number disables
     branch discovery; lookup errors fail, while missing PRs return NO_PR.
     post skips interactive confirmation; approve_on_clean enables severity-gated approval."""
-    run_context = resolve_run_context(run_context)
     if findings_readable and not merged_items_path.exists():
         return PostStatus.NOTHING_TO_POST
     try:
@@ -123,7 +120,7 @@ async def post_review_to_pr_from_report(
         # A complete pinned review answers its own earlier unfinished notice; _post still validates the target.
         notice = superseding_completion_notice(
             target_dir if publication_dir is None else publication_dir, captured_pr,
-            author=run_context.github_identity.login, console=console, auth=auth,
+            author=resolve_run_context().github_identity.login, console=console, auth=auth,
         ) if review_complete and captured_pr is not None else None
         if notice is None:
             print_info(console, "No findings in merged items; skipping PR post.")
@@ -145,7 +142,6 @@ async def post_review_to_pr_from_report(
         snapshot_diff=snapshot_diff,
         review_complete=review_complete,
         publication_dir=publication_dir,
-        run_context=run_context,
         auth=auth,
     )
 
@@ -916,7 +912,6 @@ def _validate_publication_target(target_dir: Path, captured: PRInfo, *, auth: Gi
         raise GitError("The target PR base changed or is unavailable; rerun the committed review before posting.")
 
 
-@bind_resolved_run_context
 async def _post(
     target_dir: Path,
     issues: list[ParsedIssue],
@@ -934,10 +929,8 @@ async def _post(
     snapshot_diff: str | None = None,
     review_complete: bool = True,
     publication_dir: Path | None = None,
-    run_context: RunContext | None = None,
     auth: GitHubAuth = INHERIT_GITHUB_AUTH,
 ) -> PostStatus:
-    run_context = resolve_run_context(run_context)
     publication_dir = target_dir if publication_dir is None else publication_dir
     pr: PRInfo | None
     try:
@@ -972,7 +965,7 @@ async def _post(
     event_note = " — will post event: APPROVE" if clean else ""
     print_info(console, f"PR #{pr.number}: {summary}{event_note}")
 
-    if not post and not run_context.confirm(
+    if not post and not resolve_run_context().confirm(
         safe_default=False,
         question=(
             "Post an APPROVE review for this clean PR? [y/N]"

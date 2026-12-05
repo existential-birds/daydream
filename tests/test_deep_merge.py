@@ -18,7 +18,6 @@ async def test_report_only_review_mode_never_enters_pr_posting(
     from daydream.deep.merge_steps import _step_post_review
     from daydream.flows.engine import FlowContext
     from daydream.run_config import RunConfig
-    from daydream.run_context import InteractionPolicy, RunContext
     from tests.harness.review_result import review_coverage
 
     coverage = review_coverage()
@@ -28,7 +27,7 @@ async def test_report_only_review_mode_never_enters_pr_posting(
     coverage.finalize("completed")
     dd = tmp_path / "private-deep"
     ctx = FlowContext(
-        config=RunConfig(), registry=Registry(), run_context=RunContext(InteractionPolicy()),
+        config=RunConfig(), registry=Registry(),
         work=WorkContext(repo=tmp_path, source=tmp_path, base_branch="main", base_sha="base", head_branch="feature",
                          head_sha="head", is_ephemeral=False, run_id="test-run"),
         data={"dd": dd, "items_file": tmp_path / "merged-items.json", "review_coverage": coverage, "mode": "review"},

@@ -65,7 +65,7 @@ async def _generate_once(
         output, _, aborted_reason = await run_agent(
             backend, _audit_repo(ctx), prompt, phase=DaydreamPhase.PLAN_WRITE,
             output_schema=PLAN_AUTHOR_SCHEMA, read_only=True, persist_session=False,
-            validate_structured_output=False, run_context=ctx.run_context,
+            validate_structured_output=False,
         )
     return output, aborted_reason
 

@@ -36,7 +36,6 @@ from daydream.prompts.exploration_subagents import (
     mapping_source_files,
 )
 from daydream.review_budget import BudgetLedger, review_deadline, review_scale_for_scope
-from daydream.run_context import RunContext, bind_resolved_run_context, resolve_run_context
 from daydream.trajectory import (
     DaydreamPhase,
     DispatchHandle,
@@ -238,15 +237,12 @@ def _finish_exploration_dispatch(
         finish_partial_or_failed(dispatch, results)
 
 
-@bind_resolved_run_context
 async def pre_scan(
     backend: Backend,
     repo_root: Path,
     diff_text: str,
     diff_ref: str = "HEAD",
     strategies: dict[str, str] | None = None,
-    *,
-    run_context: RunContext | None = None,
 ) -> ExplorationContext:
     """Merge static affected-file mapping with optional tiered specialist results.
 
@@ -254,7 +250,6 @@ async def pre_scan(
     complete small diffs or bounded advisory excerpts plus diff_ref for per-file
     Git reads. strategies overrides the four exploration strategies; None uses
     packaged defaults so callers need no resolved profile."""
-    run_context = resolve_run_context(run_context)
     defaults = _rp.build_default_profile().strategies
     if strategies is None:
         strategies = _packaged_strategies((*_PRE_SCAN_STRATEGIES, _SURVEY_STRATEGY))
@@ -317,7 +312,6 @@ async def pre_scan(
                     budget=BudgetLedger("exploration", deadline=review_deadline(discovery=True),
                                         wall_s=_PRE_SCAN_WALL_S * scale,
                                         limit=EXPLORATION_TOOL_CALL_LIMIT * scale),
-                    run_context=run_context,
                 )
                 # A stop (budget or policy veto) leaves exploration incomplete and keeps only fully valid output.
                 specialist_failed |= budget_reason is not None
@@ -404,20 +398,17 @@ def _sample_paths(paths: list[str], limit: int) -> list[str]:
     return [paths[int(i * stride)] for i in range(limit)]
 
 
-@bind_resolved_run_context
 async def repo_scan(
     backend: Backend,
     repo_root: Path,
     *,
     max_files: int = 500,
     strategies: dict[str, str] | None = None,
-    run_context: RunContext | None = None,
 ) -> ExplorationContext:
     """Discover conventions and guidelines from a bounded tracked-file sample.
 
     Do not return sampled files as affected files: a repository scan has no diff.
     strategies may override repository_survey; None uses its packaged default."""
-    run_context = resolve_run_context(run_context)
     if strategies is None:
         strategies = _packaged_strategies((_SURVEY_STRATEGY,))
     paths: list[str] = []
@@ -450,7 +441,6 @@ async def repo_scan(
                     read_only=True,
                     budget=BudgetLedger("repo-survey", wall_s=DEFAULT_WALL_BUDGET_S,
                                         limit=EXPLORATION_TOOL_CALL_LIMIT),
-                    run_context=run_context,
                 )
                 if isinstance(structured, dict):
                     survey.update(structured)

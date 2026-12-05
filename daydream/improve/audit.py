@@ -259,7 +259,6 @@ async def _run_audit_assignments(
                                     ),
                                     read_only=True,
                                     persist_session=False,
-                                    run_context=ctx.run_context,
                                     sanctioned_inputs=inputs,
                                 )
                                 raw_findings = (
@@ -641,7 +640,6 @@ async def _step_vet(ctx: FlowContext) -> Stop | None:
                                         ),
                                         read_only=True,
                                         persist_session=False,
-                                        run_context=ctx.run_context,
                                     )
                                 except Exception:  # noqa: BLE001 - no verdict fails closed
                                     output = {}

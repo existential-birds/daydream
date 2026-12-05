@@ -23,7 +23,7 @@ from daydream.backends import (
     ToolStartEvent,
 )
 from daydream.exploration import ExplorationContext
-from daydream.run_context import InteractionPolicy, RunContext, resolve_run_context
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
 from daydream.trajectory import DaydreamPhase
 from daydream.ui import (
     NEON_THEME,
@@ -290,8 +290,9 @@ async def test_quiet_agent_transcript_preserves_headers_redaction_and_error_owne
         ToolResultEvent(id="skill", output="Launching skill: review-python", is_error=False),
         *_task_lifecycle_events(), ResultEvent(structured_output=None, continuation=None),
     ]
-    await run_agent(ScriptedBackend(events=events, model="mock-model"), tmp_path, "quiet inspection",
-                    phase=DaydreamPhase.REVIEW, run_context=RunContext(InteractionPolicy(quiet=True)))
+    with bind_run_context(RunContext(InteractionPolicy(quiet=True))):
+        await run_agent(ScriptedBackend(events=events, model="mock-model"), tmp_path, "quiet inspection",
+                        phase=DaydreamPhase.REVIEW)
     raw = output.getvalue()
     plain = re.sub(r"\x1b\[[0-9;]*m", "", raw)
     assert all(value in plain for value in ("Read", "/project/main.py", "$ git diff --stat", "$ ls -la /tmp", "$ true",

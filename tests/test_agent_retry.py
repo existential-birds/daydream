@@ -17,7 +17,7 @@ from daydream.extensions.registry import Registry
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.runtime import trace_run
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
-from daydream.run_context import InteractionPolicy, RunContext
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase
 from tests.conftest import capture_agent_console
 from tests.harness.backend import ScriptedBackend
@@ -173,8 +173,8 @@ async def test_backend_error_reaches_the_console_redacted(monkeypatch: pytest.Mo
     backend = ScriptedBackend(events=[RuntimeError("overloaded-502 ZAI_API_KEY=leaked-secret-abc123")],
                               retry_attempts=0)
     context = RunContext(InteractionPolicy())
-    with pytest.raises(RuntimeError, match="overloaded-502"):
-        await run_agent(backend, tmp_path, "review", phase=DaydreamPhase.REVIEW, run_context=context)
+    with bind_run_context(context), pytest.raises(RuntimeError, match="overloaded-502"):
+        await run_agent(backend, tmp_path, "review", phase=DaydreamPhase.REVIEW)
     out = recording.export_text()
     assert "Backend Execution Error" in out and "overloaded-502" in out
     assert "leaked-secret-abc123" not in out and "[REDACTED_ENV_VAR]" in out

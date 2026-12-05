@@ -41,7 +41,6 @@ from daydream.flows.engine import BackendFactory, FlowContext, run_flow
 from daydream.github_app import GitHubExecutionInput
 from daydream.phases import PushReceipt
 from daydream.review_budget import review_deadline_scope
-from daydream.run_context import RunContext, bind_resolved_run_context, resolve_run_context
 from daydream.test_execution import (
     RecipeConfinementError,
     persist_test_recipe,
@@ -220,13 +219,11 @@ DIAGRAM_STEPS: tuple[FlowStep, ...] = (
 )
 
 
-@bind_resolved_run_context
 async def run_deep(
     config: RunConfig,
     work: WorkContext,
     *,
     run_artifacts: _RunArtifacts | None = None,
-    run_context: RunContext | None = None,
     github_execution: GitHubExecutionInput | None = None,
     backend_factory: BackendFactory | None = None,
     allow_standalone: bool = False,
@@ -237,7 +234,6 @@ async def run_deep(
     require explicit allow_standalone=True and no active session. Return the pipeline exit code.
     """
     started = clock.monotonic()
-    run_context = resolve_run_context(run_context)
     if run_artifacts is None and not allow_standalone:
         raise ArtifactVisibilityError("standalone deep flow requires allow_standalone=True")
     if run_artifacts is None and artifact_session_active():
@@ -433,7 +429,6 @@ async def run_deep(
             review_profile=config.review_profile,
             private_workspace_owner=None if run_artifacts is None else run_artifacts.owner,
             artifacts=None if run_artifacts is None else run_artifacts.session,
-            run_context=run_context,
             github_execution=github_execution,
             _backend_factory=backend_factory,
             data={

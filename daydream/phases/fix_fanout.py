@@ -23,7 +23,6 @@ from daydream.phases.fix import (
     group_items_by_footprint,
 )
 from daydream.review_budget import ReasonCode
-from daydream.run_context import RunContext, bind_resolved_run_context, resolve_run_context
 from daydream.trajectory import (
     DaydreamPhase,
     dispatch_scope,
@@ -69,7 +68,6 @@ async def _isolated_fix_fanout(
         isolation.close()
 
 
-@bind_resolved_run_context
 async def phase_fix_parallel(
     backend: Backend,
     work: WorkContext,
@@ -84,7 +82,6 @@ async def phase_fix_parallel(
     group_max_serial_items: int = phase_config.DEFAULT_GROUP_MAX_SERIAL_ITEMS,
     exploration_dir: Path | None = None,
     test_map_path: Path | None = None,
-    run_context: RunContext | None = None,
 ) -> dict[str, str]:
     """Fix authorized footprint groups concurrently, preserving caller severity order.
 
@@ -97,7 +94,6 @@ async def phase_fix_parallel(
     group snapshot; budget stops before dispatch preserve completed edits. All
     budget failures use file_group_budget_exceeded; callers must not revert again.
     """
-    run_context = resolve_run_context(run_context)
     if footprint is None or round_snapshot is None:
         raise TypeError("phase_fix_parallel requires footprint and round_snapshot")
     # Validate every reference before grouping, progress, prompts, or recovery.
@@ -187,13 +183,12 @@ async def phase_fix_parallel(
                 await _record_budget_stop(fkey, budget_reason, len(grp), budget)
                 return
             turn_stop = await fixing.phase_fix(
-                backend, group_work, item, item_num, total,
+                backend, group_work, [item], [item_num], total,
                 edit_scope=edit_scope,
                 read_scope=footprint.run_allowed_paths,
                 console_lock=_console_lock,
                 exploration_dir=exploration_dir,
                 test_map=test_map,
-                run_context=run_context,
                 deadline=budget.deadline,
             )
             if turn_stop is not None and turn_stop.code is ReasonCode.HOST_WALL_BUDGET_EXHAUSTION:
@@ -262,14 +257,13 @@ async def phase_fix_parallel(
                                         await _record_budget_stop(fkey, pre_batch_reason, len(grp), budget)
                                         return
                                     try:
-                                        await fixing.phase_fix_batched(
+                                        await fixing.phase_fix(
                                             backend, group_work, grp_items, grp_nums, total,
                                             edit_scope=edit_scope,
                                             read_scope=footprint.run_allowed_paths,
                                             console_lock=_console_lock,
                                             exploration_dir=exploration_dir,
                                             test_map=test_map,
-                                            run_context=run_context,
                                             deadline=budget.deadline,
                                         )
                                         budget.record_item()

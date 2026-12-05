@@ -123,7 +123,7 @@ async def _step_fix_gate(ctx: FlowContext) -> Stop | None:
     # Fix-apply gate across the two interaction axes. ``--yes`` auto-applies;
     # an unattended run with no assumption declines (safe_default=False) so a
     # piped/CI run never mutates without intent; otherwise prompt.
-    decision = resolve_run_context(ctx.run_context).confirm(
+    decision = resolve_run_context().confirm(
         safe_default=False,
         question="Apply fixes now? [y/N]",
         default="n",
@@ -239,7 +239,6 @@ async def _step_verify(ctx: FlowContext) -> None:
             items,
             deep_dir=dd,
             strategy=ctx.strategy("verification"),
-            run_context=ctx.run_context,
         )
 
     # Attach verifier verdicts to items by `id` (advisory; phase_fix reads them).
@@ -397,7 +396,6 @@ async def _step_fix(ctx: FlowContext) -> Stop | None:
                 round_snapshot=round_snapshot,
                 file_scope_issues=_resolve_opt_in(config, "scope_issue_filing"),
                 auth=ctx.github_execution.auth,
-                run_context=ctx.run_context,
             )
         except Exception as exc:
             return _confinement_stop(ctx, state, "fix_failure", deep_state.iteration, "Fix failed", str(exc))
@@ -496,7 +494,6 @@ async def verify_retained_tree(
             items,
             snapshot.verifier_patch,
             round_number=pass_number,
-            run_context=ctx.run_context,
         )
     by_id = {item["id"]: item for item in items}
     state = DeepState(ctx.data).fix_cycle_state
@@ -686,11 +683,11 @@ def _no_execution_stop(
     return Stop(1)
 
 
-def _authorize_final_red_override(ctx: FlowContext) -> bool:
+def _authorize_final_red_override() -> bool:
     """Require a fresh interactive decision for a changed-tree red retest."""
-    run_context = resolve_run_context(ctx.run_context)
-    policy = run_context.policy
-    if policy.assume is not None or not policy.interactive:
+    run_context = resolve_run_context()
+    # An assumed answer never overrides a red retest; unattended runs keep the safe default.
+    if run_context.policy.assume is not None:
         return False
     return run_context.confirm(
         safe_default=False,
@@ -767,14 +764,12 @@ async def finalize_retained_tree_after_test(
         ran_test = False
         if not matching_test and pass_number == 1:
             try:
-                evidence, _, _ = await phase_test_once(
-                    ctx.backend_for("test"),
+                evidence, _ = await phase_test_once(
                     ctx.work,
                     config=ctx.config,
                     session_id=state.session_id,
                     capture_tree_key=lambda: fix_state._capture_full_delta_key(ctx.work, state),
                     recipe=deep_state.test_recipe,
-                    run_context=ctx.run_context,
                 )
             except Exception as exc:
                 return _stop(f"final test failed to run: {exc}")
@@ -783,7 +778,7 @@ async def finalize_retained_tree_after_test(
                 return _no_execution_stop(
                     ctx, evidence.diagnostic, state, attempts=attempts, repairs=list(result.repairs),
                 )
-            ignored = False if evidence.passed else _authorize_final_red_override(ctx)
+            ignored = False if evidence.passed else _authorize_final_red_override()
             ran_test = True
             # This extra pass runs no repair turn of its own, but it rewrites the
             # same verdict file: the heal loop's records are re-emitted rather
@@ -884,7 +879,6 @@ async def _step_test(ctx: FlowContext) -> Stop | None:
                     footprint=state.footprint,
                     repair_backend=repair_backend,
                     confinement=_confine_after_repair,
-                    run_context=ctx.run_context,
                     artifact_session=ctx.artifacts,
                     allow_standalone=ctx.allow_standalone_artifacts,
                     recipe=deep_state.test_recipe,
@@ -1036,7 +1030,6 @@ async def _step_commit(ctx: FlowContext) -> Stop | None:
     started_at = now_iso()
     try:
         receipt = await phase_commit_push(
-            ctx.backend_for("fix"),
             ctx.work,
             config=ctx.config,
             items=[
@@ -1050,7 +1043,6 @@ async def _step_commit(ctx: FlowContext) -> Stop | None:
             recipe=deep_state.test_recipe,
             evidence=state.latest_test_evidence,
             retained_tree_key=snapshot.tree_key,
-            run_context=ctx.run_context,
         )
     except PushAttemptError as exc:
         try:
@@ -1092,18 +1084,9 @@ async def _perform_cleanup(ctx: FlowContext) -> None:
     config = ctx.config
     target_dir = ctx.work.repo
 
-    if config.cleanup is True:
-        enabled = True
-    elif config.cleanup is False:
-        enabled = False
-    else:
-        enabled = resolve_run_context(ctx.run_context).confirm(
-            safe_default=False,
-            question="Cleanup review output after completion? [y/N]",
-            default="n",
-            console=console,
-        )
-
+    enabled = config.cleanup if config.cleanup is not None else resolve_run_context().confirm(
+        safe_default=False, question="Cleanup review output after completion? [y/N]", default="n", console=console,
+    )
     if not enabled:
         return
     review_output_path = review_output_path_for(

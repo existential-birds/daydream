@@ -69,7 +69,7 @@ from daydream.phases.test_evidence import (
 )
 from daydream.redaction import redact_text
 from daydream.review_budget import BudgetLedger, StopRecord
-from daydream.run_context import RunContext, bind_resolved_run_context, resolve_run_context
+from daydream.run_context import resolve_run_context
 from daydream.test_execution import (
     TestRecipe,
 )
@@ -334,19 +334,15 @@ def _sanitize_suggested_command(raw: str) -> str:
     return " ".join(raw.replace("`", "").split())
 
 
-@bind_resolved_run_context
 async def _run_setup_investigator(
     backend: Backend,
     work: WorkContext,
     test_output: str,
-    *,
-    run_context: RunContext | None = None,
 ) -> dict[str, Any] | None:
     """Run a read-only setup-investigator fork and return verdict/command/reason.
 
     Errors or unparseable output return None, preserving the original retry command.
     """
-    run_context = resolve_run_context(run_context)
     recorder = get_current_recorder()
     prompt = _build_setup_investigator_prompt(test_output)
 
@@ -359,7 +355,6 @@ async def _run_setup_investigator(
                 output_schema=SETUP_INVESTIGATOR_SCHEMA,
                 phase=DaydreamPhase.TEST,
                 read_only=True,
-                run_context=run_context,
             )
     except Exception:  # the diagnostic and its recorder fork are best-effort
         _logger.debug("setup-investigator failed", exc_info=True)
@@ -507,7 +502,6 @@ def _reject_test_healing_generated_file_edits(
     return None if restoration_failed else direct_violations
 
 
-@bind_resolved_run_context
 async def phase_test_and_heal(
     backend: Backend,
     work: WorkContext,
@@ -522,7 +516,6 @@ async def phase_test_and_heal(
     artifact_session: ArtifactSession | None = None,
     allow_standalone: bool = False,
     recipe: TestRecipe | None = None,
-    run_context: RunContext | None = None,
 ) -> TestAndHealResult:
     """Run bound test attempts and offer a bounded authorized heal after failure.
 
@@ -537,7 +530,7 @@ async def phase_test_and_heal(
     and any handoff observe the confined tree. ``None`` leaves the tree exactly
     as the repair turn left it for a direct caller without confinement.
     """
-    run_context = resolve_run_context(run_context)
+    run_context = resolve_run_context()
     if session_id is None or capture_tree_key is None or footprint is None:
         raise TypeError(
             "phase_test_and_heal requires session_id, capture_tree_key, and footprint"
@@ -546,9 +539,9 @@ async def phase_test_and_heal(
     if readiness.diagnostic is not None:
         # Configuration is not a failed suite. Return before any repair budget,
         # checkpoint, retry menu, or failure-summary agent can be reached.
-        evidence, _, output = await phase_test_once(
-            backend, work, config=config, session_id=session_id,
-            capture_tree_key=capture_tree_key, recipe=recipe, run_context=run_context,
+        evidence, output = await phase_test_once(
+            work, config=config, session_id=session_id,
+            capture_tree_key=capture_tree_key, recipe=recipe,
         )
         ui.print_error(agent.console, "Test configuration: no execution", output)
         return TestAndHealResult(
@@ -614,7 +607,6 @@ async def phase_test_and_heal(
             partial_output, continuation_token, stop = await agent.run_agent(
                 repair_instance, work.repo, fix_prompt, phase=DaydreamPhase.FIX,
                 budget=BudgetLedger("test-repair", wall_s=wall_budget_s),
-                run_context=run_context,
             )
         except Exception as exc:
             # A turn that died still left a tree behind, so the checkpoint is
@@ -800,7 +792,6 @@ async def phase_test_and_heal(
             repairs=tuple(repairs),
             artifact_session=artifact_session,
             allow_standalone=allow_standalone,
-            run_context=run_context,
         )
         return TestAndHealResult(False, retries_used, False, False, tuple(attempts), tuple(repairs))
 
@@ -817,14 +808,12 @@ async def phase_test_and_heal(
             output, host_failure_output = host_failure_output, None
             test_passed = False
         else:
-            evidence, _, output = await phase_test_once(
-                backend,
+            evidence, output = await phase_test_once(
                 work,
                 config=config,
                 session_id=session_id,
                 capture_tree_key=capture_tree_key,
                 recipe=recipe,
-                run_context=run_context,
             )
             attempts.append(evidence)
             if evidence.kind == "no-execution":
@@ -887,7 +876,7 @@ async def phase_test_and_heal(
 
         if choice == "1":
             verdict = await _run_setup_investigator(
-                backend, work, output, run_context=run_context,
+                backend, work, output,
             )
 
             if verdict is None:
@@ -931,15 +920,13 @@ async def phase_test_and_heal(
                             retries_used += 1
                             continue
                         try:
-                            evidence, _, alternate_output = await phase_test_once(
-                                backend,
+                            evidence, alternate_output = await phase_test_once(
                                 work,
                                 config=config,
                                 session_id=session_id,
                                 capture_tree_key=capture_tree_key,
                                 command_override=cmd,
                                 recipe=recipe,
-                                run_context=run_context,
                             )
                         except (OSError, ValueError) as exc:
                             ui.print_warning(agent.console, f"Approved test command could not be run: {exc}")

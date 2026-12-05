@@ -46,7 +46,7 @@ async def test_runner_injected_execution_reaches_a_real_custom_flow_with_one_bac
         "        backend = ctx.backend_for(phase)\n"
         "        assert backend is first\n"
         "        await run_agent(backend, ctx.work.repo, 'FACTORY_TURN_' + turn, "
-        "phase=DaydreamPhase.REVIEW, run_context=ctx.run_context)\n"
+        "phase=DaydreamPhase.REVIEW)\n"
         "def register(registry):\n"
         "    registry.register_phase(FlowStep(name='factory-probe', run=probe))\n"
         "    registry.set_flow('factory-probe', ['factory-probe'])\n"

@@ -43,8 +43,7 @@ class FlowContext:
     """Run-owned dependencies and shared mutable step state.
 
     Unresolved or partial review profiles use packaged strategy/pipeline defaults.
-    Direct callers may omit run_context to inherit the bound runtime or standalone
-    policy. Backend instances share this context's cache; a runner-bound factory
+    Backend instances share this context's cache; a runner-bound factory
     receives config, cache, workspace, audit boundary and optional group effort.
 
     GitHub execution is an explicit capability excluded from repr/serialization;
@@ -62,7 +61,6 @@ class FlowContext:
     private_workspace_owner: PrivateWorkspaceOwner | None = None
     artifacts: ArtifactSession | None = None
     allow_standalone_artifacts: bool = field(default=False, kw_only=True)
-    run_context: RunContext | None = field(default=None, kw_only=True)
     github_execution: GitHubExecutionInput = field(
         default_factory=GitHubExecutionInput, repr=False, compare=False, kw_only=True,
     )
@@ -72,6 +70,11 @@ class FlowContext:
     _backend_cache: BackendCache = field(
         default_factory=dict, repr=False
     )
+
+    @property
+    def run_context(self) -> RunContext:
+        """The bound run context, or a standalone default when none is bound; exposed for extensions."""
+        return resolve_run_context()
 
     def backend_for(self, phase: str) -> Backend:
         """Cache instances by resolved backend, model, effort, and audit root for this context."""
@@ -166,11 +169,9 @@ async def run_flow(registry: Registry, flow_name: str, ctx: FlowContext) -> int:
     """Resolve every entry before execution, then return the first Stop code or zero.
 
     Unknown entries name the flow and phase in UnresolvedExtensionError. BreakLoop
-    outside a group is ignored; the resolved runtime stays bound across steps.
+    outside a group is ignored; one run context stays bound across steps.
     """
-    runtime = resolve_run_context(ctx.run_context)
-    ctx.run_context = runtime
-    with bind_run_context(runtime):
+    with bind_run_context(resolve_run_context()):
         entries = registry.flow(flow_name)
         steps = _resolve_steps(registry, flow_name, entries)
         for entry in entries:

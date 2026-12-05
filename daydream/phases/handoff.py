@@ -24,7 +24,7 @@ from daydream.json_utils import atomic_write_bytes
 from daydream.output_schema import strict_object
 from daydream.phases.inputs import _prepare_existing_phase_inputs, _render_bash_allowlist, _tail_test_output
 from daydream.phases.test_evidence import RepairAttemptEvidence
-from daydream.run_context import RunContext, bind_resolved_run_context, resolve_run_context
+from daydream.run_context import resolve_run_context
 from daydream.test_execution import redact_test_output
 from daydream.trajectory import (
     DaydreamPhase,
@@ -463,7 +463,6 @@ def _render_repair_record_section(repairs: tuple[RepairAttemptEvidence, ...]) ->
     return "\n".join(lines)
 
 
-@bind_resolved_run_context
 async def _run_failure_summarizer(
     backend: Backend,
     work: WorkContext,
@@ -472,7 +471,6 @@ async def _run_failure_summarizer(
     repairs: tuple[RepairAttemptEvidence, ...] = (),
     artifact_session: ArtifactSession | None = None,
     allow_standalone: bool = False,
-    run_context: RunContext | None = None,
 ) -> tuple[str, Path, bool]:
     """Run a read-only fork or use the minimal fallback, then attempt to write handoff.md.
 
@@ -480,7 +478,6 @@ async def _run_failure_summarizer(
     and written status; callers must display the body inline when writing fails.
     ``repairs`` appends the host's own repair record to whatever body was produced.
     """
-    run_context = resolve_run_context(run_context)
     recorder = get_current_recorder()
     handoff_path, artifacts = _resolve_handoff_paths(
         recorder,
@@ -545,7 +542,6 @@ async def _run_failure_summarizer(
                 phase=DaydreamPhase.TEST,
                 read_only=True,
                 sanctioned_inputs=sanctioned_inputs,
-                run_context=run_context,
             )
             candidate = result.get("handoff_prompt") if isinstance(result, dict) else None
             if isinstance(candidate, str) and candidate.strip():
@@ -582,7 +578,6 @@ async def _run_failure_summarizer(
     return body, handoff_path, written
 
 
-@bind_resolved_run_context
 async def _emit_failure_handoff(
     backend: Backend,
     work: WorkContext,
@@ -592,7 +587,6 @@ async def _emit_failure_handoff(
     repairs: tuple[RepairAttemptEvidence, ...] = (),
     artifact_session: ArtifactSession | None = None,
     allow_standalone: bool = False,
-    run_context: RunContext | None = None,
 ) -> None:
     """Summarize and display test failure; offer clipboard copying only when requested.
 
@@ -602,7 +596,6 @@ async def _emit_failure_handoff(
     return value. The displayed body stays the summarizer's: the record is a fact
     section, not model prose.
     """
-    run_context = resolve_run_context(run_context)
     body, handoff_path, handoff_written = await _run_failure_summarizer(
         backend,
         work,
@@ -610,7 +603,6 @@ async def _emit_failure_handoff(
         repairs=repairs,
         artifact_session=artifact_session,
         allow_standalone=allow_standalone,
-        run_context=run_context,
     )
     if handoff_written:
         preview_lines = body.splitlines()
@@ -634,7 +626,7 @@ async def _emit_failure_handoff(
 
     if offer_clipboard:
         if clipboard_available():
-            if run_context.confirm(
+            if resolve_run_context().confirm(
                 safe_default=False,
                 question="Copy handoff to clipboard?",
                 default="y",

@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from daydream.flows.engine import FlowContext
     from daydream.trajectory import DaydreamPhase
 
-EXTENSION_API_VERSION: int = 11
+EXTENSION_API_VERSION: int = 12
 
 
 class ExtensionError(Exception):

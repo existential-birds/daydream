@@ -94,7 +94,7 @@ from daydream.run_config import (
     retained_runs,
     runs_review,
 )
-from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_gate
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_gate, resolve_run_context
 from daydream.trajectory import DaydreamRunFlow
 from daydream.ui import (
     NEON_THEME,
@@ -382,7 +382,7 @@ async def run(
     with bind_run_context(run_context):
         try:
             return await _run_with_context(
-                config, private_roots=private_roots, run_context=run_context,
+                config, private_roots=private_roots,
                 backend_factory=backend_factory,
                 backend_execution=(None if execution is None else execution.backends.get(
                     resolved_backend_name(config, "review"), execution.backend)),
@@ -405,7 +405,6 @@ async def run(
 
 async def _run_with_context(
     config: RunConfig, *, private_roots: PrivateRootLocations | None,
-    run_context: RunContext,
     backend_factory: BackendFactory | None = None,
     backend_execution: BackendExecutionInput | None = None,
     github_execution: github_app.GitHubExecutionInput | None = None,
@@ -445,7 +444,7 @@ async def _run_with_context(
     if config.target is not None:
         target_dir = Path(config.target).resolve()
     else:
-        target_input = run_context.choice(
+        target_input = resolve_run_context().choice(
             "Enter target directory", default=".", safe_default=".",
         )
         target_dir = Path(target_input).resolve()
@@ -524,7 +523,7 @@ async def _run_with_context(
                     config.pr_number = pr["number"]
 
             config.identity = session.identity.login
-            run_context.github_identity = session.identity
+            resolve_run_context().github_identity = session.identity
 
             # Report-only flows skip the test phase and its .env copy; custom flows keep both.
             skip_tests = config.flow_name == "improve" or (
@@ -532,7 +531,7 @@ async def _run_with_context(
             )
             result = await _run_workspace(
                 config, target_dir, skip_tests=skip_tests, private_owner=private_owner,
-                run_context=run_context, github_execution=session.execution,
+                github_execution=session.execution,
                 backend_factory=backend_factory,
                 backend_execution=backend_execution,
             )
@@ -553,7 +552,7 @@ def _absolute_output_path(path: str | Path | None) -> Path | None:
 
 async def _run_workspace(
     config: RunConfig, target_dir: Path, *, skip_tests: bool,
-    private_owner: PrivateWorkspaceOwner, run_context: RunContext,
+    private_owner: PrivateWorkspaceOwner,
     github_execution: github_app.GitHubExecutionInput,
     backend_factory: BackendFactory | None = None,
     backend_execution: BackendExecutionInput | None = None,
@@ -608,7 +607,7 @@ async def _run_workspace(
                 result = 1
                 try:
                     result = await _dispatch(
-                        work, dispatch_config, run_artifacts, run_context=run_context,
+                        work, dispatch_config, run_artifacts,
                         github_execution=github_execution, backend_factory=backend_factory,
                     )
                 except BaseException as exc:
@@ -786,7 +785,6 @@ def _require_reviewable_branch(work: WorkContext, config: RunConfig) -> None:
 
 async def _dispatch_selected_flow(
     work: WorkContext, config: RunConfig, run_artifacts: _RunArtifacts, *,
-    run_context: RunContext,
     github_execution: github_app.GitHubExecutionInput,
     backend_factory: BackendFactory | None = None,
 ) -> int:
@@ -802,12 +800,12 @@ async def _dispatch_selected_flow(
         # A review or comment run arrives captured, with the base commit as base_branch, so this never binds it.
         _require_reviewable_branch(work, config)
         return await _run_loop_deep(
-            work, config, run_artifacts, run_context=run_context, github_execution=github_execution,
+            work, config, run_artifacts, github_execution=github_execution,
             backend_factory=backend_factory,
         )
     if name == "improve":
         return await _run_improve(
-            work, config, run_artifacts, run_context=run_context, github_execution=github_execution,
+            work, config, run_artifacts, github_execution=github_execution,
             backend_factory=backend_factory,
         )
 
@@ -815,7 +813,7 @@ async def _dispatch_selected_flow(
     # by run()'s Extension Error panel (exit 1). Do not swallow it here.
     get_registry().flow(name)
     return await _run_custom_flow(
-        work, config, run_artifacts, run_context=run_context, github_execution=github_execution,
+        work, config, run_artifacts, github_execution=github_execution,
         backend_factory=backend_factory,
     )
 
@@ -835,7 +833,6 @@ def _verify_approved_head(work: WorkContext, config: RunConfig) -> int:
 
 async def _dispatch(
     work: WorkContext, config: RunConfig, run_artifacts: _RunArtifacts, *,
-    run_context: RunContext,
     github_execution: github_app.GitHubExecutionInput,
     backend_factory: BackendFactory | None = None,
 ) -> int:
@@ -844,7 +841,7 @@ async def _dispatch(
         if config.flow_name != "improve" or config.approved_head_sha is not None:
             raise GitError("unborn checkout cannot satisfy a commit-anchored review")
         return await _run_improve(
-            work, config, run_artifacts, run_context=run_context, github_execution=github_execution,
+            work, config, run_artifacts, github_execution=github_execution,
             backend_factory=backend_factory,
         )
     head_status = _verify_approved_head(work, config)
@@ -853,14 +850,14 @@ async def _dispatch(
 
     if config.flow_name is not None:
         return await _dispatch_selected_flow(
-            work, config, run_artifacts, run_context=run_context, github_execution=github_execution,
+            work, config, run_artifacts, github_execution=github_execution,
             backend_factory=backend_factory,
         )
 
     if config.output_mode not in ("comment", "review", "diagram"):
         _require_reviewable_branch(work, config)
     return await _run_loop_deep(
-        work, config, run_artifacts, run_context=run_context, github_execution=github_execution,
+        work, config, run_artifacts, github_execution=github_execution,
         backend_factory=backend_factory,
     )
 
@@ -934,7 +931,6 @@ def _gather_diff_seed(work: WorkContext, config: RunConfig) -> tuple[str | None,
 
 async def _run_improve(
     work: WorkContext, config: RunConfig, run_artifacts: _RunArtifacts, *,
-    run_context: RunContext,
     github_execution: github_app.GitHubExecutionInput,
     backend_factory: BackendFactory | None = None,
 ) -> int:
@@ -992,7 +988,7 @@ async def _run_improve(
                 audit_workspace=audit,
                 private_workspace_owner=run_artifacts.owner,
                 artifacts=run_artifacts.session,
-                run_context=run_context, github_execution=github_execution,
+                github_execution=github_execution,
                 _backend_factory=backend_factory,
                 allow_standalone_artifacts=False,
             )
@@ -1034,7 +1030,6 @@ async def _run_improve(
 
 async def _run_custom_flow(
     work: WorkContext, config: RunConfig, run_artifacts: _RunArtifacts, *,
-    run_context: RunContext,
     github_execution: github_app.GitHubExecutionInput,
     backend_factory: BackendFactory | None = None,
 ) -> int:
@@ -1073,7 +1068,7 @@ async def _run_custom_flow(
             review_profile=config.review_profile,
             private_workspace_owner=run_artifacts.owner,
             artifacts=run_artifacts.session,
-            run_context=run_context, github_execution=github_execution,
+            github_execution=github_execution,
             _backend_factory=backend_factory,
             allow_standalone_artifacts=False,
         )
@@ -1099,7 +1094,6 @@ async def _run_custom_flow(
 
 async def _run_loop_deep(
     work: WorkContext, config: RunConfig, run_artifacts: _RunArtifacts, *,
-    run_context: RunContext,
     github_execution: github_app.GitHubExecutionInput,
     backend_factory: BackendFactory | None = None,
 ) -> int:
@@ -1108,7 +1102,7 @@ async def _run_loop_deep(
 
     _resolve_review_profile(config)
     return await run_deep(
-        config, work, run_artifacts=run_artifacts, run_context=run_context, github_execution=github_execution,
+        config, work, run_artifacts=run_artifacts, github_execution=github_execution,
         backend_factory=backend_factory,
         allow_standalone=False,
     )

@@ -128,7 +128,6 @@ async def _step_post_review(ctx: FlowContext) -> Stop | None:
         post=deep_state.mode == "comment",
         approve_on_clean=ctx.config.approve_on_clean,
         diagram_blocks=(deep_state.diagrams or {}).get("blocks"),
-        run_context=ctx.run_context,
         auth=ctx.github_execution.auth,
         **pr_kwargs,
     )
