@@ -175,10 +175,6 @@ def _def_query_for_language(language_id: str) -> str | None:
     return _SYMBOL_QUERIES.get(language_id)
 
 
-def _diagram_def_query_for_language(language_id: str) -> str | None:
-    return _DIAGRAM_QUERIES.get(language_id)
-
-
 def _definition_kind(node_type: str) -> str:
     """Map a tree-sitter definition node type to ``function``/``class``."""
     if node_type in ("function_definition", "function_item"):

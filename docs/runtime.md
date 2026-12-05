@@ -353,10 +353,10 @@ are kept. The cross-assignment and every challenge are supplied no targets.
 
 Each supplied target is followed by bounded context the host reads from the captured head
 tree alone, with no model or network call, when the target's file has a language index
-(Python, TypeScript, TSX, JavaScript, JSX, Go and Rust, from `daydream/tree_sitter_index/`):
+(`LANGUAGES` in [`tree_sitter_index/runtime.py`](../daydream/tree_sitter_index/runtime.py)):
 the innermost definition enclosing each of its hunks' added lines, the file's top-level
 import block, and the path (not the content) of the first conventionally named test file
-that exists in the captured tree and is not itself a target. Each block is framed as host
+that exists in the captured tree and is not a changed file, so not a target. Each block is framed as host
 lines with the dispatch token, labelled untrusted repository bytes, and its description
 names `target_id`, `context` and, for source lines, the `path`, `side: "new"` and
 `source_range` whose exact captured lines it holds, so a model cites it with an ordinary

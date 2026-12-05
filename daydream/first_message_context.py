@@ -124,21 +124,37 @@ def preinlined_claim_blocks(
     return budget_prefix(blocks(), PREINLINED_CHALLENGE_MAX_BYTES)
 
 
-def _test_path_candidates(path: str) -> list[str]:
-    """Conventional test-file paths for an indexed source file, most specific first."""
-    source = PurePosixPath(path)
-    stem, suffix, parent = source.stem, source.suffix, source.parent
-    if suffix == ".py":
-        names = [parent / f"test_{stem}.py", parent / f"{stem}_test.py", parent / "tests" / f"test_{stem}.py",
-                 PurePosixPath("tests") / f"test_{stem}.py"]
-    elif suffix == ".go":
-        names = [parent / f"{stem}_test.go"]
-    elif suffix == ".rs":
-        names = [parent.parent / "tests" / f"{stem}.rs", PurePosixPath("tests") / f"{stem}.rs"]
-    else:
-        names = [parent / f"{stem}.test{suffix}", parent / f"{stem}.spec{suffix}",
-                 parent / "__tests__" / f"{stem}.test{suffix}"]
-    return [str(name) for name in names if str(name) != path]
+def conventional_test_paths(file_path: str) -> tuple[str, ...]:
+    """Generate conventional test-file counterpart paths for a changed source file."""
+    posix = PurePosixPath(file_path)
+    suffix = posix.suffix.lower()
+    stem = posix.stem
+    parent = "" if str(posix.parent) == "." else str(posix.parent)
+    candidates: list[str] = []
+
+    def _join(base: str, name: str) -> str:
+        return f"{base}/{name}" if base else name
+
+    if suffix == ".py" and not stem.startswith("test_") and not stem.endswith("_test"):
+        candidates.extend((
+            f"tests/test_{stem}.py",
+            _join(parent, f"test_{stem}.py"),
+            _join(parent, f"tests/test_{stem}.py"),
+        ))
+        if parent and "/" in parent:
+            sub = parent.split("/", 1)[1]
+            candidates.append(f"tests/{sub}/test_{stem}.py")
+    elif suffix in (".ts", ".tsx", ".js", ".jsx") and not stem.endswith((".test", ".spec")):
+        candidates.extend((
+            _join(parent, f"{stem}.test{suffix}"),
+            _join(parent, f"{stem}.spec{suffix}"),
+            _join(parent, f"__tests__/{stem}.test{suffix}"),
+        ))
+    elif suffix == ".go" and not stem.endswith("_test"):
+        candidates.append(_join(parent, f"{stem}_test.go"))
+    elif suffix == ".rs" and not stem.endswith("_test"):
+        candidates.extend((f"tests/{stem}_test.rs", f"tests/{stem}.rs"))
+    return tuple(dict.fromkeys(candidates))
 
 
 def _changed_spans(path: str, diff: str) -> list[tuple[int, int]]:
@@ -156,7 +172,7 @@ def _changed_spans(path: str, diff: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _target_blocks(repo: Path, target_id: str, path: str, diff: str, target_files: Collection[str]) -> list[Block]:
+def _target_blocks(repo: Path, target_id: str, path: str, diff: str, changed_files: Collection[str]) -> list[Block]:
     """Every context block of one target in order: enclosing definitions, import blocks, matching test path."""
     if language_for_path(path) is None:
         return []
@@ -185,8 +201,8 @@ def _target_blocks(repo: Path, target_id: str, path: str, diff: str, target_file
         else:
             merged.append([start, end])
     blocks.extend(excerpt("imports", start, end) for start, end in merged)
-    test = next((candidate for candidate in _test_path_candidates(path)
-                 if candidate not in target_files and _confined_file(repo, candidate) is not None), None)
+    test = next((candidate for candidate in conventional_test_paths(path)
+                 if candidate not in changed_files and _confined_file(repo, candidate) is not None), None)
     if test is not None:
         blocks.append(({"target_id": target_id, "context": "matching_test_path"}, test))
     return blocks
@@ -195,25 +211,21 @@ def _target_blocks(repo: Path, target_id: str, path: str, diff: str, target_file
 def supplied_target_context(
     repo: Path,
     targets: Sequence[tuple[str, str, str]],
-    target_files: Collection[str],
+    changed_files: Collection[str],
 ) -> list[Block]:
     """Bounded head-tree context for ``(target_id, file, diff)`` targets, in target order.
 
-    A target whose language has no index gets none. Context another target of the message already
-    holds is not repeated. Each target keeps the longest prefix of its blocks within
-    SUPPLIED_TARGET_CONTEXT_MAX_BYTES, and the message the longest prefix of all of them within
-    SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES; target bytes are never part of either budget.
+    A file in *changed_files*, the review's changed files, is never listed as a matching test. Bounds and
+    deduplication follow docs/runtime.md's supplied-target contract; target bytes are never budgeted.
     """
     def blocks() -> Iterable[Block]:
-        seen: set[tuple[str, str, str]] = set()
+        held: set[tuple[str, str, str]] = set()  # (file, context kind, source range) of kept blocks
         for target_id, path, diff in targets:
-            fresh = []
-            for meta, body in _target_blocks(repo, target_id, path, diff, target_files):
-                key = (path, meta["context"], repr(meta.get("source_range")))
-                if key not in seen:
-                    seen.add(key)
-                    fresh.append((meta, body))
-            yield from budget_prefix(fresh, SUPPLIED_TARGET_CONTEXT_MAX_BYTES)
+            fresh = [(meta, body) for meta, body in _target_blocks(repo, target_id, path, diff, changed_files)
+                     if (path, meta["context"], repr(meta.get("source_range"))) not in held]
+            kept = budget_prefix(fresh, SUPPLIED_TARGET_CONTEXT_MAX_BYTES)
+            held.update((path, meta["context"], repr(meta.get("source_range"))) for meta, _ in kept)
+            yield from kept
 
     try:
         return budget_prefix(blocks(), SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES)

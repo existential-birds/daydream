@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **committed review:** each target supplied in a discovery or follow-up first message is followed by bounded
   context read from the captured head tree with no model or network call: the definition enclosing each hunk and
   the file's import block, as exact captured lines with a path and `source_range` a supporting selector can cite,
-  and the path of an existing conventionally named test file that is not itself a target. It covers the indexed
+  and the path of an existing conventionally named test file the change does not touch. It covers the indexed
   languages (Python, TypeScript, TSX, JavaScript, JSX, Go, Rust); other targets' messages are unchanged. Context is
   bounded per target (`SUPPLIED_TARGET_CONTEXT_MAX_BYTES`, 8 KiB) and per message
   (`SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES`, 32 KiB) and dropped before any target bytes
