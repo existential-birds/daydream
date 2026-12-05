@@ -29,7 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one slot beside local discovery, with its protected calls and deadline, instead of after every local and
   follow-up conversation; a second cross-assignment inherits targets local work leaves undecided. Local and
   cross-assignment work on one backend share one fan-out limiter. Challenge work synthesizes a cross-assignment
-  claim that restates a local one through `source_uids`, so the defect is delivered once. Fan-out 1 and the opt-in
+  claim that restates a local one through `source_uids`, so the defect is delivered once; each challenge sees a
+  bounded page of the pending claims other challenges judge, so it can name a restatement held elsewhere. Fan-out 1 and the opt-in
   System 1 cross-assignment gate keep the 0.42.0 order
   ([#2027](https://github.com/existential-birds/daydream/issues/2027)).
 

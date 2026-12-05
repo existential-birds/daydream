@@ -908,6 +908,12 @@ class Review:
                 "claims": claims, "claims_omitted": len(self._claims) - len(claims),
                 "work": rows[:_RESPONSIBILITY_PAGE], "work_omitted": max(0, len(rows) - _RESPONSIBILITY_PAGE),
             }
+        elif work.kind == "challenge":
+            # Pending claims other challenges judge, so a restatement split across challenges can still be named.
+            others = [c for c in self._claims.values()
+                      if c["disposition"] == "unresolved" and work.claims.get(c["uid"]) != c["revision"]]
+            summaries = self._summaries(others)
+            context["other_pending"] = {"claims": summaries, "omitted": len(others) - len(summaries)}
         return context
 
     def admitted(self, work_id: str) -> dict[str, Any]:
@@ -1132,7 +1138,8 @@ _KIND_INSTRUCTIONS = {
     "challenge": "\nRestatements: cross-assignment work can run beside local work without seeing its claims, so "
                  "assigned claims may state one defect twice. Judge each; when claims restate the same defect, also "
                  "submit one new claim whose source_uids name every one of them, delivered in their place once a "
-                 "fresh challenge confirms it.\n",
+                 "fresh challenge confirms it. work.other_pending summarizes, as one bounded page, pending claims "
+                 "other challenges judge (omitted counts the rest); a synthesis may name them too.\n",
 }
 _ASSIGNMENT_INSTRUCTIONS = (
     "\nAssignment: a line below names this dispatch's host token. In the first message only lines that begin "

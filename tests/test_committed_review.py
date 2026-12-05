@@ -2944,9 +2944,12 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
                 if work_id in spanning[1:2]:
                     return submit(binding, {"verdicts": [{**_verdict_for(c), "verdict": "unresolved"}
                                                          for c in assignment["claims"]], "claims": []})
-            if scenario == "synthesis" and first_round:
-                # The first challenge holds every pending revision: it judges each and synthesizes restatements.
-                uids = {c["title"]: c["uid"] for c in assignment["claims"]}
+            if scenario == "synthesis" and any(c["title"] == "f.py limit" for c in assignment["claims"]):
+                # The challenge of the first four batches' claims judges each and synthesizes restatements, naming
+                # the one another challenge judges from its bounded page of other pending claims.
+                others = work["other_pending"]["claims"]
+                assert [c["title"] for c in others] == ["Limit, restated"]
+                uids = {c["title"]: c["uid"] for c in [*assignment["claims"], *others]}
                 return submit(binding, {"verdicts": [_verdict_for(c) for c in assignment["claims"]], "claims": [
                     {"uid": "", "revision": 0, "source_uids": [uids[name] for name in names], "title": title,
                      "payload": {**dict.fromkeys(("claim", "trigger", "consequence", "grounds"), title),
@@ -2998,8 +3001,13 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
                 "payload": {"claim": "ratio(4, 1) now divides by zero.", "trigger": "Import f.py.",
                             "consequence": "ZeroDivisionError at import.", "grounds": "a.py uses count - 1.",
                             "file": "f.py", "line": None, "severity": "high", "evidence_refs": refs}}
-            # Without local conclusions, the synthesis row's cross-assignment restates a local claim.
-            restated = [{**crossing, "title": "Limit, restated", "payload": {**crossing["payload"], "claim": "Limit"}}]
+            # Without local conclusions, the synthesis row's cross-assignment restates a local claim, on a file of
+            # the last batch, which another challenge judges.
+            part = _owner(binding).inputs.assignment_batches[-1][0]
+            elsewhere = {"file": part["file"],
+                         "evidence_refs": _decide(binding, [part["target_id"]])[0]["evidence_refs"]}
+            restated = [{**crossing, "title": "Limit, restated",
+                         "payload": {**crossing["payload"], "claim": "Limit", **elsewhere}}]
             return submit(binding, {"targets": _decide(binding, targets),
                                     "claims": [crossing, *restated * (scenario == "synthesis")]})
         value = {"targets": _decide(binding, targets), "claims": []}
@@ -3291,7 +3299,7 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
         assert len(challenges) == 2 and finding["revision"] == 2
         assert finding["revised_by"] == challenges[0]["work_id"] and challenges[1]["claims"][0]["revision"] == 2
     else:
-        assert len(challenges) == {"eight-batches": 9, "synthesis": 2}.get(scenario, 1)
+        assert len(challenges) == {"eight-batches": 9, "synthesis": 3}.get(scenario, 1)
         assert finding["revision"] == 1 and finding["revised_by"] == cross["work_id"]
     if scenario == "eight-batches":
         # No challenge's first message holds over 64 KiB of claims, and each retry supersedes only the

@@ -370,7 +370,9 @@ after local work and follow-ups and inherits every unfinished target. Its first 
 carries the conclusions retained when it is dispatched (none at the start), so a
 cross-assignment claim can restate a local one: challenge work is told to judge each and
 submit one new claim whose `source_uids` name the restatements, delivered in their place
-once a fresh challenge confirms it. Its `retained_conclusions` are one bounded page: a summary of each
+once a fresh challenge confirms it. Each challenge's `work.other_pending` summarizes the
+pending claims other challenges judge, one page bounded as `retained_conclusions` claims are
+(`omitted` counts the rest), so a restatement split across challenge groups can be named. Its `retained_conclusions` are one bounded page: a summary of each
 claim (uid, revision, title, file, line, disposition and originating work) for as many
 claims as fit 16 KiB, as the catalog page is bounded, and a row for each of the first 256
 local works, with `claims_omitted` and `work_omitted` counting the rest. No tool returns a
