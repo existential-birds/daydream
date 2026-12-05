@@ -347,6 +347,15 @@ targets. References to them keep `basis: "supplied_diff"`, and Pi's
 native capacity preflight counts them. One broad assignment, the cross-assignment and
 every challenge are supplied no targets and navigate with `review_source`.
 
+Every challenge's first message instead pre-inlines, for its claims in order, the claim
+file's cited diff (at most 6,144 bytes) and the line-numbered enclosing captured source
+within 30 lines of the claim's line (at most 4,096 bytes), each block framed as host lines
+with the dispatch token and the claim's `uid` and `revision`, whether or not System 1 is
+configured. Challenge dispatch and System 1's pre-challenge triage share one builder in
+`daydream/claim_context.py`. A message carries at most
+`PREINLINED_CHALLENGE_MAX_BYTES` (32 KiB) of blocks: once the next block would exceed it, that
+claim and every later one get no block and are read with `review_source`.
+
 The supplied bytes are untrusted repository content in a message of the host's, where a
 lookup result keeps them in a block of their own, so a changed file could otherwise draw
 a header or description line. Each header and description line therefore begins with the
@@ -533,7 +542,7 @@ pending claims with bounded host-extracted diff and enclosing source excerpts:
 - **2-tier arbiter escalation & duplicate clustering**: high-confidence same-file duplicate
   claims are kept in the same challenge context; self-contained local claims route to an
   optional `challenge_fast` tier (`DAYDREAM_SYSTEM1_FAST_ARBITER_*` / `[phases.arbiter_fast]`)
-  with tight call caps and pre-inlined untrusted context, while cross-file, uncertain, or
+  with tight call caps, while cross-file, uncertain, or
   injection-flagged claims escalate to full `[phases.arbiter]`.
 - **Single-round calibrated severity normalization**: when a confirming challenge verdict
   adjusts only `severity` (and optionally `title`) to match the host System 1 calibrated
