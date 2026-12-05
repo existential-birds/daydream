@@ -11,12 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking (0.y.z):** the bound run context is the only carrier of a run's `RunContext`. `run_agent`, the built-in
   phases, `pre_scan`/`repo_scan`, `post_review_to_pr_from_report` and the runner no longer take `run_context`, and
-  `FlowContext` no longer accepts it: `ctx.run_context` is now a read-only property over the binding, which
-  `run_flow`, `run_deep` and `run_agent` establish once with the new `ensure_run_context()`. `resolve_run_context()`
-  takes no argument and `bind_resolved_run_context` is removed. Unbound direct calls each get a default standalone
-  context; bind one with `bind_run_context` to share it. The extension API moves from 11 to 12. To migrate, declare
-  `DAYDREAM_EXT_API = 12`, delete `run_context=` from calls to `run_agent` and built-in phases, and stop assigning
-  `ctx.run_context`; the keyword never changed behaviour, because `run_flow` already bound the same object
+  `FlowContext` no longer accepts it: `ctx.run_context` is now a read-only property over the binding, which `run_flow`
+  and `run_agent` establish with the new `ensure_run_context()`. `resolve_run_context()` takes no argument and
+  `bind_resolved_run_context` is removed. Unbound direct calls each get a default standalone context; bind one with
+  `bind_run_context` to share it. Extensions declare `DAYDREAM_EXT_API = 12` (was 11) and stop passing or assigning
+  `run_context`; the keyword never changed behaviour, because `run_flow` already bound the same object
   ([#2011](https://github.com/existential-birds/daydream/issues/2011), #2012).
 
 ## [0.42.0] - 2026-12-04

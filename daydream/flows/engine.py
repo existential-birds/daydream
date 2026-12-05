@@ -43,8 +43,7 @@ class FlowContext:
     """Run-owned dependencies and shared mutable step state.
 
     Unresolved or partial review profiles use packaged strategy/pipeline defaults.
-    ``run_context`` reads the bound run context, or a standalone default when none
-    is bound. Backend instances share this context's cache; a runner-bound factory
+    Backend instances share this context's cache; a runner-bound factory
     receives config, cache, workspace, audit boundary and optional group effort.
 
     GitHub execution is an explicit capability excluded from repr/serialization;
@@ -74,7 +73,7 @@ class FlowContext:
 
     @property
     def run_context(self) -> RunContext:
-        """The run context bound for this run, exposed for extensions."""
+        """The bound run context, or a standalone default when none is bound; exposed for extensions."""
         return resolve_run_context()
 
     def backend_for(self, phase: str) -> Backend:

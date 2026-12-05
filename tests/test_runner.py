@@ -27,8 +27,7 @@ from daydream.backends import (
 )
 from daydream.dataset import LocalRecordStore
 from daydream.extensions.loader import build_registry
-from daydream.flows.engine import BackendFactory, FlowContext
-from daydream.github_app import GitHubExecutionInput
+from daydream.flows.engine import FlowContext
 from daydream.observability.config import ObservabilityConfig
 from daydream.pr_review import PRInfo
 from daydream.run_artifacts import (
@@ -37,7 +36,6 @@ from daydream.run_artifacts import (
     capture_manifest_run_identity,
 )
 from daydream.run_config import RunConfig
-from daydream.run_context import current_run_context
 from daydream.trajectory import (
     RUN_DOCUMENT_NAME,
     DaydreamRunFlow,
@@ -493,20 +491,6 @@ def silence_runner_ui(silence_console: Callable[..., None]) -> None:
     """Mute runner UI only; phase hero/model bindings stay live for the AWAKEN ordering test."""
     silence_console("daydream.runner")
 
-_DISPATCH_TARGETS = ("_run_loop_deep", "_run_improve")
-
-def _make_recording_dispatch(called: list[str]) -> Any:
-    def _record(name: str) -> Any:
-        async def stub(
-            work: Any, config: Any, _run_artifacts: Any = None, *,
-            github_execution: GitHubExecutionInput, backend_factory: BackendFactory | None,
-        ) -> int:
-            assert current_run_context() is not None
-            called.append(name)
-            return 0
-        return stub
-    return _record
-
 @pytest.mark.usefixtures("fake_gh")
 async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any, archive_dir: Path,
@@ -606,14 +590,13 @@ async def test_run_rejects_head_mismatch_on_real_worktree(
     silence_runner_ui: None,  # noqa: F841
     deep_target: Path, make_config: Callable[..., 'RunConfig'],
 ) -> None:
-    called: list[str] = []
-    _record = _make_recording_dispatch(called)
-    for name in _DISPATCH_TARGETS:
-        monkeypatch.setattr(f"daydream.runner.{name}", _record(name))
+    async def _forbidden(*_args: Any, **_kwargs: Any) -> int:
+        pytest.fail("a head mismatch must stop before flow dispatch")
+
+    for name in ("_run_loop_deep", "_run_improve"):
+        monkeypatch.setattr(f"daydream.runner.{name}", _forbidden)
     config = make_config(deep_target, approved_head_sha="DEADBEEF")
-    exit_code = await runner.run(config)
-    assert exit_code == 1
-    assert called == []
+    assert await runner.run(config) == 1
 
 async def test_owner_preflight_failure_never_reaches_identity_or_backend(
     monkeypatch: pytest.MonkeyPatch,

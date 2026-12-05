@@ -41,7 +41,6 @@ from daydream.flows.engine import BackendFactory, FlowContext, run_flow
 from daydream.github_app import GitHubExecutionInput
 from daydream.phases import PushReceipt
 from daydream.review_budget import review_deadline_scope
-from daydream.run_context import ensure_run_context
 from daydream.test_execution import (
     RecipeConfinementError,
     persist_test_recipe,
@@ -375,184 +374,182 @@ async def run_deep(
         dd.mkdir(parents=True, exist_ok=True)
         DeepArtifact.DIFF_KEY.at(dd).write_text(current_diff_sha, encoding="utf-8")
 
-    # Standalone calls share one run context across planning, the flow and finalization.
-    with ensure_run_context():
-        async with _open_recorder(
-            config=config, target_dir=target_dir, work=work, flow_kind=_flow_kind_for_mode(mode),
-            run_artifacts=run_artifacts,
-            allow_standalone=allow_standalone,
-        ) as recorder:
-            # Composition-root re-entry: resolution already happened in
-            # ``_run_loop_deep`` before this recorder existed; this no-op resolve
-            # records the profile onto the active recorder (R12).
-            _resolve_review_profile(config)
-            console.print()
-            print_info(console, f"Target directory: {target_dir}")
-            print_info(console, f"Branch: {branch}")
-            print_info(console, f"Default backend: {_default_backend_name(config)}")
-            print_info(console, f"GitHub identity: {config.identity}")
-            console.print()
+    async with _open_recorder(
+        config=config, target_dir=target_dir, work=work, flow_kind=_flow_kind_for_mode(mode),
+        run_artifacts=run_artifacts,
+        allow_standalone=allow_standalone,
+    ) as recorder:
+        # Composition-root re-entry: resolution already happened in
+        # ``_run_loop_deep`` before this recorder existed; this no-op resolve
+        # records the profile onto the active recorder (R12).
+        _resolve_review_profile(config)
+        console.print()
+        print_info(console, f"Target directory: {target_dir}")
+        print_info(console, f"Branch: {branch}")
+        print_info(console, f"Default backend: {_default_backend_name(config)}")
+        print_info(console, f"GitHub identity: {config.identity}")
+        console.print()
 
-            changed_files = (list(work.captured_source.files) if work.captured_source is not None
-                             else _diff_changed_files(diff))
-            # One changed-file import graph shared by coupling-aware review batching and diagram eligibility.
-            # The guard also catches unsafe tree-sitter versions that can escape the fail-open builder.
-            import_graph: dict[str, set[str]] = {}
-            import_graph_complete = not changed_files
-            if changed_files:
-                try:
-                    import_graph, import_graph_complete = build_import_graph_with_status(changed_files, target_dir)
-                except Exception:
-                    import_graph = {}
-                    import_graph_complete = False
-            registry = get_registry()
-            bounded_diff, bound_info = bound_deep_diff(diff)
-            if bound_info.truncated:
-                dropped = (
-                    f"; dropped blocks: {', '.join(bound_info.dropped_paths)}"
-                    if bound_info.dropped_paths
-                    else ""
-                )
-                oversize = (
-                    f"; oversized block kept whole: {', '.join(bound_info.oversize_paths)}"
-                    if bound_info.oversize_paths
-                    else ""
-                )
-                print_warning(
-                    console,
-                    f"Deep diff truncated: {bound_info.original_bytes} -> "
-                    f"{bound_info.retained_bytes} bytes "
-                    f"({bound_info.retained_blocks}/{bound_info.total_blocks} blocks retained"
-                    f"{dropped}{oversize})",
-                )
-            ctx = FlowContext(
-                config=config,
-                work=work,
-                registry=registry,
-                review_profile=config.review_profile,
-                private_workspace_owner=None if run_artifacts is None else run_artifacts.owner,
-                artifacts=None if run_artifacts is None else run_artifacts.session,
-                github_execution=github_execution,
-                _backend_factory=backend_factory,
-                data={
-                    "mode": mode,
-                    "review_coverage": None,
-                    "analyzed_pr": captured_pr,
-                    "snapshot_diff": diff,
-                    "diff": bounded_diff,
-                    # Carry reviewed origins for footprint enforcement. Canonical finding paths
-                    # have independent authorization.
-                    "changed_files": set(changed_files),
-                    "diff_path": diff_path,
-                    "diff_truncated": bound_info.truncated,
-                    "diff_truncation": bound_info,
-                    "tier": tier,
-                    "dd": dd,
-                    # Issue #1113: the changed-file import graph, published so the
-                    # diagram step's cross-module rule can read it. ``{}`` simply
-                    # denies that rule; it never fails the run.
-                    "import_graph": import_graph,
-                    "import_graph_complete": import_graph_complete,
-                },
-                allow_standalone_artifacts=allow_standalone,
+        changed_files = (list(work.captured_source.files) if work.captured_source is not None
+                         else _diff_changed_files(diff))
+        # One changed-file import graph shared by coupling-aware review batching and diagram eligibility.
+        # The guard also catches unsafe tree-sitter versions that can escape the fail-open builder.
+        import_graph: dict[str, set[str]] = {}
+        import_graph_complete = not changed_files
+        if changed_files:
+            try:
+                import_graph, import_graph_complete = build_import_graph_with_status(changed_files, target_dir)
+            except Exception:
+                import_graph = {}
+                import_graph_complete = False
+        registry = get_registry()
+        bounded_diff, bound_info = bound_deep_diff(diff)
+        if bound_info.truncated:
+            dropped = (
+                f"; dropped blocks: {', '.join(bound_info.dropped_paths)}"
+                if bound_info.dropped_paths
+                else ""
             )
+            oversize = (
+                f"; oversized block kept whole: {', '.join(bound_info.oversize_paths)}"
+                if bound_info.oversize_paths
+                else ""
+            )
+            print_warning(
+                console,
+                f"Deep diff truncated: {bound_info.original_bytes} -> "
+                f"{bound_info.retained_bytes} bytes "
+                f"({bound_info.retained_blocks}/{bound_info.total_blocks} blocks retained"
+                f"{dropped}{oversize})",
+            )
+        ctx = FlowContext(
+            config=config,
+            work=work,
+            registry=registry,
+            review_profile=config.review_profile,
+            private_workspace_owner=None if run_artifacts is None else run_artifacts.owner,
+            artifacts=None if run_artifacts is None else run_artifacts.session,
+            github_execution=github_execution,
+            _backend_factory=backend_factory,
+            data={
+                "mode": mode,
+                "review_coverage": None,
+                "analyzed_pr": captured_pr,
+                "snapshot_diff": diff,
+                "diff": bounded_diff,
+                # Carry reviewed origins for footprint enforcement. Canonical finding paths
+                # have independent authorization.
+                "changed_files": set(changed_files),
+                "diff_path": diff_path,
+                "diff_truncated": bound_info.truncated,
+                "diff_truncation": bound_info,
+                "tier": tier,
+                "dd": dd,
+                # Issue #1113: the changed-file import graph, published so the
+                # diagram step's cross-module rule can read it. ``{}`` simply
+                # denies that rule; it never fails the run.
+                "import_graph": import_graph,
+                "import_graph_complete": import_graph_complete,
+            },
+            allow_standalone_artifacts=allow_standalone,
+        )
 
-            coverage = None
-            if mode != "diagram":
-                from daydream.deep.review_terminal import plan_committed_review
-                from daydream.prompt_budget import SanctionedInputUnavailable
+        coverage = None
+        if mode != "diagram":
+            from daydream.deep.review_terminal import plan_committed_review
+            from daydream.prompt_budget import SanctionedInputUnavailable
 
-                try:
-                    await plan_committed_review(
-                        ctx, run_id=recorder.session_id,
-                        revision=AnalyzedRevision(captured_head, captured_base, current_diff_sha, pr_base_sha,
-                                                  source_id=source_id,
-                                                  tracked_worktree_edits=tracked_worktree_edits).to_dict(),
-                        index_path=index_path, files=changed_files, started=started,
-                    )
-                except (ValueError, SanctionedInputUnavailable, GitError) as exc:
-                    print_error(console, "Review Plan", str(exc))
-                    return 1
-                coverage = DeepState(ctx.data).review_coverage
-                planned = ctx.data["committed_review"].settings["assignment_policy"]["planned_assignments"]
-                print_info(console, f"Review: {len(changed_files)} changed file(s) in {planned} "
-                                    "discovery assignment(s), then a fresh challenge of every claim.")
-                if mode == "loop":
-                    print_info(console, "Fixing is selected: confirmed findings go to the fix gate.")
-
-            # Resolve and persist one test recipe for all host and prompt consumers.
-            # Without package facts, direct configuration still requires readiness;
-            # an unresolved command never dispatches a test agent.
             try:
-                test_recipe = resolve_test_recipe(
-                    getattr(config, "file_config", None), config, repo_root=work.repo
+                await plan_committed_review(
+                    ctx, run_id=recorder.session_id,
+                    revision=AnalyzedRevision(captured_head, captured_base, current_diff_sha, pr_base_sha,
+                                              source_id=source_id,
+                                              tracked_worktree_edits=tracked_worktree_edits).to_dict(),
+                    index_path=index_path, files=changed_files, started=started,
                 )
-            except (RecipeConfinementError, OSError) as exc:
-                test_recipe = None
-                print_warning(console, f"Could not resolve the test recipe: {exc}")
-            if test_recipe is not None:
-                try:
-                    persist_test_recipe(dd, test_recipe)
-                except OSError as exc:
-                    print_warning(console, f"Could not persist the resolved test recipe: {exc}")
-                ctx.data["test_recipe"] = test_recipe
-
-            # Finalization stays inside the recorder so frozen public/archive evidence agrees.
-            from daydream.deep.review_terminal import finalize_review, refresh_review_report
-            from daydream.review_budget import ReasonCode, StopRecord
-
-            if dirty_snapshot:
-                # Diagram runs carry no coverage record, so the reject is reported
-                # without a phase entry there; the gate itself is mode-independent.
-                if coverage is not None:
-                    finalize_review(ctx, "failed", stop=StopRecord(ReasonCode.DIRTY_SNAPSHOT, "pipeline"))
-                print_error(console, "Findings Artifact", "Commit-bound export requires a clean analyzed checkout")
+            except (ValueError, SanctionedInputUnavailable, GitError) as exc:
+                print_error(console, "Review Plan", str(exc))
                 return 1
-            if no_diff and coverage is not None:
-                return finalize_review(ctx, "completed")
+            coverage = DeepState(ctx.data).review_coverage
+            planned = ctx.data["committed_review"].settings["assignment_policy"]["planned_assignments"]
+            print_info(console, f"Review: {len(changed_files)} changed file(s) in {planned} discovery assignment(s), "
+                                "then a fresh challenge of every claim.")
+            if mode == "loop":
+                print_info(console, "Fixing is selected: confirmed findings go to the fix gate.")
+
+        # Resolve and persist one test recipe for all host and prompt consumers.
+        # Without package facts, direct configuration still requires readiness;
+        # an unresolved command never dispatches a test agent.
+        try:
+            test_recipe = resolve_test_recipe(
+                getattr(config, "file_config", None), config, repo_root=work.repo
+            )
+        except (RecipeConfinementError, OSError) as exc:
+            test_recipe = None
+            print_warning(console, f"Could not resolve the test recipe: {exc}")
+        if test_recipe is not None:
             try:
-                with review_deadline_scope(
-                    ctx.pipeline().review_wall_budget_s, diff=diff,
-                    scale_deadline=config.review_profile is not None
-                    and config.review_profile.source_kind == "default",
-                ):
-                    if mode == "diagram":
-                        exit_code = await run_flow(ctx.registry, "diagram", ctx)
-                    else:
-                        exit_code = await run_flow(ctx.registry, _flow_name_for_mode(mode), ctx)
-            except BaseException as exc:
-                if coverage is not None and not coverage.is_finalized:
-                    try:
-                        if isinstance(exc, Exception):
-                            finalize_review(ctx, "failed", stop=StopRecord.of(exc, "pipeline"))
-                        else:
-                            # A cancelled review seals what it admitted before the cancellation escapes;
-                            # the reviewer holds admissions in memory until then.
-                            finalize_review(ctx, "cancelled")
-                    except Exception as final_exc:
-                        exc.add_note(f"Terminal review finalization failed: {type(final_exc).__name__}")
-                        print_warning(console, f"Terminal review finalization failed: {type(final_exc).__name__}")
-                elif coverage is not None and coverage.is_finalized:
-                    try:
-                        refresh_review_report(ctx)
-                    except Exception as report_exc:
-                        exc.add_note(f'Review report refresh failed: {type(report_exc).__name__}')
-                        print_warning(console, f'Review report unavailable: {type(report_exc).__name__}')
-                raise
+                persist_test_recipe(dd, test_recipe)
+            except OSError as exc:
+                print_warning(console, f"Could not persist the resolved test recipe: {exc}")
+            ctx.data["test_recipe"] = test_recipe
+
+        # Finalization stays inside the recorder so frozen public/archive evidence agrees.
+        from daydream.deep.review_terminal import finalize_review, refresh_review_report
+        from daydream.review_budget import ReasonCode, StopRecord
+
+        if dirty_snapshot:
+            # Diagram runs carry no coverage record, so the reject is reported
+            # without a phase entry there; the gate itself is mode-independent.
+            if coverage is not None:
+                finalize_review(ctx, "failed", stop=StopRecord(ReasonCode.DIRTY_SNAPSHOT, "pipeline"))
+            print_error(console, "Findings Artifact", "Commit-bound export requires a clean analyzed checkout")
+            return 1
+        if no_diff and coverage is not None:
+            return finalize_review(ctx, "completed")
+        try:
+            with review_deadline_scope(
+                ctx.pipeline().review_wall_budget_s, diff=diff,
+                scale_deadline=config.review_profile is not None
+                and config.review_profile.source_kind == "default",
+            ):
+                if mode == "diagram":
+                    exit_code = await run_flow(ctx.registry, "diagram", ctx)
+                else:
+                    exit_code = await run_flow(ctx.registry, _flow_name_for_mode(mode), ctx)
+        except BaseException as exc:
             if coverage is not None and not coverage.is_finalized:
                 try:
-                    final_status = finalize_review(ctx, "completed" if exit_code == 0 else "failed")
-                except (OSError, ValueError) as exc:
-                    print_error(console, "Findings Artifact", f"Terminal review finalization failed: {exc}")
-                    return 1
-                if final_status:
-                    return final_status
-            elif coverage is not None and mode == 'loop':
+                    if isinstance(exc, Exception):
+                        finalize_review(ctx, "failed", stop=StopRecord.of(exc, "pipeline"))
+                    else:
+                        # A cancelled review seals what it admitted before the cancellation escapes;
+                        # the reviewer holds admissions in memory until then.
+                        finalize_review(ctx, "cancelled")
+                except Exception as final_exc:
+                    exc.add_note(f"Terminal review finalization failed: {type(final_exc).__name__}")
+                    print_warning(console, f"Terminal review finalization failed: {type(final_exc).__name__}")
+            elif coverage is not None and coverage.is_finalized:
                 try:
                     refresh_review_report(ctx)
-                except (OSError, ValueError, TypeError, RecursionError) as exc:
-                    ctx.data['review_report_diagnostic'] = f'Review report unavailable: {type(exc).__name__}'
-                    print_warning(console, ctx.data['review_report_diagnostic'])
-            if _cleanup_should_run(ctx, exit_code):
-                await _perform_cleanup(ctx)
-            return exit_code
+                except Exception as report_exc:
+                    exc.add_note(f'Review report refresh failed: {type(report_exc).__name__}')
+                    print_warning(console, f'Review report unavailable: {type(report_exc).__name__}')
+            raise
+        if coverage is not None and not coverage.is_finalized:
+            try:
+                final_status = finalize_review(ctx, "completed" if exit_code == 0 else "failed")
+            except (OSError, ValueError) as exc:
+                print_error(console, "Findings Artifact", f"Terminal review finalization failed: {exc}")
+                return 1
+            if final_status:
+                return final_status
+        elif coverage is not None and mode == 'loop':
+            try:
+                refresh_review_report(ctx)
+            except (OSError, ValueError, TypeError, RecursionError) as exc:
+                ctx.data['review_report_diagnostic'] = f'Review report unavailable: {type(exc).__name__}'
+                print_warning(console, ctx.data['review_report_diagnostic'])
+        if _cleanup_should_run(ctx, exit_code):
+            await _perform_cleanup(ctx)
+        return exit_code

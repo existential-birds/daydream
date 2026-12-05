@@ -235,8 +235,8 @@ Existing session routing/validation methods and standalone analysis paths remain
 available.
 
 The run context is bound for every step, so agents and built-in phases inherit it.
-Use `ctx.run_context.confirm`/`choice` with safe defaults for unattended runs. GitHub helpers receive `ctx.github_execution.auth`
-explicitly; keep that capability outside data, logs, and serializers. Only the
+Use `ctx.run_context.confirm`/`choice` with safe defaults for unattended runs. GitHub
+helpers receive `ctx.github_execution.auth` explicitly; keep that capability outside data, logs, and serializers. Only the
 nonsecret login may appear in ordinary identity metadata.
 
 ## Stable `ctx.data` keys

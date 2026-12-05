@@ -458,10 +458,9 @@ async def test_initial_failed_attempt_that_spends_the_deadline_keeps_its_failure
 ) -> None:
     """An initial failed attempt that spends the wall budget is a deadline stop that keeps its failure."""
     fake = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
-    run_context = RunContext(InteractionPolicy(interactive=False))
     backend = _retryable_failing_backend(advance=fake.advance, advance_s=1_800.0)
     recorder = make_recorder(tmp_path)
-    with anyio.fail_after(5), bind_run_context(run_context):
+    with anyio.fail_after(5):
         async with recorder:
             output, _, reason = await run_agent(
                 backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=BudgetLedger("fix", wall_s=1_800.0),

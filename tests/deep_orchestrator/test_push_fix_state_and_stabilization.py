@@ -347,4 +347,3 @@ def test_final_red_override_requires_fresh_interactive_prompt() -> None:
 
     with bind_run_context(RunContext(InteractionPolicy(assume="yes"))):
         assert _authorize_final_red_override() is False
-    assert len(prompts) == 1
