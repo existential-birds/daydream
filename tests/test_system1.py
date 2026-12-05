@@ -289,7 +289,8 @@ def _scripted_review_agent(
                 decisions = []
                 refs_by_file: dict[str, str] = {}
                 for target_id in decided_targets:
-                    fetched = lookup({"target_id": target_id, "path": None, "historical_context": None, "cursor": None})
+                    fetched = lookup({"target_id": target_id, "path": None, "historical_context": None,
+                                      "symbol": None, "cursor": None})
                     sid = fetched["target"]["source_options"][0]["source_id"]
                     refs_by_file[fetched["target"]["file"]] = sid
                     decisions.append({
@@ -1699,7 +1700,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
                     "uid": c["uid"], "revision": c["revision"], "verdict": "confirmed",
                     "grounds": "Verified against pre-inlined diff.", "evidence_refs": [],
                 })
-                sid = lookup({"target_id": "pkg/service.py", "path": None, "historical_context": None,
+                sid = lookup({"target_id": "pkg/service.py", "path": None, "historical_context": None, "symbol": None,
                               "cursor": None})["target"]["source_options"][0]["source_id"]
                 updates.append({
                     "uid": c["uid"], "revision": c["revision"], "source_uids": [], "title": c["title"],
@@ -1807,7 +1808,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         lookup: Callable[[dict[str, Any]], dict[str, Any]],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         (c,) = claims
-        sid = lookup({"target_id": "pkg/service.py", "path": None, "historical_context": None,
+        sid = lookup({"target_id": "pkg/service.py", "path": None, "historical_context": None, "symbol": None,
                       "cursor": None})["target"]["source_options"][0]["source_id"]
         ref = [{"source_id": sid, "basis": "supplied_diff", "source_range": None}]
         if c["revision"] == 1:

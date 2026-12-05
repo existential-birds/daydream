@@ -171,9 +171,10 @@ def _owner(binding: HostToolBinding) -> Review:
 
 
 def _query(*, target_id: str | None = None, path: str | None = None, historical_context: str | None = None,
-           cursor: str | None = None) -> dict[str, Any]:
+           symbol: str | None = None, cursor: str | None = None) -> dict[str, Any]:
     """review_source arguments: at most one selector, the others null."""
-    return {"target_id": target_id, "path": path, "historical_context": historical_context, "cursor": cursor}
+    return {"target_id": target_id, "path": path, "historical_context": historical_context, "symbol": symbol,
+            "cursor": cursor}
 
 
 def _looked_up(binding: HostToolBinding) -> list[dict[str, Any]]:
@@ -2218,11 +2219,14 @@ async def test_lookup_is_read_only_and_cursor_bound(tmp_path: Path) -> None:
     of a correctable rejection, and unavailable selections reported as errors instead of
     typed data. Captured author text is served the same way: its exact bytes across a page
     boundary inside a character, under the size and digest the assignment names instead.
+    A symbol lookup serves the captured tree's definitions with their bounded block, then
+    every whole-word reference, paged by the same cursor.
     """
     repo = tmp_path / "subject"
-    seed_feature_branch(repo, base={"api.py": "VALUE = 1\n", "uni.py": "TEXT = ''\n", "helper.py": "H = 1\n"},
-                        feature={"api.py": "VALUE = 0\n", "uni.py": "TEXT = '\u00e9\u00e9\u00e9'\n",
-                                 "helper.py": "H = 1\n"})
+    helper = "from api import VALUE\n" + "".join(f"H{i} = VALUE  # {'x' * 300}\n" for i in range(150))
+    api = "VALUE = 0\n\n\nclass Store:\n    def get(self) -> int:\n        return VALUE\n\n\nSTORE = Store()\n"
+    seed_feature_branch(repo, base={"api.py": "VALUE = 1\n", "uni.py": "TEXT = ''\n", "helper.py": helper},
+                        feature={"api.py": api, "uni.py": "TEXT = '\u00e9\u00e9\u00e9'\n", "helper.py": helper})
     # The first page ends inside an "é"; later pages of control characters, which a result's JSON escapes to six
     # bytes each, still fit the host's result bound. An empty field is not offered.
     description = ("PR #1761 " + "\u00e9" * 20_000 + "\x01" * 40_000).encode()
@@ -2248,7 +2252,7 @@ async def test_lookup_is_read_only_and_cursor_bound(tmp_path: Path) -> None:
         inside = body.index("\u00e9".encode()) + 1
         # Forged cursors (built from the private format) model a model editing opaque cursors.
         uni_query = _query(target_id="uni.py")
-        del uni_query["cursor"]
+        del uni_query["cursor"], uni_query["symbol"]
         for selector, cursor, message in [
             ({}, Review._cursor({**uni_query, "target_id": None, "path": "api.py"}, 0), "same query"),
             ({"target_id": "uni.py"}, Review._cursor(page["query"], 0), "same query"),
@@ -2258,10 +2262,33 @@ async def test_lookup_is_read_only_and_cursor_bound(tmp_path: Path) -> None:
         ]:
             with pytest.raises(HostToolRejected, match=message):
                 _charged(binding, "review_source", _query(**selector, cursor=cursor))
-        for selector in ({"target_id": "api.py", "path": "api.py"}, {"path": "api.py", "historical_context": "body"}):
+        for selector in ({"target_id": "api.py", "path": "api.py"}, {"path": "api.py", "historical_context": "body"},
+                         {"path": "api.py", "symbol": "VALUE"}):
             with pytest.raises(HostToolRejected, match="at most one of"):
                 _charged(binding, "review_source", _query(**selector))
-        assert binding.authority_open and binding.fatal_error is None and binding.calls == 18
+        store = _charged(binding, "review_source", _query(symbol="Store"))
+        assert store["status"] == "complete" and [(e["kind"], e["path"], e["line"]) for e in store["entries"]] == [
+            ("definition", "api.py", 4), ("reference", "api.py", 9)]
+        assert store["entries"][0]["block"] == "\n".join(api.splitlines()[3:6])
+        entries: list[dict[str, Any]] = []
+        symbol_cursor: str | None = None
+        pages = 0
+        while True:
+            page = _charged(binding, "review_source", _query(symbol="VALUE", cursor=symbol_cursor))
+            pages += 1
+            assert page["offset"] == len(entries) and page["total_references"] == 152
+            entries += page["entries"]
+            if (symbol_cursor := page["next_cursor"]) is None:
+                break
+        assert page["offset"] > 0 and entries[0] == {"kind": "definition", "path": "api.py", "line": 1,
+                                                    "end_line": 1, "block_truncated": False, "block": "VALUE = 0"}
+        assert [(e["path"], e["line"]) for e in entries[1:3]] == [("api.py", 6), ("helper.py", 1)]
+        assert len(entries) == 153 and entries[-1]["line"] == 151 and len(entries[-1]["text"]) == 240
+        absent = _charged(binding, "review_source", _query(symbol="Absent"))
+        assert (absent["status"], absent["entries"], absent["next_cursor"]) == ("complete", [], None)
+        with pytest.raises(HostToolRejected, match="one identifier"):
+            _charged(binding, "review_source", _query(symbol="api.VALUE"))
+        assert binding.authority_open and binding.fatal_error is None and binding.calls == 22 + pages
         catalog = _charged(binding, "review_source", _query())
         assert catalog["decided_targets"] == 0 and all(entry["decided"] is None for entry in catalog["entries"])
         # Author text that no longer matches the digest its assignment names is never served.

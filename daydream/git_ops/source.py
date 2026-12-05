@@ -96,3 +96,25 @@ def frozen_source(repo: Path, revision: str, path: str) -> tuple[str, bytes]:
     if len(body) > 8 * 1024 * 1024:
         raise FrozenSourceRejected('captured revision file exceeds the bounded retrieval limit')
     return oid.decode(), body
+
+
+def word_matches(repo: Path, revision: str, word: str, *,
+                 per_file: int = 200) -> list[tuple[str, int, str]]:
+    """Whole-word fixed-string lines of one full commit's tracked text files, as (path, line, text)."""
+    if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', revision):
+        raise GitError('invalid frozen source revision')
+    result = process._run_git(
+        repo, ['grep', '-n', '-z', '-I', '-w', '-F', '--no-color', '--full-name', f'--max-count={per_file}',
+               '-e', word, revision, '--'],
+        capture_bytes=True, timeout=30, max_output_bytes=16 * 1024 * 1024)
+    if result.returncode not in {0, 1}:  # Git exits 1 when nothing matches.
+        raise GitError('frozen source search unavailable')
+    prefix = f'{revision}:'
+    matches: list[tuple[str, int, str]] = []
+    for record in result.stdout.split(b'\n'):
+        fields = record.split(b'\0', 2)
+        if len(fields) != 3:
+            continue
+        path = os.fsdecode(fields[0]).removeprefix(prefix)
+        matches.append((path, int(fields[1]), fields[2].decode('utf-8', 'replace')))
+    return matches

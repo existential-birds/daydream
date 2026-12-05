@@ -54,6 +54,8 @@ LOOKUP_SCHEMA = strict_object({
     "target_id": _NULLABLE_SELECTOR, "path": _NULLABLE_SELECTOR,
     # Captured author text, which assignments name by size and digest and never carry.
     "historical_context": {"anyOf": [{"type": "string", "enum": ["title", "body", "context"]}, {"type": "null"}]},
+    # One identifier to look up by whole-word text search of the captured new-side tree.
+    "symbol": {"type": ["string", "null"], "maxLength": 128},
     "cursor": {"type": ["string", "null"], "maxLength": 256},
 })
 

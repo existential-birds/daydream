@@ -27,7 +27,7 @@ from uuid import uuid4
 from daydream.git_ops import immutable, process, queries, snapshot
 from daydream.git_ops.immutable import _fingerprint
 from daydream.git_ops.models import GitError, PathAbsentError, SnapshotPreparationError
-from daydream.git_ops.source import FrozenSourceRejected, _validate_commit
+from daydream.git_ops.source import FrozenSourceRejected, _validate_commit, word_matches
 
 _ATTEMPTS = 3
 _RERUN = "source changed during capture; stop concurrent writers and rerun the review"
@@ -507,6 +507,13 @@ class CapturedSource:
             if native is None or (native.mode, native.oid) != (mode, oid):
                 raise immutable._StorageConflict("captured native source integrity failed")
         return oid, body
+
+    def word_matches(self, word: str) -> list[tuple[str, int, str]]:
+        """Whole-word text search confined to the accepted new-side tree."""
+        self._check_storage()
+        self._check_metadata()
+        with immutable.inert_git_context(self.root):
+            return word_matches(self.root, self._after_revision, word)
 
     def _ignored_by_accepted_rules(self, paths: set[str]) -> set[str]:
         """Reviewer checks may leave ignored output, but they cannot author the rules that excuse it.

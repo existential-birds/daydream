@@ -122,7 +122,8 @@ class StubBackend:
             pages: list[str] = []
             cursor: str | None = None
             while not pages or cursor is not None:
-                page = lookup({"target_id": None, "path": None, "historical_context": field, "cursor": cursor})
+                page = lookup({"target_id": None, "path": None, "historical_context": field, "symbol": None,
+                                "cursor": cursor})
                 pages.append(page["content"])
                 cursor = page["next_cursor"]
             fetched[field] = "".join(pages)
@@ -133,7 +134,8 @@ class StubBackend:
                  "verdict": verdicts.get(claim["title"], self.review_verdict),
                  "grounds": "Captured source was searched for counterevidence.", "evidence_refs": []}
                 for claim in assignment["claims"]]}
-        targets = [lookup({"target_id": target, "path": None, "historical_context": None, "cursor": None})["target"]
+        targets = [lookup({"target_id": target, "path": None, "historical_context": None, "symbol": None,
+                           "cursor": None})["target"]
                    for target in assignment["work"]["targets"]["ids"]]
         decided = targets[:len(targets) - self.review_undecided] if self.review_undecided else targets
         wanted = self.review_claims
