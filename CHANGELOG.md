@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **committed review:** an undecomposed review (four batches or fewer) hands its one discovery assignment every
+- **committed review:** an undecomposed review (four batches or fewer, or more under a
+  profile too small to split them) hands its one discovery assignment every
   target in its first message, framed as split work already receives them, so the reviewer no longer spends a
   `review_source` call per target. If that message cannot fit the native model (`native_capacity` before any
   admission), the assignment is dispatched once more without supplied targets

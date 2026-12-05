@@ -2227,8 +2227,8 @@ class _Schedule:
             "profile": profile,
         }
         strategy = "challenge" if kind == "challenge" else "discovery"
-        # Local work holds at most one allowance of batches, so its targets fit its first message and its
-        # share of starts goes to investigation.
+        # Local work's targets travel in its first message, so its starts go to investigation; a native model
+        # that cannot fit them stops on native_capacity before work and is re-dispatched or split.
         supplied = supply and kind in {"discovery", "follow_up"}
         # Codex and Claude pass system instructions as one command-line argument, which the platform bounds,
         # so they hold only policy that no change can grow. Captured bytes cannot know the token of host lines,
