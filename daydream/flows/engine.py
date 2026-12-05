@@ -20,7 +20,7 @@ from daydream.extensions.api import (
 )
 from daydream.github_app import GitHubExecutionInput
 from daydream.observability.spans import step_scope
-from daydream.run_context import ensure_run_context, resolve_run_context
+from daydream.run_context import bind_run_context, resolve_run_context
 
 if TYPE_CHECKING:
     from daydream.artifact_visibility import ArtifactSession, PrivateWorkspaceOwner
@@ -171,7 +171,7 @@ async def run_flow(registry: Registry, flow_name: str, ctx: FlowContext) -> int:
     Unknown entries name the flow and phase in UnresolvedExtensionError. BreakLoop
     outside a group is ignored; one run context stays bound across steps.
     """
-    with ensure_run_context():
+    with bind_run_context(resolve_run_context()):
         entries = registry.flow(flow_name)
         steps = _resolve_steps(registry, flow_name, entries)
         for entry in entries:

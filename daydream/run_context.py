@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import RLock
@@ -178,11 +178,6 @@ def bind_run_context(context: RunContext) -> Iterator[RunContext]:
         yield context
     finally:
         _current_context.reset(token)
-
-
-def ensure_run_context() -> AbstractContextManager[RunContext]:
-    """Keep the bound context bound, or bind one fresh standalone context, for a ``with`` scope."""
-    return bind_run_context(resolve_run_context())
 
 
 def active_backends() -> tuple[Backend, ...]:

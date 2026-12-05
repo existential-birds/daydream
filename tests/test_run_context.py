@@ -12,8 +12,6 @@ from daydream.run_context import (
     InteractionPolicy,
     RunContext,
     active_backends,
-    bind_run_context,
-    ensure_run_context,
     resolve_run_context,
 )
 from tests.harness.backend import ScriptedBackend
@@ -26,18 +24,14 @@ class _EqualBackend(ScriptedBackend):
         return True
 
 
-def test_standalone_scope_binds_one_context_and_registration_is_identity_aware(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_backend_registration_is_identity_aware_and_reference_counted(monkeypatch: pytest.MonkeyPatch) -> None:
     backend = _EqualBackend()
     sibling = _EqualBackend()
-    # An unbound scope binds one fresh standalone context throughout; a bound one is reused.
-    with ensure_run_context() as first:
-        assert resolve_run_context() is first and first.policy == InteractionPolicy()
+    first = resolve_run_context()
     second = resolve_run_context()
-    assert second is not first and second.policy == InteractionPolicy()
-    with bind_run_context(second), ensure_run_context() as reused:
-        assert reused is second
+    assert first is not second
+    assert first.policy == InteractionPolicy()
+    assert second.policy == InteractionPolicy()
     with first.backend_registration(backend):
         with first.backend_registration(backend):
             with second.backend_registration(backend):

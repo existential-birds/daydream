@@ -58,7 +58,6 @@ from daydream.review_budget import (
 )
 from daydream.run_context import (
     current_run_context,
-    ensure_run_context,
     resolve_gate as resolve_gate,
     resolve_run_context,
 )
@@ -329,9 +328,7 @@ async def run_agent(
     if sanctioned_inputs is not None:
         prompt = sanctioned_inputs.render_prompt(prompt)
     backend_name = type(backend).__name__.removesuffix("Backend").lower()
-    with ensure_run_context() as context, agent_scope(
-        phase.value, backend=backend_name, model=backend.model
-    ) as observed:
+    with agent_scope(phase.value, backend=backend_name, model=backend.model) as observed:
         observed.content("traceloop.entity.input", {"prompt": prompt, "output_schema": output_schema})
         try:
             result = await _run_agent(
@@ -352,7 +349,7 @@ async def run_agent(
                 observed.attrs(budget.stopped.attributes())
                 _retain_stop(phase, budget.stopped)
         if output_schema is not None and not committed and not isinstance(result[0], str):
-            present_result(context.policy, result[0])
+            present_result(resolve_run_context().policy, result[0])
         observed.output(result[0])
         observed.finish(1 if result[2] else 0, reason=result[2].code if result[2] else None)
         return result
