@@ -183,7 +183,7 @@ async def phase_fix_parallel(
                 await _record_budget_stop(fkey, budget_reason, len(grp), budget)
                 return
             turn_stop = await fixing.phase_fix(
-                backend, group_work, item, item_num, total,
+                backend, group_work, [item], [item_num], total,
                 edit_scope=edit_scope,
                 read_scope=footprint.run_allowed_paths,
                 console_lock=_console_lock,
@@ -257,7 +257,7 @@ async def phase_fix_parallel(
                                         await _record_budget_stop(fkey, pre_batch_reason, len(grp), budget)
                                         return
                                     try:
-                                        await fixing.phase_fix_batched(
+                                        await fixing.phase_fix(
                                             backend, group_work, grp_items, grp_nums, total,
                                             edit_scope=edit_scope,
                                             read_scope=footprint.run_allowed_paths,

@@ -764,8 +764,7 @@ async def finalize_retained_tree_after_test(
         ran_test = False
         if not matching_test and pass_number == 1:
             try:
-                evidence, _, _ = await phase_test_once(
-                    ctx.backend_for("test"),
+                evidence, _ = await phase_test_once(
                     ctx.work,
                     config=ctx.config,
                     session_id=state.session_id,
@@ -1031,7 +1030,6 @@ async def _step_commit(ctx: FlowContext) -> Stop | None:
     started_at = now_iso()
     try:
         receipt = await phase_commit_push(
-            ctx.backend_for("fix"),
             ctx.work,
             config=ctx.config,
             items=[
@@ -1086,18 +1084,9 @@ async def _perform_cleanup(ctx: FlowContext) -> None:
     config = ctx.config
     target_dir = ctx.work.repo
 
-    if config.cleanup is True:
-        enabled = True
-    elif config.cleanup is False:
-        enabled = False
-    else:
-        enabled = resolve_run_context().confirm(
-            safe_default=False,
-            question="Cleanup review output after completion? [y/N]",
-            default="n",
-            console=console,
-        )
-
+    enabled = config.cleanup if config.cleanup is not None else resolve_run_context().confirm(
+        safe_default=False, question="Cleanup review output after completion? [y/N]", default="n", console=console,
+    )
     if not enabled:
         return
     review_output_path = review_output_path_for(

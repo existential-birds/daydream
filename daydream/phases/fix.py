@@ -3,7 +3,7 @@
 import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, TypedDict, Unpack
+from typing import Any
 
 import anyio
 from rich.text import Text
@@ -357,17 +357,6 @@ def _console_progress_callback(console_lock: anyio.Lock | None) -> Callable[[Tex
     return _cb
 
 
-class FixOptions(TypedDict, total=False):
-    """Shared authority, grounding, and budget controls for every fix invocation."""
-
-    edit_scope: frozenset[str] | None
-    read_scope: frozenset[str] | None
-    console_lock: anyio.Lock | None
-    exploration_dir: Path | None
-    test_map: dict[str, str] | None
-    deadline: float | None
-
-
 def _finding_prompt(repo: Path, item: dict[str, Any], *, number: int | None = None) -> str:
     """Render shared finding fields using the single- or grouped-prompt layout."""
     description = item["description"]
@@ -386,7 +375,7 @@ def _finding_prompt(repo: Path, item: dict[str, Any], *, number: int | None = No
     return f"\n{number}. {description}\n   File: {file_ref}\n{line_text}{evidence_line}{related_line}"
 
 
-async def _fix_findings(
+async def phase_fix(
     backend: Backend,
     work: WorkContext,
     items: list[dict[str, Any]],
@@ -400,6 +389,7 @@ async def _fix_findings(
     test_map: dict[str, str] | None = None,
     deadline: float | None = None,
 ) -> StopRecord | None:
+    """Fix one finding or a footprint group in one turn whose wall allowance scales with its size."""
     if edit_scope is None or read_scope is None:
         raise TypeError("Fix phases require explicit edit_scope and read_scope")
     file_ref = _preflight_finding_file_refs(work.repo, items)
@@ -449,19 +439,3 @@ async def _fix_findings(
             # Only post-fix verification can report the terminal outcome.
             ui.print_fix_complete(agent.console, number, total, outcome=None)
     return stop
-
-
-async def phase_fix(
-    backend: Backend, work: WorkContext, item: dict[str, Any], item_num: int, total: int,
-    **options: Unpack[FixOptions],
-) -> StopRecord | None:
-    """Fix one authorized finding and return the turn's stop, if any."""
-    return await _fix_findings(backend, work, [item], [item_num], total, **options)
-
-
-async def phase_fix_batched(
-    backend: Backend, work: WorkContext, items: list[dict[str, Any]], item_nums: list[int], total: int,
-    **options: Unpack[FixOptions],
-) -> None:
-    """Fix a footprint group in one turn whose wall allowance scales with the group size."""
-    await _fix_findings(backend, work, items, item_nums, total, **options)

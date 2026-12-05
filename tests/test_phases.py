@@ -177,7 +177,7 @@ async def test_phase_entry_points_require_explicit_authority_contracts(
                                          capture_tree_key=lambda: "unchanged")
     item = {"file": "app.py", "description": "repair"}
     with pytest.raises(TypeError, match="require explicit edit_scope and read_scope"):
-        await phases.phase_fix_batched(backend, work, [item], [1], 1, read_scope=frozenset({"app.py"}))
+        await phases.phase_fix(backend, work, [item], [1], 1, read_scope=frozenset({"app.py"}))
     items = [{"item_uid": "item:app", "file": "app.py"}]
     with pytest.raises(TypeError, match="requires footprint and round_snapshot"):
         await phases.phase_fix_parallel(backend, work, items,
@@ -336,7 +336,7 @@ async def test_push_rejects_remote_url_changed_by_real_hook(tmp_path: Path, make
     (repo / "app.py").write_text("x = 1\n")
 
     with pytest.raises(PushAttemptError) as exc_info:
-        await _do_commit(ScriptedBackend(), make_work(repo), push=True, interactive=False,
+        await _do_commit(make_work(repo), push=True, interactive=False,
             **_retained_commit_tree(repo, {"app.py"}),
             config=_hook_run_config(),
         )
@@ -357,7 +357,7 @@ async def test_push_verification_failure_surfaces_even_when_push_succeeds(
     work = make_work(work_repo)
     with pytest.raises(git_ops.GitError):
         await _do_commit(
-            ScriptedBackend(), work, push=True, interactive=False, items=[{"file": "fix.py", "description": "fix bug"}],
+            work, push=True, interactive=False, items=[{"file": "fix.py", "description": "fix bug"}],
             **_retained_commit_tree(work.repo, {"fix.py"}),
          config=_hook_run_config(),)
 
@@ -375,7 +375,7 @@ async def test_do_commit_requires_retained_tree_authority(
     before = git(git_repo, "status", "--porcelain")
     head = git_ops.head_sha(git_repo)
     with pytest.raises(TypeError, match="retained_paths, retained_states, and initial_index are required"):
-        await _do_commit(ScriptedBackend(), make_work(git_repo), push=False, config=_hook_run_config(),)
+        await _do_commit(make_work(git_repo), push=False, config=_hook_run_config(),)
     assert git(git_repo, "status", "--porcelain") == before
     assert git_ops.head_sha(git_repo) == head
     assert git(git_repo, "diff", "--cached") == ""
@@ -430,7 +430,7 @@ async def test_hook_aware_push_red_suite_blocks_push(
     _record_host_runs(monkeypatch)
 
     with pytest.raises(RuntimeError, match="Pre-push validation"):
-        await _do_commit(ScriptedBackend(), make_work(repo), push=True, interactive=False,
+        await _do_commit(make_work(repo), push=True, interactive=False,
             items=[{"file": "fix.py", "description": "fix bug"}], **_retained_commit_tree(repo, {"fix.py"}),
             config=_hook_run_config("false"),
         )
@@ -689,7 +689,8 @@ async def test_bound_phase_fix_transports_only_named_private_inputs(
         affected.parent.mkdir(parents=True)
         affected.write_text("src/app.py -> tests/test_app.py", encoding="utf-8")
 
-        await phases.phase_fix(backend, work, {"id": 1, "description": "repair", "file": "src/app.py", "line": 1}, 1, 1,
+        await phases.phase_fix(
+            backend, work, [{"id": 1, "description": "repair", "file": "src/app.py", "line": 1}], [1], 1,
             exploration_dir=affected.parent,
             edit_scope=frozenset({"src/app.py"}), read_scope=frozenset({"src/app.py"}),
         )
@@ -704,7 +705,7 @@ async def test_bound_phase_fix_transports_only_named_private_inputs(
         # An exploration dir without its index must not reach the fix prompt; a finding without a line names none.
         affected.unlink()
         lineless = {"id": 1, "description": "repair", "file": "src/app.py", "line": None}
-        await phases.phase_fix(backend, work, lineless, 1, 1,
+        await phases.phase_fix(backend, work, [lineless], [1], 1,
             exploration_dir=affected.parent,
             edit_scope=frozenset({"src/app.py"}), read_scope=frozenset({"src/app.py"}),
         )
@@ -729,7 +730,7 @@ async def test_fix_entrypoints_reject_invalid_finding_file_refs(
     footprint = AuthorizedFixFootprint.build(git_repo, set(), valid)
     snapshot = _round_snapshot(git_repo, footprint.run_allowed_paths)
     work = make_work(git_repo)
-    cases = [("phase_fix", "traversal"), ("phase_fix_batched", "traversal"),
+    cases = [("phase_fix", "traversal"),
              *[("phase_fix_parallel", kind) for kind in ("traversal", "absolute", "symlink", "missing")]]
     for entry_point, bad_ref in cases:
         # Prepare valid authority first; the invalid finding must reach phase preflight.
@@ -739,11 +740,7 @@ async def test_fix_entrypoints_reject_invalid_finding_file_refs(
         items = [valid[0], bad]
         call: Any
         if entry_point == "phase_fix":
-            call = phases.phase_fix(backend, work, bad, 1, 1,
-                edit_scope=footprint.run_allowed_paths, read_scope=footprint.run_allowed_paths,
-            )
-        elif entry_point == "phase_fix_batched":
-            call = phases.phase_fix_batched(backend, work, items, [1, 2], 2,
+            call = phases.phase_fix(backend, work, items, [1, 2], 2,
                 edit_scope=footprint.run_allowed_paths, read_scope=footprint.run_allowed_paths,
             )
         else:
@@ -838,7 +835,7 @@ async def test_declined_commit_requires_green_configured_validation(
     recipe = resolve_test_recipe(red_config, red_config, repo_root=red_repo)
     identity = _execution_identity(red_repo, recipe=recipe, argv=("false",), outcome="failed")
     with pytest.raises(RuntimeError, match="validation"):
-        await phase_commit_push(ScriptedBackend(), make_work(red_repo), config=red_config, recipe=recipe,
+        await phase_commit_push(make_work(red_repo), config=red_config, recipe=recipe,
             evidence=TestAttemptEvidence(session_id="s", kind="host", command=("false",), passed=False,
                 input_tree_key=identity.output_tree_key, output_tree_key=identity.output_tree_key, identity=identity,
             ), retained_tree_key=identity.output_tree_key,
@@ -853,7 +850,7 @@ async def test_declined_commit_requires_green_configured_validation(
     work = make_work(repo)
     config = make_config(tmp_path, test_command=None)
     with pytest.raises(RuntimeError, match="--test-command"):
-        await phase_commit_push(ScriptedBackend(), work, config=config)
+        await phase_commit_push(work, config=config)
 
 
 # phase_test_and_heal — option 1 setup-investigator wiring
@@ -1330,7 +1327,7 @@ async def test_strict_commit_real_hook_distinguishes_runtime_artifacts_from_user
 
     async def commit_retained() -> phases.CommitPushResult:
         return await publish._do_commit(
-            ScriptedBackend(), make_work(repo), retained_paths=frozenset({"app.py"}), retained_states=retained_states,
+            make_work(repo), retained_paths=frozenset({"app.py"}), retained_states=retained_states,
             initial_index=initial_index,
          config=_hook_run_config(),)
 
@@ -1385,7 +1382,7 @@ async def test_matching_evidence_cannot_bypass_failed_commit_verification(
     hook.chmod(0o755)
     with pytest.raises(GitError, match="post-commit validation failed; push blocked"):
         await _do_commit(
-            ScriptedBackend(), make_work(repo), push=True, interactive=False,
+            make_work(repo), push=True, interactive=False,
             items=[{"file": "fix.py", "description": "fix bug"}], config=config, recipe=recipe,
             evidence=_reuse_offer(identity), retained_tree_key=identity.output_tree_key,
             **_retained_commit_tree(repo, {"fix.py"}),
@@ -1420,7 +1417,7 @@ async def test_reuse_decision_or_named_mismatch_is_reported_and_persisted(
     recipe = resolve_test_recipe(config, config, repo_root=repo)
     identity = _execution_identity(repo, recipe=recipe, argv=("true",))
 
-    result = await phase_commit_push(ScriptedBackend(), make_work(repo), config=config, recipe=recipe,
+    result = await phase_commit_push(make_work(repo), config=config, recipe=recipe,
         evidence=_reuse_offer(identity), retained_tree_key=identity.output_tree_key,
     )
 
@@ -1437,7 +1434,7 @@ async def test_reuse_decision_or_named_mismatch_is_reported_and_persisted(
 
     # A stale identity reruns the suite and names the mismatched component.
     reported.clear()
-    await phase_commit_push(ScriptedBackend(), make_work(repo), config=config, recipe=recipe,
+    await phase_commit_push(make_work(repo), config=config, recipe=recipe,
         evidence=TestAttemptEvidence(session_id="s", kind="host", command=("true",), passed=True,
             input_tree_key="stale", output_tree_key="stale",
             identity=_execution_identity(repo, recipe=recipe, argv=("true",), output_tree_key="stale"),

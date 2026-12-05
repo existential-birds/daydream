@@ -278,14 +278,13 @@ async def test_stabilization_stops_after_two_passes_without_third_or_heal(
         test_calls += 1
         output_key = "unstable-output" if failure_mode == "unstable_test" else snapshot.tree_key
         return (
-            _host_test_evidence(state, passed=True, input_tree_key=snapshot.tree_key, output_tree_key=output_key), None,
+            _host_test_evidence(state, passed=True, input_tree_key=snapshot.tree_key, output_tree_key=output_key),
             "test output",
         )
 
     monkeypatch.setattr("daydream.deep.fix_state._strict_scope_and_scrub", _guard)
     monkeypatch.setattr("daydream.deep.fix_state.capture_retained_tree", lambda *_a, **_k: snapshot)
     monkeypatch.setattr("daydream.deep.fix_steps.phase_test_once", _one_test)
-    monkeypatch.setattr(ctx, "backend_for", lambda _phase: object())
 
     result = await finalize_retained_tree_after_test(ctx, TestAndHealResult(False, 1, True, True, (stale,)),)
 

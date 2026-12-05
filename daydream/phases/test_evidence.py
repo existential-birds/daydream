@@ -6,10 +6,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from daydream import agent, config as phase_config, git_ops, ui
-from daydream.backends import (
-    Backend,
-    ContinuationToken,
-)
 from daydream.config_file import DaydreamFileConfig
 from daydream.deep.evidence_reuse import (
     ReuseTarget,
@@ -262,18 +258,15 @@ class TestAndHealResult:
     diagnostic: TestCommandDiagnostic | None = None
 
 async def phase_test_once(
-    backend: Backend,
     work: WorkContext,
     *,
     config: Any,
     session_id: str,
     capture_tree_key: Callable[[], str],
-    continuation: ContinuationToken | None = None,
     command_override: list[str] | None = None,
     recipe: TestRecipe | None = None,
-) -> tuple[TestAttemptEvidence, ContinuationToken | None, str]:
+) -> tuple[TestAttemptEvidence, str]:
     """Execute canonical or explicitly admitted argv; configuration stops never dispatch."""
-    del backend, continuation
     fact = (
         validate_test_command_fact(ResolvedFact(tuple(command_override), "admitted"))
         if command_override is not None else test_command_fact(config, recipe)
@@ -288,7 +281,6 @@ async def phase_test_once(
                 input_tree_key=input_tree_key, output_tree_key=input_tree_key,
                 command_source=fact.diagnostic.source, diagnostic=fact.diagnostic,
             ),
-            None,
             fact.diagnostic.message,
         )
     assert isinstance(fact.value, tuple)
@@ -304,7 +296,6 @@ async def phase_test_once(
                 input_tree_key=input_tree_key, output_tree_key=capture_tree_key(),
                 command_source=fact.source, diagnostic=diagnostic,
             ),
-            None,
             diagnostic.message,
         )
     else:
@@ -326,6 +317,5 @@ async def phase_test_once(
             input_tree_key=input_tree_key, output_tree_key=output_tree_key,
             identity=identity, command_source=fact.source,
         ),
-        None,
         output,
     )

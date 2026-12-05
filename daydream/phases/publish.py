@@ -8,9 +8,6 @@ from typing import Any
 import daydream
 from daydream import agent, git_ops, ui
 from daydream.archive.git_safe import normalize_remote_url
-from daydream.backends import (
-    Backend,
-)
 from daydream.deep.artifacts import (
     DeepArtifact,
     deep_dir,
@@ -301,7 +298,6 @@ def _validate_reuse_offer(
 
 
 async def _do_commit(
-    backend: Backend,
     work: WorkContext,
     *,
     push: bool = False,
@@ -326,7 +322,6 @@ async def _do_commit(
     unchanged and the remote reports that exact commit. Failed pushes carry
     their attempted receipt in PushAttemptError for the caller's audit.
     """
-    del backend  # host-native commit: no agent turn (issue #726)
     _validate_reuse_offer(evidence, retained_tree_key)
 
     if interactive:
@@ -469,7 +464,6 @@ async def _do_commit(
 
 
 async def phase_commit_push(
-    backend: Backend,
     work: WorkContext,
     *,
     config: Any = None,
@@ -493,7 +487,7 @@ async def phase_commit_push(
     agent.console.print()
     ui.print_info(agent.console, "Committing and pushing changes...")
     result = await _do_commit(
-        backend, work, push=True, interactive=True,
+        work, push=True, interactive=True,
         config=config,
         items=items,
         retained_paths=retained_paths,

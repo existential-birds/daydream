@@ -539,8 +539,8 @@ async def phase_test_and_heal(
     if readiness.diagnostic is not None:
         # Configuration is not a failed suite. Return before any repair budget,
         # checkpoint, retry menu, or failure-summary agent can be reached.
-        evidence, _, output = await phase_test_once(
-            backend, work, config=config, session_id=session_id,
+        evidence, output = await phase_test_once(
+            work, config=config, session_id=session_id,
             capture_tree_key=capture_tree_key, recipe=recipe,
         )
         ui.print_error(agent.console, "Test configuration: no execution", output)
@@ -808,8 +808,7 @@ async def phase_test_and_heal(
             output, host_failure_output = host_failure_output, None
             test_passed = False
         else:
-            evidence, _, output = await phase_test_once(
-                backend,
+            evidence, output = await phase_test_once(
                 work,
                 config=config,
                 session_id=session_id,
@@ -921,8 +920,7 @@ async def phase_test_and_heal(
                             retries_used += 1
                             continue
                         try:
-                            evidence, _, alternate_output = await phase_test_once(
-                                backend,
+                            evidence, alternate_output = await phase_test_once(
                                 work,
                                 config=config,
                                 session_id=session_id,

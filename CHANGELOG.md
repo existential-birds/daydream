@@ -11,12 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking (0.y.z):** the bound run context is the only carrier of a run's `RunContext`. `run_agent`, the built-in
   phases, `pre_scan`/`repo_scan`, `post_review_to_pr_from_report` and the runner no longer take `run_context`, and
-  `FlowContext` no longer accepts it: `ctx.run_context` is now a read-only property over the binding, which `run_flow`
-  and `run_agent` establish with the new `ensure_run_context()`. `resolve_run_context()` takes no argument and
-  `bind_resolved_run_context` is removed. Unbound direct calls each get a default standalone context; bind one with
-  `bind_run_context` to share it. Extensions declare `DAYDREAM_EXT_API = 12` (was 11) and stop passing or assigning
-  `run_context`; the keyword never changed behaviour, because `run_flow` already bound the same object
-  ([#2011](https://github.com/existential-birds/daydream/issues/2011), #2012).
+  `FlowContext` no longer accepts it: `ctx.run_context` is now a read-only property over the binding `run_flow`
+  holds. `resolve_run_context()` takes no argument and `bind_resolved_run_context` is removed; unbound direct calls
+  each get a default standalone context, so bind one with `bind_run_context` to share it. Extensions declare
+  `DAYDREAM_EXT_API = 12` (was 11) and stop passing or assigning `run_context`; the keyword never changed behaviour,
+  because `run_flow` already bound the same object. `phase_fix` now takes a list of items and their numbers and
+  replaces `phase_fix_batched`, and `phase_test_once` drops its unused `backend` and `continuation` parameters and
+  returns `(evidence, output)` ([#2011](https://github.com/existential-birds/daydream/issues/2011), #2012).
 
 ## [0.42.0] - 2026-12-04
 

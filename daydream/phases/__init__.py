@@ -7,7 +7,6 @@ from daydream.phases.fix import (
     UnconfinedFindingError as UnconfinedFindingError,
     group_items_by_footprint as group_items_by_footprint,
     phase_fix as phase_fix,
-    phase_fix_batched as phase_fix_batched,
 )
 from daydream.phases.fix_fanout import (
     phase_fix_parallel as phase_fix_parallel,
