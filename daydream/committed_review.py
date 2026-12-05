@@ -1805,6 +1805,12 @@ def _host_entry(assignment: str, stop: StopRecord, *, cleanup_complete: bool = T
             "cleanup_complete": cleanup_complete, "stop": stop.to_dict(), "allocation": None}
 
 
+def _capacity_stopped(work: _Work) -> bool:
+    """Closed work that the native model could not fit before it admitted anything."""
+    fatal = work.binding.fatal_error if work.binding is not None else None
+    return fatal is not None and fatal.code == "native_capacity" and not work.progress
+
+
 def _split(total: int, count: int) -> list[int]:
     """Deterministic equal shares of one allocation, earlier work receiving any remainder."""
     base, extra = divmod(total, count)
@@ -2076,6 +2082,10 @@ class _Schedule:
             ordered = self._order_targets(tuple(t for batch in self.batches for t in batch))
             (work_id,) = review.plan("discovery", [ordered])
             await self._dispatch(work_id, self.local, self.local_reserves)
+            if _capacity_stopped(review.work[work_id]):
+                # Supplied targets cannot fit the native model: dispatch once more without them, to navigate.
+                (work_id,) = review.plan("discovery", [ordered])
+                await self._dispatch(work_id, self.local, self.local_reserves, supply=False)
         elif self.decompose:
             ordered_batches = [self._order_targets(batch) for batch in self.batches]
             if self._prefetch_hints is not None:
@@ -2138,8 +2148,7 @@ class _Schedule:
             if work.kind == "cross_assignment" or work.live or work.superseded_by:
                 continue
             targets, _ = self.review.leftovers(work.work_id)
-            fatal = work.binding.fatal_error if work.binding is not None else None
-            if fatal is not None and fatal.code == "native_capacity" and not work.progress and len(targets) > 1:
+            if _capacity_stopped(work) and len(targets) > 1:
                 # The assignment cannot fit the native model: split it rather than repeat it.
                 groups.extend([targets[:len(targets) // 2], targets[len(targets) // 2:]])
             elif targets and work.progress:
@@ -2175,8 +2184,11 @@ class _Schedule:
             raise unsupported[0]
 
     async def _dispatch(self, work_id: str, parent: BudgetLedger, reserves: dict[str, Any], *,
-                        allocation: int | None = None) -> None:
-        """Run one work item on its own ledger carved from ``parent`` (its remaining calls by default)."""
+                        allocation: int | None = None, supply: bool = True) -> None:
+        """Run one work item on its own ledger carved from ``parent`` (its remaining calls by default).
+
+        Local work is handed its targets in its first message unless ``supply`` is false.
+        """
         review, profile = self.review, self.settings
         work = review.work[work_id]
         kind = work.kind
@@ -2220,9 +2232,9 @@ class _Schedule:
             "profile": profile,
         }
         strategy = "challenge" if kind == "challenge" else "discovery"
-        # Split local work holds at most one batch, so its targets fit its first message and its share
-        # of starts goes to investigation.
-        supplied = self.decompose and kind in {"discovery", "follow_up"}
+        # Local work's targets travel in its first message, so its starts go to investigation; a native model
+        # that cannot fit them stops on native_capacity before work and is re-dispatched or split.
+        supplied = supply and kind in {"discovery", "follow_up"}
         # Codex and Claude pass system instructions as one command-line argument, which the platform bounds,
         # so they hold only policy that no change can grow. Captured bytes cannot know the token of host lines,
         # and only the instructions announce it: a backend may put its own text before the first message.

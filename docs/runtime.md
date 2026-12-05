@@ -338,14 +338,18 @@ time on Pi, eight on Claude and Codex and two on Antigravity, each in a forked t
 `settings.assignment_policy` records `name` (always `broad`), `decomposed`,
 `planned_assignments` and `cross_assignment` (`required` or `not_applicable`).
 
-Split discovery and follow-up work holds at most one batch, so its first message
-supplies each of its targets as a `review_source` call returns it: the target's
-description and `source_options` as JSON, then its captured change bytes. A target is
-one part, at most 24 KiB of rendered change on Pi and Claude and 12,288 bytes on Codex,
-so each arrives whole. Its starts go to investigation instead of fetching its own
-targets. References to them keep `basis: "supplied_diff"`, and Pi's
-native capacity preflight counts them. One broad assignment, the cross-assignment and
-every challenge are supplied no targets and navigate with `review_source`.
+Discovery and follow-up work's first message supplies each of its targets, in target
+order, as a `review_source` call returns it: the target's description and
+`source_options` as JSON, then its captured change bytes. A target is one part, at most
+24 KiB of rendered change on Pi and Claude and 12,288 bytes on Codex, so each arrives
+whole. Split work holds one batch; one broad assignment holds every batch, more than one
+allowance when the profile is too small to split them. Such work spends its starts on
+investigation instead of fetching its own targets. References to them keep
+`basis: "supplied_diff"`, and Pi's native capacity preflight counts them. If one broad
+assignment stops on `native_capacity` before admitting anything, the host supersedes it
+once with a discovery assignment over the same targets whose first message and
+instructions supply none, so it navigates with `review_source`; both execution entries
+are kept. The cross-assignment and every challenge are supplied no targets.
 
 Every challenge's first message instead pre-inlines, for its claims in order, the claim
 file's cited diff (at most 6,144 bytes) and the line-numbered enclosing captured source
