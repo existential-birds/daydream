@@ -8,7 +8,6 @@ existing deterministic order when System 1 is disabled, unavailable, or times ou
 
 from __future__ import annotations
 
-import codecs
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -18,6 +17,12 @@ from typing import Any, Literal
 
 import anyio
 
+from daydream.claim_context import (
+    CLAIM_DIFF_EXCERPT_MAX_BYTES,
+    claim_context,
+    extract_claim_enclosing_source,
+    read_confined_utf8,
+)
 from daydream.deep.dependency import _LANG_BY_EXT, _resolve_import
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repository_paths import git_observed_path_is_confined
@@ -402,28 +407,6 @@ def _direct_import_paths(repo: Path, changed_file: str) -> list[str]:
     return resolved
 
 
-def _read_confined_utf8(repo: Path, rel_path: str, *, max_bytes: int | None = None) -> str | None:
-    """Read a confined regular UTF-8 file (optionally prefix-bounded); reject symlinks, escapes, and binaries."""
-    if not git_observed_path_is_confined(repo, rel_path):
-        return None
-    full = repo / rel_path
-    try:
-        if full.is_symlink() or not full.is_file():
-            return None
-        with full.open("rb") as handle:
-            raw = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
-    except OSError:
-        return None
-    if b"\x00" in raw:
-        return None
-    truncated = max_bytes is not None and len(raw) > max_bytes
-    chunk = raw[:max_bytes] if truncated else raw
-    try:
-        return codecs.getincrementaldecoder("utf-8")("strict").decode(chunk, final=not truncated)
-    except UnicodeDecodeError:
-        return None
-
-
 def collect_supporting_candidates(
     repo: Path,
     changed_files: Sequence[str],
@@ -441,7 +424,7 @@ def collect_supporting_candidates(
         if path in changed_set or path in seen:
             return False
         seen.add(path)
-        preview = _read_confined_utf8(repo, path, max_bytes=preview_bytes)
+        preview = read_confined_utf8(repo, path, max_bytes=preview_bytes)
         if preview is None:
             return False
         results.append(SupportingCandidate(path=path, relation=relation, preview=preview))
@@ -777,9 +760,6 @@ async def prepare_review_prefetch_hints(
 
 SeverityLevel = Literal["high", "medium", "low"]
 _SEVERITY_LEVELS: Mapping[str, SeverityLevel] = {"high": "high", "medium": "medium", "low": "low"}
-CLAIM_ENCLOSING_RADIUS_LINES = 30
-CLAIM_ENCLOSING_MAX_BYTES = 4096
-CLAIM_DIFF_EXCERPT_MAX_BYTES = 6144
 CLAIM_DUPLICATE_THRESHOLD = 0.80
 MAX_DUPLICATE_PAIRS = 16
 FAST_CHALLENGE_CALL_CAP = 6
@@ -796,8 +776,6 @@ class ClaimTriage:
     injection_flagged: bool = False
     fallback: bool = False
     model: str | None = None
-    cited_diff: str = ""
-    enclosing_source: str = ""
 
     def qualifies_for_fast_challenge(self, *, search_max: float) -> bool:
         """Whether this self-contained local claim can use the fast/low-effort arbiter tier."""
@@ -939,72 +917,17 @@ class ChallengeTriagePlan:
             hints["possible_duplicate_clusters"] = clusters
         return hints or None
 
-    def preinlined_context_blocks(self, claim_revisions: Mapping[str, int]) -> list[dict[str, Any]]:
-        """Bounded untrusted diff + enclosing source snippets for fast local challenge dispatches."""
-        blocks: list[dict[str, Any]] = []
-        for uid, rev in claim_revisions.items():
-            triage = self._matching_triage(uid, rev)
-            if triage is None:
-                continue
-            if triage.cited_diff or triage.enclosing_source:
-                blocks.append({
-                    "uid": uid,
-                    "revision": triage.revision,
-                    "cited_diff": triage.cited_diff,
-                    "enclosing_source": triage.enclosing_source,
-                })
-        return blocks
-
-
-def extract_claim_enclosing_source(
-    repo: Path,
-    file_path: str,
-    line: int | None,
-    *,
-    radius: int = CLAIM_ENCLOSING_RADIUS_LINES,
-    max_bytes: int = CLAIM_ENCLOSING_MAX_BYTES,
-) -> str:
-    """Read bounded line-numbered enclosing source around *line* from a confined captured file."""
-    text = _read_confined_utf8(repo, file_path)
-    if not text:
-        return ""
-    lines = text.splitlines()
-    if not lines:
-        return ""
-    if line is None or line < 1:
-        start, end = 1, min(len(lines), 2 * radius + 1)
-    else:
-        center = min(line, len(lines))
-        start = max(1, center - radius)
-        end = min(len(lines), center + radius)
-    excerpt = "\n".join(f"L{lineno}: {lines[lineno - 1]}" for lineno in range(start, end + 1))
-    return truncate_utf8_to_budget(excerpt, max_bytes)
-
 
 def _claim_triage_from_outcome(
     claim: Mapping[str, Any],
     outcome: DecisionOutcome,
-    *,
-    cited_diff: str,
-    enclosing_source: str,
 ) -> ClaimTriage:
     revision = int(claim["revision"])
     if not outcome.ok or outcome.response is None:
-        return ClaimTriage(
-            revision=revision,
-            fallback=True,
-            cited_diff=cited_diff,
-            enclosing_source=enclosing_source,
-        )
+        return ClaimTriage(revision=revision, fallback=True)
     model_name = outcome.response.model
     if injection_detected(outcome):
-        return ClaimTriage(
-            revision=revision,
-            injection_flagged=True,
-            model=model_name,
-            cited_diff=cited_diff,
-            enclosing_source=enclosing_source,
-        )
+        return ClaimTriage(revision=revision, injection_flagged=True, model=model_name)
     sev_ans = outcome.choice("severity")
     calibrated = _SEVERITY_LEVELS.get(sev_ans.choice) if sev_ans is not None else None
     return ClaimTriage(
@@ -1013,8 +936,6 @@ def _claim_triage_from_outcome(
         p_needs_repo_search=outcome.noul("needs_repo_search"),
         calibrated_severity=calibrated,
         model=model_name,
-        cited_diff=cited_diff,
-        enclosing_source=enclosing_source,
     )
 
 
@@ -1090,19 +1011,7 @@ async def prepare_challenge_triage(
         return ChallengeTriagePlan.empty()
 
     def _collect_contexts() -> list[tuple[str, str]]:
-        out: list[tuple[str, str]] = []
-        for claim in pending_claims:
-            payload = claim["payload"]
-            file_path = str(payload["file"])
-            line = payload.get("line")
-            cited_diff = truncate_utf8_to_budget(diff_by_file.get(file_path, ""), CLAIM_DIFF_EXCERPT_MAX_BYTES)
-            enclosing = extract_claim_enclosing_source(
-                repo,
-                file_path,
-                line if isinstance(line, int) else None,
-            )
-            out.append((cited_diff, enclosing))
-        return out
+        return [claim_context(repo, claim["payload"], diff_by_file) for claim in pending_claims]
 
     contexts = await anyio.to_thread.run_sync(_collect_contexts)
 
@@ -1143,13 +1052,8 @@ async def prepare_challenge_triage(
 
     triages: dict[str, ClaimTriage] = {}
     claim_count = len(pending_claims)
-    for idx, (claim, (cited_diff, enclosing)) in enumerate(zip(pending_claims, contexts, strict=True)):
-        triages[str(claim["uid"])] = _claim_triage_from_outcome(
-            claim,
-            outcomes[idx],
-            cited_diff=cited_diff,
-            enclosing_source=enclosing,
-        )
+    for idx, claim in enumerate(pending_claims):
+        triages[str(claim["uid"])] = _claim_triage_from_outcome(claim, outcomes[idx])
 
     matched_pairs: list[tuple[str, str]] = []
     for pair_idx, (uid_a, uid_b) in enumerate(dup_pairs):
