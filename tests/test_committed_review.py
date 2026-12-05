@@ -3684,9 +3684,10 @@ async def test_committed_review_completes_through_native_host_tools(
     for system, prompt in delivered:
         assert "at most four selectors, and evidence_refs=[] records up to four of a target's sources." in system
         kind = _assignment(prompt)["kind"]
-        # Whole discovery is handed both targets in its first message, each as review_source returns it.
+        # Whole discovery is handed both targets in its first message, each as review_source returns it; a
+        # challenge is handed claim context instead.
         assert prompt.count(_SUPPLIED) == (2 if kind == "discovery" else 0)
-        assert ("+VALUE = 0\n" in prompt) == (kind == "discovery")
+        assert kind != "discovery" or "+VALUE = 0\n" in prompt
         strategy = system.split("\nReview strategy:\n", 1)[1].rpartition("\nThis dispatch's host token: ")[0]
         assert strategy == strategies["challenge" if kind == "challenge" else "discovery.generic_fallback"].content
         assert "arbiter" not in strategy
