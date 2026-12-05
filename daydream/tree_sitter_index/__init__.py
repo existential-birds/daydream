@@ -19,9 +19,11 @@ from .runtime import (
     TYPESCRIPT_DIAGRAM_DEF_QUERY as TYPESCRIPT_DIAGRAM_DEF_QUERY,
     TYPESCRIPT_IMPORT_QUERY as TYPESCRIPT_IMPORT_QUERY,
     definitions_in_file as definitions_in_file,
+    definitions_in_source as definitions_in_source,
     extract_definitions as extract_definitions,
     extract_imports as extract_imports,
     get_parser as get_parser,
+    import_line_ranges as import_line_ranges,
     language_for_path as language_for_path,
 )
 from .statements import (

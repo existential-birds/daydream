@@ -1,0 +1,222 @@
+"""Bounded captured context the host hands committed-review work in its first message.
+
+Challenge dispatches and System 1's pre-challenge triage receive each claim's cited diff and enclosing
+captured source, so both see the same bytes. Discovery and follow-up work receive, beside each supplied
+target, the enclosing definition of each changed hunk, the file's import block and the path of its
+conventionally named test file. Every excerpt is untrusted repository content read from the captured
+head tree alone (no model or network call), confined to the captured root and bounded per item and
+per message; a message keeps the longest prefix of its items that fits.
+"""
+
+from __future__ import annotations
+
+import codecs
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from pathlib import Path, PurePosixPath
+from typing import Any, cast
+
+from daydream._tree_sitter_safety import TreeSitterBadVersionError
+from daydream.hunk_index import parse_hunks
+from daydream.prompt_budget import truncate_utf8_to_budget
+from daydream.repository_paths import git_observed_path_is_confined
+from daydream.tree_sitter_index import definitions_in_source, import_line_ranges, language_for_path
+
+CLAIM_ENCLOSING_RADIUS_LINES = 30
+CLAIM_ENCLOSING_MAX_BYTES = 4096
+CLAIM_DIFF_EXCERPT_MAX_BYTES = 6144
+# Pre-inlined bytes one challenge's first message may carry; later claims beyond it use review_source.
+PREINLINED_CHALLENGE_MAX_BYTES = 32 * 1024
+# Head-tree context bytes beside one supplied target, and beside all of one message's targets.
+SUPPLIED_TARGET_CONTEXT_MAX_BYTES = 8 * 1024
+SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES = 32 * 1024
+
+type Block = tuple[dict[str, Any], str]
+
+
+def _confined_file(repo: Path, rel_path: str) -> Path | None:
+    """The regular file at a confined captured path, never through a symlink."""
+    if not git_observed_path_is_confined(repo, rel_path):
+        return None
+    full = repo / rel_path
+    try:
+        return None if full.is_symlink() or not full.is_file() else full
+    except OSError:
+        return None
+
+
+def read_confined_utf8(repo: Path, rel_path: str, *, max_bytes: int | None = None) -> str | None:
+    """Read a confined regular UTF-8 file (optionally prefix-bounded); reject symlinks, escapes, and binaries."""
+    full = _confined_file(repo, rel_path)
+    if full is None:
+        return None
+    try:
+        with full.open("rb") as handle:
+            raw = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    truncated = max_bytes is not None and len(raw) > max_bytes
+    chunk = raw[:max_bytes] if truncated else raw
+    try:
+        return codecs.getincrementaldecoder("utf-8")("strict").decode(chunk, final=not truncated)
+    except UnicodeDecodeError:
+        return None
+
+
+def extract_claim_enclosing_source(
+    repo: Path,
+    file_path: str,
+    line: int | None,
+    *,
+    radius: int = CLAIM_ENCLOSING_RADIUS_LINES,
+    max_bytes: int = CLAIM_ENCLOSING_MAX_BYTES,
+) -> str:
+    """Read bounded line-numbered enclosing source around *line* from a confined captured file."""
+    text = read_confined_utf8(repo, file_path)
+    if not text:
+        return ""
+    lines = text.splitlines()
+    if not lines:
+        return ""
+    if line is None or line < 1:
+        start, end = 1, min(len(lines), 2 * radius + 1)
+    else:
+        center = min(line, len(lines))
+        start = max(1, center - radius)
+        end = min(len(lines), center + radius)
+    excerpt = "\n".join(f"L{lineno}: {lines[lineno - 1]}" for lineno in range(start, end + 1))
+    return truncate_utf8_to_budget(excerpt, max_bytes)
+
+
+def claim_context(repo: Path, payload: Mapping[str, Any], diff_by_file: Mapping[str, str]) -> tuple[str, str]:
+    """The bounded cited diff of a claim's file and the enclosing source at its line."""
+    file_path = str(payload["file"])
+    line = payload.get("line")
+    cited_diff = truncate_utf8_to_budget(diff_by_file.get(file_path, ""), CLAIM_DIFF_EXCERPT_MAX_BYTES)
+    return cited_diff, extract_claim_enclosing_source(repo, file_path, line if isinstance(line, int) else None)
+
+
+def budget_prefix(blocks: Iterable[Block], max_bytes: int) -> list[Block]:
+    """The longest prefix of ``(meta, body)`` blocks whose bodies fit *max_bytes* of UTF-8; stops consuming there."""
+    kept: list[Block] = []
+    remaining = max_bytes
+    for meta, body in blocks:
+        remaining -= len(body.encode("utf-8"))
+        if remaining < 0:
+            break
+        kept.append((meta, body))
+    return kept
+
+
+def preinlined_claim_blocks(
+    repo: Path,
+    claims: Sequence[Mapping[str, Any]],
+    diff_by_file: Mapping[str, str],
+) -> list[Block]:
+    """``(claim identity, body)`` blocks in claim order, stopping at the first that would exceed the message budget."""
+    def blocks() -> Iterable[Block]:
+        for claim in claims:
+            cited_diff, enclosing = claim_context(repo, claim["payload"], diff_by_file)
+            if cited_diff or enclosing:
+                yield {"uid": claim["uid"], "revision": claim["revision"]}, f"{cited_diff}\n{enclosing}"
+
+    return budget_prefix(blocks(), PREINLINED_CHALLENGE_MAX_BYTES)
+
+
+def _test_path_candidates(path: str) -> list[str]:
+    """Conventional test-file paths for an indexed source file, most specific first."""
+    source = PurePosixPath(path)
+    stem, suffix, parent = source.stem, source.suffix, source.parent
+    if suffix == ".py":
+        names = [parent / f"test_{stem}.py", parent / f"{stem}_test.py", parent / "tests" / f"test_{stem}.py",
+                 PurePosixPath("tests") / f"test_{stem}.py"]
+    elif suffix == ".go":
+        names = [parent / f"{stem}_test.go"]
+    elif suffix == ".rs":
+        names = [parent.parent / "tests" / f"{stem}.rs", PurePosixPath("tests") / f"{stem}.rs"]
+    else:
+        names = [parent / f"{stem}.test{suffix}", parent / f"{stem}.spec{suffix}",
+                 parent / "__tests__" / f"{stem}.test{suffix}"]
+    return [str(name) for name in names if str(name) != path]
+
+
+def _changed_spans(path: str, diff: str) -> list[tuple[int, int]]:
+    """Per hunk of *diff*, the head-side lines it adds, or its whole head-side range when it only removes."""
+    parsed = parse_hunks(diff).get(path)
+    if parsed is None:
+        return []
+    added: dict[int, list[int]] = {}
+    for line, (hunk, _) in parsed["added_text"].items():
+        added.setdefault(hunk, []).append(line)
+    spans = []
+    for index, hunk in enumerate(parsed["hunks"]):
+        lines = added.get(index)
+        spans.append((min(lines), max(lines)) if lines else (hunk["new_start"], hunk["new_end"]))
+    return spans
+
+
+def _target_blocks(repo: Path, target_id: str, path: str, diff: str, target_files: Collection[str]) -> list[Block]:
+    """Every context block of one target in order: enclosing definitions, import blocks, matching test path."""
+    if language_for_path(path) is None:
+        return []
+    text = read_confined_utf8(repo, path)
+    if text is None:
+        return []
+    source, lines = text.encode("utf-8"), text.split("\n")
+
+    def excerpt(kind: str, start: int, end: int) -> Block:
+        # A supporting selector of this path, side and range cites exactly these captured lines.
+        return ({"target_id": target_id, "context": kind, "path": path, "side": "new",
+                 "source_range": {"start": start, "end": end}}, "\n".join(lines[start - 1:end]))
+
+    blocks: list[Block] = []
+    definitions = [(cast(int, d["line"]), cast(int, d["end_line"])) for d in definitions_in_source(path, source)]
+    for low, high in _changed_spans(path, diff):
+        enclosing = [(start, end) for start, end in definitions if start <= low and high <= end]
+        if enclosing:
+            # The innermost definition: a method, not its class.
+            blocks.append(excerpt("enclosing_definition", *min(enclosing, key=lambda span: span[1] - span[0])))
+    # Adjacent import statements, or ones only blank lines separate, form one block.
+    merged: list[list[int]] = []
+    for start, end in import_line_ranges(path, source):
+        if merged and all(not line.strip() for line in lines[merged[-1][1]:start - 1]):
+            merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    blocks.extend(excerpt("imports", start, end) for start, end in merged)
+    test = next((candidate for candidate in _test_path_candidates(path)
+                 if candidate not in target_files and _confined_file(repo, candidate) is not None), None)
+    if test is not None:
+        blocks.append(({"target_id": target_id, "context": "matching_test_path"}, test))
+    return blocks
+
+
+def supplied_target_context(
+    repo: Path,
+    targets: Sequence[tuple[str, str, str]],
+    target_files: Collection[str],
+) -> list[Block]:
+    """Bounded head-tree context for ``(target_id, file, diff)`` targets, in target order.
+
+    A target whose language has no index gets none. Context another target of the message already
+    holds is not repeated. Each target keeps the longest prefix of its blocks within
+    SUPPLIED_TARGET_CONTEXT_MAX_BYTES, and the message the longest prefix of all of them within
+    SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES; target bytes are never part of either budget.
+    """
+    def blocks() -> Iterable[Block]:
+        seen: set[tuple[str, str, str]] = set()
+        for target_id, path, diff in targets:
+            fresh = []
+            for meta, body in _target_blocks(repo, target_id, path, diff, target_files):
+                key = (path, meta["context"], repr(meta.get("source_range")))
+                if key not in seen:
+                    seen.add(key)
+                    fresh.append((meta, body))
+            yield from budget_prefix(fresh, SUPPLIED_TARGET_CONTEXT_MAX_BYTES)
+
+    try:
+        return budget_prefix(blocks(), SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES)
+    except TreeSitterBadVersionError:
+        # An unsafe parser installation leaves every target as it is supplied without context.
+        return []

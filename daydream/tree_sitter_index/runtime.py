@@ -302,19 +302,58 @@ def definitions_in_file(repo_root: Path, path: str) -> list[dict[str, object]]:
 
     Ranges include bodies but exclude decorators; distinct definitions can share
     a line. Unsafe parser versions still raise."""
-    language_id = language_for_path(path)
-    if language_id is None:
-        return []
-    query_string = _diagram_def_query_for_language(language_id)
-    if query_string is None:
+    if language_for_path(path) is None:
         return []
     try:
         source = (repo_root / path).read_bytes()
     except OSError:
         return []
-    parser = get_parser(language_id)
-    if parser is None:
+    return definitions_in_source(path, source)
+
+
+def definitions_in_source(path: str, source: bytes) -> list[dict[str, object]]:
+    """Return :func:`definitions_in_file` records for *source*, parsed as *path*'s language."""
+    language_id = language_for_path(path)
+    parser = None if language_id is None else get_parser(language_id)
+    if language_id is None or parser is None:
         return []
     return extract_definitions(
-        parser, source, query_string, kind_for=_diagram_definition_kind
+        parser, source, _DIAGRAM_QUERIES[language_id], kind_for=_diagram_definition_kind
     )
+
+
+# The statement holding an import capture: Python, TS/JS, Go and Rust import declarations, and
+# the declaration or expression statement around a ``require`` call.
+_IMPORT_STATEMENT_NODES = frozenset(
+    {
+        "import_statement",
+        "import_from_statement",
+        "import_declaration",
+        "use_declaration",
+        "lexical_declaration",
+        "variable_declaration",
+        "expression_statement",
+    }
+)
+
+
+def import_line_ranges(path: str, source: bytes) -> list[tuple[int, int]]:
+    """Return sorted 1-based inclusive line ranges of the top-level statements holding imports.
+
+    Unknown languages, parse and query failures yield []; unsafe parser versions still raise."""
+    language_id = language_for_path(path)
+    parser = None if language_id is None else get_parser(language_id)
+    if language_id is None or parser is None:
+        return []
+    try:
+        ranges: set[tuple[int, int]] = set()
+        for node in _captures(parser, source, _IMPORT_QUERIES[language_id]).get("import", []):
+            statement: Node | None = node
+            while statement is not None and statement.type not in _IMPORT_STATEMENT_NODES:
+                statement = statement.parent
+            # The file's import block: imports nested in a body are that body's code.
+            if statement is not None and statement.parent is not None and statement.parent.parent is None:
+                ranges.add((statement.start_point[0] + 1, statement.end_point[0] + 1))
+        return sorted(ranges)
+    except Exception:
+        return []

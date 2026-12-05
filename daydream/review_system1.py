@@ -17,13 +17,13 @@ from typing import Any, Literal
 
 import anyio
 
-from daydream.claim_context import (
+from daydream.deep.dependency import _LANG_BY_EXT, _resolve_import
+from daydream.first_message_context import (
     CLAIM_DIFF_EXCERPT_MAX_BYTES,
     claim_context,
     extract_claim_enclosing_source,
     read_confined_utf8,
 )
-from daydream.deep.dependency import _LANG_BY_EXT, _resolve_import
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repository_paths import git_observed_path_is_confined
 from daydream.system1 import (

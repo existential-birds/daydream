@@ -13,9 +13,8 @@ import anyio
 import httpx
 import pytest
 
-from daydream import agent, claim_context, committed_review
+from daydream import agent, committed_review, first_message_context
 from daydream.backends import BackendExecutionInput
-from daydream.claim_context import extract_claim_enclosing_source, preinlined_claim_blocks
 from daydream.committed_review import CommittedReviewRequest, bind_optional_fast_backends, run_committed_review
 from daydream.committed_review_model import (
     HOST_SYSTEM1_CHALLENGE_WORK_ID,
@@ -42,6 +41,7 @@ from daydream.eval.system1_calibration import (
     run_shadow_calibration,
 )
 from daydream.extensions import get_registry
+from daydream.first_message_context import extract_claim_enclosing_source, preinlined_claim_blocks
 from daydream.flows.engine import FlowContext
 from daydream.hosted_review import UnsupportedHostedPolicy
 from daydream.hunk_index import write_hunk_index
@@ -1354,7 +1354,7 @@ async def test_challenge_triage_unit_rules_and_clustering(tmp_path: Path, monkey
     # Pre-inlined blocks keep claim order, skip claims without context, and stop at the per-message budget.
     api_diff = "@@ -1 +1 @@\n+x\n"
     body = f"{api_diff}\n{extract_claim_enclosing_source(repo, 'api.py', 3)}"
-    monkeypatch.setattr(claim_context, "PREINLINED_CHALLENGE_MAX_BYTES", 2 * len(body.encode()))
+    monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", 2 * len(body.encode()))
     block_claims = [{"uid": uid, "revision": 1, "payload": {"file": path, "line": 3}}
                     for uid, path in (("none", "missing.py"), ("u1", "api.py"), ("u2", "api.py"), ("u3", "api.py"))]
     assert preinlined_claim_blocks(repo, block_claims, {"api.py": api_diff}) == [
@@ -1866,7 +1866,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     for inlined in (4, 1):
         if first_size is not None:
             # The first two claims cite the same file and line, so only the first block fits its own size.
-            monkeypatch.setattr(claim_context, "PREINLINED_CHALLENGE_MAX_BYTES", first_size)
+            monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", first_size)
         dispatches_plain, exec_plain = _scripted_review_agent(propose_claims_fn=_make_claims)
         monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_plain, console=agent.console))
         res_plain = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
