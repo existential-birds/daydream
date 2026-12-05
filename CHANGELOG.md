@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **agent skills:** Add the `abstraction-hunt` skill for choosing the next refactor. It runs
+  read-only scouts across the repository, checks the single abstraction most worth eliminating against
+  the code, and files its refactor issue. Claude Code finds it through `.claude/skills/abstraction-hunt`.
+
 ## [0.42.0] - 2026-12-04
 
 ### Added

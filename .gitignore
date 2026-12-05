@@ -49,7 +49,9 @@ htmlcov/
 
 # Agent tooling (keep the shared issue-to-PR workflow; ignore local tooling)
 .claude/*
-.claude/skills/
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/abstraction-hunt
 .agents/*
 !.agents/skills/
 .agents/skills/*
@@ -64,6 +66,7 @@ htmlcov/
 !.agents/skills/implementation-audit/
 !.agents/skills/daydream-trace-analysis/
 !.agents/skills/daydream-deadcode-sweep/
+!.agents/skills/abstraction-hunt/
 .hermes/
 /skills-lock.json
 
