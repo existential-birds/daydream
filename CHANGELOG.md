@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `review_source` call per target. If that message cannot fit the native model (`native_capacity` before any
   admission), the assignment is dispatched once more without supplied targets
   ([#2018](https://github.com/existential-birds/daydream/issues/2018)).
+- **committed review:** each target supplied in a discovery or follow-up first message is followed by bounded
+  context read from the captured head tree with no model or network call: the definition enclosing each hunk and
+  the file's import block, as exact captured lines with a path and `source_range` a supporting selector can cite,
+  and the path of an existing conventionally named test file the change does not touch. It covers the indexed
+  languages (Python, TypeScript, TSX, JavaScript, JSX, Go, Rust); other targets' messages are unchanged. Context is
+  bounded per target (`SUPPLIED_TARGET_CONTEXT_MAX_BYTES`, 8 KiB) and per message
+  (`SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES`, 32 KiB) and dropped before any target bytes
+  ([#2019](https://github.com/existential-birds/daydream/issues/2019)).
 - **Breaking (0.y.z):** the bound run context is the only carrier of a run's `RunContext`. `run_agent`, the built-in
   phases, `pre_scan`/`repo_scan`, `post_review_to_pr_from_report` and the runner no longer take `run_context`, and
   `FlowContext` no longer accepts it: `ctx.run_context` is now a read-only property over the binding `run_flow`
@@ -42,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **committed review:** every challenge's first message now carries each claim's cited diff and bounded enclosing
   captured source, framed with the dispatch token, whether or not System 1 is configured; before, only the opt-in
   System 1 `challenge_fast` route did. Blocks stop at a 32 KiB per-message budget, and claims past it are read with
-  `review_source` as before. The excerpt builder moved from `daydream.review_system1` to `daydream.claim_context`,
+  `review_source` as before. The excerpt builder moved from `daydream.review_system1` to `daydream.first_message_context`,
   which System 1's triage also uses ([#2020](https://github.com/existential-birds/daydream/issues/2020)).
 
 ### Fixed

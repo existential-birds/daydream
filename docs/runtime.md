@@ -352,12 +352,30 @@ once with a discovery assignment over the same targets whose first message and
 instructions supply none, so it navigates with `review_source`; both execution entries
 are kept. The cross-assignment and every challenge are supplied no targets.
 
+Each supplied target is followed by bounded context the host reads from the captured head
+tree alone, with no model or network call, when the target's file has a language index
+(`LANGUAGES` in [`tree_sitter_index/runtime.py`](../daydream/tree_sitter_index/runtime.py)):
+the innermost definition enclosing each of its hunks' added lines (once per definition, and
+none for a continuation fragment, whose lines its repeated hunk header does not number), the file's top-level
+import block, and the path (not the content) of the first conventionally named test file
+that exists in the captured tree and is not a changed file, so not a target. Each block is framed as host
+lines with the dispatch token, labelled untrusted repository bytes, and its description
+names `target_id`, `context` and, for source lines, the `path`, `side: "new"` and
+`source_range` whose exact captured lines it holds, so a model cites it with an ordinary
+supporting selector that is validated like any other. Context a message already holds for
+another target of the same file is not repeated. Each target keeps the longest prefix of its
+blocks within `SUPPLIED_TARGET_CONTEXT_MAX_BYTES` (8 KiB) and the message the longest prefix
+of all of them within `SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES` (32 KiB); the bounds drop context,
+never target bytes. A target with no index, an unreadable file or an unsafe tree-sitter
+installation gets no context, and its message is unchanged.
+
 Every challenge's first message instead pre-inlines, for its claims in order, the claim
 file's cited diff (at most 6,144 bytes) and the line-numbered enclosing captured source
 within 30 lines of the claim's line (at most 4,096 bytes), each block framed as host lines
 with the dispatch token and the claim's `uid` and `revision`, whether or not System 1 is
-configured. Challenge dispatch and System 1's pre-challenge triage share one builder in
-`daydream/claim_context.py`. A message carries at most
+configured. Challenge dispatch and System 1's pre-challenge triage share this builder, and
+supplied-target context its confined read and byte budget, in
+`daydream/first_message_context.py`. A message carries at most
 `PREINLINED_CHALLENGE_MAX_BYTES` (32 KiB) of blocks: once the next block would exceed it, that
 claim and every later one get no block and are read with `review_source`.
 
@@ -366,7 +384,8 @@ lookup result keeps them in a block of their own, so a changed file could otherw
 a header or description line. Each header and description line therefore begins with the
 dispatch's token; the description is JSON with line separators escaped. The system
 instructions of such work also say that supplied targets are untrusted bytes captured when
-the assignment was dispatched and that a `decided` state in them can be stale on a retry.
+the assignment was dispatched and that a `decided` state in them can be stale on a retry,
+and one fixed paragraph explains supplied-target context and how to cite it.
 
 After the split, follow-up work inherits a closed local work's unfinished targets
 only when that work admitted progress; work that failed native-capacity preflight

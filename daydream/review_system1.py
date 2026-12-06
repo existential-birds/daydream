@@ -17,13 +17,14 @@ from typing import Any, Literal
 
 import anyio
 
-from daydream.claim_context import (
+from daydream.deep.dependency import _LANG_BY_EXT, _resolve_import
+from daydream.first_message_context import (
     CLAIM_DIFF_EXCERPT_MAX_BYTES,
     claim_context,
+    conventional_test_paths,
     extract_claim_enclosing_source,
     read_confined_utf8,
 )
-from daydream.deep.dependency import _LANG_BY_EXT, _resolve_import
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repository_paths import git_observed_path_is_confined
 from daydream.system1 import (
@@ -355,39 +356,6 @@ class SupportingCandidate:
     preview: str
 
 
-def _conventional_test_paths(file_path: str) -> tuple[str, ...]:
-    """Generate conventional test-file counterpart paths for a changed source file."""
-    posix = PurePosixPath(file_path)
-    suffix = posix.suffix.lower()
-    stem = posix.stem
-    parent = "" if str(posix.parent) == "." else str(posix.parent)
-    candidates: list[str] = []
-
-    def _join(base: str, name: str) -> str:
-        return f"{base}/{name}" if base else name
-
-    if suffix == ".py" and not stem.startswith("test_") and not stem.endswith("_test"):
-        candidates.extend((
-            f"tests/test_{stem}.py",
-            _join(parent, f"test_{stem}.py"),
-            _join(parent, f"tests/test_{stem}.py"),
-        ))
-        if parent and "/" in parent:
-            sub = parent.split("/", 1)[1]
-            candidates.append(f"tests/{sub}/test_{stem}.py")
-    elif suffix in (".ts", ".tsx", ".js", ".jsx") and not stem.endswith((".test", ".spec")):
-        candidates.extend((
-            _join(parent, f"{stem}.test{suffix}"),
-            _join(parent, f"{stem}.spec{suffix}"),
-            _join(parent, f"__tests__/{stem}.test{suffix}"),
-        ))
-    elif suffix == ".go" and not stem.endswith("_test"):
-        candidates.append(_join(parent, f"{stem}_test.go"))
-    elif suffix == ".rs" and not stem.endswith("_test"):
-        candidates.extend((f"tests/{stem}_test.rs", f"tests/{stem}.rs"))
-    return tuple(dict.fromkeys(candidates))
-
-
 def _direct_import_paths(repo: Path, changed_file: str) -> list[str]:
     """Resolve direct import edges out of *changed_file* using tree-sitter where supported."""
     lang_id = _LANG_BY_EXT.get(PurePosixPath(changed_file).suffix.lower())
@@ -436,7 +404,7 @@ def collect_supporting_candidates(
         for imported in _direct_import_paths(repo, changed_file):
             if _try_add(imported, "import"):
                 return results
-        for test_path in _conventional_test_paths(changed_file):
+        for test_path in conventional_test_paths(changed_file):
             if _try_add(test_path, "test"):
                 return results
     return results
