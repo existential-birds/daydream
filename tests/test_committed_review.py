@@ -1724,6 +1724,9 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
         any(s.get("extra", {}).get("daydream_phase") == "challenge" for s in view["steps"])
         for view in fork_views
     ) >= 2
+    # Follow-up and cross-assignment phase events carry a stage the evidence admits.
+    assert {"committed-follow-up", "committed-cross-assignment"} <= {
+        (event.get("metadata") or {}).get("stage") for view in fork_views for event in view["extra"]["phase_events"]}
 
     store_path = LocalRecordStore(tmp_path.resolve() / "store-path")
     store_bytes = LocalRecordStore(tmp_path.resolve() / "store-bytes")
@@ -2135,6 +2138,8 @@ async def test_bounded_navigation_reaches_late_bytes_and_retains_partial_work(
             return accepted, None, None
 
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
+    # At a fan-out of 1 the cross-assignment follows local work as in v0.42.0.
+    monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "1")
     result = await run_committed_review(CommittedReviewRequest(repo, base, config=RunConfig(
         backend="pi", output_mode="review",
         review_profile=replace(_profile_with_pipeline(
@@ -2847,10 +2852,11 @@ def _decide(binding: HostToolBinding, targets: Sequence[str]) -> list[dict[str, 
 
 _SCENARIOS = ["empty-local", "follow-up", "rejected-final", "salvage-fails", "evidence-free", "contention",
               "native-capacity", "revision", "title", "synthesis", "undecomposed"]
-# Claims of the synthesis row: each discovery claim's file, and the predecessors each synthesis names.
+# Claims of the synthesis row: each discovery claim's file, and each challenge synthesis's file and predecessors.
 _PREDECESSORS = {"a.py ratio": "a.py", "b.py value": "b.py", "f.py limit": "f.py"}
-_SYNTHESES = {"Ratio and value": ["a.py ratio", "b.py value"], "Limit, restated": ["f.py limit"]}
-_REJECTED = {"b.py value", "Limit, restated"}
+_SYNTHESES = {"Ratio and value": ("a.py", ["a.py ratio", "b.py value"]),
+              "Limit, once": ("f.py", ["f.py limit", "Limit, restated"])}
+_REJECTED = {"b.py value", "Ratio and value"}
 
 
 @pytest.mark.parametrize("scenario", [*_SCENARIOS, *_SCALED])
@@ -2886,7 +2892,14 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
     if scenario == "title":
         monkeypatch.setattr(first_message_context, "SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES", 192 + 15)
     split = scenario not in {"undecomposed", "four-batches"}
+    # Above a fan-out of 1 cross-assignment runs beside local work; the large row keeps the serial v0.42.0 order and
+    # the empty one runs on Antigravity's hint of 2.
+    fanout = {"eight-batches": 1, "empty-local": 2}.get(scenario, 10)
+    monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", str(fanout))
     dispatches: list[dict[str, Any]] = []
+    running: list[str] = []
+    peak = 0
+    cross_arrived, local_arrived = asyncio.Event(), asyncio.Event()
     stale: list[HostToolBinding] = []
     arrivals: dict[str, tuple[HostToolBinding, dict[str, Any]]] = {}
     arrived, installed = asyncio.Event(), asyncio.Event()
@@ -2903,20 +2916,26 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
         # Each dispatch's own ledger carries the host split; siblings never share a count.
         budget = kwargs["budget"]
         lookup = binding.host_tools["review_source"].callback
+        nonlocal peak
+        running.append(work_id)
+        peak = max(peak, len(running))
         dispatches.append({**work, "binding": binding, "allocation": budget.limit, "deadline": budget.deadline,
                            "claims": assignment["claims"], "prompt": prompt,
                            "system": kwargs["review_system_instructions"], "returned": [
                                lookup(_query(target_id=target)) for target in targets],
                            "author_context": assignment["profile"].get("historical_context")})
-        if scenario in {"native-capacity", "undecomposed"} and work_id == "work:1":
-            # The assignment cannot fit the native model before provider work: the host splits split work, and
-            # dispatches whole work once more without its supplied targets.
-            binding.fail(HostToolFatal("native limits cannot fit this assignment", code="native_capacity"))
-            raise PiError("native capacity preflight failed")
-        async with binding.session():
-            accepted = await local(work, binding, targets, cwd, assignment, budget.limit)
-            binding.native_settled = True
-        return accepted, None, None
+        try:
+            if scenario in {"native-capacity", "undecomposed"} and work_id == "work:1":
+                # The assignment cannot fit the native model before provider work: the host splits split work, and
+                # dispatches whole work once more without its supplied targets.
+                binding.fail(HostToolFatal("native limits cannot fit this assignment", code="native_capacity"))
+                raise PiError("native capacity preflight failed")
+            async with binding.session():
+                accepted = await local(work, binding, targets, cwd, assignment, budget.limit)
+                binding.native_settled = True
+            return accepted, None, None
+        finally:
+            running.remove(work_id)
 
     def submit(binding: HostToolBinding, value: dict[str, Any]) -> dict[str, Any]:
         binding.admit(f"terminal-{binding.calls}", "structured_output", value, terminal=True)
@@ -2939,6 +2958,18 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
                 if work_id in spanning[1:2]:
                     return submit(binding, {"verdicts": [{**_verdict_for(c), "verdict": "unresolved"}
                                                          for c in assignment["claims"]], "claims": []})
+            if scenario == "synthesis" and any(c["title"] == "f.py limit" for c in assignment["claims"]):
+                # The challenge of the first four batches' claims judges each and synthesizes restatements, naming
+                # the one another challenge judges from its bounded page of other pending claims.
+                others = work["other_pending"]["claims"]
+                assert [c["title"] for c in others] == ["Limit, restated"]
+                uids = {c["title"]: c["uid"] for c in [*assignment["claims"], *others]}
+                return submit(binding, {"verdicts": [_verdict_for(c) for c in assignment["claims"]], "claims": [
+                    {"uid": "", "revision": 0, "source_uids": [uids[name] for name in names], "title": title,
+                     "payload": {**dict.fromkeys(("claim", "trigger", "consequence", "grounds"), title),
+                                 "file": file, "line": None, "severity": "medium",
+                                 "evidence_refs": _decide(binding, [file])[0]["evidence_refs"]}}
+                    for title, (file, names) in _SYNTHESES.items()]})
             if scenario in {"revision", "title"} and first_round:
                 changed = {key: deepcopy(claim[key]) for key in ("uid", "revision", "source_uids", "title", "payload")}
                 changed["payload"]["evidence_refs"] = [_decide(binding, [t])[0]["evidence_refs"][0]
@@ -2952,12 +2983,21 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
         if work["kind"] == "cross_assignment":
             # Required even though no local work asked for it; it rereads original captured source.
             assert (cwd / "a.py").read_text().endswith("(count - 1)\n") and "ratio(4, 1)" in (cwd / "f.py").read_text()
-            if scenario in {"evidence-free", "salvage-fails"}:
+            if work["parents"]:
+                # Local targets left undecided are still owed to cross-assignment, after local work: this work
+                # inherits exactly the failed assignment's targets; the summary records no admission.
                 summary = next(w for w in work["retained_conclusions"]["work"] if w["work_id"] == "work:1")
-                # Its unfinished targets now belong to this work; the summary records no admission.
                 assert (summary["admitted_targets"], summary["unfinished_targets"]) == (0, 0)
                 assert work["parents"] == ["work:1"] and work["targets"]["total"] == 4
-                assert work["retained_conclusions"]["claims"] == []
+                return submit(binding, {"targets": _decide(binding, targets), "claims": []})
+            if fanout > 1:
+                # Dispatched at the start beside local work, it carries the conclusions retained then: none.
+                assert work["retained_conclusions"]["claims"] == [] and work["targets"]["total"] == 0
+                cross_arrived.set()
+                if scenario == "empty-local":
+                    # It holds its slot until every local assignment has run on the other.
+                    with anyio.fail_after(10):
+                        await local_arrived.wait()
             if scenario == "eight-batches":
                 # It reads no claim in full: one page of claim summaries within 16 KiB and of work rows, the rest
                 # counted.
@@ -2975,15 +3015,24 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
                 "payload": {"claim": "ratio(4, 1) now divides by zero.", "trigger": "Import f.py.",
                             "consequence": "ZeroDivisionError at import.", "grounds": "a.py uses count - 1.",
                             "file": "f.py", "line": None, "severity": "high", "evidence_refs": refs}}
-            if scenario == "synthesis":
-                # It admits the syntheses of retained claims first, then the spanning claim synthesizes the first.
-                retained = {c["title"]: c["uid"] for c in work["retained_conclusions"]["claims"]}
-                synthesized = _charged(binding, "review_admit", {"targets": [], "claims": [
-                    {**crossing, "title": title, "source_uids": [retained[name] for name in names],
-                     "payload": {**crossing["payload"], "claim": title}} for title, names in _SYNTHESES.items()]})
-                crossing["source_uids"] = [synthesized["admitted"]["claims"][0]["uid"]]
-            return submit(binding, {"targets": _decide(binding, targets), "claims": [crossing]})
+            # Without local conclusions, the synthesis row's cross-assignment restates a local claim, on a file of
+            # the last batch, which another challenge judges.
+            part = _owner(binding).inputs.assignment_batches[-1][0]
+            elsewhere = {"file": part["file"],
+                         "evidence_refs": _decide(binding, [part["target_id"]])[0]["evidence_refs"]}
+            restated = [{**crossing, "title": "Limit, restated",
+                         "payload": {**crossing["payload"], "claim": "Limit", **elsewhere}}]
+            return submit(binding, {"targets": _decide(binding, targets),
+                                    "claims": [crossing, *restated * (scenario == "synthesis")]})
         value = {"targets": _decide(binding, targets), "claims": []}
+        if scenario == "empty-local":
+            # Local work waits for the cross-assignment: it is dispatched before any local work closes. A
+            # sibling that the limiter admitted beside both would arrive during the pause.
+            if sum(d["kind"] == "discovery" for d in dispatches) == batches:
+                local_arrived.set()
+            with anyio.fail_after(10):
+                await cross_arrived.wait()
+            await anyio.sleep(0.05)
         if scenario == "synthesis":
             value["claims"] = [{"uid": "", "revision": 0, "source_uids": [], "title": title, "payload": {
                 **dict.fromkeys(("claim", "trigger", "consequence", "grounds"), title), "file": file, "line": None,
@@ -3199,14 +3248,15 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
     if scenario in _SCALED:
         # Five and eight batches both need two allowances, so the calls double. Investigation keeps half of
         # them: a quarter of that is protected for cross and the local shares split the rest equally. Each
-        # assignment spent one start and the cross two, so cross and challenge received what was left. The
+        # assignment spent one start and the cross two; beside local work the cross keeps its protected quarter
+        # (the serial eight batches' receives what local left) and challenge receives what was left. The
         # eight batches' claims are challenged in four conversations on equal shares. Two fail and are retried
         # on what the two that submitted with one start each left; one fails again and the other answers
         # unresolved, and its claims, now with their verdicts, exceed 64 KiB, so the last round runs three. The
         # default profile (120 calls, 2400 s) is in the first tier, so its 4500 s wall does not grow and
         # bounds the window; the explicit one (40 calls, 90 s) reaches min(2 * 90 + 120, 4500) - 120.
         base_calls, seconds, shares, cross_calls, challenge_calls, window = (
-            (120, 2400, [18] * 5, 115, [233], 4380) if default
+            (120, 2400, [18] * 5, 30, [233], 4380) if default
             else (40, 90, [3] * 2 + [4] * 6, 32, [17, 17, 18, 18, 22, 22, 23, 34, 34], 180))
         assert scaled == {"scale": 2, "tool_calls": base_calls, "effective_tool_calls": 2 * base_calls,
                           "investigation_s": seconds}
@@ -3217,14 +3267,25 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
     else:
         # 40 calls doubled: investigation 40 = local 30 (five shares of 6) + protected cross 10; challenge keeps 40.
         assert scaled == {"scale": 2, "tool_calls": 40, "effective_tool_calls": 80, "investigation_s": 90}
-        assert sorted(allocations[:5]) == [(f"work:{number}", "discovery", 6) for number in range(1, 6)]
-    cross = next(r for r in value["work"] if r["kind"] == "cross_assignment")
+        assert sorted(a for a in allocations if a[1] == "discovery") == [
+            (f"work:{number}", "discovery", 6) for number in range(1, 6)]
+    cross, *late = (r for r in value["work"] if r["kind"] == "cross_assignment")
     challenges = [d for d in dispatches if d["kind"] == "challenge"]
+    # Concurrent conversations on the one backend never exceed its hint.
+    assert peak <= fanout
+    kinds = [e["assignment"] for e in value["execution"]]
+    if fanout == 1:
+        # At a fan-out of 1 the work kinds keep the v0.42.0 sequence.
+        assert kinds == [*["discovery"] * batches, "cross_assignment", *["challenge"] * len(challenges)]
     if scenario == "empty-local":
-        assert allocations[5:] == [("work:6", "cross_assignment", 30), ("work:7", "challenge", 68)]
+        # Two slots: the cross-assignment's (with its protected floor) and local work's, which waited for it.
+        assert peak == 2 and sorted(allocations) == [*[(f"work:{n}", "discovery", 6) for n in range(1, 6)],
+                                                     ("work:6", "cross_assignment", 10), ("work:7", "challenge", 68)]
         # Phase deadlines are carved from the one review window that settings record.
-        local_deadline, cross_deadline, challenge_deadline = (dispatches[i]["deadline"] for i in (0, 5, 6))
-        assert all(d["deadline"] == local_deadline for d in dispatches[1:5])
+        local_deadline, cross_deadline, challenge_deadline = (
+            next(d["deadline"] for d in dispatches if d["kind"] == kind)
+            for kind in ("discovery", "cross_assignment", "challenge"))
+        assert all(d["deadline"] == local_deadline for d in dispatches if d["kind"] == "discovery")
         assert cross_deadline - local_deadline == pytest.approx(limits["protected_cross_assignment_s"])
         assert challenge_deadline - cross_deadline == pytest.approx(limits["protected_challenge_s"])
     if scenario in {"follow-up", "rejected-final"}:
@@ -3233,7 +3294,8 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
         assert parent["state"] == "superseded" and follow["parents"] == ["work:1"]
         assert follow["targets"] == parent["targets"][1:] and parent["admitted_targets"] == parent["targets"][:1]
         # 30 minus the charged local starts: one for each assignment, and the lookup after the rejected final batch.
-        assert allocations[5] == ("work:6", "follow_up", 25 - (scenario == "rejected-final"))
+        assert next(a for a in allocations if a[1] == "follow_up") == (
+            "work:7", "follow_up", 25 - (scenario == "rejected-final"))
     elif scenario == "native-capacity":
         halves = [r for r in value["work"] if r["kind"] == "follow_up"]
         assert [r["parents"] for r in halves] == [["work:1"], ["work:1"]]
@@ -3242,7 +3304,7 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
     elif scenario in {"evidence-free", "salvage-fails"}:
         # No follow-up without progress: the required cross-assignment inherits exactly the unfinished targets.
         assert not any(r["kind"] == "follow_up" for r in value["work"])
-        assert cross["parents"] == ["work:1"] and cross["targets"] == work["work:1"]["targets"]
+        assert [(r["parents"], r["targets"]) for r in late] == [(["work:1"], work["work:1"]["targets"])]
         # The failed work's row is written whatever went wrong while its rejected final batch was kept.
         row = next(entry for entry in value["execution"] if entry["work_id"] == "work:1")
         assert (row["accepted"], _code(row)) == (False, "backend_failure")
@@ -3251,19 +3313,22 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
             with pytest.raises(HostToolFatal, match="failed unexpectedly Acceptance may already have occurred"):
                 stale[0].admit("after", "review_admit", {"targets": [], "claims": []})
     elif scenario != "contention":
-        assert cross["targets"] == [] and cross["parents"] == []
-    *found, finding = value["findings"]
+        assert cross["targets"] == [] and cross["parents"] == [] and late == []
+    (finding,) = (f for f in value["findings"] if "divides by zero" in f["title"])
+    found = [f for f in value["findings"] if f is not finding]
     if scenario == "synthesis":
-        # A confirmed synthesis is delivered in place of each claim it names, along a chain and whatever became
+        # A cross-assignment claim restating a local one is delivered once: the challenge holding both
+        # synthesizes them, and a confirmed synthesis is delivered in place of each claim it names whatever became
         # of its other predecessors; a rejected one leaves its predecessor delivered. The sealed claims keep
         # every claim and disposition, and the report's findings are the delivered ones.
-        titles = [*_PREDECESSORS, *_SYNTHESES, finding["title"]]
+        titles = [*_PREDECESSORS, "Limit, restated", *_SYNTHESES, finding["title"]]
         assert {c["title"]: c["disposition"] for c in value["claims"]} == {
             title: "rejected" if title in _REJECTED else "confirmed" for title in titles}
-        assert [c["title"] for c in found] == ["f.py limit"]
+        assert sorted(c["title"] for c in found) == ["Limit, once", "a.py ratio"]
         report, _, rejected = (repo / ".review-output.md").read_text().partition("## Rejected concerns")
-        assert [title for title in titles if f". {title}\n" in report] == ["f.py limit", "Caller divides by zero"]
-        assert [title for title in titles if f". {title}\n" in rejected] == ["b.py value", "Limit, restated"]
+        assert {title for title in titles if f". {title}\n" in report} == {
+            "a.py ratio", "Limit, once", "Caller divides by zero"}
+        assert {title for title in titles if f". {title}\n" in rejected} == {"b.py value", "Ratio and value"}
     else:
         # Every claim is delivered confirmed, and the large row retains more than one unscaled capacity of claims.
         assert len(found) == len(value["claims"]) - 1 == (288 if scenario == "eight-batches" else 0)
@@ -3277,7 +3342,7 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
         assert len(challenges) == 2 and finding["revision"] == 2
         assert finding["revised_by"] == challenges[0]["work_id"] and challenges[1]["claims"][0]["revision"] == 2
     else:
-        assert len(challenges) == (9 if scenario == "eight-batches" else 1)
+        assert len(challenges) == {"eight-batches": 9, "synthesis": 3}.get(scenario, 1)
         assert finding["revision"] == 1 and finding["revised_by"] == cross["work_id"]
     if scenario == "eight-batches":
         # No challenge's first message holds over 64 KiB of claims, and each retry supersedes only the
@@ -3674,8 +3739,8 @@ async def test_committed_review_completes_through_native_host_tools(
         assert "<code>missing_output</code>" in report and "review profile" not in report
         # A change of five batches is one assignment per batch through the real adapter. The default
         # profile's 120 calls double: five local shares of 18, of which each assignment keeps the six its
-        # retry charged, so the cross-assignment receives 120 - 30, and the claims of batches 0-3 and of batch 4
-        # are challenged in two conversations that share 240 - 30 - 1.
+        # retry charged; the cross-assignment, beside them on Codex's hint of 8, keeps its protected 30, and the
+        # claims of batches 0-3 and of batch 4 are challenged in two conversations that share 240 - 30 - 1.
         wide = tmp_path / "wide"
         modules = {f"m{index:02d}.py": "VALUE = 1\n" for index in range(17)}
         seed_feature_branch(wide, base=modules, feature=dict.fromkeys(modules, "VALUE = 0\n"))
@@ -3686,7 +3751,7 @@ async def test_committed_review_completes_through_native_host_tools(
         assert sealed["settings"]["assignment_policy"] == {"name": "broad", "decomposed": True,
                                                           "planned_assignments": 5, "cross_assignment": "required"}
         assert sorted((e["assignment"], e["accepted"], _code(e), e["allocation"]) for e in sealed["execution"]) == [
-            ("challenge", True, None, 104), ("challenge", True, None, 105), ("cross_assignment", True, None, 90),
+            ("challenge", True, None, 104), ("challenge", True, None, 105), ("cross_assignment", True, None, 30),
             *[("discovery", True, None, 18)] * 5]
         assert sealed["terminal_result"]["analysis_state"] == "complete" and len(sealed["findings"]) == 5
         # Two processes per discovery assignment (the unsubmitted turn and its retry), one cross-assignment
