@@ -590,6 +590,15 @@ are clean, and `p_cross_needed < threshold` (validated by `validate_committed_re
 `cross_assignment` runs, top-K coupled batch pairs and bounded untrusted excerpts are supplied
 to focus investigation.
 
+The whole-change pass, `cross_assignment` work on a decomposed review and `discovery` on an
+undecomposed one, ends its first message, after the assignment line and any supplied-target,
+target-context or focused-pair blocks, with a reading procedure as host lines led by the
+dispatch token: besides defects the change suggests, check the changed code for empty,
+negative and boundary inputs; public API compatibility; consistency with sibling code; silent
+failure paths; platform and configuration assumptions; and documentation that contradicts
+code ([#2028](https://github.com/existential-birds/daydream/issues/2028)). Local discovery on
+a decomposed review, follow-up and challenge work do not receive it.
+
 ### Captured local source
 
 [`git_ops.captured_source`](../daydream/git_ops/captured_source.py) owns accepted

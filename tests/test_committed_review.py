@@ -3174,7 +3174,11 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
         standing, _, token = d["system"].rpartition("\nThis dispatch's host token: ")
         token = token.removesuffix("\n")
         standing_texts.add((d["kind"], standing))
-        framed = [f.split(f"\n{token} {_CONTEXT}\n") for f in d["prompt"].split(f"\n{token} {_SUPPLIED}\n")[1:]]
+        # Only the whole-change pass ends its first message with the token-led defect-class reading procedure.
+        procedure = "\n" + "".join(f"{token} {line}\n" for line in committed_review._DEFECT_CLASS_PROCEDURE)
+        assert d["prompt"].endswith(procedure) == (d["kind"] == ("cross_assignment" if split else "discovery"))
+        framed = [f.split(f"\n{token} {_CONTEXT}\n") for f in d["prompt"].removesuffix(procedure).split(
+            f"\n{token} {_SUPPLIED}\n")[1:]]
         assert [target for target, *_ in framed] == [
             f"{token} " + json_utils.canonical_json({k: v for k, v in returned.items() if k != "content"}).replace(
                 "\u2028", "\\u2028").replace("\u2029", "\\u2029").replace("\x85", "\\u0085").replace(

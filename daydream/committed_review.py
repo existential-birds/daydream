@@ -1177,6 +1177,26 @@ _FOCUSED_CROSS_INSTRUCTIONS = (
     "source via review_source before making any cross-file claim.\n")
 
 
+# The whole-change pass's reading procedure (#2028): six defect classes earlier reviews miss, sent only in the first
+# message of cross_assignment work on a decomposed change and of discovery otherwise, each line led by the host token.
+_DEFECT_CLASS_PROCEDURE = (
+    "Reading procedure: besides the defects the change itself suggests, check the changed code for each class "
+    "below, which earlier reviews of changes like this one miss, and report each defect you verify in source:",
+    "1. Empty, negative and boundary inputs: empty collections and strings, zero, negative, maximum and missing "
+    "values, first and last iterations.",
+    "2. Public API compatibility: changed signatures, defaults, return values, names, formats and behavior that "
+    "existing callers or users rely on.",
+    "3. Consistency with sibling code: whether the change does what neighboring code of the same kind (sibling "
+    "handlers, adapters, files, tests) does.",
+    "4. Silent failure paths: swallowed or uncaught errors, ignored results, fallbacks that hide failure, cleanup "
+    "skipped on error.",
+    "5. Platform and configuration assumptions: hardcoded paths, operating system, versions, dependencies, "
+    "environment and settings the code assumes.",
+    "6. Documentation that contradicts code: comments, docstrings, READMEs, specs and changelogs whose statements "
+    "the code does not meet.",
+)
+
+
 def _instruction_json(value: Any) -> str:
     """Canonical JSON for a host line, with DEL and the Unicode line separators escaped.
 
@@ -2344,6 +2364,8 @@ class _Schedule:
                     pair.advisory_entry(),
                     f"{pair.excerpt_a}\n{pair.excerpt_b}",
                 )
+            if kind == ("cross_assignment" if self.decompose else "discovery"):
+                prompt += "\n" + "".join(f"{token} {line}\n" for line in _DEFECT_CLASS_PROCEDURE)
             phase = DaydreamPhase.CHALLENGE if kind == "challenge" else DaydreamPhase.REVIEW
             # Each work item is its own phase interval, so its invocation's time is attributed to its phase.
             async with phase_scope(phase, stage=f"committed-{kind.replace('_', '-')}"):
