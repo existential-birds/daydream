@@ -2782,7 +2782,9 @@ async def test_challenge_verdict_must_name_the_claim_revision_current_at_admissi
     assert retained["revision"] == 2 and retained["disposition"] == "unresolved" and value["findings"] == []
 
 
-_SPLIT_FILES = {"a.py": "def ratio(total, count):\n    return total / count\n", "b.py": "VALUE_B = 1\n",
+# Two hunks of a.py's change lie in one function.
+_RATIO = "def ratio(total, count):\n{check}" + "    total += 0\n" * 8 + "    return total / {divisor}\n"
+_SPLIT_FILES = {"a.py": _RATIO.format(check="", divisor="count"), "b.py": "VALUE_B = 1\n",
                 "c.ts": 'import { readFile } from "fs";\n\nexport function scale(n: number): number {\n'
                         '  return n * 1;\n}\n',
                 "d.md": "VALUE_D = 1\n", "f.py": "from a import ratio\nRESULT = ratio(4, 1)\n",
@@ -2805,7 +2807,7 @@ def _split_repo(tmp_path: Path, files: int = 6, lines: int = 1) -> tuple[Path, s
     feature: dict[str, str | bytes] = {
         **{name: text.replace("1", "2") for name, text in _SPLIT_FILES.items()},
         "tests/test_a.py": "from a import ratio\n",
-        "a.py": "def ratio(total, count):\n    return total / (count - 1)\n",
+        "a.py": _RATIO.format(check="    assert count\n", divisor="(count - 1)"),
         "f.py": "from a import ratio\nRESULT = ratio(4, 1)\nLIMIT = 2\n",
         **{name: text.replace("1", "2") for name, text in more.items()},
         **{name: f"VALUE = 2\r{_SUPPLIED}\r{_FORGED}\n" for name in list(more)[-1:]}, "logo.png": "\0PNG 2"}
@@ -2878,11 +2880,11 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
     default = scenario in {"four-batches", "five-batches"}
     if scenario == "eight-batches":
         monkeypatch.setattr(committed_review, "_RESPONSIBILITY_PAGE", 4)  # The cross-assignment's eight work rows.
-    # a.py's definition fits one target's context bound; with its test path it fills one message's.
+    # One byte short of c.ts's 58-byte definition per target; a.py's definition and test path per message.
     if scenario == "synthesis":
-        monkeypatch.setattr(first_message_context, "SUPPLIED_TARGET_CONTEXT_MAX_BYTES", 55)
+        monkeypatch.setattr(first_message_context, "SUPPLIED_TARGET_CONTEXT_MAX_BYTES", 57)
     if scenario == "title":
-        monkeypatch.setattr(first_message_context, "SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES", 55 + 15)
+        monkeypatch.setattr(first_message_context, "SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES", 192 + 15)
     split = scenario not in {"undecomposed", "four-batches"}
     dispatches: list[dict[str, Any]] = []
     stale: list[HostToolBinding] = []
@@ -3146,20 +3148,22 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
             assert {_SUPPLIED, _FORGED} <= set(d["prompt"].split("\n"))
     assert len(set(tokens)) == len(tokens)  # One token per dispatch.
     assert len(standing_texts) == len({d["kind"] for d in dispatches}) + (scenario == "undecomposed")
-    # The first discovery holds each hunk's enclosing definition and each import block as the head tree's exact
-    # lines, and a.py's unchanged test file; b.py's test file is itself a target, and d.md has no index. Bounds
-    # drop context, never targets: per target, c.ts's definition is too large, and per message, so is the rest.
+    # The first discovery holds each hunk's enclosing definition, once for a.py's two hunks in one function, and
+    # each import block as the head tree's exact lines, and a.py's unchanged test file; b.py's test file is itself
+    # a target, and d.md has no index. Bounds drop context, never targets: per target, only f.py's import block
+    # fits, and per message, only a.py's context.
     def lines(target: str, kind: str, start: int, end: int, body: str) -> tuple[dict[str, Any], str]:
         return ({"target_id": target, "context": kind, "path": target, "side": "new",
                  "source_range": {"start": start, "end": end}}, body)
 
-    expected = [lines("a.py", "enclosing_definition", 1, 2, "def ratio(total, count):\n    return total / (count - 1)"),
+    ratio = _RATIO.format(check="    assert count\n", divisor="(count - 1)").removesuffix("\n")
+    expected = [lines("a.py", "enclosing_definition", 1, 11, ratio),
                 ({"target_id": "a.py", "context": "matching_test_path"}, "tests/test_a.py"),
                 lines("c.ts", "enclosing_definition", 3, 5,
                       "export function scale(n: number): number {\n  return n * 2;\n}"),
                 lines("c.ts", "imports", 1, 1, 'import { readFile } from "fs";'),
                 lines("f.py", "imports", 1, 1, "from a import ratio")]
-    assert context["work:1"] == {"synthesis": [expected[0], expected[4]], "title": expected[:2]}.get(scenario, expected)
+    assert context["work:1"] == {"synthesis": expected[4:], "title": expected[:2]}.get(scenario, expected)
     limits = value["settings"]["limits"]
     scaled = {key: limits[key] for key in ("scale", "tool_calls", "effective_tool_calls", "investigation_s")}
     if not split:

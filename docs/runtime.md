@@ -354,7 +354,8 @@ are kept. The cross-assignment and every challenge are supplied no targets.
 Each supplied target is followed by bounded context the host reads from the captured head
 tree alone, with no model or network call, when the target's file has a language index
 (`LANGUAGES` in [`tree_sitter_index/runtime.py`](../daydream/tree_sitter_index/runtime.py)):
-the innermost definition enclosing each of its hunks' added lines, the file's top-level
+the innermost definition enclosing each of its hunks' added lines (once per definition, and
+none for a continuation fragment, whose lines its repeated hunk header does not number), the file's top-level
 import block, and the path (not the content) of the first conventionally named test file
 that exists in the captured tree and is not a changed file, so not a target. Each block is framed as host
 lines with the dispatch token, labelled untrusted repository bytes, and its description

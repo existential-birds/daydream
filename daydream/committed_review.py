@@ -2270,8 +2270,8 @@ class _Schedule:
             await anyio.to_thread.run_sync(review.check)
             supplied_context = await anyio.to_thread.run_sync(
                 supplied_target_context, repo,
-                [(target, (part := review.inputs.by_id[target]).assignment["file"], part.diff)
-                 for target in work.targets], self._diff_by_file.keys(),
+                [((part := review.inputs.by_id[target]).assignment, part.diff) for target in work.targets],
+                self._diff_by_file.keys(),
             ) if supplied else []
             for target in work.targets if supplied else ():
                 returned = review.lookup({"target_id": target, "path": None, "historical_context": None,

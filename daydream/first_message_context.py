@@ -172,8 +172,9 @@ def _changed_spans(path: str, diff: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _target_blocks(repo: Path, target_id: str, path: str, diff: str, changed_files: Collection[str]) -> list[Block]:
+def _target_blocks(repo: Path, target: Mapping[str, Any], diff: str, changed_files: Collection[str]) -> list[Block]:
     """Every context block of one target in order: enclosing definitions, import blocks, matching test path."""
+    target_id, path = target["target_id"], target["file"]
     if language_for_path(path) is None:
         return []
     text = read_confined_utf8(repo, path)
@@ -188,11 +189,15 @@ def _target_blocks(repo: Path, target_id: str, path: str, diff: str, changed_fil
 
     blocks: list[Block] = []
     definitions = [(cast(int, d["line"]), cast(int, d["end_line"])) for d in definitions_in_source(path, source)]
-    for low, high in _changed_spans(path, diff):
+    # A continuation repeats its hunk's header over a later chunk, so its lines do not count from that header.
+    spans = [] if target["kind"] == "continuation" else _changed_spans(path, diff)
+    innermost: dict[tuple[int, int], None] = {}  # One block per definition, however many hunks it holds.
+    for low, high in spans:
         enclosing = [(start, end) for start, end in definitions if start <= low and high <= end]
         if enclosing:
             # The innermost definition: a method, not its class.
-            blocks.append(excerpt("enclosing_definition", *min(enclosing, key=lambda span: span[1] - span[0])))
+            innermost[min(enclosing, key=lambda span: span[1] - span[0])] = None
+    blocks.extend(excerpt("enclosing_definition", start, end) for start, end in innermost)
     # Adjacent import statements, or ones only blank lines separate, form one block.
     merged: list[list[int]] = []
     for start, end in import_line_ranges(path, source):
@@ -210,18 +215,19 @@ def _target_blocks(repo: Path, target_id: str, path: str, diff: str, changed_fil
 
 def supplied_target_context(
     repo: Path,
-    targets: Sequence[tuple[str, str, str]],
+    targets: Sequence[tuple[Mapping[str, Any], str]],
     changed_files: Collection[str],
 ) -> list[Block]:
-    """Bounded head-tree context for ``(target_id, file, diff)`` targets, in target order.
+    """Bounded head-tree context for ``(assignment, diff)`` targets, in target order.
 
     A file in *changed_files*, the review's changed files, is never listed as a matching test. Bounds and
     deduplication follow docs/runtime.md's supplied-target contract; target bytes are never budgeted.
     """
     def blocks() -> Iterable[Block]:
         held: set[tuple[str, str, str]] = set()  # (file, context kind, source range) of kept blocks
-        for target_id, path, diff in targets:
-            fresh = [(meta, body) for meta, body in _target_blocks(repo, target_id, path, diff, changed_files)
+        for target, diff in targets:
+            path = target["file"]
+            fresh = [(meta, body) for meta, body in _target_blocks(repo, target, diff, changed_files)
                      if (path, meta["context"], repr(meta.get("source_range"))) not in held]
             kept = budget_prefix(fresh, SUPPLIED_TARGET_CONTEXT_MAX_BYTES)
             held.update((path, meta["context"], repr(meta.get("source_range"))) for meta, _ in kept)
