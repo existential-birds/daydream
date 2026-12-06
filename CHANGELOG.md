@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-06
+
 ### Added
 
 - **agent skills:** Add the `abstraction-hunt` skill for choosing the next refactor. It runs
@@ -3776,7 +3778,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.42.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.43.0...HEAD
+[0.43.0]: https://github.com/existential-birds/daydream/compare/v0.42.0...v0.43.0
 [0.42.0]: https://github.com/existential-birds/daydream/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/existential-birds/daydream/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/existential-birds/daydream/compare/v0.39.1...v0.40.0
