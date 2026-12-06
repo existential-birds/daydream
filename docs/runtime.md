@@ -331,8 +331,9 @@ one discovery work covers every target: a change of at most four batches, or one
 profile is too small to leave every batch two starts. A change of only host-decided targets has
 no batch and plans no assignment. No setting selects another rule. The
 `[pipeline] assignment_policy` profile key is removed, and a profile that still sets it is refused before any review work with a
-message naming the key. Split work runs concurrently under
-`anyio.CapacityLimiter(effective_fanout_concurrency(10, backend))`, by default ten at a
+message naming the key. Split work runs concurrently under one
+`anyio.CapacityLimiter(effective_fanout_concurrency(10, backend))` per backend, shared by
+every round and the cross-assignment on it, by default ten at a
 time on Pi, eight on Claude and Codex and two on Antigravity, each in a forked trajectory;
 `DAYDREAM_FANOUT_CONCURRENCY` sets a lower or higher hint, up to ten.
 `settings.assignment_policy` records `name` (always `broad`), `decomposed`,
@@ -369,11 +370,22 @@ the assignment was dispatched and that a `decided` state in them can be stale on
 
 After the split, follow-up work inherits a closed local work's unfinished targets
 only when that work admitted progress; work that failed native-capacity preflight
-without progress is split in two instead. The host then dispatches one
+without progress is split in two instead. The host dispatches one
 `cross_assignment` work over the original captured source and full catalog even when
 local work found nothing (unless opt-in System 1 cross-assignment gating records a
-validated host no-op below). It inherits every unfinished target and searches for defects
-spanning assignments. Its `retained_conclusions` are one bounded page: a summary of each
+validated host no-op below), which searches for defects spanning assignments. At a
+fan-out above 1, without that gate, it is planned and dispatched at the start on one
+slot of the discovery limiter, beside local discovery, with `X` calls and the 1/2
+deadline; it holds no target, and if local work and follow-ups leave targets undecided, a
+second `cross_assignment` work inherits exactly those after local work closes, on the
+investigation calls left. At a fan-out of 1, or with the gate configured, it is dispatched
+after local work and follow-ups and inherits every unfinished target. Its first message
+carries the conclusions retained when it is dispatched (none at the start), so a
+cross-assignment claim can restate a local one: challenge work is told to judge each and
+submit one new claim whose `source_uids` name the restatements, delivered in their place
+once a fresh challenge confirms it. Each challenge's `work.other_pending` summarizes the
+pending claims other challenges judge, one page bounded as `retained_conclusions` claims are
+(`omitted` counts the rest), so a restatement split across challenge groups can be named. Its `retained_conclusions` are one bounded page: a summary of each
 claim (uid, revision, title, file, line, disposition and originating work) for as many
 claims as fit 16 KiB, as the catalog page is bounded, and a row for each of the first 256
 local works, with `claims_omitted` and `work_omitted` counting the rest. No tool returns a
@@ -464,7 +476,7 @@ When split, each batch's work receives an equal share of `I - X` (earlier work t
 the remainder; or a risk-weighted share when System 1 target triage is enabled, below) and runs until 3/8 of the review window, cross-assignment until 1/2 and
 challenge for the rest. Otherwise discovery receives `I` and runs until 1/2. Work the
 local deadline cuts short or finds expired closes with `host_wall_budget_exhaustion`
-and keeps what it admitted; the cross-assignment inherits the rest. Earlier work cannot
+and keeps what it admitted; cross-assignment work inherits the rest. Earlier work cannot
 spend later reserves; unspent capacity carries forward. Challenge takes every pending
 revision not held by live work in fresh contexts: one per four planned batches of the
 claims' files (a file belongs to its first batch), split again where one would hold over

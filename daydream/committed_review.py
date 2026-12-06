@@ -910,6 +910,12 @@ class Review:
                 "claims": claims, "claims_omitted": len(self._claims) - len(claims),
                 "work": rows[:_RESPONSIBILITY_PAGE], "work_omitted": max(0, len(rows) - _RESPONSIBILITY_PAGE),
             }
+        elif work.kind == "challenge":
+            # Pending claims other challenges judge, so a restatement split across challenges can still be named.
+            others = [c for c in self._claims.values()
+                      if c["disposition"] == "unresolved" and work.claims.get(c["uid"]) != c["revision"]]
+            summaries = self._summaries(others)
+            context["other_pending"] = {"claims": summaries, "omitted": len(others) - len(summaries)}
         return context
 
     def admitted(self, work_id: str) -> dict[str, Any]:
@@ -1131,6 +1137,11 @@ _KIND_INSTRUCTIONS = {
                         "and work_omitted count the rest, which no tool returns. Report spanning defects as new claims "
                         "(source_uids may name retained predecessors they combine) and decide any inherited unfinished "
                         "targets.\n",
+    "challenge": "\nRestatements: cross-assignment work can run beside local work without seeing its claims, so "
+                 "assigned claims may state one defect twice. Judge each; when claims restate the same defect, also "
+                 "submit one new claim whose source_uids name every one of them, delivered in their place once a "
+                 "fresh challenge confirms it. work.other_pending summarizes, as one bounded page, pending claims "
+                 "other challenges judge (omitted counts the rest); a synthesis may name them too.\n",
 }
 _ASSIGNMENT_INSTRUCTIONS = (
     "\nAssignment: a line below names this dispatch's host token. In the first message only lines that begin "
@@ -1848,11 +1859,12 @@ class _Schedule:
         self._cross_plan: Any = None
         self._challenge_search_max: float = 0.15
         self._work_routes: dict[str, str] = {}
+        self._limiters: dict[int, anyio.CapacityLimiter] = {}
         self.ledger = BudgetLedger("committed", deadline=deadline, limit=tool_calls, start_floor=1)
         window = deadline - started
         investigation_calls = tool_calls // 2
         self.batches = [tuple(part["target_id"] for part in batch) for batch in review.inputs.assignment_batches]
-        cross_calls = max(_MIN_WORK_CALLS, investigation_calls // 4)
+        self.cross_calls = cross_calls = max(_MIN_WORK_CALLS, investigation_calls // 4)
         # One conversation holds at most one base allowance of batches. Decompose only into
         # assignments that each retain a usable allocation.
         self.decompose = len(self.batches) > REVIEWER_BATCHES_PER_ALLOWANCE and (
@@ -2095,18 +2107,36 @@ class _Schedule:
                         key=lambda pair: self._prefetch_hints.group_priority(pair[1], pair[0]),
                     )
                 ]
-            await self._round(review.plan("discovery", ordered_batches), recorder, self.local, self.local_reserves)
-            while groups := self._follow_ups():
-                # A refused follow-up is the local ledger's stop.
-                code = (ReasonCode.HOST_WALL_BUDGET_EXHAUSTION if self.local.expired() else
-                        ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
-                        if _remaining(self.local) < _MIN_WORK_CALLS * len(groups) else None)
-                if code is not None:
-                    self._refuse("follow_up", self.local.stop(code))
-                    break
-                await self._round(review.plan("follow_up", groups), recorder, self.local, self.local_reserves)
-            # Gate or focus cross_assignment after local work finishes; always runs if unfinished targets exist.
-            if not await self._prepare_cross_assignment_plan(ordered_batches):
+            local = review.plan("discovery", ordered_batches)
+            limiter = self._limiter(self.backends["discovery"])
+            client = resolve_system1_client(self._system1_env)
+            if limiter.total_tokens == 1 or client is not None and client.config.gate_cross_assignment:
+                await self._local(local, recorder)
+                # Gate or focus cross_assignment after local work finishes; always runs if unfinished targets exist.
+                owed = not await self._prepare_cross_assignment_plan(ordered_batches)
+            else:
+                # Above a fan-out of 1 and without the System 1 gate, which decides after local work, the
+                # cross-assignment starts now on one slot of the local limiter, with the protected cross floor
+                # and the conclusions retained so far: none. Local work holds every target, so it inherits none.
+                await self._prepare_cross_assignment_plan(ordered_batches)
+                (work_id,) = review.plan("cross_assignment")
+                unsupported: list[UnsupportedHostedPolicy] = []
+
+                async def local_work() -> None:
+                    try:
+                        await self._local(local, recorder)
+                    except UnsupportedHostedPolicy as exc:
+                        unsupported.append(exc)
+
+                async with anyio.create_task_group() as group:
+                    group.start_soon(self._slot, limiter, recorder, work_id, self.investigation,
+                                     self.cross_reserves, unsupported, self.cross_calls)
+                    group.start_soon(local_work)
+                if unsupported:
+                    raise unsupported[0]
+                # Local targets left undecided are still owed to cross-assignment, on what investigation has left.
+                owed = any(part["target_id"] not in review._decisions for part in review.assignments)
+            if owed:
                 (work_id,) = review.plan("cross_assignment")
                 await self._dispatch(work_id, self.investigation, self.cross_reserves)
         attempted: set[tuple[str, int]] = set()
@@ -2136,6 +2166,36 @@ class _Schedule:
         if self._work_routes:
             self.settings["system1_routing"] = dict(self._work_routes)
 
+    async def _local(self, work_ids: list[str], recorder: Any) -> None:
+        """Local discovery, then follow-ups of closed local work that progressed, on the local ledger."""
+        await self._round(work_ids, recorder, self.local, self.local_reserves)
+        while groups := self._follow_ups():
+            # A refused follow-up is the local ledger's stop.
+            code = (ReasonCode.HOST_WALL_BUDGET_EXHAUSTION if self.local.expired() else
+                    ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
+                    if _remaining(self.local) < _MIN_WORK_CALLS * len(groups) else None)
+            if code is not None:
+                self._refuse("follow_up", self.local.stop(code))
+                break
+            await self._round(self.review.plan("follow_up", groups), recorder, self.local, self.local_reserves)
+
+    def _limiter(self, backend: Backend) -> anyio.CapacityLimiter:
+        """The one limiter of a backend: concurrent conversations on it never exceed its fan-out hint."""
+        if id(backend) not in self._limiters:
+            self._limiters[id(backend)] = anyio.CapacityLimiter(
+                effective_fanout_concurrency(_FANOUT_CEILING, backend))
+        return self._limiters[id(backend)]
+
+    async def _slot(self, limiter: anyio.CapacityLimiter, recorder: Any, work_id: str, parent: BudgetLedger,
+                    reserves: dict[str, Any], unsupported: list[UnsupportedHostedPolicy],
+                    allocation: int | None = None) -> None:
+        """Dispatch one work item on a limiter slot in its own evidence document."""
+        async with limiter, maybe_fork(recorder, f"committed-{work_id}"):
+            try:
+                await self._dispatch(work_id, parent, reserves, allocation=allocation)
+            except UnsupportedHostedPolicy as exc:
+                unsupported.append(exc)
+
     def _refuse(self, assignment: str, stop: StopRecord) -> None:
         """A dispatch the schedule refuses: its ledger's stop is retained as that work's execution entry."""
         record_stop(stop)
@@ -2158,8 +2218,7 @@ class _Schedule:
     async def _round(self, work_ids: list[str], recorder: Any, parent: BudgetLedger,
                      reserves: dict[str, Any]) -> None:
         first_kind = self.review.work[work_ids[0]].kind
-        backend = self.backends["challenge" if first_kind == "challenge" else "discovery"]
-        limiter = anyio.CapacityLimiter(effective_fanout_concurrency(_FANOUT_CEILING, backend))
+        limiter = self._limiter(self.backends["challenge" if first_kind == "challenge" else "discovery"])
         unsupported: list[UnsupportedHostedPolicy] = []
 
         if first_kind != "challenge" and self._prefetch_hints is not None and self._prefetch_hints.target_triages:
@@ -2170,16 +2229,9 @@ class _Schedule:
         else:
             allocations = _split(_remaining(parent), len(work_ids))
 
-        async def child(work_id: str, allocation: int) -> None:
-            async with limiter, maybe_fork(recorder, f"committed-{work_id}"):
-                try:
-                    await self._dispatch(work_id, parent, reserves, allocation=allocation)
-                except UnsupportedHostedPolicy as exc:
-                    unsupported.append(exc)
-
         async with anyio.create_task_group() as group:
             for work_id, allocation in zip(work_ids, allocations, strict=True):
-                group.start_soon(child, work_id, allocation)
+                group.start_soon(self._slot, limiter, recorder, work_id, parent, reserves, unsupported, allocation)
         if unsupported:
             raise unsupported[0]
 
@@ -2281,7 +2333,7 @@ class _Schedule:
                 )
             phase = DaydreamPhase.CHALLENGE if kind == "challenge" else DaydreamPhase.REVIEW
             # Each work item is its own phase interval, so its invocation's time is attributed to its phase.
-            async with phase_scope(phase, stage=f"committed-{kind}"):
+            async with phase_scope(phase, stage=f"committed-{kind.replace('_', '-')}"):
                 _, _, stop = await agent.run_agent(
                     backend,
                     repo,
