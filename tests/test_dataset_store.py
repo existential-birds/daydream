@@ -76,10 +76,15 @@ def test_current_record_reads_reject_orphaned_observations(store: LocalRecordSto
 def test_download_source_refuses_symlink_without_touching_target(store: LocalRecordStore, tmp_path: Path) -> None:
     outside = tmp_path / "outside.json"
     outside.write_text("operator data")
-    (store.root / "source.json").symlink_to(outside)
+    source_path = store.root / "source.json"
+    source_path.symlink_to(outside)
     with pytest.raises(StoreError, match="unsafe_storage_path"):
         store.record_download_source({"revision": "a" * 40}, **store.read_records())
     assert outside.read_text() == "operator data"
+    source_path.unlink()
+    source_path.write_text("[]")
+    with pytest.raises(StoreError, match="invalid_download_source|unsafe_storage_path"):
+        store.select_snapshot(observed_before="2100-01-01T00:00:00Z")
 
 
 def test_invalid_mutations_are_withheld(store: LocalRecordStore) -> None:
@@ -182,6 +187,8 @@ def test_failed_commit_is_not_visible_and_abandoned_staging_recovers_privately(
             store.commit_run(run_record("retry"))
         assert "credentials" not in str(error.value)
     assert [run["run_id"] for run in read_records(store).runs] == ["run-1"]
+    now_epoch = 1_760_000_000.0
+    monkeypatch.setattr("daydream.dataset.time", SimpleNamespace(time=lambda: now_epoch))
     abandoned = store.root / "runs" / "record-abandoned.tmp"
     abandoned.write_bytes(b'{"partial":')
     os.utime(abandoned, (0, 0))
@@ -194,6 +201,7 @@ def test_failed_commit_is_not_visible_and_abandoned_staging_recovers_privately(
         with open(store.root / ".lock", "rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         live, = (store.root / "runs").glob("*.tmp")
+        os.utime(live, (now_epoch, now_epoch))
         with monkeypatch.context() as shared:
             shared.setattr(fcntl, "flock", lambda descriptor, operation: None)
             assert store.commit_run(run_record("concurrent")).diagnostics == () and live.exists()
@@ -387,15 +395,6 @@ def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp
         materialize_run_directory(jsonl_path, symlink_dest)
     with pytest.raises(ValueError, match="run record has no trajectory documents"):
         materialize_run_directory(no_traj_line + b"\n", mat_root / "no-docs")
-
-
-def test_download_source_read_refuses_unsafe_provenance(
-    store: LocalRecordStore, tmp_path: Path,
-) -> None:
-    path = store.root / "source.json"
-    path.write_text("[]")
-    with pytest.raises(StoreError, match="invalid_download_source|unsafe_storage_path"):
-        store.select_snapshot(observed_before="2100-01-01T00:00:00Z")
 
 
 async def test_commit_run_preserves_request_contexts_and_step_redaction_flags(tmp_path: Path) -> None:

@@ -56,6 +56,7 @@ from tests.harness.claude_sdk import (
     patch_claude_sdk,
     scripted_client,
 )
+from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, init_repo, write_and_stage
 from tests.harness.trajectory import make_recorder, read_trajectory
 
@@ -67,18 +68,13 @@ def patch_sdk(monkeypatch: pytest.MonkeyPatch) -> Any:
     return _patch
 
 
-def _capturing_client(captured: dict[str, Any]) -> type:
-    """A scripted client that records the ``ClaudeAgentOptions`` it was built with."""
-    return scripted_client(
-        [MockAssistantMessage(content=[MockTextBlock(text="OK")]), MockResultMessage(total_cost_usd=0.01)],
-        captured=captured,
-    )
-
-
 def _capturing_backend(apply_patch: Any, **kwargs: Any) -> tuple[ClaudeBackend, dict[str, Any]]:
     """Patch the SDK with a capturing client and build a backend sharing its capture."""
     captured: dict[str, Any] = {}
-    apply_patch(_capturing_client(captured))
+    apply_patch(scripted_client(
+        [MockAssistantMessage(content=[MockTextBlock(text="OK")]), MockResultMessage(total_cost_usd=0.01)],
+        captured=captured,
+    ))
     return ClaudeBackend(model="opus", **kwargs), captured
 
 
@@ -723,8 +719,9 @@ async def test_host_tools_complete_through_both_sdk_startup_routes(
     source = "".join(f"line {number:06d} \"quoted\" \\\\ value\n" for number in range(3300))
     write_and_stage(repo, "source.py", source)
     commit(repo, "source")
+    FakeClock(monotonic_value=100.0).install(monkeypatch)
     conversations: dict[str, int] = {}
-    sibling_started, sibling_closed = asyncio.Event(), threading.Event()
+    sibling_started, sibling_closed, sibling_release = asyncio.Event(), threading.Event(), threading.Event()
     loop = asyncio.get_running_loop()
 
     def respond(body: dict[str, Any]) -> Turn:
@@ -733,15 +730,17 @@ async def test_host_tools_complete_through_both_sdk_startup_routes(
         step = conversations[role] = conversations.get(role, 0) + 1
         if role == "SIBLING":
             loop.call_soon_threadsafe(sibling_started.set)
+            if route == "run_local":
+                # Hold the first response until sibling cancellation completes so it cannot race turn completion.
+                sibling_release.wait(60)
             return tool("other", "mcp__daydream__review_source", {"path": "source.py"}) if step == 1 else Turn(
                 text="stopped")
         if role == "FAILING":
-            # Without the host's interrupt the model would keep calling for eleven more turns.
-            return tool(f"missing-{step}", "mcp__daydream__review_source", {"path": "missing.py"}) if (
-                step < 12) else Turn(text="stopped")
+            return tool("missing-1", "mcp__daydream__review_source", {"path": "missing.py"}) if (
+                step == 1) else Turn(text="stopped")
         if step == 2:
             # The main conversation continues only after its sibling is fully cancelled.
-            assert sibling_closed.wait(20)
+            assert sibling_closed.wait(60)
         script = [
             tool("look", "mcp__daydream__review_source", {"path": "source.py"}),
             # The CLI refuses an unoffered tool before PreToolUse; a denied Bash reaches the guards.
@@ -761,6 +760,7 @@ async def test_host_tools_complete_through_both_sdk_startup_routes(
     backend = ClaudeBackend(model=MODEL, execution_input=execution)
     captured: list[ClaudeAgentOptions] = []
     authority_at_disconnect: list[bool] = []
+    interrupted: list[Any] = []
     client_name = "_RunLocalClaudeSDKClient" if route == "run_local" else "ClaudeSDKClient"
     original = getattr(claude_backend, client_name)
     other = _host_binding(repo, BudgetLedger("sibling", deadline=clock.monotonic() + 60, limit=8), [])
@@ -769,6 +769,10 @@ async def test_host_tools_complete_through_both_sdk_startup_routes(
         def __init__(self, *, options: ClaudeAgentOptions, **kwargs: Any) -> None:
             captured.append(options)
             super().__init__(options=options, **kwargs)
+
+        async def interrupt(self) -> None:
+            interrupted.append(self.options.system_prompt)
+            await super().interrupt()
 
         async def disconnect(self) -> None:
             if self.options.system_prompt == "SIBLING assignment":
@@ -784,22 +788,25 @@ async def test_host_tools_complete_through_both_sdk_startup_routes(
     async def sibling() -> None:
         stream = backend.execute(repo, "Inspect", output_schema=_VERDICT, read_only=True, persist_session=False,
                                  review_instructions="SIBLING assignment", host_tools=other)
-        if route == "ordinary":
-            async for event in stream:
-                if isinstance(event, ToolStartEvent):
-                    break
-            await stream.aclose()
-        else:
-            async def consume() -> None:
-                async for _ in stream:
-                    pass
+        try:
+            if route == "ordinary":
+                async for event in stream:
+                    if isinstance(event, ToolStartEvent):
+                        break
+                await stream.aclose()
+            else:
+                async def consume() -> None:
+                    async for _ in stream:
+                        pass
 
-            consumer = asyncio.create_task(consume())
-            await sibling_started.wait()
-            consumer.cancel()  # CancelledError reaches the adapter mid-stream, not GeneratorExit.
-            with suppress(asyncio.CancelledError):
-                await consumer
-        sibling_closed.set()
+                consumer = asyncio.create_task(consume())
+                await sibling_started.wait()
+                consumer.cancel()  # CancelledError reaches the adapter mid-stream, not GeneratorExit.
+                with suppress(asyncio.CancelledError):
+                    await consumer
+        finally:
+            sibling_release.set()
+            sibling_closed.set()
 
     async def main() -> Any:
         async with recorder:
@@ -827,7 +834,7 @@ async def test_host_tools_complete_through_both_sdk_startup_routes(
                                                host_tools=failing):
                     pass
             assert failed.value.code == "callback_failed" and failing.fatal_error is failed.value
-            assert not failing.accepted and failing.cleanup_complete and conversations["FAILING"] < 12
+            assert not failing.accepted and failing.cleanup_complete and "FAILING assignment" in interrupted
             # A registration fault leaves the model unstarted: no provider request is made.
             before = len(provider.requests)
             monkeypatch.setattr(claude_backend, "_sdk_mcp_servers", lambda options: {})

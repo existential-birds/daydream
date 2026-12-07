@@ -1,7 +1,6 @@
 """Integration tests for the full review-fix-test flow."""
 import asyncio
 import json
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -13,9 +12,9 @@ from daydream.remote_ci import RemoteCITarget, pending_remote_ci_verdict, write_
 from daydream.run_config import RunConfig
 from daydream.runner import run
 from daydream.trajectory import RUN_DOCUMENT_NAME
-from tests.harness.fake_gh import FakeGh
-from tests.harness.git_helpers import bare_remote, commit as _commit, git as _git, init_repo as _init_repo
-from tests.harness.processes import wait_for_process_group_exit
+from tests.harness.fake_gh import FakeGh, read_blocking_pids
+from tests.harness.git_helpers import bare_remote, git as _git, seed_feature_branch
+from tests.harness.processes import wait_for_process_group_gone
 from tests.harness.remote_ci import (
     finish_remote_ci_fake,
     seed_pr_identity,
@@ -41,51 +40,21 @@ def _remote_ci_phase_end(trajectory: dict[str, Any]) -> dict[str, Any]:
     return remote_ends[0]
 
 
-def _remote_ci_push_project(tmp_path: Path) -> tuple[Path, Path, Path, str]:
-    """Create a spaced-path checkout pushed through a truthful GitHub URL."""
-    project = tmp_path / "remote ci project"
-    project.mkdir()
-    (project / "main.py").write_text("def hello():\n    return 'world'\n")
-    _init_repo(project)
-    _git(project, "add", "main.py")
-    _commit(project, "base")
-    _git(project, "checkout", "-b", "feature")
-    (project / "main.py").write_text("def hello():\n    return 'universe'\n")
-    _git(project, "add", "main.py")
-    _commit(project, "feature")
-    remote = bare_remote(tmp_path / "remote ci origin.git")
-    raw_remote = "https://github.com/fork-user/project.git"
-    _git(project, "config", f"url.{remote.resolve().as_uri()}.insteadOf", raw_remote)
-    _git(project, "remote", "add", "origin", raw_remote)
-    marker = tmp_path / "pre push hook ran"
-    return project, remote, marker, raw_remote
-
-async def _wait_for_remote_ci_pids(path: Path, *, sha_path: Path, runner_task: asyncio.Task[int]) -> dict[str, int]:
-    while not sha_path.exists():
-        if runner_task.done():
-            try:
-                result = runner_task.result()
-            except BaseException as exc:
-                raise AssertionError("runner ended before reaching the remote-CI push boundary") from exc
-            raise AssertionError(f"runner exited {result} before reaching the remote-CI push boundary")
-        await asyncio.sleep(0.01)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if runner_task.done():
+async def _wait_for_remote_ci_pids(path: Path, *, runner_task: asyncio.Task[int]) -> dict[str, int]:
+    reader = asyncio.create_task(read_blocking_pids(path))
+    try:
+        done, _ = await asyncio.wait({reader, runner_task}, return_when=asyncio.FIRST_COMPLETED)
+        if runner_task in done:
             try:
                 result = runner_task.result()
             except BaseException as exc:
                 raise AssertionError("runner ended before the blocking remote-CI process started") from exc
             raise AssertionError(f"runner exited {result} before the blocking remote-CI process started")
-        try:
-            value = json.loads(path.read_text())
-        except (FileNotFoundError, json.JSONDecodeError):
-            await asyncio.sleep(0.01)
-            continue
-        if isinstance(value.get("direct"), int) and isinstance(value.get("grandchild"), int):
-            return {"direct": value["direct"], "grandchild": value["grandchild"]}
-        await asyncio.sleep(0.01)
-    raise AssertionError("blocking remote CI process did not publish process ids")
+        return await reader
+    finally:
+        if not reader.done():
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
 
 def _live_deep_dir(artifact_runtime_root: Path) -> Path:
     """Locate the sole active session: remote CI evidence lives in its private tree."""
@@ -98,8 +67,17 @@ async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
     make_config: Callable[..., "RunConfig"], fake_gh: FakeGh,
 ) -> None:
     """Cancellation reaps the real gh process before durable operator state; a stale handoff never survives."""
-    project, _remote, hook_marker, _raw_remote = _remote_ci_push_project(tmp_path)
-    old_sha = _git(project, "rev-parse", "HEAD")
+    project = tmp_path / "remote ci project"
+    old_sha = seed_feature_branch(
+        project,
+        base={"main.py": "def hello():\n    return 'world'\n"},
+        feature={"main.py": "def hello():\n    return 'universe'\n"},
+    )
+    remote = bare_remote(tmp_path / "remote ci origin.git")
+    raw_remote = "https://github.com/fork-user/project.git"
+    _git(project, "config", f"url.{remote.resolve().as_uri()}.insteadOf", raw_remote)
+    _git(project, "remote", "add", "origin", raw_remote)
+    hook_marker = tmp_path / "pre push hook ran"
     deep = project / ".daydream" / "deep"
     deep.mkdir(parents=True)
     verdict_path = deep / "remote-ci-verdict.json"
@@ -126,8 +104,7 @@ async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
     pids: dict[str, int] | None = None
     try:
         pids = await _wait_for_remote_ci_pids(
-            hook_marker.with_name(hook_marker.name + " pids"),
-            sha_path=hook_marker.with_name(hook_marker.name + " sha"), runner_task=task,
+            hook_marker.with_name(hook_marker.name + " pids"), runner_task=task,
         )
         # Mid-run artifacts stay private; the public tree is republished at run end.
         live_deep = _live_deep_dir(artifact_runtime_root)
@@ -146,14 +123,14 @@ async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
         finally:
             finish_remote_ci_fake(seeder)
             if pids is not None:
-                await wait_for_process_group_exit(pids["direct"])
+                await wait_for_process_group_gone(pids["direct"])
     verdict = json.loads(verdict_path.read_text())
     assert verdict["status"] == "cancelled"
     assert verdict["target"]["pushed_sha"] == _git(project, "rev-parse", "HEAD")
     assert json.loads(handoff_path.read_text())["status"] == "cancelled"
     verdict_bytes = verdict_path.read_bytes()
     calls = len(fake_gh.process_calls())
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0)
     assert verdict_path.read_bytes() == verdict_bytes
     assert len(fake_gh.process_calls()) == calls
     trajectory = _load_trajectory(project, verdict["session_id"])
@@ -163,24 +140,11 @@ async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
     assert end["reason_code"] == "cancelled"
     assert end["metadata"]["stop_reason"] == "cancelled"
 
-def _two_commit_repo(repo: Path, filename: str, before: str, after: str, branch: str) -> Path:
-    """A repo with *filename* committed on ``main`` and modified on *branch*."""
-    _init_repo(repo)
-    (repo / filename).write_text(before)
-    _git(repo, "add", ".")
-    _commit(repo, "init")
-    _git(repo, "checkout", "-b", branch)
-    (repo / filename).write_text(after)
-    _git(repo, "add", ".")
-    _commit(repo, "change")
-    return repo
-
-
 async def test_run_comment_pr_lookup_failure_and_absence_exit_nonzero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_config: Callable[..., "RunConfig"], fake_gh: FakeGh,
 ) -> None:
     """A failed (auth) or empty PR lookup stops comment mode before model dispatch or posting."""
-    _two_commit_repo(tmp_path, "app.py", "print('hello')", "print('world')", "feat/test")
+    seed_feature_branch(tmp_path, base={"app.py": "print('hello')"}, feature={"app.py": "print('world')"})
     _silence(monkeypatch)
     backend = _install_stub_backend(monkeypatch, tmp_path)
     errors: list[str] = []

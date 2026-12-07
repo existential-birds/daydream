@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import anyio
@@ -33,6 +35,7 @@ from daydream.prompts.grounding import (
 from daydream.review_budget import review_deadline_scope
 from tests.conftest import _feature_repo
 from tests.harness.backend import Responder, ScriptedBackend
+from tests.harness.fake_clock import ControlledCancelScopes, FakeClock
 from tests.harness.git_helpers import git as _git
 from tests.harness.review_profile import default_strategy as _default_strategy, exploration_strategies
 from tests.harness.trajectory import (
@@ -165,6 +168,7 @@ def test_skip_tier_runs_no_subagents_and_one_specialist_failure_cancels_no_sibli
     # A stop leaves exploration incomplete and keeps only fully valid partial output, while a sibling that
     # finished still contributes. Each specialist's call and wall allowances scale with the review's diff size,
     # and the review's shared discovery deadline also bounds it.
+    FakeClock(monotonic_value=100.0).install(monkeypatch)
     budgets: list[Any] = []
 
     async def recording_run_agent(*args: Any, **kwargs: Any) -> Any:
@@ -195,7 +199,7 @@ def test_skip_tier_runs_no_subagents_and_one_specialist_failure_cancels_no_sibli
     assert anyio.run(scan, valid, "+line\n" * 1_001).completed
     assert allowances() == {(150, 3060)}
     anyio.run(scan, valid, "", 100)  # The discovery deadline, 80 s away, is tighter than the wall.
-    assert {limit for limit, _ in allowances()} == {50} and max(wall for _, wall in allowances()) <= 80
+    assert allowances() == {(50, 80)}
     # A malformed specialist section contributes nothing rather than failing its siblings.
     malformed = er._parse_envelope({**_VALID_ENVELOPE, "dependency_tracer": "not an object"})
     assert malformed.dependencies == [] and malformed.conventions
@@ -243,17 +247,37 @@ async def test_pre_scan_dispatch_interval_timeout_dispatch_keeps_completed_child
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A pre-scan timeout is terminal evidence and retains only completed refs."""
+    from daydream.trajectory import maybe_fork as real_maybe_fork
+
+    controlled = ControlledCancelScopes()
+    dep_done = anyio.Event()
+    hanging = 0
+
+    @contextlib.asynccontextmanager
+    async def observed_fork(recorder: Any, descriptor: str, *, dispatch: Any = None) -> AsyncIterator[Any]:
+        async with real_maybe_fork(recorder, descriptor, dispatch=dispatch) as child:
+            yield child
+        if descriptor == "explore-dependency_tracer":
+            dep_done.set()
 
     async def _never_yield() -> AsyncIterator[AgentEvent]:
+        nonlocal hanging
+        hanging += 1
+        if hanging == 2:
+            await dep_done.wait()
+            controlled.scopes[-1].cancel()
         await anyio.sleep_forever()
         yield ResultEvent(structured_output=None, continuation=None)
 
     def responder(*args: Any, **kwargs: Any) -> Any:
-        if args[2] != DEPENDENCY_TRACER_SCHEMA:
-            return _never_yield()
-        return None
+        return _never_yield() if args[2] != DEPENDENCY_TRACER_SCHEMA else None
 
-    monkeypatch.setattr(er, "_PRE_SCAN_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(er, "anyio", SimpleNamespace(
+        CapacityLimiter=anyio.CapacityLimiter,
+        create_task_group=anyio.create_task_group,
+        move_on_after=controlled.move_on_after,
+    ))
+    monkeypatch.setattr("daydream.exploration_runner.maybe_fork", observed_fork)
     diff_text = _multifile_diff([f"src/file_{index}.py" for index in range(4)])
     recorder = make_recorder(tmp_path)
 
@@ -264,6 +288,7 @@ async def test_pre_scan_dispatch_interval_timeout_dispatch_keeps_completed_child
 
     assert context.completed is False
     assert context.dependencies
+    assert controlled.delays == [er._PRE_SCAN_TIMEOUT_SECONDS]
     step = _dispatch_steps(read_trajectory(recorder.path), phase="exploration")[0]
     assert _ref_descriptors(step) == ["explore-pattern_scanner", "explore-dependency_tracer", "explore-test_mapper"]
     assert _dispatch_encloses_children(step, recorder.target_dir)

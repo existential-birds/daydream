@@ -8,7 +8,7 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import anyio
 import pytest
@@ -25,7 +25,7 @@ from tests.harness.claude_sdk import (
 )
 from tests.harness.dataset import read_records
 from tests.harness.git_helpers import commit, git
-from tests.harness.protocol_cli import ProtocolCli, install_protocol_cli
+from tests.harness.protocol_cli import install_protocol_cli
 from tests.harness.trajectory import read_trajectory
 
 SOURCE_CANARY = "SOURCE_CANARY"
@@ -181,28 +181,6 @@ def _scan_resolve(path: Path) -> Path | None:
         target = Path(target_text)
         current = target if target.is_absolute() else current.parent / target
     return None
-
-
-def _configure_cli_backend(
-    backend: str, fixture_root: Path, sanctioned_path: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *,
-    response_mode: Literal["success", "model_error", "process_error", "block"] = "success",
-    forbidden_paths: tuple[Path, ...] = (),
-) -> ProtocolCli:
-    fixture = install_protocol_cli(fixture_root,
-        backend,  # type: ignore[arg-type]
-        response_mode=response_mode, sanctioned_files=(sanctioned_path,), forbidden_paths=forbidden_paths,
-    )
-    monkeypatch.setenv("PATH", f"{fixture.bin_dir}{os.pathsep}{os.environ['PATH']}")
-    if backend == "osprey":
-        monkeypatch.setenv("OSPREY_BINARY", str(fixture.executable))
-    if backend == "pi":
-        settings = tmp_path / "empty pi coding agent dir"
-        settings.mkdir()
-        monkeypatch.setenv("PI_PROVIDER", "nous")
-        monkeypatch.setenv("PI_CODING_AGENT_DIR", str(settings))
-        for name in ("PI_THINKING", "PI_API_KEY", "NOUS_API_KEY"):
-            monkeypatch.delenv(name, raising=False)
-    return fixture
 
 
 _HIDDEN_CWD_CANARIES = (PRIOR_REASONING_CANARY, CURRENT_REASONING_CANARY, SIBLING_REASONING_CANARY, RESUME_CACHE_CANARY,
@@ -520,10 +498,9 @@ async def test_runner_external_adapter_cancellation_reaps_process_and_freezes_on
     BACKEND_SINK.clear()
     _write_probe_extension(ext_dir, sanctioned_path, sink_backend=True)
 
-    fixture = _configure_cli_backend(
-        backend, tmp_path / f"{backend} cancel protocol fixture", sanctioned_path, monkeypatch, tmp_path,
-        response_mode="block",
-    )
+    fixture = install_protocol_cli(tmp_path / "osprey cancel protocol fixture", "osprey", response_mode="block")
+    monkeypatch.setenv("PATH", f"{fixture.bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("OSPREY_BINARY", str(fixture.executable))
 
     explicit_trajectory = tmp_path / f"{backend} cancelled trajectory.json"
     config = _probe_config(make_config, repo, backend=backend, trajectory_path=explicit_trajectory)
@@ -582,8 +559,7 @@ async def test_runner_claude_sdk_cancellation_completes_disconnect_before_freeze
             return self
 
         async def _pump_loop(self) -> None:
-            while not state["release_disconnect"].is_set():
-                await asyncio.sleep(0.01)
+            await state["release_disconnect"].wait()
 
         async def __aexit__(self, *_args: Any) -> None:
             state["disconnect_started"] = True
@@ -605,9 +581,9 @@ async def test_runner_claude_sdk_cancellation_completes_disconnect_before_freeze
             if state["disconnect_started"]:
                 state["post_disconnect_queries"] += 1
             state["queries"].append(prompt)
-            state["entered"].set()
 
         async def receive_response(self) -> Any:
+            state["entered"].set()
             try:
                 await state["release_disconnect"].wait()
             except asyncio.CancelledError:

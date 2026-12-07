@@ -7,6 +7,7 @@ import contextlib
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -26,7 +27,7 @@ from daydream.backends import (
 )
 from daydream.backends.codex import CodexBackend
 from daydream.backends.pi import PiBackend
-from daydream.config import RETRY_CIRCUIT_FAILURE_THRESHOLD
+from daydream.config import BUDGET_CLEANUP_GRACE_S, RETRY_CIRCUIT_FAILURE_THRESHOLD
 from daydream.host_tools import (
     NATIVE_SUBMIT,
     HostToolBinding,
@@ -43,7 +44,7 @@ from daydream.trajectory import DaydreamPhase, RunWriteSnapshot
 from daydream.ui.agent_stream import AgentDisplay
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_cli_process import FakeCliScript, install_fake_cli_process
-from tests.harness.fake_clock import FakeClock, patch_retry_sleep
+from tests.harness.fake_clock import ControlledCancelScopes, FakeClock, patch_retry_sleep
 from tests.harness.pi_replay import make_mock_process, make_mock_process_from_fixture
 from tests.harness.trajectory import make_recorder, read_trajectory
 
@@ -175,37 +176,39 @@ async def test_run_agent_abort_records_reason_and_turn_end(tmp_path: Path) -> No
         assert document["extra"]["partial"] is True
 
 
+@pytest.fixture(autouse=True)
+def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    return FakeClock(monotonic_value=1_000.0).install(monkeypatch)
+
+
 async def test_expiry_cleanup_is_shielded_and_bounded_by_the_grace(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_clock: FakeClock,
 ) -> None:
-    fake = FakeClock(monotonic_value=1_000.0)
+    controlled = ControlledCancelScopes()
 
-    class _HangingCloseBackend:
-        model = "mock-model"
-        fanout_concurrency = 4
-        def execute(self, *args: Any, **kwargs: Any) -> AsyncGenerator[AgentEvent, None]:
-            async def _gen() -> AsyncGenerator[AgentEvent, None]:
-                try:
-                    yield TextEvent(text="partial-output-sentinel")
-                    yield ToolStartEvent(id="t", name="Bash", input={"command": "ls"})
-                    fake.advance(10.0)  # push the next event past the deadline
-                    yield ToolStartEvent(id="t2", name="Bash", input={"command": "ls"})
-                finally:
-                    await anyio.sleep(3_600)  # teardown that never completes
-            return _gen()
-        async def cancel(self) -> None:
-            pass
+    async def stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[AgentEvent, None]:
+        try:
+            yield TextEvent(text="partial-output-sentinel")
+            yield ToolStartEvent(id="t", name="Bash", input={"command": "ls"})
+            fake_clock.advance(10.0)  # push the next event past the deadline
+            yield ToolStartEvent(id="t2", name="Bash", input={"command": "ls"})
+        finally:
+            for scope in controlled.scopes[1:]:
+                scope.cancel()
+            await anyio.sleep_forever()
 
-    fake.install(monkeypatch)
-    monkeypatch.setattr("daydream.agent.BUDGET_CLEANUP_GRACE_S", 0.2)
-    start = anyio.current_time()
+    backend = ScriptedBackend(model="mock-model")
+    monkeypatch.setattr(backend, "execute", stream)
+    monkeypatch.setattr("daydream.agent.anyio",
+                        SimpleNamespace(move_on_after=controlled.move_on_after, sleep=anyio.sleep))
     ledger = BudgetLedger("fix", wall_s=5.0)
     with anyio.fail_after(5):
-        output, _, reason = await run_agent(_HangingCloseBackend(), tmp_path, "go", phase=DaydreamPhase.FIX,
-                                            budget=ledger)
+        output, _, reason = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
     assert reason == ledger.stopped == StopRecord(WALL, "fix", bound="fix", limit=5.0, spent=10.0, attempts=1)
     assert "partial-output-sentinel" in output
-    assert anyio.current_time() - start < 3.0  # bounded by the grace, not the teardown
+    assert len(controlled.scopes) >= 2
+    assert all(d == BUDGET_CLEANUP_GRACE_S for d in controlled.delays[1:])
+    assert all(s.shield for s in controlled.scopes[1:])
 
 
 @pytest.mark.parametrize(("bound", "backoff"), [(False, False), (True, False), (True, True)],
@@ -219,9 +222,14 @@ async def test_run_agent_cancellation_closes_only_its_invocation(
     cleanup_started = asyncio.Event()
     release_cleanup = asyncio.Event()
     cleanup_state: list[tuple[bool, bool]] = []
-    binding = HostToolBinding(deadline=anyio.current_time() + 60, accept=lambda payload: payload) if bound else None
+    binding = HostToolBinding(deadline=1_060.0, accept=lambda payload: payload) if bound else None
     if backoff:
-        monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", lambda cap: cap)
+        async def hold_backoff(_delay: float) -> None:
+            entered.set()
+            await anyio.sleep_forever()
+
+        monkeypatch.setattr("daydream.agent.anyio",
+                            SimpleNamespace(move_on_after=anyio.move_on_after, sleep=hold_backoff))
 
     async def stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[AgentEvent, None]:
         async with binding.session() if binding is not None else contextlib.nullcontext():
@@ -242,13 +250,11 @@ async def test_run_agent_cancellation_closes_only_its_invocation(
                     await release_cleanup.wait()
                 closed.set()
 
-    async def progress(text: Any) -> None:
+    async def progress(_text: Any) -> None:
         if backoff:
-            if text.plain.lstrip().startswith("[retry]"):
-                entered.set()  # Returning leaves the actual backoff sleep as the next scheduling yield.
             return
         entered.set()
-        await asyncio.sleep(3600)
+        await anyio.sleep_forever()
 
     backend = ScriptedBackend(model="mock-model", supports_host_tools=True,
                               retry_policy=RetryPolicy(attempts=1, base_delay_s=30, max_delay_s=30))
@@ -284,7 +290,7 @@ async def test_host_admitted_starts_stay_charged_unless_a_retry_refunds_them(
     scope, so later work cannot spend them again.
     Without a host submission, schema-valid assistant prose never becomes the result.
     """
-    scope = BudgetLedger("stage:scope", deadline=anyio.current_time() + 60, limit=2, start_floor=1)
+    scope = BudgetLedger("stage:scope", deadline=1_060.0, limit=2, start_floor=1)
     schema = {"type": "object"}
     bindings: list[HostToolBinding] = []
     residual: list[int | None] = []
@@ -298,7 +304,7 @@ async def test_host_admitted_starts_stay_charged_unless_a_retry_refunds_them(
             residual.append(host_tools.remaining_tool_calls)
             async with httpx.AsyncClient(base_url=server.url, headers={
                 "Authorization": server.packet()["authorization"],
-            }, timeout=3) as client:
+            }, timeout=15) as client:
                 ready = await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": schema})
                 assert ready.json()["ready"]
                 response = await client.post("/admit", json={
@@ -351,7 +357,7 @@ async def test_ledger_failures_end_the_attempt_as_budget_stops(
 
     A host failure after possible acceptance still raises, and its stop keeps the binding's failure.
     """
-    ledger = BudgetLedger("review", deadline=anyio.current_time() + 60, limit=3)
+    ledger = BudgetLedger("review", deadline=1_060.0, limit=3)
     attempts: list[int] = []
 
     async def stream(*_args: Any, host_tools: HostToolBinding, **_kwargs: Any) -> AsyncGenerator[AgentEvent, None]:
@@ -389,7 +395,7 @@ async def test_protected_submission_denials_do_not_trip_the_stream_ceiling(
     after denials previously stopped at a budget gate that counted denied starts although
     the protected submission start was still unused.
     """
-    ledger = BudgetLedger("review", deadline=anyio.current_time() + 60, limit=3, start_floor=1)
+    ledger = BudgetLedger("review", deadline=1_060.0, limit=3, start_floor=1)
     binding = HostToolBinding(budget=ledger, accept=lambda payload: payload, protected_submission=True)
 
     attempts: list[int] = []
@@ -428,49 +434,32 @@ async def test_protected_submission_denials_do_not_trip_the_stream_ceiling(
     assert (ledger.charged, ledger.remaining_tool_calls) == ((1, 2) if retry else (3, 0))
 
 
-async def test_a_deadline_that_cuts_the_ladder_during_backoff_keeps_the_failure_on_its_stop(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(("during_backoff", "advance_s", "limit_s"), [
+    (True, 300.0, 400.0), (False, 1_800.0, 1_800.0),
+], ids=["during-backoff", "initial-attempt"])
+async def test_deadline_expiry_after_retryable_failure_keeps_the_failure_on_its_stop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_clock: FakeClock,
+    during_backoff: bool, advance_s: float, limit_s: float,
 ) -> None:
-    """The deadline that prevents a retry is the stop, and the failure before it stays on the record.
-
-    A retry that never dispatches refunds nothing: the failed attempt's call stays charged.
-    """
-    fake = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
-    patch_retry_sleep(monkeypatch, fake)
-    monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", lambda cap: cap)
-    # 1000 (+300 attempt 1) -> 1300 -> backoff capped at the 100 s left -> 1400 = the deadline.
-    backend = _retryable_failing_backend(advance=fake.advance, advance_s=300.0, tool_start=True)
-    setattr(backend, "retry_policy", RetryPolicy(attempts=20, base_delay_s=200.0, max_delay_s=200.0))
+    """A deadline hit during an attempt or its backoff stops without retrying, keeping the failure."""
+    if during_backoff:
+        patch_retry_sleep(monkeypatch, fake_clock)
+        monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", lambda cap: cap)
+    backend = _retryable_failing_backend(advance=fake_clock.advance, advance_s=advance_s, tool_start=during_backoff)
+    if during_backoff:
+        setattr(backend, "retry_policy", RetryPolicy(attempts=20, base_delay_s=200.0, max_delay_s=200.0))
     recorder = make_recorder(tmp_path)
-    ledger = BudgetLedger("fix", deadline=1_400.0, limit=5)
+    ledger = BudgetLedger("fix", deadline=1_000.0 + limit_s, limit=5 if during_backoff else None)
     with anyio.fail_after(5):
         async with recorder:
-            _, _, reason = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
-    assert reason == StopRecord(WALL, "fix", bound="fix", limit=400.0, spent=400.0, attempts=1,
-                                error=_RETRYABLE_FACTS)
-    assert backend.call_count == 1                  # the retry never got to dispatch
-    assert ledger.charged == 1
-    assert _budget_stop(recorder)[1] == reason.to_dict()  # local evidence writes the same record once
-
-
-async def test_initial_failed_attempt_that_spends_the_deadline_keeps_its_failure(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """An initial failed attempt that spends the wall budget is a deadline stop that keeps its failure."""
-    fake = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
-    backend = _retryable_failing_backend(advance=fake.advance, advance_s=1_800.0)
-    recorder = make_recorder(tmp_path)
-    with anyio.fail_after(5):
-        async with recorder:
-            output, _, reason = await run_agent(
-                backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=BudgetLedger("fix", wall_s=1_800.0),
-            )
-    assert output == "" and reason == StopRecord(WALL, "fix", bound="fix", limit=1_800.0, spent=1_800.0,
+            output, _, reason = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
+    assert output == "" and reason == StopRecord(WALL, "fix", bound="fix", limit=limit_s, spent=limit_s,
                                                   attempts=1, error=_RETRYABLE_FACTS)
     assert backend.call_count == 1
-    assert fake.monotonic_value == 2_800.0
+    assert ledger.charged == (1 if during_backoff else 0)
+    assert fake_clock.monotonic_value == 1_000.0 + limit_s
     assert _budget_stop(recorder)[1] == reason.to_dict()
-    assert str(fake.monotonic_value) not in recorder.path.read_text(encoding="utf-8")  # no reusable monotonic
+    assert str(fake_clock.monotonic_value) not in recorder.path.read_text(encoding="utf-8")
 
 
 async def _expect_retryable_failure(backend: ScriptedBackend, tmp_path: Path) -> None:
@@ -480,35 +469,42 @@ async def _expect_retryable_failure(backend: ScriptedBackend, tmp_path: Path) ->
 
 
 async def test_concurrent_invocations_share_one_run_scoped_circuit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_clock: FakeClock,
 ) -> None:
     """Failing siblings coordinate on one circuit instead of one ladder each.
 
     A turn that completes without its submission is the provider answering: it closes the
     circuit as any completed turn does and never counts toward the threshold.
     """
-    fake = FakeClock(monotonic_value=0.0).install(monkeypatch)
-    slept = patch_retry_sleep(monkeypatch, fake)
-    # Checkpoint each fake sleep so sibling ladders interleave.
-    inner_sleeper = anyio.sleep
-    async def _yielding_sleeper(delay: float) -> None:
-        await inner_sleeper(delay)
-        await anyio.lowlevel.checkpoint()
-    monkeypatch.setattr("daydream.agent.anyio.sleep", _yielding_sleeper)
+    slept: list[float] = []
+    all_sleeping = anyio.Event()
+
+    async def barrier_sleeper(delay: float) -> None:
+        slept.append(delay)
+        fake_clock.advance(delay)
+        if len(slept) == 3:
+            all_sleeping.set()
+        await all_sleeping.wait()
+
     monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", lambda cap: cap)
     run_context = RunContext(InteractionPolicy(interactive=False))
     backends = [
-        _retryable_failing_backend(advance=fake.advance, advance_s=1.0) for _ in range(3)
+        _retryable_failing_backend(advance=fake_clock.advance, advance_s=1.0) for _ in range(3)
     ]
     # Children inherit the binding, so the siblings and the later turns share one circuit.
     with bind_run_context(run_context):
-        async with anyio.create_task_group() as tg:
-            for backend in backends:
-                tg.start_soon(_expect_retryable_failure, backend, tmp_path)
-        assert sum(b.call_count for b in backends) <= 3 + 1  # threshold + the one probe
-        assert len(slept) <= 3
-        assert run_context.outage_circuit.state() in {"open", "half_open"}
+        with monkeypatch.context() as mp:
+            mp.setattr("daydream.agent.anyio",
+                       SimpleNamespace(move_on_after=anyio.move_on_after, sleep=barrier_sleeper))
+            with anyio.fail_after(15):
+                async with anyio.create_task_group() as tg:
+                    for backend in backends:
+                        tg.start_soon(_expect_retryable_failure, backend, tmp_path)
+        assert sorted(b.call_count for b in backends) == [1, 1, 2]  # threshold + the one tripper retry
+        assert len(slept) == 3
+        assert run_context.outage_circuit.state() == "open"
         assert RunContext(InteractionPolicy(interactive=False)).outage_circuit.state() == "closed"
+        patch_retry_sleep(monkeypatch, fake_clock)
         # Reviewers that never submit, each retried once, leave the circuit closed; the provider failures that
         # follow one more unsubmitted turn still get the whole threshold of retries.
         unsubmitted = UnsubmittedTurn("no accepted submission")
@@ -526,22 +522,21 @@ async def test_concurrent_invocations_share_one_run_scoped_circuit(
 
 
 async def test_a_granted_half_open_probe_is_never_counted_as_its_own_failed_probe(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_clock: FakeClock,
 ) -> None:
     """A granted probe cannot fail before dispatch or release its token to another ladder.
 
     A zero probe interval isolates this grant invariant from interval waiting.
     """
-    fake = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
-    patch_retry_sleep(monkeypatch, fake)
+    patch_retry_sleep(monkeypatch, fake_clock)
     monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", lambda cap: cap)
     monkeypatch.setattr("daydream.config.RETRY_CIRCUIT_PROBE_INTERVAL_S", 0.0)
     run_context = RunContext(InteractionPolicy(interactive=False))
     # Open the circuit up front, then let the first ladder's retry be the probe.
     for _ in range(RETRY_CIRCUIT_FAILURE_THRESHOLD):
-        run_context.outage_circuit.record_failure(fake.monotonic_value)
+        run_context.outage_circuit.record_failure(fake_clock.monotonic_value)
     assert run_context.outage_circuit.state() == "open"
-    probe_ladder = _retryable_failing_backend(advance=fake.advance, advance_s=0.0)
+    probe_ladder = _retryable_failing_backend(advance=fake_clock.advance, advance_s=0.0)
     setattr(probe_ladder, "retry_policy", RetryPolicy(attempts=1, base_delay_s=0.0, max_delay_s=0.0))
     recorder = make_recorder(tmp_path)
     with anyio.fail_after(5), bind_run_context(run_context):
@@ -553,9 +548,9 @@ async def test_a_granted_half_open_probe_is_never_counted_as_its_own_failed_prob
     assert (meta["code"], meta["attempts"], meta["error"]["retryable"]) == ("backend_failure", 2, True)
     # The probe remains outstanding after dispatch; its own grant cannot reopen the circuit.
     assert run_context.outage_circuit.state() == "half_open"
-    assert str(fake.monotonic_value) not in recorder.path.read_text(encoding="utf-8")
+    assert str(fake_clock.monotonic_value) not in recorder.path.read_text(encoding="utf-8")
     # While that probe is outstanding, a second ladder gets no probe of its own.
-    sibling = _retryable_failing_backend(advance=fake.advance, advance_s=0.0)
+    sibling = _retryable_failing_backend(advance=fake_clock.advance, advance_s=0.0)
     setattr(sibling, "retry_policy", RetryPolicy(attempts=20, base_delay_s=0.0, max_delay_s=0.0))
     sibling_recorder = make_recorder(tmp_path)
     with anyio.fail_after(5), bind_run_context(run_context):
@@ -565,17 +560,16 @@ async def test_a_granted_half_open_probe_is_never_counted_as_its_own_failed_prob
     _sibling_traj, sibling_meta = _budget_stop(sibling_recorder)
     assert (sibling_meta["code"], sibling_meta["attempts"]) == ("backend_failure", 1)
     assert run_context.outage_circuit.state() == "open"
-    assert str(fake.monotonic_value) not in sibling_recorder.path.read_text(encoding="utf-8")
+    assert str(fake_clock.monotonic_value) not in sibling_recorder.path.read_text(encoding="utf-8")
     assert sibling.call_count == 1  # suppressed before its own probe could dispatch
 
 
 @pytest.mark.parametrize("bounded", [False, True], ids=["unbounded", "staged-deadline"])
 async def test_pi_attempt_preamble_tracks_preparation_and_retry_spend(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bounded: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock, bounded: bool,
 ) -> None:
     """The shipped Pi system prompt describes enforcement, including a healthy retry."""
-    fake = FakeClock(monotonic_value=1000).install(monkeypatch)
-    patch_retry_sleep(monkeypatch, fake)
+    patch_retry_sleep(monkeypatch, fake_clock)
     monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", lambda cap: cap)
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "settings"))
     backend = PiBackend(model="fixture-model")
@@ -589,7 +583,7 @@ async def test_pi_attempt_preamble_tracks_preparation_and_retry_spend(
     def delayed_lstat(path: Path, *args: Any, **kwargs: Any) -> Any:
         result = real_lstat(path, *args, **kwargs)
         if path == source:
-            fake.advance(3)  # Real input revalidation consumes time before dispatch.
+            fake_clock.advance(3)  # Real input revalidation consumes time before dispatch.
         return result
 
     monkeypatch.setattr(Path, "lstat", delayed_lstat)
@@ -599,14 +593,14 @@ async def test_pi_attempt_preamble_tracks_preparation_and_retry_spend(
         system_arg = args[args.index("--append-system-prompt") + 1]
         prompts.append(Path(system_arg).read_text() if system_arg.startswith("/") else system_arg)
         if len(prompts) == 1:
-            fake.advance(20)
+            fake_clock.advance(20)
             return make_mock_process([json.dumps(row) for row in [
                 {"type": "session", "sessionId": "retry-fixture"},
                 {"type": "turn_end", "message": {"role": "assistant", "content": [],
                  "stopReason": "error", "errorMessage": "503 Service Unavailable"}},
             ]])
         # Healthy execution after a retry is bounded only by the deadline.
-        fake.advance(100)
+        fake_clock.advance(100)
         return make_mock_process_from_fixture("simple_text.jsonl")
 
     monkeypatch.setattr("daydream.backends._transport.asyncio.create_subprocess_exec", spawn)
@@ -626,10 +620,9 @@ async def test_pi_attempt_preamble_tracks_preparation_and_retry_spend(
 
 
 async def test_sanctioned_input_preparation_expiry_never_dispatches_pi(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
 ) -> None:
     """Expiry while checking real input identity cannot launch a zero-allowance attempt."""
-    fake = FakeClock(monotonic_value=1000).install(monkeypatch)
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "settings"))
     backend = PiBackend(model="fixture-model")
     source = tmp_path / "assigned.py"
@@ -640,7 +633,7 @@ async def test_sanctioned_input_preparation_expiry_never_dispatches_pi(
     def delayed_lstat(path: Path, *args: Any, **kwargs: Any) -> Any:
         result = real_lstat(path, *args, **kwargs)
         if path == source:
-            fake.advance(5)
+            fake_clock.advance(5)
         return result
 
     monkeypatch.setattr(Path, "lstat", delayed_lstat)

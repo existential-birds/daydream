@@ -16,6 +16,7 @@ import inspect
 import json
 import os
 import secrets
+import select
 import shutil
 import signal
 import stat
@@ -192,26 +193,30 @@ def _shared(entries: tuple[_Entry, ...]) -> tuple[_Entry, ...]:
 
 
 def _park(marker: Path, state: str) -> None:
-    """Publish the kill-point marker durably, then wait to be SIGKILLed."""
+    """Publish the kill-point marker durably, notify the parent on stdout, then wait to be SIGKILLed."""
     marker.write_text(state, encoding="ascii")
     _fsync_file(marker)
     _fsync_directory(marker.parent)
+    print("PARKED", flush=True)
     while True:
         signal.pause()
 
 
 def _wait_for_marker(process: subprocess.Popen[str], marker: Path) -> None:
+    assert process.stdout is not None
     # A loaded host can need tens of seconds to import the child; only a hang should fail here.
-    deadline = time.monotonic() + 60.0
-    while time.monotonic() < deadline:
-        if marker.exists():
-            return
-        if process.poll() is not None:
-            _, stderr = process.communicate()
+    fd, buf, deadline = process.stdout.fileno(), b"", time.monotonic() + 60.0
+    while (remaining := deadline - time.monotonic()) > 0 and select.select([fd], [], [], remaining)[0]:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            _, stderr = process.communicate(timeout=15)
             raise AssertionError(f"storage helper exited before marker: {stderr}")
-        time.sleep(0.01)
+        buf += chunk
+        if b"PARKED\n" in buf:
+            assert marker.exists(), "storage helper signalled PARKED without durable marker"
+            return
     process.kill()
-    _, stderr = process.communicate(timeout=5)
+    _, stderr = process.communicate(timeout=15)
     raise AssertionError(f"storage helper did not reach marker: {stderr}")
 
 
@@ -393,11 +398,11 @@ def _child_at_marker(marker: Path, *args: str) -> Iterator[subprocess.Popen[str]
         _wait_for_marker(process, marker)
         yield process
         os.kill(process.pid, signal.SIGKILL)
-        assert process.wait(timeout=5) == -signal.SIGKILL
+        assert process.wait(timeout=15) == -signal.SIGKILL
     finally:
         if process.poll() is None:
             process.kill()
-            process.wait(timeout=5)
+            process.wait(timeout=15)
 
 
 class _ReplaceAtTransfer:
@@ -2593,30 +2598,22 @@ async def test_external_trajectory_write_freeze_and_dispositions_use_immutable_b
                 route, TrajectoryDocumentSnapshot(session_id, full_document.path, full_bytes), "complete")
             assert requested.read_bytes() == full_bytes
             assert route.full.frozen_path == full_document.path
-            # A concurrent reader only ever sees one complete document, never a missing or torn target.
-            payloads = tuple(_payload(session_id, session_id, turn=turn) for turn in range(5)) + (full_bytes,)
-            observed: list[bytes] = []
-            missing: list[bool] = []
-            stop = threading.Event()
-
-            def read_until_stopped() -> None:
-                while not stop.is_set():
-                    try:
-                        observed.append(requested.read_bytes())
-                    except FileNotFoundError:
-                        missing.append(True)
-
-            reader = threading.Thread(target=read_until_stopped)
-            reader.start()
-            try:
-                for payload in payloads:
+            # Every publication transition leaves a complete document, never a missing or torn target.
+            observed: list[tuple[str, bytes]] = []
+            with monkeypatch.context() as observing:
+                observing.setattr(
+                    artifact_external, "_external_entry_observer",
+                    lambda state, _purpose, _path: observed.append((state, requested.read_bytes())),
+                )
+                prior = full_bytes
+                for payload in (_payload(session_id, session_id, turn=0), full_bytes):
+                    observed.clear()
                     session.write_trajectory_document(
                         route, TrajectoryDocumentSnapshot(session_id, requested, payload), "complete")
-            finally:
-                stop.set()
-                reader.join(timeout=5)
-            assert not reader.is_alive() and not missing and observed
-            assert set(observed) <= set(payloads)
+                    states = dict(observed)
+                    assert states["OPERATION_PREPARED"] == prior and states["PRIMARY_CALLED"] == payload
+                    assert all(body in (prior, payload) for _, body in observed)
+                    prior = payload
 
             # Completed children stay on disk as prefix references; freeze checks them in place.
             children = route.run_dir / SIBLINGS_DIRNAME

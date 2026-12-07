@@ -4,12 +4,11 @@ import hashlib
 import json
 import logging
 import shlex
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from daydream import agent, config as phase_config, git_ops, ui
+from daydream import agent, clock, config as phase_config, git_ops, ui
 from daydream.agent import (
     is_environmental_failure,
     resolve_gate,
@@ -558,7 +557,7 @@ async def phase_test_and_heal(
     retries_used = 0
     attempts: list[TestAttemptEvidence] = []
     repairs: list[RepairAttemptEvidence] = []
-    job_started = time.monotonic()
+    job_started = clock.monotonic()
     # The repair job is host-owned: one identity per heal loop, one execution
     # per repair turn, so a resumed job can tell the two apart. The identity is
     # built by the module that owns the record, because a checkpoint captured
@@ -602,7 +601,7 @@ async def phase_test_and_heal(
         )
         fix_prompt = append_extended_facts(fix_prompt, recipe)
         input_tree_key = capture_tree_key()
-        started = time.monotonic()
+        started = clock.monotonic()
         try:
             partial_output, continuation_token, stop = await agent.run_agent(
                 repair_instance, work.repo, fix_prompt, phase=DaydreamPhase.FIX,
@@ -621,7 +620,7 @@ async def phase_test_and_heal(
                     stop=None, base_tree_key=input_tree_key,
                     retained_tree_key=capture_tree_key(), footprint=footprint,
                     repair_instance=repair_instance, wall_budget_s=wall_budget_s,
-                    elapsed_s=time.monotonic() - started,
+                    elapsed_s=clock.monotonic() - started,
                     config=config, recipe=recipe, artifact_session=artifact_session,
                     allow_standalone=allow_standalone,
                 )
@@ -654,7 +653,7 @@ async def phase_test_and_heal(
                 stop=stop, base_tree_key=input_tree_key,
                 retained_tree_key=capture_tree_key(), footprint=footprint,
                 repair_instance=repair_instance, wall_budget_s=wall_budget_s,
-                elapsed_s=time.monotonic() - started,
+                elapsed_s=clock.monotonic() - started,
                 config=config, recipe=recipe, artifact_session=artifact_session,
                 allow_standalone=allow_standalone,
             )
@@ -721,8 +720,8 @@ async def phase_test_and_heal(
             stop=stop,
             backend_name=type(repair_instance).__name__.removesuffix("Backend").lower(),
             model=repair_instance.model,
-            execution_elapsed_s=time.monotonic() - started,
-            job_elapsed_s=time.monotonic() - job_started,
+            execution_elapsed_s=clock.monotonic() - started,
+            job_elapsed_s=clock.monotonic() - job_started,
             input_tree_key=input_tree_key,
             # Re-captured after confinement: removing part of a candidate
             # invalidates the evidence bound to the pre-confinement tree.

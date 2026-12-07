@@ -27,7 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from daydream import git_ops
+from daydream import clock, git_ops
 from daydream.backends import (
     AgentEvent,
     BackendExecutionInput,
@@ -711,7 +711,7 @@ class CodexBackend:
 
         def _line_timeout() -> float | None:
             if terminal_deadline is not None:
-                return max(0.0, terminal_deadline - asyncio.get_running_loop().time())
+                return max(0.0, terminal_deadline - clock.monotonic())
             return idle_timeout_s
         exit_excerpt: deque[str] = deque(maxlen=_NON_JSON_EXCERPT_MAX_LINES)  # redacted/capped stderr
         in_backtrace = False  # inside a stderr backtrace's header and frames
@@ -1190,7 +1190,7 @@ class CodexBackend:
                     # metrics: downstream suspension and terminal chatter
                     # cannot restart the completion clock.
                     if terminal_deadline is None:
-                        terminal_deadline = asyncio.get_running_loop().time() + self._terminal_drain_timeout_s
+                        terminal_deadline = clock.monotonic() + self._terminal_drain_timeout_s
                         if lifecycle is not None:
                             lifecycle.terminal_received()
                     usage = event.get("usage", {})

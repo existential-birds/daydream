@@ -48,7 +48,7 @@ from tests.harness.codex_replay import (
     make_mock_process,
     make_mock_process_from_fixture,
 )
-from tests.harness.fake_cli_process import ImmediateStdout
+from tests.harness.fake_cli_process import FakeCliProcess, ImmediateStdout, _ObservedStdout
 from tests.harness.git_helpers import git as _git
 from tests.harness.process_replay import replay_process
 from tests.harness.trajectory import make_recorder, read_trajectory
@@ -56,25 +56,11 @@ from tests.harness.trajectory import make_recorder, read_trajectory
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "codex_jsonl"
 
 
-def _case_dir(tmp_path: Path, index: int) -> Path:
-    case = tmp_path / f"case-{index}"
-    case.mkdir()
-    return case
-
-
 def _completed_command(command: str, output: str) -> dict[str, Any]:
     return {
         "type": "command_execution", "command": command, "status": "completed", "exit_code": 0,
         "aggregated_output": output,
     }
-
-
-def _stage_executable(path: Path) -> Path:
-    """Create a real 0o755 shell stub at *path*, creating parent dirs."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\n", encoding="utf-8")
-    path.chmod(0o755)
-    return path
 
 
 async def _run_fixture(backend: Any, prompt: Any, fixture: Any, **kwargs: Any) -> Any:
@@ -334,8 +320,10 @@ async def _continuation_token_case(tmp_path: Path, read_only: bool, persist_sess
 async def test_continuation_token_resumes_only_persisted_sessions(tmp_path: Path) -> None:
     for index, (read_only, persist_session) in enumerate([(False, True), (True, True), (False, False)]):
         try:
+            case = tmp_path / f"case-{index}"
+            case.mkdir()
             await _continuation_token_case(
-                tmp_path=_case_dir(tmp_path, index), read_only=read_only, persist_session=persist_session,
+                tmp_path=case, read_only=read_only, persist_session=persist_session,
             )
         except BaseException as exc:
             exc.add_note(f"case: read_only={read_only} persist_session={persist_session}")
@@ -431,7 +419,7 @@ async def test_codex_read_only_uses_read_only_sandbox(
         arrived.append(Path(flat[flat.index("--cd") + 1]))
         if len(arrived) == 2:
             both_started.set()
-        await asyncio.wait_for(both_started.wait(), timeout=3)
+        await asyncio.wait_for(both_started.wait(), timeout=30)
         return make_mock_process_from_fixture("simple_text.jsonl")
 
     backend = CodexBackend(model="fixture-model")
@@ -493,7 +481,7 @@ async def test_codex_read_only_resume_is_refused(linked_worktree: tuple[Path, Pa
                 pass
         # Host tools relax none of this: anything but a fresh read-only invocation starts no attempt,
         # and their instructions are never dropped silently without them.
-        binding = HostToolBinding(deadline=asyncio.get_running_loop().time() + 30, accept=lambda value: value)
+        binding = HostToolBinding(deadline=clock.monotonic() + 30, accept=lambda value: value)
         unsupported: tuple[dict[str, Any], ...] = (
             {"host_tools": binding},
             {"host_tools": binding, "read_only": True, "continuation": token},
@@ -525,66 +513,44 @@ async def _codex_cost_for_execution_input(model: str, environment: dict[str, str
     return costs[0].cost_usd
 
 
-def _codex_price_process(*, cached_input_tokens: int = 0) -> Any:
+def _codex_price_process() -> Any:
     return make_mock_process([
         '{"type":"thread.started","thread_id":"th_price"}',
         '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}',
         json.dumps({"type": "turn.completed", "usage": {
-            "input_tokens": 1000000, "cached_input_tokens": cached_input_tokens, "output_tokens": 1000000,
+            "input_tokens": 1000000, "cached_input_tokens": 0, "output_tokens": 1000000,
         }}),
     ])
 
 
-async def test_codex_injected_pricing_falls_back_to_captured_home(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model = "captured-home-price-model"
+async def test_codex_injected_pricing_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Injected execution inputs resolve captured HOME, builtins, and missing/malformed files without ambient leaks."""
     run_home = tmp_path / "run-home"
-    _write_model_prices(run_home / ".daydream" / "prices.toml", model=model, input_price=4.0, output_price=5.0)
-    hostile = _write_model_prices(tmp_path / "ambient.toml", model=model, input_price=40.0, output_price=50.0)
-    monkeypatch.setenv("DAYDREAM_PRICES_FILE", str(hostile))
-    monkeypatch.setenv("HOME", str(tmp_path / "ambient-home"))
-    with patch("daydream.backends._transport.asyncio.create_subprocess_exec", return_value=_codex_price_process()):
-        cost = await _codex_cost_for_execution_input(model, {"DAYDREAM_PRICES_FILE": "", "HOME": str(run_home)})
-    assert cost == pytest.approx(9.0)
-
-
-async def test_codex_injected_pricing_without_home_uses_builtins(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    custom_model = "ambient-only-price-model"
-    hostile = _write_model_prices(tmp_path / "ambient.toml", model=custom_model, input_price=100.0, output_price=200.0)
-    monkeypatch.setenv("DAYDREAM_PRICES_FILE", str(hostile))
-    monkeypatch.setenv("HOME", str(tmp_path / "ambient-home"))
-    with patch(
-        "daydream.backends._transport.asyncio.create_subprocess_exec",
-        side_effect=[_codex_price_process(), _codex_price_process()],
-    ):
-        custom_cost = await _codex_cost_for_execution_input(custom_model, {"PATH": "/run/bin"})
-        builtin_cost = await _codex_cost_for_execution_input("gpt-5.6-sol", {"PATH": "/run/bin"})
-    assert custom_cost is None
-    # One million input tokens crosses the built-in long-context threshold;
-    # this also verifies resolve_prices retains its pricing-policy metadata.
-    assert builtin_cost == pytest.approx(55.0)
-
-
-async def test_codex_injected_missing_or_malformed_price_file_falls_back_to_builtins(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    hostile = _write_model_prices(tmp_path / "ambient.toml", model="gpt-5.5", input_price=100.0, output_price=200.0)
+    _write_model_prices(run_home / ".daydream" / "prices.toml",
+                        model="captured-home-price-model", input_price=4.0, output_price=5.0)
+    hostile = tmp_path / "ambient.toml"
+    hostile.write_text(
+        '[prices."captured-home-price-model"]\ninput = 40.0\noutput = 50.0\n'
+        '[prices."ambient-only-price-model"]\ninput = 100.0\noutput = 200.0\n'
+        '[prices."gpt-5.5"]\ninput = 100.0\noutput = 200.0\n', encoding="utf-8",
+    )
     malformed = tmp_path / "malformed.toml"
     malformed.write_text("this is = = not toml", encoding="utf-8")
     monkeypatch.setenv("DAYDREAM_PRICES_FILE", str(hostile))
-    with patch(
-        "daydream.backends._transport.asyncio.create_subprocess_exec",
-        side_effect=[_codex_price_process(), _codex_price_process()],
-    ):
-        missing_cost = await _codex_cost_for_execution_input(
-            "gpt-5.5", {"DAYDREAM_PRICES_FILE": str(tmp_path / "missing.toml")}
-        )
-        malformed_cost = await _codex_cost_for_execution_input("gpt-5.5", {"DAYDREAM_PRICES_FILE": str(malformed)})
-    assert missing_cost == pytest.approx(35.0)
-    assert malformed_cost == pytest.approx(35.0)
+    monkeypatch.setenv("HOME", str(tmp_path / "ambient-home"))
+    cases = (
+        ("captured-home-price-model", {"DAYDREAM_PRICES_FILE": "", "HOME": str(run_home)}, 9.0),
+        ("ambient-only-price-model", {"PATH": "/run/bin"}, None),
+        # 1M input tokens crosses the built-in long-context threshold, proving policy metadata survives.
+        ("gpt-5.6-sol", {"PATH": "/run/bin"}, 55.0),
+        ("gpt-5.5", {"DAYDREAM_PRICES_FILE": str(tmp_path / "missing.toml")}, 35.0),
+        ("gpt-5.5", {"DAYDREAM_PRICES_FILE": str(malformed)}, 35.0),
+    )
+    with patch("daydream.backends._transport.asyncio.create_subprocess_exec",
+               side_effect=[_codex_price_process() for _ in cases]):
+        for model, env, expected in cases:
+            cost = await _codex_cost_for_execution_input(model, env)
+            assert cost == (None if expected is None else pytest.approx(expected)), model
 
 
 class TestUnwrapShellCommand:
@@ -702,42 +668,24 @@ def test_codex_authentication_diagnostic_precedes_transient_retry_hints() -> Non
 @pytest.mark.parametrize("error_code", [None, "model_error"])
 async def test_turn_failed_flushes_current_aggregate_without_waiting_for_stdout(error_code: str | None) -> None:
     backend = CodexBackend(model="fixture-model")
-    class _FailureThenBlockingStdout:
-        def __init__(self) -> None:
-            self._lines = iter(
-                [
-                    json.dumps({"type": "future.one"}), json.dumps({"type": "future.two"}),
-                    json.dumps({"type": "turn.failed", "error": {"message": "terminal failure", "code": error_code}}),
-                ]
-            )
-            self.blocking_read_started = False
-        async def readline(self) -> bytes:
-            try:
-                return (next(self._lines) + "\n").encode()
-            except StopIteration:
-                self.blocking_read_started = True
-                await asyncio.Event().wait()
-                raise AssertionError("unreachable")
-    stdout = _FailureThenBlockingStdout()
-    mock_proc = make_mock_process([])
-    mock_proc.stdout = stdout
+    proc = FakeCliProcess([
+        json.dumps({"type": "future.one"}), json.dumps({"type": "future.two"}),
+        json.dumps({"type": "turn.failed", "error": {"message": "terminal failure", "code": error_code}}),
+    ], hang=True)
     observed: list[Any] = []
     async def consume() -> None:
         async for event in backend.execute(Path("/tmp"), "Fail now"):
             observed.append(event)
-    with patch("daydream.backends._transport.asyncio.create_subprocess_exec", return_value=mock_proc):
+    with patch("daydream.backends._transport.asyncio.create_subprocess_exec", return_value=proc):
         with pytest.raises(CodexError, match="terminal failure") as failure:
-            await asyncio.wait_for(consume(), timeout=0.2)
+            await asyncio.wait_for(consume(), timeout=15)
     assert failure.value.category is None
-    assert isinstance(observed[-1], DiagnosticEvent)
-    assert observed[-1].code == "codex_parser_coverage"
+    assert isinstance(observed[-1], DiagnosticEvent) and observed[-1].code == "codex_parser_coverage"
     parser_diagnostics = [
-        event
-        for event in observed
-        if isinstance(event, DiagnosticEvent) and event.code == "codex_parser_coverage"
+        event for event in observed if isinstance(event, DiagnosticEvent) and event.code == "codex_parser_coverage"
     ]
     assert [event.metadata["unknown_event_types"]["total"] for event in parser_diagnostics] == [1, 2]
-    assert stdout.blocking_read_started is False
+    assert isinstance(proc.stdout, _ObservedStdout) and not proc.stdout.blocked.is_set()
 
 
 async def test_nonzero_process_exit_reports_stderr_cause_without_parser_gap() -> None:
@@ -838,7 +786,9 @@ class TestIsolatedChildEnvDarwinPath:
         git_dir = root / label / "real-git-bin"
         bin_dir.mkdir(parents=True)
         git_dir.mkdir(parents=True)
-        git = _stage_executable(git_dir / "git")
+        git = git_dir / "git"
+        git.write_text("#!/bin/sh\n", encoding="utf-8")
+        git.chmod(0o755)
         log = root / f"{label}-probe.jsonl"
         xcrun = bin_dir / "xcrun"
         xcrun.write_text(

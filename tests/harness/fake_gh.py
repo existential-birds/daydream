@@ -10,15 +10,14 @@ pagination. Unsupported calls fail instead of inventing success.
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
-import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,10 +86,12 @@ def _serve_api_response(key: str, value: Any, jq: str | None,) -> tuple[int, str
         child_pid = os.fork()
         if child_pid == 0:
             while True:
-                time.sleep(3600)
-        pid_file.write_text(json.dumps({"direct": os.getpid(), "grandchild": child_pid}), encoding="utf-8",)
+                signal.pause()
+        payload = json.dumps({"direct": os.getpid(), "grandchild": child_pid}) + "\n"
+        with pid_file.open("wb", buffering=0) as fifo:
+            fifo.write(payload.encode("utf-8"))
         while True:
-            time.sleep(3600)
+            signal.pause()
     if value is None:
         # Absence classification requires gh's exact "(HTTP 404)" stderr token.
         return 1, "", f"gh: Not Found (HTTP 404)\nfake gh: {key} (no such resource)\n"
@@ -170,13 +171,6 @@ def _handle_pr(argv: list[str], state: Path) -> tuple[int, str, str]:
 def _handle_repo_view(argv: list[str], state: Path) -> tuple[int, str, str]:
     _record(state, {"kind": "repo view", "argv": argv, "stdin": ""})
     responses = _read_responses(state)
-    # Positional OWNER/REPO requests return identity JSON; the local-repo
-    # nameWithOwner query returns a bare slug.
-    if len(argv) > 2 and not argv[2].startswith("-"):
-        full = responses.get("repo-view-full")
-        if full is None:
-            return 1, "", "fake gh: no repo-view-full response configured\n"
-        return 0, json.dumps(full) + "\n", ""
     value = responses.get("repo-view")
     if value is None:
         if "pr-view" not in responses:
@@ -199,26 +193,10 @@ def _handle_api(argv: list[str], state: Path) -> tuple[int, str, str]:
         if "minimizeComment" in query:
             reply: dict[str, Any] = {"data": {"minimizeComment": {"minimizedComment": {"isMinimized": True}}}}
             return 0, json.dumps(reply) + "\n", ""
-        if "PullRequestReviewThread" in query or "reviewThreads" in query:
+        if "reviewThreads" in query:
             unknown = github_schema.unknown_query_fields(query)
             if unknown:
                 return (1, "", f"fake gh: graphql query requests fields not in GitHub schema: {sorted(unknown)}\n")
-        if "PullRequestReviewThread" in query:
-            # Per-thread ``node(id:)`` comments page catalog: serve one page per
-            # incoming ``commentsAfter`` cursor, deterministic endCursor per page.
-            thread_id = variables.get("threadId") if isinstance(variables, dict) else None
-            pages = responses.get(f"graphql_thread_comments:{thread_id}")
-            if not isinstance(pages, list) or not pages:
-                return 1, "", f"fake gh: no thread-comment catalog for {thread_id}\n"
-            after = variables.get("commentsAfter") if isinstance(variables, dict) else None
-            if after is None:
-                idx = 0
-            else:
-                idx = int(str(after).rsplit(":p", 1)[1]) + 1
-            if idx >= len(pages):
-                return 1, "", f"fake gh: thread-comment cursor {after!r} past the catalog end\n"
-            return 0, json.dumps(pages[idx]) + "\n", ""
-        if "reviewThreads" in query:
             pr_num = variables.get("number") if isinstance(variables, dict) else None
             key = f"graphql_threads:{pr_num}" if pr_num is not None else "graphql_threads"
             value = responses.get(key) or responses.get("graphql_threads") or _EMPTY_THREADS_RESPONSE
@@ -272,9 +250,6 @@ def _handle_gh(argv: list[str], stdin_text: str, state: Path) -> tuple[int, str,
         return _handle_pr(argv, state)
     if argv[:2] == ["repo", "view"]:
         return _handle_repo_view(argv, state)
-    if argv[:2] == ["auth", "status"]:
-        _record(state, {"kind": "auth status", "argv": argv, "stdin": ""})
-        return 0, "", ""
     if argv[:2] == ["auth", "git-credential"]:
         # Validate Git's operation and stdin protocol before returning credentials.
         op = argv[2] if len(argv) > 2 else None
@@ -371,9 +346,6 @@ class FakeGh:
             if record.get("kind") == "gh process":
                 out.append(GhProcessCall(cwd=Path(record["cwd"]), argv=record["argv"],))
         return out
-
-    def pr_view_calls(self) -> list[GhCommandCall]:
-        return self.command_calls("pr view")
 
     def _set_calls(self, kind: str) -> list[GhSetCall]:
         out: list[GhSetCall] = []
@@ -480,49 +452,36 @@ class FakeGh:
         }
 
     def _write_threads(self, nodes: list[dict[str, Any]], number: int | None = None) -> None:
-        """Serve thread nodes with nested pageInfo. Configured comment catalogs advertise
-        further pages so production node-query pagination executes.
-        """
         response = json.loads(json.dumps(_EMPTY_THREADS_RESPONSE))
-        nodes = copy.deepcopy(nodes)
-        responses = self._read_responses()
-        for thread in nodes:
-            comments = thread.get("comments")
-            if not isinstance(comments, dict) or isinstance(comments.get("pageInfo"), dict):
-                continue
-            catalog = responses.get(f"graphql_thread_comments:{thread.get('id')}")
-            if isinstance(catalog, list) and len(catalog) > 1:
-                comments["pageInfo"] = {"hasNextPage": True, "endCursor": f"{thread['id']}:p0"}
-            else:
-                comments["pageInfo"] = {"hasNextPage": False, "endCursor": None}
         response["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"] = nodes
+        responses = self._read_responses()
         key = f"graphql_threads:{number}" if number is not None else "graphql_threads"
         responses[key] = response
         self._responses_path.write_text(json.dumps(responses), encoding="utf-8")
 
-    def _serve_thread_comments(self, thread_id: str, comment_nodes: list[dict[str, Any]], *, page_size: int) -> None:
-        """Serve a deterministic nested-comment catalog through node queries, honoring
-        requested page size and thread:pN cursors.
-        """
-        pages: list[dict[str, Any]] = []
-        for start in range(0, len(comment_nodes), page_size):
-            chunk = comment_nodes[start : start + page_size]
-            page_index = start // page_size
-            has_next = start + page_size < len(comment_nodes)
-            pages.append({"data": {"node": {"comments": {"pageInfo": {"hasNextPage": has_next,
-                                    "endCursor": f"{thread_id}:p{page_index}" if has_next else None,
-                                }, "nodes": chunk,
-                            }
-                        }
-                    }
-                }
-            )
-        responses = self._read_responses()
-        responses[f"graphql_thread_comments:{thread_id}"] = pages
-        self._responses_path.write_text(json.dumps(responses), encoding="utf-8")
-
     def _read_responses(self) -> dict[str, Any]:
         return _read_responses(self.state_dir)
+
+
+async def read_blocking_pids(fifo: Path, *, timeout_s: float = 30.0) -> dict[str, int]:
+    """Read direct/grandchild PID JSON published on *fifo* by a blocking fake gh process."""
+    loop = asyncio.get_running_loop()
+    fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+    buf = bytearray()
+    ready = asyncio.Event()
+    loop.add_reader(fd, ready.set)
+    try:
+        while b"\n" not in buf:
+            ready.clear()
+            try:
+                buf.extend(os.read(fd, 4096))
+            except BlockingIOError:
+                await asyncio.wait_for(ready.wait(), timeout=timeout_s)
+        loaded = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+        return {"direct": int(loaded["direct"]), "grandchild": int(loaded["grandchild"])}
+    finally:
+        loop.remove_reader(fd)
+        os.close(fd)
 
 
 def _shim_main(state_dir: Path) -> int:

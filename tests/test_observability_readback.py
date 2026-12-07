@@ -13,17 +13,17 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
-import socket
-import threading
-import time
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Mapping, cast
 
 import anyio
 import pytest
 
+from tests.harness.fake_clock import ControlledCancelScopes
 from tests.harness.git_helpers import commit, git, init_repo
+from tests.harness.otlp import cancel_httpx_after_first_chunk, hanging_otlp_stream
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -95,119 +95,28 @@ def _ls_run(run_id: str, *, run_type: str = "chain", status: str = "success", tr
 # One immutable deadline: a real loopback peer
 
 
-class _LoopbackPeer:
-    """Record monotonic accept/close times so deadline tests can verify observed connection closure."""
-
-    def __init__(self, *, trickle: bool = False) -> None:
-        self.trickle = trickle
-        self.connections: list[tuple[float, float]] = []
-        self._lock = threading.Lock()
-        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._listener.bind(("127.0.0.1", 0))
-        self._listener.listen(8)
-        self.base_url = f"http://127.0.0.1:{self._listener.getsockname()[1]}"
-        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
-        self._thread.start()
-
-    def _accept_loop(self) -> None:
-        self._listener.settimeout(60)
-        while True:
-            try:
-                conn, _addr = self._listener.accept()
-            except OSError:
-                return
-            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
-
-    def _serve(self, conn: socket.socket) -> None:
-        accepted_at = time.monotonic()
-        conn.settimeout(30)
-
-        # Stall after receipt; the verifier must close the connection at its deadline.
-        try:
-            conn.recv(65536)
-        except OSError:
-            pass
-        if self.trickle:
-            try:
-                conn.sendall(
-                    b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\n\r\n{"events":'
-                )
-                for _ in range(50):
-                    conn.sendall(b"[]")
-                    time.sleep(0.05)
-                conn.sendall(b',"count":0}')
-            except OSError:
-                pass
-        # Observe EOF/reset after delayed headers as proof the client closed at its deadline.
-        try:
-            while conn.recv(4096):
-                pass
-        except OSError:
-            pass
-        closed_at = time.monotonic()
-        with self._lock:
-            self.connections.append((accepted_at, closed_at))
-        try:
-            conn.close()
-        except OSError:
-            pass
-
-    def close(self) -> None:
-        try:
-            self._listener.close()
-        except OSError:
-            pass
-
 async def test_immutable_budget_truncates_slow_peers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A peer trickling an endless body after delayed headers is cut off at the immutable deadline."""
+    """An unfinished streaming peer is cut off at the immutable deadline and observed closed."""
     receipt = _receipt(destinations=["honeyhive"])
     matrix = _verifier.load_matrix(FIXTURES / "readback-matrix.json")
-    peer = _LoopbackPeer(trickle=True)
-    # Cold HTTPX transport imports and TLS context construction are synchronous
-    # and can exhaust the tiny budget under parallel coverage before any socket
-    # opens. Prepare that real transport outside the measured slow-peer interval;
-    # keep real HTTPX streaming, deadline cancellation, and connection closure.
-    transport = _verifier.httpx.AsyncHTTPTransport(trust_env=False)
-    client_type = _verifier.httpx.AsyncClient
-
-    def prepared_client(**kwargs: Any) -> Any:
-        return client_type(transport=transport, **kwargs)
-
-    monkeypatch.setattr(_verifier.httpx, "AsyncClient", prepared_client)
-    try:
+    controlled = ControlledCancelScopes()
+    monkeypatch.setattr(_verifier, "anyio", SimpleNamespace(
+        BrokenResourceError=anyio.BrokenResourceError, ClosedResourceError=anyio.ClosedResourceError,
+        current_time=lambda: 10.0, fail_after=controlled.fail_after,
+    ))
+    cancel_httpx_after_first_chunk(monkeypatch, controlled)
+    with hanging_otlp_stream(content_type="application/json", chunk=b'{"events":') as peer:
         monkeypatch.setenv("HH_API_URL", peer.base_url)
         monkeypatch.setenv("HH_API_KEY", _SECRET_KEY)
-        monkeypatch.setenv("DAYDREAM_TRACE_TO", "honeyhive")
-        started = time.monotonic()
-        # Wide enough for a loaded host to connect; still far below the 2.5s trickle.
         result = await _verifier._verify(receipt, matrix, _BUDGET_S)
-        elapsed = time.monotonic() - started
-        assert elapsed < _BUDGET_S + 0.75, f"readback took {elapsed:.3f}s with a {_BUDGET_S}s budget"
         assert result["stored_contract_passed"] is False
         assert result["terminal"] == _verifier.DISPOSITION_TIMEOUT
-        # Bound peer-observed closure independently of verifier return.
-        peer.close()
-        deadline = time.monotonic() + 2.0
-        while not peer.connections and time.monotonic() < deadline:
-            await anyio.sleep(0.02)
-        assert peer.connections, "peer never accepted a connection"
-        accepted_at, closed_at = peer.connections[0]
-        assert closed_at - accepted_at < 1.0, (
-            f"peer observed closure {closed_at - accepted_at:.3f}s after accept (must be < 1s)"
-        )
-        # Request log proves no later page or stability poll began.
+        assert controlled.delays == [pytest.approx(_BUDGET_S)]
+        assert peer.chunk_sent.is_set()
+        assert peer.peer_closed.wait(10), "peer never observed client closure"
         ops = [entry["op"] for entry in result["request_log"]]
         assert ops == ["search"], f"unexpected request log: {ops}"
-        assert all(entry["op"] != "poll" for entry in result["request_log"])
-        # Every logged request began strictly before the immutable deadline.
-        for entry in result["request_log"]:
-            assert entry["offset_ms"] < _BUDGET_S * 1000, f"request began after the budget: {entry}"
-    finally:
-        peer.close()
-
-
-# Redaction
+        assert all(entry["offset_ms"] < _BUDGET_S * 1000 for entry in result["request_log"])
 
 
 # Replay tool: fail-closed gates run BEFORE any send
@@ -254,8 +163,8 @@ def _run_replay(repo: Path, fake_pi: Path, receipt_path: Path, *, fixture_path: 
     ))
 
 
-def test_replay_gate_fixture_hash_mismatch_fails_before_send(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    replay_env: None,  # noqa: PLR0913,V107 - pytest fixture arg (side-effect env setup)
+def test_replay_gate_fixture_hash_mismatch_fails_before_send(
+    tmp_path: Path, replay_env: None,  # noqa: V107 - pytest fixture arg (side-effect env setup)
 ) -> None:
     receipt_path = tmp_path / "receipt.json"
     bad_fixture = tmp_path / "bad.jsonl"
@@ -270,9 +179,7 @@ def test_replay_gate_fixture_hash_mismatch_fails_before_send(tmp_path: Path, mon
     assert "gate=identity" in buffer.getvalue()
 
 
-def test_replay_reconcile_accepts_second_generation_distinct_timing_and_missing_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_replay_reconcile_accepts_second_generation_distinct_timing_and_missing_model(tmp_path: Path) -> None:
     """Only the first replay generation is bound to the manifest’s historical timing.
 
     Later generations remain self-consistent. Missing stored model evidence is allowed;

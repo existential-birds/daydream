@@ -1,17 +1,17 @@
 # tests/test_phases.py
 """Tests for phase functions with backend abstraction."""
 
+import asyncio
 import functools
 import json
 import shlex
 import sys
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
-import anyio
 import pytest
 
 from daydream import artifact_visibility as av, git_ops, phases
@@ -21,7 +21,7 @@ from daydream.backends import (
     ResultEvent,
     TextEvent,
 )
-from daydream.config import TEST_WALL_BUDGET_S
+from daydream.config import DEFAULT_WALL_BUDGET_S, TEST_WALL_BUDGET_S
 from daydream.deep.artifacts import DeepArtifact
 from daydream.extensions import Registry
 from daydream.extensions.builtins import register_builtins
@@ -60,8 +60,8 @@ from daydream.trajectory import (
 from daydream.workspace import WorkContext
 from tests.harness.backend import ScriptedBackend
 from tests.harness.execution import host_test_command
+from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit as git_commit, configure_identity, git, init_repo
-from tests.harness.review_result import merge_result
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 _RESULT = ResultEvent(structured_output=None, continuation=None)
@@ -69,8 +69,6 @@ _FIX_TURN: tuple[AgentEvent, ...] = (TextEvent(text="Applied fix attempt"), _RES
 
 
 def _structured_turn(structured: object) -> tuple[AgentEvent, ...]:
-    if isinstance(structured, dict) and isinstance(structured.get("items"), list):
-        structured = merge_result(structured["items"])
     return (ResultEvent(structured_output=structured, continuation=None),)
 
 
@@ -125,17 +123,6 @@ def _private_session(tmp_path: Path, work: WorkContext, session_id: str) -> Any:
     locations = av.private_root_locations(base=(tmp_path / "private").resolve())
     owner = av.resolve_private_workspace_owner(work.source, locations=locations)
     return av.open_artifact_session(work, session_id=session_id, owner=owner)
-
-
-def _inline_or_exact_backend(repo: Path, *, inline: bool, events: tuple[AgentEvent, ...] | None = None,
-    script: list[list[AgentEvent]] | None = None,
-) -> ScriptedBackend:
-    """Strict Claude PreToolUse isolation forces inline inputs; ordinary backends use exact paths."""
-    if inline:
-        return ScriptedBackend(
-            script=script, events=events, audit_root_isolation="claude-pretooluse", audit_root=repo.resolve(),
-        )
-    return ScriptedBackend(script=script, events=events)
 
 
 def _unconfined_finding_file(tmp_path: Path, path_kind: str) -> str:
@@ -452,12 +439,11 @@ async def test_confinement_runs_for_every_repair_outcome(
 ) -> None:
     """Requirement 12: timeout and exception are covered, not just completion."""
     monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **kw: "2")
-    monkeypatch.setattr("daydream.config.DEFAULT_WALL_BUDGET_S", 0.3)
+    fake_clock = FakeClock(monotonic_value=100.0).install(monkeypatch)
 
     async def stall() -> AsyncIterator[TextEvent]:
-        while True:
-            yield TextEvent(text="partial")
-            await anyio.sleep(0)
+        fake_clock.advance(DEFAULT_WALL_BUDGET_S + 1.0)
+        yield TextEvent(text="partial")
 
     def boom() -> Any:
         raise RuntimeError("boom")
@@ -681,7 +667,7 @@ async def test_bound_phase_fix_transports_only_named_private_inputs(
     git(repo, "add", ".")
     git_commit(repo, "base")
     work = make_work(repo)
-    backend = _inline_or_exact_backend(repo, inline=True)
+    backend = ScriptedBackend(audit_root_isolation="claude-pretooluse", audit_root=repo.resolve())
 
     async with _private_session(tmp_path, work, "phase-fix-inline"):
         deep = artifact_dir_for(repo, allow_standalone=True) / "deep"
@@ -752,7 +738,6 @@ async def test_fix_entrypoints_reject_invalid_finding_file_refs(
 
     # A per-turn wall cut is absorbed while a longer group budget remains; at the
     # group's own ceiling it stops the group with a budget failure instead.
-    from daydream.config import DEFAULT_WALL_BUDGET_S
     from daydream.phases import fix as fixing
 
     async def wall_cut(*_a: Any, **_k: Any) -> StopRecord:
@@ -960,15 +945,13 @@ async def test_unreplaced_test_command_retries_original_host_command(
 # phase_test_and_heal — option 4 failure-summarizer + handoff
 
 
-def _install_recorder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, on_write: Any=None) -> Any:
-    """Install a recorder/path fixture and no-op forks, with on_write indicating archival."""
+def _install_recorder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
+    """Install a recorder/path fixture and no-op forks."""
     class _FakeRecorder:
         target_dir = tmp_path
         session_id = "test-session-id"
         partial_writes = 0
-
-        def __init__(self) -> None:
-            self.on_write = on_write
+        on_write = None
 
         def write_partial(self) -> None:
             self.partial_writes += 1
@@ -984,21 +967,18 @@ def _install_recorder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, on_wri
     return fake
 
 
-async def _run_option4_handoff(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_work: Callable[..., WorkContext],
-    turn: Sequence[AgentEvent | BaseException], *, recorder: bool = True, clipboard: bool = False,
-    prompt_fn: Callable[..., Any] | None = None, prepare: Callable[[ScriptedBackend, Any], None] | None = None,
+async def _run_option4_handoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_work: Callable[..., WorkContext],
+    turn: Sequence[AgentEvent | BaseException], *, clipboard: bool = False,
+    prompt_fn: Callable[..., Any] | None = None,
 ) -> tuple[ScriptedBackend, bool, int]:
-    """Run choice 4 after optional preparation; return backend, success, and retry count."""
-    fake_recorder = _install_recorder(monkeypatch, tmp_path) if recorder else None
-    if not recorder:
-        monkeypatch.setattr("daydream.phases.handoff.get_current_recorder", lambda: None)
+    """Run choice 4; return backend, success, and retry count."""
+    _install_recorder(monkeypatch, tmp_path)
     monkeypatch.setattr("daydream.phases.handoff.clipboard_available", lambda: clipboard)
     monkeypatch.setattr(
         "daydream.run_context._prompt_user", prompt_fn if prompt_fn is not None else (lambda *a, **k: "4"),
     )
     backend = ScriptedBackend(script=[turn])
-    if prepare is not None:
-        prepare(backend, fake_recorder)
     result = await phases.phase_test_and_heal(
         backend, make_work(tmp_path), config=_host_suite_config(tmp_path, mode="all"), allow_standalone=True,
         session_id="healing-menu", capture_tree_key=lambda: git_ops.tree_key(()),
@@ -1275,13 +1255,48 @@ async def test_phase_test_and_heal_records_each_host_attempt_and_heal_scope(
     # A configured wall budget kills a hung suite; the timeout is recorded, not read as a failure.
     monkeypatch.setattr("daydream.run_context._prompt_user", lambda *args, **kwargs: "3")
     from daydream.config_file import DaydreamFileConfig
-    hung = SimpleNamespace(file_config=DaydreamFileConfig(test_command_wall_s=0.5),
-                           test_command=shlex.join([sys.executable, "-c", "import time; time.sleep(30)"]))
-    result = await phases.phase_test_and_heal(
-        idle, make_work(tmp_path), config=hung, session_id="session-timeout",
-        capture_tree_key=lambda: "unchanged", footprint=footprint, allow_standalone=True,
+    seen_budgets: list[float] = []
+    spawned: list[asyncio.subprocess.Process] = []
+
+    async def spawn_tracked(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    async def timeout_first_wait(awaitable: Awaitable[Any], timeout: float | None) -> Any:
+        if not seen_budgets:
+            assert timeout is not None
+            seen_budgets.append(timeout)
+            inner = asyncio.ensure_future(awaitable)
+            inner.cancel()
+            await asyncio.gather(inner, return_exceptions=True)
+            raise TimeoutError
+        return await asyncio.wait_for(awaitable, timeout)
+
+    fake_asyncio = SimpleNamespace(
+        CancelledError=asyncio.CancelledError,
+        StreamReader=asyncio.StreamReader,
+        create_subprocess_exec=spawn_tracked,
+        ensure_future=asyncio.ensure_future,
+        gather=asyncio.gather,
+        subprocess=asyncio.subprocess,
+        wait_for=timeout_first_wait,
     )
-    assert result.ignored is True and result.attempts[0].identity is not None
+    # Trigger run_test_command's wall-budget kill path immediately without waiting on wall time,
+    # against a real indefinitely-blocking child killed by terminate_process.
+    hung = SimpleNamespace(
+        file_config=DaydreamFileConfig(test_command_wall_s=0.5),
+        test_command=shlex.join([sys.executable, "-c", "import signal; signal.pause()"]),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr("daydream.test_execution.asyncio", fake_asyncio)
+        result = await phases.phase_test_and_heal(
+            idle, make_work(tmp_path), config=hung, session_id="session-timeout",
+            capture_tree_key=lambda: "unchanged", footprint=footprint, allow_standalone=True,
+        )
+    assert seen_budgets == [0.5]
+    assert len(spawned) == 1 and spawned[0].returncode is not None and spawned[0].returncode != 0
+    assert result.ignored is True and result.attempts[0].passed is False and result.attempts[0].identity is not None
     assert result.attempts[0].identity.outcome == "timed-out"
     # Repair excerpts are bounded and silent output records none.
     from daydream.phases.testing import _repair_excerpt
@@ -1289,29 +1304,18 @@ async def test_phase_test_and_heal_records_each_host_attempt_and_heal_scope(
     assert [len(excerpt) for excerpt in _repair_excerpt("x" * 5000)] == [2000]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("artifact_path", "tracked", "preexisting", "must_block"),
-    [
-
-        (".daydream/tracked.json", True, True, True),
-    ],
-)
 async def test_strict_commit_real_hook_distinguishes_runtime_artifacts_from_user_files(
-    tmp_path: Path, make_work: Callable[..., WorkContext], artifact_path: str, tracked: bool, preexisting: bool,
-    must_block: bool,
+    tmp_path: Path, make_work: Callable[..., WorkContext],
 ) -> None:
     """A real hook may update runtime output, never tracked or lookalike user files."""
-
+    artifact_path = ".daydream/tracked.json"
     repo = tmp_path / "repo"
     init_repo(repo)
     (repo / "app.py").write_text("before\n")
     artifact = repo / artifact_path
-    if preexisting:
-        artifact.parent.mkdir(parents=True, exist_ok=True)
-        artifact.write_text("before runtime\n")
-    git(repo, "add", "app.py")
-    if tracked:
-        git(repo, "add", artifact_path)
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("before runtime\n")
+    git(repo, "add", "app.py", artifact_path)
     git_commit(repo, "baseline")
     initial_index = phases.require_empty_staged_index(make_work(repo))
     (repo / "app.py").write_text("after\n")
@@ -1324,18 +1328,11 @@ async def test_strict_commit_real_hook_distinguishes_runtime_artifacts_from_user
         f"printf '%s\\n' 'hook runtime' > '{artifact_path}'\n"
     )
     hook.chmod(0o755)
-
-    async def commit_retained() -> phases.CommitPushResult:
-        return await publish._do_commit(
+    with pytest.raises(git_ops.GitError, match="push blocked"):
+        await publish._do_commit(
             make_work(repo), retained_paths=frozenset({"app.py"}), retained_states=retained_states,
-            initial_index=initial_index,
-         config=_hook_run_config(),)
-
-    if must_block:
-        with pytest.raises(git_ops.GitError, match="push blocked"):
-            await commit_retained()
-    else:
-        assert (await commit_retained()).committed is True
+            initial_index=initial_index, config=_hook_run_config(),
+        )
     assert artifact.read_text() == "hook runtime\n"
     assert git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD") == "app.py"
     assert git(repo, "diff", "--cached") == ""
@@ -1361,10 +1358,8 @@ def _reuse_offer(identity: TestExecutionIdentity) -> TestAttemptEvidence:
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("hook_mutation", ["index"])
 async def test_matching_evidence_cannot_bypass_failed_commit_verification(
-    tmp_path: Path, make_work: Callable[..., WorkContext], monkeypatch: pytest.MonkeyPatch, hook_mutation: str,
+    tmp_path: Path, make_work: Callable[..., WorkContext], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Content-only tree identity cannot replace explicit post-commit verification."""
     repo = _pushable_repo(tmp_path)
@@ -1377,8 +1372,7 @@ async def test_matching_evidence_cannot_bypass_failed_commit_verification(
 
     # A post-commit mutation invalidates an otherwise matching evidence offer.
     hook = repo / ".git" / "hooks" / "post-commit"
-    hook.write_text("#!/bin/sh\nprintf 'hook mutation\n' > fix.py\n" + (
-        "git add fix.py\nprintf 'fixed\n' > fix.py\n" if hook_mutation == "index" else ""))
+    hook.write_text("#!/bin/sh\nprintf 'hook mutation\n' > fix.py\ngit add fix.py\nprintf 'fixed\n' > fix.py\n")
     hook.chmod(0o755)
     with pytest.raises(GitError, match="post-commit validation failed; push blocked"):
         await _do_commit(
@@ -1390,8 +1384,8 @@ async def test_matching_evidence_cannot_bypass_failed_commit_verification(
     assert runs == [], "failed commit verification must stop before reusing or rerunning tests"
     assert git(repo, "ls-remote", "origin", "refs/heads/main") == ""
     assert git(repo, "show", "HEAD:fix.py") == "fixed"
-    assert (repo / "fix.py").read_text() == ("fixed\n" if hook_mutation == "index" else "hook mutation\n")
-    assert git(repo, "diff", "--cached", "--name-only") == ("fix.py" if hook_mutation == "index" else "")
+    assert (repo / "fix.py").read_text() == "fixed\n"
+    assert git(repo, "diff", "--cached", "--name-only") == "fix.py"
 
 
 def _capture_gate_report(monkeypatch: pytest.MonkeyPatch) -> list[str]:

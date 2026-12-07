@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import runpy
 import sys
-import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,6 +16,8 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+
+from tests.harness.fake_clock import FakeClock
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts/ci_benchmark.py"
 _REPO = "acme/widgets"
@@ -86,9 +87,10 @@ def bench(monkeypatch: pytest.MonkeyPatch) -> tuple[_Gh, Callable[..., None]]:
     gh = _Gh()
     globals_ = namespace["main"].__globals__
     monkeypatch.setitem(globals_, "gh", gh)
-    # Discovery polling must not spend wall time in tests.
+    # Discovery polling advances a virtual clock rather than spending wall time.
+    clock = FakeClock()
     monkeypatch.setitem(globals_, "time", type("Clock", (), {
-        "monotonic": staticmethod(time.monotonic), "sleep": staticmethod(lambda seconds: None)}))
+        "monotonic": staticmethod(clock.monotonic), "sleep": staticmethod(clock.advance)}))
 
     def invoke(*args: str) -> None:
         monkeypatch.setattr(sys, "argv", [str(_SCRIPT), *args])

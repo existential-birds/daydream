@@ -719,7 +719,12 @@ def test_concurrent_runs_prune_does_not_destroy_live_reanchored_plan(
         git(repo, "worktree", "add", "--detach", *(("--lock", "--reason", "run-dead") if sibling == stale else ()),
             str(sibling), "HEAD")
     # A dead run's lock older than any staleness window is reclaimed; the live run's fresh lock is not.
+    from types import SimpleNamespace
+
+    now_epoch = 1_760_000_000.0
+    monkeypatch.setattr("daydream.improve.reanchor.time", SimpleNamespace(time=lambda: now_epoch))
     os.utime(git_ops.git_dir(stale) / "locked", (0, 0))
+    os.utime(git_ops.git_dir(worktree) / "locked", (now_epoch, now_epoch))
     (named / "daydream_plans").mkdir()
     (named / "daydream_plans/001-x.md").write_text("# first\n")
     (named / "daydream_plans/002-y.md").write_text("# second\n")

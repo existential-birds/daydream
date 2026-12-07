@@ -19,14 +19,16 @@ from daydream.github_app import GitHubExecutionInput
 from daydream.review_result import FinalizedReview
 from daydream.run_config import FrozenAuthorDescription, RunConfig
 from tests.harness import diagram_repos as dr
+from tests.harness.fake_clock import sequential_iso_clock
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.stub_backend import StubBackend
 
 
 @pytest.fixture(autouse=True)
-def _no_open_pr(fake_gh: FakeGh) -> None:
+def _no_open_pr(fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_gh.set_response("pr-list", value=[])
+    monkeypatch.setattr("daydream.timeutil.now_iso", sequential_iso_clock())
 
 
 def config_for(target: Path, **overrides: Any) -> RunConfig:

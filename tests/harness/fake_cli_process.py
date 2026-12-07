@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -175,11 +175,10 @@ class FakeCliSpawner:
 
 @dataclass
 class FakeCliScript:
-    """One launch's external-process behavior, including an unfinished OS spawn."""
+    """One launch's external-process behavior."""
 
     lines: list[str] = field(default_factory=list)
     hang: bool = False
-    blocked_spawn: bool = False
     exit_code: int = 0
 
 
@@ -197,12 +196,10 @@ def install_fake_cli_process(
 
     async def fake_exec(*args: Any, **kwargs: Any) -> FakeCliProcess:
         assert args[0] == cli, (f"spawned CLI argv[0] {args[0]!r} does not match declared cli {cli!r}")
-        script = scripts[len(spawner.argvs)] if scripts is not None else FakeCliScript(lines, hang, False, exit_code)
+        script = scripts[len(spawner.argvs)] if scripts is not None else FakeCliScript(lines, hang, exit_code)
         spawner.argvs.append(tuple(str(a) for a in args))
         spawner.kwargs.append(kwargs)
         spawner.entered.set()
-        if script.blocked_spawn:
-            await asyncio.Event().wait()
         proc = FakeCliProcess(
             script.lines, hang=script.hang, exit_code=script.exit_code,
             ignore_sigterm=ignore_sigterm, stderr_lines=stderr_lines,
@@ -213,3 +210,29 @@ def install_fake_cli_process(
 
     monkeypatch.setattr("daydream.backends._transport.asyncio.create_subprocess_exec", fake_exec)
     return spawner
+
+
+class _TimeoutStdout:
+    """Minimal readline double that expires immediately inside ``readline_with_idle_timeout``."""
+
+    async def readline(self) -> bytes:
+        raise TimeoutError
+
+
+def patch_stall_when_blocked(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
+    """Trigger ``StreamStalledError`` through ``readline_with_idle_timeout`` once fake stdout drains."""
+    from daydream.backends._subprocess import readline_with_idle_timeout
+
+    seen_timeouts: list[float | None] = []
+
+    async def deterministic_readline(
+        stdout: asyncio.StreamReader, *, cli: str, timeout_s: float | None,
+    ) -> bytes:
+        seen_timeouts.append(timeout_s)
+        if timeout_s is not None and isinstance(stdout, _ObservedStdout) and not stdout._buffer and not stdout.at_eof():
+            stdout.blocked.set()
+            return await readline_with_idle_timeout(cast(Any, _TimeoutStdout()), cli=cli, timeout_s=timeout_s)
+        return await stdout.readline()
+
+    monkeypatch.setattr("daydream.backends._transport.readline_with_idle_timeout", deterministic_readline)
+    return seen_timeouts

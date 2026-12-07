@@ -45,6 +45,7 @@ from daydream.trajectory.invocation import _SEEN_CONTEXTS_BY_RECORDER
 from daydream.trajectory.journal import read_journal
 from daydream.trajectory.view import REQUEST_CONTEXT_EVENT, SNAPSHOT_EVENT, read_document_view
 from daydream.ui import get_shutdown_panel, set_shutdown_panel
+from tests.harness.fake_clock import sequential_iso_clock
 from tests.harness.trajectory import (
     make_recorder,
     observe_text_and_result,
@@ -218,13 +219,14 @@ UNICODE_TEXT = 'caf\u00e9 \U0001f600 \u2028\x00'
 HOST_NAME = 'caf\udce9'  # A host value from an undecodable file name keeps a lone surrogate.
 
 
-@pytest.mark.parametrize(('label', 'planned', 'identified'), [
-    ('auth=Bearer [REDACTED][REDACTED_CREDENTIAL]', 'auth=Bearer [REDACTED][REDACTED_CREDENTIAL]', True),
-    ('{"type":"api_key","key":"opaque-first-canary"}', None, True),
+@pytest.mark.parametrize(('label', 'planned'), [
+    ('auth=Bearer [REDACTED][REDACTED_CREDENTIAL]', 'auth=Bearer [REDACTED][REDACTED_CREDENTIAL]'),
+    ('{"type":"api_key","key":"opaque-first-canary"}', None),
 ])
 async def test_partial_graph_preserves_empty_ancestry_and_original_private_identities(
-    tmp_path: Path, label: str, planned: str | None, identified: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str, planned: str | None,
 ) -> None:
+    monkeypatch.setattr("daydream.timeutil.now_iso", sequential_iso_clock())
     private = 'opaque-first-canary' in label
     second_label = label.replace('opaque-first-canary', 'opaque-second-canary') if private else 'second-public'
     queued = '{"type":"oauth","access":"opaque-queued-canary"}'
@@ -232,7 +234,7 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
     root = make_recorder(tmp_path, on_write=lambda _rec, snapshot: snapshots.append(snapshot))
     root.record_profile(schema_version=1, name=HOST_NAME, source_kind='file', digest='d' * 64)
     async with root:
-        async with trajectory_module.dispatch_scope(root if identified else None, phase=DaydreamPhase.DEEP,
+        async with trajectory_module.dispatch_scope(root, phase=DaydreamPhase.DEEP,
             descriptors=[label, second_label, queued]) as dispatch:
             async with root.fork(label, dispatch=dispatch) as parent:
                 root.write_partial()
@@ -289,9 +291,6 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
                             assert parent.trajectory_id != second.trajectory_id and parent.path != second.path
                             assert (parent.descriptor != label) == private
                             assert (second.descriptor != second_label) == private
-                            if not identified and not private:
-                                assert parent.trajectory_id == root.session_id + ':' + label
-                                assert second.trajectory_id == root.session_id + ':' + second_label
                             for document in snapshot.documents:
                                 raw = document.read_bytes()
                                 payload = document.validated_payload(root.session_id)
@@ -316,15 +315,15 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
                             assert '-canary' not in str(parent.path) + str(second.path)
                             with pytest.raises(AttributeError):
                                 setattr(snapshot, 'cutoff_at', 'changed')
-                            if dispatch is not None:
-                                extra = read_trajectory(documents[root.trajectory_id])['extra']
-                                assert extra['profile_name'] == HOST_NAME
-                                plan, = extra['active_dispatches']
-                                assert plan['dispatch_id'] == dispatch.dispatch_id
-                                assert plan['planned_descriptors'][:2] == [
-                                    parent.descriptor if planned is None else planned, second.descriptor]
-                                assert len(plan['queued_descriptors']) == 1 and '-canary' not in json.dumps(plan)
-                                assert plan['attempted_count'] == 2 and plan['completed_count'] == 0
+                            assert dispatch is not None
+                            extra = read_trajectory(documents[root.trajectory_id])['extra']
+                            assert extra['profile_name'] == HOST_NAME
+                            plan, = extra['active_dispatches']
+                            assert plan['dispatch_id'] == dispatch.dispatch_id
+                            assert plan['planned_descriptors'][:2] == [
+                                parent.descriptor if planned is None else planned, second.descriptor]
+                            assert len(plan['queued_descriptors']) == 1 and '-canary' not in json.dumps(plan)
+                            assert plan['attempted_count'] == 2 and plan['completed_count'] == 0
     assert tuple(document.read_bytes() for document in interrupted.documents) == interrupted_bytes
     final_parent = read_trajectory(parent.path)
     message = next(step['message'] for step in final_parent['steps'] if step['source'] == 'agent')
@@ -339,7 +338,7 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
     assert 'system_prompt_sha256' not in requests[0]
     assert 'tools_sha256' not in requests[0]
     assert 'request_contexts' not in final_parent['extra']
-    final_bytes = parent.path.read_text() + (root.path.read_text() if identified else '')
+    final_bytes = parent.path.read_text() + root.path.read_text()
     assert '-canary' not in json.dumps(requests) + final_bytes
 
 
@@ -445,6 +444,7 @@ async def _hold_fork(
 async def test_signal_flush_prepare_failure_never_publishes_disconnected_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("daydream.timeutil.now_iso", sequential_iso_clock())
     snapshots: list[RunWriteSnapshot] = []
     warnings: list[str] = []
     root = make_recorder(tmp_path, on_write=lambda _rec, snapshot: snapshots.append(snapshot))

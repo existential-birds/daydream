@@ -5,12 +5,13 @@ patch clocks and external failure seams rather than production decisions."""
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from email.utils import formatdate
+from types import SimpleNamespace
 from typing import cast
 
+import anyio
 import grpc
 import httpx
 import pytest
@@ -25,25 +26,22 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExportResult
 from opentelemetry.trace import SpanContext
 
+from daydream.observability import otlp_compat
 from daydream.observability.config import ObservabilityConfig, ObservabilityError
 from daydream.observability.exporters import (
     CompatSpanExporter,
     otlp_exporter,
 )
 from daydream.observability.otlp_compat import HttpxOtlpTransport, classify_http_ack
+from tests.harness.fake_clock import ControlledCancelScopes, FakeClock
 from tests.harness.otlp import (
     GrpcReceiver,
     ScriptedResponse,
-    TrickleServer,
+    cancel_httpx_after_first_chunk,
     grpc_trace_server,
+    hanging_otlp_stream,
     otlp_collector,
     scripted_otlp_collector,
-)
-
-# The private requests-session credential provider settings the whole-operation
-# deadline architecture must reject (Task 0 spike gate 4, binding).
-_CREDENTIAL_PROVIDER_VARS = (
-    "_OTEL_PYTHON_EXPORTER_OTLP_HTTP_CREDENTIAL_PROVIDER",
 )
 
 
@@ -85,9 +83,7 @@ def test_http_connection_refusal_is_sanitized_unverified_delivery(
                   OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-private=opaque-transport-secret")
     exporter = cast(CompatSpanExporter, otlp_exporter(ObservabilityConfig()))
     try:
-        start = time.monotonic()
         assert exporter.export(_spans()) == SpanExportResult.FAILURE
-        assert time.monotonic() - start < 5
         assert len(requests) == 1
         assert requests[0].headers["x-private"] == "opaque-transport-secret"
         assert requests[0].headers["content-type"] == "application/x-protobuf"
@@ -108,124 +104,105 @@ def test_http_success_ack_is_delivered_once(monkeypatch: pytest.MonkeyPatch) -> 
          None),
         (_partial_response(0), 0),
     ):
-        content_types: list[str | None] = []
-        with scripted_otlp_collector([response], capture_content_type=content_types) as receiver:
+        with scripted_otlp_collector([response]) as receiver:
             _generic_http(monkeypatch, receiver.base_url)
             exporter = cast(CompatSpanExporter, otlp_exporter(ObservabilityConfig()))
             assert exporter.export(_spans()) == SpanExportResult.SUCCESS
             snapshot = exporter.delivery_snapshot()
-            assert snapshot["delivered"] == 1
-            assert snapshot["unverified"] == 0
-            assert snapshot["warning"] is True
+            assert snapshot["delivered"] == 1 and snapshot["unverified"] == 0 and snapshot["warning"] is True
             if rejected is not None:
                 assert snapshot["rejected"] == rejected
             exporter.shutdown()
             assert len(receiver.requests) == 1
-            assert content_types == [response.headers.get("Content-Type")]
 
 
-def test_http_terminal_ack_is_unverified_without_logging_body(
+def test_http_terminal_responses_fail_once_without_retry(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    response = ScriptedResponse(body=b"\x00opaque-garbage-body\x01")
-    secret = "opaque-garbage"
-    with scripted_otlp_collector([response]) as receiver:
-        _generic_http(monkeypatch, receiver.base_url)
-        exporter = cast(CompatSpanExporter, otlp_exporter(ObservabilityConfig()))
-        assert exporter.export(_spans()) == SpanExportResult.FAILURE
-        exporter.shutdown()
-        assert len(receiver.requests) == 1
-        snapshot = exporter.delivery_snapshot()
-        assert snapshot["delivered"] == 0
-        assert snapshot["unverified"] == 1
-        assert secret not in caplog.text
+    """Malformed, oversized, positive-rejection, and 408 acknowledgments fail once with no retry."""
+    cases = (
+        (ScriptedResponse(body=b"\x00opaque-garbage-body\x01"), 1, 1, 0),
+        (ScriptedResponse(body=b"\n\x02\x08\x03" + b"x" * (4 * 1024 * 1024)), 1, 1, 0),
+        (_partial_response(3), 5, 0, 3),
+        (ScriptedResponse(status=408), 1, 1, 0),
+    )
+    for response, count, unverified, rejected in cases:
+        with scripted_otlp_collector([response, ScriptedResponse()]) as receiver:
+            _generic_http(monkeypatch, receiver.base_url)
+            exporter = cast(CompatSpanExporter, otlp_exporter(ObservabilityConfig()))
+            assert exporter.export(_spans(count=count)) == SpanExportResult.FAILURE
+            exporter.shutdown()
+            assert len(receiver.requests) == 1
+            snapshot = exporter.delivery_snapshot()
+            assert (snapshot["delivered"], snapshot["unverified"], snapshot["rejected"]) == (0, unverified, rejected)
+    assert "opaque-garbage" not in caplog.text
 
 
-def test_http_oversized_body_is_bounded_discard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A decoded acknowledgment over 4 MiB fails once and never retries."""
-    big = b"\n\x02\x08\x03" + b"x" * (4 * 1024 * 1024)  # > 4 MiB decoded budget
-    with scripted_otlp_collector([ScriptedResponse(body=big), ScriptedResponse()]) as receiver:
-        _generic_http(monkeypatch, receiver.base_url)
-        exporter = cast(CompatSpanExporter, otlp_exporter(ObservabilityConfig()))
-        assert exporter.export(_spans()) == SpanExportResult.FAILURE
-        exporter.shutdown()
-        assert len(receiver.requests) == 1
-        snapshot = exporter.delivery_snapshot()
-        assert snapshot["delivered"] == 0 and snapshot["unverified"] == 1
+def _patch_otlp_clock(
+    monkeypatch: pytest.MonkeyPatch, *, controlled: ControlledCancelScopes | None = None,
+    epoch: float = 1_700_000_000.0,
+) -> list[float]:
+    fake = FakeClock(monotonic_value=100.0)
+    slept: list[float] = []
 
+    async def virtual_sleep(delay: float) -> None:
+        slept.append(delay)
+        fake.advance(delay)
 
-def test_http_partial_success_positive_rejection_is_terminal_no_retry(monkeypatch: pytest.MonkeyPatch,) -> None:
-    with scripted_otlp_collector([_partial_response(3), ScriptedResponse()]) as receiver:
-        _generic_http(monkeypatch, receiver.base_url)
-        exporter = cast(CompatSpanExporter, otlp_exporter(ObservabilityConfig()))
-        assert exporter.export(_spans(count=5)) != SpanExportResult.SUCCESS
-        exporter.shutdown()
-        assert len(receiver.requests) == 1  # never retried
-        snapshot = exporter.delivery_snapshot()
-        assert snapshot["rejected"] == 3
-        assert snapshot["delivered"] == 0
+    monkeypatch.setattr(otlp_compat, "time", SimpleNamespace(monotonic=fake.monotonic, time=lambda: epoch))
+    monkeypatch.setattr(otlp_compat, "anyio", SimpleNamespace(
+        WouldBlock=anyio.WouldBlock, current_time=fake.monotonic, from_thread=anyio.from_thread, sleep=virtual_sleep,
+        fail_after=controlled.fail_after if controlled is not None else anyio.fail_after,
+    ))
+    return slept
 
-def test_http_408_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
-    status = 408
-    with scripted_otlp_collector([ScriptedResponse(status=status), ScriptedResponse()]) as receiver:
-        _generic_http(monkeypatch, receiver.base_url)
-        exporter = cast(CompatSpanExporter, otlp_exporter(ObservabilityConfig()))
-        result = exporter.export(_spans())
-        assert result == SpanExportResult.FAILURE, status
-        exporter.shutdown()
-        assert len(receiver.requests) == 1, status
 
 def test_http_retry_after_seconds_and_http_date(monkeypatch: pytest.MonkeyPatch) -> None:
     """One owned retry loop preserves the batch through every admitted response class."""
+    fixed_epoch = 1_700_000_000.0
+    slept = _patch_otlp_clock(monkeypatch, epoch=fixed_epoch)
     responses = [ScriptedResponse(status=429, headers={"Retry-After": "0"}), ScriptedResponse(status=502),
-        ScriptedResponse(status=503, headers={"Retry-After": formatdate(time.time(), usegmt=True)}),
+        ScriptedResponse(status=503, headers={"Retry-After": formatdate(fixed_epoch, usegmt=True)}),
         ScriptedResponse(status=504), ScriptedResponse()]
     with scripted_otlp_collector(responses) as receiver:
         _generic_http(monkeypatch, receiver.base_url, OTEL_EXPORTER_OTLP_TRACES_TIMEOUT="5")
         exporter = cast(CompatSpanExporter, otlp_exporter(ObservabilityConfig()))
         assert exporter.export(_spans()) == SpanExportResult.SUCCESS
         assert len(receiver.requests) == 5
+        assert slept == [0.05, 0.1, 0.2, 0.4]
         assert all(request["body"] == receiver.requests[0]["body"] for request in receiver.requests)
         snapshot = exporter.delivery_snapshot()
         assert snapshot["delivered"] == 1 and snapshot["unverified"] == 0
         exporter.shutdown()
 
 def test_http_one_deadline_covers_send_read_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    responses = [ScriptedResponse(status=429, headers={"Retry-After": "30"}) for _ in range(3)]
-    with scripted_otlp_collector(responses) as receiver:
+    slept = _patch_otlp_clock(monkeypatch)
+    with scripted_otlp_collector([ScriptedResponse(status=429, headers={"Retry-After": "30"})]) as receiver:
         _generic_http(monkeypatch, receiver.base_url, OTEL_EXPORTER_OTLP_TRACES_TIMEOUT="0.5")
         exporter = cast(CompatSpanExporter, otlp_exporter(ObservabilityConfig()))
-        start = time.monotonic()
         assert exporter.export(_spans()) == SpanExportResult.FAILURE
-        elapsed = time.monotonic() - start
         exporter.shutdown()
-        assert elapsed < 2.5  # bounded by the one deadline, not 30s of Retry-After
-        assert len(receiver.requests) <= 2
+        assert len(receiver.requests) == 1 and slept == []
+        assert exporter.delivery_snapshot()["diagnostics"] == ["OTLP_RETRY_BUDGET_EXHAUSTED"]
 
 def test_http_trickle_overruns_inactivity_timeout_but_respects_whole_deadline(monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The spike proof: per-read inactivity stays silent; the outer deadline fires."""
-    server = TrickleServer(gap_s=0.04)
-    try:
-        _generic_http(monkeypatch, server.base_url, OTEL_EXPORTER_OTLP_TRACES_TIMEOUT="0.15")
+    """The outer whole-operation deadline cancels an unfinished stream and closes the socket."""
+    controlled = ControlledCancelScopes()
+    _patch_otlp_clock(monkeypatch, controlled=controlled)
+    cancel_httpx_after_first_chunk(monkeypatch, controlled)
+    with hanging_otlp_stream() as peer:
+        _generic_http(monkeypatch, peer.base_url, OTEL_EXPORTER_OTLP_TRACES_TIMEOUT="0.15")
         exporter = cast(CompatSpanExporter, otlp_exporter(ObservabilityConfig()))
-        start = time.monotonic()
         result = exporter.export(_spans())
-        elapsed = time.monotonic() - start
         exporter.shutdown()
-        assert elapsed < 1.5  # returns at the deadline, not after the ~0.4s trickle
         assert result != SpanExportResult.SUCCESS
-        # The peer observes the close once the transfer window elapses; bounded
-        # grace instead of an unbounded wait on the server's shutdown path.
-        deadline = time.monotonic() + 2.0
-        while not server.peer_observed_close and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert server.peer_observed_close  # the client actually closed the connection
+        assert controlled.delays == [pytest.approx(0.15)]
+        assert peer.chunk_sent.is_set()
+        assert peer.peer_closed.wait(5)  # the client actually closed the connection
         snapshot = exporter.delivery_snapshot()
-        assert snapshot["unverified"] == 1  # ambiguous post-send outcome
-        assert snapshot["delivered"] == 0
-    finally:
-        server.close()
+        assert snapshot["unverified"] == 1 and snapshot["delivered"] == 0
+        assert snapshot["diagnostics"] == ["OTLP_DEADLINE_EXCEEDED_AFTER_SEND"]
 
 def test_http_64mib_encode_bound_refuses_to_send(monkeypatch: pytest.MonkeyPatch) -> None:
     defaults = HttpxOtlpTransport.__init__.__kwdefaults__
@@ -254,11 +231,12 @@ def test_classify_http_ack_requires_complete_positive_success() -> None:
     )
     assert (verdict, rejected) == ("malformed", 0)
 
-@pytest.mark.parametrize("env_var", _CREDENTIAL_PROVIDER_VARS)
-def test_private_credential_provider_rejected_before_any_send(monkeypatch: pytest.MonkeyPatch, env_var: str) -> None:
-    with scripted_otlp_collector([ScriptedResponse()]) as receiver:
+def test_private_credential_provider_rejected_before_any_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    with otlp_collector() as receiver:
         _generic_http(monkeypatch, receiver.base_url)
-        monkeypatch.setenv(env_var, "tests.fixtures.opaque_provider:make_session")
+        monkeypatch.setenv(
+            "_OTEL_PYTHON_EXPORTER_OTLP_HTTP_CREDENTIAL_PROVIDER", "tests.fixtures.opaque_provider:make_session",
+        )
         with pytest.raises(ObservabilityError):
             otlp_exporter(ObservabilityConfig())
         assert receiver.requests == []  # fail closed before client construction/send

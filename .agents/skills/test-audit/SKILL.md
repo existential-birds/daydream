@@ -13,9 +13,10 @@ unique-contract gap: deletion is the default, then merging into an existing test
 then replacing with a faster one.
 
 Read [AGENTS.md](../../../AGENTS.md), [CONTRIBUTING.md](../../../CONTRIBUTING.md),
-and applicable scoped agent instructions first. AGENTS.md's testing standard is
-authoritative for the deletion rules, the time budget, and boundary choice. Assert
-observable outcomes.
+and applicable scoped agent instructions first.
+[AGENTS.md's testing standard](../../../AGENTS.md#testing-standard-mandatory) is
+authoritative for determinism, the deletion rules, the time budget, and boundary
+choice. Assert observable outcomes.
 
 ## Authoring gate
 

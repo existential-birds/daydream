@@ -9,8 +9,8 @@ verdict, a schema-invalid enum, a crashing plan writer).
 
 Subclasses specialize the same dispatch fake for focused production-path checks:
 
-* :class:`ProductionPathBackend` — Pi-shaped delays, a 42-command recon menu and
-  a provider concurrency ceiling, for the full production-path regressions.
+* :class:`ProductionPathBackend` — a 42-command recon menu for the full
+  production-path regressions.
 * :class:`ManifestReadingBackend` — reads each audit assignment's primary manifest
   and files from the actual snapshot, as a provider would.
 * :class:`RendezvousImproveBackend` — coordinates audit/vet overlap and reversed
@@ -511,13 +511,8 @@ class _ProductionPathPlannerError(RuntimeError):
     retryable = False
 
 
-class _ProductionPathRateLimitError(RuntimeError):
-    category = "RATE_LIMIT"
-    retryable = True
-
-
 class ProductionPathBackend(ImproveStubBackend):
-    """Delayed Pi-shaped backend for full improve production-path regressions."""
+    """Pi-shaped backend for full improve production-path regressions."""
 
     recon_secret = "OPENAI_API_KEY=sk-task10-recon-secret123456"
     planner_secret = "ZAI_API_KEY=task10-planner-secret123456"
@@ -525,7 +520,6 @@ class ProductionPathBackend(ImproveStubBackend):
     def __init__(self, target: Path, *, failed_title: str | None = None) -> None:
         super().__init__(target, n_findings=len(AUDIT_CATEGORIES), fanout_concurrency=10,)
         self.failed_title = failed_title
-        self.plan_active = 0
 
     def _recon_commands(self) -> list[dict[str, Any]]:
         commands: list[dict[str, Any]] = []
@@ -584,18 +578,11 @@ class ProductionPathBackend(ImproveStubBackend):
 
         if _is_plan_writer_prompt(prompt, turn_kwargs.get("output_schema")):
             finding = _finding_from_prompt(prompt)
-            if self.plan_active >= 2:
-                raise _ProductionPathRateLimitError("provider plan concurrency limit exceeded")
-            self.plan_active += 1
-            try:
-                await anyio.sleep(0.05)
-                member_titles = {
-                    str(member.get("title")) for member in finding.get("members", []) if isinstance(member, dict)
-                }
-                if finding["title"] == self.failed_title or self.failed_title in member_titles:
-                    raise _ProductionPathPlannerError(f"planner process metadata {self.planner_secret}")
-            finally:
-                self.plan_active -= 1
+            member_titles = {
+                str(member.get("title")) for member in finding.get("members", []) if isinstance(member, dict)
+            }
+            if finding["title"] == self.failed_title or self.failed_title in member_titles:
+                raise _ProductionPathPlannerError(f"planner process metadata {self.planner_secret}")
         return None
 
 

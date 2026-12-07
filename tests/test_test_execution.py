@@ -93,5 +93,5 @@ def test_runner_flags_a_truncated_output_buffer_as_incomplete(tmp_path: Path, mo
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_then_cancel)
     with pytest.raises(asyncio.CancelledError):
-        _run([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path)
-    assert spawned[0].returncode is not None
+        _run([sys.executable, "-c", "import signal\nwhile True:\n    signal.pause()\n"], tmp_path)
+    assert spawned[0].returncode is not None and spawned[0].returncode != 0

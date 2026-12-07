@@ -1,30 +1,21 @@
-"""Real Git helpers and deterministic seed repositories.
-
-SEED_ENV fixes seed identity and timestamps. Migrate's dateless identity,
-Harbor bundle identity, and production snapshot/RL fixtures remain distinct.
-"""
+"""Real Git helpers and deterministic seed repositories."""
 
 from __future__ import annotations
 
 import contextlib
 import os
+import selectors
 import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from daydream import git_ops
 from daydream.workspace import WorkContext
-
-SEED_ENV: dict[str, str] = {
-    "GIT_AUTHOR_NAME": "Tester", "GIT_AUTHOR_EMAIL": "test@example.com", "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
-    "GIT_COMMITTER_NAME": "Tester", "GIT_COMMITTER_EMAIL": "test@example.com",
-    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
-}
 
 
 def git(repo: Path, *args: str, check: bool = True, env: dict[str, str] | None = None) -> str:
@@ -56,11 +47,6 @@ def work_context(repo: Path, *, run_id: str) -> WorkContext:
 
 def write_and_stage(repo: Path, name: str, content: str | bytes) -> None:
     _write_and_stage_files(repo, {name: content})
-
-
-def seeded_commit(repo: Path, message: str) -> str:
-    """Commit with the deterministic ``SEED_ENV`` identity and return the new SHA."""
-    return commit(repo, message, env=SEED_ENV)
 
 
 def init_repo(repo: Path) -> None:
@@ -101,19 +87,40 @@ def seed_feature_branch(repo: Path, *, base: dict[str, str] | dict[str, str | by
     return commit(repo, feature_message)
 
 
-def refreshing_session(name: str, refresh_calls: dict[str, int]) -> git_ops.RefreshingGitHubAuth:
-    """Create an expired session whose refresh increments its counter and returns a fresh token."""
+def expire_selector_on_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Advance ``git_ops.process`` monotonic time past the deadline on the first read-only select."""
+    from daydream.git_ops import process as git_process
+    from tests.harness.fake_clock import FakeClock
 
-    def refresh() -> tuple[git_ops.StaticGitHubAuth, float]:
-        refresh_calls[name] += 1
-        return (git_ops.StaticGitHubAuth({"PATH": f"/{name}/tools", "GH_TOKEN": f"ghs_{name}_fresh_token_1234567890"}),
-            float("inf"),
-        )
+    fake_clock = FakeClock(monotonic_value=10.0)
+    real_selector = selectors.DefaultSelector
 
-    return git_ops.RefreshingGitHubAuth(
-        git_ops.StaticGitHubAuth({"PATH": f"/{name}/tools", "GH_TOKEN": f"ghs_{name}_expired_token_1234567890"}),
-        expires_at=0, refresh=refresh,
-    )
+    class _ExpiredOnReadSelector(selectors.BaseSelector):
+        def __init__(self) -> None:
+            self._inner = real_selector()
+
+        def register(self, fileobj: Any, events: int, data: Any = None) -> selectors.SelectorKey:
+            return self._inner.register(fileobj, events, data)
+
+        def unregister(self, fileobj: Any) -> selectors.SelectorKey:
+            return self._inner.unregister(fileobj)
+
+        def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+            if not any(key.events & selectors.EVENT_WRITE for key in self._inner.get_map().values()):
+                fake_clock.advance(1.0)
+                return []
+            return self._inner.select(timeout)
+
+        def get_map(self) -> Any:
+            return self._inner.get_map()
+
+        def close(self) -> None:
+            self._inner.close()
+
+    monkeypatch.setattr(git_process, "time", SimpleNamespace(monotonic=fake_clock.monotonic))
+    monkeypatch.setattr(git_process, "selectors", SimpleNamespace(
+        DefaultSelector=_ExpiredOnReadSelector, EVENT_READ=selectors.EVENT_READ, EVENT_WRITE=selectors.EVENT_WRITE,
+    ))
 
 
 @contextlib.contextmanager
@@ -124,8 +131,8 @@ def install_diff_base_git_shim(
 
     The shim answers the branch-focus resolver's probes from ``mode`` (one of
     ``malformed-head``, ``uppercase-head``, ``abbreviated-head``, ``sha256-head``,
-    ``invalid-utf8-head``, ``malformed-merge``, ``remove-after-preference``, which delegates then
-    deletes itself, and ``timeout-preference``) and delegates everything else to the real git, so
+    ``invalid-utf8-head``, ``malformed-merge``, and ``remove-after-preference``, which delegates then
+    deletes itself) and delegates everything else to the real git, so
     resolver failure paths and their redaction run against a real transport. ``head`` is the
     recorded SHA whose ``rev-parse --verify <head>^{commit}`` probe is answered. Yields the shim
     directory so callers can assert its name never reaches a message.
@@ -138,7 +145,7 @@ def install_diff_base_git_shim(
     # Adjacent string literals, not an f-string: the invalid-utf8 mode must emit exact bytes.
     shim.write_text(
         f"#!{sys.executable}\n"
-        "import os, subprocess, sys, time\n"
+        "import os, subprocess, sys\n"
         "args = sys.argv[1:]\n"
         "mode = os.environ['DAYDREAM_TEST_GIT_SHIM_MODE']\n"
         "real = os.environ['DAYDREAM_TEST_REAL_GIT']\n"
@@ -165,10 +172,6 @@ def install_diff_base_git_shim(
         "if mode == 'malformed-merge' and args[:1] == ['merge-base']:\n"
         "    print('PRIVATE_MERGE_SENTINEL')\n"
         "    raise SystemExit(0)\n"
-        "if mode == 'timeout-preference' and is_preference:\n"
-        "    with open(os.path.join(os.path.dirname(sys.argv[0]), 'timeout-probes'), 'a') as probes:\n"
-        "        probes.write('started\\n')\n"
-        "    time.sleep(30)\n"
         "if mode == 'remove-after-preference' and is_preference:\n"
         "    result = subprocess.run([real, *args])\n"
         "    os.unlink(sys.argv[0])\n"

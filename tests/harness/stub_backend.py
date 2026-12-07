@@ -40,10 +40,7 @@ class StubBackend:
         # Claims the scripted review discovers, each ``{"title", "file", "line"}`` cited on the new
         # side unless ``"side": "old"``, plus optional ``"supporting"`` source selectors appended after
         # the assigned one; None proposes one "Sample issue" on the first changed target.
-        # ``review_verdict`` is the challenge's answer unless a claim names its own ``"verdict"``, and
-        # ``review_undecided`` leaves that many trailing targets without a decision.
         self.review_claims: list[dict[str, Any]] | None = None
-        self.review_verdict: str = "confirmed"
         self.review_undecided: int = 0
         # Raised by every review assignment after one observed tool start, before any submission.
         self.review_failure: BaseException | None = None
@@ -72,9 +69,9 @@ class StubBackend:
         # leaves the work it was mid-way through on disk.
         self.heal_fix_authorized: str | None = None
         self.heal_fix_authorized_line: str = "\n# healing edit\n"
-        # Partial-repair runaway pacing; zero still yields via sleep(0). Positive
-        # values can trip the wall limit before the tool limit.
-        self.runaway_fix_sleep_s: float = 0.0
+        # Partial-repair runaway hook; invoked on each emitted ToolStartEvent so tests can
+        # advance a FakeClock past the wall limit deterministically without sleeping.
+        self.runaway_fix_tick: Callable[[], None] | None = None
         # Append a real tracked edit so recommended-change patches can capture it.
         self.fix_edit_line: str | None = None
         # Per-kind author/repair spec queue; repeat its last entry when exhausted.
@@ -86,8 +83,6 @@ class StubBackend:
         self.diagram_fail: frozenset[str] = frozenset()
         # Turn counter per kind, so the repair turn reads the next queued spec.
         self.diagram_turns: dict[str, int] = {}
-        # Force INLINE sanctioned-input transport independently of read_only.
-        self.sandbox: bool = False
 
     @staticmethod
     def _diagram_dispatch(pl: str) -> tuple[str, bool] | None:
@@ -102,12 +97,6 @@ class StubBackend:
         return None
 
 
-    async def _runaway_burst(self, prefix: str, sleep_s: float) -> AsyncIterator[AgentEvent]:
-        """Emit 500 tool calls without a result, sleeping after each."""
-        for n in range(500):
-            yield ToolStartEvent(id=f"{prefix}-{n}", name="Bash", input={"command": "find /"})
-            await anyio.sleep(sleep_s)
-
     def bind_review_context(self, original_source: Path) -> dict[str, object]:
         """As a native adapter does, keep the binding for every later invocation of this instance."""
         del original_source
@@ -118,8 +107,8 @@ class StubBackend:
         """Answer one committed-review assignment through its real host binding.
 
         The assignment is the first message's second host line. Discovery decides its targets from the
-        host lookup and proposes the configured claims; challenge returns ``review_verdict`` for every
-        assigned claim revision.
+        host lookup and proposes the configured claims; challenge returns each claim's configured
+        ``"verdict"`` key (defaulting to ``"confirmed"``) for every assigned claim revision.
         """
         token = prompt.split(" ", 1)[0]
         assignment = json.loads(prompt.split("\n")[1].removeprefix(f"{token} Committed review assignment: "))
@@ -139,7 +128,7 @@ class StubBackend:
             verdicts = {claim["title"]: claim["verdict"] for claim in self.review_claims or () if "verdict" in claim}
             return {"claims": [], "verdicts": [
                 {"uid": claim["uid"], "revision": claim["revision"],
-                 "verdict": verdicts.get(claim["title"], self.review_verdict),
+                 "verdict": verdicts.get(claim["title"], "confirmed"),
                  "grounds": "Captured source was searched for counterevidence.", "evidence_refs": []}
                 for claim in assignment["claims"]]}
         targets = [lookup({"target_id": target, "path": None, "historical_context": None, "cursor": None})["target"]
@@ -332,8 +321,11 @@ class StubBackend:
                 # Diagnosis, then no result: only the host budget can end this
                 # turn, which is exactly the interrupted repair under test.
                 yield TextEvent(text=self.heal_fix_partial)
-                async for event in self._runaway_burst("htc", self.runaway_fix_sleep_s):
-                    yield event
+                for n in range(500):
+                    if self.runaway_fix_tick is not None:
+                        self.runaway_fix_tick()
+                    yield ToolStartEvent(id=f"htc-{n}", name="Bash", input={"command": "find /"})
+                    await anyio.lowlevel.checkpoint()
                 return
             (cwd / ".daydream-heal-fix-applied").write_text("healed\n")
             if self.heal_fix_generated is not None:

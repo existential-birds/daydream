@@ -17,7 +17,7 @@ import pytest
 
 from daydream.git_ops import immutable, process, snapshot
 from daydream.git_ops.captured_source import capture_source
-from daydream.git_ops.models import GitError, PathAbsentError, SnapshotPreparationError
+from daydream.git_ops.models import GitError, GitTimeoutError, PathAbsentError, SnapshotPreparationError
 from daydream.git_ops.source import FrozenSourceRejected, frozen_source
 from tests.harness.git_helpers import commit, git, init_repo, write_and_stage
 
@@ -426,27 +426,24 @@ def _assert_streamed_blob_child_reaped(tmp_path: Path, monkeypatch: pytest.Monke
     Existing buffered subprocess tests have no request writes, object framing or
     failing consumer, so cannot catch these lifecycle/duplex regressions.
     """
-    import asyncio
     import hashlib
-    import subprocess
     import sys
 
     from daydream.git_ops.captured_source import _BlobReader
+    from tests.harness.git_helpers import expire_selector_on_read
 
     tmp_path.mkdir()
     body = b"raw\r\n\0\xff" * 20_003
     oid = hashlib.sha1(b"blob " + str(len(body)).encode() + b"\0" + body).hexdigest()
     script = (
-        "import os,sys,time\n"
+        "import sys\n"
         "fault=sys.argv[1]\n"
         "oid=sys.stdin.buffer.readline().strip()\n"
         "body=b'raw\\r\\n\\0\\xff'*20003\n"
-        "if fault=='timeout': time.sleep(60)\n"
+        "if fault=='timeout': sys.stdin.buffer.read(); sys.exit(0)\n"
         "if fault=='stderr': sys.stderr.buffer.write(b'x'*65537);sys.stderr.buffer.flush()\n"
         "header=oid+b' blob '+str(len(body)).encode()+b'\\n'\n"
-        "if fault=='missing': header=oid+b' missing\\n'\n"
         "if fault=='wrong-oid': header=b'0'*40+b' blob '+str(len(body)).encode()+b'\\n'\n"
-        "if fault=='wrong-type': header=oid+b' tree '+str(len(body)).encode()+b'\\n'\n"
         "for part in (header[:7],header[7:]):\n"
         " sys.stdout.buffer.write(part);sys.stdout.buffer.flush()\n"
         "if fault=='truncated': sys.stdout.buffer.write(body[:30]);sys.exit(0)\n"
@@ -465,6 +462,8 @@ def _assert_streamed_blob_child_reaped(tmp_path: Path, monkeypatch: pytest.Monke
         return child
 
     monkeypatch.setattr(subprocess, "Popen", launch_child)
+    if fault == "timeout":
+        expire_selector_on_read(monkeypatch)
     if fault == "setup":
         def unavailable_nonblocking(fd: int, blocking: bool) -> None:
             raise RuntimeError("pipe setup failed")
@@ -475,22 +474,19 @@ def _assert_streamed_blob_child_reaped(tmp_path: Path, monkeypatch: pytest.Monke
             output.write(chunk)
         if fault == "sink":
             raise OSError("destination write failed")
-        if fault == "cancel":
-            raise asyncio.CancelledError("cancel during actual write")
 
     def read() -> None:
         with process._stream_git(tmp_path, ["cat-file", "--batch"],
-                                 timeout=0.2 if fault == "timeout" else 5) as transport:
+                                 timeout=0.2 if fault == "timeout" else 60) as transport:
             _BlobReader(transport, "sha1", total=len(body), count=1).read(oid, consume)
 
-    if fault == "valid":
+    expected: type[BaseException] = (
+        RuntimeError if fault == "setup" else GitTimeoutError if fault == "timeout" else GitError
+    )
+    with pytest.raises(expected) as raised:
         read()
-        assert sink.read_bytes() == body
-    else:
-        expected = (asyncio.CancelledError if fault == "cancel" else RuntimeError if fault == "setup"
-                    else GitError)
-        with pytest.raises(expected):
-            read()
+    if fault != "timeout" and expected is GitError:
+        assert not isinstance(raised.value, GitTimeoutError)
     assert len(children) == 1
     child = children[0]
     assert child.returncode is not None

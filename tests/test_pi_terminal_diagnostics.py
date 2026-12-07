@@ -29,7 +29,7 @@ async def test_pi_failure_records_redacted_process_tail_after_cleanup(
     binary.mkdir()
     child = binary / "pi"
     child.write_text(f"#!{sys.executable}\n" + '''
-import json, signal, sys, time
+import json, signal, sys
 def stop(*_):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     print('late cleanup diagnostic', file=sys.stderr, flush=True)
@@ -45,10 +45,16 @@ for index in range(30):
         + ('''print(json.dumps({'type': 'turn_end', 'message': {
     'role': 'assistant', 'stopReason': 'error', 'errorMessage': 'terminated',
     'usage': {'input': 10, 'output': 2, 'cost': {'total': 0.01}}}}), flush=True)
-time.sleep(300)
+while True:
+    signal.pause()
 ''' if failure_kind == "native-error" else "raise SystemExit(7)\n"))
     child.chmod(0o700)
     monkeypatch.setenv("PATH", str(binary) + os.pathsep + os.environ["PATH"])
+    # Drain until real EOF under a generous cleanup hang guard instead of racing 100ms per-line idle under load.
+    monkeypatch.setattr(
+        "daydream.backends._transport.readline_with_idle_timeout", lambda stdout, **_: stdout.readline(),
+    )
+    monkeypatch.setattr("daydream.host_tools._CLEANUP_TIMEOUT_S", 30.0)
     backend = PiBackend(model="fixture-model")
     backend.retry_attempts = 0
     recorder = make_recorder(tmp_path)

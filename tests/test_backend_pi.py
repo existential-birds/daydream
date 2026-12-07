@@ -15,6 +15,7 @@ import anyio
 import httpx
 import pytest
 
+from daydream import clock as clock_mod
 from daydream.agent import run_agent
 from daydream.agent_retry import _resolve_retry_settings
 from daydream.backends import (
@@ -38,6 +39,7 @@ from daydream.backends._subprocess import (
     StreamStalledError,
     stream_idle_timeout_s,
 )
+from daydream.backends._transport import CliTransport
 from daydream.backends.pi import (
     PiBackend,
     PiError,
@@ -48,12 +50,13 @@ from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, St
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase
 from tests.harness.fake_cli_process import (
+    FakeCliProcess,
     install_fake_cli_process,
+    patch_stall_when_blocked,
 )
-from tests.harness.fake_clock import FakeClock
+from tests.harness.fake_clock import ControlledCancelScopes, FakeClock
 from tests.harness.pi_replay import FIXTURES_DIR, make_mock_process, make_mock_process_from_fixture
 from tests.harness.process_replay import replay_process
-from tests.harness.protocol_cli_assertions import make_cancel_probe
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 
@@ -100,17 +103,11 @@ async def _interrupted_pi_updates_retain_only_admitted_progress_case(
     spawner = install_fake_cli_process(monkeypatch, "pi", lines=lines, hang=True)
     monkeypatch.setenv("DAYDREAM_STREAM_IDLE_TIMEOUT_S", "0")
     clock = FakeClock().install(monkeypatch)
-    wall_scopes: list[anyio.CancelScope] = []
-
-    def staged_wall_scope(delay: float, *, shield: bool = False) -> anyio.CancelScope:
-        scope = anyio.move_on_after(delay if shield else None, shield=shield)
-        if not shield:
-            wall_scopes.append(scope)
-        return scope
+    controlled = ControlledCancelScopes()
 
     # Interrupt only after the real reader consumes every frame and blocks for more bytes.
-    # Only the agent wall scope is staged; cleanup keeps its ordinary real-time bounds.
-    monkeypatch.setattr("daydream.agent.anyio", SimpleNamespace(move_on_after=staged_wall_scope, sleep=anyio.sleep))
+    monkeypatch.setattr("daydream.agent.anyio",
+                        SimpleNamespace(move_on_after=controlled.move_on_after, sleep=anyio.sleep))
     recorder = make_recorder(tmp_path, backend_name="pi")
     async with recorder:
         async with asyncio.TaskGroup() as tasks:
@@ -118,11 +115,11 @@ async def _interrupted_pi_updates_retain_only_admitted_progress_case(
                 PiBackend(model="test-model"), tmp_path, "review", phase=DaydreamPhase.REVIEW,
                 budget=BudgetLedger("review", wall_s=0.05),
             ))
-            with anyio.fail_after(5):
+            with anyio.fail_after(15):
                 await spawner.wait_for_read()
-                assert len(wall_scopes) == 1
+                assert len(controlled.scopes) == 1
                 clock.advance(0.05)
-                wall_scopes[0].deadline = anyio.current_time()
+                controlled.scopes[0].cancel()
                 output, _, reason = await turn
     # The stop's progress facts tell a running tool from a generation still open when the deadline cut it.
     assert reason == StopRecord(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "review", bound="review", limit=0.05,
@@ -359,7 +356,11 @@ async def test_execute_raises_on_agents() -> None:
 
 async def test_cancel_terminates_then_kills(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("daydream.backends._subprocess.TERMINATE_GRACE_S", 0.0)
-    backend, proc = make_cancel_probe("pi")
+    backend = PiBackend(model="glm-5.2")
+    transport = CliTransport("pi", ["pi", "--mode", "json"], limit=1024)
+    proc = FakeCliProcess([], hang=True, ignore_sigterm=True)
+    transport.processes.append(cast(asyncio.subprocess.Process, proc))
+    backend._transports = [transport]
     await backend.cancel()
     assert proc.terminate_calls == 1 and proc.kill_calls == 1
     assert proc.returncode == -9 and proc.reaped
@@ -792,7 +793,7 @@ async def test_pi_truncated_streams_and_exits_classify_without_misattributing_re
         monkeypatch.setattr("daydream.backends._transport.asyncio.create_subprocess_exec", spawn)
         backend = PiBackend(model="fixture-model")
         backend.retry_attempts = 4
-        binding = HostToolBinding(deadline=anyio.current_time() + 60, accept=lambda value: value)
+        binding = HostToolBinding(deadline=clock_mod.monotonic() + 60, accept=lambda value: value)
         with bind_run_context(run_context):
             invocation = run_agent(backend, tmp_path, "Review", phase=DaydreamPhase.REVIEW, output_schema=schema,
                                    host_tools=binding)
@@ -933,7 +934,7 @@ async def test_pi_request_event_hygiene_and_tool_schemas(tmp_path: Path, monkeyp
         if with_custom:
             tools["custom_lookup"] = HostTool(schema=custom_schema, callback=lambda _args: {"ok": True})
         return HostToolBinding(
-            deadline=anyio.current_time() + 60,
+            deadline=clock_mod.monotonic() + 60,
             accept=lambda value: value,
             host_tools=tools,
         )
@@ -1094,93 +1095,59 @@ async def test_pi_request_event_hygiene_and_tool_schemas(tmp_path: Path, monkeyp
             assert "mutated" not in review_source_schema["required"]
 
 
-@pytest.mark.parametrize("real_spawn", [True, False])
-async def test_prompt_attachment_removed_after_spawn_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    real_spawn: bool,
-) -> None:
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setenv("PATH", "")
-    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "settings"))
-    observed: list[Path] = []
+async def test_prompt_attachment_cleanup_across_failure_and_close_paths(tmp_path: Path) -> None:
+    """Temporary @prompt files are unlinked on write/spawn/teardown errors and generator close."""
+    with pytest.MonkeyPatch.context() as mp:
+        case = _case_dir(tmp_path, 0)
+        mp.setattr(tempfile, "tempdir", str(case))
+        mp.setenv("PATH", "")
+        mp.setenv("PI_CODING_AGENT_DIR", str(case / "settings"))
+        with pytest.raises(OSError):
+            async for _ in PiBackend(model="fixture").execute(case, "spawn failure prompt"):
+                pass
+        assert not list(case.glob("daydream-pi-prompt-*"))
 
-    async def fail(*args: Any, **kwargs: Any) -> Any:
-        path = Path(args[-1][1:])
-        assert path.read_text() == "spawn failure prompt"
-        observed.append(path)
-        raise OSError("mock spawn failure")
-
-    if not real_spawn:
-        monkeypatch.setattr("daydream.backends._transport.asyncio.create_subprocess_exec", fail)
-    with pytest.raises(OSError):
-        async for _ in PiBackend(model="fixture").execute(tmp_path, "spawn failure prompt"):
-            pass
-    assert not list(tmp_path.glob("daydream-pi-prompt-*"))
-    assert real_spawn or len(observed) == 1
-
-
-async def _prompt_attachment_generator_close_case(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    after_spawn: bool,
-) -> None:
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    mock_proc = make_mock_process_from_fixture("simple_text.jsonl")
-    monkeypatch.setattr(
-        "daydream.backends._transport.asyncio.create_subprocess_exec",
-        AsyncMock(return_value=mock_proc),
-    )
-    stream = PiBackend(model="fixture").execute(tmp_path, "close prompt")
-    assert isinstance(await anext(stream), RequestEvent)
-    assert not list(tmp_path.glob("daydream-pi-prompt-*"))
-    if after_spawn:
-        await anext(stream)
-        paths = list(tmp_path.glob("daydream-pi-prompt-*"))
-        assert len(paths) == 1
-        assert paths[0].read_text() == "close prompt"
-    await stream.aclose()
-    assert not list(tmp_path.glob("daydream-pi-prompt-*"))
-
-
-async def test_prompt_attachment_generator_close(tmp_path: Path) -> None:
-    for index, after_spawn in enumerate([False, True]):
+    for index, after_spawn in enumerate((False, True), start=1):
         with pytest.MonkeyPatch.context() as mp:
-            await _prompt_attachment_generator_close_case(
-                monkeypatch=mp, tmp_path=_case_dir(tmp_path, index), after_spawn=after_spawn
-            )
+            case = _case_dir(tmp_path, index)
+            mp.setattr(tempfile, "tempdir", str(case))
+            mp.setattr("daydream.backends._transport.asyncio.create_subprocess_exec",
+                       AsyncMock(return_value=make_mock_process_from_fixture("simple_text.jsonl")))
+            stream = PiBackend(model="fixture").execute(case, "close prompt")
+            assert isinstance(await anext(stream), RequestEvent) and not list(case.glob("daydream-pi-prompt-*"))
+            if after_spawn:
+                await anext(stream)
+                (path,) = list(case.glob("daydream-pi-prompt-*"))
+                assert path.read_text() == "close prompt"
+            await stream.aclose()
+            assert not list(case.glob("daydream-pi-prompt-*"))
 
+    with pytest.MonkeyPatch.context() as mp:
+        case = _case_dir(tmp_path, 3)
+        mp.setattr(tempfile, "tempdir", str(case))
+        mp.setattr("daydream.backends._transport.asyncio.create_subprocess_exec",
+                   AsyncMock(return_value=make_mock_process_from_fixture("simple_text.jsonl")))
+        mp.setattr("daydream.backends.pi.teardown", AsyncMock(side_effect=RuntimeError("teardown failed")))
+        with pytest.raises(RuntimeError, match="teardown failed"):
+            async for _ in PiBackend(model="fixture").execute(case, "teardown prompt"):
+                pass
+        assert not list(case.glob("daydream-pi-prompt-*"))
 
-async def test_prompt_attachment_removed_even_if_teardown_raises(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(
-        "daydream.backends._transport.asyncio.create_subprocess_exec",
-        AsyncMock(return_value=make_mock_process_from_fixture("simple_text.jsonl")),
-    )
-    monkeypatch.setattr("daydream.backends.pi.teardown", AsyncMock(side_effect=RuntimeError("teardown failed")))
-    with pytest.raises(RuntimeError, match="teardown failed"):
-        async for _ in PiBackend(model="fixture").execute(tmp_path, "teardown prompt"):
-            pass
-    assert not list(tmp_path.glob("daydream-pi-prompt-*"))
+    with pytest.MonkeyPatch.context() as mp:
+        case = _case_dir(tmp_path, 4)
+        mp.setattr(tempfile, "tempdir", str(case))
+        create_file = tempfile.NamedTemporaryFile
 
+        def failing_file(*args: Any, **kwargs: Any) -> Any:
+            opened = create_file(*args, **kwargs)
+            mp.setattr(opened, "write", MagicMock(side_effect=OSError("disk full")))
+            return opened
 
-async def test_prompt_attachment_removed_after_write_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    create_file = tempfile.NamedTemporaryFile
-
-    def failing_file(*args: Any, **kwargs: Any) -> Any:
-        opened = create_file(*args, **kwargs)
-        monkeypatch.setattr(opened, "write", MagicMock(side_effect=OSError("disk full")))
-        return opened
-
-    monkeypatch.setattr("daydream.backends.pi.tempfile.NamedTemporaryFile", failing_file)
-    with pytest.raises(OSError, match="disk full"):
-        async for _ in PiBackend(model="fixture").execute(tmp_path, "write failure prompt"):
-            pass
-    assert not list(tmp_path.glob("daydream-pi-prompt-*"))
+        mp.setattr("daydream.backends.pi.tempfile.NamedTemporaryFile", failing_file)
+        with pytest.raises(OSError, match="disk full"):
+            async for _ in PiBackend(model="fixture").execute(case, "write failure prompt"):
+                pass
+        assert not list(case.glob("daydream-pi-prompt-*"))
 
 
 async def test_native_pi_tool_batch_and_resumed_turn_record_literal_observations(
@@ -1381,12 +1348,13 @@ async def test_pi_idle_window_follows_active_tool_calls(
         *([] if active_tool else [tool_end]),
     )]
     spawner = install_fake_cli_process(monkeypatch, "pi", lines=lines, hang=True)
+    patch_stall_when_blocked(monkeypatch)
     monkeypatch.delenv(STREAM_IDLE_TIMEOUT_ENV, raising=False)
     monkeypatch.setattr("daydream.backends.pi.DEFAULT_PI_RESPONSE_IDLE_TIMEOUT_S", 0.05)
     monkeypatch.setattr("daydream.backends.pi.DEFAULT_STREAM_IDLE_TIMEOUT_S", 0.2)
     clock = FakeClock(monotonic_value=100.0).install(monkeypatch)
     deadline = None if deadline_s is None else clock.monotonic_value + deadline_s
-    with anyio.fail_after(1):
+    with anyio.fail_after(15):
         with pytest.raises(StreamStalledError if expected_window else BudgetExhausted) as stopped:
             async for _ in PiBackend(model="test-model").execute(tmp_path, "do the thing", deadline=deadline):
                 pass

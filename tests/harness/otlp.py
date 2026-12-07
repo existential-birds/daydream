@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import gzip
 import threading
-import time
-import zlib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent import futures
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -14,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import grpc
+import httpx
 from google.protobuf.json_format import MessageToDict
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
@@ -21,6 +20,8 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 )
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
+
+from tests.harness.fake_clock import ControlledCancelScopes
 
 
 @contextmanager
@@ -38,16 +39,12 @@ def exporting_provider(*exporters: SpanExporter, **options: Any) -> Iterator[Tra
 class ScriptedResponse:
     """One scripted HTTP response; the default body is the empty protobuf ack."""
 
-    def __init__(self, *, status: int = 200, headers: Mapping[str, str] | None = None, body: bytes = b"",
-        reason: str | None = None, delay_s: float = 0.0,
-    ) -> None:
+    def __init__(self, *, status: int = 200, headers: Mapping[str, str] | None = None, body: bytes = b"") -> None:
         # Default to the canonical protobuf ack content type; an explicitly empty
         # headers mapping sends no Content-Type at all (the LangSmith ack shape).
         self.headers = dict(headers) if headers is not None else {"Content-Type": "application/x-protobuf"}
         self.status = status
         self.body = body
-        self.reason = reason
-        self.delay_s = delay_s
 
 
 @dataclass
@@ -72,8 +69,6 @@ class TraceCollector:
         encoding = headers.get("content-encoding")
         if encoding == "gzip":
             body = gzip.decompress(body)
-        elif encoding == "deflate":
-            body = zlib.decompress(body)
         # A body that is not a protobuf request (a scripted JSON or garbage ack,
         # a partially-success response) is still recorded, with body=None.
         decoded: dict[str, Any] | None = None
@@ -98,7 +93,7 @@ def _loopback_http_server(handler: type[BaseHTTPRequestHandler]) -> Iterator[str
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        thread.join(timeout=15)
 
 
 class _QuietHTTPHandler(BaseHTTPRequestHandler):
@@ -109,31 +104,18 @@ class _QuietHTTPHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def otlp_collector(*, status: int = 200, response_headers: Mapping[str, str] | None = None, reason: str | None = None,
-) -> Iterator[TraceCollector]:
+def otlp_collector(*, status: int = 200, response_headers: Mapping[str, str] | None = None) -> Iterator[TraceCollector]:
     """Receive real protobuf exports and answer one fixed acknowledgment."""
     ack = ScriptedResponse(
-        status=status,
-        headers={"Content-Type": "application/x-protobuf", **(response_headers or {})},
-        reason=reason,
+        status=status, headers={"Content-Type": "application/x-protobuf", **(response_headers or {})},
     )
     with scripted_otlp_collector([ack]) as collector:
         yield collector
 
 
 @contextmanager
-def scripted_otlp_collector(responses: list[ScriptedResponse], *, capture_content_type: list[str | None] | None = None,
-) -> Iterator[TraceCollector]:
-    """Collector serving scripted responses in order; extra requests get the last one.
-
-    The plain ``otlp_collector`` always answers 200 with an empty protobuf body,
-    which cannot exercise acknowledgment classification. This variant scripts
-    the exact status/content-type/body sequence per request and records each
-    ack's Content-Type for the strict acknowledgment tests. Bodies that are
-    valid protobuf requests are additionally decoded through the normal
-    capture path so partial-success bodies stay observable.
-    """
-
+def scripted_otlp_collector(responses: list[ScriptedResponse]) -> Iterator[TraceCollector]:
+    """Collector serving scripted responses in order; extra requests get the last one."""
     collector = TraceCollector()
 
     class Handler(_QuietHTTPHandler):
@@ -141,14 +123,9 @@ def scripted_otlp_collector(responses: list[ScriptedResponse], *, capture_conten
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             headers = {key.lower(): value for key, value in self.headers.items()}
             response = responses[min(len(collector.requests), len(responses) - 1)]
-            if capture_content_type is not None:
-                # Record the ack's Content-Type, exactly as the exporter observes it.
-                capture_content_type.append(response.headers.get("Content-Type"))
-            if response.delay_s > 0:
-                time.sleep(response.delay_s)
             # One entry per request; a non-protobuf body is recorded with body=None.
             collector.capture(self.path, headers, body)
-            self.send_response(response.status, message=response.reason)
+            self.send_response(response.status)
             ack_content_type = response.headers.get("Content-Type")
             if ack_content_type is not None:
                 self.send_header("Content-Type", ack_content_type)
@@ -164,56 +141,55 @@ def scripted_otlp_collector(responses: list[ScriptedResponse], *, capture_conten
         yield collector
 
 
-class TrickleServer:
-    """Loopback HTTP peer that trickles a response just inside inactivity timeouts.
+@dataclass
+class HangingStreamPeer:
+    """Loopback HTTP peer that sends headers + one chunk, then waits for client close."""
 
-    Each one-byte body chunk arrives ``gap_s`` apart, so a per-read inactivity
-    timeout never fires while the whole transfer overruns any wall-clock budget
-    smaller than ``gap_s * chunks``. ``peer_observed_close`` records that the
-    client actually closed the connection (whole-operation deadline proof).
-    """
+    base_url: str = ""
+    chunk_sent: threading.Event = field(default_factory=threading.Event)
+    peer_closed: threading.Event = field(default_factory=threading.Event)
 
-    def __init__(self, *, gap_s: float = 0.04, chunks: int = 9) -> None:
-        self.gap_s = gap_s
-        self.chunks = chunks
-        self.peer_observed_close = False
-        self.headers_sent = threading.Event()
-        self._close = threading.Event()
-        host = "127.0.0.1"
 
-        outer = self
+@contextmanager
+def hanging_otlp_stream(
+    *, content_type: str = "application/x-protobuf", chunk: bytes = b"x",
+) -> Iterator[HangingStreamPeer]:
+    """Serve an unfinished HTTP response until the client closes the socket."""
+    peer = HangingStreamPeer()
 
-        class Handler(_QuietHTTPHandler):
-            def do_POST(self) -> None:
-                self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                try:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/x-protobuf")
-                    self.send_header("Content-Length", str(outer.chunks))
-                    self.end_headers()
-                    outer.headers_sent.set()
-                    for _ in range(outer.chunks):
-                        if outer._close.is_set():
-                            outer.peer_observed_close = True
-                            return
-                        self.wfile.write(b"x")
-                        self.wfile.flush()
-                        outer._close.wait(outer.gap_s)
-                    outer._close.wait(outer.gap_s * 3)
-                    outer.peer_observed_close = outer._close.is_set()
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    outer.peer_observed_close = True
+    class Handler(_QuietHTTPHandler):
+        def do_POST(self) -> None:
+            self.connection.settimeout(30)
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(chunk) + 1000))
+                self.end_headers()
+                peer.chunk_sent.set()
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                while self.connection.recv(1):
+                    pass
+            except OSError:
+                pass
+            finally:
+                peer.peer_closed.set()
 
-        self._server = ThreadingHTTPServer((host, 0), Handler)
-        self.base_url = f"http://{host}:{self._server.server_port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-        self._thread.start()
+    with _loopback_http_server(Handler) as peer.base_url:
+        yield peer
 
-    def close(self) -> None:
-        self._close.set()
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2)
+
+def cancel_httpx_after_first_chunk(monkeypatch: Any, controlled: ControlledCancelScopes) -> None:
+    """Cancel the active controlled scope right after httpx yields its first response chunk."""
+    real_aiter = httpx.Response.aiter_bytes
+
+    async def _aiter(self: httpx.Response, chunk_size: int | None = None) -> AsyncIterator[bytes]:
+        async for chunk in real_aiter(self, chunk_size):
+            yield chunk
+            controlled.scopes[-1].cancel()
+
+    monkeypatch.setattr(httpx.Response, "aiter_bytes", _aiter)
 
 
 def attributes(span: dict[str, Any]) -> dict[str, Any]:
@@ -258,6 +234,6 @@ def grpc_trace_server(receive: GrpcReceiver, *, workers: int = 1) -> Iterator[in
         try:
             yield port
         finally:
-            server.stop(grace=0).wait(timeout=5)
+            server.stop(grace=0).wait(timeout=15)
 
 

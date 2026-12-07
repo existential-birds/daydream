@@ -50,7 +50,6 @@ from __future__ import annotations
 
 import fcntl
 import os
-import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -60,7 +59,7 @@ from typing import Literal
 
 import daydream.agent as agent
 import daydream.ui as ui
-from daydream import git_ops
+from daydream import clock, git_ops
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.repair_job import (
     RepairAction,
@@ -615,9 +614,9 @@ async def _continue_locked(
             RepairJobState.VALIDATING,
             f"execution {job.executions + 1} runs the {BOUNDED_VALIDATION_EXPERIMENT}",
         ))
-        started = time.monotonic()
+        started = clock.monotonic()
         result = await dispatch()
-        measured = time.monotonic() - started
+        measured = clock.monotonic() - started
         dispatched += 1
 
 
