@@ -61,7 +61,8 @@ class HostedReviewPolicy:
                 "Hosted review supports only Pi; "
                 "select the supported operator policy without switching harnesses."
             )
-        if any(not isinstance(value, str) or not value.strip() for value in (self.provider, self.model)):
+        identity_values: tuple[object, ...] = (self.provider, self.model)
+        if any(not isinstance(value, str) or not value.strip() for value in identity_values):
             raise UnsupportedHostedPolicy(
                 "Hosted review requires nonblank operator-selected provider and model strings")
         roots = (source, self.agent_dir, self.output_dir, self.private_base)

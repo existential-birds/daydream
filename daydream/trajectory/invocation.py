@@ -508,7 +508,7 @@ class Invocation:
                 f"{context_sha256}:{int(redacted_ctx.redacted)}:"
                 f"{','.join(redacted_ctx.redacted_surfaces)}:{int(redacted_ctx.redaction_failed)}"
             )
-            if self.recorder is not None and _mark_context_seen(self.recorder, context_key):
+            if _mark_context_seen(self.recorder, context_key):
                 body: dict[str, Any] = {
                     "context_sha256": context_sha256,
                     "system_prompt_sha256": system_prompt_sha256,

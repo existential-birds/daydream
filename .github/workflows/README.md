@@ -9,8 +9,8 @@ minutes and applicable billing ([GitHub runner documentation](https://docs.githu
 push runs remain independent. `make check` and the Git hooks always run the
 complete local gate.
 
-A PR runs lock verification, dependency installation, lint, naming checks, and
-workflow lint only when GitHub's effective
+A PR runs lock verification, dependency installation, lint, cognitive complexity,
+architecture ratchets, import boundary checks, naming checks, and workflow lint only when GitHub's effective
 active branch rules require both the merge queue and the Actions `check` status.
 The originating queue rulesets, including inherited rulesets, must also be active
 and explicitly report an empty bypass-actor list. Until those rules are active,

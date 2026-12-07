@@ -42,8 +42,6 @@ def _resolve_install_source() -> str:
         from importlib.metadata import distribution
 
         dist = distribution("daydream")
-        if dist is None:
-            return "unknown"
         direct_url_json = dist.read_text("direct_url.json")
         if direct_url_json is None:
             # No direct_url.json -> conventional package install

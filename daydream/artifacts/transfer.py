@@ -30,8 +30,7 @@ def _stage_registry(transaction: Path) -> list[dict[str, object]]:
     )
     for index, entry in enumerate(result):
         if (
-            not isinstance(entry, dict)
-            or set(entry) != {"stage_id", "path", "purpose", "record_id", "parent_dev", "parent_ino"}
+            set(entry) != {"stage_id", "path", "purpose", "record_id", "parent_dev", "parent_ino"}
             or entry.get("stage_id") != f"stage-{index:04d}"
             or not isinstance(entry.get("path"), str)
             or not isinstance(entry.get("purpose"), str)
@@ -149,8 +148,7 @@ def _load_transfer_intents(stage: Path, *, owner: dict[str, Any] | None = None) 
     )
     for index, intent in enumerate(result):
         if (
-            not isinstance(intent, dict)
-            or set(intent) != {"index", "record_id", "source", "relative", "expected"}
+            set(intent) != {"index", "record_id", "source", "relative", "expected"}
             or intent.get("index") != index
             or intent.get("record_id") != owner.get("record_id")
             or not isinstance(intent.get("source"), str)

@@ -27,13 +27,9 @@ dependencies = [
     "tree-sitter-go==0.25.0",
     "tree-sitter-rust==0.24.2",
     "pyyaml>=6.0.4",
-    "traceloop-sdk==0.63.1",
     "opentelemetry-api>=1.45.2,<2",
     "opentelemetry-sdk>=1.42,<2",
-    "opentelemetry-exporter-otlp-proto-http>=1.45.2,<2",
     "opentelemetry-exporter-otlp-proto-grpc>=1.42,<2",
-    "opentelemetry-semantic-conventions-ai==0.5.1",
-    "requests>=2.33,<3",
     "psutil>=7,<8",
 ]
 
@@ -52,10 +48,11 @@ dev = [
     "ruff>=0.17.6",
     "types-jsonschema>=4.26.0.20261006",  # tracked to jsonschema 4.26.x
     "types-pyyaml>=6.0.12.20261113",
-    "types-requests>=2.33.0.20261030",
     "types-protobuf>=7.35.1.20261122",
     "pytest-cov==7.1.0",  # exact pin: fail_under comparisons depend on reproducible coverage tool behavior (#932)
     "vulture>=2.13",
+    "complexipy>=9.0.0",
+    "import-linter>=2.0",
     "types-psutil>=7.2.2.20261111,<8",
     "actionlint-py==1.7.12.25",
 ]
@@ -86,6 +83,14 @@ include = [
 [tool.mypy]
 python_version = "3.14"
 strict = true
+warn_unreachable = true
+enable_error_code = [
+    "exhaustive-match",
+    "possibly-undefined",
+    "redundant-expr",
+    "truthy-bool",
+    "ignore-without-code",
+]
 namespace_packages = true
 explicit_package_bases = true
 
@@ -102,6 +107,11 @@ module = ["huggingface_hub", "huggingface_hub.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
+# Dev-only dead-code scanner ships without py.typed/stubs; imported by scripts/check_architecture.py.
+module = ["vulture", "vulture.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
 # Sample-repo/symbol fixture modules are literal demo data (a sample project the
 # CLI treks, symbol tables a matcher parses), not test logic. Strict annotations
 # would rewrite the sample itself, so they are exempted from the untyped-def
@@ -115,20 +125,247 @@ module = [
 disallow_untyped_defs = false
 
 [tool.ruff]
+extend = "scripts/ruff_legacy_baseline.toml"
 target-version = "py314"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "W"]
+select = [
+    "E", "W", "F", "I", "UP", "B", "C90", "PL", "SIM", "RET",
+    "TRY", "BLE", "FBT", "ANN401", "SLF", "RUF", "PERF", "TC",
+    "ARG", "C4", "PTH", "DTZ", "PT",
+]
+ignore = ["TRY003", "PLR2004"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-branches = 10
+max-args = 6
+max-statements = 45
+max-returns = 5
 
 [tool.ruff.lint.isort]
 # Merge same-module imports, including aliased re-exports, into one statement.
 combine-as-imports = true
 
-[tool.ruff.lint.per-file-ignores]
+[tool.ruff.lint.extend-per-file-ignores]
 # Vendored from Harbor v0.17.1-9; see daydream/benchmarks/atif/NOTICE.
 # Mechanical-only edit policy (D-03): no reformatting allowed.
-"daydream/benchmarks/atif/**" = ["E", "F", "I", "W"]
+"daydream/benchmarks/atif/**" = ["ALL"]
+
+[tool.complexipy]
+paths = ["daydream"]
+exclude = ["daydream/benchmarks/atif/**"]
+max-complexity-allowed = 15
+quiet = false
+failed = true
+
+[tool.importlinter]
+root_package = "daydream"
+
+[[tool.importlinter.contracts]]
+name = "benchmarks is isolated from core runtime"
+type = "protected"
+protected_modules = ["daydream.benchmarks"]
+allowed_importers = []
+broken_contract_guidance = "daydream.benchmarks is optional Harbor/ATIF export code (#2058) and must never be imported by ordinary runtime modules."
+
+[[tool.importlinter.contracts]]
+name = "improve is isolated from core runtime"
+type = "protected"
+protected_modules = ["daydream.improve"]
+allowed_importers = ["daydream.commands.improve"]
+ignore_imports = [
+    "daydream.extensions.builtins -> daydream.improve.orchestrator",  # #2059/#2068
+    "daydream.extensions.builtins -> daydream.improve.prompts",  # #2059/#2068
+    "daydream.review_profile -> daydream.improve.prompts",  # #2068
+    "daydream.runner -> daydream.improve.artifacts",  # #2068
+]
+broken_contract_guidance = "Do not add new imports of daydream.improve from core runtime; Improve is being extracted to a sibling package (#2068)."
+
+[[tool.importlinter.contracts]]
+name = "training is isolated from core runtime"
+type = "protected"
+protected_modules = ["daydream.training"]
+allowed_importers = ["daydream.commands.corpus"]
+ignore_imports = [
+    "daydream.dataset -> daydream.training.adjudication.precedence",  # #2069
+    "daydream.dataset -> daydream.training.labeler_versions",  # #2069
+]
+broken_contract_guidance = "Do not add new imports of daydream.training from core runtime; corpus/training is being extracted to a sibling package (#2069)."
+
+[[tool.importlinter.contracts]]
+name = "eval is isolated from core runtime"
+type = "protected"
+protected_modules = ["daydream.eval"]
+allowed_importers = ["daydream.commands.corpus"]
+ignore_imports = [
+    "daydream.archive.finalize -> daydream.eval.analyzer",  # #2058/#2069
+    "daydream.deep.quality_gate -> daydream.eval.analyzer",  # #2058/#2069
+    "daydream.summarize -> daydream.eval.analyzer",  # #2069
+]
+broken_contract_guidance = "Do not add new imports of daydream.eval from core runtime; eval/calibration is being extracted (#2058/#2069)."
+
+[[tool.importlinter.contracts]]
+name = "leaf packages do not import orchestration layers"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "daydream.git_ops",
+    "daydream.tree_sitter_index",
+    "daydream.remote_ci",
+    "daydream.prompts",
+    "daydream.ui",
+]
+forbidden_modules = [
+    "daydream.commands",
+    "daydream.flows",
+    "daydream.extensions",
+    "daydream.deep",
+    "daydream.phases",
+    "daydream.improve",
+    "daydream.training",
+    "daydream.eval",
+    "daydream.archive",
+    "daydream.observability",
+    "daydream.trajectory",
+    "daydream.reviews",
+    "daydream.runner",
+    "daydream.committed_review",
+    "daydream.agent",
+]
+ignore_imports = [
+    "daydream.prompts.exploration_subagents -> daydream.deep.diff",  # #2058
+]
+broken_contract_guidance = "Leaf packages (git_ops, tree_sitter_index, remote_ci, prompts, ui) must not import upward into orchestration, flow, or product layers."
+
+[[tool.importlinter.contracts]]
+name = "no new sibling import cycles in daydream"
+type = "acyclic_siblings"
+ancestors = ["daydream"]
+depth = 0
+broken_contract_guidance = "Break the import cycle by moving shared types to a leaf module or inverting the dependency; never add new ignore_imports."
+ignore_imports = [
+    # Wave 0/1: dead archive, exploration, eval extraction (#2058)
+    "daydream.archive.bundle -> daydream.deep.artifacts",  # #2058
+    "daydream.archive.pipeline -> daydream.deep.artifacts",  # #2058
+    "daydream.dataset_capture -> daydream.archive.git_safe",  # #2058
+    "daydream.dataset_capture -> daydream.archive.provenance",  # #2058
+    "daydream.dataset_hub -> daydream.archive.scan",  # #2058
+    "daydream.eval.analyzer -> daydream.deep.dedup",  # #2058/#2069
+    "daydream.eval.analyzer -> daydream.deep.records",  # #2058/#2069
+    "daydream.eval.system1_calibration -> daydream.deep.diff",  # #2069
+    "daydream.exploration -> daydream.prompts.grounding",  # #2058
+    "daydream.pr_review -> daydream.archive.git_safe",  # #2058
+    "daydream.prompts.exploration_subagents -> daydream.deep.diff",  # #2058
+    "daydream.training.harvest -> daydream.archive.git_safe",  # #2058/#2069
+    "daydream.ui.summary -> daydream.exploration",  # #2058/#2061
+    "daydream.workspace -> daydream.archive.git_context",  # #2058
+    # Wave 1: core flows, extensions, runner, supervision (#2059)
+    "daydream.extensions.api -> daydream.flows.engine",  # #2059
+    "daydream.extensions.builtins -> daydream.deep.diagram_prompts",  # #2059
+    "daydream.extensions.builtins -> daydream.deep.orchestrator",  # #2059
+    "daydream.extensions.builtins -> daydream.deep.verification_prompts",  # #2059
+    "daydream.extensions.builtins -> daydream.flows.engine",  # #2059
+    "daydream.extensions.builtins -> daydream.improve.orchestrator",  # #2059/#2068
+    "daydream.extensions.builtins -> daydream.improve.prompts",  # #2059/#2068
+    "daydream.extensions.builtins -> daydream.phases.testing",  # #2059
+    "daydream.extensions.builtins -> daydream.pr_review",  # #2059
+    "daydream.flows.engine -> daydream.artifact_visibility",  # #2059
+    "daydream.flows.engine -> daydream.runner",  # #2059
+    "daydream.observability.runtime -> daydream.extensions.registry",  # #2059/#2063
+    "daydream.run_config -> daydream.observability.config",  # #2059
+    "daydream.run_context -> daydream.agent",  # #2059
+    "daydream.run_context -> daydream.backends",  # #2059
+    "daydream.run_context -> daydream.review_result",  # #2059
+    "daydream.runner -> daydream.committed_review",  # #2059
+    "daydream.runner -> daydream.deep.orchestrator",  # #2059
+    "daydream.runner -> daydream.improve.artifacts",  # #2059/#2068
+    "daydream.runner -> daydream.phases.inputs",  # #2059
+    "daydream.supervision -> daydream.extensions",  # #2059
+    "daydream.supervision -> daydream.trajectory",  # #2059
+    # Wave 1: artifact visibility collapse (#2060)
+    "daydream.artifact_visibility -> daydream.agent",  # #2060
+    "daydream.committed_review_output -> daydream.artifact_visibility",  # #2060/#2065
+    "daydream.pr_run_info -> daydream.artifact_visibility",  # #2060/#2064
+    "daydream.prompt_budget -> daydream.artifact_visibility",  # #2060/#2062
+    "daydream.workspace -> daydream.artifact_visibility",  # #2060/#2064
+    "daydream.workspace -> daydream.artifacts.ownership",  # #2060/#2064
+    # Wave 1: UI simplification (#2061)
+    "daydream.ui.agent_stream -> daydream.backends",  # #2061/#2062
+    "daydream.ui.agent_stream -> daydream.run_context",  # #2061
+    "daydream.ui.tools -> daydream.backends.codex",  # #2061/#2062
+    # Wave 2: backends, host tools, agent (#2062)
+    "daydream.git_ops.process -> daydream.backends._subprocess",  # #2062/#2064
+    "daydream.host_tools_server -> daydream.host_tools",  # #2062
+    "daydream.hosted_review -> daydream.backends",  # #2062
+    "daydream.pr_run_info -> daydream.agent",  # #2062/#2064
+    "daydream.prompt_budget -> daydream.backends",  # #2062
+    "daydream.reconcile -> daydream.agent",  # #2062/#2064
+    "daydream.review_budget -> daydream.backends.lifecycle",  # #2062/#2065
+    "daydream.test_execution -> daydream.backends._subprocess",  # #2062
+    "daydream.test_execution -> daydream.trajectory",  # #2062/#2063
+    "daydream.workspace -> daydream.agent",  # #2062/#2064
+    # Wave 2: evidence & observability (#2063)
+    "daydream.diagnostics -> daydream.observability.privacy",  # #2063
+    "daydream.run_snapshot -> daydream.trajectory",  # #2063
+    "daydream.trajectory.generation -> daydream.backends",  # #2063
+    "daydream.trajectory.invocation -> daydream.backends",  # #2063
+    "daydream.trajectory.invocation -> daydream.backends.lifecycle",  # #2063
+    "daydream.trajectory.lifecycle -> daydream.observability.spans",  # #2063
+    # Wave 2: git, github, publish, findings (#2064)
+    "daydream.findings -> daydream.deep.records",  # #2064
+    "daydream.findings -> daydream.pr_review",  # #2064
+    "daydream.pr_review -> daydream.deep.diff",  # #2064
+    "daydream.reconcile -> daydream.pr_review",  # #2064
+    "daydream.workspace -> daydream.pr_review",  # #2064
+    # Wave 3: committed review & system1 (#2065)
+    "daydream.committed_review -> daydream.deep.dependency",  # #2065
+    "daydream.committed_review -> daydream.deep.detection",  # #2065
+    "daydream.committed_review -> daydream.deep.diff",  # #2065
+    "daydream.committed_review_model -> daydream.deep.diff",  # #2065
+    "daydream.committed_review_output -> daydream.committed_review_model",  # #2065
+    "daydream.committed_review_output -> daydream.committed_review_summary",  # #2065
+    "daydream.review_result -> daydream.review_source_refs",  # #2065
+    "daydream.review_stage_inputs -> daydream.deep.detection",  # #2065
+    "daydream.review_stage_inputs -> daydream.deep.diff",  # #2065
+    "daydream.review_system1 -> daydream.deep.dependency",  # #2065
+    "daydream.review_system1 -> daydream.deep.diagram_trigger",  # #2065/#2067
+    "daydream.system1 -> daydream.prompts.grounding",  # #2065
+    "daydream.system1 -> daydream.run_config",  # #2065
+    "daydream.system1 -> daydream.trajectory",  # #2065
+    # Wave 3: fix/phases consolidation (#2066)
+    "daydream.phases.fix_fanout -> daydream.deep.scope_issues",  # #2066
+    "daydream.phases.publish -> daydream.deep.artifacts",  # #2066
+    "daydream.phases.publish -> daydream.deep.evidence_reuse",  # #2066
+    "daydream.phases.repair_checkpoint -> daydream.deep.artifacts",  # #2066
+    "daydream.phases.test_evidence -> daydream.deep.evidence_reuse",  # #2066
+    "daydream.phases.testing -> daydream.deep.repair_job",  # #2066
+    "daydream.phases.testing -> daydream.deep.settings",  # #2066
+    "daydream.phases.verify -> daydream.deep.artifacts",  # #2066
+    # Wave 3: diagram extraction (#2067)
+    "daydream.reviews.diagrams -> daydream.agent",  # #2067
+    "daydream.reviews.diagrams -> daydream.deep.diagram_grounding",  # #2067
+    "daydream.reviews.diagrams -> daydream.deep.diagram_render",  # #2067
+    "daydream.reviews.diagrams -> daydream.deep.diagram_schema",  # #2067
+    # Wave 3: improve extraction (#2068)
+    "daydream.improve.audit -> daydream.deep.diff",  # #2068
+    "daydream.improve.audit_scope -> daydream.deep.detection",  # #2068
+    "daydream.improve.audit_scope -> daydream.deep.diff",  # #2068
+    "daydream.improve.partition -> daydream.deep.detection",  # #2068
+    "daydream.improve.prioritize -> daydream.deep.dedup",  # #2068
+    "daydream.improve.recon -> daydream.deep.detection",  # #2068
+    "daydream.improve.recon -> daydream.deep.diff",  # #2068
+    "daydream.review_profile -> daydream.improve.prompts",  # #2068
+    # Wave 3: dataset & training extraction (#2069)
+    "daydream.dataset -> daydream.training.adjudication.precedence",  # #2069
+    "daydream.dataset -> daydream.training.labeler_versions",  # #2069
+    "daydream.dataset_capture -> daydream.deep.diff",  # #2069
+    "daydream.dataset_capture -> daydream.deep.records",  # #2069
+    "daydream.dataset_capture -> daydream.run_artifacts",  # #2069
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

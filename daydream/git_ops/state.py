@@ -114,8 +114,7 @@ def _snapshot_worktree_path(
         oid = queries.head_sha(nested)
         return GitPathState(path=path, state="gitlink", mode=0o160000, digest=oid)
     if stat.S_ISLNK(metadata.st_mode):
-        target = os.readlink(absolute_bytes)
-        content = target if isinstance(target, bytes) else os.fsencode(target)
+        content = os.readlink(absolute_bytes)
         return GitPathState(path=path, state="symlink", mode=0o120000, digest=_write_git_blob(repo, content))
     if stat.S_ISREG(metadata.st_mode):
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)

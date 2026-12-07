@@ -45,23 +45,28 @@ def lifecycle_failure_diagnostic(failure: object) -> str | None:
     try:
         if type(failure) is not BackendLifecycleFailure:
             return None
-        if (type(failure.stage) is not str or failure.stage not in {"terminal_drain", "process_reap", "cleanup"}
-                or type(failure.allowance_s) not in {int, float}
-                or not math.isfinite(failure.allowance_s) or failure.allowance_s <= 0
-                or type(failure.terminal_received) is not bool or type(failure.stdout_eof) is not bool
-                or (failure.process_returncode is not None
-                    and (type(failure.process_returncode) is not int or abs(failure.process_returncode) > _MAX_COUNT))):
+        stage: object = failure.stage
+        allowance_s: object = failure.allowance_s
+        terminal_received: object = failure.terminal_received
+        stdout_eof: object = failure.stdout_eof
+        process_returncode: object = failure.process_returncode
+        if (type(stage) is not str or stage not in {"terminal_drain", "process_reap", "cleanup"}
+                or (type(allowance_s) is not int and type(allowance_s) is not float)
+                or not math.isfinite(allowance_s) or allowance_s <= 0
+                or type(terminal_received) is not bool or type(stdout_eof) is not bool
+                or (process_returncode is not None
+                    and (type(process_returncode) is not int or abs(process_returncode) > _MAX_COUNT))):
             return None
-        milestones = ["turn.completed received" if failure.terminal_received else "turn.completed not observed",
-                      "stdout EOF observed" if failure.stdout_eof else "stdout EOF not observed",
-                      "child exit not observed" if failure.process_returncode is None
-                      else f"child exit {failure.process_returncode} observed"]
+        milestones = ["turn.completed received" if terminal_received else "turn.completed not observed",
+                      "stdout EOF observed" if stdout_eof else "stdout EOF not observed",
+                      "child exit not observed" if process_returncode is None
+                      else f"child exit {process_returncode} observed"]
         unmet = {"terminal_drain": "stdout EOF was not observed",
                  "process_reap": "actual child exit was not observed",
-                 "cleanup": "process-group cleanup did not complete"}[failure.stage]
-        text = (f"Codex {failure.stage} timeout after {failure.allowance_s:g}s: {unmet}; "
+                 "cleanup": "process-group cleanup did not complete"}[stage]
+        text = (f"Codex {stage} timeout after {allowance_s:g}s: {unmet}; "
                 f"{', '.join(milestones)}; review incomplete.")
-        if failure.terminal_received:
+        if terminal_received:
             text += " Automatic retry disabled after completion."
         safe = sanitize_verbose_message(text)
         return safe[:1024] if type(safe) is str and safe else None

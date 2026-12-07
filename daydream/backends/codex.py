@@ -174,9 +174,7 @@ def _resolve_real_git_dir() -> str | None:
         if _REAL_GIT_RESOLVED:
             return _REAL_GIT_DIR
         _REAL_GIT_RESOLVED = True
-        if sys.platform != "darwin":
-            return None
-        _REAL_GIT_DIR = _probe_real_git_dir(None)
+        _REAL_GIT_DIR = _probe_real_git_dir(None) if sys.platform == "darwin" else None
         return _REAL_GIT_DIR
 
 
@@ -1004,6 +1002,9 @@ class CodexBackend:
                     }
                     lifecycle.native_event(kinds.get(event_type, "unknown"))
 
+                item: Any = {}
+                item_type: Any = ""
+                item_id: Any = ""
                 if event_type in ("item.started", "item.updated", "item.completed"):
                     item = event.get("item", {})
                     if not isinstance(item, dict):

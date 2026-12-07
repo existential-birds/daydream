@@ -473,6 +473,7 @@ async def _run_agent(
 
             # The FailureClass that admitted the next attempt, retained on that attempt's evidence.
             retry_failure_class: str | None = None
+            native_output = False
             for attempt in range(max_attempts + 1):
                 # Reset accumulated state BEFORE the deadline checks: a failed
                 # attempt's partial output must never leak into the invocation

@@ -808,6 +808,7 @@ class ArtifactSession:
             # Hosted callers deliver explicit routes; any prior public tree returns untouched first.
             publication._unpark(source, self._detach_transaction, workspace_key=key)
             parked = None
+            staged = evidence = expected = ()
         transaction_id = f"publish-{session_id}-{secrets.token_hex(8)}"
         transaction = self.layout.state_root / "transactions" / transaction_id
         transaction.mkdir(parents=True)

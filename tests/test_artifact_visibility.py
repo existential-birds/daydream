@@ -1841,6 +1841,7 @@ async def _recoverable_publication_failure_reconciles_before_unlock_case(
         monkeypatch.setattr(artifact_publication, "_move_out", _cross_device_park(artifact_publication._move_out))
 
     caught: BaseException | None = None
+    frozen: Any = None
     try:
         async with open_artifact_session(_work(source), session_id=session_id) as session:
             explicit = session.register_destination(source / "explicit" / "findings.md",
@@ -1871,6 +1872,7 @@ async def _recoverable_publication_failure_reconciles_before_unlock_case(
         assert (source / "source.txt").read_bytes() == b"source canary\n"
         assert _git(source, "status", "--porcelain=v1", "--untracked-files=all") == ""
         assert _copies(_EARLIER_EVIDENCE, tmp_path, owner.artifact_state_root) == 1
+        assert frozen is not None
         assert (frozen.root / ".daydream" / "runs" / session_id / RUN_DOCUMENT_NAME).read_bytes() == payload
         journals = tuple((owner.artifact_state_root / "transactions").glob("*/journal.json"))
         # A failure while staging discards its unstarted publication; the session journal remains.

@@ -59,7 +59,7 @@ def get_archive_dir() -> Path:
 
 
 def _validate_evaluation(
-    evaluation: dict[str, Any], *, session_id: str, trajectory_count: int, display_path: Path,
+    evaluation: object, *, session_id: str, trajectory_count: int, display_path: Path,
 ) -> None:
     """Require a complete analyzer result bound to the archive's selected evidence."""
     sections = (

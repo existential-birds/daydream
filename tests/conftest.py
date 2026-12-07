@@ -70,7 +70,8 @@ def pytest_sessionstart(session: pytest.Session) -> Iterator[None]:
     the reimported module. Without the attribute, later imports bind the live module."""
     yield
     for name, package in list(sys.modules.items()):
-        if package is None or not (name == "daydream" or name.startswith("daydream.")):
+        raw_package: object = package
+        if raw_package is None or not (name == "daydream" or name.startswith("daydream.")):
             continue
         for attr, value in list(vars(package).items()):
             child = f"{name}.{attr}"

@@ -436,7 +436,7 @@ class HostToolBinding:
         self._check_open()
         self._acceptance_started = True
         try:
-            result = self._accept(arguments)
+            result: object = self._accept(arguments)
         except HostToolRejected as exc:
             self._acceptance_started = False
             raise self._reject(str(exc), code=exc.code) from exc
@@ -488,7 +488,7 @@ class HostToolBinding:
             raise self._reject(schema_error.replace("terminal submission", f"{name} argument"))
         self._check_open()
         try:
-            result = tool.callback(arguments)
+            result_obj: object = tool.callback(arguments)
         except HostToolRejected as exc:
             raise self._reject(str(exc), code=exc.code) from exc
         except HostToolFatal as exc:
@@ -497,9 +497,11 @@ class HostToolBinding:
             raise self.fail(HostToolFatal(f"Host {name} callback failed unexpectedly", code="callback_failed",
                                           preacceptance=not tool.mutating)) from exc
         try:
-            encoded = json.dumps({**result, "capacity": self.capacity()}, ensure_ascii=False, allow_nan=False,
+            if not isinstance(result_obj, dict):
+                raise TypeError("invalid host tool result")
+            encoded = json.dumps({**result_obj, "capacity": self.capacity()}, ensure_ascii=False, allow_nan=False,
                                  separators=(",", ":"))
-            if not isinstance(result, dict) or len(encoded.encode("utf-8", errors="strict")) > _MAX_RESULT_BYTES:
+            if len(encoded.encode("utf-8", errors="strict")) > _MAX_RESULT_BYTES:
                 raise ValueError("invalid host tool result")
             response: dict[str, Any] = json.loads(encoded)
         except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
@@ -589,6 +591,8 @@ class HostToolBinding:
                         await asyncio.gather(*self._late_cleanup, return_exceptions=True)
                 except TimeoutError:
                     self.mark_cleanup_failed()
+                    # Direct assignment widens mypy's narrowed `_cleanup_failed` from the entry guard above.
+                    self._cleanup_failed = True
             self._session_active = False
             self.cleanup_complete = not self._cleanup_failed and not self._late_cleanup and server.closed
 

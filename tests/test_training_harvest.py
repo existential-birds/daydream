@@ -194,12 +194,14 @@ def test_cli_invalid_reply_binding_is_row_isolated_without_fabricating_content(
         "open", "closed", "merged", "reviewer",
     ]
     responses: dict[str, Any] = {}
+    store: LocalRecordStore | None = None
     for number, run_id in enumerate(run_ids, 1):
         store = store_run(tmp_path / "records", run_id, number=number)
         base = f"repos/owner/repo/pulls/{number}"
         responder = github(store, run_id=run_id)
         for suffix in ("", "/comments", "/reviews"):
             responses[base + suffix] = responder("owner/repo", base + suffix)
+    assert store is not None
     for number, reply_id in enumerate((None, "101", 0, True), 1):
         endpoint = f"repos/owner/repo/pulls/{number}/comments"
         responses[endpoint] = github(store, ("applied",), run_id=run_ids[number - 1])("owner/repo", endpoint)

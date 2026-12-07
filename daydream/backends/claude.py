@@ -298,7 +298,7 @@ def _sdk_mcp_servers(options: ClaudeAgentOptions) -> dict[str, Any]:
     if not isinstance(servers, dict):
         return {}
     return {name: config["instance"] for name, config in servers.items()  # type: ignore[typeddict-item]
-            if isinstance(config, dict) and config.get("type") == "sdk"}
+            if config.get("type") == "sdk"}
 
 
 class _RunLocalClaudeSDKClient(ClaudeSDKClient):

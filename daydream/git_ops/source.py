@@ -74,7 +74,7 @@ def frozen_source(repo: Path, revision: str, path: str) -> tuple[str, bytes]:
         raise FrozenSourceRejected('invalid frozen source selector')
     entry = process._run_git(repo, ['ls-tree', '-z', revision, '--', path], capture_bytes=True,
                              timeout=30, error_context='frozen source identity unavailable')
-    raw = entry.stdout if isinstance(entry.stdout, bytes) else entry.stdout.encode()
+    raw = entry.stdout
     records = [record for record in raw.split(b'\0') if record]
     if len(records) != 1:
         # show retains the existing typed absence/error distinction.

@@ -484,7 +484,7 @@ def _identity_mapping(value: object) -> dict[str, Any] | None:
 
 
 def _nonnegative_number(value: object) -> TypeGuard[int | float]:
-    return _is_finite_number(value) and isinstance(value, (int, float)) and value >= 0
+    return _is_finite_number(value) and value >= 0
 
 
 def _string_list(value: object) -> bool:

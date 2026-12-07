@@ -69,7 +69,8 @@ def partition(collection: list[str], count: int, profile: TimingProfile | None =
     """
     if count < 1 or count > len(collection):
         raise ValueError("invalid shard count or empty shard selection")
-    if any(not isinstance(node, str) or not node for node in collection) or len(set(collection)) != len(collection):
+    nodes: tuple[object, ...] = tuple(collection)
+    if any(not isinstance(node, str) or not node for node in nodes) or len(set(collection)) != len(collection):
         raise ValueError("collection must contain unique nonempty node IDs")
     hints = profile or load_timing_profile()
     shards: list[list[str]] = [[] for _ in range(count)]

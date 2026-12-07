@@ -236,6 +236,7 @@ def test_type_changed_path_keeps_old_side_refs_under_each_block_header(
     init_repo(repo)
     (repo / 'target').write_text('t\n')
     regular = ''.join(f'line {index} ' + 'y' * 40 + '\n' for index in range(lines))
+    head = ''
     for side, symlink in (('base', not to_symlink), ('type change', to_symlink)):
         (repo / 'x').unlink(missing_ok=True)
         if symlink:

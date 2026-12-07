@@ -55,8 +55,7 @@ def remote_ci_verdict_payload(
         and not verdict.required_observations
         and not verdict.advisory_observations
         and verdict.stable_polls == 0
-        and isinstance(poll_count, int)
-        and not isinstance(poll_count, bool)
+        and type(poll_count) is int
         and poll_count == 0
     )
     if not unobserved and not _is_positive_int(poll_count):

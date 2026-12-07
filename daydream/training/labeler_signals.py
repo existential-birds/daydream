@@ -86,8 +86,6 @@ def _reply_evidence(
     """Persist every reply as a full evidence entry — never reduced to a count (M3)."""
     evidence: list[dict[str, Any]] = []
     for reply in replies:
-        if not isinstance(reply, dict):
-            continue
         evidence.append(
             {
                 "reply_id": reply.get("id"),

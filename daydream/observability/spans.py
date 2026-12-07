@@ -60,7 +60,7 @@ _agent_depth: ContextVar[int] = ContextVar("daydream_agent_depth", default=0)
 
 
 def _admit_observed_identity_list(
-    values: list[str] | None, *, max_chars: int, context: str
+    values: object, *, max_chars: int, context: str
 ) -> tuple[tuple[str, ...] | None, str | None]:
     """Admit ordered distinct identities; omit the whole list on unsafe values or overflow."""
     if values is None:

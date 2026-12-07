@@ -538,12 +538,12 @@ def show(repo: Path, ref: str, path: str) -> bytes:
     """
     proc = process._run_git(repo, ["show", f"{ref}:{path}"], timeout=30, capture_bytes=True)
     if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else proc.stderr
+        stderr = proc.stderr.decode("utf-8", errors="replace")
         message = f"git show {ref}:{path} failed: {stderr.strip()}"
         if _GIT_PATH_ABSENT_RE.search(stderr):
             raise PathAbsentError(message)
         raise GitError(message)
-    return proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode()
+    return proc.stdout
 
 
 def grep_fixed_matches(
@@ -591,10 +591,10 @@ def grep_fixed_matches(
     if proc.returncode == 1:
         return []
     if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else proc.stderr
+        stderr = proc.stderr.decode("utf-8", errors="replace")
         raise GitError(f"git grep -F -o -z -f failed: {stderr.strip()}")
 
-    stdout = proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode()
+    stdout = proc.stdout
     matches: list[tuple[str, str]] = []
     for line in stdout.split(b"\n"):
         if not line:
@@ -634,7 +634,7 @@ def staged_patch(repo: Path) -> bytes:
     """
     proc = process._run_git(repo, ["diff", "--cached", "--binary"], timeout=30, capture_bytes=True)
     if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else proc.stderr
+        stderr = proc.stderr.decode("utf-8", errors="replace")
         raise GitError(f"git diff --cached --binary failed in {repo}: {stderr.strip()}")
     return proc.stdout
 
@@ -818,10 +818,10 @@ def ls_files(repo: Path, *, strict: bool = False) -> list[str]:
     proc = process._run_git(repo, ["ls-files", "-z"], capture_bytes=True)
     if proc.returncode != 0:
         if strict:
-            stderr = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else proc.stderr
+            stderr = proc.stderr.decode("utf-8", errors="replace")
             raise GitError(f"git ls-files failed in {repo}: {stderr.strip()}")
         return []
-    stdout = proc.stdout if isinstance(proc.stdout, bytes) else proc.stdout.encode()
+    stdout = proc.stdout
     return [path.decode("utf-8", errors="surrogateescape") for path in stdout.split(b"\0") if path]
 
 

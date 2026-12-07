@@ -88,6 +88,7 @@ async def test_runner_rejects_missing_canonical_before_fix_or_test(
     notice = ("Fixing reviews the checkout as is: its tracked uncommitted edits are reviewed with the commits "
               "and committed with the fixes.")
     deep = target / ".daydream" / "deep"
+    before = _state(target)
     for dirty in (False, True):
         if dirty:
             # Line 2 exists only in the tracked uncommitted edit; HEAD's base.txt has one line.

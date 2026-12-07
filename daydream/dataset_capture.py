@@ -349,6 +349,8 @@ def build_hosted_run_record_envelope(
     imm_provenance: dict[str, Any] | None = None
     if imm_dict is not None:
         assert immutable_input is not None
+        imm_prov = imm_dict["provenance"]
+        imm_mat = imm_dict["materialization"]
         imm_provenance = {
             "schema_version": imm_dict["schema_version"],
             "envelope_sha256": hashlib.sha256(immutable_input.json_text.encode("utf-8")).hexdigest(),

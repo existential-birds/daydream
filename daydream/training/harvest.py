@@ -19,11 +19,10 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import anyio
 from rich.console import Console
@@ -56,6 +55,9 @@ from daydream.training.record_evidence import section_value, validate_output_pat
 from daydream.training.rubric import Rubric, derive_outcome_label
 from daydream.trajectory import redact_text as _redact_text
 from daydream.ui import create_console, print_warning
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
 
 
 class HarvestServices(Protocol):
@@ -411,8 +413,6 @@ def _decisive_evidence_valid_at(rubric: Rubric) -> str | None:
         if resolution.disposition not in ("accepted", "rejected"):
             continue
         for entry in resolution.evidence:
-            if not isinstance(entry, Mapping):
-                continue
             reason = entry.get("reason")
             if not isinstance(reason, str) or reason.startswith("excluded:"):
                 continue

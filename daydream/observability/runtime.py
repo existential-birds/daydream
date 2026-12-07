@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import logging
 import os
@@ -273,10 +274,7 @@ class TraceSession:
                 raise ObservabilityError(f"Unknown trace exporter '{name}'") from None
         with diagnostic_scope(self.policy):
             try:
-                if factories:
-                    from traceloop.sdk import Traceloop  # noqa: F401  (dependency presence probe)
-                if self._local_trace_pending:
-                    from daydream.observability import otlp_compat  # noqa: F401  (local encoder probe)
+                importlib.import_module("daydream.observability.otlp_compat")
             except ImportError:
                 raise ObservabilityError(
                     "Tracing dependencies are missing or incompatible. From the Daydream clone, run "
@@ -287,7 +285,7 @@ class TraceSession:
 
             for name, factory in factories:
                 try:
-                    raw_exporter = factory(config)
+                    raw_exporter: object = factory(config)
                 except Exception as exc:
                     detail = self.policy.text(str(exc)) if isinstance(exc, ObservabilityError) else type(exc).__name__
                     raise ObservabilityError(f"Trace exporter '{name}': {detail}") from None

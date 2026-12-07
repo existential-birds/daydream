@@ -1241,7 +1241,8 @@ class LocalRecordStore:
 
     def read_snapshot(self, snapshot_id: str) -> SnapshotRecords:
         """Read only the immutable shards pinned by a saved snapshot."""
-        if not isinstance(snapshot_id, str) or not _DIGEST.fullmatch(snapshot_id):
+        raw_id: object = snapshot_id
+        if not isinstance(raw_id, str) or not _DIGEST.fullmatch(raw_id):
             raise StoreError("invalid_snapshot_identity")
         with self._locked() as diagnostics:
             path = self.root / "snapshots" / (snapshot_id + ".jsonl")

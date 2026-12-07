@@ -204,7 +204,7 @@ def _expand_globs(repo_root: Path, patterns: list[str]) -> list[Path]:
                 candidate.resolve().relative_to(repo_root)
             except (OSError, ValueError):
                 continue
-            roots.add(Path(relative.as_posix().rstrip("/")) or Path("."))
+            roots.add(Path(relative.as_posix().rstrip("/") or "."))
     return sorted(roots, key=lambda root: root.as_posix())
 
 

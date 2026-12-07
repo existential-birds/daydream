@@ -441,7 +441,7 @@ def _str_tuple(value: object) -> tuple[str, ...]:
 
 def _extend(existing: tuple[str, ...], added: Sequence[str]) -> tuple[str, ...]:
     """Append names not already recorded, preserving order."""
-    return (*existing, *(item for item in added if isinstance(item, str) and item not in existing))
+    return (*existing, *(item for item in added if item not in existing))
 
 
 def _finite_float(value: object) -> float | None:

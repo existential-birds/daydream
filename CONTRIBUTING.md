@@ -73,10 +73,13 @@ The focused targets, all run from the repo root:
 
 | Command | What it does |
 |---|---|
-| `make lint` | Ruff over `daydream tests scripts/ci_*.py scripts/measure_finalization_memory.py` (120 cols, `E F I W`, py314; `daydream/benchmarks/atif/**` is lint-exempt as vendored code) |
-| `make typecheck` | mypy over `daydream tests scripts/ci_*.py scripts/measure_finalization_memory.py` |
+| `make lint` | Ruff over the `Makefile` lint paths, configured in `[tool.ruff]` in [pyproject.toml](pyproject.toml) + shrinking `scripts/ruff_legacy_baseline.toml` |
+| `make typecheck` | mypy over the `Makefile` typecheck paths, configured in `[tool.mypy]` in [pyproject.toml](pyproject.toml) |
 | `make test` | `pytest -n logical` (one worker per logical CPU) with coverage; the branch-coverage floor (`fail_under` in `pyproject.toml`) is enforced here, not in global addopts — a bare or targeted `pytest` run stays plain |
 | `make deadcode` | vulture dead-code scan over the package and its tests |
+| `make complexity` | `complexipy` cognitive complexity ratchet against `complexipy-snapshot.json` (`[tool.complexipy]` in [pyproject.toml](pyproject.toml)) |
+| `make import-lint` | `import-linter` package-boundary and acyclic-siblings contracts (`[tool.importlinter]` in [pyproject.toml](pyproject.toml)) |
+| `make arch-lint` | AST anti-slop ratchets and prod-only `vulture` via `scripts/check_architecture.py` against `scripts/architecture_baseline.json` |
 | `make coverage-report` | checks that `coverage.xml` exists after `make test`; the measurement + ratchet procedure is in [docs/coverage.md](docs/coverage.md) |
 | `make actionlint` | actionlint over `.github/workflows/*.yml` plus the packaged workflow templates |
 | `make lockcheck` | `uv lock --check` — fails if `uv.lock` is out of sync with `pyproject.toml` |
@@ -95,7 +98,7 @@ which runs, in order:
 lockcheck install static test coverage-report
 ```
 
-`static` runs `lint deadcode typecheck package-check actionlint check-naming test-scripts` in
+`static` runs `lint deadcode typecheck complexity import-lint arch-lint package-check actionlint check-naming test-scripts` in
 parallel (the Makefile's `STATIC_CHECKS`), so the gate pays for the slowest of them.
 
 This is the same set of steps a full `check` job in `.github/workflows/ci.yml` runs.
@@ -123,11 +126,11 @@ select the operator's dataset or credentials. Production defaults are unchanged.
 
 ## Conventions
 
-- **Ruff** — 120 columns, rule set `E F I W`, target Python 3.14.
+- **Ruff, complexity, boundaries & AST ratchets** — rules, complexity caps, and import contracts live in [pyproject.toml](pyproject.toml) and `scripts/check_architecture.py`; pre-existing debt is grandfathered in shrinking baselines (`scripts/ruff_legacy_baseline.toml`, `complexipy-snapshot.json`, `scripts/architecture_baseline.json`). After removing legacy debt, run `uv run python scripts/check_architecture.py --shrink-baseline`.
   `daydream/benchmarks/atif/**` is lint-exempt as vendored Harbor code (see
   [daydream/benchmarks/atif/NOTICE](daydream/benchmarks/atif/NOTICE)); make only mechanical edits
   there.
-- **mypy** — configured in `pyproject.toml`, run over the `make typecheck` paths.
+- **mypy** — configured in `[tool.mypy]` in [pyproject.toml](pyproject.toml), run over the `make typecheck` paths.
 - **Dependencies** — declared in `pyproject.toml`; keep `uv.lock` in sync (`uv
   lock`) or `make check` fails at its first step (`lockcheck`).
 - **Commit messages** — Conventional Commits, e.g. `feat(backends): ...`.

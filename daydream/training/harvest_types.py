@@ -31,7 +31,7 @@ class HarvestRow:
         object.__setattr__(self, "findings_fingerprints", tuple(self.findings_fingerprints))
 
     @classmethod
-    def from_mapping(cls, raw: Mapping[str, Any], *, row_number: int) -> HarvestRow:
+    def from_mapping(cls, raw: object, *, row_number: int) -> HarvestRow:
         """Validate current record shapes before probing files or GitHub."""
         session = raw.get("session_id") if isinstance(raw, Mapping) else None
         label = repr(session) if isinstance(session, str) else "<unknown>"

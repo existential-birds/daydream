@@ -50,7 +50,7 @@ _MD_CAP = 200
 _EMPTY_LABEL = "unlabeled"
 
 
-def sanitize_label(text: str, cap: int) -> str:
+def sanitize_label(text: object, cap: int) -> str:
     """Remove unsafe label syntax, cap before escaping, then escape HTML delimiters.
 
     Drop controls and Mermaid delimiters before removing %% (drops can join two

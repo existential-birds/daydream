@@ -113,8 +113,7 @@ def _external_records(transaction: Path) -> list[dict[str, object]]:
     )
     for index, entry in enumerate(result):
         if (
-            not isinstance(entry, dict)
-            or set(entry) != _EXTERNAL_KEYS
+            set(entry) != _EXTERNAL_KEYS
             or entry.get("record_id") != f"external-{index:04d}"
             or entry.get("purpose") not in _EXTERNAL_PURPOSE_VALUES
             or entry.get("lifecycle") not in _EXTERNAL_LIFECYCLE_VALUES

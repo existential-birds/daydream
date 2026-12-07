@@ -450,20 +450,19 @@ def _resolve_base(
     """Pick the base branch per the locked resolution rules."""
     if base is not None:
         return base
-
-    if branch is not None and shutil.which("gh") is not None:
-        try:
-            prs = git_ops.gh_pr_list_for_branch(source, branch, auth=auth)
-        except GitError as exc:
-            _logger.debug("PR base lookup failed for branch %r: %s", branch, exc)
-            prs = []
-        if not prs:
-            _logger.debug("gh_pr_list_for_branch returned empty for branch %r", branch)
-        for pr in prs:
-            base_ref = pr.get("baseRefName") if isinstance(pr, dict) else None
-            if isinstance(base_ref, str) and base_ref:
-                return base_ref
-
+    if branch is None or shutil.which("gh") is None:
+        return git_ops.default_branch(source)
+    prs: list[object] = []
+    try:
+        prs = list(git_ops.gh_pr_list_for_branch(source, branch, auth=auth))
+    except GitError as exc:
+        _logger.debug("PR base lookup failed for branch %r: %s", branch, exc)
+    if not prs:
+        _logger.debug("gh_pr_list_for_branch returned empty for branch %r", branch)
+    for pr in prs:
+        base_ref = pr.get("baseRefName") if isinstance(pr, dict) else None
+        if isinstance(base_ref, str) and base_ref:
+            return base_ref
     return git_ops.default_branch(source)
 
 

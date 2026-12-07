@@ -91,6 +91,15 @@ jobs:
       - name: Lint with ruff
         if: needs.plan.outputs.mode != 'reuse'
         run: make lint
+      - name: Check cognitive complexity
+        if: needs.plan.outputs.mode != 'reuse'
+        run: make complexity
+      - name: Check architecture ratchets
+        if: needs.plan.outputs.mode != 'reuse'
+        run: make arch-lint
+      - name: Check import boundaries
+        if: needs.plan.outputs.mode != 'reuse'
+        run: make import-lint
       - name: Run vulture
         if: needs.plan.outputs.full == 'true'
         run: make deadcode
@@ -232,8 +241,17 @@ jobs:
       - name: Lint with ruff
         run: make lint
 
+      - name: Check cognitive complexity
+        run: make complexity
+
+      - name: Check architecture ratchets
+        run: make arch-lint
+
       - name: Run vulture
         run: make deadcode
+
+      - name: Check import boundaries
+        run: make import-lint
 
       - name: Type check with mypy
         run: make typecheck
