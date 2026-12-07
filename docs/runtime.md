@@ -386,7 +386,9 @@ terminal `structured_output` (without host lookup or admission tools: `HostToolB
 [hosted operator policy](#hosted-operator-policy). The prompt supplies a dispatch-token-framed
 bounded diff packet (24 KiB water-filled excerpts across the top 25 files, never PR
 title/body/context), and the model writes only `overview` (1–600 chars), `key_changes` (1–8
-bullets, 1–240 chars), and one `description` (1–200 chars) per selected file.
+bullets, 1–240 chars), and one `description` (1–200 chars) per selected file. Its instructions ask
+for a neutral description of what the change does: defects and risks belong to the challenged
+findings, and the host cannot check a summary sentence for them.
 
 The host strips, redacts (`redact_structured_text`), and validates every model-written string as
 single-line plain text (rejecting Unicode control/bidi characters via `has_unicode_controls`,
