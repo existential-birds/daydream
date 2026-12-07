@@ -74,6 +74,7 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: py
                 "a.env",
                 "--copy",
                 "b.env",
+                "--summary",
                 "/tmp/project",
             ],
             {
@@ -90,12 +91,14 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: py
                 "base": "develop",
                 "ignore_paths": [".planning", "vendor"],
                 "extra_copy": [Path("a.env"), Path("b.env")],
+                "change_summary": True,
             },
         ),
         (
             ["--non-interactive", "--pr-number", "42", "--approved-head-sha", "a" * 40,
              "--findings-out", "findings/findings.json", "--base", "origin/main", "/tmp/project"],
-            {"output_mode": "review", "findings_out": "findings/findings.json", "assume": None},
+            {"output_mode": "review", "findings_out": "findings/findings.json", "assume": None,
+             "change_summary": None},
         ),
         (["--fix", "--yes", "/tmp/project"], {"output_mode": "loop", "assume": "yes"}),
         (
@@ -125,6 +128,16 @@ def test_compatible_cli_vectors_resolve_coherent_configuration(
         _parse_args(["--help-all"])
     help_out = capsys.readouterr().out
     assert "--verbose" in help_out and "--log" not in help_out
+    from dataclasses import replace
+
+    from daydream.config_file import DaydreamFileConfig
+    from daydream.run_config import change_summary_enabled
+
+    no_summary = _cfg(monkeypatch, ["--no-summary", "/tmp/project"])
+    assert no_summary.change_summary is False
+    assert change_summary_enabled(replace(no_summary, file_config=DaydreamFileConfig(change_summary=True))) is False
+    assert change_summary_enabled(RunConfig(file_config=DaydreamFileConfig(change_summary=True))) is True
+    assert change_summary_enabled(RunConfig()) is False
 
 
 def _cfg(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> RunConfig:
@@ -148,6 +161,7 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
         (["--fix", "--yes", "--findings-out", "f.json", "/tmp/repo"], "--findings-out exports"),
         (["--diagram", "both", "--diagram-only", "sequence", "/tmp/repo"], "--diagram-only"),
         (["--diagram-only", "sequence", "--yes", "/tmp/repo"], "it does not apply to --diagram-only"),
+        (["--summary", "--no-summary", "/tmp/repo"], "not allowed with argument"),
         # Per-phase flags of earlier releases are ordinary unknown options, and no current option extends one.
         *(([f"{flag}=x", str(tmp_path)], f"unrecognized arguments: {flag}=x") for flag in (
             "--review-backend", "--fix-backend", "--test-backend", "--exploration-model", "--review-model",

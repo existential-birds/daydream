@@ -53,6 +53,7 @@ class DaydreamFileConfig:
     backend: str | None = None
     reasoning_effort: str | None = None
     phases: dict[str, dict[str, str]] = field(default_factory=dict)
+    change_summary: bool | None = None
     scope_issue_filing: bool | None = None
     group_max_wall_s: float | None = None
     group_max_serial_items: int | None = None
@@ -251,6 +252,7 @@ def load_file_config(root: Path) -> DaydreamFileConfig:
         backend=str(backend) if backend is not None else None,
         reasoning_effort=str(reasoning_effort) if reasoning_effort is not None else None,
         phases=_coerce_phases(take("phases", None)),
+        change_summary=_coerce_optional_bool(take("change_summary", None)),
         scope_issue_filing=_coerce_optional_bool(take("scope_issue_filing", None)),
         group_max_wall_s=_coerce_non_negative_float(take("group_max_wall_s", None)),
         group_max_serial_items=_coerce_non_negative_int(take("group_max_serial_items", None)),

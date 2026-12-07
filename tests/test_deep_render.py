@@ -1,6 +1,11 @@
 from typing import Any
 
-from daydream.deep.render import insert_diagrams_section, insert_review_context, render_report
+from daydream.deep.render import (
+    insert_change_summary_section,
+    insert_diagrams_section,
+    insert_review_context,
+    render_report,
+)
 from tests.harness.review_result import terminal_result
 
 
@@ -51,6 +56,10 @@ def test_empty_report_retains_attributed_rationale_and_unproduced_checks_through
     diagram = insert_diagrams_section(once, _BLOCKS)
     replaced = insert_diagrams_section(diagram, '<details>replacement</details>')
     assert insert_diagrams_section(replaced, '') == once
+    summarized = insert_change_summary_section(diagram, '## Change summary\n\nSummary body.')
+    assert insert_change_summary_section(summarized, '## Change summary\n\nSummary body.') == summarized
+    assert insert_change_summary_section(summarized, '') == diagram
+    assert insert_review_context(summarized, context, terminal).count('## Change summary') == 1
     assert insert_review_context(diagram, context, terminal).count('## Review outcome') == 1
     assert 'Review warning' in once and held in once and 'Existing coverage' in once
     # Without a review heading or trailing newline, the section keeps the report's conventions.

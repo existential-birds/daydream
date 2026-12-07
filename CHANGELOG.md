@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (0.y.z):** the sealed `committed-review.json` result now uses schema versions 26–29
+  (committed 26, immutable 27, local 28, worktree 29; up from 22–25) and carries a required
+  top-level `change_summary` object — opt-in via `CommittedReviewRequest.change_summary`, CLI
+  `--summary` / `--no-summary`, or `[tool.daydream] change_summary` — with host-computed changed-file
+  counts, top-25 descending-churn ranking, validated plain-text overview/bullets/descriptions
+  rendered in local reports (and under the narrower `HOSTED_PI_SUBMISSION_TOOLS` grant on hosted Pi),
+  or typed `unavailable` reason (`not_requested`, `no_changes`, `incomplete_review`,
+  `generation_failed`). Earlier versions 22–25 are refused; consumers pinned to 22–25 must update
+  ([#2049](https://github.com/existential-birds/daydream/issues/2049)).
+
 ## [0.44.0] - 2026-12-07
 
 ### Changed

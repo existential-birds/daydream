@@ -311,7 +311,7 @@ leaves the adapter's native default, as Pi's does. `daydream.run_config` names t
 
 ### Review confidence
 
-Every sealed `committed-review.json` (versions 22–25) carries a top-level strict `confidence`
+Every sealed `committed-review.json` (versions 26–29) carries a top-level strict `confidence`
 object (`score`, `rationale`, `scorer`, `unscored`) rating merge readiness on an integer 0–5
 scale:
 
@@ -362,6 +362,40 @@ sealing, and `validate_committed_result` enforces three invariants after schema 
 result must carry `unscored == "incomplete_coverage"`, and a complete result must not; and
 (3) `score == 5` requires `findings == []`. The score appears on the console outcome line and in
 the report's "Review outcome" section.
+
+### Change summary
+
+Every sealed `committed-review.json` (versions 26–29) carries a top-level strict `change_summary`
+object (`overview`, `key_changes`, `files`, `total_files`, `more_files`, `generator`,
+`unavailable`). Generation is opt-in everywhere: `CommittedReviewRequest.change_summary` defaults
+to `False`, and CLI runs resolve `--summary` / `--no-summary` over `[tool.daydream] change_summary`
+(default off). When not requested, no model call runs and `change_summary` seals
+`unavailable: "not_requested"`.
+
+When requested, the host computes per-file changed-line counts and binary flags from the frozen
+captured diff (`diff_file_stats`, preserving pure deletions and binary or mode-only files), ranks
+all changed files by descending `added_lines + removed_lines` (then path), selects the top 25
+(`CHANGE_SUMMARY_MAX_FILES = 25`), and records `total_files` and `more_files`. One fresh read-only
+invocation on the `discovery` (`[phases.review]`) backend with a `HostToolBinding` (`host_tools={}`,
+terminal `structured_output` only, carved ledger `limit=4`, 120 s wall cap, `DaydreamPhase.REVIEW`,
+`stage="committed-summary"`) reads a dispatch-token-framed bounded diff packet (24 KiB water-filled
+excerpts across the top 25 files, never PR title/body/context) and writes only `overview` (1–600
+chars), `key_changes` (1–8 bullets, 1–240 chars), and one `description` (1–200 chars) per selected
+file. Under `HostedReviewPolicy`, hosted Pi uses the strictly narrower
+`HOSTED_PI_SUBMISSION_TOOLS` grant (`read`, `find`, `ls`, `grep`, `structured_output`).
+
+The host strips, redacts (`redact_structured_text`), and validates every model-written string as
+single-line plain text (rejecting control/bidi characters, `<!--`/`-->`, raw HTML tags, code fences,
+and Markdown links/images), merges descriptions onto host-computed stats, and rejects mismatched
+paths or bounds as correctable `HostToolRejected` errors. Failures, stops, or a spent schedule
+ledger log a warning, never fail the review or append to `execution`, and seal
+`unavailable: "generation_failed"`. Empty diffs seal `"no_changes"`. A non-cancelled review whose
+source integrity is intact and whose ledger still has budget gets its requested summary even when
+coverage is incomplete; cancelled runs and `source_integrity` failures seal `"incomplete_review"`.
+`validate_committed_result` enforces the XOR between populated fields and `unavailable`, empty-diff
+and cancellation/integrity rules, exact diff path membership, counts, binary flags, descending-churn
+order, and plain-text bounds. When populated, local reports render a `## Change summary` section
+with escaped text and Markdown table cells.
 
 ### Assignment policy and work
 
@@ -587,7 +621,8 @@ investigation unfinished. `evidence_incomplete` marks only unfinished work with 
 behind it. The terminal result's `cause` is the first of those stops and run-wide failures in
 execution order, `null` when the pipeline completed or no stop is behind its failure; its
 code is always one of `reason_codes`, which remains the sorted projection. Result versions
-22 to 25 carry stops and [review confidence](#review-confidence); earlier versions are refused, not converted.
+26 to 29 carry stops, [review confidence](#review-confidence) and
+[change summary](#change-summary); earlier versions are refused, not converted.
 
 The reviewer's assignments come from one canonical change: the full diff and its hunk
 index are captured once with their identities, revalidated before every admission,
@@ -656,7 +691,7 @@ audit-workspace population policy. Fixing-flow migration is outside this contrac
 fixing reviews the checkout as is, including its tracked working-tree edits. When such
 edits exist the run says so before it reviews, and its coverage and committed result
 mark `analyzed_revision` with `tracked_worktree_edits: true`, with terminal/coverage
-version 3 and committed result schema 25; a clean checkout keeps version 1, schema 22
+version 3 and committed result schema 29; a clean checkout keeps version 1, schema 26
 and no marker. Before taking the diff the host freezes the tracked working tree and
 index as a dangling `git stash create` commit, leaving files, refs and the stash list
 untouched, then diffs the pinned merge base against that snapshot: one block per path
@@ -765,13 +800,14 @@ recorded gitlink commit. Nested dirty files are not captured. This materializati
 is not an OS sandbox. Native configuration/trust/authentication
 still resolve in the original project, while native cwd/read/search use the capture.
 
-Local program results use schema 24 and terminal/coverage version 2; committed
-results 22, immutable results 23 and their committed terminal version 1, and results 25
+Local program results use schema 28 and terminal/coverage version 2; committed
+results 26, immutable results 27 and their committed terminal version 1, and results 29
 with terminal version 3 for a fixing run over tracked uncommitted edits, stay distinct.
-Only schema 25 carries `tracked_worktree_edits`, and it always does.
+Only schema 29 carries `tracked_worktree_edits`, and it always does.
 Results 1–3 predate bounded navigation and sharded per-target coverage, 4–6 predate
 work records, 7–9 predate claim severity, 10–13 predate stop records, 14–17 carry
-execution start counts and 18–21 predate [review confidence](#review-confidence); they are
+execution start counts, 18–21 predate [review confidence](#review-confidence) and 22–25
+predate [change summary](#change-summary); they are
 rejected with a restart instruction rather than converted.
 Mismatched versions/identities and local-to-PR relabeling are explicitly rejected.
 Every review starts fresh: nothing restores a stopped
@@ -800,7 +836,7 @@ environment cannot supply hosted authority.
 | Backend | Native Pi |
 | Provider / model | Operator-selected nonblank strings supported by the isolated native configuration |
 | Native baseline | Official Pi 1.6.0 / Node 24.18.1 |
-| Model tools | Stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission (policy `pi-read-only-v2`) |
+| Model tools | Stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission (policy `pi-read-only-v2`; opt-in change summaries use the narrower `HOSTED_PI_SUBMISSION_TOOLS` subset without `review_source` or `review_admit`) |
 | Source preparation | Explicit `trusted_prepared_source=True` operator attestation |
 
 Prepare `agent_dir` separately from target and ambient user configuration. Only

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -199,12 +200,21 @@ def all_claims_host_rejected(claims: list[dict[str, Any]]) -> bool:
 # Each execution entry carries its stop record and the terminal result its cause (#1959).
 # Execution entries keep only the dispatch allocation, without start counts (#1992).
 # Sealed results carry the review-level confidence score (#2043).
-RESULT_VERSIONS = {"committed": 22, "immutable": 23, "local": 24, "worktree": 25}
+# Sealed results carry the review-level change summary (#2049).
+RESULT_VERSIONS = {"committed": 26, "immutable": 27, "local": 28, "worktree": 29}
 REQUIRED_PHASES = ["challenge", "cross_assignment"]
 # Investigation kinds decide owned targets and propose new concerns; challenge judges claim revisions.
 INVESTIGATION_KINDS = frozenset({"discovery", "follow_up", "cross_assignment"})
 WORK_KINDS = [*sorted(INVESTIGATION_KINDS), "challenge"]
 CONFIDENCE_SCORER_VERSION = 1
+CHANGE_SUMMARY_GENERATOR_VERSION = 1
+CHANGE_SUMMARY_MAX_FILES = 25
+CHANGE_SUMMARY_OVERVIEW_MAX_CHARS = 600
+CHANGE_SUMMARY_MAX_BULLETS = 8
+CHANGE_SUMMARY_BULLET_MAX_CHARS = 240
+CHANGE_SUMMARY_FILE_DESC_MAX_CHARS = 200
+_SUMMARY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+_SUMMARY_MARKUP_RE = re.compile(r"<!--|-->|```|!\[|\]\(|</?[A-Za-z]")
 REVIEW_CONFIDENCE_CRITERIA: tuple[str, ...] = (
     "Critical problems: the change is broken or unsafe on a main path "
     "(data loss, a security hole, or a crash) and needs rework before merge.",
@@ -244,6 +254,62 @@ def scored_confidence(
         "rationale": rationale,
         "scorer": {"id": scorer_id, "version": CONFIDENCE_SCORER_VERSION, "model": model},
         "unscored": None,
+    }
+
+
+def validate_summary_text(value: str, *, max_chars: int) -> str | None:
+    """Return an error reason if *value* violates single-line plain-text summary bounds, else ``None``."""
+    if not value.strip():
+        return "must not be blank"
+    if len(value) > max_chars:
+        return f"exceeds {max_chars} characters"
+    if _SUMMARY_CONTROL_RE.search(value):
+        return "must be single-line plain text without control or bidi characters"
+    if _SUMMARY_MARKUP_RE.search(value):
+        return "must be plain text without HTML tags/comments, code fences, or Markdown links/images"
+    return None
+
+
+def unavailable_change_summary(reason: str) -> dict[str, Any]:
+    """Build an unavailable sealed change_summary object."""
+    return {
+        "overview": None,
+        "key_changes": None,
+        "files": None,
+        "total_files": None,
+        "more_files": None,
+        "generator": None,
+        "unavailable": reason,
+    }
+
+
+def built_change_summary(
+    *,
+    overview: str,
+    key_changes: Sequence[str],
+    files: Sequence[Mapping[str, Any]],
+    total_files: int,
+    model: str | None,
+) -> dict[str, Any]:
+    """Build a populated sealed change_summary object from validated prose and host stats."""
+    rows = [
+        {
+            "path": entry["path"],
+            "added_lines": entry["added_lines"],
+            "removed_lines": entry["removed_lines"],
+            "binary": entry["binary"],
+            "description": entry["description"],
+        }
+        for entry in files
+    ]
+    return {
+        "overview": overview,
+        "key_changes": list(key_changes),
+        "files": rows,
+        "total_files": total_files,
+        "more_files": total_files - len(rows),
+        "generator": {"id": "model", "version": CHANGE_SUMMARY_GENERATOR_VERSION, "model": model},
+        "unavailable": None,
     }
 
 
@@ -296,6 +362,43 @@ _CONFIDENCE_SCHEMA = strict_object({
         {"type": "null"},
     ]},
 })
+_SUMMARY_FILE_SCHEMA = strict_object({
+    "path": _TARGET_ID,
+    "added_lines": {"type": "integer", "minimum": 0},
+    "removed_lines": {"type": "integer", "minimum": 0},
+    "binary": {"type": "boolean"},
+    "description": {"type": "string", "minLength": 1, "maxLength": CHANGE_SUMMARY_FILE_DESC_MAX_CHARS},
+})
+_CHANGE_SUMMARY_SCHEMA = strict_object({
+    "overview": {"type": ["string", "null"], "minLength": 1, "maxLength": CHANGE_SUMMARY_OVERVIEW_MAX_CHARS},
+    "key_changes": {"anyOf": [
+        {"type": "null"},
+        {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": CHANGE_SUMMARY_MAX_BULLETS,
+            "items": {"type": "string", "minLength": 1, "maxLength": CHANGE_SUMMARY_BULLET_MAX_CHARS},
+        },
+    ]},
+    "files": {"anyOf": [
+        {"type": "null"},
+        {"type": "array", "minItems": 1, "maxItems": CHANGE_SUMMARY_MAX_FILES, "items": _SUMMARY_FILE_SCHEMA},
+    ]},
+    "total_files": {"type": ["integer", "null"], "minimum": 1},
+    "more_files": {"type": ["integer", "null"], "minimum": 0},
+    "generator": {"anyOf": [
+        {"type": "null"},
+        strict_object({
+            "id": {"type": "string", "enum": ["model"]},
+            "version": {"type": "integer", "minimum": 1},
+            "model": {"type": ["string", "null"]},
+        }),
+    ]},
+    "unavailable": {"anyOf": [
+        {"type": "null"},
+        {"type": "string", "enum": ["not_requested", "no_changes", "incomplete_review", "generation_failed"]},
+    ]},
+})
 COMMITTED_RESULT_SCHEMA = strict_object({
     "schema_version": {"const": RESULT_VERSIONS["committed"]},
     "run_id": _TEXT,
@@ -313,6 +416,7 @@ COMMITTED_RESULT_SCHEMA = strict_object({
     "work": {"type": "array", "items": _WORK_SCHEMA},
     "terminal_result": TERMINAL_RESULT_SCHEMA,
     "confidence": _CONFIDENCE_SCHEMA,
+    "change_summary": _CHANGE_SUMMARY_SCHEMA,
     "settings": {"type": "object"},
     "execution": {"type": "array", "items": strict_object({
         "assignment": _TEXT, "work_id": {"type": ["string", "null"], "maxLength": 512},
@@ -515,6 +619,59 @@ def validate_committed_result(value: dict[str, Any]) -> None:
         raise ValueError("incomplete review confidence must be unscored as incomplete_coverage")
     if confidence["score"] == 5 and value["findings"]:
         raise ValueError("confidence score 5 requires no delivered findings")
+    _validate_change_summary(value["change_summary"], assignments, terminal, native_assignments)
+
+
+def _validate_change_summary(
+    summary: dict[str, Any],
+    assignments: list[dict[str, Any]],
+    terminal: dict[str, Any],
+    native_assignments: set[str],
+) -> None:
+    populated = summary["overview"] is not None
+    summary_fields = ("overview", "key_changes", "files", "total_files", "more_files", "generator")
+    if populated == (summary["unavailable"] is not None) or any(
+        (summary[key] is not None) != populated for key in summary_fields
+    ):
+        raise ValueError("change_summary must carry either populated summary fields or an unavailable reason")
+    if terminal["pipeline_state"] == "cancelled" or "source_integrity" in native_assignments:
+        if summary["unavailable"] not in {"not_requested", "incomplete_review"}:
+            raise ValueError(
+                "cancelled or source-integrity-failed change_summary must be unavailable as "
+                "not_requested or incomplete_review"
+            )
+    elif not assignments and summary["unavailable"] not in {"not_requested", "no_changes"}:
+        raise ValueError("empty diff change_summary must be unavailable as not_requested or no_changes")
+    if not populated:
+        return
+    changed_files = {part["file"] for part in assignments}
+    binary_files = {part["file"] for part in assignments if part.get("binary")}
+    rows = summary["files"]
+    if (
+        summary["total_files"] != len(changed_files)
+        or len(rows) != min(len(changed_files), CHANGE_SUMMARY_MAX_FILES)
+        or summary["more_files"] != summary["total_files"] - len(rows)
+    ):
+        raise ValueError("change_summary file counts differ from captured diff")
+    paths = [row["path"] for row in rows]
+    if len(set(paths)) != len(paths) or not set(paths) <= changed_files:
+        raise ValueError("change_summary files must be unique paths from the captured diff")
+    if any(row["binary"] != (row["path"] in binary_files) for row in rows):
+        raise ValueError("change_summary binary flags differ from captured diff")
+    if rows != sorted(rows, key=lambda r: (-(r["added_lines"] + r["removed_lines"]), r["path"])):
+        raise ValueError("change_summary files must be ordered by descending changed lines then path")
+    if validate_summary_text(summary["overview"], max_chars=CHANGE_SUMMARY_OVERVIEW_MAX_CHARS) is not None:
+        raise ValueError("change_summary overview violates plain-text bounds")
+    if any(
+        validate_summary_text(bullet, max_chars=CHANGE_SUMMARY_BULLET_MAX_CHARS) is not None
+        for bullet in summary["key_changes"]
+    ):
+        raise ValueError("change_summary key_changes violates plain-text bounds")
+    if any(
+        validate_summary_text(row["description"], max_chars=CHANGE_SUMMARY_FILE_DESC_MAX_CHARS) is not None
+        for row in rows
+    ):
+        raise ValueError("change_summary file description violates plain-text bounds")
 
 
 def _validate_work(records: list[dict[str, Any]], work: dict[str, dict[str, Any]],

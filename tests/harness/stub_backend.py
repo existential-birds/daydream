@@ -171,6 +171,25 @@ class StubBackend:
         if host_tools is not None:
             assert review_instructions is not None
             host_tools.configure_schema(output_schema)
+            if "change summary diff packet" in prompt.lower():
+                token = prompt.split(" ", 1)[0]
+                lines = prompt.splitlines()
+                marker = next(i for i, line in enumerate(lines) if "Change summary diff packet" in line)
+                packet = json.loads(lines[marker + 1].removeprefix(f"{token} "))
+                summary_payload = {
+                    "overview": "Updates repository files.",
+                    "key_changes": ["Updated changed files."],
+                    "files": [
+                        {"path": row["path"], "description": f"Updated {row['path']} | check < 1."}
+                        for row in packet["selected_files"]
+                    ],
+                }
+                async with host_tools.session():
+                    host_tools.admit("terminal", "structured_output", summary_payload, terminal=True)
+                    accepted = host_tools.submit("terminal", summary_payload)
+                    host_tools.native_settled = True
+                yield ResultEvent(structured_output=accepted, continuation=None)
+                return
             if self.review_failure is not None:
                 yield ToolStartEvent(id="failed-tool", name="Read", input={"file_path": "api.py"})
                 raise self.review_failure

@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-# Merge and diagram steps share this heading for idempotent replacement.
+# Merge, summary and diagram steps share these headings for idempotent replacement.
+_CHANGE_SUMMARY_HEADING = "## Change summary"
 _DIAGRAMS_HEADING = "## Diagrams"
 _REVIEW_HEADING = "# Review"
 
@@ -45,24 +46,35 @@ def _remove_section(lines: list[str], heading: str) -> list[str]:
     return out
 
 
+def _replace_section_after_review(report_text: str, heading: str, section_lines: list[str]) -> str:
+    """Replace *heading* right after ``# Review`` (or prepend), preserving the trailing-newline convention."""
+    lines = _remove_section(report_text.split("\n"), heading)
+    if section_lines:
+        anchor = next((i for i, line in enumerate(lines) if line.strip() == _REVIEW_HEADING), None)
+        if anchor is None:
+            lines = [*section_lines, "", *lines]
+        else:
+            lines = [*lines[: anchor + 1], "", *section_lines, *lines[anchor + 1 :]]
+    text = "\n".join(lines).rstrip("\n")
+    return f"{text}\n" if report_text.endswith("\n") else text
+
+
 def insert_diagrams_section(report_text: str, blocks: str) -> str:
     """Replace diagrams after # Review, or prepend when that heading is absent.
 
     Pure and byte-idempotent. Empty/whitespace blocks remove the section; retain
     other sections and the report's trailing-newline convention.
     """
-    trailing_newline = report_text.endswith("\n")
-    lines = _remove_section(report_text.split("\n"), _DIAGRAMS_HEADING)
     body = blocks.strip("\n")
-    if body.strip():
-        section = [_DIAGRAMS_HEADING, *body.split("\n")]
-        anchor = next((i for i, line in enumerate(lines) if line.strip() == _REVIEW_HEADING), None)
-        if anchor is None:
-            lines = [*section, "", *lines]
-        else:
-            lines = [*lines[: anchor + 1], "", *section, *lines[anchor + 1 :]]
-    text = "\n".join(lines).rstrip("\n")
-    return f"{text}\n" if trailing_newline else text
+    section = [_DIAGRAMS_HEADING, *body.split("\n")] if body.strip() else []
+    return _replace_section_after_review(report_text, _DIAGRAMS_HEADING, section)
+
+
+def insert_change_summary_section(report_text: str, section_text: str) -> str:
+    """Replace the change summary section after # Review; empty text removes any prior section."""
+    body = section_text.strip("\n")
+    section = body.split("\n") if body.strip() else []
+    return _replace_section_after_review(report_text, _CHANGE_SUMMARY_HEADING, section)
 
 
 def insert_review_context(
@@ -72,16 +84,10 @@ def insert_review_context(
     """Replace the host summary while retaining warnings, diagrams and finding sections."""
     from daydream.review_reporting import render_review_context
 
-    lines = _remove_section(report_text.split('\n'), '## Review outcome')
     section = render_review_context(
         context, terminal_result, findings_count=findings_count, confidence=confidence,
     ).split('\n')
-    anchor = next((i for i, line in enumerate(lines) if line.strip() == _REVIEW_HEADING), None)
-    if anchor is None:
-        lines = [*section, '', *lines]
-    else:
-        lines = [*lines[:anchor + 1], '', *section, *lines[anchor + 1:]]
-    return '\n'.join(lines).rstrip('\n') + ('\n' if report_text.endswith('\n') else '')
+    return _replace_section_after_review(report_text, '## Review outcome', section)
 
 
 def render_report(
