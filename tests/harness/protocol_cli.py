@@ -9,8 +9,9 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,6 +25,10 @@ class ProtocolCli:
     observations: Path
     entered: Path
     release: Path
+    _entered_lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
+    _entered_buf: bytearray = field(default_factory=bytearray, compare=False, repr=False)
+    _observed_pids: list[int] = field(default_factory=list, compare=False, repr=False)
+    _unreleased_pids: list[int] = field(default_factory=list, compare=False, repr=False)
 
     def read_observations(self) -> list[dict[str, Any]]:
         return [json.loads(path.read_text(encoding="utf-8")) for path in sorted(self.observations.glob("*.json"))]

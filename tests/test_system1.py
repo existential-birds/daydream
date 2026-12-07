@@ -961,7 +961,8 @@ def test_shadow_calibration_runs_store_metrics_and_cli(
                 risk=3.5 if is_pos else 0.1,
             ))
 
-        # max_concurrency=1 -> chunk_size=2; each chunk advances 8s < 10s, while all 6 unchunked (24s) time out.
+        # max_concurrency=1 -> chunk_size=2; each 2-item chunk advances 8s < 10s, whereas an unchunked
+        # 6-item replay exhausts the 10s batch deadline after 3 items (12s) and times out items 3-5.
         chunk_report = anyio.run(
             run_shadow_calibration,
             chunk_ds,

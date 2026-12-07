@@ -496,9 +496,10 @@ async def test_concurrent_invocations_share_one_run_scoped_circuit(
         with monkeypatch.context() as mp:
             mp.setattr("daydream.agent.anyio",
                        SimpleNamespace(move_on_after=anyio.move_on_after, sleep=barrier_sleeper))
-            async with anyio.create_task_group() as tg:
-                for backend in backends:
-                    tg.start_soon(_expect_retryable_failure, backend, tmp_path)
+            with anyio.fail_after(15):
+                async with anyio.create_task_group() as tg:
+                    for backend in backends:
+                        tg.start_soon(_expect_retryable_failure, backend, tmp_path)
         assert sorted(b.call_count for b in backends) == [1, 1, 2]  # threshold + the one tripper retry
         assert len(slept) == 3
         assert run_context.outage_circuit.state() == "open"

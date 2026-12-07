@@ -25,7 +25,11 @@ def _read_entered_pid(fd: int, buf: bytearray, *, stop_fd: int, deadline: float)
             raise TimeoutError("blocked protocol invocation did not enter")
         if stop_fd in ready:
             return None
-        if chunk := os.read(fd, 4096):
+        try:
+            chunk = os.read(fd, 4096)
+        except BlockingIOError:
+            continue
+        if chunk:
             buf.extend(chunk)
     line, _, rest = buf.partition(b"\n")
     buf[:] = rest
@@ -42,13 +46,23 @@ def blocking_releaser(
     failures: list[BaseException] = []
 
     def _run() -> None:
-        buf = bytearray()
         deadline = time.monotonic() + timeout_s
-        entered_fd = os.open(fixture.entered, os.O_RDWR | os.O_NONBLOCK)
+        entered_fd: int | None = None
         try:
+            entered_fd = os.open(fixture.entered, os.O_RDWR | os.O_NONBLOCK)
             for index in range(expected_pids):
-                if _read_entered_pid(entered_fd, buf, stop_fd=stop_r, deadline=deadline) is None:
-                    return
+                with fixture._entered_lock:
+                    if select.select([stop_r], [], [], 0)[0]:
+                        return
+                    if fixture._unreleased_pids:
+                        fixture._unreleased_pids.pop(0)
+                    else:
+                        pid = _read_entered_pid(
+                            entered_fd, fixture._entered_buf, stop_fd=stop_r, deadline=deadline,
+                        )
+                        if pid is None:
+                            return
+                        fixture._observed_pids.append(pid)
                 if index == 0 and replacement is not None:
                     replacement[0].write_bytes(replacement[1])
                 with fixture.release.open("wb", buffering=0) as fifo:
@@ -56,7 +70,8 @@ def blocking_releaser(
         except BaseException as exc:  # surfaced by the test body
             failures.append(exc)
         finally:
-            os.close(entered_fd)
+            if entered_fd is not None:
+                os.close(entered_fd)
             os.close(stop_r)
 
     thread = threading.Thread(target=_run, name=name, daemon=True)
@@ -72,18 +87,35 @@ def blocking_releaser(
 
 async def wait_for_entered(fixture: ProtocolCli, timeout_s: float = 30.0) -> int:
     """Await the blocked fixture's ``entered`` FIFO; return its pid."""
+    if fixture._observed_pids:
+        return fixture._observed_pids[-1]
     stop_r, stop_w = os.pipe()
 
     def _wait() -> int:
-        entered_fd = os.open(fixture.entered, os.O_RDWR | os.O_NONBLOCK)
+        deadline = time.monotonic() + timeout_s
         try:
-            pid = _read_entered_pid(entered_fd, bytearray(), stop_fd=stop_r, deadline=time.monotonic() + timeout_s)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not fixture._entered_lock.acquire(timeout=remaining):
+                raise TimeoutError("blocked protocol invocation never published entered")
+            try:
+                if fixture._observed_pids:
+                    return fixture._observed_pids[-1]
+                entered_fd = os.open(fixture.entered, os.O_RDWR | os.O_NONBLOCK)
+                try:
+                    pid = _read_entered_pid(
+                        entered_fd, fixture._entered_buf, stop_fd=stop_r, deadline=deadline,
+                    )
+                finally:
+                    os.close(entered_fd)
+                if pid is None:
+                    raise TimeoutError("blocked protocol invocation never published entered")
+                fixture._observed_pids.append(pid)
+                fixture._unreleased_pids.append(pid)
+                return pid
+            finally:
+                fixture._entered_lock.release()
         finally:
-            os.close(entered_fd)
             os.close(stop_r)
-        if pid is None:
-            raise TimeoutError("blocked protocol invocation never published entered")
-        return pid
 
     try:
         return await anyio.to_thread.run_sync(_wait, abandon_on_cancel=True)

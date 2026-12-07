@@ -1,11 +1,12 @@
 # tests/test_phases.py
 """Tests for phase functions with backend abstraction."""
 
+import asyncio
 import functools
 import json
 import shlex
 import sys
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -1255,21 +1256,47 @@ async def test_phase_test_and_heal_records_each_host_attempt_and_heal_scope(
     monkeypatch.setattr("daydream.run_context._prompt_user", lambda *args, **kwargs: "3")
     from daydream.config_file import DaydreamFileConfig
     seen_budgets: list[float] = []
+    spawned: list[asyncio.subprocess.Process] = []
 
-    async def timed_out_suite(*_args: object, wall_budget_s: float, **_kwargs: object) -> TestExecutionResult:
-        seen_budgets.append(wall_budget_s)
-        return TestExecutionResult(exit_status=-1, timed_out=True, merged_output="", incomplete=True)
+    async def spawn_tracked(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+        spawned.append(proc)
+        return proc
 
-    hung = SimpleNamespace(file_config=DaydreamFileConfig(test_command_wall_s=0.5),
-                           test_command=shlex.join([sys.executable, "-c", "pass"]))
+    async def timeout_first_wait(awaitable: Awaitable[Any], timeout: float | None) -> Any:
+        if not seen_budgets:
+            assert timeout is not None
+            seen_budgets.append(timeout)
+            inner = asyncio.ensure_future(awaitable)
+            inner.cancel()
+            await asyncio.gather(inner, return_exceptions=True)
+            raise TimeoutError
+        return await asyncio.wait_for(awaitable, timeout)
+
+    fake_asyncio = SimpleNamespace(
+        CancelledError=asyncio.CancelledError,
+        StreamReader=asyncio.StreamReader,
+        create_subprocess_exec=spawn_tracked,
+        ensure_future=asyncio.ensure_future,
+        gather=asyncio.gather,
+        subprocess=asyncio.subprocess,
+        wait_for=timeout_first_wait,
+    )
+    # Trigger run_test_command's wall-budget kill path immediately without waiting on wall time,
+    # against a real indefinitely-blocking child killed by terminate_process.
+    hung = SimpleNamespace(
+        file_config=DaydreamFileConfig(test_command_wall_s=0.5),
+        test_command=shlex.join([sys.executable, "-c", "import signal; signal.pause()"]),
+    )
     with monkeypatch.context() as mp:
-        mp.setattr("daydream.phases.test_evidence.run_test_command", timed_out_suite)
+        mp.setattr("daydream.test_execution.asyncio", fake_asyncio)
         result = await phases.phase_test_and_heal(
             idle, make_work(tmp_path), config=hung, session_id="session-timeout",
             capture_tree_key=lambda: "unchanged", footprint=footprint, allow_standalone=True,
         )
     assert seen_budgets == [0.5]
-    assert result.ignored is True and result.attempts[0].identity is not None
+    assert len(spawned) == 1 and spawned[0].returncode is not None and spawned[0].returncode != 0
+    assert result.ignored is True and result.attempts[0].passed is False and result.attempts[0].identity is not None
     assert result.attempts[0].identity.outcome == "timed-out"
     # Repair excerpts are bounded and silent output records none.
     from daydream.phases.testing import _repair_excerpt

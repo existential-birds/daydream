@@ -107,8 +107,8 @@ class StubBackend:
         """Answer one committed-review assignment through its real host binding.
 
         The assignment is the first message's second host line. Discovery decides its targets from the
-        host lookup and proposes the configured claims; challenge returns ``review_verdict`` for every
-        assigned claim revision.
+        host lookup and proposes the configured claims; challenge returns each claim's configured
+        ``"verdict"`` key (defaulting to ``"confirmed"``) for every assigned claim revision.
         """
         token = prompt.split(" ", 1)[0]
         assignment = json.loads(prompt.split("\n")[1].removeprefix(f"{token} Committed review assignment: "))

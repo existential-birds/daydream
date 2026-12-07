@@ -38,17 +38,23 @@ def _read_pushed_sha(sha_fd: int, stop_fd: int) -> str | None:
     buf = bytearray()
     while True:
         readable, _, _ = select.select([sha_fd, stop_fd], [], [])
+        if sha_fd in readable:
+            while True:
+                try:
+                    chunk = os.read(sha_fd, 256)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+                while b"\n" in buf:
+                    line, _, rest = buf.partition(b"\n")
+                    buf[:] = rest
+                    candidate = line.decode("utf-8").strip()
+                    if _FULL_SHA_RE.fullmatch(candidate) is not None:
+                        return candidate
         if stop_fd in readable:
             return None
-        chunk = os.read(sha_fd, 256)
-        if not chunk:
-            return None
-        buf.extend(chunk)
-        if b"\n" in buf:
-            candidate = buf.split(b"\n", 1)[0].decode("utf-8").strip()
-            if _FULL_SHA_RE.fullmatch(candidate) is not None:
-                return candidate
-            buf.clear()
 
 
 def write_pre_push_sha_hook(project: Path, *, sha_fifo: Path, ready_fifo: Path, marker: Path | None = None,) -> None:
@@ -130,7 +136,7 @@ def start_remote_ci_fake(
     if on_pushed is None:
         pid_fifo = hook_marker.with_name(hook_marker.name + " pids")
         os.mkfifo(pid_fifo, 0o600)
-    sha_fd = os.open(sha_fifo, os.O_RDWR)
+    sha_fd = os.open(sha_fifo, os.O_RDWR | os.O_NONBLOCK)
     ready_fd = os.open(ready_fifo, os.O_RDWR)
     stop_r, stop_w = os.pipe()
     write_pre_push_sha_hook(project, sha_fifo=sha_fifo, ready_fifo=ready_fifo, marker=hook_marker)

@@ -230,6 +230,7 @@ def patch_stall_when_blocked(monkeypatch: pytest.MonkeyPatch) -> list[float | No
     ) -> bytes:
         seen_timeouts.append(timeout_s)
         if timeout_s is not None and isinstance(stdout, _ObservedStdout) and not stdout._buffer and not stdout.at_eof():
+            stdout.blocked.set()
             return await readline_with_idle_timeout(cast(Any, _TimeoutStdout()), cli=cli, timeout_s=timeout_s)
         return await stdout.readline()
 
