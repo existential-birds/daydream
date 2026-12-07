@@ -43,6 +43,7 @@ from daydream.backends.pi import (
     PiError,
 )
 from daydream.host_tools import HostTool, HostToolBinding, HostToolEndpoint, UnsubmittedTurn
+from daydream.operator_instructions import OPERATOR_GUIDANCE_LINE, OperatorInstructions
 from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase
@@ -1003,6 +1004,8 @@ async def test_pi_request_event_hygiene_and_tool_schemas(tmp_path: Path, monkeyp
             ]
             return make_mock_process([json.dumps(frame) for frame in frames])
 
+        pi_guidance = "Focus on auth invariants (OPERATOR-SENTINEL-PI)."
+        pi_guidance_line = f"{OPERATOR_GUIDANCE_LINE}{json.dumps(pi_guidance)}"
         with patch("daydream.backends._transport.asyncio.create_subprocess_exec", side_effect=spawn):
             events = [
                 event
@@ -1013,7 +1016,7 @@ async def test_pi_request_event_hygiene_and_tool_schemas(tmp_path: Path, monkeyp
                     validate_structured_output=validate_output,
                     read_only=read_only,
                     persist_session=False,
-                    review_instructions="Inspect changed files only.",
+                    review_instructions=f"Inspect changed files only.\n{pi_guidance_line}",
                     host_tools=binding,
                 )
             ]
@@ -1022,6 +1025,13 @@ async def test_pi_request_event_hygiene_and_tool_schemas(tmp_path: Path, monkeyp
         assert request.system_prompt is not None
         assert request.system_prompt == captured["system_file_text"]
         assert "BOUNDED REPOSITORY REVIEW:\nInspect changed files only." in request.system_prompt
+        pi_op = OperatorInstructions(pi_guidance)
+        recorded_prompt = pi_op.recorded(request.system_prompt)
+        assert [
+            (before, after)
+            for before, after in zip(request.system_prompt.split("\n"), recorded_prompt.split("\n"), strict=True)
+            if before != after
+        ] == [(pi_guidance_line, pi_op.marker)]
         for forbidden in (
             captured["system_arg"],
             "daydream-pi-prompt-",

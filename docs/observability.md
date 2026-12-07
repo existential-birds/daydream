@@ -65,7 +65,8 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
   SHA-256), so a signal snapshot stays valid while the document grows.
 - **Privacy.** Local evidence uses the same redaction as before (credentials, keys and
   user paths), not the remote export scrubbing, which stays for remote destinations and
-  the opt-in `local` trace file below.
+  the opt-in `local` trace file below; [operator instructions](runtime.md#operator-instructions)
+  are recorded only as their size-and-digest marker.
 - **Consumers.** Archive, evaluation, `daydream summarize`, PR run info and dataset
   capture read documents through one checked read that reduces them to a view.
   Dataset run records (`daydream.run.v5`) embed each document's exact lines with their

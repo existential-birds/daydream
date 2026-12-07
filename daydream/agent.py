@@ -7,6 +7,7 @@ import logging
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
@@ -266,6 +267,7 @@ async def run_agent(
     review_system_instructions: str | None = None,
     review_stage_scope_id: str | None = None,
     host_tools: HostToolBinding | None = None,
+    recorded_system_prompt: Callable[[str], str] | None = None,
 ) -> tuple[str | Any, ContinuationToken | None, StopRecord | None]:
     """Run one logical agent, tracing its actual returned or salvaged result.
 
@@ -275,9 +277,11 @@ async def run_agent(
     tool-call count. Its relative wall allowance is anchored here, after admission,
     so queue time is never charged. ``review_system_instructions`` marks a committed-review
     dispatch: its ledger must have an absolute deadline, and its dispatch-time allocation
-    snapshots are rendered to the model. Host tools charge the same ledger. The third
-    value is the invocation's :class:`StopRecord`, or ``None`` when the turn ended on its
-    own; an invocation that raises leaves its stop on the ledger's ``stopped``.
+    snapshots are rendered to the model. Host tools charge the same ledger. When set,
+    ``recorded_system_prompt`` rewrites ``RequestEvent.system_prompt`` before telemetry
+    and evidence observers see it. The third value is the invocation's :class:`StopRecord`,
+    or ``None`` when the turn ended on its own; an invocation that raises leaves its stop
+    on the ledger's ``stopped``.
     """
     if host_tools is not None:
         if not getattr(backend, "supports_host_tools", False):
@@ -342,6 +346,7 @@ async def run_agent(
                 review_instructions=review_instructions,
                 review_stage_scope_id=review_stage_scope_id,
                 host_tools=host_tools,
+                recorded_system_prompt=recorded_system_prompt,
             )
         finally:
             # One record per stop, including one that ends in an exception.
@@ -413,6 +418,7 @@ async def _run_agent(
     review_instructions: str | None = None,
     review_stage_scope_id: str | None = None,
     host_tools: HostToolBinding | None = None,
+    recorded_system_prompt: Callable[[str], str] | None = None,
 ) -> tuple[str | Any, ContinuationToken | None, StopRecord | None]:
     """Execute attempts under one budget ledger.
 
@@ -620,6 +626,13 @@ async def _run_agent(
                                 # Host tools charge the ledger at admission, before Pi emits the start.
                                 over_limit = (isinstance(event, ToolStartEvent) and host_tools is None
                                               and not budget.charge())
+                                if (
+                                    recorded_system_prompt is not None
+                                    and isinstance(event, RequestEvent)
+                                    and event.system_prompt is not None
+                                ):
+                                    # Evidence and spans record this form; the backend already sent the full text.
+                                    event = replace(event, system_prompt=recorded_system_prompt(event.system_prompt))
                                 # The sole telemetry observer runs before UI callbacks,
                                 # supervision and budgets can interrupt event handling.
                                 observed.observe(event)

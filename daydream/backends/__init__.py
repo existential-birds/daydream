@@ -614,7 +614,8 @@ class RequestEvent:
 
     Only exposed request data belongs here; backend-internal prompts and
     environment/configuration dictionaries are never inferred or copied.
-    ``system_prompt`` contains only the system text explicitly sent by Daydream.
+    ``system_prompt`` contains only the system text explicitly sent by Daydream;
+    ``run_agent`` may replace it with a recorded form before observers see it.
     """
 
     prompt: str

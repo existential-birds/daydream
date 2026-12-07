@@ -19,6 +19,7 @@ from daydream.deep.diff import assignment_file_sets, diff_file_churn_key
 from daydream.host_tools import _MAX_ARGUMENT_BYTES
 from daydream.immutable_review import IMMUTABLE_REVIEW_INPUT_SCHEMA, validate_immutable_input
 from daydream.json_utils import canonical_json, validate_json_schema
+from daydream.operator_instructions import is_valid_operator_instructions_descriptor
 from daydream.output_schema import severity_enum_schema, strict_object
 from daydream.repository_paths import REPOSITORY_FILE_PATH_MAX_LENGTH
 from daydream.review_budget import STOP_SCHEMA
@@ -645,6 +646,10 @@ def validate_committed_result(value: dict[str, Any]) -> None:
                 and 0.0 <= float(cross_meta["p_cross_needed"]) < float(cross_meta["threshold"]) <= 0.5
             ):
                 raise ValueError("decomposed cross_assignment noop requires valid host System 1 metadata")
+    if "operator_instructions" in value["settings"] and not is_valid_operator_instructions_descriptor(
+        value["settings"]["operator_instructions"]
+    ):
+        raise ValueError("operator instructions are sealed as their size and digest only")
     native_assignments = {e["assignment"] for e in value["execution"]}
     superseded = {wid for wid, record in work.items() if record["state"] == "superseded"}
     # A dispatch the schedule refused stays evidence once later work finished what it held, as superseded work does.
