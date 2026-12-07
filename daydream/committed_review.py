@@ -905,6 +905,25 @@ class Review:
         """An immutable projection; a model cannot clear required work by declaring completion."""
         return deepcopy([c for c in self._claims.values() if c["disposition"] == "unresolved"])
 
+    def unfinished(self) -> bool:
+        """Whether ``seal`` can no longer call this review complete.
+
+        An unsettled claim, an undecided target, or a stop that ``seal`` counts: one on work that
+        was not superseded, a refused challenge, or a run-wide stop. A refused investigation counts
+        only through the decisions it left unmade.
+        """
+        return bool(
+            self.pending()
+            or any(self._decisions.get(part["target_id"], {}).get("status") != "reviewed"
+                   for part in self.assignments)
+            or any(
+                entry["stop"] is not None
+                and (not self.work[entry["work_id"]].superseded_by if entry["work_id"] is not None
+                     else entry["assignment"] not in INVESTIGATION_KINDS)
+                for entry in self.execution
+            )
+        )
+
     def context(self, work_id: str) -> dict[str, Any]:
         """Bounded host context for one dispatch: responsibilities plus retained conclusions."""
         work = self.work[work_id]
@@ -2280,10 +2299,7 @@ class _Schedule:
     async def _score_confidence(self) -> None:
         """Score merge readiness once after investigation and challenge finish; never fails the review."""
         review = self.review
-        if review.pending() or any(
-            review._decisions.get(part["target_id"], {}).get("status") != "reviewed"
-            for part in review.assignments
-        ):
+        if review.unfinished():
             return
         s1_client = resolve_system1_confidence_client(self._system1_env)
         model_backend = None if self.settings.get("hosted_policy") else self.backends["challenge"]

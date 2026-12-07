@@ -3793,9 +3793,8 @@ async def test_committed_review_completes_through_native_host_tools(
         silent = install_codex_lifecycle_cli(tmp_path / "silent", mode="unsubmitted")
         monkeypatch.setenv("PATH", f"{silent.bin_dir}{os.pathsep}{os.environ['PATH']}")
         incomplete = (await run_committed_review(request)).to_dict()
-        assert sorted(
-            _assignment(row["host"]["prompt"])["kind"] for row in silent.observations() if row["host"] is not None
-        ) == ["challenge", "challenge", "challenge", "discovery", "discovery"]
+        assert sorted(_assignment(row["host"]["prompt"])["kind"] for row in silent.observations()) == [
+            "challenge", "challenge", "challenge", "discovery", "discovery"]
         assert [(entry["assignment"], entry["accepted"], _code(entry)) for entry in incomplete["execution"]] == [
             ("discovery", False, "missing_output"), ("challenge", False, "missing_output"), ("challenge", True, None)]
         assert [finding["title"] for finding in incomplete["findings"]] == ["Zero divides the caller"]

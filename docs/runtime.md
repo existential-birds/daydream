@@ -331,11 +331,12 @@ usable answer (an error, a stop, an unusable or injection-flagged answer, or a j
 remaining schedule ledger could not fund). Scorer failures are logged, never fail the review and
 never append to `execution`.
 
-Otherwise, a review with no delivered findings seals `5` without calling a judge (`scorer`
-still names the scorer that would have judged), and a review with delivered findings calls one
-judge on a bounded, severity-ordered packet (change counts plus at most 20 truncated findings
-and an `omitted_findings` count, treated as untrusted data) to choose an integer from `0` to
-`4`. Scorers share `CONFIDENCE_SCORER_VERSION = 1` and resolve in order:
+Otherwise, when nothing recorded so far rules out complete coverage, a review with no delivered
+findings seals `5` without calling a judge (`scorer` still names the scorer that would have
+judged), and a review with delivered findings calls one judge on a bounded, severity-ordered
+packet (change counts plus at most 20 truncated findings and an `omitted_findings` count, treated
+as untrusted data) to choose an integer from `0` to `4`. Scorers share
+`CONFIDENCE_SCORER_VERSION = 1` and resolve in order:
 
 1. **System 1 (`system1`)** when standalone `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` is enabled
    (truthy per `system1_flag_enabled`) and `OPENROUTER_API_KEY` is set in the schedule
