@@ -9,6 +9,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 import jsonschema
@@ -202,13 +203,43 @@ def all_claims_host_rejected(claims: list[dict[str, Any]]) -> bool:
 # Each execution entry carries its stop record and the terminal result its cause (#1959).
 # Execution entries keep only the dispatch allocation, without start counts (#1992).
 # Sealed results carry the review-level confidence score (#2043).
-# Sealed results carry the review-level change summary (#2049).
+# Sealed results carry the opt-in change summary (#2049) and risk level (#2050).
 RESULT_VERSIONS = {"committed": 26, "immutable": 27, "local": 28, "worktree": 29}
 REQUIRED_PHASES = ["challenge", "cross_assignment"]
 # Investigation kinds decide owned targets and propose new concerns; challenge judges claim revisions.
 INVESTIGATION_KINDS = frozenset({"discovery", "follow_up", "cross_assignment"})
 WORK_KINDS = [*sorted(INVESTIGATION_KINDS), "challenge"]
 CONFIDENCE_SCORER_VERSION = 1
+RISK_SCORER_VERSION = 1
+REVIEW_RISK_INSTRUCTION = (
+    "Classify the inherent operational and security risk level of this code change "
+    "based strictly on what the changed code does, not on file names or paths."
+)
+REVIEW_RISK_CRITERIA: Mapping[str, str] = MappingProxyType({
+    "low": (
+        "Low risk: isolated, easily reversible change with narrow behavioral impact "
+        "(docs, comments, formatting, tests, local refactoring, or non-critical logging/UI "
+        "tweaks that cannot corrupt data, weaken security, or disrupt core paths)."
+    ),
+    "medium": (
+        "Medium risk: routine behavioral change with contained blast radius "
+        "(application logic, APIs, state handling, or configuration where a defect affects "
+        "a feature or subset of users and recovery is straightforward)."
+    ),
+    "high": (
+        "High risk: complex or wide-blast-radius change to core workflows "
+        "(concurrency, external contracts, persistence/caching, error recovery, build/deploy "
+        "automation, or shared libraries where a mistake could cause outage, silent "
+        "corruption, or broad regressions)."
+    ),
+    "critical": (
+        "Critical risk: change to security, auth, billing, or irreversible data boundaries "
+        "(authentication, authorization, cryptography, secrets/credentials, financial flows, "
+        "irreversible schema/data migrations, or access controls where a mistake could cause "
+        "a breach, data loss, or severe irreversible harm)."
+    ),
+})
+RISK_LEVELS: tuple[str, ...] = tuple(REVIEW_RISK_CRITERIA)
 CHANGE_SUMMARY_GENERATOR_VERSION = 1
 CHANGE_SUMMARY_MAX_FILES = 25
 CHANGE_SUMMARY_OVERVIEW_MAX_CHARS = 600
@@ -255,6 +286,34 @@ def scored_confidence(
         "rationale": rationale,
         "scorer": {"id": scorer_id, "version": CONFIDENCE_SCORER_VERSION, "model": model},
         "unscored": None,
+    }
+
+
+def unrated_risk(reason: str) -> dict[str, Any]:
+    """Build an unrated sealed risk object."""
+    return {"level": None, "rationale": None, "scorer": None, "unrated": reason}
+
+
+def rated_risk(
+    level: str,
+    *,
+    total_files: int,
+    added_lines: int,
+    removed_lines: int,
+    scorer_id: str,
+    model: str | None,
+) -> dict[str, Any]:
+    """Build a rated sealed risk object with host-composed rationale derived from REVIEW_RISK_CRITERIA."""
+    summary = REVIEW_RISK_CRITERIA[level].split(" (", 1)[0]
+    rationale = (
+        f"{summary} ({total_files} file{'' if total_files == 1 else 's'}, "
+        f"+{added_lines}/-{removed_lines} lines)."
+    )
+    return {
+        "level": level,
+        "rationale": rationale,
+        "scorer": {"id": scorer_id, "version": RISK_SCORER_VERSION, "model": model},
+        "unrated": None,
     }
 
 
@@ -341,16 +400,28 @@ _WORK_SCHEMA = strict_object({
     "admitted_claims": {"type": "array", "items": _REVISION_REF},
     "verdicts": {"type": "array", "items": _REVISION_REF},
 })
+_SCORER_SCHEMA = {"anyOf": [{"type": "null"}, strict_object({
+    "id": {"type": "string", "enum": ["system1", "model"]},
+    "version": {"type": "integer", "minimum": 1},
+    "model": {"type": ["string", "null"]},
+})]}
+_CONFIDENCE_UNSCORED_REASONS = ("incomplete_coverage", "nothing_reviewed", "scorer_unavailable", "scorer_failed")
+_RISK_UNRATED_REASONS = ("not_requested", *_CONFIDENCE_UNSCORED_REASONS)
 _CONFIDENCE_SCHEMA = strict_object({
     "score": {"type": ["integer", "null"], "minimum": 0, "maximum": 5},
     "rationale": {"type": ["string", "null"], "minLength": 1, "maxLength": 240},
-    "scorer": {"anyOf": [{"type": "null"}, strict_object({
-        "id": {"type": "string", "enum": ["system1", "model"]},
-        "version": {"type": "integer", "minimum": 1},
-        "model": {"type": ["string", "null"]},
-    })]},
+    "scorer": _SCORER_SCHEMA,
     "unscored": {"anyOf": [
-        {"type": "string", "enum": ["incomplete_coverage", "nothing_reviewed", "scorer_unavailable", "scorer_failed"]},
+        {"type": "string", "enum": list(_CONFIDENCE_UNSCORED_REASONS)},
+        {"type": "null"},
+    ]},
+})
+_RISK_SCHEMA = strict_object({
+    "level": {"anyOf": [{"type": "string", "enum": list(RISK_LEVELS)}, {"type": "null"}]},
+    "rationale": {"type": ["string", "null"], "minLength": 1, "maxLength": 240},
+    "scorer": _SCORER_SCHEMA,
+    "unrated": {"anyOf": [
+        {"type": "string", "enum": list(_RISK_UNRATED_REASONS)},
         {"type": "null"},
     ]},
 })
@@ -407,6 +478,7 @@ COMMITTED_RESULT_SCHEMA = strict_object({
     "work": {"type": "array", "items": _WORK_SCHEMA},
     "terminal_result": TERMINAL_RESULT_SCHEMA,
     "confidence": _CONFIDENCE_SCHEMA,
+    "risk": _RISK_SCHEMA,
     "change_summary": _CHANGE_SUMMARY_SCHEMA,
     "settings": {"type": "object"},
     "execution": {"type": "array", "items": strict_object({
@@ -610,6 +682,18 @@ def validate_committed_result(value: dict[str, Any]) -> None:
         raise ValueError("incomplete review confidence must be unscored as incomplete_coverage")
     if confidence["score"] == 5 and value["findings"]:
         raise ValueError("confidence score 5 requires no delivered findings")
+    risk = value["risk"]
+    rated = risk["level"] is not None
+    if (
+        rated == (risk["unrated"] is not None)
+        or (risk["rationale"] is not None) != rated
+        or (risk["scorer"] is not None) != rated
+    ):
+        raise ValueError("risk must carry either level/rationale/scorer or an unrated reason")
+    if complete and risk["unrated"] == "incomplete_coverage":
+        raise ValueError("complete review risk cannot be unrated as incomplete_coverage")
+    if not complete and risk["unrated"] not in {"not_requested", "incomplete_coverage"}:
+        raise ValueError("incomplete review risk must be unrated as not_requested or incomplete_coverage")
     _validate_change_summary(value["change_summary"], assignments, terminal, native_assignments)
 
 

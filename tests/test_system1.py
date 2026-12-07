@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +22,7 @@ from daydream.committed_review_model import (
     host_decision,
     is_valid_system1_triaged,
     planned_work_id,
+    unrated_risk,
     validate_committed_result,
 )
 from daydream.config import DEFAULT_SYSTEM1_MODEL, EFFORT_TIERS
@@ -61,6 +63,7 @@ from daydream.review_system1 import (
     MAX_SUPPORTING_HINTS,
     PRIORITY_MAX_RISK,
     REVIEW_CONFIDENCE_QUESTIONS,
+    REVIEW_RISK_QUESTIONS,
     SUPPORTING_FILE_QUESTIONS,
     TARGET_TRIAGE_QUESTIONS,
     UNSCORED_NEUTRAL_RISK,
@@ -129,10 +132,14 @@ def _s1_response(
     answers: dict[str, Any],
     *,
     tokens: int = 50,
+    output_tokens: int = 0,
+    cached_tokens: int | None = None,
     cost: float | None = None,
     model: str = DEFAULT_SYSTEM1_MODEL,
 ) -> httpx.Response:
-    usage: dict[str, Any] = {"input_tokens": tokens, "output_tokens": 0}
+    usage: dict[str, Any] = {"input_tokens": tokens, "output_tokens": output_tokens}
+    if cached_tokens is not None:
+        usage["input_tokens_details"] = {"cached_tokens": cached_tokens}
     if cost is not None:
         usage["cost"] = cost
     return httpx.Response(200, json={"model": model, "answers": answers, "usage": usage})
@@ -240,6 +247,8 @@ def _scripted_review_agent(
                            tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
     confidence_result: Any = ({"score": 3}, None, None),
     confidence_exc: BaseException | None = None,
+    risk_result: Any = ({"level": "low"}, None, None),
+    risk_exc: BaseException | None = None,
 ) -> tuple[list[dict[str, Any]], Any]:
     dispatches: list[dict[str, Any]] = []
 
@@ -250,6 +259,17 @@ def _scripted_review_agent(
                 raise confidence_exc
             out: tuple[Any, None, str | None] = confidence_result
             return out
+        if kwargs.get("host_tools") is None and "review risk diff packet" in prompt.lower():
+            dispatches.append({
+                "kind": "risk",
+                "read_only": kwargs.get("read_only"),
+                "backend_model": getattr(backend, "model", None),
+                "prompt": prompt,
+            })
+            if risk_exc is not None:
+                raise risk_exc
+            risk_out: tuple[Any, None, str | None] = risk_result
+            return risk_out
         token = prompt.split(" ", 1)[0]
         assignment = json.loads(prompt.split("\n")[1].removeprefix(f"{token} Committed review assignment: "))
         work = assignment["work"]
@@ -1639,17 +1659,30 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         output_mode="review",
         frozen_author_description=FrozenAuthorDescription(head_sha, secret_author_prose),
     )
-    res_off = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    res_off = await run_committed_review(CommittedReviewRequest(
+        repo, base_sha, config=replace(cfg, review_model="pi-review"), risk=True,
+    ))
     val_off = res_off.to_dict()
     validate_committed_result(val_off)
-    assert len(dispatches_off) == 1 and dispatches_off[0]["advisory_hints"] is None
+    assert [d["kind"] for d in dispatches_off] == ["discovery", "risk"]
+    assert dispatches_off[0]["advisory_hints"] is None and dispatches_off[0]["backend_model"] == "pi-review"
     assert "Advisory hints:" not in dispatches_off[0]["system"]
     assert dispatches_off[0]["targets"][0] == "README.md"
+    assert dispatches_off[1]["backend_model"] == "pi-full" and secret_author_prose not in dispatches_off[1]["prompt"]
     assert val_off["confidence"] == {
         "score": 5,
         "rationale": "Complete review with no findings.",
         "scorer": {"id": "model", "version": 1, "model": "pi-full"},
         "unscored": None,
+    }
+    # A clean 5/5 review still runs the risk judge when opted in.
+    assert val_off["risk"] == {
+        "level": "low",
+        "rationale": (
+            "Low risk: isolated, easily reversible change with narrow behavioral impact (3 files, +6/-6 lines)."
+        ),
+        "scorer": {"id": "model", "version": 1, "model": "pi-full"},
+        "unrated": None,
     }
 
     # 2. System 1 enabled: prefetch + pre-challenge triage (fast-reject + 2-tier fast/full + dupe cluster + severity).
@@ -1747,6 +1780,8 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     val_on = res_on.to_dict()
     validate_committed_result(val_on)
     assert res_on.complete and res_on.summary is not None
+    assert not any(d["kind"] == "risk" for d in dispatches_on)
+    assert val_on["risk"] == unrated_risk("not_requested")
     assert val_on["planned_work_id"] == val_off["planned_work_id"] and val_on["assignments"] == val_off["assignments"]
     assert res_on.summary["counts"]["claims"] == {"proposed": 4, "confirmed": 2, "rejected": 2, "unresolved": 0}
 
@@ -1896,35 +1931,56 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         assert first_body.endswith(f"\n{extract_claim_enclosing_source(repo, 'pkg/service.py', 2)}")
         first_size = len(first_body.encode())
 
-    # 6. Standalone DAYDREAM_SYSTEM1_SCORE_CONFIDENCE (with DAYDREAM_SYSTEM1_ENABLED unset):
-    #    scores through Decisions transport (half-up rounding, calibration settings, usage),
-    #    falls back to reviewer model when injection guard trips, and seals scorer_failed on judge failure
-    #    without altering complete coverage.
+    # 6. Standalone DAYDREAM_SYSTEM1_SCORE_CONFIDENCE and DAYDREAM_SYSTEM1_SCORE_RISK (with
+    #    DAYDREAM_SYSTEM1_ENABLED unset): scores through Decisions transport (half-up rounding,
+    #    choice classification, calibration settings + sealed usage), falls back to reviewer model
+    #    when injection guard trips, and seals scorer_failed on judge failure without altering coverage.
     monkeypatch.setenv("DAYDREAM_SYSTEM1_SCORE_CONFIDENCE", "1")
+    monkeypatch.setenv("DAYDREAM_SYSTEM1_SCORE_RISK", "1")
+    monkeypatch.setenv("DAYDREAM_SYSTEM1_MODEL", "custom/unpriced-s1")
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
     s1_conf_requests: list[dict[str, Any]] = []
+    s1_risk_requests: list[dict[str, Any]] = []
 
-    def _conf_handler(
-        *, score: float = 2.5, injection: float = 0.02, status: int = 200,
+    def _scorer_handler(
+        *, score: float = 2.5, risk_choice: str = "high", injection: float = 0.02, status: int = 200,
     ) -> Callable[[httpx.Request], httpx.Response]:
         def handle(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content.decode("utf-8"))
-            assert set(body["questions"]) == set(REVIEW_CONFIDENCE_QUESTIONS)
-            s1_conf_requests.append(body)
+            qkeys = set(body["questions"])
+            if qkeys == set(REVIEW_CONFIDENCE_QUESTIONS):
+                s1_conf_requests.append(body)
+                if status != 200:
+                    return _s1_503(request)
+                return _s1_response(
+                    {
+                        "merge_readiness": {
+                            "type": "score",
+                            "score": score,
+                            "probabilities": {"0": 0.0, "1": 0.0, "2": 0.5, "3": 0.5, "4": 0.0},
+                        },
+                        "prompt_injection_attempt": _noul(injection),
+                    },
+                    tokens=60,
+                    output_tokens=4,
+                    cached_tokens=15,
+                    cost=0.0000025,
+                    model="typesafe/jev-1.13-resp",
+                )
+            s1_risk_requests.append(body)
             if status != 200:
                 return _s1_503(request)
             return _s1_response(
                 {
-                    "merge_readiness": {
-                        "type": "score",
-                        "score": score,
-                        "probabilities": {"0": 0.0, "1": 0.0, "2": 0.5, "3": 0.5, "4": 0.0},
+                    "change_risk": {
+                        "type": "choice",
+                        "choice": risk_choice,
+                        "probabilities": {"low": 0.05, "medium": 0.15, "high": 0.75, "critical": 0.05},
                     },
                     "prompt_injection_attempt": _noul(injection),
                 },
-                tokens=60,
-                cost=0.0000025,
-                model="typesafe/jev-1.13-resp",
+                tokens=90,
+                model="custom/unpriced-s1-resp",
             )
         return handle
 
@@ -1950,22 +2006,31 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
             },
         ]
 
-    # 6a. Standalone System 1 score: 2.5 rounds half-up to 3, packet ordered most severe first, no other S1 calls.
-    _patch_s1(monkeypatch, _conf_handler(score=2.5, injection=0.02))
+    # 6a. Standalone System 1 scores: 2.5 rounds half-up to 3, risk classifies high, usage sealed for both
+    #     (including null cached_tokens/cost_usd when omitted), no reviewer-model scorer calls.
+    _patch_s1(monkeypatch, _scorer_handler(score=2.5, risk_choice="high", injection=0.02))
     dispatches_s1, exec_s1 = _scripted_review_agent(propose_claims_fn=_two_severity_claims)
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_s1, console=agent.console))
-    res_s1 = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    res_s1 = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg, risk=True))
     val_s1 = res_s1.to_dict()
     validate_committed_result(val_s1)
-    assert res_s1.complete and len(s1_conf_requests) == 1
-    assert not any(d["kind"] == "confidence" for d in dispatches_s1)
+    assert res_s1.complete and len(s1_conf_requests) == 1 and len(s1_risk_requests) == 1
+    assert set(s1_risk_requests[0]["questions"]) == set(REVIEW_RISK_QUESTIONS)
+    assert not any(d["kind"] in {"confidence", "risk"} for d in dispatches_s1)
     assert s1_conf_requests[0]["state"]["change"] == {"changed_files": 3, "planned_targets": 3}
     assert [f["severity"] for f in s1_conf_requests[0]["state"]["findings"]] == ["high", "low"]
     assert s1_conf_requests[0]["state"]["omitted_findings"] == 0
+    risk_state = s1_risk_requests[0]["state"]
+    assert set(risk_state) == {"change", "files"}
+    assert risk_state["change"] == {
+        "changed_files": 3, "added_lines": 6, "removed_lines": 6, "binary_files": 0, "omitted_files": 0,
+    }
+    assert [entry["path"] for entry in risk_state["files"]] == ["README.md", "auth/tokens.py", "pkg/service.py"]
+    assert "+VALUE = 0" in risk_state["files"][-1]["diff_excerpt"]
     assert val_s1["confidence"] == {
         "score": 3,
         "rationale": "Implementation issues: 2 findings to resolve (1 high, 1 low).",
-        "scorer": {"id": "system1", "version": 1, "model": DEFAULT_SYSTEM1_MODEL},
+        "scorer": {"id": "system1", "version": 1, "model": "custom/unpriced-s1"},
         "unscored": None,
     }
     assert val_s1["settings"]["system1_confidence"] == {
@@ -1973,39 +2038,69 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         "score": 2.5,
         "probabilities": {"0": 0.0, "1": 0.0, "2": 0.5, "3": 0.5, "4": 0.0},
         "injection_probability": 0.02,
+        "usage": {"prompt_tokens": 60, "completion_tokens": 4, "cached_tokens": 15, "cost_usd": 0.0000025},
+    }
+    assert val_s1["risk"] == {
+        "level": "high",
+        "rationale": "High risk: complex or wide-blast-radius change to core workflows (3 files, +6/-6 lines).",
+        "scorer": {"id": "system1", "version": 1, "model": "custom/unpriced-s1"},
+        "unrated": None,
+    }
+    assert val_s1["settings"]["system1_risk"] == {
+        "model": "custom/unpriced-s1-resp",
+        "choice": "high",
+        "probabilities": {"low": 0.05, "medium": 0.15, "high": 0.75, "critical": 0.05},
+        "injection_probability": 0.02,
+        "usage": {"prompt_tokens": 90, "completion_tokens": 0, "cached_tokens": None, "cost_usd": None},
     }
     s1_traj = read_trajectory(repo / ".daydream" / "runs" / val_s1["run_id"] / RUN_DOCUMENT_NAME)
-    assert s1_traj["final_metrics"]["total_prompt_tokens"] == 60
-    assert any((ev.get("metadata") or {}).get("stage") == "system1-confidence"
-               for ev in s1_traj["extra"].get("phase_events", []))
+    assert s1_traj["final_metrics"]["total_prompt_tokens"] == 150
+    stages = {(ev.get("metadata") or {}).get("stage") for ev in s1_traj["extra"].get("phase_events", [])}
+    assert {"system1-confidence", "system1-risk"} <= stages
 
-    # 6b. Injection guard trips -> falls back to reviewer model on non-hosted review, records actual scorer.
-    _patch_s1(monkeypatch, _conf_handler(score=4.0, injection=0.95))
+    # 6b. Injection guard trips -> falls back to reviewer model on non-hosted review, records actual scorer;
+    #     risk judge prompt carries neither finding text nor author prose.
+    _patch_s1(monkeypatch, _scorer_handler(score=4.0, risk_choice="low", injection=0.95))
     dispatches_fb, exec_fb = _scripted_review_agent(
-        propose_claims_fn=_two_severity_claims, confidence_result=({"score": 1}, None, None),
+        propose_claims_fn=_two_severity_claims,
+        confidence_result=({"score": 1}, None, None),
+        risk_result=({"level": "critical"}, None, None),
     )
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_fb, console=agent.console))
-    res_fb = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    res_fb = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg, risk=True))
     val_fb = res_fb.to_dict()
     validate_committed_result(val_fb)
     assert res_fb.complete
     assert next(d for d in dispatches_fb if d["kind"] == "confidence")["read_only"] is True
-    assert "system1_confidence" not in val_fb["settings"]
+    risk_fb = next(d for d in dispatches_fb if d["kind"] == "risk")
+    assert risk_fb["read_only"] is True
+    assert all(text not in risk_fb["prompt"] for text in ("Auth bypass", "Minor nit", secret_author_prose))
+    assert "system1_confidence" not in val_fb["settings"] and "system1_risk" not in val_fb["settings"]
     assert val_fb["confidence"] == {
         "score": 1,
         "rationale": "Critical problems: 2 findings to resolve (1 high, 1 low).",
         "scorer": {"id": "model", "version": 1, "model": "pi-full"},
         "unscored": None,
     }
+    assert val_fb["risk"] == {
+        "level": "critical",
+        "rationale": (
+            "Critical risk: change to security, auth, billing, or irreversible data boundaries (3 files, +6/-6 lines)."
+        ),
+        "scorer": {"id": "model", "version": 1, "model": "pi-full"},
+        "unrated": None,
+    }
 
-    # 6c. Failed judge (503 + reviewer-model exception) leaves coverage complete, appends nothing to execution,
-    #     and seals scorer_failed.
-    _patch_s1(monkeypatch, _conf_handler(status=503))
+    # 6c. Failed judge (503 + reviewer-model exception, including UnsupportedHostedPolicy) leaves coverage
+    #     complete, appends nothing to execution, and seals scorer_failed.
+    _patch_s1(monkeypatch, _scorer_handler(status=503))
     _, exec_fail = _scripted_review_agent(
-        propose_claims_fn=_two_severity_claims, confidence_exc=RuntimeError("judge crashed"),
+        propose_claims_fn=_two_severity_claims,
+        confidence_exc=RuntimeError("judge crashed"),
+        risk_exc=UnsupportedHostedPolicy("risk judge refused"),
     )
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_fail, console=agent.console))
-    res_fail = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    res_fail = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg, risk=True))
     val_fail = res_fail.to_dict()
     validate_committed_result(val_fail)
     assert res_fail.complete and val_fail["terminal_result"]["analysis_state"] == "complete"
@@ -2013,6 +2108,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     assert val_fail["confidence"] == {
         "score": None, "rationale": None, "scorer": None, "unscored": "scorer_failed",
     }
+    assert val_fail["risk"] == unrated_risk("scorer_failed")
 
 
 async def test_committed_review_system1_decomposed_modes_and_cross_focus(

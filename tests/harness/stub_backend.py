@@ -215,6 +215,11 @@ class StubBackend:
             yield ResultEvent(structured_output={"score": 3}, continuation=None)
             return
 
+        if "review risk diff packet" in pl:
+            yield TextEvent(text="")
+            yield ResultEvent(structured_output={"level": "low"}, continuation=None)
+            return
+
         # Return the queued diagram spec and optional repair continuation.
         dispatch = self._diagram_dispatch(pl)
         if dispatch is not None:

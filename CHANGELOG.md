@@ -10,15 +10,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking (0.y.z):** the sealed `committed-review.json` result now uses schema versions 26–29
-  (committed 26, immutable 27, local 28, worktree 29; up from 22–25) and carries a required
-  top-level `change_summary` object — opt-in via `CommittedReviewRequest.change_summary`, CLI
-  `--summary` / `--no-summary` (`--summary` cannot be combined with `--diagram-only`), or
-  `[tool.daydream] change_summary` — with host-computed per-file changed-line counts, top-25
-  descending-churn ranking, validated plain-text overview/bullets/descriptions generated under
-  the narrower `HOSTED_PI_SUBMISSION_TOOLS` grant on hosted Pi and rendered as escaped HTML in
-  local reports, or a typed `unavailable` reason (`not_requested`, `no_changes`,
-  `incomplete_review`, `generation_failed`). Earlier versions 22–25 are refused; consumers pinned
-  to 22–25 must update ([#2049](https://github.com/existential-birds/daydream/issues/2049)).
+  (committed 26, immutable 27, local 28, worktree 29; up from 22–25) and carries two required
+  top-level opt-in objects:
+  - `change_summary` — opt-in via `CommittedReviewRequest.change_summary`, CLI `--summary` /
+    `--no-summary` (`--summary` cannot be combined with `--diagram-only`), or
+    `[tool.daydream] change_summary` — with host-computed per-file changed-line counts, top-25
+    descending-churn ranking, validated plain-text overview/bullets/descriptions generated under
+    the narrower `HOSTED_PI_SUBMISSION_TOOLS` grant on hosted Pi and rendered as escaped HTML in
+    local reports, or a typed `unavailable` reason (`not_requested`, `no_changes`,
+    `incomplete_review`, `generation_failed`) ([#2049](https://github.com/existential-birds/daydream/issues/2049)).
+  - `risk` — opt-in via `CommittedReviewRequest.risk`, CLI `--risk` / `--no-risk` (`--risk` cannot
+    be combined with `--diagram-only`), or `[tool.daydream] risk` — with a model-judged inherent
+    risk level (`low`, `medium`, `high`, or `critical`), host-composed rationale, scorer identity
+    (`system1` via standalone `DAYDREAM_SYSTEM1_SCORE_RISK`, or the challenge reviewer model on
+    non-hosted reviews), local console/report display beside confidence when requested, or a typed
+    `unrated` reason (`not_requested`, `incomplete_coverage`, `nothing_reviewed`,
+    `scorer_unavailable`, `scorer_failed`) ([#2050](https://github.com/existential-birds/daydream/issues/2050)).
+
+  Earlier versions 22–25 are refused; consumers pinned to 22–25 must update.
+- Sealed `settings.system1_confidence` and `settings.system1_risk` now record `usage`
+  (`prompt_tokens`, `completion_tokens`, `cached_tokens` or `null` when absent, and `cost_usd`
+  matching the amount charged to the usage ledger — the response's cost or the host's price-table
+  estimate, `null` only for an unpriced model) from the OpenRouter Decisions response while
+  continuing to charge the run usage ledger
+  ([#2053](https://github.com/existential-birds/daydream/issues/2053)).
 
 ## [0.44.0] - 2026-12-07
 

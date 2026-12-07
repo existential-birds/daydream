@@ -385,6 +385,15 @@ class DecisionUsage:
     cached_tokens: int | None = None
     cost_usd: float | None = None
 
+    def to_usage_dict(self) -> dict[str, Any]:
+        """Canonical usage fields shared by the recorder ledger and sealed System 1 settings."""
+        return {
+            "prompt_tokens": self.input_tokens,
+            "completion_tokens": self.output_tokens,
+            "cached_tokens": self.cached_tokens,
+            "cost_usd": self.cost_usd,
+        }
+
 
 @dataclass(frozen=True)
 class DecisionResponse:
@@ -665,13 +674,7 @@ def charge_usage_to_recorder(
     recorder = get_current_recorder()
     if recorder is None:
         return False
-    recorder.usage.charge(
-        phase=phase.value,
-        prompt_tokens=usage.input_tokens,
-        completion_tokens=usage.output_tokens,
-        cached_tokens=usage.cached_tokens,
-        cost_usd=usage.cost_usd,
-    )
+    recorder.usage.charge(phase=phase.value, **usage.to_usage_dict())
     return True
 
 
