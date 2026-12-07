@@ -215,7 +215,7 @@ CHANGE_SUMMARY_OVERVIEW_MAX_CHARS = 600
 CHANGE_SUMMARY_MAX_BULLETS = 8
 CHANGE_SUMMARY_BULLET_MAX_CHARS = 240
 CHANGE_SUMMARY_FILE_DESC_MAX_CHARS = 200
-_SUMMARY_MARKUP_RE = re.compile(r"-->|```|~~~|!\[|\][(:]|<[A-Za-z/!?]")
+_SUMMARY_MARKUP_RE = re.compile(r"--!?>|```|~~~|!\[|\][(:]|<[A-Za-z/!?]")
 REVIEW_CONFIDENCE_CRITERIA: tuple[str, ...] = (
     "Critical problems: the change is broken or unsafe on a main path "
     "(data loss, a security hole, or a crash) and needs rework before merge.",
