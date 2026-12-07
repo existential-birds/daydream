@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Bounded operator custom instructions on `CommittedReviewRequest.operator_instructions`
+  (`daydream/operator_instructions.py`, up to 4,000 Unicode code points; no CLI flag or
+  config-file key). Validated before tracing, source preparation, or dispatch and composed as a
+  single JSON-encoded line into the system instructions of review work (`discovery`, `follow_up`,
+  `cross_assignment`, `challenge`) only — never judges, System 1 calls, or user turns. Sealed
+  `settings.operator_instructions` records only `{"characters", "sha256"}` (no schema version
+  change), and `agent.run_agent(..., recorded_system_prompt=...)` replaces the guidance line in
+  `RequestEvent.system_prompt` with a size-and-digest marker before local evidence and spans
+  record it ([#2045](https://github.com/existential-birds/daydream/issues/2045)).
+
 ### Changed
 
 - **Breaking (0.y.z):** the sealed `committed-review.json` result now uses schema versions 26–29

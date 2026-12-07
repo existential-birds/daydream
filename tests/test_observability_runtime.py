@@ -171,6 +171,7 @@ async def test_startup_failure_and_retry_keep_dispatch_facts_failed_billing_and_
     async with trace_run(ObservabilityConfig(destinations=("memory",)), registry, flow="review"):
         result = await run_agent(backend, tmp_path, "original", phase=DaydreamPhase.REVIEW,
             output_schema={"type": "object", "required": ["ok"]},
+            recorded_system_prompt=lambda text: text.replace("effective", "recorded"),
         )
     assert result[0] == {"ok": True}
     attempts = [
@@ -189,7 +190,8 @@ async def test_startup_failure_and_retry_keep_dispatch_facts_failed_billing_and_
         "gen_ai.usage.input_tokens": 30, "gen_ai.usage.output_tokens": 6, "gen_ai.usage.cache_read.input_tokens": 4,
         "gen_ai.usage.cost": 0.3, "gen_ai.usage.total_tokens": 36,
     }
-    assert "effective system" in str(second["gen_ai.input.messages"])
+    assert "recorded system" in str(second["gen_ai.input.messages"])
+    assert "effective system" not in str(second)
     assert "failed content" not in str(second)
     agent = next(
         span for span in exporter.get_finished_spans() if (span.attributes or {}).get("daydream.span.kind") == "agent"

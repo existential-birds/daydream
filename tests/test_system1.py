@@ -254,7 +254,12 @@ def _scripted_review_agent(
 
     async def execute(backend: Any, _cwd: Path, prompt: str, **kwargs: Any) -> tuple[Any, None, str | None]:
         if kwargs.get("host_tools") is None and "review confidence findings packet" in prompt.lower():
-            dispatches.append({"kind": "confidence", "read_only": kwargs.get("read_only")})
+            dispatches.append({
+                "kind": "confidence",
+                "read_only": kwargs.get("read_only"),
+                "prompt": prompt,
+                "system": kwargs.get("review_system_instructions"),
+            })
             if confidence_exc is not None:
                 raise confidence_exc
             out: tuple[Any, None, str | None] = confidence_result
@@ -265,6 +270,7 @@ def _scripted_review_agent(
                 "read_only": kwargs.get("read_only"),
                 "backend_model": getattr(backend, "model", None),
                 "prompt": prompt,
+                "system": kwargs.get("review_system_instructions"),
             })
             if risk_exc is not None:
                 raise risk_exc
@@ -1686,8 +1692,13 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     }
 
     # 2. System 1 enabled: prefetch + pre-challenge triage (fast-reject + 2-tier fast/full + dupe cluster + severity).
+    s1_on_requests: list[dict[str, Any]] = []
+    operator_sentinel = "OPERATOR-SENTINEL-S1-7f3a"
+    operator_guidance = f"Focus on auth token checks ({operator_sentinel})."
+
     def single_s1_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
+        s1_on_requests.append(body)
         qkeys, state = set(body["questions"]), body["state"]
         if qkeys == set(TARGET_TRIAGE_QUESTIONS):
             is_doc = state["path"] == "README.md"
@@ -1776,10 +1787,18 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
 
     dispatches_on, exec_on = _scripted_review_agent(propose_claims_fn=_make_claims, challenge_fn=_challenge_handler)
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_on, console=agent.console))
-    res_on = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    res_on = await run_committed_review(CommittedReviewRequest(
+        repo, base_sha, config=cfg, operator_instructions=operator_guidance,
+    ))
     val_on = res_on.to_dict()
     validate_committed_result(val_on)
     assert res_on.complete and res_on.summary is not None
+    assert s1_on_requests and operator_sentinel not in json.dumps(s1_on_requests)
+    assert all(
+        (d["system"] is None if d["kind"] == "confidence" else operator_sentinel in d["system"])
+        and operator_sentinel not in d["prompt"]
+        for d in dispatches_on
+    )
     assert not any(d["kind"] == "risk" for d in dispatches_on)
     assert val_on["risk"] == unrated_risk("not_requested")
     assert val_on["planned_work_id"] == val_off["planned_work_id"] and val_on["assignments"] == val_off["assignments"]
@@ -2011,10 +2030,14 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     _patch_s1(monkeypatch, _scorer_handler(score=2.5, risk_choice="high", injection=0.02))
     dispatches_s1, exec_s1 = _scripted_review_agent(propose_claims_fn=_two_severity_claims)
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_s1, console=agent.console))
-    res_s1 = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg, risk=True))
+    res_s1 = await run_committed_review(CommittedReviewRequest(
+        repo, base_sha, config=cfg, risk=True, operator_instructions=operator_guidance,
+    ))
     val_s1 = res_s1.to_dict()
     validate_committed_result(val_s1)
     assert res_s1.complete and len(s1_conf_requests) == 1 and len(s1_risk_requests) == 1
+    assert operator_sentinel not in json.dumps(s1_conf_requests)
+    assert operator_sentinel not in json.dumps(s1_risk_requests)
     assert set(s1_risk_requests[0]["questions"]) == set(REVIEW_RISK_QUESTIONS)
     assert not any(d["kind"] in {"confidence", "risk"} for d in dispatches_s1)
     assert s1_conf_requests[0]["state"]["change"] == {"changed_files": 3, "planned_targets": 3}
@@ -2067,14 +2090,19 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         risk_result=({"level": "critical"}, None, None),
     )
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_fb, console=agent.console))
-    res_fb = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg, risk=True))
+    res_fb = await run_committed_review(CommittedReviewRequest(
+        repo, base_sha, config=cfg, risk=True, operator_instructions=operator_guidance,
+    ))
     val_fb = res_fb.to_dict()
     validate_committed_result(val_fb)
     assert res_fb.complete
-    assert next(d for d in dispatches_fb if d["kind"] == "confidence")["read_only"] is True
+    conf_fb = next(d for d in dispatches_fb if d["kind"] == "confidence")
+    assert conf_fb["read_only"] is True and conf_fb["system"] is None and operator_sentinel not in conf_fb["prompt"]
     risk_fb = next(d for d in dispatches_fb if d["kind"] == "risk")
-    assert risk_fb["read_only"] is True
-    assert all(text not in risk_fb["prompt"] for text in ("Auth bypass", "Minor nit", secret_author_prose))
+    assert risk_fb["read_only"] is True and risk_fb["system"] is None
+    assert all(
+        text not in risk_fb["prompt"] for text in ("Auth bypass", "Minor nit", secret_author_prose, operator_sentinel)
+    )
     assert "system1_confidence" not in val_fb["settings"] and "system1_risk" not in val_fb["settings"]
     assert val_fb["confidence"] == {
         "score": 1,
