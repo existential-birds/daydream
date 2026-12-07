@@ -10,7 +10,7 @@
     "daydream/backends/__init__.py": 1130,
     "daydream/backends/antigravity.py": 631,
     "daydream/backends/claude.py": 1385,
-    "daydream/backends/codex.py": 1390,
+    "daydream/backends/codex.py": 1388,
     "daydream/backends/osprey.py": 826,
     "daydream/backends/pi.py": 1995,
     "daydream/bot_setup.py": 668,

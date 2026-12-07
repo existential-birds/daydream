@@ -174,9 +174,7 @@ def _resolve_real_git_dir() -> str | None:
         if _REAL_GIT_RESOLVED:
             return _REAL_GIT_DIR
         _REAL_GIT_RESOLVED = True
-        if sys.platform != "darwin":
-            return None
-        _REAL_GIT_DIR = _probe_real_git_dir(None)
+        _REAL_GIT_DIR = _probe_real_git_dir(None) if sys.platform == "darwin" else None
         return _REAL_GIT_DIR
 
 
