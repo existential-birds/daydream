@@ -25,7 +25,8 @@ class ObservabilityError(ValueError):
 
 def validate_destination_name(name: str) -> None:
     """Reject ambiguous names without reflecting potentially secret input."""
-    if not isinstance(name, str) or not _DESTINATION_NAME.fullmatch(name):
+    raw_name: object = name
+    if not isinstance(raw_name, str) or not _DESTINATION_NAME.fullmatch(raw_name):
         raise ObservabilityError(
             "Trace destination names must start with a lowercase letter and contain only "
             "lowercase letters, digits, dots, underscores or hyphens (maximum 64 characters)"

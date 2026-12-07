@@ -143,7 +143,8 @@ def evaluate_remote_ci(
         not _is_finite_number(elapsed) or elapsed < 0
     ):
         raise ValueError("elapsed time must be nonnegative")
-    if not isinstance(stable_polls, int) or isinstance(stable_polls, bool) or stable_polls < 1:
+    stable_polls_value: object = stable_polls
+    if not isinstance(stable_polls_value, int) or isinstance(stable_polls_value, bool) or stable_polls_value < 1:
         raise ValueError("stable poll count must be positive")
     binding = snapshot.binding
     if binding.state != "open" or not _fixed_identity_matches(snapshot.target, binding):

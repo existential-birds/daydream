@@ -158,9 +158,11 @@ class TrajectoryDocumentReference(_TrajectoryDocument):
 
     def validate(self, session_id: str) -> None:
         """Check reference metadata without filesystem I/O."""
+        path: object = self.path
+        private_path: object = self.private_path
         if (
             type(self.trajectory_id) is not str or not self.trajectory_id
-            or not isinstance(self.path, Path) or not isinstance(self.private_path, Path)
+            or not isinstance(path, Path) or not isinstance(private_path, Path)
             or type(self.size) is not int or self.size < 0
             or type(self.sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", self.sha256)
         ):

@@ -1004,6 +1004,9 @@ class CodexBackend:
                     }
                     lifecycle.native_event(kinds.get(event_type, "unknown"))
 
+                item: Any = {}
+                item_type: Any = ""
+                item_id: Any = ""
                 if event_type in ("item.started", "item.updated", "item.completed"):
                     item = event.get("item", {})
                     if not isinstance(item, dict):

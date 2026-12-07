@@ -210,11 +210,17 @@ class System1Config:
     improve_reject_threshold: float = DEFAULT_SYSTEM1_IMPROVE_REJECT_THRESHOLD
 
     def __post_init__(self) -> None:
-        if not isinstance(self.model, str) or not self.model.strip():
+        model: object = self.model
+        if not isinstance(model, str) or not model.strip():
             raise ValueError("system1 model must be a non-empty string")
-        if not isinstance(self.endpoint, str) or not self.endpoint.strip():
+        endpoint: object = self.endpoint
+        if not isinstance(endpoint, str) or not endpoint.strip():
             raise ValueError("system1 endpoint must be a non-empty string")
-        for label, value in (("timeout_s", self.timeout_s), ("batch_timeout_s", self.batch_timeout_s)):
+        timeouts: tuple[tuple[str, object], ...] = (
+            ("timeout_s", self.timeout_s),
+            ("batch_timeout_s", self.batch_timeout_s),
+        )
+        for label, value in timeouts:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"system1 {label} must be a finite positive number")
         for label, value in (
@@ -318,7 +324,8 @@ class ChoiceQuestion:
     instructions: Any = None
 
     def __post_init__(self) -> None:
-        if not self.criteria or any(not isinstance(key, str) or not key for key in self.criteria):
+        keys: tuple[object, ...] = tuple(self.criteria)
+        if not keys or any(not isinstance(key, str) or not key for key in keys):
             raise ValueError("ChoiceQuestion requires at least one non-empty string criterion key")
 
     def to_payload(self) -> dict[str, Any]:

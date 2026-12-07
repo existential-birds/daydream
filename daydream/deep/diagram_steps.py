@@ -426,7 +426,7 @@ async def _run_diagram_kind(
                 ctx.work.repo,
                 {
                     label: path
-                    for label, path in (selection.selected_paths().items() if selection is not None else ())
+                    for label, path in selection.selected_paths().items()
                     if path.is_file()
                 },
                 read_only=True,

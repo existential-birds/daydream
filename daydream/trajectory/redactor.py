@@ -98,7 +98,7 @@ def _redact_arguments_tracked(arguments: dict[str, Any]) -> tuple[dict[str, Any]
         try:
             redacted_val = (
                 _redact_sensitive_text(val) if _is_native_credential_field(key, arguments)
-                else redact_value(val, _is_sensitive_key(key) if isinstance(key, str) else False)
+                else redact_value(val, _is_sensitive_key(key))
             )
         except Exception:  # noqa: BLE001 - REDA-05 redact-or-omit
             out[key] = _FAILED
@@ -254,7 +254,7 @@ def redact_request_context(
         redacted_prompt: str | None = None
         if system_prompt is not None:
             try:
-                candidate_prompt = redact_structured_text(system_prompt)
+                candidate_prompt: object = redact_structured_text(system_prompt)
                 if not isinstance(candidate_prompt, str) or _introduced_failed(system_prompt, candidate_prompt):
                     redacted_prompt = _FAILED
                     redaction_failed = True

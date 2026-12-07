@@ -809,7 +809,8 @@ class ToolCallChoicePart:
     kind: Literal["tool_call"] = "tool_call"
 
     def __post_init__(self) -> None:
-        if not isinstance(self.call_id, str) or not self.call_id:
+        call_id: object = self.call_id
+        if not isinstance(call_id, str) or not call_id:
             raise ValueError("tool_call choice part requires a non-empty call_id")
         name_admitted, diagnostic = _admit_runtime_tool_name(self.name)
         if name_admitted is None or diagnostic is not None:

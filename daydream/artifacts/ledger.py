@@ -81,7 +81,7 @@ def _load_destination_records(transaction: Path, *, include_published: bool) -> 
     )
     result: list[_DestinationRecord] = []
     for expected_index, raw in enumerate(raw_destinations):
-        if not isinstance(raw, dict) or set(raw) != _DESTINATION_KEYS:
+        if set(raw) != _DESTINATION_KEYS:
             raise ArtifactVisibilityError("artifact destination registry is malformed")
         index = raw["index"]
         record_id = raw["record_id"]

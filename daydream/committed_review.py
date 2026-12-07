@@ -1615,8 +1615,10 @@ async def plan_review(
 async def run_committed_review(request: CommittedReviewRequest) -> CommittedReviewResult:
     """Review selected local/committed source or a validated trusted immutable envelope in its own traced run."""
     started = clock.monotonic()
-    if type(request.local) is not bool or request.local and (
-            request.immutable_input is not None or request.hosted_policy is not None):
+    local_flag: object = request.local
+    if type(local_flag) is not bool or (
+        local_flag and (request.immutable_input is not None or request.hosted_policy is not None)
+    ):
         raise ValueError('local captured review requires ordinary local source, without hosted/immutable authority')
     if type(request.change_summary) is not bool:
         raise ValueError("committed review change_summary must be a boolean")
@@ -1691,6 +1693,7 @@ async def _run_committed_review(
             review_profile=ResolvedProfile(deepcopy(hosted.profile.profile), "operator"),
             archive=False, run_eval=False, non_interactive=True,
         )
+    provenance: dict[str, Any] | None = None
     if request.immutable_input is not None:
         provenance = request.immutable_input.to_dict()["provenance"]
         config.pr_repo, config.pr_number = provenance["repository"], provenance["pr_number"]
@@ -1713,7 +1716,7 @@ async def _run_committed_review(
             "model": hosted.model, "tools": sorted(HOSTED_PI_TOOLS),
             "trusted_prepared_source": True,
         }
-    historical = (None if request.immutable_input is None
+    historical = (None if provenance is None
                   else {key: provenance[key] for key in ("title", "body", "context")})
     for kind, phase in REVIEW_PHASES:
         name = resolved_backend_name(config, phase)
@@ -1743,6 +1746,7 @@ async def _run_committed_review(
     context = RunContext(InteractionPolicy(interactive=False, quiet=config.quiet))
     async with AsyncExitStack() as lifetime:
         run_id = str(uuid.uuid4())
+        local: dict[str, Any] | None = None
         if prepared_source is None:
             original = await lifetime.enter_async_context(open_workspace(
                 source, branch=None, base=request.base, force_ephemeral=False, skip_tests=True, private_owner=owner,
@@ -1832,7 +1836,7 @@ async def _run_committed_review(
             original.head_sha, original.base_sha, hashlib.sha256(diff.encode()).hexdigest(),
             source_id=None if work.captured_source is None else work.captured_source.source_id,
         ).to_dict()
-        if request.immutable_input is not None and revision != {
+        if local is not None and revision != {
             "head_sha": local["head_sha"], "merge_base_sha": local["comparison_base_sha"],
             "diff_key": local["review_diff_key"],
         }:

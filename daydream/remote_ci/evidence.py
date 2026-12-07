@@ -109,8 +109,9 @@ class RequiredPolicy:
     strict: bool
 
     def __post_init__(self) -> None:
-        if not isinstance(self.contexts, tuple) or not all(
-            isinstance(item, RequiredContext) for item in self.contexts
+        contexts: object = self.contexts
+        if not isinstance(contexts, tuple) or not all(
+            isinstance(item, RequiredContext) for item in contexts
         ):
             raise ValueError("required policy contexts must be normalized")
         if not isinstance(self.strict, bool):
@@ -147,7 +148,8 @@ class RemoteCITarget:
     pushed_sha: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.target_dir, Path) or not self.target_dir.is_absolute():
+        target_dir: object = self.target_dir
+        if not isinstance(target_dir, Path) or not target_dir.is_absolute():
             raise ValueError("remote CI target directory must be an absolute Path")
         _normalize_remote_identity(self)
         if not _is_positive_int(self.pr_number):

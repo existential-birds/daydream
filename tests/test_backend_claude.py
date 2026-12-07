@@ -131,6 +131,7 @@ async def test_injected_claude_uses_run_local_environment_for_one_cli_process(
     # No explicit path: connect resolves the CLI lazily, and a bundled CLI wins over PATH discovery.
     monkeypatch.setattr(_RunLocalSubprocessCLITransport, "_find_bundled_cli", lambda _self: str(cli))
     skip_flag = "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK"
+    transport: _RunLocalSubprocessCLITransport | None = None
     for skip_check in (False, True):
         # Opposite settings expose any fallback to the SDK's ambient environment.
         monkeypatch.setenv(skip_flag, "" if skip_check else "1")
@@ -161,6 +162,7 @@ async def test_injected_claude_uses_run_local_environment_for_one_cli_process(
         assert len(messages) == 3
 
     # A resolved CLI that disappeared must surface as a startup failure.
+    assert transport is not None
     monkeypatch.setattr(transport, "_cli_path", str(tmp_path / "missing-claude"))
     with pytest.raises(CLINotFoundError, match="missing-claude"):
         await transport.connect()

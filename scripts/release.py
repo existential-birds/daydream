@@ -48,6 +48,7 @@ def main() -> None:
         tagged = git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
     except subprocess.CalledProcessError:
         tagged = None
+    notes = ""
     if tagged is None:
         declared = _INIT_VERSION.search(Path("daydream/__init__.py").read_text())
         if declared is None or declared[1] != version:

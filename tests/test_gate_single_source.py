@@ -201,8 +201,19 @@ def test_merge_queue_workflow_keeps_complete_gate_on_github_hosted_runners() -> 
     assert all(not step.get("continue-on-error", False)
                for job in jobs.values() for step in job["steps"])
     static = {step["name"]: step for step in job_steps(workflow, "static-checks")}
-    for name in ("Set up uv", "Verify uv.lock is in sync", "Install dependencies", "Lint with ruff"):
+    for name in (
+        "Set up uv",
+        "Verify uv.lock is in sync",
+        "Install dependencies",
+        "Lint with ruff",
+        "Check cognitive complexity",
+        "Check architecture ratchets",
+        "Check import boundaries",
+    ):
         assert static[name]["if"] == "needs.plan.outputs.mode != 'reuse'"
+    assert static["Check cognitive complexity"]["run"] == "make complexity"
+    assert static["Check architecture ratchets"]["run"] == "make arch-lint"
+    assert static["Check import boundaries"]["run"] == "make import-lint"
     for name in ("Run vulture", "Type check with mypy", "Run script unit tests"):
         assert static[name]["if"] == "needs.plan.outputs.full == 'true'"
     assert static["Run script unit tests"]["run"] == "make test-scripts"

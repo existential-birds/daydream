@@ -1783,12 +1783,14 @@ class PiBackend:
                         yield metrics
                     # Use native stopReason/model/provider when exposed. Pi has no message
                     # id; keep it empty and retain host-observed timing.
+                    pi_error: tuple[str, str, bool] | None = None
                     if stop_reason == "error":
                         supplied_error = msg.get("errorMessage")
                         native_error = supplied_error if isinstance(supplied_error, str) and supplied_error else None
                         error_msg = native_error or "Unknown Pi error"
                         category = _pi_error_category(error_msg)
                         retryable = _pi_retryable_for(category=category, message=error_msg)
+                        pi_error = (error_msg, category, retryable)
                         # Redact whole fields before clipping, so a bound cannot turn a
                         # complete credential/PEM block into an unrecognizable fragment.
                         diagnostic_message, message_truncated = (
@@ -1826,14 +1828,15 @@ class PiBackend:
                         model_source="native",
                         provider_source="native" if last_provider is not None else None,
                     )
-                    if stop_reason == "error" and not (host_tools is not None and host_tools.fatal_error is not None):
+                    if pi_error is not None and not (host_tools is not None and host_tools.fatal_error is not None):
+                        err_msg, err_category, err_retryable = pi_error
                         for terminal in terminal_events():
                             yield terminal
                         headers = last_response["headers"] if last_response is not None else {}
                         raise PiError(
-                            error_msg,
-                            retryable=retryable,
-                            category=category,
+                            err_msg,
+                            retryable=err_retryable,
+                            category=err_category,
                             # Without the header, the retry ladder reads a hint from the message.
                             retry_after=decode_retry_seconds(headers.get("retry-after")),
                             status=last_response["status"] if last_response is not None else None,

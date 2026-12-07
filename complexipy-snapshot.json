@@ -1,0 +1,2232 @@
+[
+  {
+    "path": "daydream/agent.py",
+    "file_name": "agent.py",
+    "functions": [
+      {
+        "name": "run_agent",
+        "complexity": 33
+      },
+      {
+        "name": "_run_agent",
+        "complexity": 252
+      }
+    ]
+  },
+  {
+    "path": "daydream/agent_output.py",
+    "file_name": "agent_output.py",
+    "functions": [
+      {
+        "name": "resolve_output",
+        "complexity": 51
+      }
+    ]
+  },
+  {
+    "path": "daydream/archive/finalize.py",
+    "file_name": "finalize.py",
+    "functions": [
+      {
+        "name": "_validate_evaluation",
+        "complexity": 24
+      },
+      {
+        "name": "finalize_archive_run",
+        "complexity": 79
+      }
+    ]
+  },
+  {
+    "path": "daydream/archive/manifest.py",
+    "file_name": "manifest.py",
+    "functions": [
+      {
+        "name": "build_manifest_from_snapshot",
+        "complexity": 31
+      }
+    ]
+  },
+  {
+    "path": "daydream/archive/pipeline.py",
+    "file_name": "pipeline.py",
+    "functions": [
+      {
+        "name": "_terminal_remote_shape",
+        "complexity": 16
+      },
+      {
+        "name": "derive_pipeline_status",
+        "complexity": 19
+      },
+      {
+        "name": "_merge_state",
+        "complexity": 32
+      }
+    ]
+  },
+  {
+    "path": "daydream/archive/scan.py",
+    "file_name": "scan.py",
+    "functions": [
+      {
+        "name": "_json_string_leaves",
+        "complexity": 22
+      }
+    ]
+  },
+  {
+    "path": "daydream/artifact_visibility.py",
+    "file_name": "artifact_visibility.py",
+    "functions": [
+      {
+        "name": "ArtifactSession::_private_public_trajectory_path",
+        "complexity": 16
+      },
+      {
+        "name": "_close_artifact_session",
+        "complexity": 16
+      },
+      {
+        "name": "ArtifactSession::_freeze_tree",
+        "complexity": 17
+      },
+      {
+        "name": "ArtifactSession::_capture_destination_record",
+        "complexity": 18
+      },
+      {
+        "name": "_open_layout",
+        "complexity": 26
+      },
+      {
+        "name": "ArtifactSession::freeze",
+        "complexity": 29
+      },
+      {
+        "name": "ArtifactSession::register_trajectory_output",
+        "complexity": 36
+      },
+      {
+        "name": "ArtifactSession::finalize_frozen",
+        "complexity": 43
+      },
+      {
+        "name": "ArtifactSession::_validate_destination",
+        "complexity": 45
+      }
+    ]
+  },
+  {
+    "path": "daydream/artifacts/external.py",
+    "file_name": "external.py",
+    "functions": [
+      {
+        "name": "_probe_external_parent",
+        "complexity": 22
+      },
+      {
+        "name": "_publish_live_external",
+        "complexity": 29
+      },
+      {
+        "name": "_reconcile_external_entries",
+        "complexity": 57
+      }
+    ]
+  },
+  {
+    "path": "daydream/artifacts/filesystem.py",
+    "file_name": "filesystem.py",
+    "functions": [
+      {
+        "name": "_walk",
+        "complexity": 16
+      },
+      {
+        "name": "_validate_projection_ancestry",
+        "complexity": 19
+      }
+    ]
+  },
+  {
+    "path": "daydream/artifacts/ledger.py",
+    "file_name": "ledger.py",
+    "functions": [
+      {
+        "name": "_load_destination_records",
+        "complexity": 34
+      }
+    ]
+  },
+  {
+    "path": "daydream/artifacts/ownership.py",
+    "file_name": "ownership.py",
+    "functions": [
+      {
+        "name": "validate_private_workspace_owner",
+        "complexity": 17
+      }
+    ]
+  },
+  {
+    "path": "daydream/artifacts/publication.py",
+    "file_name": "publication.py",
+    "functions": [
+      {
+        "name": "_roll_back_public",
+        "complexity": 18
+      },
+      {
+        "name": "_overlay_destination",
+        "complexity": 24
+      },
+      {
+        "name": "_restore_destination_records",
+        "complexity": 32
+      },
+      {
+        "name": "_validate_public_tree",
+        "complexity": 35
+      },
+      {
+        "name": "_merge_directory_from_tree",
+        "complexity": 43
+      }
+    ]
+  },
+  {
+    "path": "daydream/artifacts/transactions.py",
+    "file_name": "transactions.py",
+    "functions": [
+      {
+        "name": "_recover_cleanup",
+        "complexity": 18
+      },
+      {
+        "name": "_recover_transactions",
+        "complexity": 22
+      },
+      {
+        "name": "_recover_publication",
+        "complexity": 34
+      }
+    ]
+  },
+  {
+    "path": "daydream/artifacts/transfer.py",
+    "file_name": "transfer.py",
+    "functions": [
+      {
+        "name": "_remove_manifested",
+        "complexity": 18
+      }
+    ]
+  },
+  {
+    "path": "daydream/backends/__init__.py",
+    "file_name": "__init__.py",
+    "functions": [
+      {
+        "name": "_admit_json_value",
+        "complexity": 24
+      }
+    ]
+  },
+  {
+    "path": "daydream/backends/_subprocess.py",
+    "file_name": "_subprocess.py",
+    "functions": [
+      {
+        "name": "_close_process_io",
+        "complexity": 17
+      }
+    ]
+  },
+  {
+    "path": "daydream/backends/_transport.py",
+    "file_name": "_transport.py",
+    "functions": [
+      {
+        "name": "CliTransport::lines",
+        "complexity": 26
+      }
+    ]
+  },
+  {
+    "path": "daydream/backends/antigravity.py",
+    "file_name": "antigravity.py",
+    "functions": [
+      {
+        "name": "AntigravityBackend::_execute",
+        "complexity": 253
+      }
+    ]
+  },
+  {
+    "path": "daydream/backends/antigravity_guard.py",
+    "file_name": "antigravity_guard.py",
+    "functions": [
+      {
+        "name": "_decide",
+        "complexity": 33
+      }
+    ]
+  },
+  {
+    "path": "daydream/backends/claude.py",
+    "file_name": "claude.py",
+    "functions": [
+      {
+        "name": "_is_read_only_command",
+        "complexity": 16
+      },
+      {
+        "name": "_RunLocalSubprocessCLITransport::_find_cli",
+        "complexity": 18
+      },
+      {
+        "name": "_build_audit_root_guard",
+        "complexity": 46
+      },
+      {
+        "name": "ClaudeBackend::execute",
+        "complexity": 171
+      }
+    ]
+  },
+  {
+    "path": "daydream/backends/codex.py",
+    "file_name": "codex.py",
+    "functions": [
+      {
+        "name": "_file_change_events",
+        "complexity": 36
+      },
+      {
+        "name": "CodexBackend::_execute",
+        "complexity": 350
+      }
+    ]
+  },
+  {
+    "path": "daydream/backends/lifecycle.py",
+    "file_name": "lifecycle.py",
+    "functions": [
+      {
+        "name": "BackendLifecycleSnapshot::__post_init__",
+        "complexity": 24
+      }
+    ]
+  },
+  {
+    "path": "daydream/backends/osprey.py",
+    "file_name": "osprey.py",
+    "functions": [
+      {
+        "name": "OspreyBackend::build_command",
+        "complexity": 32
+      },
+      {
+        "name": "OspreyBackend::execute",
+        "complexity": 167
+      }
+    ]
+  },
+  {
+    "path": "daydream/backends/pi.py",
+    "file_name": "pi.py",
+    "functions": [
+      {
+        "name": "_render_tool_result",
+        "complexity": 16
+      },
+      {
+        "name": "PiBackend::bind_review_context",
+        "complexity": 20
+      },
+      {
+        "name": "PiBackend::_require_native_version",
+        "complexity": 23
+      },
+      {
+        "name": "_pi_compaction_metadata",
+        "complexity": 28
+      },
+      {
+        "name": "PiBackend::execute",
+        "complexity": 714
+      }
+    ]
+  },
+  {
+    "path": "daydream/benchmarks/harbor.py",
+    "file_name": "harbor.py",
+    "functions": [
+      {
+        "name": "_steps",
+        "complexity": 16
+      }
+    ]
+  },
+  {
+    "path": "daydream/bot_setup.py",
+    "file_name": "bot_setup.py",
+    "functions": [
+      {
+        "name": "_check_workflows",
+        "complexity": 16
+      },
+      {
+        "name": "_workflow_contract_intact",
+        "complexity": 17
+      }
+    ]
+  },
+  {
+    "path": "daydream/check_claims.py",
+    "file_name": "check_claims.py",
+    "functions": [
+      {
+        "name": "_command_for_claim",
+        "complexity": 35
+      },
+      {
+        "name": "substantiate_check_claims",
+        "complexity": 35
+      }
+    ]
+  },
+  {
+    "path": "daydream/cli.py",
+    "file_name": "cli.py",
+    "functions": [
+      {
+        "name": "main",
+        "complexity": 24
+      }
+    ]
+  },
+  {
+    "path": "daydream/commands/review.py",
+    "file_name": "review.py",
+    "functions": [
+      {
+        "name": "_build_main_parser",
+        "complexity": 16
+      },
+      {
+        "name": "_parse_args",
+        "complexity": 42
+      }
+    ]
+  },
+  {
+    "path": "daydream/commands/search.py",
+    "file_name": "search.py",
+    "functions": [
+      {
+        "name": "search_repository",
+        "complexity": 33
+      }
+    ]
+  },
+  {
+    "path": "daydream/committed_review.py",
+    "file_name": "committed_review.py",
+    "functions": [
+      {
+        "name": "bind_optional_fast_backends",
+        "complexity": 16
+      },
+      {
+        "name": "Review::lookup",
+        "complexity": 20
+      },
+      {
+        "name": "_Schedule::_generate_change_summary",
+        "complexity": 21
+      },
+      {
+        "name": "plan_review",
+        "complexity": 31
+      },
+      {
+        "name": "_Schedule::run",
+        "complexity": 40
+      },
+      {
+        "name": "_Schedule::_dispatch",
+        "complexity": 48
+      },
+      {
+        "name": "Review::plan",
+        "complexity": 53
+      },
+      {
+        "name": "Review::seal",
+        "complexity": 61
+      },
+      {
+        "name": "_run_committed_review",
+        "complexity": 83
+      },
+      {
+        "name": "Review::open",
+        "complexity": 213
+      }
+    ]
+  },
+  {
+    "path": "daydream/committed_review_model.py",
+    "file_name": "committed_review_model.py",
+    "functions": [
+      {
+        "name": "_validate_change_summary",
+        "complexity": 18
+      },
+      {
+        "name": "_validate_work",
+        "complexity": 26
+      },
+      {
+        "name": "validate_committed_result",
+        "complexity": 91
+      }
+    ]
+  },
+  {
+    "path": "daydream/committed_review_output.py",
+    "file_name": "committed_review_output.py",
+    "functions": [
+      {
+        "name": "render_committed_review",
+        "complexity": 19
+      }
+    ]
+  },
+  {
+    "path": "daydream/config_file.py",
+    "file_name": "config_file.py",
+    "functions": [
+      {
+        "name": "_merge_section",
+        "complexity": 16
+      }
+    ]
+  },
+  {
+    "path": "daydream/dataset.py",
+    "file_name": "dataset.py",
+    "functions": [
+      {
+        "name": "_TrajectoryChecks::finish",
+        "complexity": 18
+      },
+      {
+        "name": "LocalRecordStore::read_snapshot",
+        "complexity": 19
+      },
+      {
+        "name": "_iter_path_documents",
+        "complexity": 20
+      },
+      {
+        "name": "_parse",
+        "complexity": 21
+      },
+      {
+        "name": "_validate_run_evidence",
+        "complexity": 22
+      },
+      {
+        "name": "_validate_observation",
+        "complexity": 34
+      },
+      {
+        "name": "materialize_run_directory",
+        "complexity": 40
+      },
+      {
+        "name": "_run_envelope",
+        "complexity": 84
+      }
+    ]
+  },
+  {
+    "path": "daydream/dataset_capture.py",
+    "file_name": "dataset_capture.py",
+    "functions": [
+      {
+        "name": "build_hosted_run_record_envelope",
+        "complexity": 31
+      },
+      {
+        "name": "capture_run_record",
+        "complexity": 52
+      }
+    ]
+  },
+  {
+    "path": "daydream/dataset_hub.py",
+    "file_name": "dataset_hub.py",
+    "functions": [
+      {
+        "name": "download_snapshot",
+        "complexity": 18
+      },
+      {
+        "name": "_manifest",
+        "complexity": 25
+      },
+      {
+        "name": "DatasetUploader::_seal",
+        "complexity": 26
+      },
+      {
+        "name": "DatasetUploader::upload",
+        "complexity": 28
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/dependency.py",
+    "file_name": "dependency.py",
+    "functions": [
+      {
+        "name": "_resolve_import",
+        "complexity": 20
+      },
+      {
+        "name": "build_import_graph_with_status",
+        "complexity": 25
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/detection.py",
+    "file_name": "detection.py",
+    "functions": [
+      {
+        "name": "detect_stacks",
+        "complexity": 27
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/diagram_grounding/flowchart.py",
+    "file_name": "flowchart.py",
+    "functions": [
+      {
+        "name": "_ground_node",
+        "complexity": 25
+      },
+      {
+        "name": "ground_flowchart",
+        "complexity": 48
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/diagram_grounding/sequence.py",
+    "file_name": "sequence.py",
+    "functions": [
+      {
+        "name": "_ground_message",
+        "complexity": 22
+      },
+      {
+        "name": "_ground_participants",
+        "complexity": 26
+      },
+      {
+        "name": "ground_sequence",
+        "complexity": 31
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/diagram_render.py",
+    "file_name": "diagram_render.py",
+    "functions": [
+      {
+        "name": "render_flowchart_mermaid",
+        "complexity": 17
+      },
+      {
+        "name": "_block_ownership",
+        "complexity": 21
+      },
+      {
+        "name": "render_sequence_mermaid",
+        "complexity": 26
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/diagram_schema.py",
+    "file_name": "diagram_schema.py",
+    "functions": [
+      {
+        "name": "_coerce_blocks",
+        "complexity": 17
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/diagram_steps.py",
+    "file_name": "diagram_steps.py",
+    "functions": [
+      {
+        "name": "_run_diagram_kind",
+        "complexity": 32
+      },
+      {
+        "name": "_run_diagram_step",
+        "complexity": 36
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/diagram_trigger.py",
+    "file_name": "diagram_trigger.py",
+    "functions": [
+      {
+        "name": "count_function_branch_points",
+        "complexity": 22
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/fix_state.py",
+    "file_name": "fix_state.py",
+    "functions": [
+      {
+        "name": "_strict_scope_and_scrub",
+        "complexity": 19
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/fix_steps.py",
+    "file_name": "fix_steps.py",
+    "functions": [
+      {
+        "name": "_step_test",
+        "complexity": 21
+      },
+      {
+        "name": "_step_fix",
+        "complexity": 22
+      },
+      {
+        "name": "finalize_retained_tree_after_test",
+        "complexity": 41
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/framework_detection.py",
+    "file_name": "framework_detection.py",
+    "functions": [
+      {
+        "name": "_jsx_options",
+        "complexity": 21
+      },
+      {
+        "name": "FrameworkInspection::_owner",
+        "complexity": 25
+      },
+      {
+        "name": "FrameworkInspection::_meta",
+        "complexity": 32
+      },
+      {
+        "name": "FrameworkInspection::_source_evidence",
+        "complexity": 48
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/merge_steps.py",
+    "file_name": "merge_steps.py",
+    "functions": [
+      {
+        "name": "_step_post_review",
+        "complexity": 24
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/orchestrator.py",
+    "file_name": "orchestrator.py",
+    "functions": [
+      {
+        "name": "run_deep",
+        "complexity": 116
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/quality_gate.py",
+    "file_name": "quality_gate.py",
+    "functions": [
+      {
+        "name": "_evaluate_quality_gate",
+        "complexity": 42
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/remote_ci_steps.py",
+    "file_name": "remote_ci_steps.py",
+    "functions": [
+      {
+        "name": "_step_remote_ci",
+        "complexity": 26
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/repair_coordinator.py",
+    "file_name": "repair_coordinator.py",
+    "functions": [
+      {
+        "name": "_charge_failure",
+        "complexity": 18
+      },
+      {
+        "name": "_continue_locked",
+        "complexity": 33
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/report_context.py",
+    "file_name": "report_context.py",
+    "functions": [
+      {
+        "name": "collect_report_context",
+        "complexity": 22
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/review_steps.py",
+    "file_name": "review_steps.py",
+    "functions": [
+      {
+        "name": "_step_exploration",
+        "complexity": 20
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/review_terminal.py",
+    "file_name": "review_terminal.py",
+    "functions": [
+      {
+        "name": "_author_description",
+        "complexity": 26
+      },
+      {
+        "name": "finalize_review",
+        "complexity": 28
+      }
+    ]
+  },
+  {
+    "path": "daydream/deep/scope_issues.py",
+    "file_name": "scope_issues.py",
+    "functions": [
+      {
+        "name": "enforce_authorized_fix_footprint",
+        "complexity": 44
+      }
+    ]
+  },
+  {
+    "path": "daydream/eval/analyzer.py",
+    "file_name": "analyzer.py",
+    "functions": [
+      {
+        "name": "_hunk_ranges",
+        "complexity": 22
+      }
+    ]
+  },
+  {
+    "path": "daydream/eval/quality.py",
+    "file_name": "quality.py",
+    "functions": [
+      {
+        "name": "_statement_mutates",
+        "complexity": 18
+      },
+      {
+        "name": "_scoped_python_files",
+        "complexity": 19
+      },
+      {
+        "name": "_repeated_block_rows",
+        "complexity": 21
+      },
+      {
+        "name": "_single_use_variable_lines",
+        "complexity": 23
+      },
+      {
+        "name": "_empty_list_guard_lines",
+        "complexity": 28
+      }
+    ]
+  },
+  {
+    "path": "daydream/eval/system1_calibration.py",
+    "file_name": "system1_calibration.py",
+    "functions": [
+      {
+        "name": "discover_run_dirs",
+        "complexity": 16
+      },
+      {
+        "name": "_calibrate_gate",
+        "complexity": 36
+      },
+      {
+        "name": "load_shadow_cases_from_runs",
+        "complexity": 48
+      }
+    ]
+  },
+  {
+    "path": "daydream/exploration.py",
+    "file_name": "exploration.py",
+    "functions": [
+      {
+        "name": "ExplorationContext::to_prompt_section",
+        "complexity": 20
+      },
+      {
+        "name": "merge_contexts",
+        "complexity": 25
+      },
+      {
+        "name": "ExplorationContext::write_to_dir",
+        "complexity": 48
+      }
+    ]
+  },
+  {
+    "path": "daydream/exploration_runner.py",
+    "file_name": "exploration_runner.py",
+    "functions": [
+      {
+        "name": "_static_guidance",
+        "complexity": 16
+      },
+      {
+        "name": "pre_scan",
+        "complexity": 21
+      }
+    ]
+  },
+  {
+    "path": "daydream/findings.py",
+    "file_name": "findings.py",
+    "functions": [
+      {
+        "name": "load_findings_artifact",
+        "complexity": 21
+      },
+      {
+        "name": "_validate_artifact",
+        "complexity": 37
+      },
+      {
+        "name": "write_findings_artifact",
+        "complexity": 37
+      }
+    ]
+  },
+  {
+    "path": "daydream/fix_footprint.py",
+    "file_name": "fix_footprint.py",
+    "functions": [
+      {
+        "name": "AuthorizedFixFootprint::build",
+        "complexity": 21
+      }
+    ]
+  },
+  {
+    "path": "daydream/git_ops/captured_source.py",
+    "file_name": "captured_source.py",
+    "functions": [
+      {
+        "name": "_regular_leaf",
+        "complexity": 21
+      },
+      {
+        "name": "CapturedSource::validate",
+        "complexity": 32
+      },
+      {
+        "name": "_native_entry",
+        "complexity": 74
+      },
+      {
+        "name": "capture_source",
+        "complexity": 80
+      }
+    ]
+  },
+  {
+    "path": "daydream/git_ops/github.py",
+    "file_name": "github.py",
+    "functions": [
+      {
+        "name": "gh_file_at_ref",
+        "complexity": 16
+      },
+      {
+        "name": "gh_api_bounded_pages",
+        "complexity": 37
+      }
+    ]
+  },
+  {
+    "path": "daydream/git_ops/immutable.py",
+    "file_name": "immutable.py",
+    "functions": [
+      {
+        "name": "_copy_objects",
+        "complexity": 16
+      },
+      {
+        "name": "_restore",
+        "complexity": 17
+      },
+      {
+        "name": "materialize_immutable_source",
+        "complexity": 17
+      },
+      {
+        "name": "_inventory",
+        "complexity": 20
+      },
+      {
+        "name": "_parent",
+        "complexity": 28
+      },
+      {
+        "name": "_object_files",
+        "complexity": 29
+      }
+    ]
+  },
+  {
+    "path": "daydream/git_ops/process.py",
+    "file_name": "process.py",
+    "functions": [
+      {
+        "name": "_retrying_subprocess",
+        "complexity": 17
+      },
+      {
+        "name": "_run_git#3",
+        "complexity": 17
+      }
+    ]
+  },
+  {
+    "path": "daydream/git_ops/queries.py",
+    "file_name": "queries.py",
+    "functions": [
+      {
+        "name": "grep_fixed_matches",
+        "complexity": 19
+      }
+    ]
+  },
+  {
+    "path": "daydream/git_ops/repository.py",
+    "file_name": "repository.py",
+    "functions": [
+      {
+        "name": "_url_identity",
+        "complexity": 19
+      }
+    ]
+  },
+  {
+    "path": "daydream/git_ops/snapshot.py",
+    "file_name": "snapshot.py",
+    "functions": [
+      {
+        "name": "_format_snapshot_git_environment_violations",
+        "complexity": 16
+      },
+      {
+        "name": "prepare_independent_snapshot",
+        "complexity": 22
+      },
+      {
+        "name": "_snapshot_git_environment_violations",
+        "complexity": 30
+      }
+    ]
+  },
+  {
+    "path": "daydream/git_ops/source.py",
+    "file_name": "source.py",
+    "functions": [
+      {
+        "name": "validate_committed_worktree",
+        "complexity": 19
+      }
+    ]
+  },
+  {
+    "path": "daydream/git_ops/state.py",
+    "file_name": "state.py",
+    "functions": [
+      {
+        "name": "_snapshot_worktree_path",
+        "complexity": 16
+      },
+      {
+        "name": "_snapshot_git_tree_paths",
+        "complexity": 21
+      }
+    ]
+  },
+  {
+    "path": "daydream/host_tools.py",
+    "file_name": "host_tools.py",
+    "functions": [
+      {
+        "name": "HostToolBinding::admit",
+        "complexity": 22
+      },
+      {
+        "name": "HostToolBinding::check_native_limits",
+        "complexity": 23
+      },
+      {
+        "name": "_submission_schema_error",
+        "complexity": 32
+      }
+    ]
+  },
+  {
+    "path": "daydream/host_tools_server.py",
+    "file_name": "host_tools_server.py",
+    "functions": [
+      {
+        "name": "PiHostToolServer::_request",
+        "complexity": 53
+      }
+    ]
+  },
+  {
+    "path": "daydream/hunk_index.py",
+    "file_name": "hunk_index.py",
+    "functions": [
+      {
+        "name": "_unquote_git_path",
+        "complexity": 19
+      },
+      {
+        "name": "parse_hunks",
+        "complexity": 32
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/assemble.py",
+    "file_name": "assemble.py",
+    "functions": [
+      {
+        "name": "_injected_done_criteria",
+        "complexity": 21
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/audit.py",
+    "file_name": "audit.py",
+    "functions": [
+      {
+        "name": "_step_audit",
+        "complexity": 26
+      },
+      {
+        "name": "_apply_vet_verdicts",
+        "complexity": 32
+      },
+      {
+        "name": "_step_vet",
+        "complexity": 32
+      },
+      {
+        "name": "_run_audit_assignments",
+        "complexity": 38
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/audit_scope.py",
+    "file_name": "audit_scope.py",
+    "functions": [
+      {
+        "name": "_evidence_paths",
+        "complexity": 17
+      },
+      {
+        "name": "_coverage_ledger",
+        "complexity": 52
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/authoring.py",
+    "file_name": "authoring.py",
+    "functions": [
+      {
+        "name": "author_plan",
+        "complexity": 16
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/command_contract.py",
+    "file_name": "command_contract.py",
+    "functions": [
+      {
+        "name": "_validate_command_records",
+        "complexity": 23
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/issue_publication.py",
+    "file_name": "issue_publication.py",
+    "functions": [
+      {
+        "name": "_step_publish_issues",
+        "complexity": 38
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/manifests.py",
+    "file_name": "manifests.py",
+    "functions": [
+      {
+        "name": "prepare_primary_manifest",
+        "complexity": 25
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/partition.py",
+    "file_name": "partition.py",
+    "functions": [
+      {
+        "name": "build_partitions",
+        "complexity": 23
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/plan_contract.py",
+    "file_name": "plan_contract.py",
+    "functions": [
+      {
+        "name": "_has_test_declaration",
+        "complexity": 19
+      },
+      {
+        "name": "_collect_issues",
+        "complexity": 146
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/plan_diagnostics.py",
+    "file_name": "plan_diagnostics.py",
+    "functions": [
+      {
+        "name": "_received_metadata",
+        "complexity": 20
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/plan_index.py",
+    "file_name": "plan_index.py",
+    "functions": [
+      {
+        "name": "_finding_member_identities",
+        "complexity": 23
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/plan_normalization.py",
+    "file_name": "plan_normalization.py",
+    "functions": [
+      {
+        "name": "_relocate_existing_new_paths",
+        "complexity": 20
+      },
+      {
+        "name": "_dedup_scope",
+        "complexity": 26
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/planning.py",
+    "file_name": "planning.py",
+    "functions": [
+      {
+        "name": "_parse_selection",
+        "complexity": 20
+      },
+      {
+        "name": "_step_write_plans",
+        "complexity": 40
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/plans.py",
+    "file_name": "plans.py",
+    "functions": [
+      {
+        "name": "PlanWriteSession::_land",
+        "complexity": 19
+      },
+      {
+        "name": "PlanWriteSession::reserve",
+        "complexity": 30
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/prioritize.py",
+    "file_name": "prioritize.py",
+    "functions": [
+      {
+        "name": "_findings_are_compatible",
+        "complexity": 16
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/publish.py",
+    "file_name": "publish.py",
+    "functions": [
+      {
+        "name": "IssuePublisher::_existing",
+        "complexity": 23
+      }
+    ]
+  },
+  {
+    "path": "daydream/improve/recon.py",
+    "file_name": "recon.py",
+    "functions": [
+      {
+        "name": "_step_recon",
+        "complexity": 46
+      }
+    ]
+  },
+  {
+    "path": "daydream/json_utils.py",
+    "file_name": "json_utils.py",
+    "functions": [
+      {
+        "name": "_complete_envelope",
+        "complexity": 38
+      }
+    ]
+  },
+  {
+    "path": "daydream/observability/otlp_compat.py",
+    "file_name": "otlp_compat.py",
+    "functions": [
+      {
+        "name": "classify_http_ack",
+        "complexity": 16
+      },
+      {
+        "name": "encode_batch",
+        "complexity": 16
+      },
+      {
+        "name": "encode_json_line",
+        "complexity": 21
+      },
+      {
+        "name": "GrpcBridge::export_batch",
+        "complexity": 22
+      },
+      {
+        "name": "HttpxOtlpTransport::_attempt_loop",
+        "complexity": 22
+      }
+    ]
+  },
+  {
+    "path": "daydream/observability/privacy.py",
+    "file_name": "privacy.py",
+    "functions": [
+      {
+        "name": "_install_diagnostic_boundary",
+        "complexity": 20
+      },
+      {
+        "name": "PrivacyPolicy::__init__",
+        "complexity": 44
+      }
+    ]
+  },
+  {
+    "path": "daydream/observability/runtime.py",
+    "file_name": "runtime.py",
+    "functions": [
+      {
+        "name": "TraceSession::close",
+        "complexity": 16
+      },
+      {
+        "name": "TraceSession::configure",
+        "complexity": 19
+      }
+    ]
+  },
+  {
+    "path": "daydream/observability/spans.py",
+    "file_name": "spans.py",
+    "functions": [
+      {
+        "name": "AttemptObserver::_end_tool",
+        "complexity": 17
+      },
+      {
+        "name": "AttemptObserver::_seal_generation",
+        "complexity": 19
+      },
+      {
+        "name": "AttemptObserver::_end_generations",
+        "complexity": 25
+      },
+      {
+        "name": "AttemptObserver::finish",
+        "complexity": 29
+      }
+    ]
+  },
+  {
+    "path": "daydream/phases/fix.py",
+    "file_name": "fix.py",
+    "functions": [
+      {
+        "name": "phase_fix",
+        "complexity": 16
+      }
+    ]
+  },
+  {
+    "path": "daydream/phases/fix_fanout.py",
+    "file_name": "fix_fanout.py",
+    "functions": [
+      {
+        "name": "phase_fix_parallel",
+        "complexity": 48
+      }
+    ]
+  },
+  {
+    "path": "daydream/phases/handoff.py",
+    "file_name": "handoff.py",
+    "functions": [
+      {
+        "name": "_run_failure_summarizer",
+        "complexity": 18
+      },
+      {
+        "name": "_emit_failure_handoff",
+        "complexity": 25
+      }
+    ]
+  },
+  {
+    "path": "daydream/phases/publish.py",
+    "file_name": "publish.py",
+    "functions": [
+      {
+        "name": "_do_commit",
+        "complexity": 33
+      }
+    ]
+  },
+  {
+    "path": "daydream/phases/repair_outcome.py",
+    "file_name": "repair_outcome.py",
+    "functions": [
+      {
+        "name": "repair_scope_request",
+        "complexity": 16
+      }
+    ]
+  },
+  {
+    "path": "daydream/phases/testing.py",
+    "file_name": "testing.py",
+    "functions": [
+      {
+        "name": "_reject_test_healing_generated_file_edits",
+        "complexity": 40
+      },
+      {
+        "name": "phase_test_and_heal",
+        "complexity": 115
+      }
+    ]
+  },
+  {
+    "path": "daydream/phases/verify.py",
+    "file_name": "verify.py",
+    "functions": [
+      {
+        "name": "phase_fix_verify",
+        "complexity": 17
+      }
+    ]
+  },
+  {
+    "path": "daydream/pr_comment_renderer.py",
+    "file_name": "pr_comment_renderer.py",
+    "functions": [
+      {
+        "name": "_fold",
+        "complexity": 20
+      }
+    ]
+  },
+  {
+    "path": "daydream/pr_review.py",
+    "file_name": "pr_review.py",
+    "functions": [
+      {
+        "name": "resolve_line",
+        "complexity": 24
+      },
+      {
+        "name": "classify",
+        "complexity": 25
+      },
+      {
+        "name": "post_review_to_pr_from_report",
+        "complexity": 26
+      },
+      {
+        "name": "_post",
+        "complexity": 27
+      },
+      {
+        "name": "_head_repo_slug_from_row",
+        "complexity": 29
+      },
+      {
+        "name": "post_findings_from_artifact",
+        "complexity": 37
+      }
+    ]
+  },
+  {
+    "path": "daydream/pr_run_info.py",
+    "file_name": "pr_run_info.py",
+    "functions": [
+      {
+        "name": "render_live_run_info",
+        "complexity": 27
+      }
+    ]
+  },
+  {
+    "path": "daydream/pricing.py",
+    "file_name": "pricing.py",
+    "functions": [
+      {
+        "name": "_coerce_price",
+        "complexity": 16
+      }
+    ]
+  },
+  {
+    "path": "daydream/prompt_budget.py",
+    "file_name": "prompt_budget.py",
+    "functions": [
+      {
+        "name": "PreparedSanctionedInputs::revalidate",
+        "complexity": 17
+      },
+      {
+        "name": "select_advisory_inputs",
+        "complexity": 19
+      },
+      {
+        "name": "_capture_input",
+        "complexity": 26
+      }
+    ]
+  },
+  {
+    "path": "daydream/quote_scrub.py",
+    "file_name": "quote_scrub.py",
+    "functions": [
+      {
+        "name": "scrub_smart_quotes_changed_files",
+        "complexity": 22
+      }
+    ]
+  },
+  {
+    "path": "daydream/reconcile.py",
+    "file_name": "reconcile.py",
+    "functions": [
+      {
+        "name": "fetch_prior_findings",
+        "complexity": 37
+      }
+    ]
+  },
+  {
+    "path": "daydream/redaction.py",
+    "file_name": "redaction.py",
+    "functions": [
+      {
+        "name": "redact_value",
+        "complexity": 16
+      },
+      {
+        "name": "_redact_structured_blocks",
+        "complexity": 17
+      },
+      {
+        "name": "_sensitive_suffix_matches",
+        "complexity": 20
+      },
+      {
+        "name": "_redact_structured_key_value",
+        "complexity": 21
+      },
+      {
+        "name": "_block_value_end",
+        "complexity": 30
+      },
+      {
+        "name": "_strict_suffix_is_sensitive",
+        "complexity": 30
+      },
+      {
+        "name": "_redact_json_container",
+        "complexity": 32
+      },
+      {
+        "name": "_redact_native_credential_objects",
+        "complexity": 115
+      }
+    ]
+  },
+  {
+    "path": "daydream/remote_ci/evaluation.py",
+    "file_name": "evaluation.py",
+    "functions": [
+      {
+        "name": "evaluate_remote_ci",
+        "complexity": 32
+      }
+    ]
+  },
+  {
+    "path": "daydream/remote_ci/parsing.py",
+    "file_name": "parsing.py",
+    "functions": [
+      {
+        "name": "parse_required_policy",
+        "complexity": 16
+      },
+      {
+        "name": "parse_observations",
+        "complexity": 26
+      }
+    ]
+  },
+  {
+    "path": "daydream/remote_ci/polling.py",
+    "file_name": "polling.py",
+    "functions": [
+      {
+        "name": "wait_for_remote_ci",
+        "complexity": 56
+      }
+    ]
+  },
+  {
+    "path": "daydream/review_profile.py",
+    "file_name": "review_profile.py",
+    "functions": [
+      {
+        "name": "parse_profile",
+        "complexity": 18
+      }
+    ]
+  },
+  {
+    "path": "daydream/review_reporting.py",
+    "file_name": "review_reporting.py",
+    "functions": [
+      {
+        "name": "render_github_review_context",
+        "complexity": 16
+      },
+      {
+        "name": "_render_review_context",
+        "complexity": 72
+      }
+    ]
+  },
+  {
+    "path": "daydream/review_result.py",
+    "file_name": "review_result.py",
+    "functions": [
+      {
+        "name": "_derive",
+        "complexity": 19
+      },
+      {
+        "name": "_validate_outcome",
+        "complexity": 21
+      },
+      {
+        "name": "validate_terminal_result",
+        "complexity": 31
+      }
+    ]
+  },
+  {
+    "path": "daydream/review_source_refs.py",
+    "file_name": "review_source_refs.py",
+    "functions": [
+      {
+        "name": "_side_summary",
+        "complexity": 34
+      },
+      {
+        "name": "part_source_mapping",
+        "complexity": 37
+      },
+      {
+        "name": "validate_source_refs",
+        "complexity": 40
+      },
+      {
+        "name": "canonicalize_source_selectors",
+        "complexity": 55
+      }
+    ]
+  },
+  {
+    "path": "daydream/review_stage_inputs.py",
+    "file_name": "review_stage_inputs.py",
+    "functions": [
+      {
+        "name": "StageInputFactory::_segments",
+        "complexity": 18
+      },
+      {
+        "name": "StageInputFactory::_parts",
+        "complexity": 19
+      },
+      {
+        "name": "StageInputFactory::_render",
+        "complexity": 19
+      },
+      {
+        "name": "StageInputFactory::_batches",
+        "complexity": 21
+      },
+      {
+        "name": "StageInputFactory::_coupling_components",
+        "complexity": 26
+      }
+    ]
+  },
+  {
+    "path": "daydream/review_system1.py",
+    "file_name": "review_system1.py",
+    "functions": [
+      {
+        "name": "resolve_fast_phase_spec",
+        "complexity": 16
+      },
+      {
+        "name": "collect_supporting_candidates",
+        "complexity": 18
+      },
+      {
+        "name": "prepare_cross_assignment_plan",
+        "complexity": 21
+      },
+      {
+        "name": "ChallengeTriagePlan::plan_challenge_groups",
+        "complexity": 26
+      },
+      {
+        "name": "triage_improve_vet_candidates",
+        "complexity": 27
+      },
+      {
+        "name": "prepare_review_prefetch_hints",
+        "complexity": 30
+      }
+    ]
+  },
+  {
+    "path": "daydream/reviews/diagrams.py",
+    "file_name": "diagrams.py",
+    "functions": [
+      {
+        "name": "_diagram_head_evidence_problem",
+        "complexity": 47
+      },
+      {
+        "name": "validate_diagram_payload",
+        "complexity": 61
+      }
+    ]
+  },
+  {
+    "path": "daydream/run_artifacts.py",
+    "file_name": "run_artifacts.py",
+    "functions": [
+      {
+        "name": "_open_recorder",
+        "complexity": 18
+      },
+      {
+        "name": "_capture_dataset",
+        "complexity": 19
+      },
+      {
+        "name": "_finalize_run_artifacts",
+        "complexity": 23
+      },
+      {
+        "name": "capture_manifest_run_identity",
+        "complexity": 32
+      }
+    ]
+  },
+  {
+    "path": "daydream/runner.py",
+    "file_name": "runner.py",
+    "functions": [
+      {
+        "name": "_capture_review_workspace",
+        "complexity": 30
+      },
+      {
+        "name": "_run_workspace",
+        "complexity": 36
+      },
+      {
+        "name": "_run_with_context",
+        "complexity": 38
+      }
+    ]
+  },
+  {
+    "path": "daydream/services.py",
+    "file_name": "services.py",
+    "functions": [
+      {
+        "name": "owning_services",
+        "complexity": 21
+      }
+    ]
+  },
+  {
+    "path": "daydream/supervision.py",
+    "file_name": "supervision.py",
+    "functions": [
+      {
+        "name": "RuleBasedToolSupervisor::__call__",
+        "complexity": 17
+      }
+    ]
+  },
+  {
+    "path": "daydream/system1.py",
+    "file_name": "system1.py",
+    "functions": [
+      {
+        "name": "System1Config::__post_init__",
+        "complexity": 17
+      }
+    ]
+  },
+  {
+    "path": "daydream/test_execution.py",
+    "file_name": "test_execution.py",
+    "functions": [
+      {
+        "name": "_recipe_from_payload",
+        "complexity": 20
+      },
+      {
+        "name": "run_test_command",
+        "complexity": 24
+      }
+    ]
+  },
+  {
+    "path": "daydream/training/adjudication/cli.py",
+    "file_name": "cli.py",
+    "functions": [
+      {
+        "name": "handle_adjudicate",
+        "complexity": 38
+      }
+    ]
+  },
+  {
+    "path": "daydream/training/adjudication/harvest.py",
+    "file_name": "harvest.py",
+    "functions": [
+      {
+        "name": "build_export_entries",
+        "complexity": 21
+      }
+    ]
+  },
+  {
+    "path": "daydream/training/adjudication/observations.py",
+    "file_name": "observations.py",
+    "functions": [
+      {
+        "name": "validate_observation",
+        "complexity": 16
+      }
+    ]
+  },
+  {
+    "path": "daydream/training/adjudication/queue.py",
+    "file_name": "queue.py",
+    "functions": [
+      {
+        "name": "build_queue",
+        "complexity": 44
+      }
+    ]
+  },
+  {
+    "path": "daydream/training/adjudication/report.py",
+    "file_name": "report.py",
+    "functions": [
+      {
+        "name": "enrich_report_items",
+        "complexity": 16
+      },
+      {
+        "name": "build_report",
+        "complexity": 29
+      }
+    ]
+  },
+  {
+    "path": "daydream/training/corpus_projection/projector.py",
+    "file_name": "projector.py",
+    "functions": [
+      {
+        "name": "project_findings",
+        "complexity": 20
+      },
+      {
+        "name": "build_frozen_corpus",
+        "complexity": 53
+      }
+    ]
+  },
+  {
+    "path": "daydream/training/corpus_projection/selection.py",
+    "file_name": "selection.py",
+    "functions": [
+      {
+        "name": "_apply_share_caps",
+        "complexity": 47
+      }
+    ]
+  },
+  {
+    "path": "daydream/training/harvest.py",
+    "file_name": "harvest.py",
+    "functions": [
+      {
+        "name": "_decisive_evidence_valid_at",
+        "complexity": 18
+      },
+      {
+        "name": "_resolve_repo_for_row",
+        "complexity": 21
+      },
+      {
+        "name": "run_harvest",
+        "complexity": 23
+      },
+      {
+        "name": "_ProductionHarvestServices::query_rows",
+        "complexity": 28
+      }
+    ]
+  },
+  {
+    "path": "daydream/training/harvest_types.py",
+    "file_name": "harvest_types.py",
+    "functions": [
+      {
+        "name": "HarvestRow::from_mapping",
+        "complexity": 26
+      }
+    ]
+  },
+  {
+    "path": "daydream/training/labeler_signals.py",
+    "file_name": "labeler_signals.py",
+    "functions": [
+      {
+        "name": "index_pr_review_comments",
+        "complexity": 18
+      },
+      {
+        "name": "reviewer_logins_signal",
+        "complexity": 23
+      },
+      {
+        "name": "_reply_captures",
+        "complexity": 25
+      }
+    ]
+  },
+  {
+    "path": "daydream/training/record_evidence.py",
+    "file_name": "record_evidence.py",
+    "functions": [
+      {
+        "name": "sessions_from_snapshot",
+        "complexity": 69
+      }
+    ]
+  },
+  {
+    "path": "daydream/trajectory/invocation.py",
+    "file_name": "invocation.py",
+    "functions": [
+      {
+        "name": "Invocation::_observe_metrics",
+        "complexity": 18
+      },
+      {
+        "name": "Invocation::_fold_cost_event",
+        "complexity": 20
+      },
+      {
+        "name": "Invocation::_observe_request",
+        "complexity": 20
+      }
+    ]
+  },
+  {
+    "path": "daydream/trajectory/journal.py",
+    "file_name": "journal.py",
+    "functions": [
+      {
+        "name": "read_journal",
+        "complexity": 20
+      },
+      {
+        "name": "any_value",
+        "complexity": 22
+      }
+    ]
+  },
+  {
+    "path": "daydream/trajectory/recorder.py",
+    "file_name": "recorder.py",
+    "functions": [
+      {
+        "name": "EvidenceRecorder::__aexit__",
+        "complexity": 17
+      }
+    ]
+  },
+  {
+    "path": "daydream/trajectory/redactor.py",
+    "file_name": "redactor.py",
+    "functions": [
+      {
+        "name": "_introduced_failed",
+        "complexity": 25
+      },
+      {
+        "name": "redact_request_context",
+        "complexity": 29
+      },
+      {
+        "name": "redact_step",
+        "complexity": 49
+      }
+    ]
+  },
+  {
+    "path": "daydream/trajectory/scopes.py",
+    "file_name": "scopes.py",
+    "functions": [
+      {
+        "name": "fork_scope",
+        "complexity": 20
+      }
+    ]
+  },
+  {
+    "path": "daydream/trajectory/summary.py",
+    "file_name": "summary.py",
+    "functions": [
+      {
+        "name": "_pairing",
+        "complexity": 64
+      }
+    ]
+  },
+  {
+    "path": "daydream/trajectory/timing.py",
+    "file_name": "timing.py",
+    "functions": [
+      {
+        "name": "_phase_intervals",
+        "complexity": 26
+      },
+      {
+        "name": "compute_timing_summary",
+        "complexity": 28
+      }
+    ]
+  },
+  {
+    "path": "daydream/trajectory/view.py",
+    "file_name": "view.py",
+    "functions": [
+      {
+        "name": "_merge_request_context_extra",
+        "complexity": 21
+      },
+      {
+        "name": "reduce_journal",
+        "complexity": 60
+      }
+    ]
+  },
+  {
+    "path": "daydream/tree_sitter_index/imports.py",
+    "file_name": "imports.py",
+    "functions": [
+      {
+        "name": "_build_importer_lookup",
+        "complexity": 16
+      },
+      {
+        "name": "_parse_diff_name_status",
+        "complexity": 23
+      },
+      {
+        "name": "_resolve_python_import",
+        "complexity": 24
+      },
+      {
+        "name": "detect_affected_files",
+        "complexity": 32
+      }
+    ]
+  },
+  {
+    "path": "daydream/tree_sitter_index/statements.py",
+    "file_name": "statements.py",
+    "functions": [
+      {
+        "name": "is_terminal_line",
+        "complexity": 25
+      }
+    ]
+  },
+  {
+    "path": "daydream/ui/console.py",
+    "file_name": "console.py",
+    "functions": [
+      {
+        "name": "print_phase_hero",
+        "complexity": 17
+      }
+    ]
+  },
+  {
+    "path": "daydream/ui/panels.py",
+    "file_name": "panels.py",
+    "functions": [
+      {
+        "name": "LiveToolPanel::_render_panel",
+        "complexity": 18
+      }
+    ]
+  },
+  {
+    "path": "daydream/ui/summary.py",
+    "file_name": "summary.py",
+    "functions": [
+      {
+        "name": "render_exploration_summary",
+        "complexity": 21
+      }
+    ]
+  },
+  {
+    "path": "daydream/ui/tools.py",
+    "file_name": "tools.py",
+    "functions": [
+      {
+        "name": "_build_tool_header",
+        "complexity": 83
+      }
+    ]
+  },
+  {
+    "path": "daydream/workspace.py",
+    "file_name": "workspace.py",
+    "functions": [
+      {
+        "name": "open_workspace",
+        "complexity": 23
+      },
+      {
+        "name": "open_audit_workspace",
+        "complexity": 26
+      }
+    ]
+  }
+]

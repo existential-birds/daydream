@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **lint & architectural ratchets:** Add `complexipy` (`max-complexity-allowed = 15`, baseline in
+  `complexipy-snapshot.json`), `import-linter` (isolating `benchmarks`, `improve`, `training`, `eval`,
+  enforcing leaf-package boundaries, and banning new sibling cycles across `daydream`), and
+  `scripts/check_architecture.py` + `scripts/architecture_baseline.json` (enforcing file/function LOC
+  ceilings, banning new `jsonschema`/raw `*_SCHEMA` dicts in favor of Pydantic v2 `StrictModel`, flagging
+  `Optional`-soup status dataclasses, single-implementation `Protocol`s, private `_foo` imports in `tests/`,
+  and prod-only `vulture` dead code with `--shrink-baseline`), wired into `Makefile` (`complexity`,
+  `import-lint`, `arch-lint` in `STATIC_CHECKS`) and `.github/workflows/ci.yml`
+  ([#2057](https://github.com/existential-birds/daydream/issues/2057)).
+
+### Changed
+
+- **lint & typing:** Expand `[tool.ruff.lint]` to the strict AI-age ruleset (`E`, `W`, `F`, `I`, `UP`,
+  `B`, `C90`, `PL`, `SIM`, `RET`, `TRY`, `BLE`, `FBT`, `ANN401`, `SLF`, `RUF`, `PERF`, `TC`, `ARG`,
+  `C4`, `PTH`, `DTZ`, `PT`, with McCabe/Pylint complexity caps) using a shrinking legacy baseline in
+  `scripts/ruff_legacy_baseline.toml`, and tighten `[tool.mypy]` with `warn_unreachable = true` plus
+  `exhaustive-match`, `possibly-undefined`, `redundant-expr`, `truthy-bool`, and `ignore-without-code`
+  ([#2057](https://github.com/existential-birds/daydream/issues/2057)).
+
+### Removed
+
+- **dependencies:** Drop unused runtime dependencies `traceloop-sdk`,
+  `opentelemetry-semantic-conventions-ai`, `opentelemetry-exporter-otlp-proto-http`, and `requests`
+  (plus dev stub `types-requests`), removing the dead `traceloop.sdk` presence probe in
+  `daydream/observability/runtime.py` while retaining the `daydream.observability.otlp_compat`
+  tracing-dependency probe ([#2057](https://github.com/existential-birds/daydream/issues/2057)).
+
 ## [0.45.0] - 2026-12-07
 
 ### Added

@@ -15,7 +15,7 @@ def test_missing_tracing_dependency() -> None:
                 import sys
 
                 blocked = (
-                    "opentelemetry.exporter.otlp.proto.grpc", "opentelemetry.exporter.otlp.proto.http", "traceloop"
+                    "opentelemetry.exporter.otlp.proto.grpc",
                 )
 
                 class MissingDependency(importlib.abc.MetaPathFinder):

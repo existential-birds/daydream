@@ -277,7 +277,6 @@ def test_grpc_resource_exhausted_retries_only_with_valid_retry_info(
         context.send_initial_metadata(())
         context.set_trailing_metadata((("grpc-status-details-bin", detail.SerializeToString()),))
         context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "exhausted")
-        return ExportTraceServiceResponse()
 
     with _generic_grpc(monkeypatch, receive) as exporter:
         assert exporter.export(_spans()) == SpanExportResult.FAILURE
@@ -296,7 +295,6 @@ def test_grpc_terminal_status_is_not_retried(monkeypatch: pytest.MonkeyPatch) ->
     def receive(request: ExportTraceServiceRequest, context: grpc.ServicerContext) -> ExportTraceServiceResponse:
         attempts["n"] += 1
         context.abort(status, message)
-        return ExportTraceServiceResponse()  # pragma: no cover
 
     with _generic_grpc(monkeypatch, receive) as exporter:
         assert exporter.export(_spans()) != SpanExportResult.SUCCESS

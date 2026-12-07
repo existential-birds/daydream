@@ -607,14 +607,15 @@ class GrpcBridge:
             if remaining <= 0:
                 self._ledger.record_unverified("OTLP_GRPC_DEADLINE_EXHAUSTED")
                 return SpanExportResult.FAILURE
-            client = self._delegate._client
+            client: Any = getattr(self._delegate, "_client", None)
             if client is None:
                 self._ledger.record_unverified("OTLP_GRPC_CLIENT_UNAVAILABLE")
                 return SpanExportResult.FAILURE
             try:
+                headers: Any = getattr(self._delegate, "_headers", ())
                 payload = client.Export(
                     request=request,
-                    metadata=tuple(self._delegate._headers),
+                    metadata=tuple(headers),
                     timeout=remaining,
                 )
             except self._grpc.RpcError as exc:

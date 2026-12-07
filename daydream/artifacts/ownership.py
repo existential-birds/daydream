@@ -127,11 +127,14 @@ def validate_private_workspace_owner(owner: PrivateWorkspaceOwner, *, source: Pa
     """Reattest one supplied owner at a consuming boundary."""
     canonical_source, common_dir = _source_git_identity(source, action="validate")
     expected_key = _workspace_key(canonical_source, common_dir)
+    owner_paths: tuple[object, ...] = (
+        owner.source,
+        owner.git_common_dir,
+        owner.artifact_state_root,
+        owner.operational_state_root,
+    )
     if (
-        not isinstance(owner.source, Path)
-        or not isinstance(owner.git_common_dir, Path)
-        or not isinstance(owner.artifact_state_root, Path)
-        or not isinstance(owner.operational_state_root, Path)
+        any(not isinstance(item, Path) for item in owner_paths)
         or type(owner.workspace_key) is not str
         or owner.source != canonical_source
         or owner.git_common_dir != common_dir

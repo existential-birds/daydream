@@ -97,7 +97,7 @@ def _ext_resolve_failure(registry: "Registry") -> str | None:
         except UnresolvedExtensionError as exc:
             return str(exc)
     for name in registry.phase_names():
-        phase_key = registry.phase(name).phase_key
+        phase_key: object = registry.phase(name).phase_key
         if not isinstance(phase_key, str):
             return f"phase '{name}' has a non-string config key: {phase_key!r}"
     return None

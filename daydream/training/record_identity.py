@@ -6,12 +6,13 @@ import json
 
 def record_finding_id(run_id: str, trajectory_id: str, segment_id: str, item_uid: str) -> str:
     """Versioned record identity preserves host findings independently of fingerprints."""
-    for name, value in (
+    components: tuple[tuple[str, object], ...] = (
         ("run_id", run_id),
         ("trajectory_id", trajectory_id),
         ("segment_id", segment_id),
         ("item_uid", item_uid),
-    ):
+    )
+    for name, value in components:
         if not isinstance(value, str) or not value:
             raise ValueError(f"record_finding_id: missing required component {name!r}")
     payload = json.dumps(["record-snapshot-v1", run_id, trajectory_id, segment_id, item_uid], separators=(",", ":"))

@@ -51,11 +51,10 @@ from __future__ import annotations
 import fcntl
 import os
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import daydream.agent as agent
 import daydream.ui as ui
@@ -81,6 +80,9 @@ from daydream.repository_paths import (
     canonicalize_repository_file_path,
 )
 from daydream.workspace import WorkContext
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Iterator
 
 #: The host-observed experiment that admits an interrupted candidate to bounded
 #: validation. A *name*, recorded in the job, so "we gave the candidate one more
@@ -273,7 +275,7 @@ def _candidate_restore_decision(
 def _stored_digest_ok(deep_dir_path: Path, checkpoint: RepairCheckpoint) -> bool:
     """Re-verify the stored digest against the file on disk, immediately before a write."""
     raw = read_json_object(DeepArtifact.REPAIR_CHECKPOINT.at(deep_dir_path))
-    return isinstance(raw, Mapping) and raw.get("patch_digest") == checkpoint.patch_digest
+    return raw.get("patch_digest") == checkpoint.patch_digest
 
 
 def _restore_candidate(

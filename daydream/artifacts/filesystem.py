@@ -27,11 +27,12 @@ def _absolute_lexical(path: Path) -> Path:
 
 def _projection_path(path: Path) -> Path:
     """Admit one absolute lexical path without resolving absent components."""
+    raw_path: object = path
     if (
-        not isinstance(path, Path)
-        or not path.is_absolute()
-        or "\0" in os.fspath(path)
-        or _absolute_lexical(path) != path
+        not isinstance(raw_path, Path)
+        or not raw_path.is_absolute()
+        or "\0" in os.fspath(raw_path)
+        or _absolute_lexical(raw_path) != raw_path
     ):
         raise ArtifactVisibilityError("artifact projection path is unsafe")
     return path
@@ -128,7 +129,8 @@ def _overlaps(left: Path, right: Path) -> bool:
 
 
 def _validate_private_root_declaration(path: Path, *, label: str) -> None:
-    if not isinstance(path, Path) or not path.is_absolute() or _absolute_lexical(path) != path:
+    raw_path: object = path
+    if not isinstance(raw_path, Path) or not raw_path.is_absolute() or _absolute_lexical(raw_path) != raw_path:
         raise ArtifactVisibilityError(f"{label} must be an absolute lexical path")
     for component in (path, *path.parents):
         if not component.exists() and not component.is_symlink():
@@ -245,6 +247,7 @@ def _load_ledger(
         or payload["schema_version"] != _SCHEMA_VERSION
         or any(type(payload[key]) is not type(value) or payload[key] != value for key, value in identity)
         or not isinstance(payload.get(items_key), list)
+        or any(not isinstance(item, dict) for item in payload[items_key])
     ):
         raise ArtifactVisibilityError(message)
     return cast(list[dict[str, object]], payload[items_key])

@@ -47,6 +47,10 @@ def _binding(*, return_value: Any = None, **kwargs: Any) -> tuple[HostToolBindin
     return HostToolBinding(accept=accept, **kwargs), installed
 
 
+def _authority_open(binding: HostToolBinding) -> bool:
+    return binding.authority_open
+
+
 @asynccontextmanager
 async def _endpoint(binding: HostToolBinding, schema: dict[str, Any] = _SCHEMA) -> AsyncIterator[httpx.AsyncClient]:
     binding.configure_schema(schema)
@@ -246,7 +250,7 @@ async def _http_readiness_requires_matching_terminal_definition_before_submissio
         assert response["accepted"] is False and "cannot resolve" in response["error"]
         if fault != "schema":
             assert response["id"] == "not-ready"
-        assert not binding.authority_open and installed == []
+        assert not _authority_open(binding) and installed == []
         corrected = (await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": _SCHEMA})).json()
         assert corrected["outcome"] == "fatal" and corrected["code"] == "native_readiness"
     with pytest.raises(HostToolFatal, match="cannot resolve"):
@@ -321,7 +325,7 @@ async def test_http_operator_grants_are_frozen_and_retries_only_narrow_them() ->
         assert (await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": _SCHEMA})).json()["ready"]
         rejected = (await client.post("/admit", json={"id": "read", "name": "read", "arguments": None})).json()
         assert rejected["allowed"] is False and rejected["code"] == "permission_denied"
-        assert binding.authority_open and installed == []
+        assert _authority_open(binding) and installed == []
         assert (
             await client.post(
                 "/admit", json={"id": "submit", "name": NATIVE_SUBMIT, "arguments": _RESULT, "terminal": True}
@@ -431,7 +435,7 @@ async def _broken_native_correlation_is_terminal_without_acceptance_case(fault: 
         assert not binding.authority_open and installed == []
         assert response["outcome"] == "fatal" and response["code"] == "native_correlation"
         assert response["accepted"] is False and "cannot resolve" in response["error"]
-        assert not binding.authority_open and not binding.possibly_accepted and installed == []
+        assert not _authority_open(binding) and not binding.possibly_accepted and installed == []
     assert binding.calls == 1 and binding.cleanup_complete
 
 
@@ -636,10 +640,10 @@ async def _endpoint_cleanup_joins_incomplete_callback_frames_before_return_case(
             writer.close()
             await writer.wait_closed()
     assert reply_failed is (fault == "reply-error")
-    assert installed == [] and not binding.authority_open and binding.cleanup_complete and server.closed
+    assert installed == [] and not _authority_open(binding) and binding.cleanup_complete and server.closed
     async with _endpoint(binding) as client:
         await server.close()
-        assert binding.authority_open
+        assert _authority_open(binding)
         assert (await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": _SCHEMA})).json()["ready"]
         assert (
             await client.post(
@@ -868,9 +872,10 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
                 final = (await client.post("/submit", json={"id": "one-too-many", "arguments": invalid})).json()
                 assert "no calls remain for correction" in final["error"] and "choose complete" in final["error"]
             assert final["outcome"] == "fatal" and final["code"] == "capacity_exhausted"
-            assert not binding.authority_open and binding.denied_starts == policy.PROTECTED_DENIAL_LIMIT + 1
+            assert not _authority_open(binding) and binding.denied_starts == policy.PROTECTED_DENIAL_LIMIT + 1
             assert binding.budget.charged == 95 + (case == "rejection-bound") and installed == []
             return
+        response: dict[str, Any] = {}
         for identifier, arguments in (("rejected", invalid), ("submit", _RESULT)):
             assert (await client.post("/admit", json={"id": identifier, "name": NATIVE_SUBMIT,
                                                       "arguments": arguments, "terminal": True})).json()["allowed"]
@@ -878,7 +883,7 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
             if identifier == "rejected":
                 # The reserved start is kept: the charge is refunded and the rejection stays correctable.
                 assert response["outcome"] == "correctable" and response["accepted"] is False
-                assert "choose complete" in response["error"] and binding.authority_open
+                assert "choose complete" in response["error"] and _authority_open(binding)
                 assert (binding.remaining_tool_calls, binding.denied_starts, binding.budget.charged) == (1, 3, 95)
         assert response["accepted"]
         # Neither the refunded start nor the two denials stays charged: only the accepted submission is.
@@ -886,5 +891,5 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
         extra = (await client.post("/admit", json={"id": "extra", "name": "read", "arguments": None})).json()
         # Past the allowance a start is terminal, never another denial; acceptance already crossed.
         assert extra["outcome"] == "indeterminate" and extra["code"] == "capacity_exhausted"
-        assert not binding.authority_open and binding.accepted
+        assert not _authority_open(binding) and binding.accepted
     assert installed == [_RESULT] and binding.calls == 100 and binding.denied_starts == 3

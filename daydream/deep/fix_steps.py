@@ -268,7 +268,7 @@ def _round_dispatch_items(ctx: FlowContext, canonical: list[dict[str, Any]]) -> 
         for item in initial_dispatch:
             state.last_fix_target_by_uid[item["item_uid"]] = item["file"]
         return initial_dispatch
-    round_number = iteration if isinstance(iteration, int) else 1
+    round_number = iteration
     dispatched: list[dict[str, Any]] = []
     for item in canonical:
         uid = item["item_uid"]

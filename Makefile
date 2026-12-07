@@ -1,4 +1,4 @@
-.PHONY: install lint typecheck test test-scripts actionlint check static lockcheck package-check hooks deadcode coverage-report check-naming
+.PHONY: install lint typecheck test test-scripts actionlint check static lockcheck package-check hooks deadcode coverage-report check-naming complexity import-lint arch-lint
 
 # One worker per logical CPU: `auto` counts physical cores, which halves the
 # workers on hyperthreaded cloud runners. CI shards set their own count.
@@ -15,14 +15,26 @@ package-check:
 	bash scripts/check-packaged-runtimes.sh
 
 lint:
-	uv run ruff check daydream tests scripts/ci_*.py scripts/measure_finalization_memory.py scripts/release.py
+	uv run ruff check daydream tests scripts/check_architecture.py scripts/ci_*.py scripts/measure_finalization_memory.py scripts/release.py
 
 typecheck:
-	uv run mypy daydream tests scripts/ci_*.py scripts/measure_finalization_memory.py scripts/release.py
+	uv run mypy daydream tests scripts/check_architecture.py scripts/ci_*.py scripts/measure_finalization_memory.py scripts/release.py
 
 # Whole-project dead-code detection (#935), configured in [tool.vulture].
 deadcode:
 	uv run vulture daydream tests
+
+# Cognitive complexity ratchet (#2057), configured in [tool.complexipy] + complexipy-snapshot.json.
+complexity:
+	uv run complexipy
+
+# Architectural package-boundary and acyclic-siblings contracts (#2057), configured in [tool.importlinter].
+import-lint:
+	uv run lint-imports
+
+# AST anti-slop ratchets and prod-only vulture gate (#2057) against scripts/architecture_baseline.json.
+arch-lint:
+	uv run python scripts/check_architecture.py
 
 # Coverage flags live here (not in global addopts) so targeted runs like
 # `uv run pytest tests/foo.py` stay plain and never trip the floor enforced by
@@ -62,7 +74,7 @@ check: lockcheck install static test coverage-report
 # Independent static checks run in parallel, so the gate pays for the slowest
 # one rather than their sum. Run `make check` itself without -j so pytest starts
 # only after them: a loaded host starves its real-Git timing windows.
-STATIC_CHECKS = lint deadcode typecheck package-check actionlint check-naming test-scripts
+STATIC_CHECKS = lint deadcode typecheck complexity import-lint arch-lint package-check actionlint check-naming test-scripts
 
 static:
 	$(MAKE) -j $(words $(STATIC_CHECKS)) $(STATIC_CHECKS)

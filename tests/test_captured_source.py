@@ -259,11 +259,13 @@ def test_capture_integrity_rejects_tampered_content_until_restored(
         os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
 
     for name in ("bytes", "support-bytes", "population"):
+        saved: tuple[Path, bytes, os.stat_result] | None = None
         if name == "population":
             injected.write_text("tampered")
         else:
             target = subject if name == "bytes" else helper
             original, info = target.read_bytes(), target.stat()
+            saved = (target, original, info)
             restore_bytes(target, b"value = 9\n" if name == "bytes" else b"support = 9\n", info)
         with pytest.raises(GitError) as failure:
             captured.validate()
@@ -274,7 +276,8 @@ def test_capture_integrity_rejects_tampered_content_until_restored(
             if name == "bytes":
                 with pytest.raises(GitError):
                     captured.read("new", "subject.py")
-            restore_bytes(target, original, info)
+            assert saved is not None
+            restore_bytes(*saved)
         captured.validate()
     assert (repo / "subject.py").read_bytes() == b"value = 1\n"
 

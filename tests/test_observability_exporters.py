@@ -135,7 +135,7 @@ def _assert_grpc_bridge_drift_refused(monkeypatch: pytest.MonkeyPatch, drift: st
             with pytest.raises(ObservabilityError, match="OpenTelemetry"):
                 otlp_exporter(ObservabilityConfig())
             assert len(delegates) == 1
-            client = delegates[0]._client
+            client: Any = getattr(delegates[0], "_client", None)
             assert client is not None
             with pytest.raises(ValueError, match="closed"):
                 client.Export(request=ExportTraceServiceRequest(), timeout=1)

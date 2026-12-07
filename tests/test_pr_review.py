@@ -490,6 +490,8 @@ async def test_complete_pinned_comment_review_supersedes_its_unfinished_notice(
     merged = tmp_path / "merged-items.json"
     merged.write_text(json.dumps({"items": []}))
     context = RunContext(InteractionPolicy(assume="yes"), github_identity=GitHubIdentity("octocat"))
+    status: pr_review.PostStatus | None = None
+    posts: list[Any] = []
     for complete in (False, True):
         with bind_run_context(context):
             status = await pr_review.post_review_to_pr_from_report(

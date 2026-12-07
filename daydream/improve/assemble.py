@@ -228,7 +228,7 @@ def assemble_plan(
     recon_by_id = {
         command["id"]: command
         for command in recon_commands
-        if isinstance(command, dict) and isinstance(command.get("id"), str)
+        if isinstance(command.get("id"), str)
     }
     normalization._repair_command_scope(normalized, recon_by_id=recon_by_id)
     issues = contract._collect_issues(

@@ -2390,6 +2390,7 @@ async def _immutable_evidence_case(
     expected_exc: type[Exception] = (
         git_ops.SourceTooLargeError if bounded_source else ValueError if fault == "authority" else git_ops.GitError
     )
+    peak = 0
     if bounded_source:
         tracemalloc.start()
     try:
@@ -4018,22 +4019,25 @@ async def test_committed_review_completes_through_native_host_tools(
                                                if shutil.which("daydream", path=entry) is None))
     assert shutil.which("daydream") is None
     named_search = re.compile(r"Use `(.+?) 'literal' path/to/source")
+    searched: list[tuple[bool, list[str]]] = []
+    provider: LoopbackProvider | None = None
+    codex: Any = None
+
+    def raw_prompt(body: dict[str, Any]) -> str:
+        first = body["messages"][0]["content"]
+        # The CLI can put its own context blocks before the prompt.
+        return first if isinstance(first, str) else first[-1]["text"]
+
+    def assignment(body: dict[str, Any]) -> dict[str, Any]:
+        system = body["system"]
+        text = system if isinstance(system, str) else "".join(block.get("text", "") for block in system)
+        prompt = raw_prompt(body)
+        delivered.append((text, prompt))
+        return _assignment(prompt)
+
     if backend == "claude":
         steps: dict[str, int] = {}
         claims: list[dict[str, Any]] = []
-        searched: list[tuple[bool, list[str]]] = []
-
-        def raw_prompt(body: dict[str, Any]) -> str:
-            first = body["messages"][0]["content"]
-            # The CLI can put its own context blocks before the prompt.
-            return first if isinstance(first, str) else first[-1]["text"]
-
-        def assignment(body: dict[str, Any]) -> dict[str, Any]:
-            system = body["system"]
-            text = system if isinstance(system, str) else "".join(block.get("text", "") for block in system)
-            prompt = raw_prompt(body)
-            delivered.append((text, prompt))
-            return _assignment(prompt)
 
         def last_result(body: dict[str, Any]) -> tuple[bool, list[str]]:
             block = [item for message in body["messages"] if isinstance(message["content"], list)
@@ -4139,6 +4143,7 @@ async def test_committed_review_completes_through_native_host_tools(
         3 if backend == "claude" else 4)
     found = '"matches": [{"path": "api.py", "line": 1, "text": "VALUE = 0"}]'
     if backend == "claude":
+        assert provider is not None
         confidence_requests = [
             body for body in provider.requests if "review confidence findings packet" in raw_prompt(body).lower()
         ]
@@ -4175,6 +4180,7 @@ async def test_committed_review_completes_through_native_host_tools(
         events = read_trajectory((repo / ".daydream/runs" / incomplete["run_id"] / RUN_DOCUMENT_NAME))
         assert [event["metadata"] for event in events["extra"]["phase_events"] if event["event"] == "stop"] == [stop]
     else:
+        assert codex is not None
         # One process per attempt, each registered with this attempt's server and nothing weaker. The
         # first discovery process ended its turn unsubmitted, so the host retried it once in a fresh one.
         host_rows = [row for row in codex.observations() if row["host"] is not None]

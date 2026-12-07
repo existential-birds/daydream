@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping, cast
+from typing import TYPE_CHECKING, Any, Mapping, cast
 
 from daydream.dataset import LocalRecordStore, evidence_document_view
 from daydream.json_utils import atomic_write_bytes, canonical_json
@@ -25,6 +25,9 @@ from daydream.training.exclusion import EXCLUSION_PATH, load_exclusion_list
 from daydream.training.labeler_versions import LABELER_POLICY_VERSION, REPLY_CLASSIFIER_VERSION, RUBRIC_SCHEMA_VERSION
 from daydream.training.record_evidence import sessions_from_snapshot
 from daydream.training.record_identity import normalize_repo_slug, record_finding_id
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 SOURCE_IDENTITY_VERSION = "record-snapshot-v2"
 REASON_CODE_C5_EXCLUDED_REPO = "c5_excluded_repo"
@@ -82,7 +85,7 @@ class BuildFrozenCorpusConfig:
 
 
 def _refuse_posterior_evidence(
-    session_id: str, fingerprint: str, evidence: list[Record], as_of: str | None,
+    session_id: str, fingerprint: str, evidence: Sequence[object], as_of: str | None,
 ) -> None:
     """Refuse evidence whose valid_at is later than the as_of pin.
 
@@ -102,7 +105,7 @@ def _profile_for(resolution: Mapping[str, Any], run: Mapping[str, Any]) -> dict[
     return profile if any(profile.values()) else extract_profile(run)
 
 
-def _max_valid_at(evidence: list[Record], base: str | None) -> str | None:
+def _max_valid_at(evidence: Sequence[object], base: str | None) -> str | None:
     result = base
     for item in evidence:
         if isinstance(item, Mapping) and item.get("valid_at"):

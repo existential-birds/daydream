@@ -785,6 +785,7 @@ def _assert_frozen_analysis_survives(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         child = _root_trajectory("quality-unavailable") | {"trajectory_id": "child", "_source_file": "child.json"}
         snapshot = _snapshot(tmp_path / "evidence", root, child)
         code_workspace: Path | CodeWorkspace = ws
+        removed = False
         if unavailable in {"source-during-checkout-open", "denied-checkout-open"}:
             original_open = os.open
 
