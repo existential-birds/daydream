@@ -259,7 +259,7 @@ Investigation work takes the profile's `strategies."discovery.generic_fallback"`
 
 The run's artifact session stages the report then atomically writes the
 [versioned](#captured-local-source) `committed-review.json`: claims/challenge evidence, work records, typed coverage,
-[review confidence](#review-confidence), run/source and complete planned-work identity. Prior/competing bytes survive publication failure.
+[review confidence](#review-confidence), [change summary](#change-summary), run/source and complete planned-work identity. Prior/competing bytes survive publication failure.
 `CommittedReviewResult.to_dict()` copies the sealed payload; `output_installed`
 and `capture_state` report installation and trajectory independently. Admission,
 native settlement/cleanup, completeness, output, capture and delivery are separate.
@@ -349,7 +349,8 @@ as untrusted data) to choose an integer from `0` to `4`. Scorers share
    deadline), default on non-hosted reviews and fallback when System 1 yields nothing usable
    (including refusal or prompt-injection detection).
 3. **Hosted reviews** (`HostedReviewPolicy`) score only with System 1 because hosted Pi admits
-   only the exact hosted tool grant; without `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` and
+   only its two exact [hosted operator policy](#hosted-operator-policy) grants (both requiring
+   native host-tool submission); without `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` and
    `OPENROUTER_API_KEY` they seal `scorer_unavailable`, and an unusable System 1 answer seals
    `scorer_failed`.
 
@@ -369,33 +370,44 @@ Every sealed `committed-review.json` (versions 26–29) carries a top-level stri
 object (`overview`, `key_changes`, `files`, `total_files`, `more_files`, `generator`,
 `unavailable`). Generation is opt-in everywhere: `CommittedReviewRequest.change_summary` defaults
 to `False`, and CLI runs resolve `--summary` / `--no-summary` over `[tool.daydream] change_summary`
-(default off). When not requested, no model call runs and `change_summary` seals
-`unavailable: "not_requested"`.
+in `pyproject.toml` or `.daydream.toml` (default off; `--summary` cannot be combined with
+`--diagram-only`). When populated, `generator` records `{"id": "model", "version": 1, "model": <discovery backend model or null>}`.
 
-When requested, the host computes per-file changed-line counts and binary flags from the frozen
-captured diff (`diff_file_stats`, preserving pure deletions and binary or mode-only files), ranks
-all changed files by descending `added_lines + removed_lines` (then path), selects the top 25
+When requested on a non-empty diff, the host runs summary generation after confidence scoring. It
+computes per-file changed-line counts and binary flags from the frozen captured diff
+(`diff_file_stats`, preserving pure deletions and binary or mode-only files), ranks all changed
+files by descending `added_lines + removed_lines` (then path), selects the top 25
 (`CHANGE_SUMMARY_MAX_FILES = 25`), and records `total_files` and `more_files`. One fresh read-only
-invocation on the `discovery` (`[phases.review]`) backend with a `HostToolBinding` (`host_tools={}`,
-terminal `structured_output` only, carved ledger `limit=4`, 120 s wall cap, `DaydreamPhase.REVIEW`,
-`stage="committed-summary"`) reads a dispatch-token-framed bounded diff packet (24 KiB water-filled
-excerpts across the top 25 files, never PR title/body/context) and writes only `overview` (1–600
-chars), `key_changes` (1–8 bullets, 1–240 chars), and one `description` (1–200 chars) per selected
-file. Under `HostedReviewPolicy`, hosted Pi uses the strictly narrower
-`HOSTED_PI_SUBMISSION_TOOLS` grant (`read`, `find`, `ls`, `grep`, `structured_output`).
+invocation on the `discovery` (`[phases.review]`) backend keeps native read-only tools plus
+terminal `structured_output` (without host lookup or admission tools: `HostToolBinding` with no
+`host_tools`, carved ledger `limit=4`, 120 s wall cap, `DaydreamPhase.REVIEW`,
+`stage="committed-summary"`, and receipt validation via `CHANGE_SUMMARY_RECEIPT_SCHEMA`). Under
+`HostedReviewPolicy`, hosted Pi uses its narrower submission grant under the
+[hosted operator policy](#hosted-operator-policy). The prompt supplies a dispatch-token-framed
+bounded diff packet (24 KiB water-filled excerpts across the top 25 files, never PR
+title/body/context), and the model writes only `overview` (1–600 chars), `key_changes` (1–8
+bullets, 1–240 chars), and one `description` (1–200 chars) per selected file.
 
 The host strips, redacts (`redact_structured_text`), and validates every model-written string as
-single-line plain text (rejecting control/bidi characters, `<!--`/`-->`, raw HTML tags, code fences,
-and Markdown links/images), merges descriptions onto host-computed stats, and rejects mismatched
-paths or bounds as correctable `HostToolRejected` errors. Failures, stops, or a spent schedule
-ledger log a warning, never fail the review or append to `execution`, and seal
-`unavailable: "generation_failed"`. Empty diffs seal `"no_changes"`. A non-cancelled review whose
-source integrity is intact and whose ledger still has budget gets its requested summary even when
-coverage is incomplete; cancelled runs and `source_integrity` failures seal `"incomplete_review"`.
-`validate_committed_result` enforces the XOR between populated fields and `unavailable`, empty-diff
-and cancellation/integrity rules, exact diff path membership, counts, binary flags, descending-churn
-order, and plain-text bounds. When populated, local reports render a `## Change summary` section
-with escaped text and Markdown table cells.
+single-line plain text (rejecting Unicode control/bidi characters via `has_unicode_controls`,
+HTML/XML tags, comments or directives, backtick/tilde code fences, and Markdown links/images or
+link reference definitions), merges descriptions onto host-computed stats, and rejects mismatched
+paths or bounds as correctable `HostToolRejected` errors. Failures (including hosted policy
+refusals), stops, or a spent schedule ledger log a warning, never fail the review or append to
+`execution`, and seal `unavailable: "generation_failed"`. A cancellation that lands during the
+summary call (after the review itself finished) also seals `"generation_failed"`. Unavailable
+reasons take precedence in order: `"not_requested"`, then `"incomplete_review"` (cancelled runs
+and `source_integrity` failures), then `"no_changes"` (empty diffs), then `"generation_failed"`.
+A non-cancelled review whose source integrity is intact and whose ledger still has budget gets its
+requested summary even when coverage is incomplete.
+
+`validate_committed_result` enforces the XOR between populated fields and `unavailable`, reason
+rules for cancellation/source integrity and empty diffs, diff-path subset membership and uniqueness,
+file counts (`total_files`, `len(files)`, `more_files`), binary flags, descending-churn ordering
+of the sealed rows, and plain-text bounds; it does not re-derive per-file line counts from the
+diff or confirm that the sealed rows are the top-ranked 25. When populated, local reports render a
+`## Change summary` section as a single escaped HTML block (`<p>`, `<ul>`, `<table>`, optional
+overflow `<p><em>...</em></p>`) so neither model prose nor file paths are parsed as Markdown.
 
 ### Assignment policy and work
 
@@ -836,7 +848,7 @@ environment cannot supply hosted authority.
 | Backend | Native Pi |
 | Provider / model | Operator-selected nonblank strings supported by the isolated native configuration |
 | Native baseline | Official Pi 1.6.0 / Node 24.18.1 |
-| Model tools | Stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission (policy `pi-read-only-v2`; opt-in change summaries use the narrower `HOSTED_PI_SUBMISSION_TOOLS` subset without `review_source` or `review_admit`) |
+| Model tools | Two exact read-only grants (policy `pi-read-only-v2`): review work uses `HOSTED_PI_TOOLS` (stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission), and host-tool-less submissions such as opt-in [change summaries](#change-summary) use the strictly narrower `HOSTED_PI_SUBMISSION_TOOLS` (`HOSTED_PI_TOOLS` without `review_source` or `review_admit`). Hosted Pi enforces an exact match for each mode. |
 | Source preparation | Explicit `trusted_prepared_source=True` operator attestation |
 
 Prepare `agent_dir` separately from target and ambient user configuration. Only

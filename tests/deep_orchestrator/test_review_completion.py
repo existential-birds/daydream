@@ -195,7 +195,9 @@ async def test_snapshot_boundaries(
         published_report = (review.repo / '.review-output.md').read_text()
         assert 'Confidence: 3/5. Implementation issues: ' in published_report
         assert '## Change summary' in published_report
-        assert '| <code>api.py</code> | +1 / -1 | Updated api.py \\| check &lt; 1. |' in published_report
+        assert '<tr><td><code>api.py</code></td><td>+1 / -1</td><td>Updated api.py | check &lt; 1.</td></tr>' in (
+            published_report
+        )
         data = review.load()
         result = data['terminal_result']
         assert result['analysis_state'] == 'complete'

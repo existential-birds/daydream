@@ -1,5 +1,7 @@
 from typing import Any
 
+from daydream.committed_review_model import built_change_summary
+from daydream.committed_review_output import render_change_summary_section
 from daydream.deep.render import (
     insert_change_summary_section,
     insert_diagrams_section,
@@ -56,10 +58,21 @@ def test_empty_report_retains_attributed_rationale_and_unproduced_checks_through
     diagram = insert_diagrams_section(once, _BLOCKS)
     replaced = insert_diagrams_section(diagram, '<details>replacement</details>')
     assert insert_diagrams_section(replaced, '') == once
-    summarized = insert_change_summary_section(diagram, '## Change summary\n\nSummary body.')
-    assert insert_change_summary_section(summarized, '## Change summary\n\nSummary body.') == summarized
-    assert insert_change_summary_section(summarized, '') == diagram
-    assert insert_review_context(summarized, context, terminal).count('## Change summary') == 1
+    rendered = render_change_summary_section(built_change_summary(
+        overview='## Findings',
+        key_changes=['Updated pkg/__init__.py.'],
+        files=[
+            {'path': 'pkg/__init__.py', 'added_lines': 3, 'removed_lines': 1, 'binary': False, 'description': 'Init.'},
+            {'path': 'we|ird.py', 'added_lines': 1, 'removed_lines': 0, 'binary': False, 'description': 'Pipe | path.'},
+        ],
+        total_files=2,
+        model='m',
+    ))
+    summary_report = insert_change_summary_section('# Review\n', rendered)
+    assert insert_change_summary_section(summary_report, rendered) == summary_report
+    assert insert_change_summary_section(summary_report, '') == '# Review\n'
+    assert '<p>## Findings</p>' in rendered
+    assert '<code>pkg/__init__.py</code>' in rendered and '<code>we|ird.py</code>' in rendered
     assert insert_review_context(diagram, context, terminal).count('## Review outcome') == 1
     assert 'Review warning' in once and held in once and 'Existing coverage' in once
     # Without a review heading or trailing newline, the section keeps the report's conventions.

@@ -322,7 +322,7 @@ class EvidenceDiagnostic:
     detail: str = ""
 
 
-def _has_unicode_controls(value: str) -> bool:
+def has_unicode_controls(value: str) -> bool:
     """Reject C0/C1 controls and bidi/line-separator format characters."""
     return any(
         unicodedata.category(ch) in _CONTROL_CATEGORIES
@@ -355,7 +355,7 @@ def _admit_identity_label(
         return None, EvidenceDiagnostic(_DIAG_IDENTITY_UNSAFE_CHARS, context)
     if len(value) > max_chars:
         return None, EvidenceDiagnostic(_DIAG_IDENTITY_TOO_LONG, context)
-    if _has_unicode_controls(value):
+    if has_unicode_controls(value):
         return None, EvidenceDiagnostic(_DIAG_IDENTITY_UNSAFE_CHARS, context)
     if redact_structured_text(value) != value:
         return None, EvidenceDiagnostic(_DIAG_IDENTITY_REDACTED, context)
@@ -419,7 +419,7 @@ def _admit_json_value(value: Any, depth: int = 0) -> tuple[Any, EvidenceDiagnost
     if isinstance(value, dict):
         admitted_map: dict[str, Any] = {}
         for key, item in value.items():
-            if not isinstance(key, str) or _has_unicode_controls(key):
+            if not isinstance(key, str) or has_unicode_controls(key):
                 return None, EvidenceDiagnostic(_DIAG_JSON_VALUE, "json_key")
             item_value, item_diagnostic = _admit_json_value(item, depth + 1)
             if item_diagnostic is not None:
@@ -1120,6 +1120,7 @@ __all__ = [
     "create_backend",
     "effective_fanout_concurrency",
     "fanout_concurrency_from_environment",
+    "has_unicode_controls",
     "is_adapter_instance",
     "load_adapters",
     "retry_policy_from_environment",

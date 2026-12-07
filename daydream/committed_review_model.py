@@ -13,6 +13,8 @@ from typing import Any
 
 import jsonschema
 
+from daydream.backends import has_unicode_controls
+from daydream.deep.diff import assignment_file_sets, diff_file_churn_key
 from daydream.host_tools import _MAX_ARGUMENT_BYTES
 from daydream.immutable_review import IMMUTABLE_REVIEW_INPUT_SCHEMA, validate_immutable_input
 from daydream.json_utils import canonical_json, validate_json_schema
@@ -213,8 +215,7 @@ CHANGE_SUMMARY_OVERVIEW_MAX_CHARS = 600
 CHANGE_SUMMARY_MAX_BULLETS = 8
 CHANGE_SUMMARY_BULLET_MAX_CHARS = 240
 CHANGE_SUMMARY_FILE_DESC_MAX_CHARS = 200
-_SUMMARY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
-_SUMMARY_MARKUP_RE = re.compile(r"<!--|-->|```|!\[|\]\(|</?[A-Za-z]")
+_SUMMARY_MARKUP_RE = re.compile(r"-->|```|~~~|!\[|\][(:]|<[A-Za-z/!?]")
 REVIEW_CONFIDENCE_CRITERIA: tuple[str, ...] = (
     "Critical problems: the change is broken or unsafe on a main path "
     "(data loss, a security hole, or a crash) and needs rework before merge.",
@@ -263,7 +264,7 @@ def validate_summary_text(value: str, *, max_chars: int) -> str | None:
         return "must not be blank"
     if len(value) > max_chars:
         return f"exceeds {max_chars} characters"
-    if _SUMMARY_CONTROL_RE.search(value):
+    if has_unicode_controls(value):
         return "must be single-line plain text without control or bidi characters"
     if _SUMMARY_MARKUP_RE.search(value):
         return "must be plain text without HTML tags/comments, code fences, or Markdown links/images"
@@ -292,16 +293,7 @@ def built_change_summary(
     model: str | None,
 ) -> dict[str, Any]:
     """Build a populated sealed change_summary object from validated prose and host stats."""
-    rows = [
-        {
-            "path": entry["path"],
-            "added_lines": entry["added_lines"],
-            "removed_lines": entry["removed_lines"],
-            "binary": entry["binary"],
-            "description": entry["description"],
-        }
-        for entry in files
-    ]
+    rows = [dict(entry) for entry in files]
     return {
         "overview": overview,
         "key_changes": list(key_changes),
@@ -362,6 +354,13 @@ _CONFIDENCE_SCHEMA = strict_object({
         {"type": "null"},
     ]},
 })
+CHANGE_SUMMARY_KEY_CHANGES_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "minItems": 1,
+    "maxItems": CHANGE_SUMMARY_MAX_BULLETS,
+    "items": {"type": "string", "minLength": 1, "maxLength": CHANGE_SUMMARY_BULLET_MAX_CHARS},
+}
+CHANGE_SUMMARY_RECEIPT_SCHEMA = strict_object({"status": {"const": "accepted"}})
 _SUMMARY_FILE_SCHEMA = strict_object({
     "path": _TARGET_ID,
     "added_lines": {"type": "integer", "minimum": 0},
@@ -371,15 +370,7 @@ _SUMMARY_FILE_SCHEMA = strict_object({
 })
 _CHANGE_SUMMARY_SCHEMA = strict_object({
     "overview": {"type": ["string", "null"], "minLength": 1, "maxLength": CHANGE_SUMMARY_OVERVIEW_MAX_CHARS},
-    "key_changes": {"anyOf": [
-        {"type": "null"},
-        {
-            "type": "array",
-            "minItems": 1,
-            "maxItems": CHANGE_SUMMARY_MAX_BULLETS,
-            "items": {"type": "string", "minLength": 1, "maxLength": CHANGE_SUMMARY_BULLET_MAX_CHARS},
-        },
-    ]},
+    "key_changes": {"anyOf": [{"type": "null"}, CHANGE_SUMMARY_KEY_CHANGES_SCHEMA]},
     "files": {"anyOf": [
         {"type": "null"},
         {"type": "array", "minItems": 1, "maxItems": CHANGE_SUMMARY_MAX_FILES, "items": _SUMMARY_FILE_SCHEMA},
@@ -644,8 +635,7 @@ def _validate_change_summary(
         raise ValueError("empty diff change_summary must be unavailable as not_requested or no_changes")
     if not populated:
         return
-    changed_files = {part["file"] for part in assignments}
-    binary_files = {part["file"] for part in assignments if part.get("binary")}
+    changed_files, binary_files = assignment_file_sets(assignments)
     rows = summary["files"]
     if (
         summary["total_files"] != len(changed_files)
@@ -658,20 +648,15 @@ def _validate_change_summary(
         raise ValueError("change_summary files must be unique paths from the captured diff")
     if any(row["binary"] != (row["path"] in binary_files) for row in rows):
         raise ValueError("change_summary binary flags differ from captured diff")
-    if rows != sorted(rows, key=lambda r: (-(r["added_lines"] + r["removed_lines"]), r["path"])):
+    if rows != sorted(rows, key=diff_file_churn_key):
         raise ValueError("change_summary files must be ordered by descending changed lines then path")
-    if validate_summary_text(summary["overview"], max_chars=CHANGE_SUMMARY_OVERVIEW_MAX_CHARS) is not None:
-        raise ValueError("change_summary overview violates plain-text bounds")
-    if any(
-        validate_summary_text(bullet, max_chars=CHANGE_SUMMARY_BULLET_MAX_CHARS) is not None
-        for bullet in summary["key_changes"]
+    for label, values, limit in (
+        ("overview", (summary["overview"],), CHANGE_SUMMARY_OVERVIEW_MAX_CHARS),
+        ("key_changes", summary["key_changes"], CHANGE_SUMMARY_BULLET_MAX_CHARS),
+        ("file description", (row["description"] for row in rows), CHANGE_SUMMARY_FILE_DESC_MAX_CHARS),
     ):
-        raise ValueError("change_summary key_changes violates plain-text bounds")
-    if any(
-        validate_summary_text(row["description"], max_chars=CHANGE_SUMMARY_FILE_DESC_MAX_CHARS) is not None
-        for row in rows
-    ):
-        raise ValueError("change_summary file description violates plain-text bounds")
+        if any(validate_summary_text(text, max_chars=limit) is not None for text in values):
+            raise ValueError(f"change_summary {label} violates plain-text bounds")
 
 
 def _validate_work(records: list[dict[str, Any]], work: dict[str, dict[str, Any]],

@@ -19,6 +19,15 @@ from daydream.backends import (
 )
 
 
+def extract_summary_packet(prompt: str) -> dict[str, Any]:
+    """Parse the dispatch-token-framed JSON packet from a change-summary prompt."""
+    token = prompt.split(" ", 1)[0]
+    lines = prompt.splitlines()
+    marker = next(index for index, line in enumerate(lines) if "Change summary diff packet" in line)
+    packet: dict[str, Any] = json.loads(lines[marker + 1].removeprefix(f"{token} "))
+    return packet
+
+
 class StubBackend:
     """Emit realistic review/fix results and record calls for pipeline assertions."""
 
@@ -172,10 +181,7 @@ class StubBackend:
             assert review_instructions is not None
             host_tools.configure_schema(output_schema)
             if "change summary diff packet" in prompt.lower():
-                token = prompt.split(" ", 1)[0]
-                lines = prompt.splitlines()
-                marker = next(i for i, line in enumerate(lines) if "Change summary diff packet" in line)
-                packet = json.loads(lines[marker + 1].removeprefix(f"{token} "))
+                packet = extract_summary_packet(prompt)
                 summary_payload = {
                     "overview": "Updates repository files.",
                     "key_changes": ["Updated changed files."],

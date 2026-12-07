@@ -239,6 +239,8 @@ def _parse_args(argv: list[str] | None = None) -> RunConfig:
     # Diagram modifies review, while diagram-only replaces it; the two modes are incompatible.
     if args.diagram is not None and args.diagram_only is not None:
         parser.error("--diagram cannot be combined with --diagram-only")
+    if args.change_summary and args.diagram_only is not None:
+        parser.error("--summary cannot be combined with --diagram-only")
 
     # Every message below names flags the parser accepts: unattended fixing must also confirm its gate.
     fix = "--fix" if args.assume == "yes" or not args.non_interactive else "--fix --yes"

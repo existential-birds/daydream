@@ -59,14 +59,25 @@ def iter_diff_blocks(diff: str) -> Iterator[tuple[str, str]]:
             yield path, block
 
 
+def assignment_file_sets(assignments: Sequence[Mapping[str, Any]]) -> tuple[set[str], set[str]]:
+    """Return ``(changed_files, binary_files)`` derived from planned assignments."""
+    changed_files = {part["file"] for part in assignments}
+    binary_files = {part["file"] for part in assignments if part.get("binary")}
+    return changed_files, binary_files
+
+
+def diff_file_churn_key(row: Mapping[str, Any]) -> tuple[int, str]:
+    """Order diff-stat rows by descending changed lines, breaking ties lexicographically by path."""
+    return (-(row["added_lines"] + row["removed_lines"]), row["path"])
+
+
 def diff_file_stats(diff: str, assignments: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Compute per-file line counts and binary flags from the full captured diff, ordered by churn.
 
     Uses ``iter_diff_blocks`` rather than ``parse_hunks`` so pure deletions and binary or mode-only
     changes are preserved and reconciled against ``assignments``.
     """
-    changed_files = {part["file"] for part in assignments}
-    binary_files = {part["file"] for part in assignments if part.get("binary")}
+    changed_files, binary_files = assignment_file_sets(assignments)
     counts: dict[str, list[int]] = {path: [0, 0] for path in changed_files}
     for path, block in iter_diff_blocks(diff):
         if path not in counts or path in binary_files:
@@ -85,7 +96,7 @@ def diff_file_stats(diff: str, assignments: Sequence[Mapping[str, Any]]) -> list
         {"path": path, "added_lines": added, "removed_lines": removed, "binary": path in binary_files}
         for path, (added, removed) in counts.items()
     ]
-    rows.sort(key=lambda row: (-(row["added_lines"] + row["removed_lines"]), row["path"]))
+    rows.sort(key=diff_file_churn_key)
     return rows
 
 

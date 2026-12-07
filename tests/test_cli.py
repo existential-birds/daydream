@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,8 @@ import pytest
 from daydream import cli
 from daydream.commands.improve import _parse_improve_args
 from daydream.commands.review import _parse_args
-from daydream.run_config import RunConfig
+from daydream.config_file import DaydreamFileConfig
+from daydream.run_config import RunConfig, change_summary_enabled
 from daydream.trajectory import DOCUMENT_SUFFIX, read_document_view
 from daydream.trajectory.journal import read_journal
 from daydream.trajectory.view import SNAPSHOT_EVENT
@@ -100,7 +102,10 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: py
             {"output_mode": "review", "findings_out": "findings/findings.json", "assume": None,
              "change_summary": None},
         ),
-        (["--fix", "--yes", "/tmp/project"], {"output_mode": "loop", "assume": "yes"}),
+        (
+            ["--fix", "--yes", "--no-summary", "/tmp/project"],
+            {"output_mode": "loop", "assume": "yes", "change_summary": False},
+        ),
         (
             ["--flow", "x", "--yes", "/tmp/project"],
             {"output_mode": "review", "assume": "yes", "flow_name": "x"},
@@ -128,16 +133,10 @@ def test_compatible_cli_vectors_resolve_coherent_configuration(
         _parse_args(["--help-all"])
     help_out = capsys.readouterr().out
     assert "--verbose" in help_out and "--log" not in help_out
-    from dataclasses import replace
-
-    from daydream.config_file import DaydreamFileConfig
-    from daydream.run_config import change_summary_enabled
-
-    no_summary = _cfg(monkeypatch, ["--no-summary", "/tmp/project"])
-    assert no_summary.change_summary is False
-    assert change_summary_enabled(replace(no_summary, file_config=DaydreamFileConfig(change_summary=True))) is False
-    assert change_summary_enabled(RunConfig(file_config=DaydreamFileConfig(change_summary=True))) is True
-    assert change_summary_enabled(RunConfig()) is False
+    if config.change_summary is False:
+        assert change_summary_enabled(replace(config, file_config=DaydreamFileConfig(change_summary=True))) is False
+        assert change_summary_enabled(RunConfig(file_config=DaydreamFileConfig(change_summary=True))) is True
+        assert change_summary_enabled(RunConfig()) is False
 
 
 def _cfg(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> RunConfig:
@@ -161,7 +160,7 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
         (["--fix", "--yes", "--findings-out", "f.json", "/tmp/repo"], "--findings-out exports"),
         (["--diagram", "both", "--diagram-only", "sequence", "/tmp/repo"], "--diagram-only"),
         (["--diagram-only", "sequence", "--yes", "/tmp/repo"], "it does not apply to --diagram-only"),
-        (["--summary", "--no-summary", "/tmp/repo"], "not allowed with argument"),
+        (["--summary", "--diagram-only", "sequence", "/tmp/repo"], "--summary cannot be combined with --diagram-only"),
         # Per-phase flags of earlier releases are ordinary unknown options, and no current option extends one.
         *(([f"{flag}=x", str(tmp_path)], f"unrecognized arguments: {flag}=x") for flag in (
             "--review-backend", "--fix-backend", "--test-backend", "--exploration-model", "--review-model",
