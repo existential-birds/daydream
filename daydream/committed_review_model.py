@@ -211,7 +211,10 @@ INVESTIGATION_KINDS = frozenset({"discovery", "follow_up", "cross_assignment"})
 WORK_KINDS = [*sorted(INVESTIGATION_KINDS), "challenge"]
 CONFIDENCE_SCORER_VERSION = 1
 RISK_SCORER_VERSION = 1
-RISK_LEVELS: tuple[str, ...] = ("low", "medium", "high", "critical")
+REVIEW_RISK_INSTRUCTION = (
+    "Classify the inherent operational and security risk level of this code change "
+    "based strictly on what the changed code does, not on file names or paths."
+)
 REVIEW_RISK_CRITERIA: Mapping[str, str] = MappingProxyType({
     "low": (
         "Low risk: isolated, easily reversible change with narrow behavioral impact "
@@ -236,6 +239,7 @@ REVIEW_RISK_CRITERIA: Mapping[str, str] = MappingProxyType({
         "a breach, data loss, or severe irreversible harm)."
     ),
 })
+RISK_LEVELS: tuple[str, ...] = tuple(REVIEW_RISK_CRITERIA)
 CHANGE_SUMMARY_GENERATOR_VERSION = 1
 CHANGE_SUMMARY_MAX_FILES = 25
 CHANGE_SUMMARY_OVERVIEW_MAX_CHARS = 600

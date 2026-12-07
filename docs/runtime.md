@@ -329,7 +329,8 @@ every target was host-decided (binary or System 1 non-behavioral triage) so no i
 ran; `scorer_unavailable` when no scorer can run; or `scorer_failed` when no scorer returned a
 usable answer (an error, a stop, an unusable or injection-flagged answer, or a judge the
 remaining schedule ledger could not fund). Scorer failures are logged, never fail the review and
-never append to `execution`.
+never append to `execution`; a cancellation during the confidence judge call after the review
+finished also seals `scorer_failed`.
 
 Otherwise, when nothing recorded so far rules out complete coverage, a review with no delivered
 findings seals `5` without calling a judge (`scorer` still names the scorer that would have
@@ -343,9 +344,11 @@ as untrusted data) to choose an integer from `0` to `4`. Scorers share
    environment; it does not require `DAYDREAM_SYSTEM1_ENABLED` or enable any other System 1
    feature. System 1's `ScoreAnswer.score` is rounded half up and clamped to `0`–`4`, and raw
    response metadata (response model, float score, per-level probabilities when present,
-   injection probability, and `usage` with `prompt_tokens`, `completion_tokens`, `cached_tokens`,
-   and `cost_usd`, each `null` when the Decisions response reported none) is retained in
-   `settings.system1_confidence`. The run's usage ledger keeps charging the call as before.
+   injection probability, and `usage` with non-null `prompt_tokens` and `completion_tokens`,
+   `cached_tokens` or `null` when absent, and `cost_usd` matching the amount charged to the usage
+   ledger — the response's `cost`, or the host's price-table estimate when omitted, `null` only for
+   an unpriced model) is retained in `settings.system1_confidence`. The run's usage ledger charges
+   the call under the challenge phase.
 2. **Reviewer model (`model`)**, one fresh read-only `run_agent` call on the `challenge`
    backend with a carved ledger budget (small call limit, at most two minutes within the review
    deadline), default on non-hosted reviews and fallback when System 1 yields nothing usable
@@ -379,37 +382,34 @@ host-composed rationale.
 
 When requested on a complete review where at least one investigation assignment ran — including a
 clean review with `findings == []` — the host runs the risk judge sequentially after confidence
-scoring and before change-summary generation. The judge reads only a bounded untrusted diff packet
-(`_risk_packet`: up to 32 non-binary files in diff order with 24 KiB water-filled excerpts shared
-with `_summary_packet`, plus file/line totals and up to 64 omitted file stat entries), framed with
-a fresh dispatch token; it never reads findings, the change summary, or pull request title, body,
-or author context. Scorers share `RISK_SCORER_VERSION = 1` and resolve in order:
+scoring and before change-summary generation. The judge is given only a bounded untrusted diff
+packet (`_risk_packet`: up to 32 non-binary files in diff order sharing the single 24 KiB excerpt
+budget `_DIFF_EXCERPT_BUDGET_BYTES` and water-fill helper `_waterfill_diff_excerpts` with
+`_summary_packet`, plus file/line totals and up to 64 omitted file stat entries); it is never given
+findings, the change summary, or pull request title, body, or author context.
 
-1. **System 1 (`system1`)** when standalone `DAYDREAM_SYSTEM1_SCORE_RISK` and `OPENROUTER_API_KEY`
-   are set in the schedule environment (independent of `DAYDREAM_SYSTEM1_ENABLED`), evaluating a
-   `ChoiceQuestion` over `RISK_LEVELS` with the injection guard under
-   `phase_scope(DaydreamPhase.CHALLENGE, stage="system1-risk")`; response metadata (`model`,
-   `choice`, `probabilities` when present, `injection_probability`, and the same `usage` object as
-   `settings.system1_confidence`) is sealed in `settings.system1_risk`.
-2. **Reviewer model (`model`)**, one fresh read-only `run_agent` call on the `challenge`
-   (`[phases.arbiter]`) backend with a carved ledger (`limit=4`, 120 s wall cap,
-   `DaydreamPhase.CHALLENGE`, `stage="committed-risk"`), keeping the backend's normal read-only
-   tools without a host-tool endpoint and requiring JSON `{"level": ...}`
-   (`require_full_schema=True`); default outside hosted reviews and fallback when System 1 yields
-   nothing usable.
-3. **Hosted reviews** (`HostedReviewPolicy`) judge only with System 1 under the
-   [hosted operator policy](#hosted-operator-policy) (no hosted Pi fallback): without
-   `DAYDREAM_SYSTEM1_SCORE_RISK` and `OPENROUTER_API_KEY` they seal `unrated: "scorer_unavailable"`,
-   and an unusable or injection-flagged System 1 answer seals `unrated: "scorer_failed"`.
+Scorers share `RISK_SCORER_VERSION = 1` and follow the same System 1 → non-hosted reviewer-model →
+hosted System-1-only resolution ladder as [review confidence](#review-confidence), with these
+risk-specific parameters:
+
+- **System 1 (`system1`):** gated by standalone `DAYDREAM_SYSTEM1_SCORE_RISK` (with
+  `OPENROUTER_API_KEY`), evaluating a `ChoiceQuestion` over the keys of `REVIEW_RISK_CRITERIA` with
+  the injection guard under `phase_scope(DaydreamPhase.CHALLENGE, stage="system1-risk")`, sealing
+  `model`, `choice`, `probabilities` when present, `injection_probability`, and the same `usage`
+  object in `settings.system1_risk`.
+- **Reviewer model (`model`, non-hosted only):** runs on `challenge` (`[phases.arbiter]`) under
+  `stage="committed-risk"` (`limit=4`, 120 s wall cap), framing the diff packet in the prompt with
+  a fresh dispatch token, keeping the backend's normal read-only repository tools without a
+  host-tool endpoint, and requiring JSON `{"level": ...}` (`require_full_schema=True`).
 
 The host composes `rationale` (1–240 characters, plain text, no model-written or repository prose)
-from `REVIEW_RISK_CRITERIA[level]` and the diff's file and line totals. Judge failures (including
-hosted policy refusals), stops, injection trips without a fallback, or a spent schedule ledger log
-a warning, never fail the review or append to `execution`, and seal `unrated: "scorer_failed"` (a
-cancellation landing during the risk call after the review finished also seals `"scorer_failed"`).
-Unrated reasons take precedence at seal in order: `"not_requested"`, then `"incomplete_coverage"`
-(`analysis_state != "complete"`), then `"nothing_reviewed"` (no investigation work ran), then the
-recorded result or `"scorer_unavailable"`.
+from `REVIEW_RISK_CRITERIA[level]` and the diff's file and line totals. Judge failures, stops,
+injection trips without a fallback, or a spent schedule ledger log a warning, never fail the review
+or append to `execution`, and seal `unrated: "scorer_failed"` (a cancellation landing during the
+risk call after the review finished also seals `"scorer_failed"`). Unrated reasons take precedence
+at seal in order: `"not_requested"`, then `"incomplete_coverage"` (`analysis_state != "complete"`),
+then `"nothing_reviewed"` (no investigation work ran), then the recorded result or
+`"scorer_unavailable"`.
 
 `validate_committed_result` enforces the XOR between (`level`, `rationale`, `scorer`) and
 `unrated`, refuses `unrated == "incomplete_coverage"` on a complete review, and requires `unrated`

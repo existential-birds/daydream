@@ -77,7 +77,7 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: py
                 "--copy",
                 "b.env",
                 "--summary",
-                "--risk",
+                "--no-risk",
                 "/tmp/project",
             ],
             {
@@ -95,7 +95,7 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: py
                 "ignore_paths": [".planning", "vendor"],
                 "extra_copy": [Path("a.env"), Path("b.env")],
                 "change_summary": True,
-                "risk": True,
+                "risk": False,
             },
         ),
         (
@@ -105,8 +105,8 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: py
              "change_summary": None, "risk": None},
         ),
         (
-            ["--fix", "--yes", "--no-summary", "--no-risk", "/tmp/project"],
-            {"output_mode": "loop", "assume": "yes", "change_summary": False, "risk": False},
+            ["--fix", "--yes", "--no-summary", "--risk", "/tmp/project"],
+            {"output_mode": "loop", "assume": "yes", "change_summary": False, "risk": True},
         ),
         (
             ["--flow", "x", "--yes", "/tmp/project"],
@@ -135,13 +135,12 @@ def test_compatible_cli_vectors_resolve_coherent_configuration(
         _parse_args(["--help-all"])
     help_out = capsys.readouterr().out
     assert "--verbose" in help_out and "--log" not in help_out
-    for file_value in (True, False, None):
-        file_cfg = DaydreamFileConfig(change_summary=file_value, risk=file_value)
-        merged = replace(config, file_config=file_cfg)
+    for summary_file, risk_file in ((True, False), (False, None), (None, True)):
+        merged = replace(config, file_config=DaydreamFileConfig(change_summary=summary_file, risk=risk_file))
         assert change_summary_enabled(merged) is (
-            config.change_summary if config.change_summary is not None else bool(file_value)
+            config.change_summary if config.change_summary is not None else bool(summary_file)
         )
-        assert risk_enabled(merged) is (config.risk if config.risk is not None else bool(file_value))
+        assert risk_enabled(merged) is (config.risk if config.risk is not None else bool(risk_file))
 
 
 def _cfg(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> RunConfig:

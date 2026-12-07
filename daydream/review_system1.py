@@ -19,7 +19,11 @@ from typing import Any, Literal, TypeVar
 
 import anyio
 
-from daydream.committed_review_model import REVIEW_CONFIDENCE_CRITERIA, REVIEW_RISK_CRITERIA
+from daydream.committed_review_model import (
+    REVIEW_CONFIDENCE_CRITERIA,
+    REVIEW_RISK_CRITERIA,
+    REVIEW_RISK_INSTRUCTION,
+)
 from daydream.deep.dependency import _LANG_BY_EXT, _resolve_import
 from daydream.first_message_context import (
     CLAIM_DIFF_EXCERPT_MAX_BYTES,
@@ -218,10 +222,7 @@ REVIEW_CONFIDENCE_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard(
 
 REVIEW_RISK_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
     "change_risk": ChoiceQuestion(
-        instructions=(
-            "Classify the inherent operational and security risk level of this code change "
-            "based strictly on what the changed code does, not on file names or paths."
-        ),
+        instructions=REVIEW_RISK_INSTRUCTION,
         criteria=REVIEW_RISK_CRITERIA,
     ),
 })
@@ -1590,16 +1591,10 @@ async def _evaluate_review_scorer(
         )
         return None
     assert outcome.response is not None
-    usage = outcome.response.usage
     meta: dict[str, Any] = {
         "model": outcome.response.model,
         "injection_probability": outcome.noul(INJECTION_QUESTION_KEY),
-        "usage": {
-            "prompt_tokens": usage.input_tokens,
-            "completion_tokens": usage.output_tokens,
-            "cached_tokens": usage.cached_tokens,
-            "cost_usd": usage.cost_usd,
-        },
+        "usage": outcome.response.usage.to_usage_dict(),
     }
     if answer.probabilities:
         meta["probabilities"] = dict(answer.probabilities)
@@ -1643,10 +1638,7 @@ async def score_review_risk(
         client=client,
         packet=packet,
         questions=REVIEW_RISK_QUESTIONS,
-        extract=lambda outcome: (
-            choice if (choice := outcome.choice("change_risk")) is not None and choice.choice in REVIEW_RISK_CRITERIA
-            else None
-        ),
+        extract=lambda outcome: outcome.choice("change_risk"),
         session_id=session_id,
         remaining_s=remaining_s,
     )

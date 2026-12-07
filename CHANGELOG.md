@@ -26,10 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     non-hosted reviews), local console/report display beside confidence when requested, or a typed
     `unrated` reason (`not_requested`, `incomplete_coverage`, `nothing_reviewed`,
     `scorer_unavailable`, `scorer_failed`) ([#2050](https://github.com/existential-birds/daydream/issues/2050)).
+
   Earlier versions 22–25 are refused; consumers pinned to 22–25 must update.
 - Sealed `settings.system1_confidence` and `settings.system1_risk` now record `usage`
-  (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `cost_usd`, each `null` when absent)
-  from the OpenRouter Decisions response while continuing to charge the run usage ledger
+  (`prompt_tokens`, `completion_tokens`, `cached_tokens` or `null` when absent, and `cost_usd`
+  matching the amount charged to the usage ledger — the response's cost or the host's price-table
+  estimate, `null` only for an unpriced model) from the OpenRouter Decisions response while
+  continuing to charge the run usage ledger
   ([#2053](https://github.com/existential-birds/daydream/issues/2053)).
 
 ## [0.44.0] - 2026-12-07

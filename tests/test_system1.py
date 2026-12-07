@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -78,7 +79,6 @@ from daydream.review_system1 import (
     prepare_cross_assignment_plan,
     prepare_review_prefetch_hints,
     resolve_fast_phase_spec,
-    score_review_confidence,
     triage_improve_vet_candidates,
 )
 from daydream.run_config import FrozenAuthorDescription, RunConfig
@@ -254,13 +254,18 @@ def _scripted_review_agent(
 
     async def execute(backend: Any, _cwd: Path, prompt: str, **kwargs: Any) -> tuple[Any, None, str | None]:
         if kwargs.get("host_tools") is None and "review confidence findings packet" in prompt.lower():
-            dispatches.append({"kind": "confidence", "read_only": kwargs.get("read_only"), "prompt": prompt})
+            dispatches.append({"kind": "confidence", "read_only": kwargs.get("read_only")})
             if confidence_exc is not None:
                 raise confidence_exc
             out: tuple[Any, None, str | None] = confidence_result
             return out
         if kwargs.get("host_tools") is None and "review risk diff packet" in prompt.lower():
-            dispatches.append({"kind": "risk", "read_only": kwargs.get("read_only"), "prompt": prompt})
+            dispatches.append({
+                "kind": "risk",
+                "read_only": kwargs.get("read_only"),
+                "backend_model": getattr(backend, "model", None),
+                "prompt": prompt,
+            })
             if risk_exc is not None:
                 raise risk_exc
             risk_out: tuple[Any, None, str | None] = risk_result
@@ -1654,14 +1659,16 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         output_mode="review",
         frozen_author_description=FrozenAuthorDescription(head_sha, secret_author_prose),
     )
-    res_off = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg, risk=True))
+    res_off = await run_committed_review(CommittedReviewRequest(
+        repo, base_sha, config=replace(cfg, review_model="pi-review"), risk=True,
+    ))
     val_off = res_off.to_dict()
     validate_committed_result(val_off)
     assert [d["kind"] for d in dispatches_off] == ["discovery", "risk"]
-    assert dispatches_off[0]["advisory_hints"] is None
+    assert dispatches_off[0]["advisory_hints"] is None and dispatches_off[0]["backend_model"] == "pi-review"
     assert "Advisory hints:" not in dispatches_off[0]["system"]
     assert dispatches_off[0]["targets"][0] == "README.md"
-    assert dispatches_off[1]["read_only"] is True and secret_author_prose not in dispatches_off[1]["prompt"]
+    assert dispatches_off[1]["backend_model"] == "pi-full" and secret_author_prose not in dispatches_off[1]["prompt"]
     assert val_off["confidence"] == {
         "score": 5,
         "rationale": "Complete review with no findings.",
@@ -2013,8 +2020,13 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     assert s1_conf_requests[0]["state"]["change"] == {"changed_files": 3, "planned_targets": 3}
     assert [f["severity"] for f in s1_conf_requests[0]["state"]["findings"]] == ["high", "low"]
     assert s1_conf_requests[0]["state"]["omitted_findings"] == 0
-    risk_state_json = json.dumps(s1_risk_requests[0]["state"])
-    assert all(text not in risk_state_json for text in ("Auth bypass", "Minor nit", secret_author_prose))
+    risk_state = s1_risk_requests[0]["state"]
+    assert set(risk_state) == {"change", "files"}
+    assert risk_state["change"] == {
+        "changed_files": 3, "added_lines": 6, "removed_lines": 6, "binary_files": 0, "omitted_files": 0,
+    }
+    assert [entry["path"] for entry in risk_state["files"]] == ["README.md", "auth/tokens.py", "pkg/service.py"]
+    assert "+VALUE = 0" in risk_state["files"][-1]["diff_excerpt"]
     assert val_s1["confidence"] == {
         "score": 3,
         "rationale": "Implementation issues: 2 findings to resolve (1 high, 1 low).",
@@ -2040,20 +2052,6 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         "probabilities": {"low": 0.05, "medium": 0.15, "high": 0.75, "critical": 0.05},
         "injection_probability": 0.02,
         "usage": {"prompt_tokens": 90, "completion_tokens": 0, "cached_tokens": None, "cost_usd": None},
-    }
-    # Unpriced confidence response with no cached_tokens or cost also seals null usage fields.
-    null_conf = await score_review_confidence(
-        client=_s1_client(
-            lambda _r: _s1_response(
-                {"merge_readiness": _score(3.0), "prompt_injection_attempt": _noul(0.01)},
-                tokens=40, model="custom/unpriced-s1-resp",
-            ),
-            model="custom/unpriced-s1",
-        ),
-        packet={"change": {"changed_files": 1, "planned_targets": 1}, "findings": [], "omitted_findings": 0},
-    )
-    assert null_conf is not None and null_conf[1]["usage"] == {
-        "prompt_tokens": 40, "completion_tokens": 0, "cached_tokens": None, "cost_usd": None,
     }
     s1_traj = read_trajectory(repo / ".daydream" / "runs" / val_s1["run_id"] / RUN_DOCUMENT_NAME)
     assert s1_traj["final_metrics"]["total_prompt_tokens"] == 150
@@ -2298,12 +2296,11 @@ async def test_committed_review_system1_zero_work_fast_paths(
     dispatches_docs, exec_docs = _scripted_review_agent()
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_docs, console=agent.console))
     res_docs = await run_committed_review(CommittedReviewRequest(
-        docs_repo, docs_base, config=RunConfig(backend="pi", output_mode="review"), risk=True,
+        docs_repo, docs_base, config=RunConfig(backend="pi", output_mode="review"),
     ))
     val_docs = res_docs.to_dict()
     validate_committed_result(val_docs)
     assert res_docs.complete and dispatches_docs == []
-    assert val_docs["risk"] == unrated_risk("nothing_reviewed")
     assert val_docs["settings"]["assignment_policy"]["planned_assignments"] == 0
     assert val_docs["assignments"][0]["system1_triaged"]["p_non_behavioral"] == pytest.approx(0.98004)
     docs_traj = read_trajectory(docs_repo / ".daydream" / "runs" / val_docs["run_id"] / RUN_DOCUMENT_NAME)

@@ -191,6 +191,16 @@ async def test_snapshot_boundaries(
 
         review.patch.setattr(review.backend, '_scripted_review', synthesize)
         assert await review.run(change_summary=True, risk=True) == 0
+        post_review_stages = [
+            stage for call in review.backend.calls
+            for marker, stage in (
+                ('review confidence findings packet', 'confidence'),
+                ('review risk diff packet', 'risk'),
+                ('change summary diff packet', 'summary'),
+            )
+            if marker in call['prompt'].lower()
+        ]
+        assert post_review_stages == ['confidence', 'risk', 'summary']
         assert collapse_panel_text(capsys).count(
             'Review complete: 3 confirmed findings. Confidence: 3/5. Risk: low.'
         ) == 1
@@ -247,7 +257,7 @@ async def test_snapshot_boundaries(
         review.patch.setattr(review.backend, '_scripted_review', exhaust)
         live, partial = review.pr, review.tmp / 'incomplete.json'
         capsys.readouterr()
-        assert await review.run(findings_out=str(partial)) == 0
+        assert await review.run(findings_out=str(partial), change_summary=True) == 0
         # The console says the review is unfinished, with what was left and the profile key that raises the
         # spent allowance, though the run exits 0; the report and the pull request notice say it once.
         allowance = ('The review used up its allowance before it finished; raise {0}reviewer_tool_call_budget{1} '
@@ -260,7 +270,7 @@ async def test_snapshot_boundaries(
             + allowance.format('', '') + ' Confidence: unscored (incomplete_coverage).') == 1
         incomplete_report = (review.repo / '.review-output.md').read_text()
         assert incomplete_report.count(allowance.format('<code>', '</code>')) == 1
-        assert 'Risk:' not in incomplete_report
+        assert '## Change summary' in incomplete_report and 'Risk:' not in incomplete_report
         exported = json.loads(partial.read_text())
         assert exported['terminal_result']['analysis_state'] == 'incomplete'
         # The cause is the discovery dispatch's own stop, not the unfinished work it left behind.
@@ -305,7 +315,6 @@ async def test_snapshot_boundaries(
     assert all(marker not in report for marker in ('PRIOR_FINDING', 'PRIOR_HELD', 'PRIOR_DIAGRAM', '## Change summary'))
     sealed_empty = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())
     assert sealed_empty['change_summary']['unavailable'] == 'no_changes'
-    assert sealed_empty['risk']['unrated'] == 'nothing_reviewed'
     assert 'Risk: unrated (nothing_reviewed).' in report
     assert 'No confirmed findings.' in report and result['run_id'] in report
     assert (review.repo / '.daydream/deep/review-output.md').read_text() == report
