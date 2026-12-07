@@ -8,6 +8,8 @@ existing deterministic order when System 1 is disabled, unavailable, or times ou
 
 from __future__ import annotations
 
+import logging
+import math
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -17,6 +19,7 @@ from typing import Any, Literal
 
 import anyio
 
+from daydream.committed_review_model import REVIEW_CONFIDENCE_CRITERIA
 from daydream.deep.dependency import _LANG_BY_EXT, _resolve_import
 from daydream.first_message_context import (
     CLAIM_DIFF_EXCERPT_MAX_BYTES,
@@ -28,6 +31,7 @@ from daydream.first_message_context import (
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repository_paths import git_observed_path_is_confined
 from daydream.system1 import (
+    INJECTION_QUESTION_KEY,
     ChoiceQuestion,
     DecisionOutcome,
     DecisionQuestion,
@@ -43,6 +47,8 @@ from daydream.system1 import (
 from daydream.trajectory import DaydreamPhase, get_current_recorder
 from daydream.tree_sitter_index import extract_imports, get_parser
 from daydream.tree_sitter_index.runtime import _query_for_language
+
+logger = logging.getLogger(__name__)
 
 # --- Shared review question sets (used by live dispatch and offline calibration) ---
 
@@ -198,6 +204,14 @@ BATCH_PAIR_COUPLING_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guar
         ),
         true_criteria="Batch A and Batch B modify interacting APIs, types, callers/callees, or shared state.",
         false_criteria="Batch A and Batch B are independent changes with no meaningful cross-batch interaction.",
+    ),
+})
+
+REVIEW_CONFIDENCE_QUESTION_KEY = "merge_readiness"
+REVIEW_CONFIDENCE_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
+    REVIEW_CONFIDENCE_QUESTION_KEY: ScoreQuestion(
+        instructions="Rate how ready this reviewed change is to merge, given the review's confirmed findings.",
+        criteria=REVIEW_CONFIDENCE_CRITERIA,
     ),
 })
 
@@ -1526,3 +1540,44 @@ async def triage_improve_vet_candidates(
 
     kept_indexed.sort(key=lambda item: item[0])
     return [finding for _, finding in kept_indexed], prefiltered
+
+
+# --- Review-level confidence scoring (#2043) ---
+
+
+async def score_review_confidence(
+    *,
+    client: System1Client,
+    packet: Mapping[str, Any],
+    session_id: str | None = None,
+    remaining_s: float | None = None,
+) -> tuple[int, dict[str, Any]] | None:
+    """Score merge readiness (0-4) with System 1 and return ``(score, calibration_meta)`` or ``None``."""
+    ready = client.with_remaining_budget(remaining_s)
+    if ready is None:
+        logger.warning("daydream system1: review confidence skipped (remaining budget exhausted)")
+        return None
+    outcome = await ready.evaluate(
+        packet,
+        REVIEW_CONFIDENCE_QUESTIONS,
+        phase=DaydreamPhase.CHALLENGE,
+        session_id=session_id,
+        record_usage=True,
+    )
+    response = outcome.response if outcome.ok and not injection_detected(outcome) else None
+    answer = outcome.score(REVIEW_CONFIDENCE_QUESTION_KEY) if response is not None else None
+    if response is None or answer is None:
+        logger.warning(
+            "daydream system1: review confidence unusable (fallback=%s, injection=%s)",
+            outcome.fallback_reason,
+            outcome.noul(INJECTION_QUESTION_KEY),
+        )
+        return None
+    meta: dict[str, Any] = {
+        "model": response.model,
+        "score": answer.score,
+        "injection_probability": outcome.noul(INJECTION_QUESTION_KEY),
+    }
+    if answer.probabilities:
+        meta["probabilities"] = dict(answer.probabilities)
+    return max(0, min(4, math.floor(answer.score + 0.5))), meta

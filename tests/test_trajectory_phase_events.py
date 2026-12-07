@@ -291,9 +291,9 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
                 continue
             key = (document_descriptors[document_id], invocation["phase"])
             qualified_counts[key] = qualified_counts.get(key, 0) + 1
-    # Discovery and its fresh challenge are one invocation each, apart from the recommendation verifier and
-    # the post-fix verifier.
-    assert qualified_counts == {("root", "review"): 1, ("root", "challenge"): 1, ("root", "verify"): 2,
+    # Discovery is one invocation; challenge holds the fresh challenge plus the reviewer-model confidence judge,
+    # apart from the recommendation verifier and the post-fix verifier.
+    assert qualified_counts == {("root", "review"): 1, ("root", "challenge"): 2, ("root", "verify"): 2,
                                 ("fix-api-py", "fix"): 4, ("fix-app-tsx", "fix"): 1}
 
     # The suite is a host operation within the TEST flow scope; it creates no

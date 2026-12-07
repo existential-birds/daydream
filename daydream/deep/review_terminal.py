@@ -231,12 +231,23 @@ def finalize_review(ctx: FlowContext, pipeline_state: str, *, stop: StopRecord |
     outcome = (f"Review {result['analysis_state']}: {delivered or 'no'} confirmed "
                f"finding{'' if delivered == 1 else 's'}"
                + ("." if delivered == confirmed else f" delivered (the reviewer confirmed {confirmed})."))
+    confidence = sealed["confidence"]
+    confidence_note = (
+        f"Confidence: {confidence['score']}/5."
+        if confidence["score"] is not None
+        else f"Confidence: unscored ({confidence['unscored']})."
+    )
     if result["analysis_state"] == "complete":
-        print_info(console, outcome)
+        print_info(console, f"{outcome} {confidence_note}")
     else:
         unfinished = "; ".join(review_warnings(result)) or ", ".join(result["reason_codes"])
         allowance = allowance_sentence(result["reason_codes"], str)
-        print_warning(console, f"{outcome} Not finished: {unfinished}." + (f" {allowance}" if allowance else ""))
+        print_warning(
+            console,
+            f"{outcome} Not finished: {unfinished}."
+            + (f" {allowance}" if allowance else "")
+            + f" {confidence_note}",
+        )
     # A cancelled run hands nothing over, to its embedder or to a poster: the published files hold the sealed result.
     handed_over = pipeline_state != "cancelled"
     summary = build_review_summary(sealed, config=ctx.config, recorder=get_current_recorder(),

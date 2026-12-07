@@ -259,7 +259,7 @@ Investigation work takes the profile's `strategies."discovery.generic_fallback"`
 
 The run's artifact session stages the report then atomically writes the
 [versioned](#captured-local-source) `committed-review.json`: claims/challenge evidence, work records, typed coverage,
-run/source and complete planned-work identity. Prior/competing bytes survive publication failure.
+[review confidence](#review-confidence), run/source and complete planned-work identity. Prior/competing bytes survive publication failure.
 `CommittedReviewResult.to_dict()` copies the sealed payload; `output_installed`
 and `capture_state` report installation and trajectory independently. Admission,
 native settlement/cleanup, completeness, output, capture and delivery are separate.
@@ -308,6 +308,58 @@ Resolved settings are what Daydream hands the backend, not the model a provider 
 leaves the adapter's native default, as Pi's does. `daydream.run_config` names them publicly:
 `resolved_backend_name`, `resolved_model`, `resolved_reasoning_effort` and
 `resolved_phase_settings(config, phases)`.
+
+### Review confidence
+
+Every sealed `committed-review.json` (versions 22–25) carries a top-level strict `confidence`
+object (`score`, `rationale`, `scorer`, `unscored`) rating merge readiness on an integer 0–5
+scale:
+
+| Score | Meaning |
+|---|---|
+| `5` | Production ready: the review covered the whole change and found nothing to fix |
+| `4` | Minor polish |
+| `3` | Implementation issues |
+| `2` | Significant bugs |
+| `0`–`1` | Critical problems |
+
+A review seals `unscored` (`score`, `rationale` and `scorer` all `null`) with one of four
+reasons: `incomplete_coverage` when `terminal_result.analysis_state` is not `complete`;
+`nothing_reviewed` when there is no diff or every target was host-decided (binary or System 1
+non-behavioral triage) so no investigation work ran; `scorer_unavailable` when no scorer can
+run; or `scorer_failed` when the judge returned no usable answer, tripped the injection guard,
+hit an error/stop, or could not be funded by the remaining schedule ledger. Scorer failures are
+logged, never fail the review and never append to `execution`.
+
+Otherwise, a review with no delivered findings seals `5` without calling a judge (`scorer`
+still names the scorer that would have judged), and a review with delivered findings calls one
+judge on a bounded, severity-ordered packet (change counts plus at most 20 truncated findings
+and an `omitted_findings` count, treated as untrusted data) to choose an integer from `0` to
+`4`. Scorers share `CONFIDENCE_SCORER_VERSION = 1` and resolve in order:
+
+1. **System 1 (`system1`)** when standalone `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` is enabled
+   (truthy per `system1_flag_enabled`) and `OPENROUTER_API_KEY` is set in the schedule
+   environment; it does not require `DAYDREAM_SYSTEM1_ENABLED` or enable any other System 1
+   feature. System 1's `ScoreAnswer.score` is rounded half up and clamped to `0`–`4`, and raw
+   response metadata (response model, float score, per-level probabilities when present, and
+   injection probability) is retained in `settings.system1_confidence`.
+2. **Reviewer model (`model`)**, one fresh read-only `run_agent` call on the `challenge`
+   backend with a carved ledger budget (small call limit, at most two minutes within the review
+   deadline), default on non-hosted reviews and fallback when System 1 yields nothing usable
+   (including refusal or prompt-injection detection).
+3. **Hosted reviews** (`HostedReviewPolicy`) score only with System 1 because hosted Pi admits
+   only the exact hosted tool grant; without `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` and
+   `OPENROUTER_API_KEY` they seal `scorer_unavailable`, and an unusable System 1 answer seals
+   `scorer_failed`.
+
+The host composes `rationale` (1–240 characters, plain text, no model-written or repository
+prose) solely from the score and sealed finding counts/severities (`Complete review with no
+findings.` for `5`, or `<Level label>: <n> finding(s) to resolve (<counts by severity, highest
+first>).` for `0`–`4`). `Review.seal` enforces final coverage and `nothing_reviewed` before
+sealing, and `validate_committed_result` enforces three invariants after schema validation:
+(1) `score`, `rationale` and `scorer` are all non-null iff `unscored` is `null`; (2) a non-complete
+result must carry `unscored == "incomplete_coverage"`, and a complete result must not; and
+(3) `score == 5` requires `findings == []`.
 
 ### Assignment policy and work
 
@@ -533,7 +585,7 @@ investigation unfinished. `evidence_incomplete` marks only unfinished work with 
 behind it. The terminal result's `cause` is the first of those stops and run-wide failures in
 execution order, `null` when the pipeline completed or no stop is behind its failure; its
 code is always one of `reason_codes`, which remains the sorted projection. Result versions
-18 to 21 carry stops; earlier versions are refused, not converted.
+22 to 25 carry stops and [review confidence](#review-confidence); earlier versions are refused, not converted.
 
 The reviewer's assignments come from one canonical change: the full diff and its hunk
 index are captured once with their identities, revalidated before every admission,
@@ -588,7 +640,9 @@ may record `cross_assignment` as `complete (noop=True)` ONLY when zero local tar
 unfinished, a complete import-graph scan finds zero cross-batch import edges, injection checks
 are clean, and `p_cross_needed < threshold` (validated by `validate_committed_result`); when
 `cross_assignment` runs, top-K coupled batch pairs and bounded untrusted excerpts are supplied
-to focus investigation.
+to focus investigation. Standalone `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE=1` enables System 1
+scoring for [review confidence](#review-confidence) without requiring `DAYDREAM_SYSTEM1_ENABLED`
+or enabling any other System 1 feature.
 
 ### Captured local source
 
@@ -601,7 +655,7 @@ audit-workspace population policy. Fixing-flow migration is outside this contrac
 fixing reviews the checkout as is, including its tracked working-tree edits. When such
 edits exist the run says so before it reviews, and its coverage and committed result
 mark `analyzed_revision` with `tracked_worktree_edits: true`, with terminal/coverage
-version 3 and committed result schema 21; a clean checkout keeps version 1, schema 18
+version 3 and committed result schema 25; a clean checkout keeps version 1, schema 22
 and no marker. Before taking the diff the host freezes the tracked working tree and
 index as a dangling `git stash create` commit, leaving files, refs and the stash list
 untouched, then diffs the pinned merge base against that snapshot: one block per path
@@ -710,13 +764,14 @@ recorded gitlink commit. Nested dirty files are not captured. This materializati
 is not an OS sandbox. Native configuration/trust/authentication
 still resolve in the original project, while native cwd/read/search use the capture.
 
-Local program results use schema 20 and terminal/coverage version 2; committed
-results 18, immutable results 19 and their committed terminal version 1, and results 21
+Local program results use schema 24 and terminal/coverage version 2; committed
+results 22, immutable results 23 and their committed terminal version 1, and results 25
 with terminal version 3 for a fixing run over tracked uncommitted edits, stay distinct.
-Only schema 21 carries `tracked_worktree_edits`, and it always does.
+Only schema 25 carries `tracked_worktree_edits`, and it always does.
 Results 1–3 predate bounded navigation and sharded per-target coverage, 4–6 predate
-work records, 7–9 predate claim severity, 10–13 predate stop records and 14–17 carry
-execution start counts; they are rejected with a restart instruction rather than converted.
+work records, 7–9 predate claim severity, 10–13 predate stop records, 14–17 carry
+execution start counts and 18–21 predate [review confidence](#review-confidence); they are
+rejected with a restart instruction rather than converted.
 Mismatched versions/identities and local-to-PR relabeling are explicitly rejected.
 Every review starts fresh: nothing restores a stopped
 review, because retained evidence cannot restore assignment authority. Replace

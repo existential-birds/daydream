@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -195,11 +197,62 @@ def all_claims_host_rejected(claims: list[dict[str, Any]]) -> bool:
 # A committed result over tracked uncommitted edits (#1828) is its own variant, as a captured local source is.
 # Each execution entry carries its stop record and the terminal result its cause (#1959).
 # Execution entries keep only the dispatch allocation, without start counts (#1992).
-RESULT_VERSIONS = {"committed": 18, "immutable": 19, "local": 20, "worktree": 21}
+# Sealed results carry the review-level confidence score (#2043).
+RESULT_VERSIONS = {"committed": 22, "immutable": 23, "local": 24, "worktree": 25}
 REQUIRED_PHASES = ["challenge", "cross_assignment"]
 # Investigation kinds decide owned targets and propose new concerns; challenge judges claim revisions.
 INVESTIGATION_KINDS = frozenset({"discovery", "follow_up", "cross_assignment"})
 WORK_KINDS = [*sorted(INVESTIGATION_KINDS), "challenge"]
+CONFIDENCE_SCORER_VERSION = 1
+_CONFIDENCE_LEVEL_LABELS = (
+    "Critical problems",
+    "Critical problems",
+    "Significant bugs",
+    "Implementation issues",
+    "Minor polish",
+)
+REVIEW_CONFIDENCE_CRITERIA: tuple[str, ...] = (
+    "Critical problems: the change is broken or unsafe on a main path "
+    "(data loss, a security hole, or a crash) and needs rework before merge.",
+    "Critical problems: at least one confirmed finding is a severe defect "
+    "that must be fixed before merge.",
+    "Significant bugs: the confirmed findings are real bugs in behaviour "
+    "that users or callers depend on.",
+    "Implementation issues: the confirmed findings are real but contained "
+    "problems with limited impact.",
+    "Minor polish: the confirmed findings are small, low-risk improvements.",
+)
+
+
+def unscored_confidence(reason: str) -> dict[str, Any]:
+    """Build an unscored sealed confidence object."""
+    return {"score": None, "rationale": None, "scorer": None, "unscored": reason}
+
+
+def scored_confidence(
+    score: int,
+    findings: Sequence[Mapping[str, Any]],
+    *,
+    scorer_id: str,
+    model: str | None,
+) -> dict[str, Any]:
+    """Build a scored sealed confidence object with host-composed rationale."""
+    if score == 5:
+        rationale = "Complete review with no findings."
+    else:
+        counts = Counter(finding["payload"]["severity"] for finding in findings)
+        breakdown = ", ".join(f"{counts[sev]} {sev}" for sev in severity_enum_schema()["enum"] if counts[sev])
+        total = len(findings)
+        rationale = (
+            f"{_CONFIDENCE_LEVEL_LABELS[score]}: {total} "
+            f"finding{'' if total == 1 else 's'} to resolve ({breakdown})."
+        )
+    return {
+        "score": score,
+        "rationale": rationale,
+        "scorer": {"id": scorer_id, "version": CONFIDENCE_SCORER_VERSION, "model": model},
+        "unscored": None,
+    }
 
 
 def delivered_findings(claims: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -238,6 +291,19 @@ _WORK_SCHEMA = strict_object({
     "admitted_claims": {"type": "array", "items": _REVISION_REF},
     "verdicts": {"type": "array", "items": _REVISION_REF},
 })
+_CONFIDENCE_SCHEMA = strict_object({
+    "score": {"type": ["integer", "null"], "minimum": 0, "maximum": 5},
+    "rationale": {"type": ["string", "null"], "minLength": 1, "maxLength": 240},
+    "scorer": {"anyOf": [{"type": "null"}, strict_object({
+        "id": {"type": "string", "enum": ["system1", "model"]},
+        "version": {"type": "integer", "minimum": 1},
+        "model": {"type": ["string", "null"]},
+    })]},
+    "unscored": {"anyOf": [
+        {"type": "string", "enum": ["incomplete_coverage", "nothing_reviewed", "scorer_unavailable", "scorer_failed"]},
+        {"type": "null"},
+    ]},
+})
 COMMITTED_RESULT_SCHEMA = strict_object({
     "schema_version": {"const": RESULT_VERSIONS["committed"]},
     "run_id": _TEXT,
@@ -254,6 +320,7 @@ COMMITTED_RESULT_SCHEMA = strict_object({
     **{key: {"type": "array", "items": _RECORD_SCHEMA} for key in ("claims", "findings")},
     "work": {"type": "array", "items": _WORK_SCHEMA},
     "terminal_result": TERMINAL_RESULT_SCHEMA,
+    "confidence": _CONFIDENCE_SCHEMA,
     "settings": {"type": "object"},
     "execution": {"type": "array", "items": strict_object({
         "assignment": _TEXT, "work_id": {"type": ["string", "null"], "maxLength": 512},
@@ -441,6 +508,21 @@ def validate_committed_result(value: dict[str, Any]) -> None:
         )
     ):
         raise ValueError("unfinished obligations/native execution cannot be complete")
+    confidence = value["confidence"]
+    scored = confidence["score"] is not None
+    if (
+        scored == (confidence["unscored"] is not None)
+        or (confidence["rationale"] is not None) != scored
+        or (confidence["scorer"] is not None) != scored
+    ):
+        raise ValueError("confidence must carry either score/rationale/scorer or an unscored reason")
+    complete = terminal["analysis_state"] == "complete"
+    if complete and confidence["unscored"] == "incomplete_coverage":
+        raise ValueError("complete review confidence cannot be unscored as incomplete_coverage")
+    if not complete and confidence["unscored"] != "incomplete_coverage":
+        raise ValueError("incomplete review confidence must be unscored as incomplete_coverage")
+    if confidence["score"] == 5 and value["findings"]:
+        raise ValueError("confidence score 5 requires no delivered findings")
 
 
 def _validate_work(records: list[dict[str, Any]], work: dict[str, dict[str, Any]],

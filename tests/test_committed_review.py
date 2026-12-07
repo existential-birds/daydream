@@ -38,6 +38,7 @@ from daydream.committed_review_model import (
     LOOKUP_PAGE_MAX_BYTES,
     RESULT_VERSIONS,
     planned_work_id,
+    scored_confidence,
     validate_committed_result,
 )
 from daydream.committed_review_output import render_committed_review
@@ -234,7 +235,9 @@ async def test_review_revision_admission_and_sealing_contracts(
     for change in ("grounds", "title"):
         await _challenge_case(review_inputs, change)
     for corruption in ("wrong-source", "unchallenged-revision", "foreign-plan", "empty-execution", "self-judged",
-                       "double-credit", "forged-author", "unrecorded-verdict", "overlap"):
+                       "double-credit", "forged-author", "unrecorded-verdict", "overlap",
+                       "confidence-xor", "confidence-incomplete-scored",
+                       "confidence-complete-incomplete-reason", "confidence-five-with-findings"):
         await _sealed_result_case(review_inputs, corruption)
     for fault in ("invalid-selector", "shared-capacity", "deadline", "closed", "unreadable", "unreadable-later",
                   "replaced-final", "replaced-nonterminal", "replaced-admit", "replaced-served", "superseded",
@@ -738,18 +741,19 @@ async def test_local_capture_corruption_retains_challenged_findings_and_unfinish
     assert [call['kind'] for call in calls] == ['discovery', 'challenge']
     # A blank author description is not supplied: no assignment carries it and nothing records it.
     assert not any('historical_context' in record for record in (value['settings'], *(c['profile'] for c in calls)))
-    # Deliberate bumps (#1628's work records and capacity evidence, claim severity, stop records, then
-    # allocation-only execution entries) are restart-only.
-    assert RESULT_VERSIONS == {'committed': 18, 'immutable': 19, 'local': 20, 'worktree': 21}
+    # Deliberate bumps (#1628's work records and capacity evidence, claim severity, stop records,
+    # allocation-only execution entries, then review confidence #2043) are restart-only.
+    assert RESULT_VERSIONS == {'committed': 22, 'immutable': 23, 'local': 24, 'worktree': 25}
     assert value['schema_version'] == RESULT_VERSIONS['local'] and value['terminal_result']['schema_version'] == 2
+    assert value['confidence'] == {'score': None, 'rationale': None, 'scorer': None, 'unscored': 'incomplete_coverage'}
     validate_committed_result(value)
     relabeled = deepcopy(value)
     relabeled['schema_version'] = RESULT_VERSIONS['committed']
     with pytest.raises(ValueError, match='result version does not match captured source identity'):
         validate_committed_result(relabeled)
-    # An earlier version, whose execution entries carried start counts, is refused rather than migrated.
+    # Earlier versions (18-21, before review confidence) are refused rather than migrated.
     with pytest.raises(ValueError, match='unsupported committed review result version; restart review'):
-        validate_committed_result({**value, 'schema_version': 16})
+        validate_committed_result({**value, 'schema_version': 20})
     # A committed subject plus tracked uncommitted edits is its own version, bound to its marker as local is to
     # source_id: no other version may carry the marker, and that version cannot drop it.
     review_inputs.revision['tracked_worktree_edits'] = True
@@ -943,6 +947,9 @@ async def _sealed_result_case(review_inputs: StageInputFactory, corruption: str)
     concern = review.pending()[0]
     verdict = _verdict(review_inputs, concern)
     await _submit(review, "challenge", {"verdicts": [verdict], "claims": []})
+    if corruption in {"confidence-complete-incomplete-reason", "confidence-five-with-findings"}:
+        _clean(review, "work:1")
+        _clean(review, "work:2")
     value = review.seal({})
     if corruption == "wrong-source":
         value["claims"][0]["payload"]["evidence_refs"][0]["revision"] = "different-head"
@@ -978,6 +985,40 @@ async def _sealed_result_case(review_inputs: StageInputFactory, corruption: str)
         value["work"].append({**deepcopy(value["work"][0]), "work_id": "work:3", "kind": "follow_up",
                               "parents": ["work:1"], "state": "accepted", "superseded_by": [],
                               "targets": credited, "admitted_targets": credited, "admitted_claims": []})
+    elif corruption == "confidence-xor":
+        # Rule 1: score/rationale/scorer and unscored are mutually exclusive.
+        bad_xor: tuple[dict[str, Any], ...] = (
+            {"score": 3, "rationale": "x", "scorer": {"id": "model", "version": 1, "model": "m"},
+             "unscored": "scorer_failed"},
+            {"score": 3, "rationale": None, "scorer": {"id": "model", "version": 1, "model": "m"}, "unscored": None},
+            {"score": None, "rationale": None, "scorer": None, "unscored": None},
+        )
+        for bad_confidence in bad_xor:
+            with pytest.raises(ValueError, match="score/rationale/scorer or an unscored reason"):
+                validate_committed_result({**value, "confidence": bad_confidence})
+        return
+    elif corruption == "confidence-incomplete-scored":
+        # Rule 2a: a non-complete result cannot carry a score or another unscored reason.
+        bad_incomplete: tuple[dict[str, Any], ...] = (
+            {"score": 3, "rationale": "Implementation issues: 1 finding to resolve (1 medium).",
+             "scorer": {"id": "model", "version": 1, "model": "m"}, "unscored": None},
+            {"score": None, "rationale": None, "scorer": None, "unscored": "scorer_failed"},
+        )
+        for bad_confidence in bad_incomplete:
+            with pytest.raises(
+                ValueError, match="incomplete review confidence must be unscored as incomplete_coverage"
+            ):
+                validate_committed_result({**value, "confidence": bad_confidence})
+        return
+    elif corruption == "confidence-complete-incomplete-reason":
+        # Rule 2b: a complete result cannot carry unscored == incomplete_coverage.
+        value["confidence"] = {"score": None, "rationale": None, "scorer": None, "unscored": "incomplete_coverage"}
+    elif corruption == "confidence-five-with-findings":
+        # Rule 3: score 5 is forbidden beside delivered findings.
+        value["confidence"] = {
+            "score": 5, "rationale": "Complete review with no findings.",
+            "scorer": {"id": "model", "version": 1, "model": "m"}, "unscored": None,
+        }
     else:
         terminal = value["terminal_result"]
         assert terminal["analysis_state"] == "incomplete"
@@ -992,7 +1033,9 @@ async def _sealed_result_case(review_inputs: StageInputFactory, corruption: str)
         "empty-execution": "native execution cannot be complete",
         "self-judged": "invalid retained challenge evidence", "unrecorded-verdict": "invalid retained challenge",
         "forged-author": "identity/provenance", "overlap": "overlap",
-        "double-credit": "duplicate completion credit"}[corruption]):
+        "double-credit": "duplicate completion credit",
+        "confidence-complete-incomplete-reason": "complete review confidence cannot be unscored as incomplete_coverage",
+        "confidence-five-with-findings": "confidence score 5 requires no delivered findings"}[corruption]):
         validate_committed_result(value)
 
 
@@ -1061,6 +1104,7 @@ async def test_committed_diff_uses_raw_commit_endpoints_despite_local_diff_drive
         backend="pi", output_mode="review", ignore_paths=["api.py", "link.bin", "mode.sh"])))).to_dict()
     assert [part["file"] for part in only["assignments"]] == ["data.bin"] and only["work"] == only["execution"] == []
     assert only["terminal_result"]["analysis_state"] == "complete"
+    assert only["confidence"] == {"score": None, "rationale": None, "scorer": None, "unscored": "nothing_reviewed"}
     assert only["settings"]["assignment_policy"]["planned_assignments"] == 0
     # A path within the schemas' 4096 characters whose header alone overflows an assignment is refused by name.
     # Staged without a working-tree file: the path exceeds macOS's 1024-byte PATH_MAX.
@@ -1515,9 +1559,13 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
     assert result.output_installed == (outcome != "install-failure")
     if outcome == "caller-change":
         assert value["terminal_result"]["analysis_state"] == "incomplete"
+        assert value["confidence"]["unscored"] == "incomplete_coverage"
         assert value["execution"][-1]["assignment"] == "source_integrity"
     else:
         assert value["terminal_result"]["analysis_state"] == "complete"
+        # Hosted reviews without DAYDREAM_SYSTEM1_SCORE_CONFIDENCE seal scorer_unavailable.
+        assert value["confidence"] == {"score": None, "rationale": None, "scorer": None,
+                                       "unscored": "scorer_unavailable"}
         assert record() == before
     # Teardown removes only the private Git storage.
     assert list((operator_policy.private_base / "immutable-inputs").iterdir()) == []
@@ -2448,12 +2496,14 @@ async def test_progressive_batches_are_atomic_and_earlier_admissions_survive(
     assert value["terminal_result"]["analysis_state"] == "incomplete"
     # The report tells the user which profile keys raise a spent allowance, that the review multiplies
     # them by its scale, and that only the default profile's wall grows.
+    rendered = render_committed_review(value)
+    assert "\nConfidence: unscored (incomplete_coverage).\n" in rendered
     assert ("\nThe review used up its allowance before it finished; raise <code>reviewer_investigation_budget_s</code> "
             "and <code>review_wall_budget_s</code> and <code>reviewer_tool_call_budget</code> under "
             "<code>[pipeline]</code> in the review profile. The review multiplies "
             "<code>reviewer_tool_call_budget</code> and <code>reviewer_investigation_budget_s</code> by the "
             "<code>scale</code> its <code>settings.limits</code> record; <code>review_wall_budget_s</code> caps the "
-            "whole review and grows with the diff in the default profile only.\n") in render_committed_review(value)
+            "whole review and grows with the diff in the default profile only.\n") in rendered
 
 
 async def test_denied_over_limit_discovery_start_cannot_spend_protected_challenge_reserve(
@@ -3446,6 +3496,7 @@ async def test_unfinished_challenge_revisions_transfer_to_a_fresh_challenge(
         judge.admit("terminal", "structured_output", value, terminal=True)
         judge.submit("terminal", value)
     _clean(review, "work:4")
+    review.record_confidence(scored_confidence(1, review.findings(), scorer_id="system1", model="typesafe/jev-1.13"))
     sealed = review.seal({})
     work = {record["work_id"]: record for record in sealed["work"]}
     # The failed holder is superseded by the next challenge, so current accepted work completes.
@@ -3454,6 +3505,7 @@ async def test_unfinished_challenge_revisions_transfer_to_a_fresh_challenge(
     assert sealed["findings"][0]["revision"] == 2 and sealed["findings"][0]["revised_by"] == "work:3"
     assert sealed["terminal_result"]["analysis_state"] == "complete"
     report = render_committed_review(sealed)
+    assert "\nConfidence: 1/5. Critical problems: 1 finding to resolve (1 high). Scorer: system1 v1.\n" in report
     assert sealed["findings"][0]["payload"]["severity"] == "high" and "**Severity:** high" in report
     # The superseded work ran out of time; a review that finished elsewhere tells the user to raise nothing.
     assert "review profile" not in report
@@ -3488,6 +3540,7 @@ async def test_failed_revising_challenge_is_superseded_by_the_challenge_that_jud
     work = {record["work_id"]: record for record in sealed["work"]}
     assert work["work:2"]["state"] == "superseded" and work["work:3"]["parents"] == ["work:2"]
     assert sealed["findings"][0]["revised_by"] == "work:2" and sealed["terminal_result"]["analysis_state"] == "complete"
+    assert sealed["confidence"] == {"score": None, "rationale": None, "scorer": None, "unscored": "scorer_unavailable"}
 
 
 @pytest.mark.parametrize("backend", ["claude", "codex"])
@@ -3529,11 +3582,15 @@ async def test_committed_review_completes_through_native_host_tools(
         claims: list[dict[str, Any]] = []
         searched: list[tuple[bool, list[str]]] = []
 
-        def assignment(body: dict[str, Any]) -> dict[str, Any]:
-            system, first = body["system"], body["messages"][0]["content"]
-            text = system if isinstance(system, str) else "".join(block.get("text", "") for block in system)
+        def raw_prompt(body: dict[str, Any]) -> str:
+            first = body["messages"][0]["content"]
             # The CLI can put its own context blocks before the prompt.
-            prompt = first if isinstance(first, str) else first[-1]["text"]
+            return first if isinstance(first, str) else first[-1]["text"]
+
+        def assignment(body: dict[str, Any]) -> dict[str, Any]:
+            system = body["system"]
+            text = system if isinstance(system, str) else "".join(block.get("text", "") for block in system)
+            prompt = raw_prompt(body)
             delivered.append((text, prompt))
             return _assignment(prompt)
 
@@ -3544,6 +3601,9 @@ async def test_committed_review_completes_through_native_host_tools(
             return block.get("is_error", False), [part["text"] for part in content]
 
         def respond(body: dict[str, Any]) -> Turn:
+            if "review confidence findings packet" in raw_prompt(body).lower():
+                step = steps["confidence"] = steps.get("confidence", 0) + 1
+                return tool("confidence", "StructuredOutput", {"score": 2}) if step == 1 else Turn(text="Scored.")
             work = assignment(body)
             step = steps[work["kind"]] = steps.get(work["kind"], 0) + 1
             if work["kind"] == "challenge":
@@ -3622,6 +3682,13 @@ async def test_committed_review_completes_through_native_host_tools(
     assert "Zero divides the caller" in (repo / ".review-output.md").read_text()
     assert [claim["disposition"] for claim in value["claims"]] == ["confirmed"] and len(value["findings"]) == 1
     assert value["terminal_result"]["analysis_state"] == "complete"
+    assert value["confidence"] == {
+        "score": 2,
+        "rationale": "Significant bugs: 1 finding to resolve (1 high).",
+        "scorer": {"id": "model", "version": 1, "model": value["confidence"]["scorer"]["model"]},
+        "unscored": None,
+    }
+    assert isinstance(value["confidence"]["scorer"]["model"], str) and value["confidence"]["scorer"]["model"]
     contexts = value["settings"]["native_contexts"]
     assert {kind: (context["backend"], context["phase"]) for kind, context in contexts.items()} == {
         "discovery": (backend, "review"), "challenge": (backend, "arbiter")}
@@ -3646,7 +3713,11 @@ async def test_committed_review_completes_through_native_host_tools(
         assert served and {(json.dumps(payload["properties"]["severity"]), "severity" in payload["required"])
                            for payload in served} == {('{"type": "string", "enum": ["high", "medium", "low"]}', True)}
         # The challenge is a distinct native conversation: it starts without discovery history.
-        challenge = next(body for body in provider.requests if assignment(body)["kind"] == "challenge")
+        challenge = next(
+            body for body in provider.requests
+            if "review confidence findings packet" not in raw_prompt(body).lower()
+            and assignment(body)["kind"] == "challenge"
+        )
         assert not any(message["role"] == "assistant" for message in challenge["messages"])
         assert "discovery assignment" not in json.dumps(challenge["messages"])
         # A discovery that never submits gets one fresh conversation and stays missing output. Its turns are
@@ -3667,9 +3738,10 @@ async def test_committed_review_completes_through_native_host_tools(
     else:
         # One process per attempt, each registered with this attempt's server and nothing weaker. The
         # first discovery process ended its turn unsubmitted, so the host retried it once in a fresh one.
+        host_rows = [row for row in codex.observations() if row["host"] is not None]
         hosts = {("retry" if "Retry dispatch-time snapshot" in row["host"]["instructions"] else
-                  _assignment(row["host"]["prompt"])["kind"]): row for row in codex.observations()}
-        assert sorted(hosts) == ["challenge", "discovery", "retry"] and len(codex.observations()) == 3
+                  _assignment(row["host"]["prompt"])["kind"]): row for row in host_rows}
+        assert sorted(hosts) == ["challenge", "discovery", "retry"] and len(codex.observations()) == 4
         delivered.extend((row["host"]["instructions"], row["host"]["prompt"]) for row in hosts.values())
         # The first process ran the helper the guidance names from its own checkout and environment.
         assert found in hosts["discovery"]["host"]["search"]
@@ -3719,7 +3791,8 @@ async def test_committed_review_completes_through_native_host_tools(
         assert [[attempt["backend_lifecycle"][key] for key in (
             "backend", "host_authority_closed", "host_native_settled", "host_cleanup_complete",
             "host_tool_call_count", "host_tool_rejection_count")]
-                for attempt in trajectory["extra"]["subtrajectories"]] == [
+                for attempt in trajectory["extra"]["subtrajectories"]
+                if attempt["backend_lifecycle"]["host_authority_closed"] is not None] == [
             ["codex", True, False, True, 5, 1], ["codex", True, True, True, 11, 3], ["codex", True, True, True, 1, 0]]
         # Unsubmitted turns that are not recovered. A discovery that admitted a claim gets its one fresh attempt,
         # which repeats the claim twice and is refused both times, so one finding is sealed. A challenge that
@@ -3728,12 +3801,14 @@ async def test_committed_review_completes_through_native_host_tools(
         silent = install_codex_lifecycle_cli(tmp_path / "silent", mode="unsubmitted")
         monkeypatch.setenv("PATH", f"{silent.bin_dir}{os.pathsep}{os.environ['PATH']}")
         incomplete = (await run_committed_review(request)).to_dict()
-        assert sorted(_assignment(row["host"]["prompt"])["kind"] for row in silent.observations()) == [
-            "challenge", "challenge", "challenge", "discovery", "discovery"]
+        assert sorted(
+            _assignment(row["host"]["prompt"])["kind"] for row in silent.observations() if row["host"] is not None
+        ) == ["challenge", "challenge", "challenge", "discovery", "discovery"]
         assert [(entry["assignment"], entry["accepted"], _code(entry)) for entry in incomplete["execution"]] == [
             ("discovery", False, "missing_output"), ("challenge", False, "missing_output"), ("challenge", True, None)]
         assert [finding["title"] for finding in incomplete["findings"]] == ["Zero divides the caller"]
         assert incomplete["terminal_result"]["analysis_state"] == "incomplete"
+        assert incomplete["confidence"]["unscored"] == "incomplete_coverage"
         # A review unfinished for another reason is not told to raise an allowance.
         report = (repo / ".review-output.md").read_text()
         assert "<code>missing_output</code>" in report and "review profile" not in report
@@ -3756,7 +3831,8 @@ async def test_committed_review_completes_through_native_host_tools(
         assert sealed["terminal_result"]["analysis_state"] == "complete" and len(sealed["findings"]) == 5
         # Two processes per discovery assignment (the unsubmitted turn and its retry), one cross-assignment
         # that inherits nothing, two challenges. Each discovery process is handed exactly its own targets.
-        processes = [(_assignment(row["host"]["prompt"]), row["host"]["prompt"]) for row in split.observations()]
+        processes = [(_assignment(row["host"]["prompt"]), row["host"]["prompt"])
+                     for row in split.observations() if row["host"] is not None]
         assert sorted(work["kind"] for work, _ in processes) == [
             "challenge", "challenge", "cross_assignment", *["discovery"] * 10]
         for work, prompt in processes:
@@ -3772,7 +3848,8 @@ async def test_committed_review_completes_through_native_host_tools(
         assert [(work["claims"], work["work"]["retained_conclusions"]["claims_omitted"])
                 for work, _ in processes if work["kind"] == "cross_assignment"] == [([], 0)]
         assert all(len(row["host"]["instructions"].encode()) < 10 * 1024
-                   for row in [*codex.observations(), *silent.observations(), *split.observations()])
+                   for row in [*codex.observations(), *silent.observations(), *split.observations()]
+                   if row["host"] is not None)
     # The unsubmitted attempt's admitted decisions and claim are retained, and its one retry's first message
     # ends with a host line saying so.
     (retry_prompt,) = {prompt for _, prompt in delivered if _ADMITTED in prompt}

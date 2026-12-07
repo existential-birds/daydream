@@ -60,6 +60,7 @@ from daydream.review_system1 import (
     MAX_FOCUSED_CROSS_PAIRS,
     MAX_SUPPORTING_HINTS,
     PRIORITY_MAX_RISK,
+    REVIEW_CONFIDENCE_QUESTIONS,
     SUPPORTING_FILE_QUESTIONS,
     TARGET_TRIAGE_QUESTIONS,
     UNSCORED_NEUTRAL_RISK,
@@ -237,10 +238,26 @@ def _scripted_review_agent(
     propose_claims_fn: Callable[[dict[str, str]], list[dict[str, Any]]] | None = None,
     challenge_fn: Callable[[list[dict[str, Any]], Callable[[dict[str, Any]], dict[str, Any]]],
                            tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    confidence_result: Any = ({"score": 3}, None, None),
+    confidence_exc: BaseException | None = None,
 ) -> tuple[list[dict[str, Any]], Any]:
     dispatches: list[dict[str, Any]] = []
 
     async def execute(backend: Any, _cwd: Path, prompt: str, **kwargs: Any) -> tuple[Any, None, str | None]:
+        if kwargs.get("host_tools") is None and "review confidence findings packet" in prompt.lower():
+            dispatches.append({
+                "kind": "confidence",
+                "backend_model": getattr(backend, "model", None),
+                "read_only": kwargs.get("read_only"),
+                "persist_session": kwargs.get("persist_session"),
+                "output_schema": kwargs.get("output_schema"),
+                "budget": kwargs.get("budget"),
+                "prompt": prompt,
+            })
+            if confidence_exc is not None:
+                raise confidence_exc
+            out: tuple[Any, None, str | None] = confidence_result
+            return out
         token = prompt.split(" ", 1)[0]
         assignment = json.loads(prompt.split("\n")[1].removeprefix(f"{token} Committed review assignment: "))
         work = assignment["work"]
@@ -1636,6 +1653,12 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     assert len(dispatches_off) == 1 and dispatches_off[0]["advisory_hints"] is None
     assert "Advisory hints:" not in dispatches_off[0]["system"]
     assert dispatches_off[0]["targets"][0] == "README.md"
+    assert val_off["confidence"] == {
+        "score": 5,
+        "rationale": "Complete review with no findings.",
+        "scorer": {"id": "model", "version": 1, "model": "pi-full"},
+        "unscored": None,
+    }
 
     # 2. System 1 enabled: prefetch + pre-challenge triage (fast-reject + 2-tier fast/full + dupe cluster + severity).
     def single_s1_handler(request: httpx.Request) -> httpx.Response:
@@ -1796,6 +1819,12 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     val_rej = res_rej.to_dict()
     validate_committed_result(val_rej)
     assert res_rej.complete and val_rej["findings"] == [] and [d["kind"] for d in dispatches_rej] == ["discovery"]
+    assert val_rej["confidence"] == {
+        "score": 5,
+        "rationale": "Complete review with no findings.",
+        "scorer": {"id": "model", "version": 1, "model": "pi-full"},
+        "unscored": None,
+    }
     assert res_rej.summary is not None
     assert res_rej.summary["counts"]["claims"] == {"proposed": 1, "confirmed": 0, "rejected": 1, "unresolved": 0}
 
@@ -1879,6 +1908,123 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         first_body = blocks[0].split("\n", 1)[1]
         assert first_body.endswith(f"\n{extract_claim_enclosing_source(repo, 'pkg/service.py', 2)}")
         first_size = len(first_body.encode())
+
+    # 6. Standalone DAYDREAM_SYSTEM1_SCORE_CONFIDENCE (with DAYDREAM_SYSTEM1_ENABLED unset):
+    #    scores through Decisions transport (half-up rounding, calibration settings, usage),
+    #    falls back to reviewer model when injection guard trips, and seals scorer_failed on judge failure
+    #    without altering complete coverage.
+    monkeypatch.setenv("DAYDREAM_SYSTEM1_SCORE_CONFIDENCE", "1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    s1_conf_requests: list[dict[str, Any]] = []
+
+    def _conf_handler(
+        *, score: float = 2.5, injection: float = 0.02, status: int = 200,
+    ) -> Callable[[httpx.Request], httpx.Response]:
+        def handle(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            assert set(body["questions"]) == set(REVIEW_CONFIDENCE_QUESTIONS)
+            s1_conf_requests.append(body)
+            if status != 200:
+                return _s1_503(request)
+            return _s1_response(
+                {
+                    "merge_readiness": {
+                        "type": "score",
+                        "score": score,
+                        "probabilities": {"0": 0.0, "1": 0.0, "2": 0.5, "3": 0.5, "4": 0.0},
+                    },
+                    "prompt_injection_attempt": _noul(injection),
+                },
+                tokens=60,
+                cost=0.0000025,
+                model="typesafe/jev-1.13-resp",
+            )
+        return handle
+
+    def _two_severity_claims(refs: dict[str, str]) -> list[dict[str, Any]]:
+        return [
+            {
+                "uid": "", "revision": 0, "source_uids": [], "title": "Minor nit",
+                "payload": {
+                    "claim": "Low issue.", "trigger": "Call.", "consequence": "Small.", "grounds": "Diff.",
+                    "file": "pkg/service.py", "line": 2, "severity": "low",
+                    "evidence_refs": [{"source_id": refs["pkg/service.py"], "basis": "supplied_diff",
+                                       "source_range": None}],
+                },
+            },
+            {
+                "uid": "", "revision": 0, "source_uids": [], "title": "Auth bypass",
+                "payload": {
+                    "claim": "High issue.", "trigger": "Auth.", "consequence": "Bypass.", "grounds": "Diff.",
+                    "file": "auth/tokens.py", "line": 1, "severity": "high",
+                    "evidence_refs": [{"source_id": refs["auth/tokens.py"], "basis": "supplied_diff",
+                                       "source_range": None}],
+                },
+            },
+        ]
+
+    # 6a. Standalone System 1 score: 2.5 rounds half-up to 3, packet ordered most severe first, no other S1 calls.
+    _patch_s1(monkeypatch, _conf_handler(score=2.5, injection=0.02))
+    dispatches_s1, exec_s1 = _scripted_review_agent(propose_claims_fn=_two_severity_claims)
+    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_s1, console=agent.console))
+    res_s1 = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    val_s1 = res_s1.to_dict()
+    validate_committed_result(val_s1)
+    assert res_s1.complete and len(s1_conf_requests) == 1
+    assert not any(d["kind"] == "confidence" for d in dispatches_s1)
+    assert s1_conf_requests[0]["state"]["change"] == {"changed_files": 3, "planned_targets": 3}
+    assert [f["severity"] for f in s1_conf_requests[0]["state"]["findings"]] == ["high", "low"]
+    assert s1_conf_requests[0]["state"]["omitted_findings"] == 0
+    assert val_s1["confidence"] == {
+        "score": 3,
+        "rationale": "Implementation issues: 2 findings to resolve (1 high, 1 low).",
+        "scorer": {"id": "system1", "version": 1, "model": DEFAULT_SYSTEM1_MODEL},
+        "unscored": None,
+    }
+    assert val_s1["settings"]["system1_confidence"] == {
+        "model": "typesafe/jev-1.13-resp",
+        "score": 2.5,
+        "probabilities": {"0": 0.0, "1": 0.0, "2": 0.5, "3": 0.5, "4": 0.0},
+        "injection_probability": 0.02,
+    }
+    s1_traj = read_trajectory(repo / ".daydream" / "runs" / val_s1["run_id"] / RUN_DOCUMENT_NAME)
+    assert s1_traj["final_metrics"]["total_prompt_tokens"] == 60
+    assert any((ev.get("metadata") or {}).get("stage") == "system1-confidence"
+               for ev in s1_traj["extra"].get("phase_events", []))
+
+    # 6b. Injection guard trips -> falls back to reviewer model on non-hosted review, records actual scorer.
+    _patch_s1(monkeypatch, _conf_handler(score=4.0, injection=0.95))
+    dispatches_fb, exec_fb = _scripted_review_agent(
+        propose_claims_fn=_two_severity_claims, confidence_result=({"score": 1}, None, None),
+    )
+    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_fb, console=agent.console))
+    res_fb = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    val_fb = res_fb.to_dict()
+    validate_committed_result(val_fb)
+    assert res_fb.complete and any(d["kind"] == "confidence" for d in dispatches_fb)
+    assert "system1_confidence" not in val_fb["settings"]
+    assert val_fb["confidence"] == {
+        "score": 1,
+        "rationale": "Critical problems: 2 findings to resolve (1 high, 1 low).",
+        "scorer": {"id": "model", "version": 1, "model": "pi-full"},
+        "unscored": None,
+    }
+
+    # 6c. Failed judge (503 + reviewer-model exception) leaves coverage complete, appends nothing to execution,
+    #     and seals scorer_failed.
+    _patch_s1(monkeypatch, _conf_handler(status=503))
+    _, exec_fail = _scripted_review_agent(
+        propose_claims_fn=_two_severity_claims, confidence_exc=RuntimeError("judge crashed"),
+    )
+    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_fail, console=agent.console))
+    res_fail = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    val_fail = res_fail.to_dict()
+    validate_committed_result(val_fail)
+    assert res_fail.complete and val_fail["terminal_result"]["analysis_state"] == "complete"
+    assert [e["assignment"] for e in val_fail["execution"]] == ["discovery", "challenge"]
+    assert val_fail["confidence"] == {
+        "score": None, "rationale": None, "scorer": None, "unscored": "scorer_failed",
+    }
 
 
 async def test_committed_review_system1_decomposed_modes_and_cross_focus(
@@ -2071,6 +2217,7 @@ async def test_committed_review_system1_zero_work_fast_paths(
     val_docs = res_docs.to_dict()
     validate_committed_result(val_docs)
     assert res_docs.complete and dispatches_docs == []
+    assert val_docs["confidence"] == {"score": None, "rationale": None, "scorer": None, "unscored": "nothing_reviewed"}
     assert val_docs["settings"]["assignment_policy"]["planned_assignments"] == 0
     assert val_docs["assignments"][0]["system1_triaged"]["p_non_behavioral"] == pytest.approx(0.98004)
     docs_traj = read_trajectory(docs_repo / ".daydream" / "runs" / val_docs["run_id"] / RUN_DOCUMENT_NAME)

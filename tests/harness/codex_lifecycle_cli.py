@@ -145,6 +145,8 @@ def _response(prompt: str) -> tuple[str, str | None]:
                            "notes": "Synthetic assigned review complete", "supporting_files": [],
                            "candidates": candidates,
                            "contradictions": []}), None
+    if "review confidence findings packet" in lower:
+        return json.dumps({"score": 2}), None
     if "cross-stack merge agent" in lower:
         items = []
         for ordinal, file in enumerate(("App.tsx", "api.py", "README.md"), 1):
