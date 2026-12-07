@@ -15,10 +15,10 @@ package-check:
 	bash scripts/check-packaged-runtimes.sh
 
 lint:
-	uv run ruff check daydream tests scripts/check_architecture.py scripts/ci_*.py scripts/measure_finalization_memory.py scripts/release.py
+	uv run ruff check daydream tests tools/harbor_export/harbor.py scripts/check_architecture.py scripts/ci_*.py scripts/measure_finalization_memory.py scripts/release.py
 
 typecheck:
-	uv run mypy daydream tests scripts/check_architecture.py scripts/ci_*.py scripts/measure_finalization_memory.py scripts/release.py
+	uv run mypy daydream tests tools/harbor_export/harbor.py scripts/check_architecture.py scripts/ci_*.py scripts/measure_finalization_memory.py scripts/release.py
 
 # Whole-project dead-code detection (#935), configured in [tool.vulture].
 deadcode:

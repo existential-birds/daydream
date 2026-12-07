@@ -24,7 +24,6 @@ from daydream.json_utils import atomic_write_bytes, validate_json_schema
 from daydream.output_schema import strict_object
 from daydream.pr_review import ParsedIssue, PRInfo
 from daydream.review_budget import ReasonCode
-from daydream.review_rationale import valid_review_context
 from daydream.review_reporting import REVIEW_CONTEXT_SCHEMA
 from daydream.review_result import (
     RUN_TARGET_DECISIONS_MAX_BYTES,
@@ -118,15 +117,11 @@ def _validate_artifact(data: Any) -> None:
                 if len({entry['scope_id'] for entry in entries}) != len(entries):
                     raise ValueError('duplicate report scope identities')
                 for entry in entries:
-                    missing_source = (entry['analyzed_revision'] is None
-                                      and entry['originating_run_id'] is None
-                                      and entry['review_context'] is None)
+                    missing_source = entry['analyzed_revision'] is None and entry['originating_run_id'] is None
                     if entry['scope_id'] not in planned or (
                         not missing_source and entry['analyzed_revision'] != terminal['analyzed_revision']
                     ):
                         raise ValueError('report context differs from terminal snapshot inventory')
-                    if entry['review_context'] is not None and not valid_review_context(entry['review_context']):
-                        raise ValueError('invalid source rationale counts or redaction')
 
     except (jsonschema.ValidationError, ValueError) as exc:
         message = exc.message if isinstance(exc, jsonschema.ValidationError) else str(exc)

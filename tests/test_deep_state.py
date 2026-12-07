@@ -10,9 +10,6 @@ def test_accessors_preserve_missing_key_semantics_and_documented_defaults() -> N
     with pytest.raises(KeyError, match="diff_path"):
         _ = state.diff_path
     assert state.diff_path_or_none is None
-    with pytest.raises(KeyError, match="exploration_dir"):
-        _ = state.exploration_dir
-    assert state.exploration_dir_or_none is None
     with pytest.raises(KeyError, match="merged_report"):
         _ = state.merged_report
     assert state.merged_report_or_none is None
@@ -36,11 +33,9 @@ def test_accessors_preserve_missing_key_semantics_and_documented_defaults() -> N
 
 
 def test_accessors_reject_wrong_outer_types_at_access() -> None:
-    for key, value, expected_type in [("tier", "large", "one of: parallel, single, skip"),
-                                      ("diff_truncation", {}, "DeepDiffBoundInfo or None")]:
-        original = {key: value}
-        state = DeepState(original)
-        with pytest.raises(TypeError,
-                           match=rf"deep state key '{key}' expected {expected_type}, got {type(value).__name__}"):
-            getattr(state, key)
-        assert original[key] is value
+    original: dict[str, object] = {"diff_truncation": {}}
+    state = DeepState(original)
+    expected = r"deep state key 'diff_truncation' expected DeepDiffBoundInfo or None, got dict"
+    with pytest.raises(TypeError, match=expected):
+        _ = state.diff_truncation
+    assert original["diff_truncation"] == {}

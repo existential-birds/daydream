@@ -1,7 +1,7 @@
 """Reduce one evidence journal to its document view.
 
-The view is the compact, Daydream-owned reading of a document that archive,
-evaluation, dataset and corpus consumers share::
+The view is the compact, Daydream-owned reading of a document that summary,
+dataset and corpus consumers share::
 
     {"session_id", "trajectory_id", "parent_trajectory_id", "run_flow",
      "agent": {"name", "version", "model_name"}, "steps": [...], "final_metrics": {...}, "extra": {...}}

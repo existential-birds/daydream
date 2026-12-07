@@ -181,8 +181,6 @@ class BackendExecutionInput:
         )
 
         if backend not in {"pi", "codex", "claude", "antigravity"}:
-            if backend == "osprey":
-                raise ValueError("explicit BackendExecutionInput is not supported for osprey")
             raise ValueError(f"unsupported backend for execution input: {backend!r}")
 
         copied = dict(environment)
@@ -249,8 +247,6 @@ class AuditIsolationError(RuntimeError):
 
 
 if TYPE_CHECKING:
-    from claude_agent_sdk.types import AgentDefinition
-
     from daydream.backends.pi import PiBackend
 
 
@@ -530,43 +526,6 @@ class PiRequestConfig(EffectiveRequestConfig):
     no_extensions: bool | None = field(default=None, kw_only=True)
 
 
-@dataclass(frozen=True)
-class OspreyRequestConfig(EffectiveRequestConfig):
-    """Osprey argv facts with no arbitrary labels or inferred configuration.
-
-    Temperature is present only when the adapter explicitly passes --temperature.
-    """
-
-    persona_present: bool | None = None
-    toolset_present: bool | None = None
-    approval_mode: Literal["deny-untrusted"] | None = None
-    sandbox: bool | None = None
-    immutable_surface: bool | None = None
-    compress_context: bool | None = None
-    ultracode: bool | None = None
-    turn_timeout: int | None = None
-    stream_idle_timeout_secs: int | None = None
-    streaming_timeout_secs: int | None = None
-    empty_completion_threshold: int | None = None
-    driver_max_retries: int | None = None
-    compress_min_bytes: int | None = None
-    tool_result_cap: int | None = None
-    tool_result_head: int | None = None
-    tool_result_tail: int | None = None
-    tool_result_max_lines: int | None = None
-    retry_failure_threshold: int | None = None
-    no_progress_family_threshold: int | None = None
-    no_progress_family_window: int | None = None
-    no_progress_artifact_threshold: int | None = None
-    no_progress_suppression_window: int | None = None
-    max_subagents: int | None = None
-    llm_rpm: int | None = None
-    observation_update_bytes: int | None = None
-    observation_inline_bytes: int | None = None
-    observation_admission_bytes: int | None = None
-    vars_count: int | None = None
-
-
 _ConfigCheck = Callable[[Any, str], None]
 
 
@@ -595,7 +554,6 @@ _CONFIG_CHECKS = {
     schema: _config_checks(schema)
     for schema in (
         EffectiveRequestConfig, ClaudeRequestConfig, CodexRequestConfig, AntigravityRequestConfig, PiRequestConfig,
-        OspreyRequestConfig,
     )
 }
 
@@ -923,7 +881,7 @@ class Backend(Protocol):
     Optional capabilities (read via getattr):
     - fanout_concurrency: scheduling hint, default 4; capped by the workflow.
     - concise_fix_prompts: suppress verbose fix reasoning, default False.
-    - read_only_disposable_clone: inline bounded diffs and exploration context for
+    - read_only_disposable_clone: inline bounded diffs and advisory context for
       disposable checkouts; correction prompts retain the untrusted-content boundary.
     - audit_root_isolation/audit_root: tool-layer confinement to an exact Improve
       snapshot. Callers require AUDIT_ROOT_ISOLATION and canonical root equality;
@@ -949,7 +907,6 @@ class Backend(Protocol):
         prompt: str,
         output_schema: dict[str, Any] | None = None,
         continuation: ContinuationToken | None = None,
-        agents: dict[str, AgentDefinition] | None = None,
         read_only: bool = False,
         persist_session: bool = True,
     ) -> AgentEventStream:
@@ -990,7 +947,6 @@ def create_backend(
     *,
     cwd: Path | None = None,
     reasoning_effort: str | None = None,
-    osprey_binary: str | None = None,
     audit_root: Path | None = None,
     audit_outward_symlinks: frozenset[Path] = frozenset(),
     execution_input: BackendExecutionInput | None = None,
@@ -1014,7 +970,7 @@ def create_backend(
             audit_outward_symlinks=audit_outward_symlinks,
             execution_input=execution_input,
         )
-    if audit_root is not None and name in {"codex", "pi", "osprey", "antigravity"}:
+    if audit_root is not None and name in {"codex", "pi", "antigravity"}:
         raise AuditIsolationError(name, "unsupported_backend")
     if name == "codex":
         from daydream.backends.codex import CodexBackend
@@ -1037,26 +993,14 @@ def create_backend(
             reasoning_effort=reasoning_effort,
             execution_input=execution_input,
         )
-    if name == "osprey":
-        if execution_input is not None:
-            raise ValueError("explicit BackendExecutionInput is not supported for osprey")
-        from daydream.backends.osprey import OspreyBackend
-
-        return OspreyBackend(
-            model=model,
-            cwd=cwd,
-            reasoning_effort=reasoning_effort,
-            osprey_binary=osprey_binary,
-        )
-    raise ValueError(f"Unknown backend: {name!r}. Expected 'claude', 'codex', 'pi', 'osprey', or 'antigravity'.")
+    raise ValueError(f"Unknown backend: {name!r}. Expected 'claude', 'codex', 'pi', or 'antigravity'.")
 
 
-_ADAPTER_MODULES = frozenset({"antigravity", "claude", "codex", "osprey", "pi"})
+_ADAPTER_MODULES = frozenset({"antigravity", "claude", "codex", "pi"})
 # Adapter classes consumers recognize without importing their adapter module.
 _RECOGNIZED_ADAPTER_CLASSES: Mapping[str, str] = MappingProxyType({
     "AntigravityBackend": "antigravity",
     "CodexLifecycleError": "codex",
-    "OspreyBackend": "osprey",
     "PiBackend": "pi",
 })
 
@@ -1073,7 +1017,7 @@ def is_adapter_instance(value: object, class_name: Literal["PiBackend"]) -> Type
 
 @overload
 def is_adapter_instance(
-    value: object, class_name: Literal["AntigravityBackend", "CodexLifecycleError", "OspreyBackend"],
+    value: object, class_name: Literal["AntigravityBackend", "CodexLifecycleError"],
 ) -> bool: ...
 
 
@@ -1105,7 +1049,6 @@ __all__ = [
     "JsonValue",
     "MetricsEvent",
     "ModelUsageTotals",
-    "OspreyRequestConfig",
     "PiRequestConfig",
     "READ_ONLY_BASH_ALLOWLIST",
     "ReasoningChoicePart",

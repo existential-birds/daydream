@@ -948,7 +948,6 @@ class PiBackend:
         prompt: str,
         output_schema: dict[str, Any] | None = None,
         continuation: ContinuationToken | None = None,
-        agents: dict[str, Any] | None = None,
         read_only: bool = False,
         persist_session: bool = True,
         review_instructions: str | None = None,
@@ -957,7 +956,7 @@ class PiBackend:
         tool_call_budget: int | None = None,
         host_tools: HostToolBinding | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
-        """Yield Pi events; a turn error raises PiError and nonempty agents are unsupported.
+        """Yield Pi events; a turn error raises PiError.
 
         Schema calls use the exact-schema output tool unless validation is opted out, which keeps assistant-text
         serialization.
@@ -980,11 +979,6 @@ class PiBackend:
         lifecycle = current_backend_lifecycle()
         if lifecycle is not None:
             lifecycle.activate(response_idle_timeout_s=response_idle_timeout_s, tool_idle_timeout_s=tool_idle_timeout_s)
-        if agents:
-            raise NotImplementedError(
-                "Pi backend does not support exploration subagents; use --backend claude for exploration."
-            )
-
         budget_deadline = deadline if deadline is not None else host_tools.deadline if host_tools is not None else None
         if self._hosted_read_only:
             from daydream.hosted_review import HOSTED_PI_SUBMISSION_TOOLS, HOSTED_PI_TOOLS

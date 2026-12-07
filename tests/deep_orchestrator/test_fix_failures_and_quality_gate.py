@@ -10,7 +10,7 @@ import pytest
 
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.quality_gate import QualityGateThresholds, _evaluate_quality_gate
-from daydream.eval import analyzer as analyzer_mod
+from daydream.eval import quality as quality_mod
 from tests.deep_orchestrator.support import _capture_warnings
 
 
@@ -37,7 +37,7 @@ async def test_quality_gate_records_fail_open_session_bound_rounds(
             raise RuntimeError("analyzer down")
         return after[0]
 
-    monkeypatch.setattr(analyzer_mod, "analyze_quality", analyze)
+    monkeypatch.setattr(quality_mod, "analyze_quality", analyze)
 
     async def evaluate(**overrides: Any) -> dict[str, Any]:
         await _evaluate_quality_gate(**{

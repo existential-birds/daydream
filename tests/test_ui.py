@@ -22,7 +22,6 @@ from daydream.backends import (
     ToolResultEvent,
     ToolStartEvent,
 )
-from daydream.exploration import ExplorationContext
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
 from daydream.trajectory import DaydreamPhase
 from daydream.ui import (
@@ -31,7 +30,6 @@ from daydream.ui import (
     print_dim,
     print_error,
     print_success,
-    render_exploration_summary,
 )
 from daydream.ui.agent_stream import AgentDisplay
 from daydream.ui.panels import LiveToolPanelRegistry
@@ -46,12 +44,7 @@ def _ask(console: Console, message: str, default: str = "n") -> str:
     return resolve_run_context().choice(message, default=default, safe_default=default, console=console)
 
 
-def test_summaries_stay_quiet_and_choice_returns_the_typed_value(monkeypatch: pytest.MonkeyPatch) -> None:
-    console = Console(file=StringIO(), record=True, force_terminal=True, width=100)
-    console.print(render_exploration_summary(ExplorationContext()))
-    out = console.export_text()
-    assert "{" not in out and "[" not in out  # never dumps a structure; one dim line at most
-
+def test_choice_returns_the_typed_value_and_messages_print_literally(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("builtins.input", lambda: "y")
     assert _ask(Console(), "Confirm?", default="n") == "y"
 

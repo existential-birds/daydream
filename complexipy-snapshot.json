@@ -24,58 +24,6 @@
     ]
   },
   {
-    "path": "daydream/archive/finalize.py",
-    "file_name": "finalize.py",
-    "functions": [
-      {
-        "name": "_validate_evaluation",
-        "complexity": 24
-      },
-      {
-        "name": "finalize_archive_run",
-        "complexity": 79
-      }
-    ]
-  },
-  {
-    "path": "daydream/archive/manifest.py",
-    "file_name": "manifest.py",
-    "functions": [
-      {
-        "name": "build_manifest_from_snapshot",
-        "complexity": 31
-      }
-    ]
-  },
-  {
-    "path": "daydream/archive/pipeline.py",
-    "file_name": "pipeline.py",
-    "functions": [
-      {
-        "name": "_terminal_remote_shape",
-        "complexity": 16
-      },
-      {
-        "name": "derive_pipeline_status",
-        "complexity": 19
-      },
-      {
-        "name": "_merge_state",
-        "complexity": 32
-      }
-    ]
-  },
-  {
-    "path": "daydream/archive/scan.py",
-    "file_name": "scan.py",
-    "functions": [
-      {
-        "name": "_json_string_leaves",
-        "complexity": 22
-      }
-    ]
-  },
-  {
     "path": "daydream/artifact_visibility.py",
     "file_name": "artifact_visibility.py",
     "functions": [
@@ -291,7 +239,7 @@
       },
       {
         "name": "ClaudeBackend::execute",
-        "complexity": 171
+        "complexity": 167
       }
     ]
   },
@@ -305,7 +253,7 @@
       },
       {
         "name": "CodexBackend::_execute",
-        "complexity": 350
+        "complexity": 349
       }
     ]
   },
@@ -316,20 +264,6 @@
       {
         "name": "BackendLifecycleSnapshot::__post_init__",
         "complexity": 24
-      }
-    ]
-  },
-  {
-    "path": "daydream/backends/osprey.py",
-    "file_name": "osprey.py",
-    "functions": [
-      {
-        "name": "OspreyBackend::build_command",
-        "complexity": 32
-      },
-      {
-        "name": "OspreyBackend::execute",
-        "complexity": 167
       }
     ]
   },
@@ -355,17 +289,7 @@
       },
       {
         "name": "PiBackend::execute",
-        "complexity": 714
-      }
-    ]
-  },
-  {
-    "path": "daydream/benchmarks/harbor.py",
-    "file_name": "harbor.py",
-    "functions": [
-      {
-        "name": "_steps",
-        "complexity": 16
+        "complexity": 713
       }
     ]
   },
@@ -679,7 +603,7 @@
     "functions": [
       {
         "name": "_run_diagram_kind",
-        "complexity": 32
+        "complexity": 31
       },
       {
         "name": "_run_diagram_step",
@@ -693,7 +617,7 @@
     "functions": [
       {
         "name": "count_function_branch_points",
-        "complexity": 22
+        "complexity": 21
       }
     ]
   },
@@ -712,12 +636,12 @@
     "file_name": "fix_steps.py",
     "functions": [
       {
-        "name": "_step_test",
-        "complexity": 21
+        "name": "_step_fix",
+        "complexity": 20
       },
       {
-        "name": "_step_fix",
-        "complexity": 22
+        "name": "_step_test",
+        "complexity": 21
       },
       {
         "name": "finalize_retained_tree_after_test",
@@ -743,7 +667,7 @@
       },
       {
         "name": "FrameworkInspection::_source_evidence",
-        "complexity": 48
+        "complexity": 47
       }
     ]
   },
@@ -812,16 +736,6 @@
     ]
   },
   {
-    "path": "daydream/deep/review_steps.py",
-    "file_name": "review_steps.py",
-    "functions": [
-      {
-        "name": "_step_exploration",
-        "complexity": 20
-      }
-    ]
-  },
-  {
     "path": "daydream/deep/review_terminal.py",
     "file_name": "review_terminal.py",
     "functions": [
@@ -842,16 +756,6 @@
       {
         "name": "enforce_authorized_fix_footprint",
         "complexity": 44
-      }
-    ]
-  },
-  {
-    "path": "daydream/eval/analyzer.py",
-    "file_name": "analyzer.py",
-    "functions": [
-      {
-        "name": "_hunk_ranges",
-        "complexity": 22
       }
     ]
   },
@@ -900,38 +804,6 @@
     ]
   },
   {
-    "path": "daydream/exploration.py",
-    "file_name": "exploration.py",
-    "functions": [
-      {
-        "name": "ExplorationContext::to_prompt_section",
-        "complexity": 20
-      },
-      {
-        "name": "merge_contexts",
-        "complexity": 25
-      },
-      {
-        "name": "ExplorationContext::write_to_dir",
-        "complexity": 48
-      }
-    ]
-  },
-  {
-    "path": "daydream/exploration_runner.py",
-    "file_name": "exploration_runner.py",
-    "functions": [
-      {
-        "name": "_static_guidance",
-        "complexity": 16
-      },
-      {
-        "name": "pre_scan",
-        "complexity": 21
-      }
-    ]
-  },
-  {
     "path": "daydream/findings.py",
     "file_name": "findings.py",
     "functions": [
@@ -941,7 +813,7 @@
       },
       {
         "name": "_validate_artifact",
-        "complexity": 37
+        "complexity": 32
       },
       {
         "name": "write_findings_artifact",
@@ -1341,7 +1213,7 @@
     "functions": [
       {
         "name": "_step_recon",
-        "complexity": 46
+        "complexity": 40
       }
     ]
   },
@@ -1699,7 +1571,7 @@
       },
       {
         "name": "_render_review_context",
-        "complexity": 72
+        "complexity": 50
       }
     ]
   },
@@ -1818,16 +1690,12 @@
     "file_name": "run_artifacts.py",
     "functions": [
       {
-        "name": "_open_recorder",
+        "name": "_capture_dataset",
         "complexity": 18
       },
       {
-        "name": "_capture_dataset",
-        "complexity": 19
-      },
-      {
-        "name": "_finalize_run_artifacts",
-        "complexity": 23
+        "name": "_open_recorder",
+        "complexity": 18
       },
       {
         "name": "capture_manifest_run_identity",
@@ -1841,7 +1709,7 @@
     "functions": [
       {
         "name": "_capture_review_workspace",
-        "complexity": 30
+        "complexity": 25
       },
       {
         "name": "_run_workspace",
@@ -2106,30 +1974,6 @@
     ]
   },
   {
-    "path": "daydream/trajectory/summary.py",
-    "file_name": "summary.py",
-    "functions": [
-      {
-        "name": "_pairing",
-        "complexity": 64
-      }
-    ]
-  },
-  {
-    "path": "daydream/trajectory/timing.py",
-    "file_name": "timing.py",
-    "functions": [
-      {
-        "name": "_phase_intervals",
-        "complexity": 26
-      },
-      {
-        "name": "compute_timing_summary",
-        "complexity": 28
-      }
-    ]
-  },
-  {
     "path": "daydream/trajectory/view.py",
     "file_name": "view.py",
     "functions": [
@@ -2140,28 +1984,6 @@
       {
         "name": "reduce_journal",
         "complexity": 60
-      }
-    ]
-  },
-  {
-    "path": "daydream/tree_sitter_index/imports.py",
-    "file_name": "imports.py",
-    "functions": [
-      {
-        "name": "_build_importer_lookup",
-        "complexity": 16
-      },
-      {
-        "name": "_parse_diff_name_status",
-        "complexity": 23
-      },
-      {
-        "name": "_resolve_python_import",
-        "complexity": 24
-      },
-      {
-        "name": "detect_affected_files",
-        "complexity": 32
       }
     ]
   },
@@ -2192,16 +2014,6 @@
       {
         "name": "LiveToolPanel::_render_panel",
         "complexity": 18
-      }
-    ]
-  },
-  {
-    "path": "daydream/ui/summary.py",
-    "file_name": "summary.py",
-    "functions": [
-      {
-        "name": "render_exploration_summary",
-        "complexity": 21
       }
     ]
   },

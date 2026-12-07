@@ -87,11 +87,7 @@ class BranchNotFoundError(GitError):
 
 
 class WrongBranchError(GitError):
-    """Raised when a worktree is checked out to an unexpected branch.
-
-    Defined here for callers (notably the worktree isolation logic) to raise
-    when invariant checks fail. Not raised by this module today.
-    """
+    """Raised when a base-branch loop would review the base branch against itself."""
 
 
 class SnapshotPreparationError(GitError):

@@ -13,11 +13,10 @@ import daydream.deep.diagram_schema as diagram_schema
 import daydream.improve.prompts as improve_prompts
 import daydream.improve.recon as improve_recon
 import daydream.phases as phases
-import daydream.prompts.exploration_subagents as exploration_subagents
 from daydream.improve.audit import _schema_with_provenance
 
 # Modules whose public ``*_SCHEMA`` constants are all backend output schemas.
-_SCHEMA_MODULES = [phases, exploration_subagents, improve_prompts, improve_recon, diagram_schema]
+_SCHEMA_MODULES = [phases, improve_prompts, improve_recon, diagram_schema]
 
 # OpenAI Structured Outputs accepts only this documented JSON Schema subset.
 # Keep this positive list beside the cross-provider schema inventory so every

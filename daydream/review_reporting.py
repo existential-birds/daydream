@@ -10,7 +10,6 @@ from typing import Any
 from daydream.committed_review_output import allowance_sentence, confidence_sentence, risk_sentence
 from daydream.output_schema import strict_object
 from daydream.redaction import redact_structured_text
-from daydream.review_rationale import SOURCE_RATIONALE_SCHEMA
 from daydream.review_result import ANALYZED_REVISION_SCHEMA
 
 _TEXT = {'type': 'string', 'maxLength': 512}
@@ -18,7 +17,7 @@ REVIEW_CONTEXT_SCHEMA = strict_object({
     'scopes': {'type': 'array', 'maxItems': 32, 'items': strict_object({
         'scope_id': _TEXT, 'originating_run_id': {'anyOf': [_TEXT, {'type': 'null'}]},
         'analyzed_revision': {'anyOf': [ANALYZED_REVISION_SCHEMA, {'type': 'null'}]},
-        'review_context': {'anyOf': [SOURCE_RATIONALE_SCHEMA, {'type': 'null'}]},
+        'review_context': {'type': 'null'},
     })},
     'scopes_omitted': {'type': 'integer', 'minimum': 0},
     'verification': strict_object({
@@ -178,37 +177,7 @@ def _render_review_context(
                       f"{_code(scope.get('originating_run_id') or 'unavailable')}.",
                       'Source snapshot: ' + (_payload(scope['analyzed_revision'])
                           if scope.get('analyzed_revision') is not None else 'unavailable.')])
-        detail = scope.get('review_context')
-        if not isinstance(detail, dict):
-            lines.append('Source rationale unavailable.')
-            continue
-        lines.append('Admitted stages and target decisions: ' + _payload({
-            key: detail.get(key) for key in ('admitted_stages', 'target_decisions')}))
-        notes = detail.get('notes')
-        notes = notes if isinstance(notes, list) else []
-        if not notes:
-            lines.append('Source rationale unavailable.')
-        for note in notes[:3]:
-            if not isinstance(note, dict) or not isinstance(note.get('text'), str) or not note['text'].strip():
-                lines.append('Source rationale unavailable: malformed or empty note.')
-                continue
-            origin = note.get('origin')
-            if not isinstance(origin, dict):
-                attribution = 'Attribution unavailable.'
-            elif (origin.get('scope_id') != scope_id
-                  or origin.get('analyzed_revision') != scope.get('analyzed_revision')
-                  or origin.get('judgment_origin') != 'reviewer'):
-                attribution = 'Anomalous source attribution; this assertion is not independently validated.'
-            else:
-                attribution = 'Reviewer source conclusion; attribution is recorded, semantic fidelity is unproven.'
-            lines.extend([attribution, '<pre>' + _text(note['text']) + '</pre>',
-                          'Recorded attribution: ' + _payload(origin),
-                          'Referenced files (not read receipts): ' + _payload({
-                              key: note.get(key) for key in ('files', 'supporting_files')})])
-        notes_omitted = detail.get('notes_omitted')
-        omitted = len(notes[3:]) + (notes_omitted if type(notes_omitted) is int else 0)
-        if omitted:
-            lines.append(f'{omitted} additional source notes omitted.')
+        lines.append('Source rationale unavailable.')
     scopes_omitted = context.get('scopes_omitted')
     omitted = max(0, len(scope_contexts) - 32) + (scopes_omitted if type(scopes_omitted) is int else 0)
     if omitted:

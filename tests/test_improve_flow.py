@@ -14,8 +14,6 @@ from daydream.backends.claude import ClaudeBackend
 from daydream.config import AUDIT_CATEGORIES, EFFORT_TIERS, PHASE_DEFAULT_MODELS, VET_BATCH_MAX_FINDINGS
 from daydream.config_file import DaydreamFileConfig, load_file_config
 from daydream.deep.detection import StackAssignment
-from daydream.exploration import EXPLORATION_SECTION_PREFIX
-from daydream.exploration_runner import repo_scan
 from daydream.extensions.loader import build_registry
 from daydream.flows.engine import FlowContext
 from daydream.git_ops import GitError, head_sha
@@ -37,10 +35,9 @@ from daydream.improve.prompts import (
     PLAN_AUTHOR_SCHEMA,
     build_audit_prompt,
 )
-from daydream.improve.recon import _build_recon_prompt, _host_enumerated_commands
+from daydream.improve.recon import _host_enumerated_commands
 from daydream.prompts.grounding import (
     REPOSITORY_SEARCH_GUIDANCE,
-    UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY,
 )
 from daydream.review_budget import StopRecord
 from daydream.run_config import RunConfig
@@ -182,7 +179,7 @@ def test_improve_cli_discovers_nested_workspace_and_preserves_downstream_facts(
 
     backend = install_capable_improve_backend(monkeypatch, NestedDiscoveryBackend(repo, n_findings=1))
     _record_phase_tiers(monkeypatch)
-    result = cli_runner.invoke(["improve", str(repo), "--non-interactive", "--no-archive", "--no-eval"])
+    result = cli_runner.invoke(["improve", str(repo), "--non-interactive"])
 
     assert result.exit_code == 0
     # Each Improve phase resolves its own built-in model and reasoning tier.
@@ -191,9 +188,8 @@ def test_improve_cli_discovers_nested_workspace_and_preserves_downstream_facts(
         "recon": {(models["recon"], "low")}, "audit": {(models["audit"], "high")},
         "vet": {(models["vet"], "xhigh")}, "plan-writer": {(models["plan_write"], "max")},
     }
-    discovery = [call for call in backend.calls if call["marker"] in {"repo-scan", "recon"}]
+    discovery = [call for call in backend.calls if call["marker"] == "recon"]
     assert len(discovery) == 1
-    assert discovery[0]["marker"] == "recon"
     assert "Combined repository discovery" in discovery[0]["prompt"]
     assert discovery[0]["prompt"].count(REPOSITORY_SEARCH_GUIDANCE) == 1
     assert "only Read/Glob/Grep inspection tools; Bash and\ncommand execution are unavailable" in discovery[0]["prompt"]
@@ -228,45 +224,6 @@ def test_improve_cli_discovers_nested_workspace_and_preserves_downstream_facts(
     assert all(canary not in text for canary in canaries for text in model_inputs)
     assert head_sha(repo) == before_head
     assert _git_status_porcelain(repo) == ""
-
-
-@pytest.mark.usefixtures("fake_gh")
-@pytest.mark.anyio
-async def test_custom_improve_survey_uses_compatible_two_pass_fallback(
-    improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_config: MakeConfig,
-) -> None:
-    """A custom survey still runs, and its guidance survives a recon that omits it."""
-    repo = improve_monorepo_target
-    profile = tmp_path / "custom-survey.toml"
-    profile.write_text(
-        'schema_version = 1\nname = "custom-survey"\n'
-        '[strategies."exploration.repository_survey"]\n'
-        'content = "You are the **repo-survey** specialist. CUSTOM_SURVEY_INSTRUCTION"\nsource = "test"\n'
-    )
-
-    class CustomSurveyBackend(ImproveStubBackend):
-        async def _pre_execute(self, cwd: Path, prompt: str, **kwargs: Any) -> list[AgentEvent] | None:
-            if "CUSTOM_SURVEY_INSTRUCTION" in prompt:
-                self._record_call(cwd, prompt, "repo-scan", **kwargs)
-                raise RuntimeError("survey unavailable")
-            return None
-
-    backend = install_capable_improve_backend(monkeypatch, CustomSurveyBackend(repo, n_findings=1))
-    backend.recon_output_override = {
-        "languages": ["python"], "commands": stub_recon_commands(), "conventions": [], "intent_docs": [],
-    }
-    assert await _run_improve(make_config, repo, review_profile_path=profile, output_mode="loop") == 0
-    discovery = [call for call in backend.calls if call["marker"] in {"repo-scan", "recon"}]
-    assert [call["marker"] for call in discovery] == ["repo-scan", "recon"]
-    assert "CUSTOM_SURVEY_INSTRUCTION" in discovery[0]["prompt"]
-    assert "Combined repository discovery" not in discovery[1]["prompt"]
-    recon = _load_improve_json(repo, "recon.json")
-    assert recon["discovery_mode"] == "survey-recon"
-    assert recon["conventions"] == []
-    assert recon["guidelines"] == []
-    events = _root_run_trajectory(repo)["extra"]["phase_events"]
-    assert any(event["phase"] == "exploration" and event["metadata"] == {"stage": "repo-survey"} for event in events)
-    assert all(not Path(call["cwd"]).exists() for call in backend.calls)
 
 
 @pytest.mark.usefixtures("fake_gh")
@@ -578,38 +535,6 @@ def _raise_enumeration_failure(*_args: Any, **_kwargs: Any) -> list[dict[str, An
 
 def _no_open_issues(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("daydream.git_ops.gh_issue_list_strict", lambda *args, **kwargs: [])
-
-@pytest.mark.anyio
-async def test_repo_scan_sample_spans_the_tree_not_the_alphabetical_head(tmp_git_repo: Path,) -> None:
-    """A capped sample must still reach real source, not just dotfile dirs."""
-    dotdir = tmp_git_repo / ".agents" / "skills"
-    dotdir.mkdir(parents=True)
-    for i in range(40):
-        (dotdir / f"skill-{i:02d}.md").write_text(f"# skill {i}\n")
-    git(tmp_git_repo, "add", ".")
-    commit(tmp_git_repo, "add skills")
-    stub = ImproveStubBackend(tmp_git_repo)
-    ctx = await repo_scan(cast(Backend, stub), tmp_git_repo, max_files=10)
-    prompt = stub.calls[0]["prompt"]
-    sample = prompt.split("<tracked_file_sample>")[1].split("</tracked_file_sample>")[0]
-    sampled = [line[2:] for line in sample.strip().splitlines()]
-    # Head-truncation would return .agents/ entries exclusively -- the source
-    # tree sorts after them and never made it into the prompt.
-    assert any(path.startswith("apps/") for path in sampled)
-    assert "10 of 47 tracked files" in prompt
-    assert len(stub.calls) == 1 and stub.calls[0]["marker"] == "repo-scan"
-    assert stub.calls[0]["read_only"] is True
-    assert any(convention.name == "OpenAPI First" for convention in ctx.conventions)
-    assert all(text not in prompt
-        for text in ("pattern-scanner", "git diff", "affected_files", "relevant to the changes"))
-    assert "no change set here" in prompt.lower()
-    assert ctx.affected_files == []
-    section = ctx.to_prompt_section()
-    assert "Affected Files" not in section
-    assert section.startswith(EXPLORATION_SECTION_PREFIX)
-    recon_prompt = _build_recon_prompt(tmp_git_repo, [], [], section)
-    assert recon_prompt.count(UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY) == 1
-    assert "OpenAPI First" in recon_prompt
 
 def _pin_stack_availability(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Use an absent registry so ambient Beagle plugins cannot alter stack availability or group count."""

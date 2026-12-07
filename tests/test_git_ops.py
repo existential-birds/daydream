@@ -455,14 +455,6 @@ def test_grep_fixed_matches_empty_when_all_patterns_unsuitable(repo: Path, monke
     assert git_ops.grep_fixed_matches(repo, ("", "a\x00b", "a\rb", "a\nb")) == []
 
 
-def test_worktree_move_propagates_git_failure(tmp_path: Path, repo: Path) -> None:
-    missing = tmp_path / "missing worktree"
-    destination = tmp_path / "destination"
-    with pytest.raises(GitError, match="git worktree move"):
-        git_ops.worktree_move(repo, missing, destination)
-    assert not destination.exists()
-
-
 def _timeout_run(*, cmd: list[str], timeout: float, calls: dict[str, int] | None = None) -> Any:
     """Return a ``subprocess.run`` double that raises ``TimeoutExpired`` on every call."""
 
@@ -1231,7 +1223,6 @@ def test_feature_history_diff_and_publication_follow_the_same_commit_window(tmp_
     assert git_ops.diff_name_only(repo, "absent", "HEAD") == []
     assert git_ops.log_shas(repo, "HEAD", since="main") == []
     assert git_ops.log_shas(repo, "absent", since="main") is None  # a vanished ref is not an empty history
-    assert git_ops.daydream_commits(repo, "main") is None
     feature = original.copy()
     feature[14] = "line 15 FEAT"
     write_and_stage(repo, "shared.txt", "\n".join(feature) + "\n")
@@ -1242,14 +1233,11 @@ def test_feature_history_diff_and_publication_follow_the_same_commit_window(tmp_
     write_and_stage(repo, "HEAD/module.py", "VALUE = 1\n")
     assert "HEAD/module.py" in git_ops.snapshot_index(repo).paths
     untagged = _commit(repo, "chore: unrelated change")
-    assert git_ops.daydream_commits(repo, "main") is None
     assert git_ops.log_shas(repo, "HEAD", since="main") == [untagged]
     write_and_stage(repo, "tagged.txt", "validated\n")
     tip = _commit(repo, "fix: validated\n\nDaydream-Run: test-123\nDaydream-Version: 0.14.0")
     assert git_ops.log_shas(repo, "HEAD", since="main") == [tip, untagged]
     assert git_ops.log_shas_since(repo, "main", "HEAD") == [tip, untagged]
-    tagged = git_ops.daydream_commits(repo, "main")
-    assert tagged is not None and "fix: validated" in tagged and "unrelated change" not in tagged
     _git(repo, "checkout", "main")
     main = original.copy()
     main[14] = "line 15 MAIN"

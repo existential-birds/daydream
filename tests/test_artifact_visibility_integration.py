@@ -215,27 +215,22 @@ def _assert_cwd_isolated(observation: dict[str, Any], *, extra: tuple[str, ...] 
 def _probe_config(
     make_config: MakeConfig, repo: Path, *, flow_name: str = "artifact-visibility-probe", **overrides: Any,
 ) -> RunConfig:
-    return make_config(repo, flow_name=flow_name, model="fixture-model", archive=True, run_eval=True, **overrides,)
+    return make_config(repo, flow_name=flow_name, model="fixture-model", **overrides,)
 
 
 async def _run_probe(config: RunConfig, private_base: Path) -> int:
     return await runner.run(config, private_roots=private_root_locations(base=private_base))
 
 
-def _assert_archived_run(archive_dir: Path, trajectory: Path, *, backend: str, status: str) -> dict[str, Any]:
-    """The archived bundle mirrors the explicit trajectory byte-for-byte."""
+def _assert_public_run(repo: Path, trajectory: Path, *, backend: str) -> tuple[dict[str, Any], Path]:
+    """The public run mirrors the explicit trajectory byte-for-byte; return it with its run directory."""
     explicit: dict[str, Any] = read_trajectory(trajectory)
     session_id = explicit["session_id"]
     assert explicit["trajectory_id"] == session_id
     assert explicit["extra"]["backend"] == backend
-    archived_run = archive_dir / "runs" / session_id
-    assert (archived_run / RUN_DOCUMENT_NAME).read_bytes() == trajectory.read_bytes()
-    manifest = json.loads((archived_run / "manifest.json").read_bytes())
-    assert manifest["session_id"] == session_id
-    assert manifest["archive_status"] == status
-    assert manifest["run"]["backend"] == backend
-    assert json.loads((archived_run / "evaluation.json").read_bytes())["session_id"] == session_id
-    return explicit
+    public_run = repo / ".daydream" / "runs" / session_id
+    assert (public_run / RUN_DOCUMENT_NAME).read_bytes() == trajectory.read_bytes()
+    return explicit, public_run
 
 
 def _assert_inline_sanctioned_prompt(observation: dict[str, Any]) -> None:
@@ -302,10 +297,8 @@ def _install_improve_strict_boundary(monkeypatch: pytest.MonkeyPatch) -> list[di
             return None
 
         def _response(self, prompt: str) -> MockResultMessage:
-            lowered = prompt.lower()
-            if "you are the **repo-survey** specialist" in lowered:
-                structured: Any = {"conventions": [], "guidelines": []}
-            elif "IMPROVE_RECON" in prompt:
+            structured: Any
+            if "IMPROVE_RECON" in prompt:
                 structured = {"languages": ["python"], "commands": [], "conventions": [],
                     "intent_docs": [], "guidelines": [],
                 }
@@ -357,7 +350,7 @@ def _install_improve_strict_boundary(monkeypatch: pytest.MonkeyPatch) -> list[di
 @pytest.mark.asyncio
 async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctioned_input(
     tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any, make_config: MakeConfig,
-    archive_dir: Path, capsys: pytest.CaptureFixture[str],
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = tiny_diff_target
     private_base = (tmp_path / "improve private base").resolve()
@@ -371,7 +364,7 @@ async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctione
     config = _probe_config(make_config, repo, flow_name="improve", backend="claude",
         trajectory_path=explicit_trajectory, dataset_capture=True, dataset_store_path=store.root,
     )
-    # A completed child file lost before freeze leaves archived evidence and the dataset, never the run's outputs.
+    # A completed child file lost before freeze leaves the dataset record but never the published run.
     freeze, dropped = ArtifactSession.freeze, []
 
     def freeze_without_child(session: ArtifactSession, snapshot: RunWriteSnapshot) -> Any:
@@ -394,12 +387,10 @@ async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctione
     # The standalone audit snapshot is process-owned and gone after the run.
     assert not audit_root.exists()
 
-    classified: dict[str, int] = {"survey": 0, "recon": 0, "probe": 0, "audit": 0}
+    classified: dict[str, int] = {"recon": 0, "probe": 0, "audit": 0}
     for observation in observations:
         prompt = observation["prompt"]
-        if "you are the **repo-survey** specialist" in prompt.lower():
-            classified["survey"] += 1
-        elif "IMPROVE_RECON" in prompt:
+        if "IMPROVE_RECON" in prompt:
             assert "Combined repository discovery" in prompt
             classified["recon"] += 1
         elif "AUDIT VISIBILITY PROBE" in prompt:
@@ -435,7 +426,6 @@ async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctione
 
     # The no-finding route exercises one combined discovery and every audit
     # category plus the bounded probe turn.
-    assert classified["survey"] == 0
     assert classified["recon"] == 1
     assert classified["probe"] == 1
     assert classified["audit"] >= 1
@@ -445,10 +435,10 @@ async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctione
     _assert_inline_sanctioned_prompt(probe_observations[0])
     assert "Sanctioned phase inputs (captured verbatim):" in probe_observations[0]["prompt"]
 
-    explicit = _assert_archived_run(archive_dir, explicit_trajectory, backend="claude", status="complete")
+    explicit, public_run = _assert_public_run(repo, explicit_trajectory, backend="claude")
     assert explicit["extra"].get("partial") is not True
-    archived_children = archive_dir / "runs" / explicit["session_id"] / SIBLINGS_DIRNAME
-    assert dropped and any(archived_children.iterdir()) and not (archived_children / dropped[0]).exists()
+    children = public_run / SIBLINGS_DIRNAME
+    assert dropped and any(children.iterdir()) and not (children / dropped[0]).exists()
     # Incomplete trajectory evidence is never captured as a record.
     assert "lost a completed child trajectory" in capsys.readouterr().out and not read_records(store).runs
 
@@ -461,7 +451,7 @@ def _assert_pid_reaped(pid: int) -> None:
     raise AssertionError(f"external process {pid} is still live after cancellation")
 
 
-def _assert_single_partial_snapshot(repo: Path, archive_dir: Path, explicit_trajectory: Path, *, backend: str
+def _assert_single_partial_snapshot(repo: Path, explicit_trajectory: Path, *, backend: str
 ) -> dict[str, Any]:
     """Exactly one honest partial snapshot is frozen across all destinations."""
     explicit_bytes = explicit_trajectory.read_bytes()
@@ -476,31 +466,24 @@ def _assert_single_partial_snapshot(repo: Path, archive_dir: Path, explicit_traj
 
     public_runs = [path for path in (repo / ".daydream" / "runs").iterdir() if path.name != "prior-public-run"]
     assert [path.name for path in public_runs] == [session_id]
-    assert [path.name for path in (archive_dir / "runs").iterdir()] == [session_id]
-    assert (public_runs[0] / RUN_DOCUMENT_NAME).read_bytes() == explicit_bytes
-    _assert_archived_run(archive_dir, explicit_trajectory, backend=backend, status="partial")
+    _assert_public_run(repo, explicit_trajectory, backend=backend)
     return explicit
 
-
-def _assert_archive_runs_empty(archive_dir: Path) -> None:
-    runs = archive_dir / "runs"
-    assert not runs.exists() or not list(runs.iterdir())
 
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.asyncio
 async def test_runner_external_adapter_cancellation_reaps_process_and_freezes_once(
     tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any,
-    make_config: MakeConfig, archive_dir: Path,
+    make_config: MakeConfig,
 ) -> None:
-    backend = "osprey"
+    backend = "codex"
     repo = tiny_diff_target
     private_base, _, sanctioned_path = _seed_world(repo, tmp_path)
     BACKEND_SINK.clear()
     _write_probe_extension(ext_dir, sanctioned_path, sink_backend=True)
 
-    fixture = install_protocol_cli(tmp_path / "osprey cancel protocol fixture", "osprey", response_mode="block")
+    fixture = install_protocol_cli(tmp_path / "codex cancel protocol fixture", "codex", response_mode="block")
     monkeypatch.setenv("PATH", f"{fixture.bin_dir}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("OSPREY_BINARY", str(fixture.executable))
 
     explicit_trajectory = tmp_path / f"{backend} cancelled trajectory.json"
     config = _probe_config(make_config, repo, backend=backend, trajectory_path=explicit_trajectory)
@@ -527,13 +510,12 @@ async def test_runner_external_adapter_cancellation_reaps_process_and_freezes_on
     assert observation[0]["response_mode"] == "block"
     assert observation[0]["process_outcome"] == "entered"
     assert observation[0]["pid"] == pid
-    _assert_single_partial_snapshot(repo, archive_dir, explicit_trajectory, backend=backend)
+    _assert_single_partial_snapshot(repo, explicit_trajectory, backend=backend)
 
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.asyncio
 async def test_runner_claude_sdk_cancellation_completes_disconnect_before_freeze(
     tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any, make_config: MakeConfig,
-    archive_dir: Path,
 ) -> None:
     repo = tiny_diff_target
     private_base, _, sanctioned_path = _seed_world(repo, tmp_path)
@@ -600,14 +582,12 @@ async def test_runner_claude_sdk_cancellation_completes_disconnect_before_freeze
         await asyncio.wait_for(state["entered"].wait(), timeout=30)
         assert len(state["queries"]) == 1
         assert not explicit_trajectory.exists()
-        _assert_archive_runs_empty(archive_dir)
         run_task.cancel()
         # The runner may not freeze anything while the SDK client is still
         # awaiting its owned shutdown.
         await asyncio.wait_for(state["disconnect_started_event"].wait(), timeout=30)
         assert state["response_cancelled"] is True
         assert not explicit_trajectory.exists()
-        _assert_archive_runs_empty(archive_dir)
         # Release the owned shutdown; only then may the runner freeze/publish.
         state["release_disconnect"].set()
         with pytest.raises(asyncio.CancelledError):
@@ -624,4 +604,4 @@ async def test_runner_claude_sdk_cancellation_completes_disconnect_before_freeze
     assert len(BACKEND_SINK) == 1
     resolved_backend = BACKEND_SINK.pop()
     assert resolved_backend._active_clients == set()
-    _assert_single_partial_snapshot(repo, archive_dir, explicit_trajectory, backend="claude")
+    _assert_single_partial_snapshot(repo, explicit_trajectory, backend="claude")

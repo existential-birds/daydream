@@ -8,7 +8,6 @@ from typing import Any, Literal
 
 from daydream.config import DEFAULT_RETAINED_RUNS, PHASE_DEFAULT_EFFORT, PHASE_DEFAULT_MODELS
 from daydream.config_file import DaydreamFileConfig
-from daydream.exploration import ExplorationContext
 from daydream.observability.config import ObservabilityConfig
 from daydream.review_profile import ResolvedProfile
 
@@ -49,16 +48,12 @@ class RunConfig:
     review_model: str | None = None
     fix_model: str | None = None
     test_model: str | None = None
-    exploration_context: ExplorationContext | None = None
     frozen_author_description: FrozenAuthorDescription | None = None
-    exploration_model: str | None = None
     ignore_paths: list[str] = field(default_factory=list)
     trajectory_path: Path | None = None
     pr_repo: str | None = None
     # Internal CLI repository/PR discovery request, resolved after session authentication.
     discover_github_provenance: bool = False
-    archive: bool = True
-    run_eval: bool = True
     dataset_capture: bool = False
     dataset_capture_disabled: bool = False
     dataset_store_path: Path | None = None
@@ -139,7 +134,7 @@ def resolved_backend_name(config: RunConfig, phase: str) -> str:
 def _default_backend_name(config: RunConfig) -> str:
     """Resolve the general backend: CLI global, file global, then claude.
 
-    Never inspect phase overrides: archive identity and the default-backend display
+    Never inspect phase overrides: recorded run identity and the default-backend display
     must remain distinct from review-specific provenance.
     """
     file_config = _file_config_or_empty(config)

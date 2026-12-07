@@ -10,7 +10,7 @@ from daydream.backends import (
     CodexRequestConfig,
     EffectiveRequestConfig,
     JsonValue,
-    OspreyRequestConfig,
+    PiRequestConfig,
     ToolCallChoicePart,
     _admit_identity_label,
     _admit_native_unix_ms,
@@ -23,14 +23,13 @@ def test_admission_contract_construction_rejects_wrong_types() -> None:
     rejected: list[tuple[type[Any], dict[str, Any], str]] = [
         (EffectiveRequestConfig, {"temperature": True}, "temperature"),
         (EffectiveRequestConfig, {"temperature": float("nan")}, "temperature"),
-        (OspreyRequestConfig, {"turn_timeout": True}, "turn_timeout"),
-        (OspreyRequestConfig, {"turn_timeout": -1}, "turn_timeout"),
-        (OspreyRequestConfig, {"turn_timeout": 2**63}, "turn_timeout"),
+        (PiRequestConfig, {"selected_tools_count": True}, "selected_tools_count"),
+        (PiRequestConfig, {"selected_tools_count": -1}, "selected_tools_count"),
+        (PiRequestConfig, {"selected_tools_count": 2**63}, "selected_tools_count"),
         (EffectiveRequestConfig, {"read_only": 1}, "read_only"),
         (EffectiveRequestConfig, {"continuation_mode": "restart"}, "continuation_mode"),
         (ClaudeRequestConfig, {"permission_mode": "default"}, "permission_mode"),
         (CodexRequestConfig, {"sandbox_mode": "workspace-write"}, "sandbox_mode"),
-        (OspreyRequestConfig, {"approval_mode": "on-request"}, "approval_mode"),
     ]
     for config_cls, kwargs, field_name in rejected:
         try:

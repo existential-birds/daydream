@@ -16,8 +16,6 @@ from daydream.config import (
 from daydream.config_file import DaydreamFileConfig
 from daydream.deep.detection import StackAssignment, detect_stacks
 from daydream.deep.diff import _diff_changed_files
-from daydream.exploration import EXPLORATION_SECTION_PREFIX, ExplorationContext
-from daydream.exploration_runner import EXPLORATION_TOOL_CALL_LIMIT, _sample_paths, repo_scan
 from daydream.extensions.api import Stop
 from daydream.improve import artifacts
 from daydream.improve.command_contract import (
@@ -42,7 +40,6 @@ from daydream.prompts.grounding import (
 from daydream.redaction import redact_value
 from daydream.repository_paths import canonicalize_working_directory
 from daydream.review_budget import BudgetLedger
-from daydream.review_profile import build_default_profile
 from daydream.services import (
     Service,
     enumerate_services,
@@ -77,9 +74,7 @@ RECON_SCHEMA: dict[str, Any] = {
 }
 
 
-# Keep the standalone recon contract for custom survey compatibility. The default
-# investigation also returns guidelines instead of relying on a second model to
-# relay them from an exploration summary.
+# The one investigation also returns guidelines alongside the recon facts.
 DISCOVERY_SCHEMA: dict[str, Any] = {
     **RECON_SCHEMA,
     "required": [*RECON_SCHEMA["required"], "guidelines"],
@@ -90,12 +85,24 @@ DISCOVERY_SCHEMA: dict[str, Any] = {
 }
 
 
+_RECON_TOOL_CALL_LIMIT = 50
+
+
+def _sample_paths(paths: list[str], limit: int) -> list[str]:
+    """Sample an even stride through sorted paths to include source trees that
+    alphabetical head truncation would hide behind dotfile directories."""
+    if len(paths) <= limit:
+        return list(paths)
+    stride = len(paths) / limit
+    return [paths[int(i * stride)] for i in range(limit)]
+
+
 def _build_discovery_prompt(
     repo: Path, services: list[Service], groups: list[PartitionGroup], tracked: list[str],
 ) -> str:
     sample = _sample_paths(tracked, 500)
     sample_block = "\n".join(f"- {path}" for path in sample) or "- (no tracked files)"
-    return _build_recon_prompt(repo, services, groups, "") + f"""
+    return _build_recon_prompt(repo, services, groups) + f"""
 Combined repository discovery (survey and reconnaissance in one investigation):
 Survey the repository's steady-state conventions as well as reconnaissance facts.
 Read root and applicable nested AGENTS.md / CLAUDE.md and house-style configuration.
@@ -127,7 +134,6 @@ def _build_recon_prompt(
     repo: Path,
     services: list[Service],
     groups: list[PartitionGroup],
-    exploration_summary: str,
 ) -> str:
     service_lines = "\n".join(
         f"- {service.name}: {(repo / service.root).as_posix()}" for service in services
@@ -136,14 +142,6 @@ def _build_recon_prompt(
         {root for group in groups for root in group.roots if root != "."}
     )
     root_list = ", ".join(f"`{root}`" for root in audited_roots)
-    # `exploration_summary` (ExplorationContext.to_prompt_section()) opens with
-    # the same boundary emitted below (exploration.EXPLORATION_SECTION_PREFIX);
-    # strip it so the untrusted-content warning appears exactly once in the
-    # recon prompt.
-    summary_prefix = EXPLORATION_SECTION_PREFIX
-    if exploration_summary.startswith(summary_prefix):
-        exploration_summary = exploration_summary.removeprefix(summary_prefix)
-    scan_section = f"Existing repository scan:\n{exploration_summary}" if exploration_summary else ""
     return f"""IMPROVE_RECON
 
 {UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY}
@@ -165,8 +163,6 @@ the repository-wide ones: set each command's `working_directory` to the
 directory it actually runs in, and set `applicability.scope` to
 `in-scope-paths` naming the subtrees it governs whenever it does not genuinely
 govern the whole repository.
-
-{scan_section}
 """
 
 
@@ -334,31 +330,17 @@ async def _step_recon(ctx: FlowContext) -> Stop | None:
         )
 
     backend = ctx.backend_for("recon")
-    survey_key = "exploration.repository_survey"
-    survey_strategy = ctx.strategy(survey_key)
-    combined = survey_strategy == build_default_profile().strategies[survey_key].content
-    exploration = ExplorationContext()
-    mode = "combined" if combined else "survey-recon"
-    async with trajectory.phase_scope(trajectory.DaydreamPhase.RECON, stage=mode):
-        if not combined:
-            async with trajectory.phase_scope(
-                trajectory.DaydreamPhase.EXPLORATION, stage="repo-survey"
-            ):
-                exploration = await repo_scan(
-                    backend, target, strategies={survey_key: survey_strategy},
-                )
+    async with trajectory.phase_scope(trajectory.DaydreamPhase.RECON, stage="combined"):
         recon, _, _ = await run_agent(
             backend,
             target,
-            _build_discovery_prompt(target, services, groups, repository_files)
-            if combined else _build_recon_prompt(target, services, groups, exploration.to_prompt_section()),
+            _build_discovery_prompt(target, services, groups, repository_files),
             phase=trajectory.DaydreamPhase.RECON,
-            output_schema=DISCOVERY_SCHEMA if combined else RECON_SCHEMA,
+            output_schema=DISCOVERY_SCHEMA,
             read_only=True,
             persist_session=False,
             validate_structured_output=False,
-            budget=BudgetLedger("recon", wall_s=DEFAULT_WALL_BUDGET_S, limit=EXPLORATION_TOOL_CALL_LIMIT)
-            if combined else None,
+            budget=BudgetLedger("recon", wall_s=DEFAULT_WALL_BUDGET_S, limit=_RECON_TOOL_CALL_LIMIT),
         )
 
     total_candidates = 0
@@ -383,14 +365,6 @@ async def _step_recon(ctx: FlowContext) -> Stop | None:
     else:
         command_errors = ["RECON_CONTAINER_INVALID@/"]
 
-    # A custom survey is best-effort, but its admitted guidance must not depend
-    # on the recon model remembering to repeat it. Redact before persistence.
-    model_fields["conventions"].extend(redact_value([
-        f"{item.name}: {item.description}" + (f" (source: {item.source})" if item.source else "")
-        for item in exploration.conventions
-    ]))
-    model_fields["guidelines"].extend(redact_value(exploration.guidelines))
-
     # Make targets and manifest scripts are host-enumerated, not model-cited:
     # the recon prompt forbids reporting them, so without this the only
     # verification command a Makefile-driven repository has never lands.
@@ -406,7 +380,7 @@ async def _step_recon(ctx: FlowContext) -> Stop | None:
 
     recon_data: dict[str, Any] = {
         "artifact_type": "daydream.improve-recon",
-        "discovery_mode": mode,
+        "discovery_mode": "combined",
         **model_fields,
         "commands": valid_commands,
         "command_rejections": [

@@ -12,7 +12,6 @@ from daydream.test_execution import TestRecipe
 if TYPE_CHECKING:
     from daydream.deep.diff import DeepDiffBoundInfo
     from daydream.deep.fix_state import FixCycleState, RetainedTreeSnapshot
-    from daydream.exploration_runner import Tier
     from daydream.phases import PushReceipt
 
 
@@ -119,31 +118,6 @@ class DeepState:
         _deep_diff_bound_info,
         label="DeepDiffBoundInfo or None",
         default=lambda: None,
-    )
-
-    @property
-    def tier(self) -> Tier:
-        value: object = self._data["tier"]
-        if value not in ("parallel", "single", "skip"):
-            raise TypeError(
-                "deep state key 'tier' expected one of: parallel, single, skip, "
-                f"got {type(value).__name__}"
-            )
-        return value
-
-    @property
-    def exploration_dir(self) -> Path | None:
-        value: object | None = self._data["exploration_dir"]
-        if value is None:
-            return None
-        return cast(Path, self._check("exploration_dir", value, Path, "Path or None"))
-
-    @exploration_dir.setter
-    def exploration_dir(self, value: Path | None) -> None:
-        self._data["exploration_dir"] = value
-
-    exploration_dir_or_none = _StateField[Path | None](
-        Path, key='exploration_dir', label='Path or None', default=lambda: None
     )
 
     items_file = _StateField[Path](Path, writable=True)

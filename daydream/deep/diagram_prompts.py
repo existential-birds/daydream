@@ -1,6 +1,6 @@
 """Grounded diagram authoring and repair prompts.
 
-Clone backends receive bounded inline diff and exploration inputs; worktree
+Clone backends receive a bounded inline diff; worktree
 backends may read the full artifact paths. Projection bounds affect the prompt,
 while grounding always checks the complete host-side eligibility artifact.
 """
@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from daydream.deep.diff import _full_diff_pointer, _hunk_index_authority
-from daydream.phases.review_prompts import _exploration_pointer
 from daydream.prompt_budget import (
     INLINE_DIFF_BUDGET_BYTES,
     fits_inline_diff_budget,
@@ -75,39 +74,6 @@ def _diagram_diff_block(diff_path: Path, inline_diff: str | None, *, clone_mode:
         )
         return f"{head}{truncated}"
     return f"{_full_diff_pointer(diff_path)}\n{_hunk_index_authority(diff_path)}"
-
-
-def _diagram_exploration_block(
-    exploration_dir: Path | None,
-    inline_exploration: str | None = None,
-    inline_dependencies: str | None = None,
-    *,
-    clone_mode: bool = False,
-) -> str:
-    """Fence repository content, using inline context for disposable clones.
-
-    Worktree backends receive exploration pointers. Missing exploration still
-    emits the untrusted-content boundary; missing inline content is omitted.
-    """
-    if clone_mode:
-        blocks = [UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY]
-        if inline_exploration:
-            blocks.append(inline_exploration.rstrip())
-        if inline_dependencies:
-            blocks.append(
-                "Deterministic import edges between changed files (use to place component "
-                "and module boundaries, never as a substitute for reading the source):\n"
-                f"{inline_dependencies.rstrip()}"
-            )
-        return "\n\n".join(blocks)
-    pointer = _exploration_pointer(exploration_dir)
-    if not pointer:
-        return UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY
-    return (
-        f"{pointer}\n"
-        f"{exploration_dir}/dependencies.md lists the deterministic import edges between changed files — "
-        "use it to place component and module boundaries, never as a substitute for reading the source."
-    )
 
 
 def _bounded_projection(
@@ -285,12 +251,9 @@ def build_sequence_diagram_prompt(
     *,
     diff_path: Path,
     inline_diff: str | None,
-    inline_exploration: str | None = None,
-    inline_dependencies: str | None = None,
     clone_mode: bool = False,
     files_by_module: dict[str, list[str]],
     cwd: Path,
-    exploration_dir: Path | None,
     schema: dict[str, Any],
 ) -> str:
     """Describe a grounded interaction using participants from real module boundaries."""
@@ -298,9 +261,7 @@ def build_sequence_diagram_prompt(
         f"{SEQUENCE_DIAGRAM_ROLE} Propose a sequence diagram of the interaction "
         "this change is about, as a structured JSON spec in which every element "
         "carries file:line evidence.",
-        _diagram_exploration_block(
-            exploration_dir, inline_exploration, inline_dependencies, clone_mode=clone_mode
-        ),
+        UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY,
         CWD_GROUNDING_INSTRUCTION.format(cwd=cwd),
         _diagram_diff_block(diff_path, inline_diff, clone_mode=clone_mode),
         _files_by_module_block(files_by_module),
@@ -315,13 +276,10 @@ def build_flowchart_prompt(
     *,
     diff_path: Path,
     inline_diff: str | None,
-    inline_exploration: str | None = None,
-    inline_dependencies: str | None = None,
     clone_mode: bool = False,
     candidate_roots: list[dict[str, Any]],
     forced: bool,
     cwd: Path,
-    exploration_dir: Path | None,
     schema: dict[str, Any],
 ) -> str:
     """Describe control flow inside one eligible root function.
@@ -333,9 +291,7 @@ def build_flowchart_prompt(
         f"{FLOWCHART_ROLE} Propose a flowchart of the control flow inside ONE "
         "changed function, as a structured JSON spec in which every element "
         "carries file:line evidence.",
-        _diagram_exploration_block(
-            exploration_dir, inline_exploration, inline_dependencies, clone_mode=clone_mode
-        ),
+        UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY,
         CWD_GROUNDING_INSTRUCTION.format(cwd=cwd),
         _diagram_diff_block(diff_path, inline_diff, clone_mode=clone_mode),
         _candidate_roots_block(candidate_roots, forced=forced),
@@ -364,7 +320,7 @@ def build_diagram_repair_prompt(
 ) -> str:
     """Continue the kind's existing session with rejected elements and repair rules.
 
-    Prior diff and exploration context remain available. Repeat candidate roots
+    Prior diff context remains available. Repeat candidate roots
     for root-reselection failures; require a complete replacement spec.
     """
     parts: list[str] = [

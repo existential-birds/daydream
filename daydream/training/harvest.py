@@ -28,9 +28,8 @@ import anyio
 from rich.console import Console
 
 from daydream import git_ops
-from daydream.archive.git_safe import _DEFAULT_HOSTS, normalize_remote_url
 from daydream.dataset import LocalRecordStore
-from daydream.git_ops import GitError, GitHubAuth, RateLimitError
+from daydream.git_ops import GitError, GitHubAuth, RateLimitError, normalize_remote_url
 from daydream.json_utils import canonical_json
 from daydream.training import labeler_versions
 from daydream.training.adjudication.snapshot import record_evidence_digest
@@ -471,7 +470,7 @@ def _resolve_repo_for_row(
             # Issue #981: never clone the archived raw URL. Normalize it to a
             # credential-free HTTPS identity and fail closed on untrusted
             # hosts or unparseable input. Token, if any, travels out-of-band.
-            identity, canonical = normalize_remote_url(remote_url, allowed_hosts=_DEFAULT_HOSTS)
+            identity, canonical = normalize_remote_url(remote_url)
             if identity is None or canonical is None:
                 return None
             token = os.environ.get("DAYDREAM_GIT_TOKEN")

@@ -27,7 +27,6 @@ from daydream.backends import (
     GenerationEndEvent,
     GenerationStartEvent,
     MetricsEvent,
-    OspreyRequestConfig,
     PiRequestConfig,
     RequestEvent,
     ResultEvent,
@@ -470,7 +469,7 @@ class Invocation:
         # daydream.request.context persists redacted system_prompt/tools. No env, credential, or native
         # settings file contents are recorded.
         backend = {PiRequestConfig: 'pi', CodexRequestConfig: 'codex', ClaudeRequestConfig: 'claude',
-                   OspreyRequestConfig: 'osprey', AntigravityRequestConfig: 'antigravity'}.get(type(event.config))
+                   AntigravityRequestConfig: 'antigravity'}.get(type(event.config))
         request_entry: dict[str, Any] = {
             "backend": backend,
             "model": event.model_name,

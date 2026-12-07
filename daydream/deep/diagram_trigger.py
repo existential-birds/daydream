@@ -18,7 +18,6 @@ from dataclasses import asdict, dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from daydream._tree_sitter_safety import TreeSitterBadVersionError
 from daydream.deep.detection import GENERIC_STACK
 from daydream.deep.diagram_types import CandidateRoot, DiagramThresholds
 from daydream.deep.framework_detection import JS_SOURCE_SUFFIXES
@@ -171,10 +170,6 @@ def count_function_branch_points(
     try:
         definitions = definitions_in_file(repo_root, file)
         branch_lines = branch_statement_lines(language_id, source)
-    except TreeSitterBadVersionError:
-        # A known-bad tree-sitter install must not fail a review over a
-        # picture; ``get_parser`` raises this before any native parsing.
-        return []
     except Exception:
         # Both callees document their own fail-open behavior; this is the
         # belt-and-braces clause for anything they let through.

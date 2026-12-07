@@ -318,13 +318,10 @@ async def test_unsupported_requests_start_no_process(monkeypatch: pytest.MonkeyP
     token = ContinuationToken("antigravity", {"conversation_id": "previous"})
     unsupported: tuple[dict[str, Any], ...] = (
         {"host_tools": binding}, {"host_tools": binding, "read_only": True, "continuation": token},
-        {"host_tools": binding, "read_only": True, "agents": {"explorer": {}}},
         {"host_tools": binding, "read_only": True, "output_schema": None}, {"review_instructions": "policy"})
     for arguments in unsupported:
         with pytest.raises(ValueError, match="fresh read-only invocation|only with host tools"):
             await _events(backend, tmp_path, "Review", **{"output_schema": _SCHEMA, **arguments})
-    with pytest.raises(NotImplementedError, match="exploration subagents"):
-        await _events(backend, tmp_path, "Explore", agents={"explorer": {}})
     assert replay.spawner.argvs == [] and binding.schema is None
 
 

@@ -253,7 +253,7 @@ class _DestinationRecord:
 
 @dataclass(frozen=True)
 class ArtifactTreeSnapshot:
-    """Frozen run tree consumed by later archive/evaluation/publication.
+    """Frozen run tree consumed by later bundling, capture and publication.
 
     ``trajectories`` is the post-freeze document view consumers must use: the
     documents freeze retained, with completed-child references pointing into the

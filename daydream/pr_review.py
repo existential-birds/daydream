@@ -235,7 +235,7 @@ def _pr_info_from_row(
     """Resolve the base posting repository and fork-aware head link.
 
     Raise GitError for invalid PR metadata, repository context, or local merge base."""
-    from daydream.archive.git_safe import normalize_remote_url
+    from daydream.git_ops import normalize_remote_url
 
     number = row.get("number")
     head_sha = row.get("headRefOid")

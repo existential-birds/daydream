@@ -1691,7 +1691,7 @@ async def _run_committed_review(
             target=str(source), backend=hosted.backend, model=hosted.model, output_mode="review",
             reasoning_effort=hosted_input.pi_thinking or "high", file_config=DaydreamFileConfig(),
             review_profile=ResolvedProfile(deepcopy(hosted.profile.profile), "operator"),
-            archive=False, run_eval=False, non_interactive=True,
+            non_interactive=True,
         )
     provenance: dict[str, Any] | None = None
     if request.immutable_input is not None:

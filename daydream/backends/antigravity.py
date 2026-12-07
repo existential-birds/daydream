@@ -186,7 +186,7 @@ class AntigravityBackend:
 
     async def execute(
         self, cwd: Path, prompt: str, output_schema: dict[str, Any] | None = None,
-        continuation: ContinuationToken | None = None, agents: dict[str, Any] | None = None,
+        continuation: ContinuationToken | None = None,
         read_only: bool = False, persist_session: bool = True,
         review_instructions: str | None = None, host_tools: HostToolBinding | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
@@ -200,9 +200,9 @@ class AntigravityBackend:
         lifecycle = current_backend_lifecycle()
         async with AsyncExitStack() as attempt:
             if host_tools is not None:
-                if continuation is not None or agents or not read_only or output_schema is None:
+                if continuation is not None or not read_only or output_schema is None:
                     raise ValueError("Antigravity host tools require a fresh read-only invocation with a terminal "
-                                     "schema, without continuation or agents")
+                                     "schema, without continuation")
                 host_tools.configure_schema(output_schema)
                 if lifecycle is not None:
                     binding, collector = host_tools, lifecycle
@@ -212,10 +212,6 @@ class AntigravityBackend:
                         calls=binding.calls, rejections=binding.rejections))
             elif review_instructions is not None:
                 raise ValueError("Antigravity review instructions are served only with host tools")
-            if agents:
-                raise NotImplementedError(
-                    "Antigravity backend does not support exploration subagents; use --backend claude for exploration."
-                )
             environment = self._child_environment()
             version = await self._checked_version(environment)
             host: McpHostEndpoint | None = None

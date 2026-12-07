@@ -238,11 +238,8 @@ def test_failed_write_preserves_prior_bytes_and_leaves_no_staging_file(
 def _review_context(artifact: dict[str, Any], verdict: dict[str, Any]) -> dict[str, Any]:
     return {
         'scopes': [{'scope_id': 'python', 'originating_run_id': 'run-1',
-            'analyzed_revision': artifact['terminal_result']['analyzed_revision'], 'review_context': {
-                'admitted_stages': 8, 'target_decisions': {'required': 8, 'reviewed': 8, 'not_reviewed': 0},
-                'notes': [{'text': 'Existing reviewer rationale', 'origin': None,
-                           'files': ['a' * 300] * 32, 'supporting_files': ['b' * 300] * 32} for _ in range(8)],
-                'notes_omitted': 0}}], 'scopes_omitted': 0,
+            'analyzed_revision': artifact['terminal_result']['analyzed_revision'], 'review_context': None}],
+        'scopes_omitted': 0,
         'verification': {'status': 'available', 'value': {'test-verdict.json': verdict}},
         'author_reported': None,
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,6 +26,7 @@ from daydream.config import DEFAULT_PI_MODEL
 from daydream.extensions import Registry, UnresolvedExtensionError, get_registry
 from daydream.observability.runtime import associate_run_trajectory
 from daydream.review_profile import resolve_from_runconfig
+from daydream.run_bundle import validate_frozen_artifacts, write_run_bundle
 from daydream.run_config import (
     DEEP_FLOW_ALIASES,
     RunConfig,
@@ -32,7 +34,7 @@ from daydream.run_config import (
     resolved_backend_name,
     resolved_model,
 )
-from daydream.run_snapshot import ArchiveRunSnapshot, ManifestRunIdentity, RunPhaseCapabilities, RunProfileIdentity
+from daydream.run_snapshot import ManifestRunIdentity, RunPhaseCapabilities, RunProfileIdentity
 from daydream.trajectory import (
     DaydreamRunFlow,
     EvidenceRecorder,
@@ -123,7 +125,7 @@ class _FinalizationOutcomes:
 
     def report(self, progress: Callable[[str], None]) -> None:
         for name, status in (("Local JSONL capture", self.capture), ("Configured upload", self.upload),
-                             ("Run bundle/evaluation", self.bundle), ("Public publication", self.publication)):
+                             ("Run bundle", self.bundle), ("Public publication", self.publication)):
             progress(f"{name}: {status}")
 
 
@@ -139,9 +141,9 @@ def _open_recorder(
 ) -> EvidenceRecorder:
     """Open every flow's recorder with consistent identity, paths, and retention.
 
-    Flows must use this factory so dump-artifacts and strict archive finalization
+    Flows must use this factory so dump-artifacts and strict finalization
     retain their snapshots. Direct standalone callers opt in with
-    ``allow_standalone=True`` and no artifact session; they retain and archive none.
+    ``allow_standalone=True`` and no artifact session; they retain none.
     """
     if run_artifacts is None:
         if not allow_standalone:
@@ -263,10 +265,10 @@ def capture_manifest_run_identity(
     config: RunConfig, flow_kind: DaydreamRunFlow, registry: Registry, cwd: Path,
     *, execution_input: BackendExecutionInput | None = None,
 ) -> ManifestRunIdentity:
-    """Freeze manifest identity from resolved runner policy before model execution.
+    """Freeze run identity from resolved runner policy before model execution.
 
     The registry is the run's resolved registry, including built-in overrides.
-    Mode and resume exceptions preserve the historical archive capabilities;
+    Mode and resume exceptions preserve the historical recorded capabilities;
     these labels do not evaluate each step's runtime predicate. Backend/model
     precedence stays owned by the same helpers used to construct backends.
     """
@@ -343,21 +345,12 @@ def _finalize_run_artifacts(
     progress: Callable[[str], None],
 ) -> _FinalizationOutcomes:
     """Freeze once, publish the joined runtime outputs, then collect optional data with the final outcome."""
-    from daydream.archive import (
-        ArchiveFinalizationError,
-        ArchiveIntegrityError,
-        ArchivePublicationError,
-        finalize_archive_run,
-    )
-    from daydream.archive.manifest import archive_recorder_provenance_from_snapshot
-
     outcomes = run_artifacts.outcomes
     if config.dataset_capture:
         outcomes.capture = "not attempted"
         if config.trajectory_hub_repo:
             outcomes.upload = "not attempted"
-    bundled = config.archive or bool(config.dump_artifacts)
-    if bundled:
+    if config.dump_artifacts:
         outcomes.bundle = "not attempted"
     progress("Freezing run evidence")
     # The record and its upload follow every step that can still fail the run, so its outcome is final.
@@ -375,10 +368,10 @@ def _finalize_run_artifacts(
             raise
         capture(successful=successful)
         return outcomes
-    if run_artifacts.capture.run_flow is None:
+    run_flow = run_artifacts.capture.run_flow
+    if run_flow is None:
         raise ArtifactVisibilityError("run flow provenance was not retained")
-    identity = run_artifacts.capture.manifest_identity
-    if identity is None:
+    if run_artifacts.capture.manifest_identity is None:
         raise ArtifactVisibilityError("manifest run identity was not captured")
     snapshot = run_artifacts.session.freeze(selected)
     if snapshot.trajectories is None:
@@ -387,35 +380,15 @@ def _finalize_run_artifacts(
     selected = snapshot.trajectories
     capture = partial(_capture_dataset, run_artifacts, snapshot=snapshot, selected=selected, config=config,
                       work=work, interrupted=interrupted, progress=progress, dropped_children=dropped_children)
-    recorder_provenance = archive_recorder_provenance_from_snapshot(
-        write_snapshot=selected, run_flow=run_artifacts.capture.run_flow
-    )
-    dump_path = (
-        None
-        if run_artifacts.dump is None
-        else run_artifacts.session.finalization_merge_path(run_artifacts.dump, snapshot=snapshot)
-    )
+    provenance = run_artifacts.session.provenance
     try:
-        try:
-            if bundled:
-                outcomes.bundle = "failed"
-            finalize_archive_run(
-                run=ArchiveRunSnapshot(recorder_provenance, identity, selected), artifacts=snapshot,
-                artifact_provenance=run_artifacts.session.provenance, config=config,
-                work=work, dump_path=dump_path, progress=progress,
-                code_workspace=run_artifacts.session.code_workspace,
-            )
-        except (ArchiveIntegrityError, ArchivePublicationError) as exc:
-            raise ArtifactVisibilityError(str(exc)) from exc
-        except ArchiveFinalizationError as exc:
-            # Exception text can include credentials, repository content, or private
-            # runtime paths. Collection diagnostics report only the error category.
-            print_error(console, "Data Collection", f"Run bundle/evaluation failed ({type(exc).__name__}).")
-            if dump_path is not None and dump_path.is_dir() and not any(dump_path.iterdir()):
-                dump_path.rmdir()
-        else:
-            if bundled:
-                outcomes.bundle = "retained"
+        # The frozen tree, its documents and the session provenance must name one run.
+        if (len({snapshot.session_id, selected.root_trajectory_id, provenance.session_id}) != 1
+                or snapshot.workspace_key != provenance.workspace_key or provenance.public_source != work.source):
+            raise ArtifactVisibilityError("frozen run identity mismatch")
+        validate_frozen_artifacts(snapshot)
+        if run_artifacts.dump is not None:
+            _bundle_dump(run_artifacts, run_artifacts.dump, snapshot, selected, run_flow, progress)
         disposition = ArtifactDisposition.COMPLETE if successful else ArtifactDisposition.PARTIAL_EVIDENCE
         progress("Publishing run outputs")
         outcomes.publication = "failed"
@@ -426,6 +399,31 @@ def _finalize_run_artifacts(
         raise
     capture(successful=successful)
     return outcomes
+
+
+def _bundle_dump(
+    run_artifacts: _RunArtifacts, dump: RoutedDestination, snapshot: ArtifactTreeSnapshot,
+    selected: RunWriteSnapshot, run_flow: DaydreamRunFlow, progress: Callable[[str], None],
+) -> None:
+    """Assemble the dump into its private stage, which publication merges into the destination.
+
+    Integrity failures stop publication; any other failure discards the stage, never publishing it partially.
+    """
+    stage = run_artifacts.session.finalization_merge_path(dump, snapshot=snapshot)
+    run_artifacts.outcomes.bundle = "failed"
+    progress("Assembling run bundle")
+    try:
+        write_run_bundle(stage, artifacts=snapshot, provenance=run_artifacts.session.provenance,
+                         trajectories=selected, run_flow=run_flow)
+        validate_frozen_artifacts(snapshot)
+    except ArtifactVisibilityError:
+        raise
+    except Exception as exc:
+        # Exception text can include credentials, repository content, or private runtime paths.
+        print_error(console, "Data Collection", f"Run bundle failed ({type(exc).__name__}).")
+        shutil.rmtree(stage)
+    else:
+        run_artifacts.outcomes.bundle = "retained"
 
 
 def _capture_dataset(
@@ -439,8 +437,6 @@ def _capture_dataset(
     evidence, so it is never captured as a record."""
     if not config.dataset_capture:
         return
-    from daydream.archive.bundle import _validate_frozen_artifacts
-    from daydream.archive.errors import ArchiveIntegrityError
     from daydream.dataset_capture import capture_run_record
 
     outcomes = run_artifacts.outcomes
@@ -449,37 +445,35 @@ def _capture_dataset(
     if dropped_children:
         print_error(console, "Data Collection", "Run evidence lost a completed child trajectory; nothing was captured.")
         return
+    validate_frozen_artifacts(snapshot)
     try:
-        _validate_frozen_artifacts(snapshot)
-        try:
-            capture_run_record(
-                artifacts=snapshot, artifact_session=run_artifacts.session, selected=selected,
-                original_task=run_artifacts.capture.original_task,
-                identity=run_artifacts.capture.manifest_identity, config=config, work=work,
-                outcome="interrupted" if interrupted else "success" if successful else "failed",
-                forbidden_store_roots=(run_artifacts.owner.artifact_state_root.parent,
-                                       run_artifacts.owner.operational_state_root.parent),
-            )
-        except Exception as exc:
-            print_error(console, "Data Collection", f"Run evidence could not be persisted ({type(exc).__name__}).")
-        else:
-            outcomes.capture = "retained"
-            if config.trajectory_hub_repo:
-                outcomes.upload = "failed"
-                progress("Uploading run data")
-                try:
-                    from daydream.dataset import LocalRecordStore
-                    from daydream.dataset_hub import DatasetUploader
+        capture_run_record(
+            artifacts=snapshot, artifact_session=run_artifacts.session, selected=selected,
+            original_task=run_artifacts.capture.original_task,
+            identity=run_artifacts.capture.manifest_identity, config=config, work=work,
+            outcome="interrupted" if interrupted else "success" if successful else "failed",
+            forbidden_store_roots=(run_artifacts.owner.artifact_state_root.parent,
+                                   run_artifacts.owner.operational_state_root.parent),
+        )
+    except Exception as exc:
+        print_error(console, "Data Collection", f"Run evidence could not be persisted ({type(exc).__name__}).")
+    else:
+        outcomes.capture = "retained"
+        if config.trajectory_hub_repo:
+            outcomes.upload = "failed"
+            progress("Uploading run data")
+            try:
+                from daydream.dataset import LocalRecordStore
+                from daydream.dataset_hub import DatasetUploader
 
-                    store = LocalRecordStore(config.dataset_store_path or Path.home() / ".daydream" / "dataset")
-                    status = DatasetUploader(store, config.trajectory_hub_repo).upload()
-                    if status.failed or status.error:
-                        print_error(console, "Data Collection",
-                                    "Upload left some queued records unpublished; they remain in the local queue.")
-                    else:
-                        outcomes.upload = "uploaded"
-                except Exception as exc:
-                    print_error(console, "Data Collection", f"Run evidence upload failed ({type(exc).__name__}).")
-        _validate_frozen_artifacts(snapshot)
-    except ArchiveIntegrityError as exc:
-        raise ArtifactVisibilityError(str(exc)) from exc
+                store = LocalRecordStore(config.dataset_store_path or Path.home() / ".daydream" / "dataset")
+                status = DatasetUploader(store, config.trajectory_hub_repo).upload()
+                if status.failed or status.error:
+                    print_error(console, "Data Collection",
+                                "Upload left some queued records unpublished; they remain in the local queue.")
+                else:
+                    outcomes.upload = "uploaded"
+            except Exception as exc:
+                print_error(console, "Data Collection", f"Run evidence upload failed ({type(exc).__name__}).")
+    validate_frozen_artifacts(snapshot)
+

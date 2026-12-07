@@ -7,8 +7,6 @@ from typing import Callable
 
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-from daydream._tree_sitter_safety import assert_tree_sitter_safe
-
 
 def _python_lang() -> Language:
     import tree_sitter_python
@@ -65,8 +63,6 @@ def get_parser(language_id: str) -> Parser | None:
             break
     if factory is None:
         return None
-    # Keep unsafe-version errors outside the fail-open native parsing boundary.
-    assert_tree_sitter_safe()
     try:
         parser = Parser(factory())
     except Exception:
@@ -104,13 +100,6 @@ PYTHON_DEF_QUERY = """
 (class_definition) @def
 """
 
-RUST_DEF_QUERY = """
-(function_item) @def
-(struct_item) @def
-(enum_item) @def
-(trait_item) @def
-(impl_item) @def
-"""
 # impl_item has no name and is skipped. Keep the symbol query stable: widening
 # it to TS/Go would grant generic index.ts/main.go files new reverse-import edges.
 # Diagram queries deliberately cover more definitions and use their own kinds.
@@ -156,7 +145,6 @@ _IMPORT_QUERIES = {
     "go": GO_IMPORT_QUERY,
     "rust": RUST_IMPORT_QUERY,
 }
-_SYMBOL_QUERIES = {"python": PYTHON_DEF_QUERY, "rust": RUST_DEF_QUERY}
 _DIAGRAM_QUERIES = {
     "python": PYTHON_DEF_QUERY,
     "typescript": TYPESCRIPT_DIAGRAM_DEF_QUERY,
@@ -169,10 +157,6 @@ _DIAGRAM_QUERIES = {
 
 def _query_for_language(language_id: str) -> str | None:
     return _IMPORT_QUERIES.get(language_id)
-
-
-def _def_query_for_language(language_id: str) -> str | None:
-    return _SYMBOL_QUERIES.get(language_id)
 
 
 def _definition_kind(node_type: str) -> str:

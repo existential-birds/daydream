@@ -111,45 +111,7 @@ class ReviewProfile:
 def build_default_profile() -> ReviewProfile:
     """Build packaged strategies with nonempty production text and copied/authored provenance."""
 
-    def _exploration(source_symbol: str, text: str) -> Strategy:
-        return Strategy(content=text, source=f"copied: {source_symbol}")
-
     strategies: dict[str, Strategy] = {
-        "exploration.repository_survey": _exploration(
-            "daydream.prompts.exploration_subagents.build_repo_survey_prompt",
-            (
-                "You are the **repo-survey** specialist. Survey this repository as a whole\n"
-                "and report the conventions an implementation plan would have to preserve. There\n"
-                "is no change set here — you are describing the repository's steady state, not\n"
-                "reviewing edits."
-            ),
-        ),
-        "exploration.pattern_scan": _exploration(
-            "daydream.prompts.exploration_subagents.build_pattern_scanner_prompt",
-            (
-                "You are the **pattern-scanner** specialist. Detect codebase conventions\n"
-                "and read guideline files relevant to the changes below. Report conventions, not defects."
-            ),
-        ),
-        "exploration.dependency_trace": _exploration(
-            "daydream.prompts.exploration_subagents.build_dependency_tracer_prompt",
-            (
-                "You are the **dependency-tracer** specialist. Extend the affected-files\n"
-                "list beyond the static-resolved imports by grepping for call sites and\n"
-                "reading the implementations. For every import or call edge you confirm,\n"
-                "emit a Dependency record. Stop when relevant edges are mapped; do not audit their correctness."
-            ),
-        ),
-        "exploration.test_mapping": _exploration(
-            "daydream.prompts.exploration_subagents.build_test_mapper_prompt",
-            (
-                "You are the **test-mapper** specialist. Locate test files for each modified\n"
-                "source file using conventional path mapping (tests/test_X.py, *.test.ts,\n"
-                "*_test.go, tests/<crate>_test.rs). Emit a FileInfo with role=\"test\" for\n"
-                "each test file you find, and set source_file to the source file it covers. "
-                "Map coverage locations; do not conduct a test-quality review."
-            ),
-        ),
         "discovery.generic_fallback": Strategy(
             content=(
                 "Review these files for correctness, clarity, and consistency with the "

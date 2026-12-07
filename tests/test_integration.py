@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 
-from daydream.backends.codex import CodexBackend
 from daydream.remote_ci import RemoteCITarget, pending_remote_ci_verdict, write_remote_ci_handoff
 from daydream.run_config import RunConfig
 from daydream.runner import run
@@ -99,7 +98,7 @@ async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
     backend.fix_edit_line = "# typed\n"
     install_backend(backend)
     task = asyncio.create_task(run(make_config(
-        project, quiet=True, output_mode="loop", assume="yes", archive=False, test_command="true", pr_number=7,
+        project, quiet=True, output_mode="loop", assume="yes", test_command="true", pr_number=7,
         pr_repo="base-user/project")))
     pids: dict[str, int] | None = None
     try:
@@ -158,14 +157,6 @@ async def test_run_comment_pr_lookup_failure_and_absence_exit_nonzero(
         assert outcome == "absence" or all("No target PR found" not in message for message in errors), outcome
     assert not backend.calls
     assert fake_gh.calls("POST", "repos/acme/widgets/pulls/7/reviews") == []
-
-async def test_codex_backend_raises_on_agents(tmp_path: Path) -> None:
-    """CodexBackend.execute() refuses agents= with NotImplementedError."""
-    backend = CodexBackend(model="fixture-model")
-    with pytest.raises(NotImplementedError, match="Codex backend does not support exploration"):
-        async for _ in backend.execute(tmp_path, "prompt", agents={"x": object()}):
-            pass
-
 
 def test_remote_ci_evidence_parsing_and_rendering_name_every_non_green_context(
     monkeypatch: pytest.MonkeyPatch,

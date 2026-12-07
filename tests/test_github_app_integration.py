@@ -38,5 +38,5 @@ async def test_posting_aborts_when_owner_repo_undeterminable(
 
     # A deep-flow review posts nothing, so the same checkout needs no installation token.
     monkeypatch.setattr("daydream.runner.create_backend", lambda *_args, **_kwargs: StubBackend(feature_branch_repo))
-    review = RunConfig(target=str(feature_branch_repo), non_interactive=True, flow_name="deep", archive=False)
+    review = RunConfig(target=str(feature_branch_repo), non_interactive=True, flow_name="deep")
     assert await run(review) == 0

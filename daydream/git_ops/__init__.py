@@ -14,8 +14,6 @@ from daydream.git_ops.auth import (
     StaticGitHubAuth as StaticGitHubAuth,
 )
 from daydream.git_ops.github import (
-    GH_PR_LIST_FIELDS as GH_PR_LIST_FIELDS,
-    GH_PR_VIEW_FIELDS as GH_PR_VIEW_FIELDS,
     gh_active_branch_rules as gh_active_branch_rules,
     gh_api as gh_api,
     gh_api_bounded_pages as gh_api_bounded_pages,
@@ -75,7 +73,6 @@ from daydream.git_ops.mutations import (
     update_refs as update_refs,
     worktree_add as worktree_add,
     worktree_lock_mtime as worktree_lock_mtime,
-    worktree_move as worktree_move,
     worktree_patch_applies as worktree_patch_applies,
     worktree_remove as worktree_remove,
     worktree_remove_unlocked as worktree_remove_unlocked,
@@ -90,7 +87,6 @@ from daydream.git_ops.queries import (
     check_ignore as check_ignore,
     commit_exists as commit_exists,
     current_branch as current_branch,
-    daydream_commits as daydream_commits,
     default_branch as default_branch,
     diff as diff,
     diff_name_only as diff_name_only,
@@ -137,7 +133,10 @@ from daydream.git_ops.queries import (
     upstream_ahead_count as upstream_ahead_count,
     validate_branch_name as validate_branch_name,
 )
-from daydream.git_ops.repository import resolve_github_repository as resolve_github_repository
+from daydream.git_ops.repository import (
+    normalize_remote_url as normalize_remote_url,
+    resolve_github_repository as resolve_github_repository,
+)
 from daydream.git_ops.snapshot import prepare_independent_snapshot as prepare_independent_snapshot
 from daydream.git_ops.source import (
     validate_committed_worktree as validate_committed_worktree,

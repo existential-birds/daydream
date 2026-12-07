@@ -86,7 +86,7 @@ VET_BATCH_MAX_FINDINGS: int = 20
 # tiers once so backends cannot drift when a phase is added. Pi is absent because
 # PiBackend first honors Pi's own settings, then DEFAULT_PI_MODEL.
 _MODEL_PHASE_TIERS = (
-    ("fix", "test", "verify", "exploration", "diagram", "recon", "audit"),
+    ("fix", "test", "verify", "diagram", "recon", "audit"),
     ("review", "arbiter", "vet", "plan_write"),
 )
 PHASE_DEFAULT_MODELS: dict[str, dict[str, str]] = {
@@ -111,7 +111,6 @@ DEEP_PHASE_DEFAULT_EFFORT: dict[str, dict[str, str]] = {
         "fix": "medium",
         "test": "medium",
         "verify": "medium",
-        "exploration": "low",
         "review": "medium",
         "arbiter": "high",
         "diagram": "medium",

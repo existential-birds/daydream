@@ -1,127 +1,21 @@
-"""Unit tests for daydream.tree_sitter_index.detect_affected_files()."""
+"""Unit tests for daydream.tree_sitter_index line classification and definitions."""
 
-from importlib.metadata import PackageNotFoundError
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
-import pytest
-
-from daydream import _tree_sitter_safety as safety, tree_sitter_index
+from daydream import tree_sitter_index
 from daydream.tree_sitter_index import (
     TERMINAL_MACRO_NAMES,
     branch_statement_lines,
     definitions_in_file,
-    detect_affected_files,
-    get_parser,
     is_branch_line,
     is_terminal_line,
     statements,
 )
-from daydream.tree_sitter_index.runtime import _PARSER_CACHE
 
+if TYPE_CHECKING:
+    from pathlib import Path
 
-def _modified_diff(path: str) -> str:
-    """Minimal unified diff marking *path* as modified."""
-    return (
-        f"diff --git a/{path} b/{path}\n"
-        f"--- a/{path}\n"
-        f"+++ b/{path}\n"
-        "@@ -1 +1,2 @@\n"
-        " x = 1\n"
-        "+y = 2\n"
-    )
-
-
-def _materialize(tmp_path: Path, files: dict[str, str]) -> Path:
-    """Create files under tmp_path with the given relative paths and contents."""
-    for rel, content in files.items():
-        target = tmp_path / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
-    return tmp_path
-
-
-def test_go_imports_reuse_one_package_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    repo = _materialize(
-        tmp_path,
-        {
-            "cmd/alpha.go": 'package main\n\nimport "example.com/models"\n',
-            "cmd/beta.go": 'package main\n\nimport "example.com/helpers"\n',
-            "models/user.go": "package models\n",
-            "models/order.go": "package models\n",
-            "helpers/format.go": "package helpers\n",
-            "lib/foo.rb": "class Foo\n  def bar; end\nend\n",
-        },
-    )
-    real_rglob = Path.rglob
-    calls = 0
-
-    def one_go_traversal(self: Path, pattern: str) -> Any:
-        nonlocal calls
-        if self == repo and pattern == "*.go":
-            calls += 1
-            if calls > 1:
-                raise AssertionError("repo_root.rglob('*.go') called more than once")
-            return real_rglob(self, pattern)
-        raise AssertionError(f"unexpected rglob: {pattern!r}")
-
-    monkeypatch.setattr(Path, "rglob", one_go_traversal)
-
-    unsupported_diff = (
-        "diff --git a/lib/foo.rb b/lib/foo.rb\n"
-        "index 1111111..2222222 100644\n"
-        "--- a/lib/foo.rb\n"
-        "+++ b/lib/foo.rb\n"
-        "@@ -1,1 +1,2 @@\n"
-        " class Foo\n"
-        "+  def bar; end\n"
-    )
-    deleted_diff = (
-        "diff --git a/gone.py b/gone.py\n"
-        "deleted file mode 100644\n"
-        "index 1111111..0000000\n"
-        "--- a/gone.py\n"
-        "+++ /dev/null\n"
-        "@@ -1,1 +0,0 @@\n"
-        "-print('bye')\n"
-    )
-    results = detect_affected_files(
-        _modified_diff("cmd/alpha.go") + _modified_diff("cmd/beta.go") + unsupported_diff + deleted_diff
-        # A header without a new-side path names no file rather than failing the parse.
-        + "diff --git malformed-header\n", repo,
-    )
-    assert [(r.path, r.role) for r in results if r.path == "lib/foo.rb"] == [("lib/foo.rb", "modified")]
-    assert [(r.path, r.role) for r in results if r.path == "gone.py"] == [("gone.py", "modified")]
-    imports_paths = {r.path for r in results if r.role == "imports"}
-    assert imports_paths == {"models/user.go", "models/order.go", "helpers/format.go"}
-    assert {r.path for r in results if r.role == "modified"} == {
-        "cmd/alpha.go", "cmd/beta.go", "lib/foo.rb", "gone.py",
-    }
-
-
-def test_known_bad_tree_sitter_is_refused_at_detection_and_parser_construction(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
-    """Guard actual Parser construction, including import-graph callers; an absent install is the degrade path."""
-    def _not_installed() -> None:
-        raise PackageNotFoundError("tree-sitter")
-
-    monkeypatch.setattr(safety, "installed_tree_sitter_version", _not_installed)
-    safety.assert_tree_sitter_safe()  # not installed is the existing degrade path, not bad
-    monkeypatch.setattr(safety, "installed_tree_sitter_version", lambda: "0.26.0")
-    with pytest.raises(safety.TreeSitterBadVersionError):
-        detect_affected_files(
-            repo_root=tmp_path,
-            diff_text=("diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n" "@@ -1 +1 @@\n-x\n+y\n"),
-        )
-    _PARSER_CACHE.clear()
-    try:
-        with pytest.raises(safety.TreeSitterBadVersionError):
-            get_parser("python")
-        assert "python" not in _PARSER_CACHE
-    finally:
-        _PARSER_CACHE.clear()
-
+    import pytest
 
 # Literal line outcomes exercise branch and terminal classification through real grammars.
 

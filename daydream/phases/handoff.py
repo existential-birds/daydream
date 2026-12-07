@@ -46,13 +46,12 @@ class HandoffArtifacts:
     trajectory: Path | None = None
     trajectories: Path | None = None
     diff: Path | None = None
-    manifest: Path | None = None
     deep: Path | None = None
 
     def render(self, *, empty: str) -> str:
         links = (
             ("trajectory", self.trajectory), ("sub-trajectories", self.trajectories),
-            ("diff", self.diff), ("manifest", self.manifest), ("deep artifacts", self.deep),
+            ("diff", self.diff), ("deep artifacts", self.deep),
         )
         return "\n".join(f"- {label}: {path}" for label, path in links if path is not None) or empty
 
@@ -61,7 +60,6 @@ class HandoffArtifacts:
         paths = {
             "evidence-view": None if self.trajectory is None else _evidence_view_path(self.trajectory),
             "diff": self.diff,
-            "manifest": self.manifest,
             **{label: None if self.deep is None else self.deep / f"{label}.json"
                for label in ("merged-items", "test-verdict", "fix-failures")},
         }
@@ -249,7 +247,7 @@ def _require_handoff_session(
     if artifact_session is None:
         if not allow_standalone:
             # Strict callers must supply the session even if a standalone
-            # archive would otherwise make a durable reference available.
+            # source directory would otherwise make a durable reference available.
             artifact_dir_for(work.repo, session=None, allow_standalone=False)
         if artifact_session_active():
             raise ArtifactVisibilityError(
@@ -297,7 +295,7 @@ def _resolve_handoff_paths(
     elif work.is_ephemeral:
         # Standalone execution has no runtime publication owner. Its disposable
         # workspace and an optional recorder callback cannot promise durable
-        # evidence. Keep the handoff in the source without inventing archive links.
+        # evidence. Keep the handoff in the source without inventing durable links.
         source_daydream = artifact_dir_for(work.source, session=None, allow_standalone=allow_standalone)
         return run_directory(source_daydream, recorder.session_id) / "handoff.md", HandoffArtifacts()
     else:
@@ -318,11 +316,6 @@ def _resolve_handoff_paths(
         trajectory=trajectory_path,
         trajectories=siblings_directory(artifact_root),
         diff=diff_path,
-        # Runtime publication does not produce an archive manifest. Optional
-        # persistence cannot promise one before it has actually succeeded.
-        manifest=(artifact_root / "manifest.json") if (
-            artifact_session is None and (artifact_root / "manifest.json").is_file()
-        ) else None,
         deep=deep_dir,
     )
 

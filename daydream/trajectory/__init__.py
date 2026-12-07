@@ -2,8 +2,7 @@
 
 The recorder owns each document's append-only OTLP/JSON log journal; invocation
 buffers events into transcript steps; lifecycle brackets phases and fan-outs.
-Journal encoding, the document view, layout, frozen run summaries, frozen timing
-analysis, and usage billing each have one owner. Credential redaction is shared
+Journal encoding, the document view, layout, and usage billing each have one owner. Credential redaction is shared
 independently by daydream.redaction.
 """
 
@@ -29,6 +28,7 @@ from daydream.trajectory.layout import (
     RUN_DOCUMENT_NAME as RUN_DOCUMENT_NAME,
     RUNS_DIRNAME as RUNS_DIRNAME,
     SIBLINGS_DIRNAME as SIBLINGS_DIRNAME,
+    collect_trajectory_paths as collect_trajectory_paths,
     default_trajectory_path as default_trajectory_path,
     partial_document_path as partial_document_path,
     run_directory as run_directory,
@@ -55,13 +55,6 @@ from daydream.trajectory.recorder import (
     TrajectoryWriteCallback as TrajectoryWriteCallback,
     flush_active_signal_recorders as flush_active_signal_recorders,
 )
-from daydream.trajectory.summary import (
-    DocumentSummary as DocumentSummary,
-    RunSummary as RunSummary,
-    StepFacts as StepFacts,
-    summarize_run as summarize_run,
-)
-from daydream.trajectory.timing import TimingSummary as TimingSummary
 from daydream.trajectory.types import (
     DaydreamPhase as DaydreamPhase,
     DaydreamRunFlow as DaydreamRunFlow,

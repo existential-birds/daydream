@@ -15,7 +15,6 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
-from daydream._tree_sitter_safety import TreeSitterBadVersionError
 from daydream.hunk_index import parse_hunks
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repository_paths import git_observed_path_is_confined
@@ -233,8 +232,4 @@ def supplied_target_context(
             held.update((path, meta["context"], repr(meta.get("source_range"))) for meta, _ in kept)
             yield from kept
 
-    try:
-        return budget_prefix(blocks(), SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES)
-    except TreeSitterBadVersionError:
-        # An unsafe parser installation leaves every target as it is supplied without context.
-        return []
+    return budget_prefix(blocks(), SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES)

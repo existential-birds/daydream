@@ -36,7 +36,7 @@ async def test_operator_grant_resumes_the_same_job_without_erasing_history(
 
     with anyio.fail_after(90):
         exit_code = await run(RunConfig(
-            target=str(target), non_interactive=True, cleanup=False, archive=False, assume="yes", output_mode="loop",
+            target=str(target), non_interactive=True, cleanup=False, assume="yes", output_mode="loop",
             test_command=command,
             file_config=DaydreamFileConfig(
                 repair_execution_wall_s=100.0, repair_job_wall_s=100.0, repair_grant_job_wall_s=300.0,

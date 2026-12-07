@@ -35,7 +35,7 @@ async def capture_quality(
     run; callers persist the reason as unavailable evidence.
     """
     try:
-        from daydream.eval.analyzer import analyze_quality
+        from daydream.eval.quality import analyze_quality
 
         return await anyio.to_thread.run_sync(
             partial(analyze_quality, daydream_dir, candidate_paths, code_workspace=code_workspace)

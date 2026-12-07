@@ -254,18 +254,17 @@ async def _run_private(config: RunConfig, tmp_path: Path) -> int:
     "none", "source-replaced", "source-missing-worktree", "git-redirect-capture-worktree",
 ])
 async def test_artifact_session_runner_controlled_custom_flow_publishes_after_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any, archive_dir: Path, failure_mode: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any, failure_mode: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Finalization publishes frozen evidence after the model; lost or redirected sources are never touched.
 
     ``none`` is the only runner proof that the public run, external trajectory, and dump are
-    byte-equal to the frozen trajectory, that a dump replaces the local archive even with
-    ``archive=True``, and that the selected local trace stays only in the private run directory;
-    the other rows archive and prove a replacement checkout or foreign Git metadata at the
-    original path is left byte-identical.
+    byte-equal to the frozen trajectory, and that the selected local trace stays only in the
+    private run directory; the other rows prove a replacement checkout or foreign Git metadata
+    at the original path is left byte-identical.
     """
-    from daydream.eval.analyzer import analyze_session
+    from daydream.run_bundle import write_run_bundle
     from tests.test_artifact_visibility import _Entry, _manifest, _walk_entry
 
     force_worktree = failure_mode.endswith("-worktree")
@@ -277,17 +276,17 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
     _write_probe_flow(ext_dir, "artifact-probe")
     backend = _ControlledBackend("block")
     monkeypatch.setattr(runner, "create_backend", lambda *_args, **_kwargs: backend)
-    evaluation_entered = anyio.Event()
-    evaluation_release = threading.Event()
+    bundle_entered = anyio.Event()
+    bundle_release = threading.Event()
 
-    def pause_evaluation(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        anyio.from_thread.run_sync(evaluation_entered.set)
-        assert evaluation_release.wait(timeout=10), "test did not release evaluation"
-        return analyze_session(*args, **kwargs)
+    def pause_bundle(*args: Any, **kwargs: Any) -> None:
+        anyio.from_thread.run_sync(bundle_entered.set)
+        assert bundle_release.wait(timeout=10), "test did not release the bundle"
+        write_run_bundle(*args, **kwargs)
 
     dump = tmp_path / "dump"
     if failure_mode == "none":
-        monkeypatch.setattr("daydream.eval.analyzer.analyze_session", pause_evaluation)
+        monkeypatch.setattr("daydream.run_artifacts.write_run_bundle", pause_bundle)
         dump.mkdir()
         (dump / "prior.txt").write_text("prior dump")
     store_path = tmp_path / "records"
@@ -298,8 +297,7 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
     config = RunConfig(
         target=str(repo), base="main", flow_name="artifact-probe", trajectory_path=external_trajectory,
         extra_copy=[Path("support.env")],
-        run_eval=True, dump_artifacts=str(dump) if failure_mode == "none" else None, archive=True,
-        non_interactive=True,
+        dump_artifacts=str(dump) if failure_mode == "none" else None, non_interactive=True,
         dataset_capture=source_loss or git_redirect,
         dataset_store_path=store_path,
         force_worktree=force_worktree,
@@ -372,12 +370,12 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
             backend.release.set()
             if failure_mode == "none":
                 try:
-                    await evaluation_entered.wait()
+                    await bundle_entered.wait()
                     active = capsys.readouterr()
                     active_progress = active.err
                     assert "Finalization" not in active.out
                     assert "Finalization started." in active_progress
-                    assert "Finalization: Evaluating run." in active_progress
+                    assert "Finalization: Assembling run bundle." in active_progress
                     assert "Finalization complete" not in active_progress
                     assert result == []
                     assert not (repo / ".daydream").exists()
@@ -387,7 +385,7 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
                     assert len(live_trajectories) == 1
                     frozen_trajectory = live_trajectories[0].read_bytes()
                 finally:
-                    evaluation_release.set()
+                    bundle_release.set()
     assert capture_dispatched is git_redirect
     captured = capsys.readouterr()
     progress = active_progress + captured.err
@@ -407,9 +405,8 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
         _walk_entry(tmp_path, foreign_repo, retained_foreign)
         _walk_entry(tmp_path, foreign_worktree, retained_foreign)
         assert retained_foreign == foreign_entries
-        assert not list((archive_dir / "runs").glob("[!.]*"))
-        assert "Finalization complete" not in progress
-        assert "Local JSONL capture: retained" in progress and "Run bundle/evaluation: failed" in progress
+        assert "Finalization complete" in progress
+        assert "Local JSONL capture: retained" in progress and "Run bundle: not requested" in progress
         assert "Public publication: installed" in progress
         assert str(foreign_repo) not in progress and foreign_head not in progress
         assert (repo / ".review-output.md").read_text() == "Completed review\n"
@@ -436,14 +433,6 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
                 _git(replacement_root, "status", "--porcelain")) == replacement_git
         if failure_mode.startswith("source-missing"):
             assert not repo.exists() and not repo.is_symlink()
-            archived = list((archive_dir / "runs").glob("[!.]*"))
-            assert len(archived) == 1
-            evaluation = json.loads((archived[0] / "evaluation.json").read_text())
-            assert evaluation["quality"]["unavailable"] is True
-            assert evaluation["quality"]["erosion"] is evaluation["quality"]["verbosity"] is None
-            assert json.loads((archived[0] / "manifest.json").read_text())["git"]["head_sha"] == original_head
-            assert "Run bundle/evaluation: retained" in progress
-            assert "artifact source is unavailable" in captured.out.lower()
         else:
             assert (repo / "replacement.txt").read_bytes() == b"replacement checkout\x00\xff"
         assert "Local JSONL capture: retained" in progress
@@ -470,19 +459,12 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
     assert json.loads(attributes(attempt)["traceloop.entity.output"]) == "controlled output"
     dumped_bytes = (dump / RUN_DOCUMENT_NAME).read_bytes()
     assert dumped_bytes == frozen_trajectory
-    evaluation = json.loads((dump / "evaluation.json").read_text())
-    assert evaluation["quality"]["scoped_files"] == 1
-    assert list(evaluation["quality"]["per_file"]) == ["app.py"]
-    assert "Run bundle/evaluation: retained" in progress
-    assert "Publishing run archive" not in progress
+    assert "Run bundle: retained" in progress
     assert "Finalization: Publishing run outputs." in progress
     assert (public_run / RUN_DOCUMENT_NAME).read_bytes() == dumped_bytes
     assert external_trajectory.read_bytes() == dumped_bytes
     assert (dump / "prior.txt").read_text() == "prior dump"
-    assert not (archive_dir / "runs").exists() and not (archive_dir / "index.db").exists()
-    manifest = json.loads((dump / "manifest.json").read_text())
-    assert manifest["session_id"] == public_run.name
-    assert manifest["archive_status"] == "complete" and manifest["archive_path"] == ""
+    assert (dump / "diff.patch").read_text() == original_diff
 
 # --- Stage 4.1b dispatch tests ---------------------------------------------
 
@@ -493,7 +475,7 @@ def silence_runner_ui(silence_console: Callable[..., None]) -> None:
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any, archive_dir: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any,
 ) -> None:
     """Cancellation joins the backend, durably publishes partial evidence, then escapes."""
     repo = _feature_repo(tmp_path)
@@ -501,8 +483,7 @@ async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
     backend = _ControlledBackend("hang")
     monkeypatch.setattr(runner, "create_backend", lambda *_args, **_kwargs: backend)
     config = RunConfig(
-        target=str(repo), base="main", flow_name="artifact-probe-cancel", run_eval=True, archive=True,
-        non_interactive=True,
+        target=str(repo), base="main", flow_name="artifact-probe-cancel", non_interactive=True,
     )
     caught: list[BaseException] = []
 
@@ -522,8 +503,6 @@ async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
     public_runs = list((repo / ".daydream" / "runs").iterdir())
     assert len(public_runs) == 1
     assert read_trajectory((public_runs[0] / RUN_DOCUMENT_NAME))["extra"]["partial"] is True
-    archived_run, = (archive_dir / "runs").iterdir()
-    assert json.loads((archived_run / "manifest.json").read_text())["archive_status"] == "partial"
 
     # A review cancelled on the ordinary route seals what it admitted before the cancellation escapes:
     # its claim and its unfinished coverage are published, and the embedder's result handler is not called.
@@ -544,7 +523,7 @@ async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
     caught.clear()
     exported = tmp_path / "cancelled-findings.json"
     _pin_findings_pr(monkeypatch, reviewed)
-    config = RunConfig(target=str(reviewed), base="main", archive=False, run_eval=False, non_interactive=True,
+    config = RunConfig(target=str(reviewed), base="main", non_interactive=True,
                        findings_out=str(exported), pr_number=7)
     handled: list[Any] = []
 
@@ -617,8 +596,7 @@ async def test_owner_preflight_failure_never_reaches_identity_or_backend(
     monkeypatch.setattr("daydream.runner.create_backend", backend_forbidden)
     config = RunConfig(
         target=str(tmp_path),  # valid directory, no Git repository
-        pr_repo="acme/widgets", cleanup=False, archive=False,
-    )
+        pr_repo="acme/widgets", cleanup=False, )
     assert await runner.run(config) == 1
 
 # --- Per-phase model resolution tests --------------------------------------

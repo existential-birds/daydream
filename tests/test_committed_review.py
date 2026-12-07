@@ -1006,9 +1006,9 @@ async def test_backends_without_host_tools_are_refused_before_source_preparation
     repo = review_inputs.work.source
     monkeypatch.setattr(committed_review, "open_workspace", lambda *_args, **_kwargs: pytest.fail("source prepared"))
     before = git(repo, "worktree", "list", "--porcelain")
-    with pytest.raises(ValueError, match=r"native host tools \(pi, claude, codex or antigravity\); 'osprey' does not"):
+    with pytest.raises(ValueError, match=r"native host tools \(pi, claude, codex or antigravity\); 'custom' does not"):
         await run_committed_review(CommittedReviewRequest(
-            repo, review_inputs.revision["merge_base_sha"], config=RunConfig(backend="osprey", output_mode="review"),
+            repo, review_inputs.revision["merge_base_sha"], config=RunConfig(backend="custom", output_mode="review"),
         ))
     assert git(repo, "worktree", "list", "--porcelain") == before
     assert not (repo / ".daydream").exists()
@@ -1926,11 +1926,11 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
 ) -> None:
     """Decomposed multi-fork hosted reviews stream complete run-record.jsonl and degrade safely on cancellation."""
     from daydream.backends import ResultEvent
-    from daydream.benchmarks.harbor import main as harbor_main
     from daydream.dataset import LocalRecordStore
     from daydream.git_ops.immutable import materialize_immutable_source
     from daydream.trajectory import read_document_view
     from tests.harness.trajectory import observe_text_and_result
+    from tools.harbor_export.harbor import main as harbor_main
 
     original = tmp_path / "original"
     base_files = {f"m{index:02d}.py": "VALUE = 1\n" for index in range(17)}

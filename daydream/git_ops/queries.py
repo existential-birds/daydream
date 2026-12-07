@@ -387,7 +387,7 @@ def diff(repo: Path, base: str, head: str = "HEAD", *, exclude: list[str] | None
 def diff_name_only(repo: Path, base: str, head: str = "HEAD") -> list[str]:
     """List paths differing directly between the two refs, in Git output order.
 
-    The archive uses this two-dot query best-effort: missing refs and subprocess
+    Callers use this two-dot query best-effort: missing refs and subprocess
     failures return ``[]``.
     """
     try:
@@ -502,29 +502,6 @@ def log_shas_since(repo: Path, head: str, base: str) -> list[str]:
         failure_reason="returning empty window (fix-applied verdict may degrade to unknown)",
     )
     return shas if shas is not None else []
-
-
-def daydream_commits(repo: Path, base: str, head: str = "HEAD") -> str | None:
-    """Return the stripped oneline log of daydream commits in ``base..head``.
-
-    Return None for no matches or a Git failure (logged as a warning).
-    """
-    proc = process._run_git(
-        repo,
-        ["log", f"{base}..{head}", "--oneline", "--grep=Daydream-Run:"],
-        timeout=30,
-    )
-    if proc.returncode != 0:
-        process._logger.warning(
-            "git log %s..%s --grep=Daydream-Run: failed (rc=%d): %s",
-            base,
-            head,
-            proc.returncode,
-            (proc.stderr or "").strip(),
-        )
-        return None
-    output = proc.stdout.strip()
-    return output or None
 
 
 _GIT_PATH_ABSENT_RE = re.compile(r"does not exist in|exists on disk, but not in")

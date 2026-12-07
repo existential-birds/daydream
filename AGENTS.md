@@ -108,15 +108,15 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `committed_review*` | Explicit committed-review request/result, semantic claim revisions, mandatory fresh challenge and sealed output |
 | `backends/` | Native transport and the common `Backend` / `AgentEvent` contract |
 | `trajectory/`, `observability/` | Local OpenTelemetry evidence, usage billing ownership, and per-run tracing |
-| `benchmarks/` | Optional Harbor/ATIF export of finished evidence; never imported by ordinary runs |
 | `artifact_visibility.py`, `artifacts/`, `workspace.py` | Private artifact ownership, finalization/recovery, and operational worktrees |
 | `git_ops/` | Single Git/GitHub subprocess boundary |
 | `reviews/`, `pr_review.py`, `pr_comment_renderer.py` | Finding placement/publication and pure comment rendering |
-| `dataset*.py`, `training/`, `archive/`, `eval/` | Frozen records/Hub exchange, corpus projection, diagnostic archives, deterministic analysis |
+| `dataset*.py`, `training/`, `eval/` | Frozen records/Hub exchange, corpus projection, deterministic analysis |
+| `run_bundle.py` | The `--dump-artifacts` bundle of one frozen run |
 
 ### Runtime invariants
 
-- Review/exploration search guidance is shared in `prompts/grounding.py`. `run_agent` appends
+- Review search guidance is shared in `prompts/grounding.py`. `run_agent` appends
   it to every search turn and chooses the shell-free read-only variant (Pi, Antigravity) there; composed prompts do not
   embed it, so quoted text cannot displace or rewrite it. Use relevant roots and tracked
   plus nonignored untracked file sets; named ignored-file expansion requires a concrete reason.
@@ -146,12 +146,12 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
   lookup and explain when to use it. Host enforcement must not depend on polling.
   Preserve genuine user turns and the native assistant/tool conversation history.
 - Record evidence only through `trajectory/` ([local evidence](docs/observability.md#local-evidence)).
-  Keep ATIF export in `benchmarks/`, using the vendored models without adding Harbor as a
-  dependency; core modules never import it. Follow
-  [the vendoring policy](daydream/benchmarks/atif/NOTICE): re-vendor wholesale, no local patches.
+  ATIF export lives outside the package in `tools/harbor_export/`, using the vendored models
+  without adding Harbor as a dependency; `daydream` never imports it. Follow
+  [the vendoring policy](tools/harbor_export/atif/NOTICE): re-vendor wholesale, no local patches.
 - Resolve the private artifact owner once and pass the same owner/session through
   workspace, recorder, and flows. Route generated files through that session;
-  join writers before freezing evidence, then archive/evaluate/publish. Preserve
+  join writers before freezing evidence, then bundle/capture/publish. Preserve
   competing bytes on conflicts. Use sanctioned exact inputs or bounded inline
   contents without broadening backend read roots or reconstructing public paths.
 - `item_uid` identifies a finding and integer `id` is its renumberable display
@@ -165,9 +165,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
   optional supporting-file relevance metadata cannot veto valid primary decisions.
   Canonical test readiness gates accepted fixes before verify/FIX work; model
   prose or unresolved command candidates cannot authorize tests or publication.
-- Archive indexes must be empty or use the current complete schema. Preserve and
-  reject unsupported indexes; use a fresh archive directory instead of migrating.
-  Annotation history belongs in LocalRecordStore observations.
+- Annotation history belongs in LocalRecordStore observations.
 
 ### Backend changes
 

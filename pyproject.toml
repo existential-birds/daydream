@@ -18,9 +18,9 @@ dependencies = [
     "PyJWT>=2.15.0",
     "jsonschema>=4.0",
     # Held at 0.25.2: 0.26.0 has a native Point-getter use-after-free that
-    # SIGSEGVs the process (py-tree-sitter#472). daydream/_tree_sitter_safety.py
-    # blocks 0.26.0 outright; the fix (py-tree-sitter#466) is merged upstream but
-    # not yet released. Loosen this pin once a fixed version ships on PyPI.
+    # SIGSEGVs the process (py-tree-sitter#472); the fix (py-tree-sitter#466) is
+    # merged upstream but not yet released. Loosen this pin once a fixed version
+    # ships on PyPI.
     "tree-sitter==0.25.2",
     "tree-sitter-python==0.25.0",
     "tree-sitter-typescript==0.23.2",
@@ -76,8 +76,6 @@ include = [
     "daydream/backends/pi_diagnostics.ts",
     "daydream/backends/antigravity_guard.py",
     "daydream/training/schema/**",
-    "daydream/benchmarks/atif/LICENSE",
-    "daydream/benchmarks/atif/NOTICE",
 ]
 
 [tool.mypy]
@@ -94,12 +92,6 @@ enable_error_code = [
 namespace_packages = true
 explicit_package_bases = true
 
-
-[[tool.mypy.overrides]]
-# Vendored from harbor-framework/harbor@v0.17.1-9 (see daydream/benchmarks/atif/NOTICE);
-# mechanical-edit-only policy forbids hand-fixes. Mirrors ruff exemption above.
-module = ["daydream.benchmarks.atif.*"]
-ignore_errors = true
 
 [[tool.mypy.overrides]]
 # No types-huggingface_hub exists on PyPI (verified); boundary stays Any-typed.
@@ -150,27 +142,14 @@ max-returns = 5
 # Merge same-module imports, including aliased re-exports, into one statement.
 combine-as-imports = true
 
-[tool.ruff.lint.extend-per-file-ignores]
-# Vendored from Harbor v0.17.1-9; see daydream/benchmarks/atif/NOTICE.
-# Mechanical-only edit policy (D-03): no reformatting allowed.
-"daydream/benchmarks/atif/**" = ["ALL"]
-
 [tool.complexipy]
 paths = ["daydream"]
-exclude = ["daydream/benchmarks/atif/**"]
 max-complexity-allowed = 15
 quiet = false
 failed = true
 
 [tool.importlinter]
 root_package = "daydream"
-
-[[tool.importlinter.contracts]]
-name = "benchmarks is isolated from core runtime"
-type = "protected"
-protected_modules = ["daydream.benchmarks"]
-allowed_importers = []
-broken_contract_guidance = "daydream.benchmarks is optional Harbor/ATIF export code (#2058) and must never be imported by ordinary runtime modules."
 
 [[tool.importlinter.contracts]]
 name = "improve is isolated from core runtime"
@@ -202,9 +181,7 @@ type = "protected"
 protected_modules = ["daydream.eval"]
 allowed_importers = ["daydream.commands.corpus"]
 ignore_imports = [
-    "daydream.archive.finalize -> daydream.eval.analyzer",  # #2058/#2069
-    "daydream.deep.quality_gate -> daydream.eval.analyzer",  # #2058/#2069
-    "daydream.summarize -> daydream.eval.analyzer",  # #2069
+    "daydream.deep.quality_gate -> daydream.eval.quality",  # #2069
 ]
 broken_contract_guidance = "Do not add new imports of daydream.eval from core runtime; eval/calibration is being extracted (#2058/#2069)."
 
@@ -228,16 +205,12 @@ forbidden_modules = [
     "daydream.improve",
     "daydream.training",
     "daydream.eval",
-    "daydream.archive",
     "daydream.observability",
     "daydream.trajectory",
     "daydream.reviews",
     "daydream.runner",
     "daydream.committed_review",
     "daydream.agent",
-]
-ignore_imports = [
-    "daydream.prompts.exploration_subagents -> daydream.deep.diff",  # #2058
 ]
 broken_contract_guidance = "Leaf packages (git_ops, tree_sitter_index, remote_ci, prompts, ui) must not import upward into orchestration, flow, or product layers."
 
@@ -248,21 +221,8 @@ ancestors = ["daydream"]
 depth = 0
 broken_contract_guidance = "Break the import cycle by moving shared types to a leaf module or inverting the dependency; never add new ignore_imports."
 ignore_imports = [
-    # Wave 0/1: dead archive, exploration, eval extraction (#2058)
-    "daydream.archive.bundle -> daydream.deep.artifacts",  # #2058
-    "daydream.archive.pipeline -> daydream.deep.artifacts",  # #2058
-    "daydream.dataset_capture -> daydream.archive.git_safe",  # #2058
-    "daydream.dataset_capture -> daydream.archive.provenance",  # #2058
-    "daydream.dataset_hub -> daydream.archive.scan",  # #2058
-    "daydream.eval.analyzer -> daydream.deep.dedup",  # #2058/#2069
-    "daydream.eval.analyzer -> daydream.deep.records",  # #2058/#2069
+    # Eval extraction (#2069)
     "daydream.eval.system1_calibration -> daydream.deep.diff",  # #2069
-    "daydream.exploration -> daydream.prompts.grounding",  # #2058
-    "daydream.pr_review -> daydream.archive.git_safe",  # #2058
-    "daydream.prompts.exploration_subagents -> daydream.deep.diff",  # #2058
-    "daydream.training.harvest -> daydream.archive.git_safe",  # #2058/#2069
-    "daydream.ui.summary -> daydream.exploration",  # #2058/#2061
-    "daydream.workspace -> daydream.archive.git_context",  # #2058
     # Wave 1: core flows, extensions, runner, supervision (#2059)
     "daydream.extensions.api -> daydream.flows.engine",  # #2059
     "daydream.extensions.builtins -> daydream.deep.diagram_prompts",  # #2059
@@ -310,7 +270,6 @@ ignore_imports = [
     "daydream.workspace -> daydream.agent",  # #2062/#2064
     # Wave 2: evidence & observability (#2063)
     "daydream.diagnostics -> daydream.observability.privacy",  # #2063
-    "daydream.run_snapshot -> daydream.trajectory",  # #2063
     "daydream.trajectory.generation -> daydream.backends",  # #2063
     "daydream.trajectory.invocation -> daydream.backends",  # #2063
     "daydream.trajectory.invocation -> daydream.backends.lifecycle",  # #2063
@@ -355,7 +314,6 @@ ignore_imports = [
     "daydream.improve.audit_scope -> daydream.deep.detection",  # #2068
     "daydream.improve.audit_scope -> daydream.deep.diff",  # #2068
     "daydream.improve.partition -> daydream.deep.detection",  # #2068
-    "daydream.improve.prioritize -> daydream.deep.dedup",  # #2068
     "daydream.improve.recon -> daydream.deep.detection",  # #2068
     "daydream.improve.recon -> daydream.deep.diff",  # #2068
     "daydream.review_profile -> daydream.improve.prompts",  # #2068
@@ -381,7 +339,6 @@ addopts = "--strict-markers --maxschedchunk=10 --durations=40"
 # gate enforces as clean at merge time.
 [tool.vulture]
 min_confidence = 80
-exclude = ["*/atif/*"]
 # Fixture/lambda params referenced only by name are suppressed per-line with
 # `# noqa` at their exact definition site, never tree-wide via `ignore_names`
 # (a flat name list would mask any future genuinely-dead symbol that happened
@@ -396,13 +353,6 @@ exclude = ["*/atif/*"]
 branch = true
 relative_files = true
 source = ["daydream"]
-omit = [
-    # Vendored from harbor-framework/harbor@v0.17.1-9 (see daydream/benchmarks/atif/NOTICE);
-    # mechanical-edit-only policy (D-03) forbids touching it to add tests, so
-    # including it would set the floor from code no one may edit.
-    # Mirrors the mypy and ruff exemptions above.
-    "daydream/benchmarks/atif/*",
-]
 
 [tool.coverage.report]
 # measured 90.59% at 060e463f on 2026-10-12; ratchet via docs/coverage.md

@@ -61,7 +61,6 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: py
                 "--capture-data",
                 "--dataset-store",
                 "/tmp/records",
-                "--no-archive",
                 "--worktree",
                 "--non-interactive",
                 "--branch",
@@ -87,7 +86,6 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: py
                 "findings_out": "findings/out.json",
                 "dataset_capture": True,
                 "dataset_store_path": Path("/tmp/records"),
-                "archive": False,
                 "force_worktree": True,
                 "non_interactive": True,
                 "branch": "feat/x",
@@ -263,7 +261,7 @@ def test_signal_flushes_all_runner_recorders(tmp_path: Path, git_repo: Path, ext
         "HOME": str(tmp_path / "home"),
     })
     argv = [
-        sys.executable, "-m", "daydream", "--non-interactive", "--no-archive", "--no-eval", "--flow", "signal-fixture",
+        sys.executable, "-m", "daydream", "--non-interactive", "--flow", "signal-fixture",
         "--pr-number", "1", str(git_repo),
     ]
     # Files, not pipes: nothing drains a pipe before READY, and a full one blocks the child's banner.

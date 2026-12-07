@@ -54,9 +54,9 @@ def test_invalid_reply_captures_never_enter_the_store(tmp_path: Path) -> None:
 @pytest.fixture
 def config(multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RunConfig:
     silence(monkeypatch)
-    install_stub_backend(monkeypatch, multi_stack_target, pin_skill_availability=False)
-    return RunConfig(target=str(multi_stack_target), output_mode="review", archive=False, run_eval=False,
-        dataset_capture=True, dataset_store_path=tmp_path / "records", cleanup=False)
+    install_stub_backend(monkeypatch, multi_stack_target)
+    return RunConfig(target=str(multi_stack_target), output_mode="review", dataset_capture=True,
+                     dataset_store_path=tmp_path / "records", cleanup=False)
 
 
 def captured(config: RunConfig) -> dict[str, Any]:
@@ -99,7 +99,7 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
 ) -> None:
     repo = Path(config.target or "")
     original_head, original_diff = git(repo, "rev-parse", "HEAD"), git_ops.diff(repo, "main")
-    backend = install_stub_backend(monkeypatch, repo, pin_skill_availability=False)
+    backend = install_stub_backend(monkeypatch, repo)
     backend.review_failure = RuntimeError("terminal offline failure")
     # Evidence that cannot be decoded is retained as text with its reason, never dropped.
     finalize = review_terminal.finalize_review

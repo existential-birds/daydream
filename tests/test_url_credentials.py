@@ -3,8 +3,8 @@
 import json
 from pathlib import Path
 
-from daydream.archive.scan import _scan_file, scan_run_dir
 from daydream.backends import ResultEvent, TextEvent, ToolResultEvent, ToolStartEvent
+from daydream.secret_scan import contains_blocking_secret
 from daydream.trajectory import DaydreamPhase, redact_text
 from tests.harness.trajectory import make_recorder, read_trajectory
 
@@ -43,13 +43,13 @@ async def test_recorded_url_shapes_are_redacted_and_pass_publication_scan(tmp_pa
     assert json.loads(step["observation"]["results"][0]["content"]) == expected
     assert redact_text(step["message"]) == step["message"]
     assert "opaque-canary-credential" not in serialized
-    assert not scan_run_dir(recorder.path.parent).blocking
+    assert not any(contains_blocking_secret(line) for line in serialized.splitlines())
     # Apostrophes are legal RFC 3986 sub-delimiters, including in userinfo.
     for text in ("https://user:can'ary@host/path", "https://u'ser:canary@host/path", "deploy:can'ary@host:/path",
                  "https://example.com?token=can'ary&ref=main"):
-        assert any(f.severity == "blocking" for f in _scan_file("sample.txt", text))
+        assert contains_blocking_secret(json.dumps(text))
         redacted = redact_text(text)
         assert "canary" not in redacted
         assert "can'ary" not in redacted
         assert "ary" not in redacted
-        assert not _scan_file("sample.txt", redacted)
+        assert not contains_blocking_secret(json.dumps(redacted))

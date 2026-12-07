@@ -50,12 +50,6 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
         ) if full_help else argparse.SUPPRESS,
     )
     parser.add_argument(
-        "--no-archive",
-        action="store_true",
-        help="Disable automatic archival to ~/.daydream/archive/ (--dump-artifacts already skips it)"
-        if full_help else argparse.SUPPRESS,
-    )
-    parser.add_argument(
         "--capture-data", action="store_true", dest="dataset_capture",
         help="Capture validated run evidence in the private local JSONL store (opt-in)"
         if full_help else argparse.SUPPRESS,
@@ -71,19 +65,10 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
         if full_help else argparse.SUPPRESS,
     )
     parser.add_argument(
-        "--no-eval",
-        action="store_false",
-        dest="run_eval",
-        help="Skip the deterministic evaluation analysis during archive "
-        "(enabled by default; source analysis cost scales with eligible repository files)"
-        if full_help else argparse.SUPPRESS,
-    )
-    parser.add_argument(
         "--dump-artifacts",
         metavar="DIR",
         help="Merge the finalized run bundle (evidence documents, review output, deep artifacts, diffs, "
-             "findings, manifest, evaluation) into DIR for CI upload instead of the local archive "
-             "(no ~/.daydream/archive entry or index row). Preserves unrelated destination "
+             "findings) into DIR for CI upload. Preserves unrelated destination "
              "files. Always copies exact assembled bytes, including credentials and binary files, "
              "without scanning or sanitizing. "
              "Works on every flow."
@@ -110,8 +95,8 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
     )
     parser.add_argument(
         "--backend", "-b",
-        choices=["claude", "codex", "pi", "osprey", "antigravity"],
-        help="Agent backend: claude, codex, pi, osprey, or antigravity "
+        choices=["claude", "codex", "pi", "antigravity"],
+        help="Agent backend: claude, codex, pi, or antigravity "
              "(default: config file, then claude)",
     )
     parser.add_argument(
@@ -206,6 +191,6 @@ def config_from_args(
         values["pr_number"] = args.pr_number
     values.update(
         observability=observability, file_config=file_config,
-        archive=not args.no_archive, discover_github_provenance=True,
+        discover_github_provenance=True,
     )
     return RunConfig(**(values | overrides))

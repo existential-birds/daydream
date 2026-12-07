@@ -8,7 +8,6 @@ from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Iterator
 
-from daydream._tree_sitter_safety import TreeSitterBadVersionError, assert_tree_sitter_safe
 from daydream.artifacts.ownership import CodeWorkspace
 from daydream.generated_files import is_generated_file
 from daydream.git_ops import search_files
@@ -65,18 +64,12 @@ _QUALITY_CALIBRATION = {
 
 @lru_cache(maxsize=1)
 def _quality_python_parser() -> Any | None:
-    """Cache the Python parser; unavailable bindings yield None.
-
-    Known unsafe tree-sitter versions raise before parser construction.
-    """
+    """Cache the Python parser; unavailable bindings yield None."""
     try:
-        assert_tree_sitter_safe()
         import tree_sitter_python
         from tree_sitter import Language, Parser
 
         return Parser(Language(tree_sitter_python.language()))
-    except TreeSitterBadVersionError:
-        raise
     except Exception:
         return None
 
@@ -655,14 +648,6 @@ def _analyze_workspace_quality(
     workspace: Path, candidate_paths: set[str] | None, *, git_workspace: bool,
 ) -> dict[str, Any]:
     """Measure quality while the caller's workspace authority guards live reads."""
-
-    # Single shared choke point for every native-analysis entry point (mirrors
-    # ``detect_affected_files``): a known-bad installed tree-sitter raises
-    # before any ``Language``/``Parser`` construction -- and before the
-    # empty-candidate / python-free shortcuts below could skip native work
-    # entirely -- so the failure surfaces instead of a silent clean verdict.
-    # No-op on good installs; errors propagate to the caller unwrapped.
-    assert_tree_sitter_safe()
 
     # An explicitly empty candidate set is a zero-count empty report: never
     # walk (or parse) the workspace (issue #457).

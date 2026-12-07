@@ -3,7 +3,6 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 import anyio
@@ -18,7 +17,6 @@ from daydream.file_group_budget import FileGroupBudget
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.fix_isolation import FixIsolationRound
 from daydream.phases.fix import (
-    _parse_test_map,
     _preflight_finding_file_refs,
     group_items_by_footprint,
 )
@@ -80,15 +78,12 @@ async def phase_fix_parallel(
     limiter_size: int = 10,
     group_max_wall_s: float = phase_config.DEFAULT_GROUP_MAX_WALL_S,
     group_max_serial_items: int = phase_config.DEFAULT_GROUP_MAX_SERIAL_ITEMS,
-    exploration_dir: Path | None = None,
-    test_map_path: Path | None = None,
 ) -> dict[str, str]:
     """Fix authorized footprint groups concurrently, preserving caller severity order.
 
     Each group tries one batch turn, then individual findings on batch failure.
     Prompts receive group edit scope and run context. Backend concurrency, group
-    wall time, and serial-call count bound dispatch; exploration and parsed
-    test-map hints are forwarded to each turn.
+    wall time, and serial-call count bound dispatch.
 
     Return file-to-reason failures. Exceptions and interrupted turns restore the
     group snapshot; budget stops before dispatch preserve completed edits. All
@@ -121,8 +116,6 @@ async def phase_fix_parallel(
     )
     _console_lock = anyio.Lock()
     total = len(items)
-    # Normalize the test map once for every group to share.
-    test_map = _parse_test_map(test_map_path, work.repo)
 
     async def _record_budget_stop(
         fkey: str,
@@ -187,8 +180,6 @@ async def phase_fix_parallel(
                 edit_scope=edit_scope,
                 read_scope=footprint.run_allowed_paths,
                 console_lock=_console_lock,
-                exploration_dir=exploration_dir,
-                test_map=test_map,
                 deadline=budget.deadline,
             )
             if turn_stop is not None and turn_stop.code is ReasonCode.HOST_WALL_BUDGET_EXHAUSTION:
@@ -262,8 +253,6 @@ async def phase_fix_parallel(
                                             edit_scope=edit_scope,
                                             read_scope=footprint.run_allowed_paths,
                                             console_lock=_console_lock,
-                                            exploration_dir=exploration_dir,
-                                            test_map=test_map,
                                             deadline=budget.deadline,
                                         )
                                         budget.record_item()

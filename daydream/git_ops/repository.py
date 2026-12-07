@@ -1,19 +1,22 @@
 """Local github.com identity for provenance and repository-scoped App bootstrap.
 
-Unlike archive URL normalization, resolution rejects unsupported or ambiguous
-paths and routing. Invalid inputs return no identity and are never echoed.
+``resolve_github_repository`` rejects unsupported or ambiguous paths and routing;
+``normalize_remote_url`` is the lenient, credential-free form for recorded
+provenance. Invalid inputs return no identity and are never echoed.
 """
 
 import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlparse, urlsplit
 
 from daydream.git_ops.queries import remote_url
 
 _OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 _REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}")
+# The SCP form (host:path with no scheme), which urllib.parse cannot interpret.
+_SCP = re.compile(r"^(?:([^@/]+)@)?([^:/]+):(/?.+)$")
 
 
 def _slug(value: str) -> tuple[str, str] | None:
@@ -80,3 +83,28 @@ def resolve_github_repository(
     if origin is None or any(char.isspace() for char in origin):
         return None
     return _url_identity(origin, remote=True)
+
+
+def normalize_remote_url(raw: str) -> tuple[str | None, str | None]:
+    """Normalize a Git remote URL to (owner/repo, credential-free canonical HTTPS URL).
+
+    Both are None for unparseable input; identity alone is None for hosts other
+    than github.com. The canonical URL never carries userinfo or a query string,
+    and the path is never percent-decoded. Never raises on malformed input.
+    """
+    if not raw or not raw.strip():
+        return None, None
+    parsed = urlparse(raw)
+    if parsed.scheme and parsed.netloc:
+        host, path = parsed.hostname or "", parsed.path or ""
+    elif scp := _SCP.match(raw):
+        _, host, path = scp.groups()
+    else:
+        return None, None
+    trimmed = path.strip("/").removesuffix(".git")
+    parts = [part for part in trimmed.split("/") if part]
+    if len(parts) < 2:
+        return None, None
+    owner, repo = parts[-2], parts[-1]
+    canonical = f"https://{host.lower()}/{owner}/{repo}"
+    return (f"{owner}/{repo}" if host.lower() == "github.com" else None), canonical

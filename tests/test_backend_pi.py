@@ -152,9 +152,9 @@ async def test_interrupted_pi_updates_retain_only_admitted_progress(tmp_path: Pa
 
 
 
-def test_backend_execution_input_rejects_explicit_osprey() -> None:
-    with pytest.raises(ValueError, match="osprey"):
-        BackendExecutionInput.from_environment({}, backend="osprey")
+def test_backend_execution_input_rejects_unknown_backend() -> None:
+    with pytest.raises(ValueError, match="unsupported backend for execution input: 'custom'"):
+        BackendExecutionInput.from_environment({}, backend="custom")
 
 
 @pytest.fixture
@@ -344,14 +344,6 @@ async def test_pi_api_key_maps_to_provider_credentials_and_never_enters_argv(
     assert "PI_API_KEY" not in child_env
     assert any("PI_API_KEY" in r.getMessage() for r in caplog.records)
     assert sentinel not in caplog.text
-
-
-async def test_execute_raises_on_agents() -> None:
-    backend = PiBackend(model="glm-5.2")
-    mock_agent = {"description": "test", "prompt": "test"}
-    with pytest.raises(NotImplementedError, match="Pi backend does not support exploration"):
-        async for _ in backend.execute(Path("/tmp"), "Test", agents={"explorer": mock_agent}):
-            pass
 
 
 async def test_cancel_terminates_then_kills(monkeypatch: pytest.MonkeyPatch) -> None:

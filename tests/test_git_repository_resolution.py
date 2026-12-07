@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from daydream.git_ops import resolve_github_repository
+from daydream.git_ops import normalize_remote_url, resolve_github_repository
 from tests.harness.git_helpers import git
 
 
@@ -52,3 +52,13 @@ def test_explicit_identity_and_captured_environment_win(git_repo: Path, monkeypa
     assert resolve_github_repository(
         git_repo, "explicit/repository", base_environment={"GH_HOST": "foreign.invalid"},
     ) is None
+
+
+def test_normalize_strips_credentials_and_keeps_identity() -> None:
+    """Recorded provenance keeps github.com identity and never userinfo or credential queries (#981)."""
+    for raw in (
+        "git@github.com:o/r.git",
+        "ssh://git@github.com/o/r.git",
+        "https://user:ghp_secret@github.com/o/r.git?token=abc",
+    ):
+        assert normalize_remote_url(raw) == ("o/r", "https://github.com/o/r"), raw

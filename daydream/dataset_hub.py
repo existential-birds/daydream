@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from daydream.archive.scan import SEVERITY_BLOCKING, _scan_file, _scan_text
 from daydream.artifacts.filesystem import _create_private_directory, _projection_path
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.dataset import (
@@ -28,6 +27,7 @@ from daydream.dataset import (
 )
 from daydream.hub import DatasetHub, HfDatasetHub, HubConflict, HubError, _revision
 from daydream.json_utils import atomic_write_bytes, canonical_json
+from daydream.secret_scan import contains_blocking_secret
 
 MANIFEST_PATH = "manifest.json"
 _SCHEMAS = {"runs": [RUN_SCHEMA_VERSION], "observations": ["daydream.observation.v4"]}
@@ -106,9 +106,7 @@ def _members(manifest: Record, kind: str) -> dict[str, str]:
 def _scan(record: Record) -> None:
     """Decode JSON leaves for multiline secrets, and scan keys in serialized evidence too."""
     try:
-        text = canonical_json(record)
-        if (any(finding.severity == SEVERITY_BLOCKING for finding in _scan_file("record.json", text))
-                or any(severity == SEVERITY_BLOCKING for _, _, _, severity in _scan_text(text))):
+        if contains_blocking_secret(canonical_json(record)):
             raise StoreError("blocking_secret_findings")
     except StoreError:
         raise

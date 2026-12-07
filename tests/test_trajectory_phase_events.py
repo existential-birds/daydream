@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -11,19 +10,15 @@ import pytest
 
 import daydream.trajectory as trajectory_module
 from daydream import remote_ci
+from daydream.committed_review_summary import phase_wall_seconds
 from daydream.runner import run
 from daydream.trajectory import (
-    DOCUMENT_SUFFIX,
     DaydreamPhase,
-    DocumentSummary,
-    RunSummary,
-    StepFacts,
     phase_scope,
 )
 from tests.harness.execution import host_test_command
 from tests.harness.git_helpers import bare_remote, git
 from tests.harness.remote_ci import NoCIRemote
-from tests.harness.review_profile import independent_exploration_profile
 from tests.harness.trajectory import (
     make_recorder,
     observe_text_and_result,
@@ -32,68 +27,30 @@ from tests.harness.trajectory import (
 from tests.test_deep_orchestrator import _install_stub_backend
 
 
-def test_timing_unions_clipped_scoped_intervals_across_documents() -> None:
-    """Sibling documents' review intervals overlap each other and the root's; only their union counts.
+def test_phase_wall_seconds_unions_identified_intervals_and_skips_malformed_ones() -> None:
+    """Overlapping scopes count once; duplicate, orphaned, backward, unscoped and unparsable intervals never count.
 
-    Hand-computed over the wall [0s, 10s]: root [-1s, 4s] clips to [0, 4]; child-a [3, 6]; child-b [5, 7] and
-    [9s, 11s] clipped to [9, 10]. The review union [0, 7] + [9, 10] is 8s; child-a's invocation [1, 6.5] fits only
-    the cross-document union, and child-b's [6.5, 9.5] straddles its gap. A root fix phase [6, 8] widens the
-    all-phase union to [0, 8] + [9, 10], 9s, without attributing a review invocation.
+    Review [-1s, 4s], [3, 6], [5, 7] and [9, 11] union to [-1, 7] + [9, 11], 10s; fix [6, 8] is its own 2s.
     """
-    session = "diagnostics"
-    def event(kind: str, scope: str | None, timestamp: str, phase: str = "review", **extra: Any) -> dict[str, Any]:
-        return {"phase": phase, "event": kind, "session_id": session,
-            "scope_id": scope, "timestamp": timestamp, **extra,
-        }
+    def event(kind: str, scope: str | None, timestamp: object, phase: str = "review", **extra: Any) -> dict[str, Any]:
+        return {"phase": phase, "event": kind, "session_id": "s", "scope_id": scope, "timestamp": timestamp, **extra}
     def at(seconds: float) -> str:
         return f"2026-01-01T00:00:{seconds:09.6f}Z"
-    start = at(0)
-    end = at(10)
-    invocation = {"trajectory_id": session, "invocation_id": "duplicate", "phase": "review",
-        "started_at": start, "ended_at": end,
-    }
-    root = {"session_id": session, "trajectory_id": session,
-        "extra": {"run_started_at": start, "run_ended_at": end, "phase_events": [
-            event("phase_start", "clipped", "2025-12-31T23:59:59Z"),
-            event("phase_end", "clipped", at(4), status="succeeded"),
-            event("phase_start", "fix", at(6), "fix"), event("phase_end", "fix", at(8), "fix", status="succeeded"),
-            event("phase_start", "duplicate", start), event("phase_start", "duplicate", start),
-            event("phase_end", "duplicate", end, status="succeeded"),
-            event("phase_start", "orphan", start),
-            event("phase_start", "backward", end), event("phase_end", "backward", start, status="succeeded"),
-            event("phase_start", None, start), event("phase_end", None, end, status="succeeded"),
-            event("phase_start", "invalid-time", "not-a-time"),
-            event("phase_end", "invalid-time", end, status="succeeded"),
-        ], "subtrajectories": [invocation, invocation,
-            {"trajectory_id": session, "invocation_id": "malformed", "phase": "review",
-                "started_at": "invalid", "ended_at": end},
-        ]},
-    }
-    def child(name: str, intervals: dict[str, tuple[str, str]], started: float, ended: float) -> dict[str, Any]:
-        """A sibling whose only intervals are its phase events."""
-        return {"session_id": session, "trajectory_id": name, "extra": {
-                "phase_events": [bound for scope, (started_at, ended_at) in intervals.items() for bound in (
-                    event("phase_start", scope, started_at), event("phase_end", scope, ended_at, status="succeeded"))],
-                "subtrajectories": [{"trajectory_id": name, "invocation_id": f"{name}-review", "phase": "review",
-                    "started_at": at(started), "ended_at": at(ended)}],
-            },
-        }
-    siblings = (child("child-a", {"a": (at(3), at(6))}, 1, 6.5),
-        child("child-b", {"b": (at(5), at(7)), "b-clipped": (at(9), "2026-01-01T00:00:11Z")}, 6.5, 9.5))
-    summary = RunSummary("complete", end, session, tuple(
-        DocumentSummary(str(document["trajectory_id"]), f"{document['trajectory_id']}{DOCUMENT_SUFFIX}",
-                        document, StepFacts())
-        for document in (root, *siblings))).timing
-
-    assert summary is not None
-    assert summary.phase_timings == {"review": {"wall_clock_seconds": 8.0, "occurrences": 4},
-        "fix": {"wall_clock_seconds": 2.0, "occurrences": 1}}
-    assert (summary.wall_clock_seconds, summary.attributed_wall_clock_seconds,
-            summary.unattributed_wall_clock_seconds, summary.coverage_ratio) == (10.0, 9.0, 1.0, 0.9)
-    assert summary.diagnostics == {"malformed_interval": 4, "duplicate_interval": 1, "orphaned_interval": 2,
-        "malformed_invocation": 1, "duplicate_invocation": 1,
-    }
-    assert summary.agent_completeness == {"total": 4, "attributed": 1, "unattributed": 3}
+    def interval(scope: str | None, start: object, end: object, phase: str = "review") -> list[dict[str, Any]]:
+        return [event("phase_start", scope, start, phase), event("phase_end", scope, end, phase, status="succeeded")]
+    events = [
+        *interval("early", "2025-12-31T23:59:59Z", at(4)), *interval("a", at(3), at(6)),
+        *interval("b", at(5), at(7)), *interval("late", at(9), "2026-01-01T00:00:11Z"),
+        *interval("fix", at(6), at(8), "fix"),
+        *interval("duplicate", at(0), at(10)), event("phase_start", "duplicate", at(0)),
+        event("phase_start", "orphan", at(0)), *interval("backward", at(10), at(0)), *interval(None, at(0), at(10)),
+        *interval("invalid-time", "not-a-time", at(10)), *interval("non-text-time", 0, at(10)),
+        event("phase_start", "bad-status", at(0)), event("phase_end", "bad-status", at(10), status="unknown"),
+        "not an event",
+    ]
+    assert phase_wall_seconds(events, "review") == 10.0
+    assert phase_wall_seconds(events, "fix") == 2.0
+    assert phase_wall_seconds(events, "verify") is None
 
 
 # --- PhaseEvent.to_dict ----------------------------------------------------
@@ -141,7 +98,7 @@ async def test_phase_scope_id_rejects_second_or_post_close_decision(tmp_path: Pa
 
 
 async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
-    multi_stack_target: Path, tmp_path: Path, archive_dir: Path, monkeypatch: pytest.MonkeyPatch, make_config: Any,
+    multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_config: Any,
     no_ci_remote: NoCIRemote,
 ) -> None:
     """A failed batch plus serial fallback stays one exact FIX child document."""
@@ -149,7 +106,7 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
     target = multi_stack_target
     origin = bare_remote(tmp_path / "origin.git")
     no_ci_remote.connect(target, origin)
-    backend = _install_stub_backend(monkeypatch, target, pin_skill_availability=False)
+    backend = _install_stub_backend(monkeypatch, target)
     backend.fail_batched_fix_file = "api.py"
     backend.fix_edit_line = "\n"
     backend.review_claims = [
@@ -160,8 +117,7 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
     # Allow discovery/operation time beyond the independently bounded CI wait.
     with anyio.fail_after(30 + remote_ci.DEFAULT_LIMITS.completion_seconds):
         exit_code = await run(make_config(
-                target, archive=True, assume="yes", cleanup=False, output_mode="loop", run_eval=True,
-                review_profile=independent_exploration_profile(), pr_number=no_ci_remote.pr_number,
+                target, assume="yes", cleanup=False, output_mode="loop", pr_number=no_ci_remote.pr_number,
                 pr_repo=no_ci_remote.base_repository,
                 test_command=host_test_command(suite_dir),
             )
@@ -321,12 +277,3 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
         assert end["status"] == "succeeded"
         assert start["timestamp"] <= invocation["started_at"]
         assert invocation["ended_at"] <= end["timestamp"]
-
-    archive = archive_dir / "runs" / root["session_id"]
-    manifest = json.loads((archive / "manifest.json").read_bytes())
-    evaluation = json.loads((archive / "evaluation.json").read_bytes())
-    phase_timings = manifest["metrics"]["phase_timings"]
-    assert {"review", "challenge", "merge", "verify", "fix", "test"} <= phase_timings.keys()
-    completeness = {"total": len(invocation_keys), "attributed": len(invocation_keys), "unattributed": 0}
-    assert manifest["metrics"]["timing_coverage"]["agent_completeness"] == completeness
-    assert evaluation["timing"]["agent_completeness"] == completeness

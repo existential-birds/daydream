@@ -1,8 +1,5 @@
 """Public review and fix phases; implementation modules follow the pipeline lifecycle."""
 
-from daydream.phases.findings import (
-    severity_sorted as severity_sorted,
-)
 from daydream.phases.fix import (
     UnconfinedFindingError as UnconfinedFindingError,
     group_items_by_footprint as group_items_by_footprint,
@@ -25,9 +22,6 @@ from daydream.phases.publish import (
     build_commit_message as build_commit_message,
     phase_commit_push as phase_commit_push,
     require_empty_staged_index as require_empty_staged_index,
-)
-from daydream.phases.review_prompts import (
-    _exploration_pointer as _exploration_pointer,
 )
 from daydream.phases.schemas import (
     FIX_VERIFY_ACTIONABLE_VERDICTS as FIX_VERIFY_ACTIONABLE_VERDICTS,

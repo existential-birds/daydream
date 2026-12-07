@@ -280,17 +280,6 @@ def worktree_remove(repo: Path, path: Path, *, force: bool = True, git_directory
     )
 
 
-def worktree_move(repo: Path, source: Path, destination: Path) -> None:
-    """Move one registered worktree without bypassing Git's bookkeeping."""
-    process._run_git(
-        repo,
-        ["worktree", "move", str(source), str(destination)],
-        timeout=30,
-        retries=0,
-        error_context=f"git worktree move {source} {destination} failed",
-    )
-
-
 def worktree_remove_unlocked(repo: Path, path: Path, *, force: bool = True) -> None:
     """Best-effort unlock, then remove with authoritative error handling.
 

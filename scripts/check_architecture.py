@@ -41,7 +41,6 @@ DATACLASS_MAX_FIELDS = 10
 DATACLASS_SOUP_OPTIONAL_MIN = 4
 VULTURE_MIN_CONFIDENCE = 60
 
-EXCLUDED_PROD_PREFIXES = ("daydream/benchmarks/atif/",)
 STATUS_TAG_FIELDS = frozenset({"status", "kind", "state", "mode"})
 RAW_SCHEMA_BUILDERS = frozenset({"dict", "strict_object", "result_array_schema", "deepcopy"})
 PROTOCOL_DUNDER_MEMBERS = frozenset(
@@ -213,15 +212,11 @@ def _has_private_module_segment(module: str) -> bool:
     return any(_is_private_identifier(part) for part in module.split("."))
 
 
-def _iter_python_files(root: Path, subdir: str, *, exclude_prefixes: tuple[str, ...] = ()) -> list[Path]:
+def _iter_python_files(root: Path, subdir: str) -> list[Path]:
     base = root / subdir
     if not base.is_dir():
         return []
-    return [
-        path
-        for path in sorted(base.rglob("*.py"))
-        if not any(path.relative_to(root).as_posix().startswith(prefix) for prefix in exclude_prefixes)
-    ]
+    return sorted(base.rglob("*.py"))
 
 
 class _FuncLocVisitor(ast.NodeVisitor):
@@ -415,7 +410,7 @@ def _scan_prod_vulture(root: Path) -> list[str]:
     prod_dir = root / "daydream"
     resolved_root = root.resolve()
     scanner = Vulture(verbose=False)
-    scanner.scavenge([str(prod_dir)], exclude=["*/atif/*"])
+    scanner.scavenge([str(prod_dir)])
     if scanner.exit_code not in (ExitCode.NoDeadCode, ExitCode.DeadCode):
         raise ArchitectureCheckError(f"prod-only vulture scan failed with exit code {scanner.exit_code}")
     entries: set[str] = set()
@@ -423,8 +418,6 @@ def _scan_prod_vulture(root: Path) -> list[str]:
         if item.typ not in VULTURE_PROD_TYPES:
             continue
         rel = Path(item.filename).resolve().relative_to(resolved_root).as_posix()
-        if any(rel.startswith(prefix) for prefix in EXCLUDED_PROD_PREFIXES):
-            continue
         entries.add(f"{rel}::{item.typ}::{item.name}")
     return sorted(entries)
 
@@ -435,7 +428,7 @@ def scan_repository(root: Path) -> ScanSnapshot:
         raise ArchitectureCheckError(f"repository root {root} has no daydream/ package directory")
     snapshot = ScanSnapshot()
     classes: list[_ClassSurface] = []
-    for path in _iter_python_files(root, "daydream", exclude_prefixes=EXCLUDED_PROD_PREFIXES):
+    for path in _iter_python_files(root, "daydream"):
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
         loc = len(text.splitlines())

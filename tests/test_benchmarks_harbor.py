@@ -8,8 +8,6 @@ from pathlib import Path
 import pytest
 
 from daydream.backends import MetricsEvent, PiRequestConfig, RequestEvent
-from daydream.benchmarks.atif import TrajectoryValidator
-from daydream.benchmarks.harbor import AtifExportError, main
 from daydream.dataset import portable_evidence_document, write_run_record_stream
 from daydream.trajectory import (
     DaydreamPhase,
@@ -21,6 +19,8 @@ from daydream.trajectory import (
 )
 from tests.harness.dataset import run_record
 from tests.harness.trajectory import make_recorder, observe_text_and_result
+from tools.harbor_export.atif import TrajectoryValidator
+from tools.harbor_export.harbor import AtifExportError, main
 
 
 async def test_export_embeds_forks_once_and_writes_flat_subagent_files(

@@ -15,7 +15,7 @@ from typing import Any, Literal, cast
 import pytest
 
 from daydream import artifact_visibility as av, git_ops, phases
-from daydream.artifact_visibility import ArtifactVisibilityError, OutputLabel, artifact_dir_for
+from daydream.artifact_visibility import ArtifactVisibilityError, OutputLabel
 from daydream.backends import (
     AgentEvent,
     ResultEvent,
@@ -514,7 +514,7 @@ def test_host_interruption_outranks_model_claim_of_success() -> None:
     assert classify_repair_outcome(stop) is RepairOutcome.EXECUTION_ERROR
 
 
-async def test_grouped_fix_delivers_scopes_verdicts_evidence_and_test_map_then_retains_both_patches(
+async def test_grouped_fix_delivers_scopes_verdicts_and_evidence_then_retains_both_patches(
     tmp_path: Path,
     make_work: Callable[..., WorkContext],
     _quiet_phase_ui: None,
@@ -526,7 +526,6 @@ async def test_grouped_fix_delivers_scopes_verdicts_evidence_and_test_map_then_r
         "src/handler.py": "VALUE = 0\n",
         "src/util.py": "CONTEXT = 0\n",
         "tests/test_app.py": "VALUE = 0\n",
-        "daydream/app.py": "SOURCE = 0\n",
         "boom.py": "BROKEN = 0\n",
     }
     for name, body in before.items():
@@ -581,10 +580,6 @@ async def test_grouped_fix_delivers_scopes_verdicts_evidence_and_test_map_then_r
             "description": "Failed singleton",
         },
     ]
-    test_map = repo / "test-map.json"
-    test_map.write_text(
-        json.dumps({"test_mapping": [{"test_file": "tests/test_app.py", "source_file": "daydream/app.py"}]})
-    )
     footprint = AuthorizedFixFootprint.build(repo, set(before), items)
     snapshot = _round_snapshot(repo, footprint.run_allowed_paths)
 
@@ -602,7 +597,7 @@ async def test_grouped_fix_delivers_scopes_verdicts_evidence_and_test_map_then_r
     recorder = make_recorder(repo, run_flow=DaydreamRunFlow.DEEP)
     async with recorder:
         failures = await phases.phase_fix_parallel(
-            backend, make_work(repo), items, footprint=footprint, round_snapshot=snapshot, test_map_path=test_map
+            backend, make_work(repo), items, footprint=footprint, round_snapshot=snapshot
         )
     assert failures == {"boom.py": "RuntimeError: kaboom"}
     assert len(backend.prompts) == 3
@@ -633,7 +628,6 @@ async def test_grouped_fix_delivers_scopes_verdicts_evidence_and_test_map_then_r
     )
     assert group.count("Line: ") == 2
     singleton = next(prompt for prompt in backend.prompts if "Incorrect test expectation" in prompt)
-    assert "This test covers daydream/app.py — read it to understand the expected behavior." in singleton
     assert "tests/test_app.py:10" in singleton
     assert all(
         "Authorized edit scope" in prompt and "Forbid working-tree or index git mutation" in prompt
@@ -644,7 +638,6 @@ async def test_grouped_fix_delivers_scopes_verdicts_evidence_and_test_map_then_r
     )
     assert (repo / "src/handler.py").read_text() == (repo / "tests/test_app.py").read_text() == "VALUE = 1\n"
     assert (repo / "src/util.py").read_text() == before["src/util.py"]
-    assert (repo / "daydream/app.py").read_text() == before["daydream/app.py"]
     siblings = siblings_directory(run_directory(repo / ".daydream", recorder.session_id))
     traces = [read_trajectory(path) for path in siblings.glob(f"*{DOCUMENT_SUFFIX}")]
     assert len(traces) == 3
@@ -652,51 +645,6 @@ async def test_grouped_fix_delivers_scopes_verdicts_evidence_and_test_map_then_r
     assert any("Off-by-one in loop bound" in str(message) for message in messages)
     assert any("Incorrect test expectation" in str(message) for message in messages)
     assert any("Failed singleton" in str(message) for message in messages)
-
-
-async def test_bound_phase_fix_transports_only_named_private_inputs(
-    tmp_path: Path, make_work: Callable[..., WorkContext], _quiet_phase_ui: None,
-) -> None:
-    """A production fix gets the exploration index bytes inline without an artifact-dir grant."""
-
-    repo = tmp_path / "repo"
-    init_repo(repo)
-    source_file = repo / "src" / "app.py"
-    source_file.parent.mkdir()
-    source_file.write_text("value = 1\n", encoding="utf-8")
-    git(repo, "add", ".")
-    git_commit(repo, "base")
-    work = make_work(repo)
-    backend = ScriptedBackend(audit_root_isolation="claude-pretooluse", audit_root=repo.resolve())
-
-    async with _private_session(tmp_path, work, "phase-fix-inline"):
-        deep = artifact_dir_for(repo, allow_standalone=True) / "deep"
-        affected = deep / "exploration" / "affected_files.md"
-        affected.parent.mkdir(parents=True)
-        affected.write_text("src/app.py -> tests/test_app.py", encoding="utf-8")
-
-        await phases.phase_fix(
-            backend, work, [{"id": 1, "description": "repair", "file": "src/app.py", "line": 1}], [1], 1,
-            exploration_dir=affected.parent,
-            edit_scope=frozenset({"src/app.py"}), read_scope=frozenset({"src/app.py"}),
-        )
-
-        prompt = backend.last_prompt
-        pointer_free = prompt.replace(str(affected), "")
-        assert str(affected.parent) not in pointer_free
-        assert "src/app.py -> tests/test_app.py" in prompt
-        assert str(affected) not in prompt
-
-        assert "\nLine: 1" in prompt
-        # An exploration dir without its index must not reach the fix prompt; a finding without a line names none.
-        affected.unlink()
-        lineless = {"id": 1, "description": "repair", "file": "src/app.py", "line": None}
-        await phases.phase_fix(backend, work, [lineless], [1], 1,
-            exploration_dir=affected.parent,
-            edit_scope=frozenset({"src/app.py"}), read_scope=frozenset({"src/app.py"}),
-        )
-        assert "affected_files.md" not in backend.last_prompt
-        assert "Line:" not in backend.last_prompt and "\nFile: " in backend.last_prompt
 
 
 @pytest.mark.asyncio
@@ -1029,14 +977,14 @@ async def test_phase_test_and_heal_option4_clipboard_offer_and_summarizer_fallba
     assert "unknown" not in facts_section.lower() and "unknown" in hypotheses.lower()
 
 
-# _resolve_handoff_paths — ephemeral worktree + archive routing
+# _resolve_handoff_paths — ephemeral worktree routing
 
 
 @pytest.mark.asyncio
 async def test_standalone_ephemeral_handoff_survives_worktree_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A standalone handoff belongs to the source even when archive storage is unavailable."""
+    """A standalone handoff belongs to the source after its ephemeral worktree is removed."""
 
     source = tmp_path / "source"
     init_repo(source)
@@ -1048,9 +996,6 @@ async def test_standalone_ephemeral_handoff_survives_worktree_cleanup(
     work = WorkContext(repo=worktree, source=source, base_branch="main", base_sha=head, head_branch=None, head_sha=head,
         is_ephemeral=True, run_id="20260101000000-deadbeef",
     )
-    unavailable = tmp_path / "unavailable-archive"
-    unavailable.touch()
-    monkeypatch.setenv("DAYDREAM_ARCHIVE_DIR", str(unavailable))
     recorder = make_recorder(worktree, on_write=lambda *_args: None)
     backend = ScriptedBackend(events=_handoff_turn(""))
 
@@ -1066,7 +1011,6 @@ async def test_standalone_ephemeral_handoff_survives_worktree_cleanup(
         assert handoff_path.parent == expected / "runs" / recorder.session_id
         assert handoff_path.read_text(encoding="utf-8") == body
         assert "trajectory unavailable for this run" in body
-        assert str(unavailable) not in body
         assert str(worktree) not in body
     finally:
         if worktree.exists():
