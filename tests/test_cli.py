@@ -17,7 +17,7 @@ from daydream import cli
 from daydream.commands.improve import _parse_improve_args
 from daydream.commands.review import _parse_args
 from daydream.config_file import DaydreamFileConfig
-from daydream.run_config import RunConfig, change_summary_enabled
+from daydream.run_config import RunConfig, change_summary_enabled, risk_enabled
 from daydream.trajectory import DOCUMENT_SUFFIX, read_document_view
 from daydream.trajectory.journal import read_journal
 from daydream.trajectory.view import SNAPSHOT_EVENT
@@ -77,6 +77,7 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: py
                 "--copy",
                 "b.env",
                 "--summary",
+                "--risk",
                 "/tmp/project",
             ],
             {
@@ -94,17 +95,18 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: py
                 "ignore_paths": [".planning", "vendor"],
                 "extra_copy": [Path("a.env"), Path("b.env")],
                 "change_summary": True,
+                "risk": True,
             },
         ),
         (
             ["--non-interactive", "--pr-number", "42", "--approved-head-sha", "a" * 40,
              "--findings-out", "findings/findings.json", "--base", "origin/main", "/tmp/project"],
             {"output_mode": "review", "findings_out": "findings/findings.json", "assume": None,
-             "change_summary": None},
+             "change_summary": None, "risk": None},
         ),
         (
-            ["--fix", "--yes", "--no-summary", "/tmp/project"],
-            {"output_mode": "loop", "assume": "yes", "change_summary": False},
+            ["--fix", "--yes", "--no-summary", "--no-risk", "/tmp/project"],
+            {"output_mode": "loop", "assume": "yes", "change_summary": False, "risk": False},
         ),
         (
             ["--flow", "x", "--yes", "/tmp/project"],
@@ -133,10 +135,13 @@ def test_compatible_cli_vectors_resolve_coherent_configuration(
         _parse_args(["--help-all"])
     help_out = capsys.readouterr().out
     assert "--verbose" in help_out and "--log" not in help_out
-    if config.change_summary is False:
-        assert change_summary_enabled(replace(config, file_config=DaydreamFileConfig(change_summary=True))) is False
-        assert change_summary_enabled(RunConfig(file_config=DaydreamFileConfig(change_summary=True))) is True
-        assert change_summary_enabled(RunConfig()) is False
+    for file_value in (True, False, None):
+        file_cfg = DaydreamFileConfig(change_summary=file_value, risk=file_value)
+        merged = replace(config, file_config=file_cfg)
+        assert change_summary_enabled(merged) is (
+            config.change_summary if config.change_summary is not None else bool(file_value)
+        )
+        assert risk_enabled(merged) is (config.risk if config.risk is not None else bool(file_value))
 
 
 def _cfg(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> RunConfig:
@@ -161,6 +166,7 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
         (["--diagram", "both", "--diagram-only", "sequence", "/tmp/repo"], "--diagram-only"),
         (["--diagram-only", "sequence", "--yes", "/tmp/repo"], "it does not apply to --diagram-only"),
         (["--summary", "--diagram-only", "sequence", "/tmp/repo"], "--summary cannot be combined with --diagram-only"),
+        (["--risk", "--diagram-only", "sequence", "/tmp/repo"], "--risk cannot be combined with --diagram-only"),
         # Per-phase flags of earlier releases are ordinary unknown options, and no current option extends one.
         *(([f"{flag}=x", str(tmp_path)], f"unrecognized arguments: {flag}=x") for flag in (
             "--review-backend", "--fix-backend", "--test-backend", "--exploration-model", "--review-model",

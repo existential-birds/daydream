@@ -11,15 +11,15 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import combinations, islice
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 import anyio
 
-from daydream.committed_review_model import REVIEW_CONFIDENCE_CRITERIA
+from daydream.committed_review_model import REVIEW_CONFIDENCE_CRITERIA, REVIEW_RISK_CRITERIA
 from daydream.deep.dependency import _LANG_BY_EXT, _resolve_import
 from daydream.first_message_context import (
     CLAIM_DIFF_EXCERPT_MAX_BYTES,
@@ -32,11 +32,13 @@ from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repository_paths import git_observed_path_is_confined
 from daydream.system1 import (
     INJECTION_QUESTION_KEY,
+    ChoiceAnswer,
     ChoiceQuestion,
     DecisionOutcome,
     DecisionQuestion,
     DecisionUsage,
     NoulQuestion,
+    ScoreAnswer,
     ScoreQuestion,
     System1Client,
     System1Config,
@@ -211,6 +213,16 @@ REVIEW_CONFIDENCE_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard(
     "merge_readiness": ScoreQuestion(
         instructions="Rate how ready this reviewed change is to merge, given the review's confirmed findings.",
         criteria=REVIEW_CONFIDENCE_CRITERIA,
+    ),
+})
+
+REVIEW_RISK_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
+    "change_risk": ChoiceQuestion(
+        instructions=(
+            "Classify the inherent operational and security risk level of this code change "
+            "based strictly on what the changed code does, not on file names or paths."
+        ),
+        criteria=REVIEW_RISK_CRITERIA,
     ),
 })
 
@@ -1541,7 +1553,57 @@ async def triage_improve_vet_candidates(
     return [finding for _, finding in kept_indexed], prefiltered
 
 
-# --- Review-level confidence scoring (#2043) ---
+# --- Review-level confidence (#2043) and risk (#2050) scoring ---
+
+_ScorerAnswerT = TypeVar("_ScorerAnswerT", ScoreAnswer, ChoiceAnswer)
+
+
+async def _evaluate_review_scorer(
+    *,
+    label: str,
+    client: System1Client,
+    packet: Mapping[str, Any],
+    questions: Mapping[str, DecisionQuestion],
+    extract: Callable[[DecisionOutcome], _ScorerAnswerT | None],
+    session_id: str | None = None,
+    remaining_s: float | None = None,
+) -> tuple[_ScorerAnswerT, dict[str, Any]] | None:
+    """Evaluate one standalone System 1 review-level scorer and return ``(answer, sealed_meta)`` or ``None``."""
+    ready = client.with_remaining_budget(remaining_s)
+    if ready is None:
+        logger.warning("daydream system1: %s skipped (remaining budget exhausted)", label)
+        return None
+    outcome = await ready.evaluate(
+        packet,
+        questions,
+        phase=DaydreamPhase.CHALLENGE,
+        session_id=session_id,
+        record_usage=True,
+    )
+    answer = None if injection_detected(outcome) else extract(outcome)
+    if answer is None:
+        logger.warning(
+            "daydream system1: %s unusable (fallback=%s, injection=%s)",
+            label,
+            outcome.fallback_reason,
+            outcome.noul(INJECTION_QUESTION_KEY),
+        )
+        return None
+    assert outcome.response is not None
+    usage = outcome.response.usage
+    meta: dict[str, Any] = {
+        "model": outcome.response.model,
+        "injection_probability": outcome.noul(INJECTION_QUESTION_KEY),
+        "usage": {
+            "prompt_tokens": usage.input_tokens,
+            "completion_tokens": usage.output_tokens,
+            "cached_tokens": usage.cached_tokens,
+            "cost_usd": usage.cost_usd,
+        },
+    }
+    if answer.probabilities:
+        meta["probabilities"] = dict(answer.probabilities)
+    return answer, meta
 
 
 async def score_review_confidence(
@@ -1552,31 +1614,44 @@ async def score_review_confidence(
     remaining_s: float | None = None,
 ) -> tuple[int, dict[str, Any]] | None:
     """Score merge readiness (0-4) with System 1 and return ``(score, calibration_meta)`` or ``None``."""
-    ready = client.with_remaining_budget(remaining_s)
-    if ready is None:
-        logger.warning("daydream system1: review confidence skipped (remaining budget exhausted)")
-        return None
-    outcome = await ready.evaluate(
-        packet,
-        REVIEW_CONFIDENCE_QUESTIONS,
-        phase=DaydreamPhase.CHALLENGE,
+    evaluated = await _evaluate_review_scorer(
+        label="review confidence",
+        client=client,
+        packet=packet,
+        questions=REVIEW_CONFIDENCE_QUESTIONS,
+        extract=lambda outcome: outcome.score("merge_readiness"),
         session_id=session_id,
-        record_usage=True,
+        remaining_s=remaining_s,
     )
-    answer = None if injection_detected(outcome) else outcome.score("merge_readiness")
-    if answer is None:
-        logger.warning(
-            "daydream system1: review confidence unusable (fallback=%s, injection=%s)",
-            outcome.fallback_reason,
-            outcome.noul(INJECTION_QUESTION_KEY),
-        )
+    if evaluated is None:
         return None
-    assert outcome.response is not None
-    meta: dict[str, Any] = {
-        "model": outcome.response.model,
-        "score": answer.score,
-        "injection_probability": outcome.noul(INJECTION_QUESTION_KEY),
-    }
-    if answer.probabilities:
-        meta["probabilities"] = dict(answer.probabilities)
+    answer, meta = evaluated
+    meta["score"] = answer.score
     return max(0, min(4, math.floor(answer.score + 0.5))), meta
+
+
+async def score_review_risk(
+    *,
+    client: System1Client,
+    packet: Mapping[str, Any],
+    session_id: str | None = None,
+    remaining_s: float | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Rate inherent change risk with System 1 and return ``(level, calibration_meta)`` or ``None``."""
+    evaluated = await _evaluate_review_scorer(
+        label="review risk",
+        client=client,
+        packet=packet,
+        questions=REVIEW_RISK_QUESTIONS,
+        extract=lambda outcome: (
+            choice if (choice := outcome.choice("change_risk")) is not None and choice.choice in REVIEW_RISK_CRITERIA
+            else None
+        ),
+        session_id=session_id,
+        remaining_s=remaining_s,
+    )
+    if evaluated is None:
+        return None
+    answer, meta = evaluated
+    meta["choice"] = answer.choice
+    return answer.choice, meta

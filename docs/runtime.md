@@ -259,7 +259,7 @@ Investigation work takes the profile's `strategies."discovery.generic_fallback"`
 
 The run's artifact session stages the report then atomically writes the
 [versioned](#captured-local-source) `committed-review.json`: claims/challenge evidence, work records, typed coverage,
-[review confidence](#review-confidence), [change summary](#change-summary), run/source and complete planned-work identity. Prior/competing bytes survive publication failure.
+[review confidence](#review-confidence), [review risk](#review-risk), [change summary](#change-summary), run/source and complete planned-work identity. Prior/competing bytes survive publication failure.
 `CommittedReviewResult.to_dict()` copies the sealed payload; `output_installed`
 and `capture_state` report installation and trajectory independently. Admission,
 native settlement/cleanup, completeness, output, capture and delivery are separate.
@@ -342,8 +342,10 @@ as untrusted data) to choose an integer from `0` to `4`. Scorers share
    (truthy per `system1_flag_enabled`) and `OPENROUTER_API_KEY` is set in the schedule
    environment; it does not require `DAYDREAM_SYSTEM1_ENABLED` or enable any other System 1
    feature. System 1's `ScoreAnswer.score` is rounded half up and clamped to `0`–`4`, and raw
-   response metadata (response model, float score, per-level probabilities when present, and
-   injection probability) is retained in `settings.system1_confidence`.
+   response metadata (response model, float score, per-level probabilities when present,
+   injection probability, and `usage` with `prompt_tokens`, `completion_tokens`, `cached_tokens`,
+   and `cost_usd`, each `null` when the Decisions response reported none) is retained in
+   `settings.system1_confidence`. The run's usage ledger keeps charging the call as before.
 2. **Reviewer model (`model`)**, one fresh read-only `run_agent` call on the `challenge`
    backend with a carved ledger budget (small call limit, at most two minutes within the review
    deadline), default on non-hosted reviews and fallback when System 1 yields nothing usable
@@ -364,6 +366,58 @@ result must carry `unscored == "incomplete_coverage"`, and a complete result mus
 (3) `score == 5` requires `findings == []`. The score appears on the console outcome line and in
 the report's "Review outcome" section.
 
+### Review risk
+
+Every sealed `committed-review.json` (versions 26–29) carries a top-level strict `risk` object
+(`level`, `rationale`, `scorer`, `unrated`) rating the inherent operational and security risk of
+what the changed code does on four ordered levels: `low`, `medium`, `high`, or `critical`. Rating
+is opt-in everywhere: `CommittedReviewRequest.risk` defaults to `False`, and CLI runs resolve
+`--risk` / `--no-risk` over `[tool.daydream] risk` in `pyproject.toml` or `.daydream.toml`
+(default off; `--risk` cannot be combined with `--diagram-only`). One shared `REVIEW_RISK_CRITERIA`
+definition supplies the rubric for the System 1 question, the reviewer-model prompt, and the
+host-composed rationale.
+
+When requested on a complete review where at least one investigation assignment ran — including a
+clean review with `findings == []` — the host runs the risk judge sequentially after confidence
+scoring and before change-summary generation. The judge reads only a bounded untrusted diff packet
+(`_risk_packet`: up to 32 non-binary files in diff order with 24 KiB water-filled excerpts shared
+with `_summary_packet`, plus file/line totals and up to 64 omitted file stat entries), framed with
+a fresh dispatch token; it never reads findings, the change summary, or pull request title, body,
+or author context. Scorers share `RISK_SCORER_VERSION = 1` and resolve in order:
+
+1. **System 1 (`system1`)** when standalone `DAYDREAM_SYSTEM1_SCORE_RISK` and `OPENROUTER_API_KEY`
+   are set in the schedule environment (independent of `DAYDREAM_SYSTEM1_ENABLED`), evaluating a
+   `ChoiceQuestion` over `RISK_LEVELS` with the injection guard under
+   `phase_scope(DaydreamPhase.CHALLENGE, stage="system1-risk")`; response metadata (`model`,
+   `choice`, `probabilities` when present, `injection_probability`, and the same `usage` object as
+   `settings.system1_confidence`) is sealed in `settings.system1_risk`.
+2. **Reviewer model (`model`)**, one fresh read-only `run_agent` call on the `challenge`
+   (`[phases.arbiter]`) backend with a carved ledger (`limit=4`, 120 s wall cap,
+   `DaydreamPhase.CHALLENGE`, `stage="committed-risk"`), keeping the backend's normal read-only
+   tools without a host-tool endpoint and requiring JSON `{"level": ...}`
+   (`require_full_schema=True`); default outside hosted reviews and fallback when System 1 yields
+   nothing usable.
+3. **Hosted reviews** (`HostedReviewPolicy`) judge only with System 1 under the
+   [hosted operator policy](#hosted-operator-policy) (no hosted Pi fallback): without
+   `DAYDREAM_SYSTEM1_SCORE_RISK` and `OPENROUTER_API_KEY` they seal `unrated: "scorer_unavailable"`,
+   and an unusable or injection-flagged System 1 answer seals `unrated: "scorer_failed"`.
+
+The host composes `rationale` (1–240 characters, plain text, no model-written or repository prose)
+from `REVIEW_RISK_CRITERIA[level]` and the diff's file and line totals. Judge failures (including
+hosted policy refusals), stops, injection trips without a fallback, or a spent schedule ledger log
+a warning, never fail the review or append to `execution`, and seal `unrated: "scorer_failed"` (a
+cancellation landing during the risk call after the review finished also seals `"scorer_failed"`).
+Unrated reasons take precedence at seal in order: `"not_requested"`, then `"incomplete_coverage"`
+(`analysis_state != "complete"`), then `"nothing_reviewed"` (no investigation work ran), then the
+recorded result or `"scorer_unavailable"`.
+
+`validate_committed_result` enforces the XOR between (`level`, `rationale`, `scorer`) and
+`unrated`, refuses `unrated == "incomplete_coverage"` on a complete review, and requires `unrated`
+in `{"not_requested", "incomplete_coverage"}` on an incomplete review; it does not tie `level` to
+`findings` or re-derive rationale counts from the diff. Local console outcome lines and the
+report's "Review outcome" paragraph print `risk_sentence` next to `confidence_sentence`; when
+`unrated == "not_requested"`, nothing about risk is printed.
+
 ### Change summary
 
 Every sealed `committed-review.json` (versions 26–29) carries a top-level strict `change_summary`
@@ -373,8 +427,8 @@ to `False`, and CLI runs resolve `--summary` / `--no-summary` over `[tool.daydre
 in `pyproject.toml` or `.daydream.toml` (default off; `--summary` cannot be combined with
 `--diagram-only`). When populated, `generator` records `{"id": "model", "version": 1, "model": <discovery backend model or null>}`.
 
-When requested on a non-empty diff, the host runs summary generation after confidence scoring. It
-computes per-file changed-line counts and binary flags from the frozen captured diff
+When requested on a non-empty diff, the host runs summary generation after confidence and risk
+scoring. It computes per-file changed-line counts and binary flags from the frozen captured diff
 (`diff_file_stats`, preserving pure deletions and binary or mode-only files), ranks all changed
 files by descending `added_lines + removed_lines` (then path), selects the top 25
 (`CHANGE_SUMMARY_MAX_FILES = 25`), and records `total_files` and `more_files`. One fresh read-only
@@ -691,8 +745,9 @@ may record `cross_assignment` as `complete (noop=True)` ONLY when zero local tar
 unfinished, a complete import-graph scan finds zero cross-batch import edges, injection checks
 are clean, and `p_cross_needed < threshold` (validated by `validate_committed_result`); when
 `cross_assignment` runs, top-K coupled batch pairs and bounded untrusted excerpts are supplied
-to focus investigation. Standalone `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` is described under
-[review confidence](#review-confidence).
+to focus investigation. Standalone `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` and
+`DAYDREAM_SYSTEM1_SCORE_RISK` are described under [review confidence](#review-confidence) and
+[review risk](#review-risk).
 
 ### Captured local source
 

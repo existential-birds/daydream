@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from daydream.committed_review_output import allowance_sentence, confidence_sentence
+from daydream.committed_review_output import allowance_sentence, confidence_sentence, risk_sentence
 from daydream.output_schema import strict_object
 from daydream.redaction import redact_structured_text
 from daydream.review_rationale import SOURCE_RATIONALE_SCHEMA
@@ -122,18 +122,25 @@ def _findings_line(terminal_result: dict[str, Any] | None, findings_count: int) 
 
 
 def _outcome_summary(
-    terminal_result: dict[str, Any] | None, findings_count: int, confidence: Mapping[str, Any] | None,
+    terminal_result: dict[str, Any] | None,
+    findings_count: int,
+    confidence: Mapping[str, Any] | None,
+    risk: Mapping[str, Any] | None = None,
 ) -> str:
-    line = _findings_line(terminal_result, findings_count)
-    return f'{line} {confidence_sentence(confidence)}' if confidence is not None else line
+    parts = [_findings_line(terminal_result, findings_count)]
+    if confidence is not None:
+        parts.append(confidence_sentence(confidence))
+    if risk is not None and (risk_line := risk_sentence(risk)):
+        parts.append(risk_line)
+    return ' '.join(parts)
 
 
 def _render_review_context(
     context: dict[str, Any], terminal_result: dict[str, Any] | None = None, *, findings_count: int = 0,
-    confidence: Mapping[str, Any] | None = None,
+    confidence: Mapping[str, Any] | None = None, risk: Mapping[str, Any] | None = None,
 ) -> str:
     """Render host evidence and attributed assertions; missing facts remain unavailable."""
-    lines = ['## Review outcome', _outcome_summary(terminal_result, findings_count, confidence)]
+    lines = ['## Review outcome', _outcome_summary(terminal_result, findings_count, confidence, risk)]
     if terminal_result is None:
         lines.append('Terminal completion is not yet available.')
     else:
@@ -264,7 +271,7 @@ def _escaped_excerpt(text: str, budget: int) -> str:
 
 def render_review_context(
     context: dict[str, Any], terminal_result: dict[str, Any] | None = None, *, findings_count: int = 0,
-    confidence: Mapping[str, Any] | None = None,
+    confidence: Mapping[str, Any] | None = None, risk: Mapping[str, Any] | None = None,
 ) -> str:
     """Keep the entire host summary within a shared publication budget.
 
@@ -272,7 +279,7 @@ def render_review_context(
     balanced shells and escaped excerpts, prioritizing snapshot and check identity.
     """
     rendered = _render_review_context(
-        context, terminal_result, findings_count=findings_count, confidence=confidence,
+        context, terminal_result, findings_count=findings_count, confidence=confidence, risk=risk,
     )
     if len(rendered) <= MAX_REVIEW_CONTEXT_CHARS:
         return rendered
@@ -283,7 +290,7 @@ def render_review_context(
         header = '\n\n'.join(rendered.split('\n\n')[:7])
     if len(header) > 8_000:
         header = ('## Review outcome\n\n'
-                  + _outcome_summary(terminal_result, findings_count, confidence)
+                  + _outcome_summary(terminal_result, findings_count, confidence, risk)
                   + '\n\n<pre>' + _escaped_excerpt(json.dumps(terminal_result, ensure_ascii=False), 7_500)
                   + '</pre>')
     verification = context.get('verification')

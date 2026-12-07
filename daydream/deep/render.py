@@ -79,13 +79,13 @@ def insert_change_summary_section(report_text: str, section_text: str) -> str:
 
 def insert_review_context(
     report_text: str, context: dict[str, Any], terminal_result: dict[str, Any] | None = None, *,
-    findings_count: int = 0, confidence: Mapping[str, Any] | None = None,
+    findings_count: int = 0, confidence: Mapping[str, Any] | None = None, risk: Mapping[str, Any] | None = None,
 ) -> str:
     """Replace the host summary while retaining warnings, diagrams and finding sections."""
     from daydream.review_reporting import render_review_context
 
     section = render_review_context(
-        context, terminal_result, findings_count=findings_count, confidence=confidence,
+        context, terminal_result, findings_count=findings_count, confidence=confidence, risk=risk,
     ).split('\n')
     return _replace_section_after_review(report_text, '## Review outcome', section)
 

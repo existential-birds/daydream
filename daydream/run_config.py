@@ -90,8 +90,9 @@ class RunConfig:
     review_profile: ResolvedProfile | None = None
     # None preserves file precedence, including a repository's explicit diagram mode=off.
     diagram: str | None = None
-    # None preserves file precedence ([tool.daydream] change_summary); default off.
+    # None preserves file precedence ([tool.daydream] change_summary / risk); default off.
     change_summary: bool | None = None
+    risk: bool | None = None
     test_command: str | None = None
 
 
@@ -105,11 +106,19 @@ def retained_runs(config: RunConfig) -> int:
     return _file_config_or_empty(config).retained_runs or DEFAULT_RETAINED_RUNS
 
 
+def _opt_in_enabled(cli_value: bool | None, file_value: bool | None) -> bool:
+    """Resolve CLI > config file > False for opt-in boolean review outputs."""
+    return cli_value if cli_value is not None else bool(file_value)
+
+
 def change_summary_enabled(config: RunConfig) -> bool:
     """Resolve CLI > config file > False for opt-in change summary generation."""
-    if config.change_summary is not None:
-        return config.change_summary
-    return bool(_file_config_or_empty(config).change_summary)
+    return _opt_in_enabled(config.change_summary, _file_config_or_empty(config).change_summary)
+
+
+def risk_enabled(config: RunConfig) -> bool:
+    """Resolve CLI > config file > False for opt-in review risk rating."""
+    return _opt_in_enabled(config.risk, _file_config_or_empty(config).risk)
 
 
 def _configured_phase_value(config: RunConfig, phase: str, setting: str) -> str | None:
@@ -202,10 +211,14 @@ def resolve_system1_client(
     return system1.System1Client(config)
 
 
-def resolve_system1_confidence_client(env: Mapping[str, str] | None = None) -> Any | None:
-    """Lazily build a standalone ``System1Client`` for review confidence scoring, else ``None``."""
+def resolve_system1_standalone_client(
+    env: Mapping[str, str] | None = None,
+    *,
+    flag: str,
+) -> Any | None:
+    """Lazily build a standalone ``System1Client`` gated only by *flag* and ``OPENROUTER_API_KEY``."""
     source = os.environ if env is None else env
-    if not system1_flag_enabled(source, "DAYDREAM_SYSTEM1_SCORE_CONFIDENCE"):
+    if not system1_flag_enabled(source, flag):
         return None
     from daydream import system1
 

@@ -95,7 +95,9 @@ def refresh_review_report(ctx: FlowContext, *, no_diff: bool = False) -> dict[st
     if warning:
         existing = warning + '\n\n' + existing
     rendered = insert_review_context(
-        existing, context, result, findings_count=len(items), confidence=ctx.data.get('terminal_review_confidence'),
+        existing, context, result, findings_count=len(items),
+        confidence=ctx.data.get('terminal_review_confidence'),
+        risk=ctx.data.get('terminal_review_risk'),
     ).encode('utf-8')
     output = review_output_path_for(ctx.work.repo, session=ctx.artifacts,
                                    allow_standalone=ctx.allow_standalone_artifacts)
@@ -149,7 +151,7 @@ async def plan_committed_review(
 ) -> None:
     """Plan the run's only reviewer on the flow's own workspace, session and backends, before any model work."""
     from daydream import committed_review
-    from daydream.run_config import change_summary_enabled, resolved_backend_name
+    from daydream.run_config import change_summary_enabled, resolved_backend_name, risk_enabled
 
     settings = committed_review.review_settings(ctx.config)
     description = _author_description(ctx)
@@ -172,6 +174,7 @@ async def plan_committed_review(
         import_graph=state.import_graph,
         import_graph_complete=state.import_graph_complete,
         change_summary=change_summary_enabled(ctx.config),
+        risk=risk_enabled(ctx.config),
     )
     ctx.data["committed_review"] = program
     ctx.data["review_coverage"] = program.review.coverage
@@ -213,6 +216,7 @@ def finalize_review(ctx: FlowContext, pipeline_state: str, *, stop: StopRecord |
     from daydream.committed_review_output import (
         allowance_sentence,
         confidence_sentence,
+        risk_sentence,
         write_committed_review_output,
     )
     from daydream.committed_review_summary import build_review_summary
@@ -243,13 +247,15 @@ def finalize_review(ctx: FlowContext, pipeline_state: str, *, stop: StopRecord |
                f"finding{'' if delivered == 1 else 's'}"
                + ("." if delivered == confirmed else f" delivered (the reviewer confirmed {confirmed})."))
     confidence_note = confidence_sentence(sealed["confidence"], detail=False)
+    risk_note = risk_sentence(sealed["risk"], detail=False)
+    notes = f"{confidence_note} {risk_note}" if risk_note else confidence_note
     if result["analysis_state"] == "complete":
-        print_info(console, f"{outcome} {confidence_note}")
+        print_info(console, f"{outcome} {notes}")
     else:
         unfinished = "; ".join(review_warnings(result)) or ", ".join(result["reason_codes"])
         allowance = allowance_sentence(result["reason_codes"], str)
         print_warning(console, f"{outcome} Not finished: {unfinished}."
-                      + (f" {allowance}" if allowance else "") + f" {confidence_note}")
+                      + (f" {allowance}" if allowance else "") + f" {notes}")
     # A cancelled run hands nothing over, to its embedder or to a poster: the published files hold the sealed result.
     handed_over = pipeline_state != "cancelled"
     summary = build_review_summary(sealed, config=ctx.config, recorder=get_current_recorder(),
@@ -262,6 +268,7 @@ def finalize_review(ctx: FlowContext, pipeline_state: str, *, stop: StopRecord |
     ctx.data["terminal_review_result"] = result
     ctx.data['terminal_review_items'] = items
     ctx.data['terminal_review_confidence'] = sealed['confidence']
+    ctx.data['terminal_review_risk'] = sealed['risk']
     ctx.data['terminal_review_change_summary'] = sealed['change_summary']
     # Embedded evaluation consumes the same validated result as publication,
     # before optional rendering, without inventing a live GitHub PR target.

@@ -187,6 +187,24 @@ def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
         if full_help else argparse.SUPPRESS,
     )
 
+    # Review risk level (opt-in)
+    risk_group = parser.add_mutually_exclusive_group()
+    risk_group.add_argument(
+        "--risk",
+        action="store_true",
+        default=None,
+        dest="risk",
+        help="Rate the inherent risk level of the reviewed change in the sealed review and report (opt-in; "
+             "also settable via [tool.daydream] risk).",
+    )
+    risk_group.add_argument(
+        "--no-risk",
+        action="store_false",
+        dest="risk",
+        help="Disable review risk rating, overriding a config-file default."
+        if full_help else argparse.SUPPRESS,
+    )
+
     # Cleanup
     cleanup_group = parser.add_mutually_exclusive_group()
     cleanup_group.add_argument(
@@ -241,6 +259,8 @@ def _parse_args(argv: list[str] | None = None) -> RunConfig:
         parser.error("--diagram cannot be combined with --diagram-only")
     if args.change_summary and args.diagram_only is not None:
         parser.error("--summary cannot be combined with --diagram-only")
+    if args.risk and args.diagram_only is not None:
+        parser.error("--risk cannot be combined with --diagram-only")
 
     # Every message below names flags the parser accepts: unattended fixing must also confirm its gate.
     fix = "--fix" if args.assume == "yes" or not args.non_interactive else "--fix --yes"

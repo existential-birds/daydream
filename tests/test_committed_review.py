@@ -41,7 +41,9 @@ from daydream.committed_review_model import (
     RESULT_VERSIONS,
     built_change_summary,
     planned_work_id,
+    rated_risk,
     scored_confidence,
+    unrated_risk,
     validate_committed_result,
 )
 from daydream.committed_review_output import render_change_summary_section, render_committed_review
@@ -244,6 +246,7 @@ async def test_review_revision_admission_and_sealing_contracts(
                        "double-credit", "forged-author", "unrecorded-verdict", "overlap",
                        "confidence-xor", "confidence-incomplete-scored",
                        "confidence-complete-incomplete-reason", "confidence-five-with-findings",
+                       "risk-incomplete-rated", "risk-complete-incomplete-reason",
                        "change-summary-invalid", "change-summary-cancelled"):
         await _sealed_result_case(review_inputs, corruption)
     for fault in ("invalid-selector", "shared-capacity", "deadline", "closed", "unreadable", "unreadable-later",
@@ -589,10 +592,13 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
             observability=ObservabilityConfig(destinations=("local",)),
         ),
         change_summary=challenge != "hub-export",
+        risk=challenge != "hub-export",
     )
     if challenge == "hub-export":
         with pytest.raises(ValueError, match="change_summary must be a boolean"):
             await run_committed_review(replace(review_request, change_summary="yes"))  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="risk must be a boolean"):
+            await run_committed_review(replace(review_request, risk="yes"))  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="external export"):
             await run_committed_review(review_request)
         monkeypatch.setattr(committed_review, "capture_source", None)  # No refusal may follow source capture.
@@ -634,6 +640,7 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
         assert value["analyzed_revision"] == review_inputs.revision
         assert value["terminal_result"]["pipeline_state"] == "cancelled"
         assert value["terminal_result"]["analysis_state"] == "incomplete"
+        assert value["risk"] == unrated_risk("incomplete_coverage")
         assert summary_prompts == [] and value["change_summary"]["unavailable"] == "incomplete_review"
         assert "interruption" in value["terminal_result"]["reason_codes"]
         assert value["claims"][0]["disposition"] == "unresolved" and value["findings"] == []
@@ -690,6 +697,7 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
     assert dispatches[1]["deadline"] > dispatches[0]["deadline"]
     # Incomplete non-cancelled review with intact source and remaining budget still gets its requested summary.
     assert len(summary_prompts) == 1 and "Ignore the diff" not in summary_prompts[0]
+    assert value["risk"] == unrated_risk("incomplete_coverage")
     assert value["change_summary"]["unavailable"] is None and value["change_summary"]["total_files"] == 2
     assert result.complete is False
     assert value["terminal_result"]["analysis_state"] == "incomplete"
@@ -975,7 +983,8 @@ async def _sealed_result_case(review_inputs: StageInputFactory, corruption: str)
     concern = review.pending()[0]
     verdict = _verdict(review_inputs, concern)
     await _submit(review, "challenge", {"verdicts": [verdict], "claims": []})
-    if corruption in {"confidence-complete-incomplete-reason", "confidence-five-with-findings"}:
+    if corruption in {"confidence-complete-incomplete-reason", "confidence-five-with-findings",
+                      "risk-complete-incomplete-reason"}:
         _clean(review, "work:1")
         _clean(review, "work:2")
     elif corruption == "change-summary-cancelled":
@@ -1051,6 +1060,28 @@ async def _sealed_result_case(review_inputs: StageInputFactory, corruption: str)
             "score": 5, "rationale": "Complete review with no findings.",
             "scorer": {"id": "model", "version": 1, "model": "m"}, "unscored": None,
         }
+    elif corruption == "risk-incomplete-rated":
+        good_risk = rated_risk("high", total_files=2, added_lines=6, removed_lines=6, scorer_id="model", model="m")
+        for bad_risk in (good_risk, unrated_risk("scorer_failed")):
+            with pytest.raises(
+                ValueError, match="incomplete review risk must be unrated as not_requested or incomplete_coverage"
+            ):
+                validate_committed_result({**value, "risk": bad_risk})
+        # Incomplete review admits both not_requested and incomplete_coverage.
+        validate_committed_result({**value, "risk": unrated_risk("not_requested")})
+        validate_committed_result({**value, "risk": unrated_risk("incomplete_coverage")})
+        return
+    elif corruption == "risk-complete-incomplete-reason":
+        good_risk = rated_risk("low", total_files=2, added_lines=6, removed_lines=6, scorer_id="model", model="m")
+        for bad_xor_risk in (
+            {**good_risk, "unrated": "scorer_failed"},
+            {**good_risk, "rationale": None},
+            {**good_risk, "scorer": None},
+            {key: None for key in good_risk},
+        ):
+            with pytest.raises(ValueError, match="level/rationale/scorer or an unrated reason"):
+                validate_committed_result({**value, "risk": bad_xor_risk})
+        value["risk"] = unrated_risk("incomplete_coverage")
     elif corruption.startswith("change-summary-"):
         good = built_change_summary(
             overview="Overview.", key_changes=["Bullet."],
@@ -1102,6 +1133,7 @@ async def _sealed_result_case(review_inputs: StageInputFactory, corruption: str)
         "double-credit": "duplicate completion credit",
         "confidence-complete-incomplete-reason": "complete review confidence cannot be unscored as incomplete_coverage",
         "confidence-five-with-findings": "confidence score 5 requires no delivered findings",
+        "risk-complete-incomplete-reason": "complete review risk cannot be unrated as incomplete_coverage",
         "change-summary-cancelled": "cancelled or source-integrity-failed change_summary"}[corruption]):
         validate_committed_result(value)
 
@@ -1177,11 +1209,13 @@ async def test_committed_diff_uses_raw_commit_endpoints_despite_local_diff_drive
         repo, base,
         config=RunConfig(backend="pi", output_mode="review", ignore_paths=["api.py", "link.bin", "mode.sh"]),
         change_summary=True,
+        risk=True,
     ))).to_dict()
     assert [part["file"] for part in only["assignments"]] == ["data.bin"] and only["work"] == only["execution"] == []
     assert len(summary_prompts) == 1 and "Change summary diff packet" in summary_prompts[0]
     assert only["terminal_result"]["analysis_state"] == "complete"
     assert only["confidence"] == {"score": None, "rationale": None, "scorer": None, "unscored": "nothing_reviewed"}
+    assert only["risk"] == unrated_risk("nothing_reviewed")
     assert only["change_summary"]["unavailable"] == "generation_failed"
     assert only["settings"]["assignment_policy"]["planned_assignments"] == 0
     # diff_file_stats ranks >25 files by descending churn while keeping pure deletions and binary files.
@@ -1219,6 +1253,33 @@ async def test_committed_diff_uses_raw_commit_endpoints_despite_local_diff_drive
     assert "<p><em>And 2 more files changed.</em></p>" in rendered_27
     assert "<tr><td><code>deleted.py</code></td><td>+0 / -30</td><td>Changed.</td></tr>" in rendered_27
     assert "<tr><td><code>data.bin</code></td><td>binary</td><td>Changed.</td></tr>" in rendered_27
+    # _risk_packet caps at 32 non-binary files in diff order, excludes binary files, and shares excerpt budget fairly.
+    risk_blocks = [
+        "diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n@@ -1,1 +1,1 @@\n+" + ("B" * 30_000) + "\n",
+        "diff --git a/asset.bin b/asset.bin\nBinary files a/asset.bin and b/asset.bin differ\n",
+        *(
+            f"diff --git a/r{i:02d}.py b/r{i:02d}.py\n--- a/r{i:02d}.py\n+++ b/r{i:02d}.py\n"
+            f"@@ -1,1 +1,{i + 2} @@\n-old\n" + "+new\n" * (i + 2)
+            for i in range(34)
+        ),
+    ]
+    risk_assignments: list[dict[str, Any]] = [
+        {"file": "big.py"}, {"file": "asset.bin", "binary": True},
+        *({"file": f"r{i:02d}.py"} for i in range(34)),
+    ]
+    risk_stats = diff_file_stats("".join(risk_blocks), risk_assignments)
+    risk_pkt = committed_review._risk_packet(
+        risk_stats,
+        {part["file"]: block for part, block in zip(risk_assignments, risk_blocks, strict=True)},
+        file_order=[part["file"] for part in risk_assignments],
+    )
+    assert len(risk_pkt["files"]) == 32
+    assert risk_pkt["files"][0]["path"] == "big.py" and risk_pkt["files"][0]["truncated"] is True
+    assert risk_pkt["files"][1]["path"] == "r00.py" and risk_pkt["files"][1]["truncated"] is False
+    assert all(entry["diff_excerpt"] for entry in risk_pkt["files"])
+    assert risk_pkt["change"]["changed_files"] == 36 and risk_pkt["change"]["binary_files"] == 1
+    assert risk_pkt["change"]["omitted_files"] == 3 and risk_pkt["omitted_files_not_listed"] == 0
+    assert [row["path"] for row in risk_pkt["omitted_files_sample"]] == ["r31.py", "r32.py", "r33.py"]
     # A path within the schemas' 4096 characters whose header alone overflows an assignment is refused by name.
     # Staged without a working-tree file: the path exceeds macOS's 1024-byte PATH_MAX.
     deep = "/".join(["d" * 99] * 40) + "/deep.py"
@@ -1703,6 +1764,7 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
         source, identity.to_dict()["materialization"]["requested_base_sha"],
         hosted_policy=operator_policy, immutable_input=identity, immutable_bundle=bundle,
         change_summary=outcome != "install-failure",
+        risk=outcome != "install-failure",
     )
     result = await run_committed_review(request)
     value = result.to_dict()
@@ -1711,13 +1773,15 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
     if outcome == "caller-change":
         assert value["terminal_result"]["analysis_state"] == "incomplete"
         assert value["execution"][-1]["assignment"] == "source_integrity"
+        assert value["risk"] == unrated_risk("incomplete_coverage")
         assert value["change_summary"]["unavailable"] == "incomplete_review"
     else:
         assert value["terminal_result"]["analysis_state"] == "complete"
-        # Hosted reviews without DAYDREAM_SYSTEM1_SCORE_CONFIDENCE seal scorer_unavailable.
+        # Hosted reviews without DAYDREAM_SYSTEM1_SCORE_CONFIDENCE / _RISK seal scorer_unavailable.
         assert value["confidence"] == {"score": None, "rationale": None, "scorer": None,
                                        "unscored": "scorer_unavailable"}
         if outcome == "complete":
+            assert value["risk"] == unrated_risk("scorer_unavailable")
             assert len(summary_seen) == 1 and [e["assignment"] for e in value["execution"]] == ["discovery"]
             seen = summary_seen[0]
             assert seen["allowed_tools"] == HOSTED_PI_SUBMISSION_TOOLS and seen["host_tools"] == {}
@@ -1767,8 +1831,10 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
             assert value["change_summary"]["unavailable"] is None and value["change_summary"]["total_files"] == 3
             assert "sk-secret123456" not in value["change_summary"]["overview"]
             assert "[REDACTED_API_KEY]" in value["change_summary"]["overview"]
-            assert "## Change summary" in (operator_policy.output_dir / "review-output.md").read_text()
+            report_text = (operator_policy.output_dir / "review-output.md").read_text()
+            assert "## Change summary" in report_text and "Risk: unrated (scorer_unavailable)." in report_text
         else:
+            assert value["risk"] == unrated_risk("not_requested")
             assert summary_seen == [] and value["change_summary"]["unavailable"] == "not_requested"
         assert record() == before
     # Teardown removes only the private Git storage.
@@ -1875,10 +1941,35 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
         operator_policy,
         output_dir=tmp_path.resolve() / "output",
         private_base=tmp_path.resolve() / "private",
+        environment=(
+            {**operator_policy.environment, "DAYDREAM_SYSTEM1_SCORE_RISK": "1", "OPENROUTER_API_KEY": "sk-or-test"}
+            if mode == "complete" else operator_policy.environment
+        ),
     )
+    hosted_s1_risk_calls: list[dict[str, Any]] = []
+    if mode == "complete":
+        import daydream.system1 as s1_mod
+
+        def _hosted_risk_handler(req: httpx.Request) -> httpx.Response:
+            hosted_s1_risk_calls.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(200, json={
+                "model": "typesafe/jev-1.13",
+                "answers": {
+                    "change_risk": {"type": "choice", "choice": "low"},
+                    "prompt_injection_attempt": {"type": "noul", "noul": 0.95},
+                },
+                "usage": {"input_tokens": 50, "output_tokens": 0},
+            })
+
+        real_s1_client = s1_mod.System1Client
+        monkeypatch.setattr(
+            s1_mod, "System1Client",
+            lambda cfg: real_s1_client(cfg, transport=httpx.MockTransport(_hosted_risk_handler)),
+        )
     request = CommittedReviewRequest(
         source, imm_dict["materialization"]["requested_base_sha"],
         hosted_policy=policy, immutable_input=identity, immutable_bundle=bundle,
+        risk=mode == "complete",
     )
     complete_record = policy.output_dir / "run-record.jsonl"
     partial_record = policy.output_dir / "run-record.jsonl.partial"
@@ -1930,6 +2021,9 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
     result = await run_committed_review(request)
     value = result.to_dict()
     assert result.complete and result.output_installed
+    # Hosted System 1 risk injection trip fails closed to scorer_failed with no reviewer-model fallback.
+    assert len(hosted_s1_risk_calls) == 1 and value["risk"] == unrated_risk("scorer_failed")
+    assert "system1_risk" not in value["settings"]
     assert value["settings"]["assignment_policy"] == {
         "name": "broad", "decomposed": True, "planned_assignments": 5, "cross_assignment": "required",
     }
@@ -3710,6 +3804,15 @@ async def test_unfinished_challenge_revisions_transfer_to_a_fresh_challenge(
     assert sealed["terminal_result"]["analysis_state"] == "complete"
     report = render_committed_review(sealed)
     assert "\nConfidence: 1/5. Critical problems: 1 finding to resolve (1 high). Scorer: system1 v1.\n" in report
+    assert "Risk:" not in report
+    rendered_rated = render_committed_review({
+        **sealed,
+        "risk": rated_risk("high", total_files=2, added_lines=10, removed_lines=3, scorer_id="system1", model="m"),
+    })
+    assert (
+        "\nRisk: high. High risk: complex or wide-blast-radius change to core workflows "
+        "(2 files, +10/-3 lines). Scorer: system1 v1.\n"
+    ) in rendered_rated
     assert sealed["findings"][0]["payload"]["severity"] == "high" and "**Severity:** high" in report
     # The superseded work ran out of time; a review that finished elsewhere tells the user to raise nothing.
     assert "review profile" not in report

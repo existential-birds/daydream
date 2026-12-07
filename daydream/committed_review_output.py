@@ -45,6 +45,19 @@ def confidence_sentence(confidence: Mapping[str, Any], *, detail: bool = True) -
             f"Scorer: {scorer['id']} v{scorer['version']}.")
 
 
+def risk_sentence(risk: Mapping[str, Any], *, detail: bool = True) -> str:
+    """Format a sealed risk object as one sentence; empty when risk was not requested."""
+    if risk['unrated'] == 'not_requested':
+        return ''
+    if risk['level'] is None:
+        return f"Risk: unrated ({risk['unrated']})."
+    if not detail:
+        return f"Risk: {risk['level']}."
+    scorer = risk['scorer']
+    return (f"Risk: {risk['level']}. {risk['rationale']} "
+            f"Scorer: {scorer['id']} v{scorer['version']}.")
+
+
 def render_change_summary_section(change_summary: Mapping[str, Any]) -> str:
     """Render a populated change summary as a standalone escaped-HTML section; empty when unavailable."""
     if change_summary["unavailable"] is not None:
@@ -76,6 +89,7 @@ def render_committed_review(payload: Mapping[str, Any]) -> str:
         '# Review', '', '## Review outcome', '',
         f"Analysis: {_code(terminal['analysis_state'])}.",
         confidence_sentence(payload['confidence']),
+        *([risk_line] if (risk_line := risk_sentence(payload['risk'])) else []),
         f"Run: {_code(payload['run_id'])}; planned work: {_code(payload['planned_work_id'])}.",
         f"Captured head: {_code(revision['head_sha'])}; merge base: {_code(revision['merge_base_sha'])}.",
         f"Captured diff: {_code(revision['diff_key'])}.",
