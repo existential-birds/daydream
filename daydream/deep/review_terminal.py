@@ -57,7 +57,9 @@ def load_canonical_items(repo: Path, path: Path) -> list[dict[str, Any]]:
 def refresh_review_report(ctx: FlowContext, *, no_diff: bool = False) -> dict[str, Any]:
     """Refresh presentation after authorized work without refreezing or republishing review authority."""
     from daydream.artifact_visibility import review_output_path_for
+    from daydream.committed_review_output import render_change_summary_section
     from daydream.deep.render import (
+        insert_change_summary_section,
         insert_diagrams_section,
         insert_review_context,
         render_report,
@@ -87,6 +89,8 @@ def refresh_review_report(ctx: FlowContext, *, no_diff: bool = False) -> dict[st
     blocks = (state.diagrams or {}).get('blocks')
     if blocks:
         existing = insert_diagrams_section(existing, blocks)
+    if (change_summary := ctx.data.get('terminal_review_change_summary')) is not None:
+        existing = insert_change_summary_section(existing, render_change_summary_section(change_summary))
     warning = render_review_warnings(review_warnings(result))
     if warning:
         existing = warning + '\n\n' + existing
@@ -145,7 +149,7 @@ async def plan_committed_review(
 ) -> None:
     """Plan the run's only reviewer on the flow's own workspace, session and backends, before any model work."""
     from daydream import committed_review
-    from daydream.run_config import resolved_backend_name
+    from daydream.run_config import change_summary_enabled, resolved_backend_name
 
     settings = committed_review.review_settings(ctx.config)
     description = _author_description(ctx)
@@ -167,6 +171,7 @@ async def plan_committed_review(
         historical_context=None if description is None else {"context": description},
         import_graph=state.import_graph,
         import_graph_complete=state.import_graph_complete,
+        change_summary=change_summary_enabled(ctx.config),
     )
     ctx.data["committed_review"] = program
     ctx.data["review_coverage"] = program.review.coverage
@@ -257,6 +262,7 @@ def finalize_review(ctx: FlowContext, pipeline_state: str, *, stop: StopRecord |
     ctx.data["terminal_review_result"] = result
     ctx.data['terminal_review_items'] = items
     ctx.data['terminal_review_confidence'] = sealed['confidence']
+    ctx.data['terminal_review_change_summary'] = sealed['change_summary']
     # Embedded evaluation consumes the same validated result as publication,
     # before optional rendering, without inventing a live GitHub PR target.
     if handed_over:

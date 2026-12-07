@@ -259,7 +259,7 @@ Investigation work takes the profile's `strategies."discovery.generic_fallback"`
 
 The run's artifact session stages the report then atomically writes the
 [versioned](#captured-local-source) `committed-review.json`: claims/challenge evidence, work records, typed coverage,
-[review confidence](#review-confidence), run/source and complete planned-work identity. Prior/competing bytes survive publication failure.
+[review confidence](#review-confidence), [change summary](#change-summary), run/source and complete planned-work identity. Prior/competing bytes survive publication failure.
 `CommittedReviewResult.to_dict()` copies the sealed payload; `output_installed`
 and `capture_state` report installation and trajectory independently. Admission,
 native settlement/cleanup, completeness, output, capture and delivery are separate.
@@ -311,7 +311,7 @@ leaves the adapter's native default, as Pi's does. `daydream.run_config` names t
 
 ### Review confidence
 
-Every sealed `committed-review.json` (versions 22–25) carries a top-level strict `confidence`
+Every sealed `committed-review.json` (versions 26–29) carries a top-level strict `confidence`
 object (`score`, `rationale`, `scorer`, `unscored`) rating merge readiness on an integer 0–5
 scale:
 
@@ -349,7 +349,8 @@ as untrusted data) to choose an integer from `0` to `4`. Scorers share
    deadline), default on non-hosted reviews and fallback when System 1 yields nothing usable
    (including refusal or prompt-injection detection).
 3. **Hosted reviews** (`HostedReviewPolicy`) score only with System 1 because hosted Pi admits
-   only the exact hosted tool grant; without `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` and
+   only its two exact [hosted operator policy](#hosted-operator-policy) grants (both requiring
+   native host-tool submission); without `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` and
    `OPENROUTER_API_KEY` they seal `scorer_unavailable`, and an unusable System 1 answer seals
    `scorer_failed`.
 
@@ -362,6 +363,53 @@ sealing, and `validate_committed_result` enforces three invariants after schema 
 result must carry `unscored == "incomplete_coverage"`, and a complete result must not; and
 (3) `score == 5` requires `findings == []`. The score appears on the console outcome line and in
 the report's "Review outcome" section.
+
+### Change summary
+
+Every sealed `committed-review.json` (versions 26–29) carries a top-level strict `change_summary`
+object (`overview`, `key_changes`, `files`, `total_files`, `more_files`, `generator`,
+`unavailable`). Generation is opt-in everywhere: `CommittedReviewRequest.change_summary` defaults
+to `False`, and CLI runs resolve `--summary` / `--no-summary` over `[tool.daydream] change_summary`
+in `pyproject.toml` or `.daydream.toml` (default off; `--summary` cannot be combined with
+`--diagram-only`). When populated, `generator` records `{"id": "model", "version": 1, "model": <discovery backend model or null>}`.
+
+When requested on a non-empty diff, the host runs summary generation after confidence scoring. It
+computes per-file changed-line counts and binary flags from the frozen captured diff
+(`diff_file_stats`, preserving pure deletions and binary or mode-only files), ranks all changed
+files by descending `added_lines + removed_lines` (then path), selects the top 25
+(`CHANGE_SUMMARY_MAX_FILES = 25`), and records `total_files` and `more_files`. One fresh read-only
+invocation on the `discovery` (`[phases.review]`) backend keeps native read-only tools plus
+terminal `structured_output` (without host lookup or admission tools: `HostToolBinding` with no
+`host_tools`, carved ledger `limit=4`, 120 s wall cap, `DaydreamPhase.REVIEW`,
+`stage="committed-summary"`, and receipt validation via `CHANGE_SUMMARY_RECEIPT_SCHEMA`). Under
+`HostedReviewPolicy`, hosted Pi uses its narrower submission grant under the
+[hosted operator policy](#hosted-operator-policy). The prompt supplies a dispatch-token-framed
+bounded diff packet (24 KiB water-filled excerpts across the top 25 files, never PR
+title/body/context), and the model writes only `overview` (1–600 chars), `key_changes` (1–8
+bullets, 1–240 chars), and one `description` (1–200 chars) per selected file. Its instructions ask
+for a neutral description of what the change does: defects and risks belong to the challenged
+findings, and the host cannot check a summary sentence for them.
+
+The host strips, redacts (`redact_structured_text`), and validates every model-written string as
+single-line plain text (rejecting Unicode control/bidi characters via `has_unicode_controls`,
+HTML/XML tags, comments or directives, backtick/tilde code fences, and Markdown links/images or
+link reference definitions), merges descriptions onto host-computed stats, and rejects mismatched
+paths or bounds as correctable `HostToolRejected` errors. Failures (including hosted policy
+refusals), stops, or a spent schedule ledger log a warning, never fail the review or append to
+`execution`, and seal `unavailable: "generation_failed"`. A cancellation that lands during the
+summary call (after the review itself finished) also seals `"generation_failed"`. Unavailable
+reasons take precedence in order: `"not_requested"`, then `"incomplete_review"` (cancelled runs
+and `source_integrity` failures), then `"no_changes"` (empty diffs), then `"generation_failed"`.
+A non-cancelled review whose source integrity is intact and whose ledger still has budget gets its
+requested summary even when coverage is incomplete.
+
+`validate_committed_result` enforces the XOR between populated fields and `unavailable`, reason
+rules for cancellation/source integrity and empty diffs, diff-path subset membership and uniqueness,
+file counts (`total_files`, `len(files)`, `more_files`), binary flags, descending-churn ordering
+of the sealed rows, and plain-text bounds; it does not re-derive per-file line counts from the
+diff or confirm that the sealed rows are the top-ranked 25. When populated, local reports render a
+`## Change summary` section as a single escaped HTML block (`<p>`, `<ul>`, `<table>`, optional
+overflow `<p><em>...</em></p>`) so neither model prose nor file paths are parsed as Markdown.
 
 ### Assignment policy and work
 
@@ -587,7 +635,8 @@ investigation unfinished. `evidence_incomplete` marks only unfinished work with 
 behind it. The terminal result's `cause` is the first of those stops and run-wide failures in
 execution order, `null` when the pipeline completed or no stop is behind its failure; its
 code is always one of `reason_codes`, which remains the sorted projection. Result versions
-22 to 25 carry stops and [review confidence](#review-confidence); earlier versions are refused, not converted.
+26 to 29 carry stops, [review confidence](#review-confidence) and
+[change summary](#change-summary); earlier versions are refused, not converted.
 
 The reviewer's assignments come from one canonical change: the full diff and its hunk
 index are captured once with their identities, revalidated before every admission,
@@ -656,7 +705,7 @@ audit-workspace population policy. Fixing-flow migration is outside this contrac
 fixing reviews the checkout as is, including its tracked working-tree edits. When such
 edits exist the run says so before it reviews, and its coverage and committed result
 mark `analyzed_revision` with `tracked_worktree_edits: true`, with terminal/coverage
-version 3 and committed result schema 25; a clean checkout keeps version 1, schema 22
+version 3 and committed result schema 29; a clean checkout keeps version 1, schema 26
 and no marker. Before taking the diff the host freezes the tracked working tree and
 index as a dangling `git stash create` commit, leaving files, refs and the stash list
 untouched, then diffs the pinned merge base against that snapshot: one block per path
@@ -765,13 +814,14 @@ recorded gitlink commit. Nested dirty files are not captured. This materializati
 is not an OS sandbox. Native configuration/trust/authentication
 still resolve in the original project, while native cwd/read/search use the capture.
 
-Local program results use schema 24 and terminal/coverage version 2; committed
-results 22, immutable results 23 and their committed terminal version 1, and results 25
+Local program results use schema 28 and terminal/coverage version 2; committed
+results 26, immutable results 27 and their committed terminal version 1, and results 29
 with terminal version 3 for a fixing run over tracked uncommitted edits, stay distinct.
-Only schema 25 carries `tracked_worktree_edits`, and it always does.
+Only schema 29 carries `tracked_worktree_edits`, and it always does.
 Results 1–3 predate bounded navigation and sharded per-target coverage, 4–6 predate
 work records, 7–9 predate claim severity, 10–13 predate stop records, 14–17 carry
-execution start counts and 18–21 predate [review confidence](#review-confidence); they are
+execution start counts, 18–21 predate [review confidence](#review-confidence) and 22–25
+predate [change summary](#change-summary); they are
 rejected with a restart instruction rather than converted.
 Mismatched versions/identities and local-to-PR relabeling are explicitly rejected.
 Every review starts fresh: nothing restores a stopped
@@ -800,7 +850,7 @@ environment cannot supply hosted authority.
 | Backend | Native Pi |
 | Provider / model | Operator-selected nonblank strings supported by the isolated native configuration |
 | Native baseline | Official Pi 1.6.0 / Node 24.18.1 |
-| Model tools | Stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission (policy `pi-read-only-v2`) |
+| Model tools | Two exact read-only grants (policy `pi-read-only-v2`): review work uses `HOSTED_PI_TOOLS` (stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission), and host-tool-less submissions such as opt-in [change summaries](#change-summary) use the strictly narrower `HOSTED_PI_SUBMISSION_TOOLS` (`HOSTED_PI_TOOLS` without `review_source` or `review_admit`). Hosted Pi enforces an exact match for each mode. |
 | Source preparation | Explicit `trusted_prepared_source=True` operator attestation |
 
 Prepare `agent_dir` separately from target and ambient user configuration. Only

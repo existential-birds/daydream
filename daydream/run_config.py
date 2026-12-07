@@ -90,6 +90,8 @@ class RunConfig:
     review_profile: ResolvedProfile | None = None
     # None preserves file precedence, including a repository's explicit diagram mode=off.
     diagram: str | None = None
+    # None preserves file precedence ([tool.daydream] change_summary); default off.
+    change_summary: bool | None = None
     test_command: str | None = None
 
 
@@ -101,6 +103,13 @@ def _file_config_or_empty(config: RunConfig) -> DaydreamFileConfig:
 def retained_runs(config: RunConfig) -> int:
     """Finished runs one workspace keeps in private runtime storage: file config, then the default."""
     return _file_config_or_empty(config).retained_runs or DEFAULT_RETAINED_RUNS
+
+
+def change_summary_enabled(config: RunConfig) -> bool:
+    """Resolve CLI > config file > False for opt-in change summary generation."""
+    if config.change_summary is not None:
+        return config.change_summary
+    return bool(_file_config_or_empty(config).change_summary)
 
 
 def _configured_phase_value(config: RunConfig, phase: str, setting: str) -> str | None:

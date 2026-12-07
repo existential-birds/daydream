@@ -987,15 +987,16 @@ class PiBackend:
 
         budget_deadline = deadline if deadline is not None else host_tools.deadline if host_tools is not None else None
         if self._hosted_read_only:
-            from daydream.hosted_review import HOSTED_PI_TOOLS
+            from daydream.hosted_review import HOSTED_PI_SUBMISSION_TOOLS, HOSTED_PI_TOOLS
 
             if (not read_only or persist_session or host_tools is None
                     or output_schema is None or not validate_structured_output or continuation is not None
                     or self._review_context is None):
                 raise _unsupported_hosted_policy(
                     "Hosted Pi requires a fresh, nonpersistent read-only invocation with bound native host submission")
-            host_tools.restrict(allowed_tools=HOSTED_PI_TOOLS)
-            if host_tools.allowed_tools != HOSTED_PI_TOOLS:
+            expected_tools = HOSTED_PI_TOOLS if host_tools.host_tools else HOSTED_PI_SUBMISSION_TOOLS
+            host_tools.restrict(allowed_tools=expected_tools)
+            if host_tools.allowed_tools != expected_tools:
                 raise _unsupported_hosted_policy("Hosted Pi requires the exact operator read/search/submission grant")
 
         args: list[str] = ["pi", "--mode", "json"]

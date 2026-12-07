@@ -16,6 +16,8 @@ from daydream.backends import BackendExecutionInput
 from daydream.review_profile import ResolvedProfile
 
 HOSTED_PI_TOOLS = frozenset({"read", "find", "ls", "grep", "review_source", "review_admit", "structured_output"})
+# Narrower grant for read-only structured submissions without review lookup/admission tools (e.g. change summary).
+HOSTED_PI_SUBMISSION_TOOLS = HOSTED_PI_TOOLS - {"review_source", "review_admit"}
 
 
 class UnsupportedHostedPolicy(ValueError):

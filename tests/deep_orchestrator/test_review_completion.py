@@ -190,9 +190,14 @@ async def test_snapshot_boundaries(
                 'payload': {**claim['payload'], 'claim': 'api.py line 2 changes the grounded behavior.'}}]}
 
         review.patch.setattr(review.backend, '_scripted_review', synthesize)
-        assert await review.run() == 0
+        assert await review.run(change_summary=True) == 0
         assert collapse_panel_text(capsys).count('Review complete: 3 confirmed findings. Confidence: 3/5.') == 1
-        assert 'Confidence: 3/5. Implementation issues: ' in (review.repo / '.review-output.md').read_text()
+        published_report = (review.repo / '.review-output.md').read_text()
+        assert 'Confidence: 3/5. Implementation issues: ' in published_report
+        assert '## Change summary' in published_report
+        assert '<tr><td><code>api.py</code></td><td>+1 / -1</td><td>Updated api.py | check &lt; 1.</td></tr>' in (
+            published_report
+        )
         data = review.load()
         result = data['terminal_result']
         assert result['analysis_state'] == 'complete'
@@ -285,14 +290,16 @@ async def test_snapshot_boundaries(
     git(review.repo, 'checkout', 'main')
     review.pr = _pin_findings_pr(review.patch, review.repo)
     (review.repo / 'api.py').write_text('DIRTY = True\n')
-    assert await review.run() == 0
+    assert await review.run(change_summary=True) == 0
     result = review.load()['terminal_result']
     assert result['analysis_state'] == 'complete'
     assert review.backend.calls == []
     assert (review.repo / 'api.py').read_text() == 'DIRTY = True\n'
     assert 'DIRTY = True' not in (review.repo / '.daydream/diff.patch').read_text()
     report = (review.repo / '.review-output.md').read_text()
-    assert all(marker not in report for marker in ('PRIOR_FINDING', 'PRIOR_HELD', 'PRIOR_DIAGRAM'))
+    assert all(marker not in report for marker in ('PRIOR_FINDING', 'PRIOR_HELD', 'PRIOR_DIAGRAM', '## Change summary'))
+    assert json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())['change_summary'][
+        'unavailable'] == 'no_changes'
     assert 'No confirmed findings.' in report and result['run_id'] in report
     assert (review.repo / '.daydream/deep/review-output.md').read_text() == report
 

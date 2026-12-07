@@ -45,6 +45,29 @@ def confidence_sentence(confidence: Mapping[str, Any], *, detail: bool = True) -
             f"Scorer: {scorer['id']} v{scorer['version']}.")
 
 
+def render_change_summary_section(change_summary: Mapping[str, Any]) -> str:
+    """Render a populated change summary as a standalone escaped-HTML section; empty when unavailable."""
+    if change_summary["unavailable"] is not None:
+        return ""
+    lines = [
+        "## Change summary",
+        "",
+        f"<p>{html.escape(change_summary['overview'])}</p>",
+        "<ul>",
+        *(f"<li>{html.escape(bullet)}</li>" for bullet in change_summary["key_changes"]),
+        "</ul>",
+        "<table>",
+        "<tr><th>File</th><th>Changes</th><th>Description</th></tr>",
+    ]
+    for row in change_summary["files"]:
+        changes = "binary" if row["binary"] else f"+{row['added_lines']} / -{row['removed_lines']}"
+        lines.append(f"<tr><td>{_code(row['path'])}</td><td>{changes}</td><td>{html.escape(row['description'])}</td></tr>")
+    lines.append("</table>")
+    if more := change_summary["more_files"]:
+        lines.append(f"<p><em>And {more} more file{'' if more == 1 else 's'} changed.</em></p>")
+    return "\n".join(lines)
+
+
 def render_committed_review(payload: Mapping[str, Any]) -> str:
     """Present retained claims without treating an empty list as completed work."""
     terminal = payload['terminal_result']
@@ -67,6 +90,8 @@ def render_committed_review(payload: Mapping[str, Any]) -> str:
         lines.append('Unfinished work: ' + ', '.join(_code(reason) for reason in terminal['reason_codes']) + '.')
     if sentence := allowance_sentence(terminal['reason_codes']):
         lines.append(sentence)
+    if summary_section := render_change_summary_section(payload['change_summary']):
+        lines.extend(['', summary_section])
     lines.extend(['', '## Findings', ''])
     if not payload['findings']:
         lines.append('No confirmed findings.')

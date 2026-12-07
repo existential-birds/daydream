@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from daydream.agent import console
 from daydream.deep.state import DeepState
 from daydream.flows.engine import FlowContext
-from daydream.hunk_index import _unquote_git_path
+from daydream.hunk_index import _HUNK_HEADER, _unquote_git_path
 from daydream.prompt_budget import INLINE_DIFF_BUDGET_BYTES
 from daydream.ui import print_warning
 
@@ -56,6 +57,47 @@ def iter_diff_blocks(diff: str) -> Iterator[tuple[str, str]]:
         path = _diff_block_path(block)
         if path is not None:
             yield path, block
+
+
+def assignment_file_sets(assignments: Sequence[Mapping[str, Any]]) -> tuple[set[str], set[str]]:
+    """Return ``(changed_files, binary_files)`` derived from planned assignments."""
+    changed_files = {part["file"] for part in assignments}
+    binary_files = {part["file"] for part in assignments if part.get("binary")}
+    return changed_files, binary_files
+
+
+def diff_file_churn_key(row: Mapping[str, Any]) -> tuple[int, str]:
+    """Order diff-stat rows by descending changed lines, breaking ties lexicographically by path."""
+    return (-(row["added_lines"] + row["removed_lines"]), row["path"])
+
+
+def diff_file_stats(diff: str, assignments: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Compute per-file line counts and binary flags from the full captured diff, ordered by churn.
+
+    Uses ``iter_diff_blocks`` rather than ``parse_hunks`` so pure deletions and binary or mode-only
+    changes are preserved and reconciled against ``assignments``.
+    """
+    changed_files, binary_files = assignment_file_sets(assignments)
+    counts: dict[str, list[int]] = {path: [0, 0] for path in changed_files}
+    for path, block in iter_diff_blocks(diff):
+        if path not in counts or path in binary_files:
+            continue
+        in_hunk = False
+        for line in block.split("\n"):
+            if _HUNK_HEADER.match(line):
+                in_hunk = True
+            elif not in_hunk:
+                continue
+            elif line.startswith("+"):
+                counts[path][0] += 1
+            elif line.startswith("-"):
+                counts[path][1] += 1
+    rows: list[dict[str, Any]] = [
+        {"path": path, "added_lines": added, "removed_lines": removed, "binary": path in binary_files}
+        for path, (added, removed) in counts.items()
+    ]
+    rows.sort(key=diff_file_churn_key)
+    return rows
 
 
 @dataclass

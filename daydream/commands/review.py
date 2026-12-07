@@ -169,6 +169,24 @@ def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
         if full_help else argparse.SUPPRESS,
     )
 
+    # Change summary (opt-in)
+    summary_group = parser.add_mutually_exclusive_group()
+    summary_group.add_argument(
+        "--summary",
+        action="store_true",
+        default=None,
+        dest="change_summary",
+        help="Generate a bounded change summary in the sealed review and report (opt-in; "
+             "also settable via [tool.daydream] change_summary).",
+    )
+    summary_group.add_argument(
+        "--no-summary",
+        action="store_false",
+        dest="change_summary",
+        help="Disable change summary generation, overriding a config-file default."
+        if full_help else argparse.SUPPRESS,
+    )
+
     # Cleanup
     cleanup_group = parser.add_mutually_exclusive_group()
     cleanup_group.add_argument(
@@ -221,6 +239,8 @@ def _parse_args(argv: list[str] | None = None) -> RunConfig:
     # Diagram modifies review, while diagram-only replaces it; the two modes are incompatible.
     if args.diagram is not None and args.diagram_only is not None:
         parser.error("--diagram cannot be combined with --diagram-only")
+    if args.change_summary and args.diagram_only is not None:
+        parser.error("--summary cannot be combined with --diagram-only")
 
     # Every message below names flags the parser accepts: unattended fixing must also confirm its gate.
     fix = "--fix" if args.assume == "yes" or not args.non_interactive else "--fix --yes"
