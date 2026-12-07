@@ -14,15 +14,15 @@ from dataclasses import dataclass, field
 OPERATOR_INSTRUCTIONS_MAX_CHARS = 4_000
 OPERATOR_GUIDANCE_LINE = "Operator guidance (JSON string): "
 _REFUSED_CHARS = re.compile(
-    "["
-    "\x00-\x08\x0b-\x1f"  # C0 controls except tab and line feed
-    "\x7f-\x9f"  # DEL and C1 controls
-    "\u2028\u2029"  # line and paragraph separators
-    "\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"  # Bidi_Control
-    "\ud800-\udfff"  # lone surrogates
-    "\ufeff"  # byte-order mark
-    "\U000e0000-\U000e007f"  # tag characters
-    "]"
+    r"(?![\t\n])["  # tab and line feed are the allowed C0 controls
+    r"\x00-\x1f"  # C0 controls
+    r"\x7f-\x9f"  # DEL and C1 controls
+    r"\u2028\u2029"  # line and paragraph separators
+    r"\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"  # Bidi_Control
+    r"\ud800-\udfff"  # lone surrogates
+    r"\ufeff"  # byte-order mark
+    r"\U000e0000-\U000e007f"  # tag characters
+    r"]"
 )
 
 
