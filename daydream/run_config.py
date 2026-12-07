@@ -2,7 +2,7 @@
 
 import os
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -191,3 +191,14 @@ def resolve_system1_client(
     if not config.enabled or not config.api_key:
         return None
     return system1.System1Client(config)
+
+
+def resolve_system1_confidence_client(env: Mapping[str, str] | None = None) -> Any | None:
+    """Lazily build a standalone ``System1Client`` for review confidence scoring, else ``None``."""
+    source = os.environ if env is None else env
+    if not system1_flag_enabled(source, "DAYDREAM_SYSTEM1_SCORE_CONFIDENCE"):
+        return None
+    from daydream import system1
+
+    config = system1.System1Config.from_environment(source)
+    return system1.System1Client(replace(config, enabled=True)) if config.api_key else None

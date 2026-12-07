@@ -34,6 +34,17 @@ def allowance_sentence(reason_codes: list[str], code: Callable[[object], str] = 
                "default profile only." if wall else "."))
 
 
+def confidence_sentence(confidence: Mapping[str, Any], *, detail: bool = True) -> str:
+    """Format a sealed confidence object as one sentence, with or without rationale and scorer."""
+    if confidence['score'] is None:
+        return f"Confidence: unscored ({confidence['unscored']})."
+    if not detail:
+        return f"Confidence: {confidence['score']}/5."
+    scorer = confidence['scorer']
+    return (f"Confidence: {confidence['score']}/5. {confidence['rationale']} "
+            f"Scorer: {scorer['id']} v{scorer['version']}.")
+
+
 def render_committed_review(payload: Mapping[str, Any]) -> str:
     """Present retained claims without treating an empty list as completed work."""
     terminal = payload['terminal_result']
@@ -41,6 +52,7 @@ def render_committed_review(payload: Mapping[str, Any]) -> str:
     lines = [
         '# Review', '', '## Review outcome', '',
         f"Analysis: {_code(terminal['analysis_state'])}.",
+        confidence_sentence(payload['confidence']),
         f"Run: {_code(payload['run_id'])}; planned work: {_code(payload['planned_work_id'])}.",
         f"Captured head: {_code(revision['head_sha'])}; merge base: {_code(revision['merge_base_sha'])}.",
         f"Captured diff: {_code(revision['diff_key'])}.",

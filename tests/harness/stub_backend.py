@@ -185,6 +185,11 @@ class StubBackend:
             return
         pl = prompt.lower()
 
+        if "review confidence findings packet" in pl:
+            yield TextEvent(text="")
+            yield ResultEvent(structured_output={"score": 3}, continuation=None)
+            return
+
         # Return the queued diagram spec and optional repair continuation.
         dispatch = self._diagram_dispatch(pl)
         if dispatch is not None:

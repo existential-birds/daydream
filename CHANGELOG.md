@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (0.y.z):** the sealed `committed-review.json` result now uses schema versions 22–25
+  (committed 22, immutable 23, local 24, worktree 25; up from 18–21) and carries a required
+  top-level `confidence` object with a 0–5 merge-readiness score, host-composed rationale,
+  scorer identity/version (`system1` via standalone `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE`, or the
+  reviewer model on non-hosted reviews), or typed `unscored` reason (`incomplete_coverage`,
+  `nothing_reviewed`, `scorer_unavailable`, `scorer_failed`). Earlier versions 18–21 are refused;
+  consumers pinned to 18–21 must update ([#2043](https://github.com/existential-birds/daydream/issues/2043)).
+
 ## [0.43.0] - 2026-12-06
 
 ### Added

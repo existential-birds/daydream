@@ -191,7 +191,8 @@ async def test_snapshot_boundaries(
 
         review.patch.setattr(review.backend, '_scripted_review', synthesize)
         assert await review.run() == 0
-        assert collapse_panel_text(capsys).count('Review complete: 3 confirmed findings.') == 1
+        assert collapse_panel_text(capsys).count('Review complete: 3 confirmed findings. Confidence: 3/5.') == 1
+        assert 'Confidence: 3/5. Implementation issues: ' in (review.repo / '.review-output.md').read_text()
         data = review.load()
         result = data['terminal_result']
         assert result['analysis_state'] == 'complete'
@@ -248,7 +249,7 @@ async def test_snapshot_boundaries(
         assert collapse_panel_text(capsys).count(
             'Review incomplete: 1 confirmed finding. Not finished: challenge: host_tool_budget_exhaustion; '
             'committed:00000: host_tool_budget_exhaustion. '
-            + allowance.format('', '')) == 1
+            + allowance.format('', '') + ' Confidence: unscored (incomplete_coverage).') == 1
         assert (review.repo / '.review-output.md').read_text().count(allowance.format('<code>', '</code>')) == 1
         exported = json.loads(partial.read_text())
         assert exported['terminal_result']['analysis_state'] == 'incomplete'

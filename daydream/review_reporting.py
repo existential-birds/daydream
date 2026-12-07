@@ -4,9 +4,10 @@ from __future__ import annotations
 import html
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
-from daydream.committed_review_output import allowance_sentence
+from daydream.committed_review_output import allowance_sentence, confidence_sentence
 from daydream.output_schema import strict_object
 from daydream.redaction import redact_structured_text
 from daydream.review_rationale import SOURCE_RATIONALE_SCHEMA
@@ -120,11 +121,19 @@ def _findings_line(terminal_result: dict[str, Any] | None, findings_count: int) 
     return 'No confirmed findings.' if not findings_count else f'Confirmed findings: {findings_count}.'
 
 
+def _outcome_summary(
+    terminal_result: dict[str, Any] | None, findings_count: int, confidence: Mapping[str, Any] | None,
+) -> str:
+    line = _findings_line(terminal_result, findings_count)
+    return f'{line} {confidence_sentence(confidence)}' if confidence is not None else line
+
+
 def _render_review_context(
     context: dict[str, Any], terminal_result: dict[str, Any] | None = None, *, findings_count: int = 0,
+    confidence: Mapping[str, Any] | None = None,
 ) -> str:
     """Render host evidence and attributed assertions; missing facts remain unavailable."""
-    lines = ['## Review outcome', _findings_line(terminal_result, findings_count)]
+    lines = ['## Review outcome', _outcome_summary(terminal_result, findings_count, confidence)]
     if terminal_result is None:
         lines.append('Terminal completion is not yet available.')
     else:
@@ -255,13 +264,16 @@ def _escaped_excerpt(text: str, budget: int) -> str:
 
 def render_review_context(
     context: dict[str, Any], terminal_result: dict[str, Any] | None = None, *, findings_count: int = 0,
+    confidence: Mapping[str, Any] | None = None,
 ) -> str:
     """Keep the entire host summary within a shared publication budget.
 
     Rich source detail remains in the JSON artifact. Oversized presentations use
     balanced shells and escaped excerpts, prioritizing snapshot and check identity.
     """
-    rendered = _render_review_context(context, terminal_result, findings_count=findings_count)
+    rendered = _render_review_context(
+        context, terminal_result, findings_count=findings_count, confidence=confidence,
+    )
     if len(rendered) <= MAX_REVIEW_CONTEXT_CHARS:
         return rendered
     header = rendered.split('<details>', 1)[0].rstrip()
@@ -271,7 +283,7 @@ def render_review_context(
         header = '\n\n'.join(rendered.split('\n\n')[:7])
     if len(header) > 8_000:
         header = ('## Review outcome\n\n'
-                  + _findings_line(terminal_result, findings_count)
+                  + _outcome_summary(terminal_result, findings_count, confidence)
                   + '\n\n<pre>' + _escaped_excerpt(json.dumps(terminal_result, ensure_ascii=False), 7_500)
                   + '</pre>')
     verification = context.get('verification')
