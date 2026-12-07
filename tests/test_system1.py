@@ -14,7 +14,7 @@ import anyio
 import httpx
 import pytest
 
-from daydream import agent, committed_review, first_message_context
+from daydream import agent, clock, committed_review, first_message_context
 from daydream.backends import BackendExecutionInput
 from daydream.committed_review import CommittedReviewRequest, bind_optional_fast_backends, run_committed_review
 from daydream.committed_review_model import (
@@ -938,8 +938,11 @@ def test_shadow_calibration_runs_store_metrics_and_cli(
     )
     chunk_ds = ShadowDataset(("chunk",), chunk_targets, (), ())
 
-    async def paced_handler(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(0.025)
+    now = [0.0]
+
+    def paced_handler(request: httpx.Request) -> httpx.Response:
+        # Each answer takes 25 s on the shared clock; nothing sleeps, so the proof cannot race the scheduler.
+        now[0] += 25.0
         path = json.loads(request.content.decode("utf-8"))["state"]["path"]
         is_pos = path == "f5.py"
         return _s1_response(_target_ans(
@@ -949,12 +952,14 @@ def test_shadow_calibration_runs_store_metrics_and_cli(
             risk=3.5 if is_pos else 0.1,
         ))
 
-    # max_concurrency=1 -> chunk_size=2; each chunk takes ~0.05s < 0.09s, while all 6 unchunked (~0.15s) would time out.
-    chunk_report = anyio.run(
-        run_shadow_calibration,
-        chunk_ds,
-        _s1_client(paced_handler, max_concurrency=1, batch_timeout_s=0.09, timeout_s=0.5),
-    )
+    # max_concurrency=1 -> chunk_size=2; each chunk takes 50 s of its 90 s, while all 6 unchunked (150 s) time out.
+    with monkeypatch.context() as patched:
+        patched.setattr(clock, "monotonic", lambda: now[0])
+        chunk_report = anyio.run(
+            run_shadow_calibration,
+            chunk_ds,
+            _s1_client(paced_handler, max_concurrency=1, batch_timeout_s=90.0, timeout_s=500.0),
+        )
     assert chunk_report.target_skip.evaluated_cases == 6 and chunk_report.target_skip.fallback_cases == 0
     assert chunk_report.target_skip.recommended_threshold == pytest.approx(0.99)
 
