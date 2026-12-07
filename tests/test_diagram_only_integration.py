@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,6 @@ from tests.harness.stub_backend import StubBackend, install_stub_backend, silenc
 from tests.harness.trajectory import read_trajectory
 
 SEQUENCE_HEADING = "<details><summary><h3>Sequence Diagram</h3></summary>"
-FLOWCHART_HEADING = "<details><summary><h3>Flowchart</h3></summary>"
 
 
 # --- Harness -----------------------------------------------------------------
@@ -75,17 +75,12 @@ def _post_findings_cli(artifact_path: Path, head_sha: str, *, pr: int = 7, repo:
     return _cli_main(["post-findings", str(artifact_path), "--pr", str(pr), "--head-sha", head_sha, "--repo", repo])
 
 
-def _diagram_target(tmp_path: Path, fake_gh: FakeGh) -> Path:
-    """Build the cross-module repo and serve an open PR for it."""
-    target = dr.build_cross_module_repo(tmp_path)
-    fake_gh.serve_open_pr(target)
-    return target
-
-
 @pytest.fixture
 def target(tmp_path: Path, fake_gh: FakeGh) -> Path:
     """A cross-module repo with an open PR served by the fake gh."""
-    return _diagram_target(tmp_path, fake_gh)
+    repo = dr.build_cross_module_repo(tmp_path)
+    fake_gh.serve_open_pr(repo)
+    return repo
 
 
 def _diagram_phase_end(target: Path) -> dict[str, Any]:
@@ -169,6 +164,8 @@ async def test_omitted_kind_posts_an_omission_notice_and_a_failed_kind_exits_one
     assert exit_code == 0, "an omission is a successful run, not a failure"
     exploration = target / ".daydream" / "exploration"
     assert "| `pkg_b/client.py` | modified | static |" in (exploration / "affected_files.md").read_text()
+    for path in exploration.iterdir():
+        os.utime(path, (1, 1))
     scanned = {path.name: path.stat().st_mtime_ns for path in exploration.iterdir()}
     assert "cache-key" in scanned
     assert _artifact(target)["results"]["sequence"]["status"] == "omitted"
@@ -363,13 +360,6 @@ async def test_pr_lookup_failure_in_diagram_only_mode_exits_one_with_diagnostic(
     assert _issue_comments(fake_gh) == []
 
 
-# --- Regression (a): prior deep artifacts survive ---------------------------
-
-
-# --- Regression (b): recorder + manifest label the run honestly -------------
-
-# --- Regressions (d) and (e) ------------------------------------------------
-
 async def test_diagram_only_on_the_base_branch_is_not_a_wrong_branch_error(
     tmp_path: Path, fake_gh: FakeGh, diagram_run: Callable[..., Any], target: Path,
 ) -> None:
@@ -381,6 +371,3 @@ async def test_diagram_only_on_the_base_branch_is_not_a_wrong_branch_error(
     # An empty base..HEAD diff on ``main`` exits 0 with a warning -- crucially
     # NOT the WrongBranchError the loop/shallow paths would raise.
     assert exit_code == 0
-
-
-# --- A review artifact may carry diagrams too --------------------------------

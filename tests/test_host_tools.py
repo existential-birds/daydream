@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -33,13 +32,28 @@ _SCHEMA = {"type": "object", "additionalProperties": False,
 _RESULT = {"verdict": "complete", "findings": []}
 
 
+@pytest.fixture(autouse=True)
+def _freeze_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    return FakeClock(monotonic_value=100.0).install(monkeypatch)
+
+
+def _binding(*, return_value: Any = None, **kwargs: Any) -> tuple[HostToolBinding, list[Any]]:
+    installed: list[Any] = []
+    def accept(value: dict[str, Any]) -> Any:
+        installed.append(value)
+        return value if return_value is None else return_value
+    if "budget" not in kwargs and "deadline" not in kwargs:
+        kwargs["deadline"] = 110.0
+    return HostToolBinding(accept=accept, **kwargs), installed
+
+
 @asynccontextmanager
 async def _endpoint(binding: HostToolBinding, schema: dict[str, Any] = _SCHEMA) -> AsyncIterator[httpx.AsyncClient]:
     binding.configure_schema(schema)
     async with binding.session() as server:
         async with httpx.AsyncClient(base_url=server.url, headers={
             "Authorization": server.packet()["authorization"],
-        }, timeout=3) as client:
+        }, timeout=30) as client:
             yield client
 
 
@@ -49,11 +63,7 @@ async def _http_terminal_schema_rejection_does_not_call_acceptance_case(fault: s
     Installed-Pi validation rejects earlier, so it cannot prove the callback owner
     independently rejects malformed input before any admitted-state mutation.
     """
-    installed: list[Any] = []
-    def accept(value: dict[str, Any]) -> dict[str, Any]:
-        installed.append(value)
-        return value
-    binding = HostToolBinding(deadline=time.monotonic() + 10, accept=accept)
+    binding, installed = _binding()
     arguments: Any = {"missing": {}, "extra": {**_RESULT, "other": True}, "number": 42,
                       "array": [], "null": None}[fault]
     async with _endpoint(binding) as client:
@@ -98,11 +108,7 @@ async def _http_schema_feedback_identifies_nested_fields_and_concrete_correction
     else:
         judgment["evidence_refs"][0]["source_range"] = ("private-token" if fault == "range-shape" else
                                                         {"start": 0, "end": 1})
-    installed: list[Any] = []
-    def accept(value: dict[str, Any]) -> dict[str, Any]:
-        installed.append(value)
-        return _RESULT
-    binding = HostToolBinding(deadline=time.monotonic() + 10, accept=accept)
+    binding, installed = _binding(return_value=_RESULT)
     async with _endpoint(binding, schema) as client:
         assert (await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": schema})).json()["ready"]
         response = (await client.post("/admit", json={"id": "invalid", "name": NATIVE_SUBMIT,
@@ -139,11 +145,7 @@ async def _http_admission_bounds_reject_before_acceptance_case(
     """
     monkeypatch.setattr(policy, "_MAX_ITEMS", 128)
     monkeypatch.setattr(policy, "_MAX_DEPTH", 16)
-    installed: list[Any] = []
-    def accept(value: dict[str, Any]) -> dict[str, Any]:
-        installed.append(value)
-        return value
-    binding = HostToolBinding(deadline=time.monotonic() + 10, accept=accept)
+    binding, installed = _binding()
     async with _endpoint(binding) as client:
         assert (await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": _SCHEMA})).json()["ready"]
         if fault == "json":
@@ -207,7 +209,7 @@ async def test_http_admission_bounds_reject_before_acceptance() -> None:
         with pytest.MonkeyPatch.context() as mp:
             await _http_admission_bounds_reject_before_acceptance_case(monkeypatch=mp, fault=fault)
     # Oversized request heads are refused before authentication, whether or not the separator fits the reader.
-    binding = HostToolBinding(deadline=time.monotonic() + 10, accept=lambda value: value)
+    binding = HostToolBinding(deadline=110.0, accept=lambda value: value)
     binding.configure_schema(_SCHEMA)
     async with binding.session() as server:
         endpoint = urlsplit(server.url)
@@ -216,7 +218,7 @@ async def test_http_admission_bounds_reject_before_acceptance() -> None:
             reader, writer = await asyncio.open_connection(endpoint.hostname, endpoint.port)
             writer.write(prefix + b"a" * (head_bytes - len(prefix) - 4) + b"\r\n\r\n")
             await writer.drain()
-            status = await asyncio.wait_for(reader.readline(), 3)
+            status = await asyncio.wait_for(reader.readline(), 30)
             writer.close()
             await writer.wait_closed()
             assert status.startswith(b"HTTP/1.1 431"), head_bytes
@@ -230,13 +232,7 @@ async def _http_readiness_requires_matching_terminal_definition_before_submissio
     call before the extension confirms its exact active definition. Previously a
     broken readiness contract invited payload correction and could reopen later.
     """
-    installed: list[Any] = []
-
-    def accept(value: dict[str, Any]) -> dict[str, Any]:
-        installed.append(value)
-        return value
-
-    binding = HostToolBinding(deadline=time.monotonic() + 10, accept=accept)
+    binding, installed = _binding()
     async with _endpoint(binding) as client:
         assert not (await client.get("/status")).json()["ready"]
         payload = (
@@ -272,15 +268,9 @@ async def test_binding_charges_one_ledger_that_only_a_refund_renews() -> None:
     observed, never charged; a refund restores calls but never time. Native event
     observers charge after starts, so admission must charge before a corrected call.
     """
-    installed: list[Any] = []
-
-    def accept(value: dict[str, Any]) -> dict[str, Any]:
-        installed.append(value)
-        return value
-
-    parent = BudgetLedger("committed", deadline=time.monotonic() + 10, limit=5)
+    parent = BudgetLedger("committed", deadline=110.0, limit=5)
     ledger = parent.carve("committed:discovery", limit=2)
-    binding = HostToolBinding(budget=ledger, accept=accept)
+    binding, installed = _binding(budget=ledger)
     binding.configure_schema(_SCHEMA)
     deadline = binding.deadline
     assert deadline == parent.deadline
@@ -303,7 +293,7 @@ async def test_binding_charges_one_ledger_that_only_a_refund_renews() -> None:
     assert binding.deadline == deadline
 
     # Arguments that cannot be canonical JSON are a correctable rejection, never an admitted start.
-    unencodable = HostToolBinding(deadline=time.monotonic() + 10, accept=accept)
+    unencodable, _ = _binding()
     unencodable.configure_schema(_SCHEMA)
     async with unencodable.session():
         with pytest.raises(HostToolRejected, match="Invalid structured_output arguments"):
@@ -317,14 +307,8 @@ async def test_http_operator_grants_are_frozen_and_retries_only_narrow_them() ->
     The host endpoint independently denies their starts and preserves narrowed
     authority across attempt-local readiness sessions.
     """
-    installed: list[Any] = []
-
-    def accept(value: dict[str, Any]) -> dict[str, Any]:
-        installed.append(value)
-        return value
-
     grants = {"read", NATIVE_SUBMIT}
-    binding = HostToolBinding(deadline=time.monotonic() + 10, accept=accept, allowed_tools=grants)
+    binding, installed = _binding(allowed_tools=grants)
     grants.add("write")
     async with _endpoint(binding) as client:
         assert (await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": _SCHEMA})).json()["ready"]
@@ -369,7 +353,7 @@ async def _last_available_native_call_cannot_invite_an_impossible_correction_cas
         installed.append(value)
         return value
 
-    binding = HostToolBinding(budget=BudgetLedger("review", deadline=time.monotonic() + 10, limit=1), accept=accept)
+    binding = HostToolBinding(budget=BudgetLedger("review", deadline=110.0, limit=1), accept=accept)
     arguments = {
         "schema": {"verdict": "complete", "findings": False},
         "items": {"verdict": "complete", "findings": list(range(130))},
@@ -427,13 +411,7 @@ async def _broken_native_correlation_is_terminal_without_acceptance_case(fault: 
     The ordinary correction journey only uses fresh, matching tool IDs; it does
     not catch reusing an ID or changing arguments after host authorization.
     """
-    installed: list[Any] = []
-
-    def accept(value: dict[str, Any]) -> dict[str, Any]:
-        installed.append(value)
-        return value
-
-    binding = HostToolBinding(deadline=time.monotonic() + 10, accept=accept)
+    binding, installed = _binding()
     async with _endpoint(binding) as client:
         assert (await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": _SCHEMA})).json()["ready"]
         packet = {"id": "terminal", "name": NATIVE_SUBMIT, "arguments": _RESULT, "terminal": True}
@@ -481,7 +459,7 @@ async def _callback_failure_guarantees_are_host_owned_and_preserve_causes_case(f
             installed.append(value)
         raise original
 
-    binding = HostToolBinding(deadline=time.monotonic() + 10, accept=accept)
+    binding = HostToolBinding(deadline=110.0, accept=accept)
     async with _endpoint(binding) as client:
         assert (await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": _SCHEMA})).json()["ready"]
         assert (
@@ -522,13 +500,7 @@ async def _acceptance_and_authority_closure_have_one_synchronous_order_case(
     host callback owner must enforce it independently of later native settlement.
     """
     fake = FakeClock(monotonic_value=100).install(monkeypatch)
-    installed: list[Any] = []
-
-    def accept(value: dict[str, Any]) -> dict[str, Any]:
-        installed.append(value)
-        return value
-
-    binding = HostToolBinding(deadline=110, accept=accept)
+    binding, installed = _binding()
     async with _endpoint(binding) as client:
         assert (await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": _SCHEMA})).json()["ready"]
         assert (await client.get("/status")).json()["remaining_ms"] == 10_000
@@ -580,7 +552,7 @@ async def test_oversized_canonical_result_cannot_be_truncated_into_native_succes
         calls.append(value)
         return {"result": "界" * 300}
 
-    binding = HostToolBinding(deadline=time.monotonic() + 10, accept=accept)
+    binding = HostToolBinding(deadline=110.0, accept=accept)
     binding.configure_schema(_SCHEMA)
     async with binding.session():
         binding.admit("terminal", NATIVE_SUBMIT, _RESULT, terminal=True)
@@ -600,13 +572,7 @@ async def _endpoint_cleanup_joins_incomplete_callback_frames_before_return_case(
     fault: str,
 ) -> None:
     """Join pending frames and keep retired EOF/dispatch/reply faults out of a live retry."""
-    installed: list[Any] = []
-
-    def accept(value: dict[str, Any]) -> dict[str, Any]:
-        installed.append(value)
-        return value
-
-    binding = HostToolBinding(deadline=time.monotonic() + 10, accept=accept)
+    binding, installed = _binding()
     binding.configure_schema(_SCHEMA)
     body = json.dumps({"id": "stale", "name": NATIVE_SUBMIT, "arguments": _RESULT, "terminal": True}).encode()
     reading_body = asyncio.Event()
@@ -617,11 +583,15 @@ async def _endpoint_cleanup_joins_incomplete_callback_frames_before_return_case(
             reading_body.set()
         return await read_body(reader, size)
 
+    monkeypatch.setattr(policy, "_CALLBACK_TIMEOUT_S", 60.0)
     monkeypatch.setattr(asyncio.StreamReader, "readexactly", observe_body)
     drain = asyncio.StreamWriter.drain
+    reply_failed = False
 
     async def fail_reply(writer: asyncio.StreamWriter) -> None:
+        nonlocal reply_failed
         if fault == "reply-error" and writer in server._writers and not binding.authority_open:
+            reply_failed = True
             raise ConnectionResetError("Peer disconnected before the retired frame's error reply")
         await drain(writer)
 
@@ -629,7 +599,7 @@ async def _endpoint_cleanup_joins_incomplete_callback_frames_before_return_case(
     try:
         async with binding.session() as server:
             async with httpx.AsyncClient(
-                base_url=server.url, headers={"Authorization": server.packet()["authorization"]}
+                base_url=server.url, headers={"Authorization": server.packet()["authorization"]}, timeout=30
             ) as client:
                 ready = await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": _SCHEMA})
                 assert ready.json()["ready"]
@@ -645,7 +615,7 @@ async def _endpoint_cleanup_joins_incomplete_callback_frames_before_return_case(
                 + body[:1]
             )
             await writer.drain()
-            await asyncio.wait_for(reading_body.wait(), 3)
+            await asyncio.wait_for(reading_body.wait(), 30)
             if fault != "pending":
                 binding.close_attempt()
                 with pytest.raises(ValueError, match="cannot start another native attempt"):
@@ -656,15 +626,16 @@ async def _endpoint_cleanup_joins_incomplete_callback_frames_before_return_case(
                     await writer.drain()
                 else:
                     writer.write_eof()
-                await asyncio.wait_for(asyncio.gather(reader.read(), *server._tasks, return_exceptions=True), 3)
+                await asyncio.wait_for(asyncio.gather(reader.read(), *server._tasks, return_exceptions=True), 30)
                 assert not binding.closed and binding.fatal_error is None
                 assert binding.calls == 0 and installed == []
-        assert await asyncio.wait_for(reader.read(), 3) == b""
+        assert await asyncio.wait_for(reader.read(), 30) == b""
     finally:
         monkeypatch.setattr(asyncio.StreamWriter, "drain", drain)
         if writer is not None:
             writer.close()
             await writer.wait_closed()
+    assert reply_failed is (fault == "reply-error")
     assert installed == [] and not binding.authority_open and binding.cleanup_complete and server.closed
     async with _endpoint(binding) as client:
         await server.close()
@@ -702,7 +673,7 @@ async def test_correctable_callback_keeps_its_code_and_accepts_only_the_correcti
                                    "Authorization: Bearer callback-secret-123", code="missing_judgment")
         installed.append(value)
         return value
-    binding = HostToolBinding(deadline=time.monotonic() + 10, accept=accept)
+    binding = HostToolBinding(deadline=110.0, accept=accept)
     async with _endpoint(binding) as client:
         assert (await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": _SCHEMA})).json()["ready"]
         for identifier in ["invalid", "corrected"]:
@@ -724,7 +695,7 @@ _LOOKUP_SCHEMA = {"type": "object", "additionalProperties": False,
 
 
 def _lookup_binding(callback: Any, *, mutating: bool = False, **kwargs: Any) -> HostToolBinding:
-    return HostToolBinding(deadline=time.monotonic() + 10, accept=lambda value: value,
+    return HostToolBinding(deadline=110.0, accept=lambda value: value,
                            host_tools={"review_source": HostTool(_LOOKUP_SCHEMA, callback, mutating)}, **kwargs)
 
 
@@ -839,7 +810,7 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
             raise HostToolRejected("verdict: choose complete")
         installed.append(value)
         return value
-    binding = HostToolBinding(budget=BudgetLedger("review", deadline=time.monotonic() + 10, limit=96), accept=accept,
+    binding = HostToolBinding(budget=BudgetLedger("review", deadline=110.0, limit=96), accept=accept,
                               host_tools={"review_source": HostTool(_LOOKUP_SCHEMA, lambda value: value)},
                               protected_submission=case != "unprotected")
     async with _endpoint(binding) as client:

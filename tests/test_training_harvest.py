@@ -456,8 +456,11 @@ def test_cli_clone_uses_allowed_credential_free_identity(tmp_path: Path, monkeyp
 def test_cli_edited_automatic_evidence_becomes_new_generation_and_requeues_old_human_label(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from daydream.training.harvest import _ProductionHarvestServices
     from daydream.training.record_evidence import sessions_from_snapshot
+    from tests.harness.fake_clock import sequential_iso_clock
 
+    monkeypatch.setattr(_ProductionHarvestServices, "now_iso", staticmethod(sequential_iso_clock()))
     store = store_run(tmp_path / "records")
     monkeypatch.setattr(git_ops, "gh_api", github(store, ("Needs investigation.",)))
     assert harvest_cli(store, tmp_path / "first-cache") == 0

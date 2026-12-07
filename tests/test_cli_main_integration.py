@@ -223,7 +223,7 @@ def visibility_case(
     """Seed the canaries, register the probe flow, install the Codex fixture."""
 
     def _setup(*, oversize: bool = False,
-        response_mode: Literal["success", "model_error", "process_error", "block"] = "success",
+        response_mode: Literal["success", "block"] = "success",
         payload: str = SANCTIONED_INPUT_CANARY,
     ) -> _VisibilityCase:
         repo = tiny_diff_target
@@ -236,7 +236,6 @@ def visibility_case(
         _write_probe_extension(ext_dir, sanctioned_path, read_only=oversize, oversize=oversize)
         fixture = install_protocol_cli(
             tmp_path / "codex protocol fixture with spaces", "codex", response_mode=response_mode,
-            sanctioned_files=(sanctioned_path,),
         )
         monkeypatch.setenv("PATH", f"{fixture.bin_dir}{os.pathsep}{os.environ['PATH']}")
         _silence_cli_and_runner(monkeypatch)

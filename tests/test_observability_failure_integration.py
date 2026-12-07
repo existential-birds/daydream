@@ -59,11 +59,6 @@ return Stop(1) if aborted else None
 """
 
 
-@pytest.fixture(autouse=True)
-def isolated_operator_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "0.5")
-
-
 def _flow(ext_dir: ExtDir, *, body: str | None = None, controls: str = "") -> None:
     source = _FLOW_IMPORTS + "\nasync def probe(ctx):\n"
     source += textwrap.indent(body or _SINGLE_AGENT_BODY.format(controls=controls), "    ")
@@ -231,10 +226,10 @@ def _read_subtrajectory(repo: Path) -> dict[str, Any]:
 
 async def _run_lifecycle_flow(
     ext_dir: ExtDir, repo: Path, make_config: Callable[..., RunConfig], install_backend: Callable[[object], object],
-    monkeypatch: pytest.MonkeyPatch, backend: object, body: str | None = None,
+    monkeypatch: pytest.MonkeyPatch, backend: object,
 ) -> TraceCollector:
     """One real runner.run() over a scripted backend, returning the collector."""
-    _flow(ext_dir, body=body) if body is not None else _flow(ext_dir)
+    _flow(ext_dir)
     install_backend(backend)
     with otlp_collector() as collector:
         config = _config(make_config, repo, collector.base_url, monkeypatch)

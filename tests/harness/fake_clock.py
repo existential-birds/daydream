@@ -7,8 +7,13 @@ deterministically without sleeping.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import contextlib
+import itertools
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
+import anyio
 import pytest
 
 from daydream import clock
@@ -32,6 +37,34 @@ class FakeClock:
     def advance(self, seconds: float) -> None:
         """Move the clock forward by ``seconds``."""
         self.monotonic_value += seconds
+
+
+@dataclass
+class ControlledCancelScopes:
+    """Controllable ``anyio.fail_after`` / ``anyio.move_on_after`` double with no wall timer."""
+
+    delays: list[float | None] = field(default_factory=list)
+    scopes: list[anyio.CancelScope] = field(default_factory=list)
+
+    @contextlib.contextmanager
+    def fail_after(self, delay: float | None, shield: bool = False) -> Iterator[anyio.CancelScope]:
+        with self.move_on_after(delay, shield=shield) as scope:
+            yield scope
+        if scope.cancelled_caught:
+            raise TimeoutError
+
+    def move_on_after(self, delay: float | None, shield: bool = False) -> anyio.CancelScope:
+        self.delays.append(delay)
+        scope = anyio.CancelScope(shield=shield)
+        self.scopes.append(scope)
+        return scope
+
+
+def sequential_iso_clock() -> Callable[[], str]:
+    """Return a deterministic strictly-increasing ISO-8601 UTC timestamp generator."""
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    ticks = itertools.count(1)
+    return lambda: (base + timedelta(seconds=next(ticks))).isoformat().replace("+00:00", "Z")
 
 
 def patch_retry_sleep(monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> list[float]:

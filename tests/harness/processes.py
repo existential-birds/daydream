@@ -27,14 +27,6 @@ async def wait_for_process_group_gone(pgid: int, *, timeout_s: float = 30.0) -> 
         await asyncio.sleep(0.01)
 
 
-async def wait_for_process_group_exit(pgid: int) -> None:
-    """Assertion-flavored :func:`wait_for_process_group_gone` for cancellation tests."""
-    try:
-        await wait_for_process_group_gone(pgid, timeout_s=2.0)
-    except TimeoutError as exc:
-        raise AssertionError(f"process group {pgid} survived cancellation") from exc
-
-
 def fd_count() -> int | None:
     """Return the open-descriptor count from ``/dev/fd``, or ``None`` if absent."""
     fd_dir = Path("/dev/fd")

@@ -690,12 +690,22 @@ def test_bounded_git_capture_reaps_failures_and_retries_only_timeouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A child that overflows the output bound or outlives the deadline is killed and reaped; only timeouts retry."""
+    import shlex
+
+    from tests.harness.git_helpers import expire_selector_on_read
+
+    hold = tmp_path / "hold.fifo"
+    os.mkfifo(hold, 0o600)
     shim_dir = tmp_path / "bin"
     shim_dir.mkdir()
     shim = shim_dir / "git"
-    shim.write_text('#!/bin/sh\nif [ "$1" = overflow ]; then head -c 65536 /dev/zero; fi\n'
-                    'if [ "$1" = stderr-overflow ]; then head -c 65536 /dev/zero >&2; fi\n'
-                    'if [ "$1" = nonzero ]; then echo "bounded failure diagnostic" >&2; exit 7; fi\nexec sleep 30\n')
+    shim.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = overflow ]; then head -c 65536 /dev/zero; exit 0; fi\n'
+        'if [ "$1" = stderr-overflow ]; then head -c 65536 /dev/zero >&2; exit 0; fi\n'
+        'if [ "$1" = nonzero ]; then echo "bounded failure diagnostic" >&2; exit 7; fi\n'
+        f'read _ < {shlex.quote(str(hold))}\n'
+    )
     shim.chmod(0o755)
     processes: list[subprocess.Popen[Any]] = []
     real_popen = subprocess.Popen
@@ -709,14 +719,17 @@ def test_bounded_git_capture_reaps_failures_and_retries_only_timeouts(
     monkeypatch.setenv("PATH", str(shim_dir) + os.pathsep + os.defpath)
     oversized = "output exceeds the supported size"
     for mode, error, expected, timeout, launches in [
-        ("overflow", GitError, oversized, 5.0, 1), ("stderr-overflow", GitError, oversized, 5.0, 1),
-        ("nonzero", GitError, "bounded failure diagnostic", 5.0, 1),
+        ("overflow", GitError, oversized, 60.0, 1), ("stderr-overflow", GitError, oversized, 60.0, 1),
+        ("nonzero", GitError, "bounded failure diagnostic", 60.0, 1),
         ("timeout", git_ops.GitTimeoutError, "timed out", 0.2, 2),
     ]:
         processes.clear()
-        with pytest.raises(error, match=expected):
-            git_process._run_git(tmp_path, [mode], timeout=timeout, retries=1, max_output_bytes=1024,
-                                 error_context="bounded command failed")
+        with monkeypatch.context() as mp:
+            if mode == "timeout":
+                expire_selector_on_read(mp)
+            with pytest.raises(error, match=expected):
+                git_process._run_git(tmp_path, [mode], timeout=timeout, retries=1, max_output_bytes=1024,
+                                     error_context="bounded command failed")
         assert len(processes) == launches, mode
         for process in processes:
             assert process.returncode is not None

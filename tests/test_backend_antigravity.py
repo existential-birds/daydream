@@ -33,6 +33,7 @@ from daydream.backends.antigravity import AntigravityBackend, AntigravityError
 from daydream.backends.lifecycle import BackendLifecycleCollector
 from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 from tests.harness.antigravity_replay import AgyReplay, fixture_lines, install_agy
+from tests.harness.fake_cli_process import patch_stall_when_blocked
 
 _FORMAT = ("--input-format", "stream-json", "--output-format", "stream-json")
 _SCHEMA = {
@@ -260,6 +261,7 @@ async def test_a_result_without_stream_close_is_not_retried(monkeypatch: pytest.
     """
     replay = install_agy(
         monkeypatch, [_INIT.replace("daydream-review", "daydream-edit"), _result(status="SUCCESS")], hang=True)
+    patch_stall_when_blocked(monkeypatch)
     backend = AntigravityBackend(execution_input=BackendExecutionInput.from_environment(
         {"PATH": os.environ["PATH"], "DAYDREAM_STREAM_IDLE_TIMEOUT_S": "0.05"}, backend="antigravity"))
     with pytest.raises(AntigravityError, match="did not close its output") as raised:
@@ -312,7 +314,7 @@ async def test_unsupported_requests_start_no_process(monkeypatch: pytest.MonkeyP
     """
     replay = install_agy(monkeypatch, _TRANSCRIPT)
     backend = AntigravityBackend()
-    binding = HostToolBinding(deadline=asyncio.get_running_loop().time() + 30, accept=lambda value: value)
+    binding = HostToolBinding(deadline=clock.monotonic() + 30, accept=lambda value: value)
     token = ContinuationToken("antigravity", {"conversation_id": "previous"})
     unsupported: tuple[dict[str, Any], ...] = (
         {"host_tools": binding}, {"host_tools": binding, "read_only": True, "continuation": token},
@@ -374,7 +376,7 @@ async def test_host_tool_turn_settles_on_the_accepted_submission(
         accepted.append(value)
         return {"accepted": True}
 
-    binding = HostToolBinding(deadline=asyncio.get_running_loop().time() + 30, accept=accept)
+    binding = HostToolBinding(deadline=clock.monotonic() + 30, accept=accept)
     lifecycle = BackendLifecycleCollector(attempt=1, started_at=clock.monotonic(), wall_allowance_s=None,
                                           deadline=None)
     bound = lifecycle.bind()
@@ -430,7 +432,7 @@ async def test_host_tool_turn_without_acceptance_fails(
     Regression: agy exits 0 with ``status: SUCCESS`` when it auto-denies the host call, so trusting the
     status alone would report an empty review as complete.
     """
-    binding = HostToolBinding(deadline=asyncio.get_running_loop().time() + 30, accept=lambda value: value)
+    binding = HostToolBinding(deadline=clock.monotonic() + 30, accept=lambda value: value)
     replay, events, turn = await _host_turn(
         monkeypatch, tmp_path, binding, fixture_lines(fixture), list_tools=list_tools, submission=None)
     with pytest.raises(error, match=message) as raised:

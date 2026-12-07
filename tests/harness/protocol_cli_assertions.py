@@ -1,22 +1,12 @@
-"""Shared assertions for the external protocol-CLI backend contract tests.
-
-Pi and Osprey drive the same subprocess transport boundary, so the common
-observation/terminal-envelope invariants and the cancel lifecycle probe live
-here once instead of being copied into each backend's test module.
-"""
+"""Shared assertions for the external protocol-CLI backend contract tests."""
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any
 
 from daydream.backends import ResultEvent, TextEvent
-from daydream.backends._transport import CliTransport
-from daydream.backends.osprey import OspreyBackend
-from daydream.backends.pi import PiBackend
-from tests.harness.fake_cli_process import FakeCliProcess
 
 
 def assert_protocol_cli_invariants(fixture: Any, target: Path, prompt: str, events: list[Any], backend: Any
@@ -37,18 +27,3 @@ def assert_protocol_cli_invariants(fixture: Any, target: Path, prompt: str, even
     assert len([event for event in events if isinstance(event, ResultEvent)]) == 1
     assert backend._transports == []
     return observation
-
-
-def make_cancel_probe(kind: Literal["pi", "osprey"]) -> tuple[Any, FakeCliProcess]:
-    """A backend whose tracked child ignores TERM and reports actual exit on KILL."""
-    backend: Any
-    if kind == "pi":
-        backend = PiBackend(model="glm-5.2")
-        transport = CliTransport("pi", ["pi", "--mode", "json"], limit=1024)
-    else:
-        backend = OspreyBackend(osprey_binary="fake")
-        transport = CliTransport("osprey", ["osprey", "agent"], limit=1024)
-    proc = FakeCliProcess([], hang=True, ignore_sigterm=True)
-    transport.processes.append(cast(asyncio.subprocess.Process, proc))
-    backend._transports = [transport]
-    return backend, proc

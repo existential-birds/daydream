@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -290,19 +289,16 @@ async def _run_scripted_waiter(target: RemoteCITarget,
     return verdict, clock, fetcher, emitted
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("started", [float("inf"), ])
-async def test_waiter_rejects_nonfinite_or_future_explicit_start(tmp_path: Path, started: float) -> None:
+async def test_waiter_rejects_nonfinite_or_future_explicit_start(target: RemoteCITarget) -> None:
     clock = _Clock()
     clock.value = 10.0
     with pytest.raises(ValueError, match="monotonic start"):
         await wait_for_remote_ci(
-            _target(tmp_path), fetcher=_ScriptedFetcher([]), monotonic=clock, monotonic_started_at=started,
+            target, fetcher=_ScriptedFetcher([]), monotonic=clock, monotonic_started_at=float("inf"),
             sleep=clock.sleep, on_snapshot=lambda _verdict: None,
         )
 
 
-@pytest.mark.asyncio
 async def test_waiter_policy_and_merge_changes_reset_two_poll_stability(target: RemoteCITarget) -> None:
     policy_a = RequiredPolicy((RequiredContext("Build", 10),), False)
     policy_b = RequiredPolicy((RequiredContext("Build", 10), RequiredContext("Lint", 11)), False)
@@ -325,7 +321,6 @@ async def test_waiter_policy_and_merge_changes_reset_two_poll_stability(target: 
         assert [item.status for item in emitted] == ["pending", "pending", "passed"]
 
 
-@pytest.mark.asyncio
 async def test_waiter_allows_initial_stale_head_then_supersedes_after_binding(target: RemoteCITarget) -> None:
     stale = _snapshot(target, binding=_binding(target, head_sha="4" * 40))
     green = _snapshot(target, head=(_observation("Build", "pass"),))
@@ -340,7 +335,6 @@ async def test_waiter_allows_initial_stale_head_then_supersedes_after_binding(ta
     assert [item.status for item in emitted] == ["pending", "superseded"]
 
 
-@pytest.mark.asyncio
 async def test_waiter_classifies_exact_deadlines_from_last_complete_snapshot(target: RemoteCITarget,) -> None:
     cases = [(_snapshot(target), 120.0, "no_ci"),
         (_snapshot(target, policy=RequiredPolicy((RequiredContext("Build", 10),), False),), 120.0, "missing",),
@@ -359,7 +353,6 @@ async def test_waiter_classifies_exact_deadlines_from_last_complete_snapshot(tar
         assert all(deadline <= expected_deadline for deadline in fetcher.deadlines)
 
 
-@pytest.mark.asyncio
 async def test_waiter_incomplete_first_poll_is_unavailable_and_later_uses_last_complete(
     target: RemoteCITarget,
 ) -> None:
@@ -386,7 +379,6 @@ async def test_waiter_incomplete_first_poll_is_unavailable_and_later_uses_last_c
     assert fetcher.calls == 2
 
 
-@pytest.mark.asyncio
 async def test_waiter_api_error_is_bounded_unavailable(target: RemoteCITarget) -> None:
     emitted: list[RemoteCIVerdict] = []
     verdict = await wait_for_remote_ci(
@@ -398,8 +390,7 @@ async def test_waiter_api_error_is_bounded_unavailable(target: RemoteCITarget) -
     assert emitted == [verdict]
 
 
-@pytest.mark.asyncio
-async def test_waiter_preserves_cancellation_when_cancelled_snapshot_callback_fails(tmp_path: Path,) -> None:
+async def test_waiter_preserves_cancellation_when_cancelled_snapshot_callback_fails(target: RemoteCITarget) -> None:
     started = asyncio.Event()
     blocker = asyncio.Event()
     emitted: list[RemoteCIVerdict] = []
@@ -412,9 +403,7 @@ async def test_waiter_preserves_cancellation_when_cancelled_snapshot_callback_fa
     def failing_persist(verdict: RemoteCIVerdict) -> None:
         emitted.append(verdict)
         raise OSError("artifact write failed")
-    task = asyncio.create_task(
-        wait_for_remote_ci(_target(tmp_path), fetcher=BlockingFetcher(), on_snapshot=failing_persist,)
-    )
+    task = asyncio.create_task(wait_for_remote_ci(target, fetcher=BlockingFetcher(), on_snapshot=failing_persist))
     await started.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -422,29 +411,27 @@ async def test_waiter_preserves_cancellation_when_cancelled_snapshot_callback_fa
     assert [item.status for item in emitted] == ["cancelled"]
 
 
-@pytest.mark.asyncio
-async def test_waiter_preserves_keyboard_interrupt_when_cancelled_snapshot_callback_fails(tmp_path: Path,) -> None:
+async def test_waiter_preserves_keyboard_interrupt_when_cancelled_snapshot_callback_fails(
+    target: RemoteCITarget,
+) -> None:
     emitted: list[RemoteCIVerdict] = []
-    class InterruptingFetcher:
-        async def fetch(self, target: RemoteCITarget, *, budget: GitHubRequestBudget) -> RemoteCISnapshot:
-            del target, budget
-            raise KeyboardInterrupt
     def failing_persist(verdict: RemoteCIVerdict) -> None:
         emitted.append(verdict)
         raise OSError("artifact write failed")
     with pytest.raises(KeyboardInterrupt):
-        await wait_for_remote_ci(_target(tmp_path), fetcher=InterruptingFetcher(), on_snapshot=failing_persist,)
+        await wait_for_remote_ci(
+            target, fetcher=_ScriptedFetcher([KeyboardInterrupt()]), on_snapshot=failing_persist,
+        )
     assert [item.status for item in emitted] == ["cancelled"]
 
 
-@pytest.mark.asyncio
-async def test_waiter_does_not_swallow_terminal_snapshot_callback_failure(tmp_path: Path,) -> None:
+async def test_waiter_does_not_swallow_terminal_snapshot_callback_failure(target: RemoteCITarget) -> None:
     def failing_persist(_verdict: RemoteCIVerdict) -> None:
         raise OSError("artifact write failed")
     with pytest.raises(OSError, match="artifact write failed"):
-        await wait_for_remote_ci(_target(tmp_path),
+        await wait_for_remote_ci(target,
             fetcher=_ScriptedFetcher([_snapshot(
-                        _target(tmp_path), policy=RequiredPolicy((RequiredContext("Build", 10),), False),
+                        target, policy=RequiredPolicy((RequiredContext("Build", 10),), False),
                         head=(_observation("Build", "fail"),),
                     )
                 ]
@@ -490,7 +477,7 @@ async def test_github_fetcher_uses_frozen_boundary_and_returns_only_normalized_r
         _status(104, "bUiLd", state="failure", url=None)]
     fake_gh.set_response("GET", _page(statuses), rows[:100])
     fake_gh.set_response("GET", _page(statuses, page=2), rows[100:])
-    budget = GitHubRequestBudget(deadline=time.monotonic() + 30, per_request_seconds=5, monotonic=time.monotonic,)
+    budget = GitHubRequestBudget(deadline=300.0, per_request_seconds=60.0, monotonic=lambda: 0.0)
 
     snapshot = await GitHubRemoteCIFetcher(RemoteCILimits(diagnostic_chars=120)).fetch(target, budget=budget)
 

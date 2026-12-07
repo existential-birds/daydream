@@ -107,6 +107,7 @@ from daydream.trajectory import (
 )
 from daydream.workspace import AuditWorkspace, WorkContext
 from tests.harness.dataset import run_record
+from tests.harness.fake_clock import ControlledCancelScopes, FakeClock
 from tests.harness.git_helpers import git, seed_feature_branch, work_context
 from tests.harness.record_projection import projection_run
 from tests.harness.scripts import cli_main
@@ -621,12 +622,6 @@ async def test_system1_context_ceilings_fail_open_and_cancellation() -> None:
     bad_url_client = System1Client(System1Config(enabled=True, api_key="k", endpoint="://bad-url"))
     assert (await bad_url_client.evaluate("s", q)).fallback_reason == "transport_error"
 
-    async def slow_handler(_req: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(5.0)
-        return httpx.Response(200, json={})
-
-    assert (await _s1_client(slow_handler, timeout_s=0.05).evaluate("s", q)).fallback_reason == "timeout"
-
     res_html = await _s1_client(lambda _r: httpx.Response(200, text="<html>Bad Gateway</html>")).evaluate("s", q)
     assert res_html.ok is False and res_html.fallback_reason == "malformed_response"
 
@@ -683,7 +678,7 @@ def test_parse_decisions_response_rejects_malformed_payloads(
         parse_decisions_response(payload, questions, request_model=DEFAULT_SYSTEM1_MODEL, latency_s=0.01)
 
 
-async def test_evaluate_many_preserves_order_and_enforces_batch_deadline() -> None:
+async def test_evaluate_many_preserves_order_and_enforces_batch_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     """Concurrent fan-out preserves ordering and times out lagging items without losing fast siblings."""
     q = {"flag": NoulQuestion()}
     assert await System1Client(System1Config(enabled=True, api_key="k")).evaluate_many([]) == []
@@ -692,15 +687,29 @@ async def test_evaluate_many_preserves_order_and_enforces_batch_deadline() -> No
     assert [o.fallback_reason for o in await System1Client(System1Config(enabled=True, api_key=None))
             .evaluate_many([("a", q)])] == ["missing_api_key"]
 
+    fake_clock = FakeClock().install(monkeypatch)
+    controlled = ControlledCancelScopes()
+    seen_indices: list[int] = []
+    monkeypatch.setattr("daydream.system1.anyio", SimpleNamespace(
+        CapacityLimiter=anyio.CapacityLimiter, create_task_group=anyio.create_task_group,
+        fail_after=controlled.fail_after,
+    ))
+
     async def handler(request: httpx.Request) -> httpx.Response:
         idx = json.loads(request.content.decode("utf-8"))["state"]["idx"]
-        if idx == 1:
-            await asyncio.sleep(0.3)
-        return _s1_response({"flag": _noul(idx / 10.0)}, tokens=10)
+        seen_indices.append(idx)
+        if idx == 0:
+            fake_clock.advance(1.0)
+            return _s1_response({"flag": _noul(idx / 10.0)}, tokens=10)
+        fake_clock.advance(5.0)
+        controlled.scopes[-1].cancel()
+        await anyio.sleep_forever()
+        return _s1_response({"flag": _noul(idx / 10.0)}, tokens=10)  # pragma: no cover
 
-    client = _s1_client(handler, timeout_s=1.0, batch_timeout_s=0.12, max_concurrency=1)
+    client = _s1_client(handler, timeout_s=10.0, batch_timeout_s=5.0, max_concurrency=1)
     outcomes = await client.evaluate_many([({"idx": 0}, q), ({"idx": 1}, q), ({"idx": 2}, q)], record_usage=False)
     assert len(outcomes) == 3
+    assert seen_indices == [0, 1] and controlled.delays == [5.0, 4.0]
     assert outcomes[0].ok is True and outcomes[0].noul("flag") == pytest.approx(0.0)
     assert outcomes[1].ok is False and outcomes[1].fallback_reason == "timeout"
     assert outcomes[2].ok is False and outcomes[2].fallback_reason == "timeout"
@@ -931,6 +940,35 @@ def test_shadow_calibration_runs_store_metrics_and_cli(
     )
     assert inelig_report.cross_assignment_noop.recommended_threshold is None
 
+    # Chunked replay evaluates more than one chunk cleanly without sharing a single batch_timeout_s.
+    chunk_targets = tuple(
+        TargetShadowCase(f"r{i}", f"f{i}.py", f"+x = {i}\n", has_confirmed_finding=(i == 5), hard_denied=False)
+        for i in range(6)
+    )
+    chunk_ds = ShadowDataset(("chunk",), chunk_targets, (), ())
+
+    with monkeypatch.context() as mp:
+        fake_clock = FakeClock().install(mp)
+
+        async def paced_handler(request: httpx.Request) -> httpx.Response:
+            fake_clock.advance(4.0)
+            path = json.loads(request.content.decode("utf-8"))["state"]["path"]
+            is_pos = path == "f5.py"
+            return _s1_response(_target_ans(
+                non_behavioral=0.05 if is_pos else 0.99,
+                cross_file=0.01,
+                tier="high_critical" if is_pos else "mechanical",
+                risk=3.5 if is_pos else 0.1,
+            ))
+
+        # max_concurrency=1 -> chunk_size=2; each chunk advances 8s < 10s, while all 6 unchunked (24s) time out.
+        chunk_report = anyio.run(
+            run_shadow_calibration,
+            chunk_ds,
+            _s1_client(paced_handler, max_concurrency=1, batch_timeout_s=10.0, timeout_s=10.0),
+        )
+    assert chunk_report.target_skip.evaluated_cases == 6 and chunk_report.target_skip.fallback_cases == 0
+    assert chunk_report.target_skip.recommended_threshold == pytest.approx(0.99)
     # Unanswered fallback positives cannot inflate recall, and <50% evaluation coverage withholds recommendations.
     partial_targets = tuple(
         TargetShadowCase(f"p{i}", f"p{i}.py", f"+x = {i}\n", has_confirmed_finding=(i >= 2), hard_denied=False)

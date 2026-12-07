@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
-from daydream.training import labeler_versions
+import pytest
+
+from daydream.training import backfill_cache, labeler_versions
 from daydream.training.backfill_cache import CACHE_TTL_SECONDS, BackfillCache, GHApiFn
+
+_FROZEN_EPOCH = 1_760_000_000.0
+_FROZEN_ISO = datetime.fromtimestamp(_FROZEN_EPOCH, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _counting_gh(calls: list[tuple[str, str]]) -> GHApiFn:
@@ -20,30 +25,34 @@ def _counting_gh(calls: list[tuple[str, str]]) -> GHApiFn:
     return real_gh
 
 
-def test_cache_refetches_stale_response(tmp_path: Path) -> None:
+def test_cache_refetches_stale_response(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A real response cache separates endpoints, reuses fresh bytes and refetches stale evidence."""
+    monkeypatch.setattr(backfill_cache, "time", SimpleNamespace(time=lambda: _FROZEN_EPOCH))
     calls: list[tuple[str, str]] = []
     cache = BackfillCache(cache_dir=tmp_path, inner=_counting_gh(calls))
     first = cache("org/repo", "repos/org/repo/pulls/42")
     path = next(tmp_path.glob("*.json"))
+    os.utime(path, (_FROZEN_EPOCH, _FROZEN_EPOCH))
     assert first == cache("org/repo", "repos/org/repo/pulls/42") == {"merged": True, "n": 1}
     assert calls == [("org/repo", "repos/org/repo/pulls/42")]
     assert cache("org/repo", "pulls/43") == {"merged": True, "n": 2}
     relative_path = next(candidate for candidate in tmp_path.glob("*.json") if candidate != path)
     assert relative_path.name.startswith("org__repo__pulls__43__")
     assert len(list(tmp_path.glob("*.json"))) == 2
-    old = time.time() - CACHE_TTL_SECONDS - 60
+    old = _FROZEN_EPOCH - CACHE_TTL_SECONDS - 60
     os.utime(path, (old, old))
     assert cache("org/repo", "repos/org/repo/pulls/42") == {"merged": True, "n": 3}
     assert calls == [("org/repo", "repos/org/repo/pulls/42"), ("org/repo", "pulls/43"),
                      ("org/repo", "repos/org/repo/pulls/42")]
 
 
-def test_completed_sessions_resume(tmp_path: Path) -> None:
+def test_completed_sessions_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """One progress population admits only fresh current-policy records, then appends new completions."""
+    monkeypatch.setattr(backfill_cache, "time", SimpleNamespace(time=lambda: _FROZEN_EPOCH))
+    monkeypatch.setattr(backfill_cache, "now_iso_utc", lambda: _FROZEN_ISO)
     current = labeler_versions.LABELER_POLICY_VERSION
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    stale = datetime.fromtimestamp(time.time() - CACHE_TTL_SECONDS - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now = _FROZEN_ISO
+    stale = datetime.fromtimestamp(_FROZEN_EPOCH - CACHE_TTL_SECONDS - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     path = tmp_path / "progress.jsonl"
     path.write_text(json.dumps({"session_id": "s1", "labeler_policy_version": current, "completed_at": now}) + "\n"
         + json.dumps({"session_id": "s-legacy", "completed_at": now}) + "\n"

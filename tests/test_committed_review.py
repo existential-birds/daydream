@@ -93,6 +93,11 @@ from tests.harness.trajectory import read_trajectory, root_trajectory
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
 
+@pytest.fixture(autouse=True)
+def _freeze_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    return FakeClock(monotonic_value=100.0).install(monkeypatch)
+
+
 def _matches_link_destination(destination: Any, target: Path, *, dir_fd: int | None) -> bool:
     """Select the requested output, including installs anchored to its real parent."""
     if Path(destination) == target:
@@ -342,14 +347,14 @@ async def _whole_admission_case(review_inputs: StageInputFactory, monkeypatch: p
             worker = threading.current_thread() is not threading.main_thread()
             if path == "caller.py" and worker and not injected:
                 # Blocks this thread: only a free host loop can answer it.
-                with urllib.request.urlopen(sibling, timeout=2) as response:
+                with urllib.request.urlopen(sibling, timeout=30) as response:
                     answered.append(response.status)
             if path == "caller.py" and unreadable:
                 injected = True
                 raise OSError("final native integrity read failed")
             if path == "caller.py" and worker:
                 reading.set()
-                release.wait(5)
+                assert release.wait(30)
                 order.append("worker")
                 unreadable = True
             return real_open(path, *args, **kwargs)
@@ -411,6 +416,16 @@ async def _whole_admission_case(review_inputs: StageInputFactory, monkeypatch: p
                 "tool_name": "structured_output", "schema": binding.schema, "host_tools": server.host_schemas(),
                 "native_limits": {"model": {"context_window": 400000, "max_tokens": 64000}}})
             with monkeypatch.context() as patching:
+                second_waiting = threading.Event()
+                real_validate = binding.validate
+
+                def observe_validate() -> None:
+                    if reading.is_set():
+                        second_waiting.set()
+                    assert real_validate is not None
+                    real_validate()
+
+                patching.setattr(binding, "validate", observe_validate)
                 patching.setattr(os, "open", close_during_source_read)
                 await client.post("/admit", json={"id": "lookup", "name": "review_source", "arguments": None})
                 reply = (await client.post("/call", json={
@@ -421,11 +436,11 @@ async def _whole_admission_case(review_inputs: StageInputFactory, monkeypatch: p
                                                   "arguments": update, "terminal": True})
                 admitted = asyncio.create_task(client.post("/call", json={
                     "id": "batch", "name": "review_admit", "arguments": {"verdicts": [], "claims": []}}))
-                await asyncio.to_thread(reading.wait, 5)
+                assert await asyncio.to_thread(reading.wait, 30)
                 review_inputs.admit_submission(lambda sources: lambda: order.append("loop"))
                 # The final submission arrives while the admission's read is still in progress.
                 submitted = asyncio.create_task(client.post("/submit", json={"id": "terminal", "arguments": update}))
-                await asyncio.sleep(0.1)
+                assert await asyncio.to_thread(second_waiting.wait, 30)
                 release.set()
                 assert "result" in (await admitted).json()
                 reply = (await submitted).json()
@@ -3460,13 +3475,12 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
                                     "claims": [crossing, *restated * (scenario == "synthesis")]})
         value = {"targets": _decide(binding, targets), "claims": []}
         if scenario == "empty-local":
-            # Local work waits for the cross-assignment: it is dispatched before any local work closes. A
-            # sibling that the limiter admitted beside both would arrive during the pause.
+            # Local work waits for the cross-assignment: it is dispatched before any local work closes.
+            # Yielding lets any sibling admitted beside both enter execute() before this slot releases.
             if sum(d["kind"] == "discovery" for d in dispatches) == batches:
                 local_arrived.set()
             with anyio.fail_after(10):
                 await cross_arrived.wait()
-            await anyio.sleep(0.05)
         if scenario == "synthesis":
             value["claims"] = [{"uid": "", "revision": 0, "source_uids": [], "title": title, "payload": {
                 **dict.fromkeys(("claim", "trigger", "consequence", "grounds"), title), "file": file, "line": None,
@@ -3487,12 +3501,13 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
                 _charged(binding, "review_admit", {"targets": _decide(binding, [foreign["target_id"]]),
                                                    "claims": []})
             arrivals[work_id] = (binding, value)
-            # Once every local assignment has arrived, no dispatch check reads on a worker thread while
-            # os.open is patched below.
+            # Once every local assignment and cross-assignment has passed review.check(), no dispatch check
+            # reads on a worker thread while os.open is patched below.
             if len(arrivals) == batches:
                 arrived.set()
             with anyio.fail_after(10):
                 await arrived.wait()
+                await cross_arrived.wait()
             if work_id not in {"work:1", "work:2"}:
                 return submit(binding, value)
             if work_id == "work:2":
@@ -3547,15 +3562,6 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
                     failing.setattr(inputs, "admit_submission", fail_once_closed)
             stale.append(binding)
             raise PiError("native local assignment failed")
-        if stale:
-            # The superseded parent's handle cannot reopen authority or admit anything; after an
-            # unexpected failure while its batch was kept, it answers with that recorded failure.
-            with pytest.raises(HostToolFatal) as late:
-                stale[0].admit("late", "review_admit", {"targets": [], "claims": []})
-            assert late.value.code == ("callback_failed" if scenario == "salvage-fails" else "authority_closed")
-            with pytest.raises(HostToolFatal, match="closed|failed unexpectedly"):
-                async with stale[0].session():
-                    pytest.fail("superseded authority reopened")
         if scenario == "empty-local" and work_id == "work:1":
             spend(binding, allocation - 1)  # Spends its whole share: a renewed allowance would show.
         return submit(binding, value)
@@ -3775,12 +3781,18 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
         # The failed work's row is written whatever went wrong while its rejected final batch was kept.
         row = next(entry for entry in value["execution"] if entry["work_id"] == "work:1")
         assert (row["accepted"], _code(row)) == (False, "backend_failure")
-        if scenario == "salvage-fails":
-            # A late call on that handle is answered with the recorded failure, as after a live callback's.
-            with pytest.raises(HostToolFatal, match="failed unexpectedly Acceptance may already have occurred"):
-                stale[0].admit("after", "review_admit", {"targets": [], "claims": []})
     elif scenario != "contention":
         assert cross["targets"] == [] and cross["parents"] == [] and late == []
+    if stale:
+        # The superseded parent's handle cannot reopen authority or admit anything; after an
+        # unexpected failure while its batch was kept, it answers with that recorded failure.
+        match = "failed unexpectedly Acceptance may already have occurred" if scenario == "salvage-fails" else None
+        with pytest.raises(HostToolFatal, match=match) as late_call:
+            stale[0].admit("late", "review_admit", {"targets": [], "claims": []})
+        assert late_call.value.code == ("callback_failed" if scenario == "salvage-fails" else "authority_closed")
+        with pytest.raises(HostToolFatal, match="closed|failed unexpectedly"):
+            async with stale[0].session():
+                pytest.fail("superseded authority reopened")
     (finding,) = (f for f in value["findings"] if "divides by zero" in f["title"])
     found = [f for f in value["findings"] if f is not finding]
     if scenario == "synthesis":

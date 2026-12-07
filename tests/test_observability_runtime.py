@@ -40,6 +40,7 @@ from daydream.observability.runtime import current_run_trace_id, current_session
 from daydream.observability.spans import agent_scope, attempt_scope, step_scope
 from daydream.trajectory import DaydreamPhase
 from tests.harness.backend import ScriptedBackend
+from tests.harness.fake_clock import ControlledCancelScopes
 
 
 def _memory_tracing() -> tuple[InMemorySpanExporter, Registry]:
@@ -103,9 +104,22 @@ def test_diagnostics_scrub_formatted_arguments_and_exception(caplog: pytest.LogC
 
 
 @pytest.mark.anyio
-async def test_shutdown_deadline_is_total_and_shutdown_once( caplog: pytest.LogCaptureFixture,
+async def test_shutdown_deadline_is_total_and_shutdown_once(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     release = threading.Event()
+    cleanup_entered = anyio.Event()
+    controlled = ControlledCancelScopes()
+
+    def move_on_after(delay: float | None, shield: bool = False) -> anyio.CancelScope:
+        scope = controlled.move_on_after(delay, shield=shield)
+        cleanup_entered.set()
+        return scope
+
+    monkeypatch.setattr(
+        "daydream.observability.runtime.anyio",
+        SimpleNamespace(move_on_after=move_on_after, to_thread=anyio.to_thread),
+    )
 
     class BlockedExporter(InMemorySpanExporter):
         def __init__(self) -> None:
@@ -132,7 +146,7 @@ async def test_shutdown_deadline_is_total_and_shutdown_once( caplog: pytest.LogC
 
     async def run() -> None:
         async with trace_run(
-            ObservabilityConfig(destinations=("first", "second")), registry, flow="review", cleanup_timeout_s=0.03,
+            ObservabilityConfig(destinations=("first", "second")), registry, flow="review", cleanup_timeout_s=5.0,
         ):
             pass
         returned.set()
@@ -141,7 +155,10 @@ async def test_shutdown_deadline_is_total_and_shutdown_once( caplog: pytest.LogC
         async with anyio.create_task_group() as group:
             group.start_soon(run)
             try:
+                await cleanup_entered.wait()
                 assert await anyio.to_thread.run_sync(exporters[0].blocked.wait, 10, abandon_on_cancel=True)
+                assert controlled.delays == [5.0] and controlled.scopes[0].shield
+                controlled.scopes[0].cancel()
                 await returned.wait()
                 assert not release.is_set()
                 assert all(not exporter.shutdown_complete.is_set() for exporter in exporters)

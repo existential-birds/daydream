@@ -118,7 +118,7 @@ async def test_successful_run_survives_held_or_oversized_stderr() -> None:
     """Cleanup releases a descendant-held stderr before waiting for EOF; an oversized diagnostic is not a failure."""
     for options in ({"stderr_held_open": True}, {"stderr_reader": _over_limit_reader(b"diagnostic" * 8)}):
         events, _ = await asyncio.wait_for(
-            _collect(OspreyBackend(osprey_binary="fake"), osprey_session(), **options), timeout=0.5)
+            _collect(OspreyBackend(osprey_binary="fake"), osprey_session(), **options), timeout=15)
         assert [type(event) for event in events] == [RequestEvent, CostEvent, ResultEvent], options
 
 

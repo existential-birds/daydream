@@ -12,8 +12,12 @@ from tests.harness.processes import (
     wait_for_process_group_gone,
 )
 
-# A group leader whose same-group ``sleep`` child also holds the pipe.
-_GROUP_HOLDER = "import subprocess, time; subprocess.Popen(['sleep', '30']); print('UP', flush=True); time.sleep(1000)"
+_PAUSE_FOREVER = "import signal\nwhile True:\n    signal.pause()\n"
+# A group leader whose same-group child also holds the pipe until signalled.
+_GROUP_HOLDER = (
+    f"import signal, subprocess, sys; subprocess.Popen([sys.executable, '-c', {_PAUSE_FOREVER!r}]); "
+    "print('UP', flush=True)\nwhile True:\n    signal.pause()\n"
+)
 
 
 async def test_cancel_processes_kills_groups_and_releases_fds() -> None:
@@ -39,12 +43,12 @@ async def test_cancel_processes_kills_groups_and_releases_fds() -> None:
 async def test_terminate_process_does_not_wait_for_escaped_pipe_writer() -> None:
     """Actual direct-child exit bounds cleanup even when an escaped writer retains stdout."""
     child = (
-        "import signal, subprocess, sys, time\n"
+        "import signal, subprocess, sys\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "writer = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
-        "start_new_session=True)\n"
+        f"writer = subprocess.Popen([sys.executable, '-c', {_PAUSE_FOREVER!r}], start_new_session=True)\n"
         "print(writer.pid, flush=True)\n"
-        "time.sleep(60)\n"
+        "while True:\n"
+        "    signal.pause()\n"
     )
     base = fd_count()
     proc = await asyncio.create_subprocess_exec(
@@ -52,17 +56,15 @@ async def test_terminate_process_does_not_wait_for_escaped_pipe_writer() -> None
         stderr=asyncio.subprocess.STDOUT, start_new_session=True,
     )
     assert proc.stdout is not None
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(30):
         writer_pid = int(await proc.stdout.readline())
-    # Short TERM grace forces escalation; give the real OS child watcher a
-    # separate cleanup allowance under parallel coverage instrumentation. The
-    # escaped writer's 60s lifetime still exceeds both bounded waits below.
-    cleanup = asyncio.create_task(terminate_process(proc, timeout=0.05, cleanup_timeout_s=1))
+    # Zero TERM grace escalates immediately to SIGKILL; escaped writer blocks forever until finally.
+    cleanup = asyncio.create_task(terminate_process(proc, timeout=0.0, cleanup_timeout_s=15))
     try:
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(30):
             await asyncio.shield(cleanup)
         assert proc.returncode == -signal.SIGKILL
-        await wait_for_fd_baseline(base, timeout_s=5)
+        await wait_for_fd_baseline(base)
     finally:
         # The escaped session intentionally cannot be cleaned by killpg(proc.pid).
         # Release it even when the baseline remains blocked in proc.wait().
@@ -70,5 +72,5 @@ async def test_terminate_process_does_not_wait_for_escaped_pipe_writer() -> None
             os.killpg(writer_pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(30):
             await cleanup

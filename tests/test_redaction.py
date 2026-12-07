@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-import time
 from collections.abc import Callable
 from typing import Any
 
@@ -37,7 +36,7 @@ def _check_case(check: Callable[..., None], case: tuple[Any, ...]) -> None:
         raise
 
 
-def _user_step(message: str) -> Step:
+def _user_step(message: Any) -> Step:
     """Construct a minimal user Step with *message* (test helper)."""
     return {"step_id": 1, "timestamp": now_iso(), "source": "user", "message": message,
             "extra": {"daydream_phase": "review", "daydream_run_flow": "normal"}}
@@ -131,35 +130,6 @@ def test_redactor_fails_closed_per_rule_per_key_and_per_field(monkeypatch: pytes
     }
 
 
-def test_redactor_scrubs_text_content_parts() -> None:
-    parts = [dict(type="text", text="key=sk-test-secret123abc"),
-        dict(type="image", source=dict(media_type="image/png", path="screenshot.png"),),
-        dict(type="text", text="clean text"),
-    ]
-    step = {"step_id": 1, "timestamp": now_iso(), "source": "user", "message": parts,
-            "extra": {"daydream_phase": "review", "daydream_run_flow": "normal"}}
-    out = redact_step(step)
-    assert isinstance(out["message"], list)
-    assert len(out["message"]) == 3
-    assert out["message"][0]["type"] == "text"
-    first_text = out["message"][0]["text"]
-    assert first_text is not None  # type='text' guarantees text is populated
-    assert "sk-test-secret123abc" not in first_text
-    assert "[REDACTED_API_KEY]" in first_text
-    assert out["message"][1]["type"] == "image"
-    image_source = out["message"][1]["source"]
-    assert image_source is not None  # type='image' guarantees source is populated
-    assert image_source["path"] == "screenshot.png"
-    assert out["message"][2]["type"] == "text"
-    assert out["message"][2]["text"] == "clean text"
-    assert out["extra"] == {
-        "daydream_phase": "review",
-        "daydream_run_flow": "normal",
-        "redacted": True,
-        "redacted_surfaces": ["message"],
-    }
-
-
 _PKCS1_PEM = (
     "-----BEGIN RSA PRIVATE KEY-----\n"
     "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGPgjF\n"
@@ -211,19 +181,27 @@ def _assert_json_key_collisions_preserved(template: str, safe: str, values: tupl
     assert decoded['usage'] == {'input_tokens': 0, 'output_tokens': None}
 
 
-def test_structured_text_boundaries_are_bounded_idempotent_and_identity_on_public_text() -> None:
+def test_structured_text_boundaries_are_bounded_idempotent_and_identity_on_public_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     public = 'defpasswd:\nplain: 1\n'
     assert redact_structured_text(public) == public
     assert redaction_mod.redact_text(public) == public
-    separators = 'foo' + '_' * 100_000 + 'tail: x'
-    start = time.process_time()
-    assert redact_structured_text(separators) == separators
-    assert time.process_time() - start < 5
-    long_key = 'a' * 200_000 + '=x token=opaque-scan-canary'
-    start = time.process_time()
+    from unittest.mock import MagicMock
+
+    anchor = MagicMock(wraps=redaction_mod._match_start_before_separator)
+    monkeypatch.setattr(redaction_mod, "_match_start_before_separator", anchor)
+    separators = 'foo' + '_' * 2_000 + 'tail: x'
+    with monkeypatch.context() as mp:
+        suffix = MagicMock(wraps=redaction_mod._strict_suffix_is_sensitive)
+        mp.setattr(redaction_mod, "_strict_suffix_is_sensitive", suffix)
+        assert redact_structured_text(separators) == separators
+    assert suffix.call_count <= 20 and anchor.call_count <= 8
+    anchor.reset_mock()
+    long_key = 'a' * 2_000 + '=x token=opaque-scan-canary'
     long_result = redact_structured_text(long_key)
-    assert time.process_time() - start < 5
-    assert long_result.startswith('a' * 200_000 + '=x token=') and 'opaque-scan-canary' not in long_result
+    assert anchor.call_count <= 8
+    assert long_result.startswith('a' * 2_000 + '=x token=') and 'opaque-scan-canary' not in long_result
     # An internal semicolon cannot expose the residual of a sensitive assignment.
     for name in ('api_key', 'TOKEN'):
         residual = redact_structured_text(name + '=opaque-prefix-canary;opaque-tail-canary')
@@ -577,8 +555,16 @@ def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: 
     assert clean_out["message"][0] == {"type": "text"} and "text" not in clean_out["message"][0]
     assert clean_out["extra"] == {"daydream_phase": "review"}
 
-    # Message-only redaction stamps only ["message"] without redaction_failed.
-    msg_out = redact_step(_user_step("OPENAI_API_KEY=sk-msg-secret-123"))
+    # Message-only redaction stamps only ["message"] and leaves non-text content parts untouched.
+    parts = [
+        {"type": "text", "text": "key=sk-test-secret123abc"},
+        {"type": "image", "source": {"media_type": "image/png", "path": "screenshot.png"}},
+        {"type": "text", "text": "clean text"},
+    ]
+    msg_out = redact_step(_user_step(parts))
+    assert "sk-test-secret123abc" not in msg_out["message"][0]["text"]
+    assert "[REDACTED_API_KEY]" in msg_out["message"][0]["text"]
+    assert msg_out["message"][1] == parts[1] and msg_out["message"][2] == parts[2]
     assert msg_out["extra"] == {
         "daydream_phase": "review",
         "daydream_run_flow": "normal",

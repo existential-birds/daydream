@@ -52,6 +52,13 @@ every test runs in every gate. Keep the gate inside that budget by running fewer
 never with skip markers, opt-in flags, a fast subset, a CI-only tier, or diff-based
 selection.
 
+- **Deterministic tests only.** A test gives the same result on the same code
+  regardless of machine speed, load or order. It waits only for an event it can observe
+  and never depends on how long work takes: no fixed sleeps, and no timeout that decides
+  whether the test passes. A timeout only guards against a hang. When a test must cover
+  a race, it forces each ordering explicitly. A test that fails once on unchanged code
+  is a bug: find the cause, reproduce it and fix it before pushing. Never re-run until
+  green, raise a timeout, or call a failure a flake.
 - **Slowness is a deletion reason.** A test that does not fit the gate's time budget
   is deleted or replaced with a faster one.
 - **Overlap is a deletion reason.** If another test already covers the same branches

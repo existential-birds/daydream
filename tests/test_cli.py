@@ -2,10 +2,10 @@
 
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
-import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -181,32 +181,27 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
             _parse_improve_args(["improve", "/tmp/x", improve_flag])
 
 
-def _write_fake_gh(bin_dir: Path, log_env: str, login: str) -> None:
-    """Install a child-PATH ``gh`` shim answering exactly the two calls these tests allow.
-
-    Both tests spawn a real ``python -m daydream`` subprocess, so the shim must be on the
-    *child's* PATH rather than patched into this process. Every argv is appended to the
-    env-named log the test asserts on; any other invocation exits 91, which fails the
-    subprocess loudly instead of letting an unexpected API call pass unnoticed.
-    """
+def _write_signal_fake_gh(tmp_path: Path) -> tuple[Path, Path]:
+    """Install a child-PATH ``gh`` shim answering only the two read-only calls this test allows."""
+    bin_dir, log_path = tmp_path / "signal-bin", tmp_path / "signal-gh.log"
     bin_dir.mkdir(parents=True, exist_ok=True)
     gh = bin_dir / "gh"
     gh.write_text(
         "#!/bin/sh\n"
-        f"printf '%s\\n' \"$*\" >> \"${log_env}\"\n"
-        "case \"$*\" in\n"
+        'printf \'%s\\n\' "$*" >> "$DAYDREAM_SIGNAL_GH_LOG"\n'
+        'case "$*" in\n'
         "  'repo view --json nameWithOwner -q .nameWithOwner') printf '%s\\n' 'acme/widgets' ;;\n"
-        f"  'api /user') printf '%s\\n' '{{\"login\":\"{login}\"}}' ;;\n"
-        "  *) printf '%s\\n' \"unexpected gh call: $*\" >&2; exit 91 ;;\n"
+        '  \'api /user\') printf \'%s\\n\' \'{"login":"signal-fixture"}\' ;;\n'
+        '  *) printf \'%s\\n\' "unexpected gh call: $*" >&2; exit 91 ;;\n'
         "esac\n",
         encoding="utf-8",
     )
     gh.chmod(0o755)
+    return bin_dir, log_path
 
 
 _SIGNAL_FIXTURE_EXTENSION = """
 import os
-from pathlib import Path
 
 import anyio
 
@@ -238,7 +233,9 @@ async def _signal_fixture(ctx):
         await entered_a.wait()
         tg.start_soon(_hold_child, root, "signal-b", "SIGNAL_B_ONLY", entered_b)
         await entered_b.wait()
-        Path(os.environ["DAYDREAM_SIGNAL_READY"]).write_text("ready", encoding="utf-8")
+        ready_fd = int(os.environ["DAYDREAM_SIGNAL_READY_FD"])
+        os.write(ready_fd, b"ready\\n")
+        os.close(ready_fd)
         await anyio.sleep_forever()
 
 
@@ -248,62 +245,56 @@ def register(registry):
 """
 
 
-def _write_signal_fake_gh(tmp_path: Path) -> tuple[Path, Path]:
-    """Create the subprocess's only external API boundary: two read-only gh calls."""
-    bin_dir = tmp_path / "signal-bin"
-    log_path = tmp_path / "signal-gh.log"
-    _write_fake_gh(bin_dir, "DAYDREAM_SIGNAL_GH_LOG", "signal-fixture")
-    return bin_dir, log_path
-
-
-@pytest.mark.parametrize("signum", [signal.SIGTERM])
-def test_signal_flushes_all_runner_recorders(tmp_path: Path, git_repo: Path, ext_dir: Any, signum: signal.Signals,
-) -> None:
+def test_signal_flushes_all_runner_recorders(tmp_path: Path, git_repo: Path, ext_dir: Any) -> None:
     extension_dir = ext_dir.write_module(_SIGNAL_FIXTURE_EXTENSION)
     bin_dir, gh_log = _write_signal_fake_gh(tmp_path)
-    ready = tmp_path / "signal-ready"
-    child_env = dict(os.environ)
-    for name in (
-        "DAYDREAM_APP_ID", "DAYDREAM_APP_PRIVATE_KEY", "GH_TOKEN", "GITHUB_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
-    ):
-        child_env.pop(name, None)
-    child_env.update({"DAYDREAM_EXT_DIR": str(extension_dir), "DAYDREAM_SIGNAL_GH_LOG": str(gh_log),
-            "DAYDREAM_SIGNAL_READY": str(ready), "PATH": os.pathsep.join((str(bin_dir), child_env.get("PATH", ""))),
-            "HOME": str(tmp_path / "home"),
+    read_fd, write_fd = os.pipe()
+    child_env = {
+        key: value for key, value in os.environ.items()
+        if key not in {
+            "DAYDREAM_APP_ID", "DAYDREAM_APP_PRIVATE_KEY", "GH_TOKEN", "GITHUB_TOKEN", "HF_TOKEN",
+            "HUGGING_FACE_HUB_TOKEN",
         }
-    )
+    }
+    child_env.update({
+        "DAYDREAM_EXT_DIR": str(extension_dir), "DAYDREAM_SIGNAL_GH_LOG": str(gh_log),
+        "DAYDREAM_SIGNAL_READY_FD": str(write_fd),
+        "PATH": os.pathsep.join((str(bin_dir), child_env.get("PATH", ""))),
+        "HOME": str(tmp_path / "home"),
+    })
     argv = [
         sys.executable, "-m", "daydream", "--non-interactive", "--no-archive", "--no-eval", "--flow", "signal-fixture",
         "--pr-number", "1", str(git_repo),
     ]
     # Files, not pipes: nothing drains a pipe before READY, and a full one blocks the child's banner.
-    stdout_path = tmp_path / "signal.stdout"
-    stderr_path = tmp_path / "signal.stderr"
-    with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
-        proc = subprocess.Popen(  # noqa: S603 - controlled production entrypoint
-            argv, cwd=Path(__file__).resolve().parents[1], env=child_env, stdout=stdout_file, stderr=stderr_file,
-        )
+    stdout_path, stderr_path = tmp_path / "signal.stdout", tmp_path / "signal.stderr"
+    proc: subprocess.Popen[bytes] | None = None
     try:
-        deadline = time.monotonic() + 10
-        while not ready.exists() and time.monotonic() < deadline:
-            if proc.poll() is not None:
-                pytest.fail(
-                    f"signal fixture exited before READY: {proc.returncode}\n"
-                    f"stdout={stdout_path.read_text()}\nstderr={stderr_path.read_text()}"
+        try:
+            with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
+                proc = subprocess.Popen(  # noqa: S603 - controlled production entrypoint
+                    argv, cwd=Path(__file__).resolve().parents[1], env=child_env,
+                    stdout=stdout_file, stderr=stderr_file, pass_fds=(write_fd,),
                 )
-            time.sleep(0.05)
-        assert ready.exists(), "signal fixture did not expose two live sibling invocations"
+        finally:
+            os.close(write_fd)
 
-        os.kill(proc.pid, signum)
-        proc.wait(timeout=10)
-        assert proc.returncode == 130, (
-            f"signal={signum.name} exit={proc.returncode}\n"
-            f"stdout={stdout_path.read_text()}\nstderr={stderr_path.read_text()}"
-        )
+        def _logs() -> str:
+            return f"stdout={stdout_path.read_text()}\nstderr={stderr_path.read_text()}"
+
+        ready, _, _ = select.select([read_fd], [], [], 60.0)
+        assert ready, f"signal fixture did not expose two live sibling invocations\n{_logs()}"
+        if os.read(read_fd, 64) != b"ready\n":
+            proc.wait(timeout=30)
+            pytest.fail(f"signal fixture exited before READY: {proc.returncode}\n{_logs()}")
+        os.kill(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=30)
+        assert proc.returncode == 130, f"signal=SIGTERM exit={proc.returncode}\n{_logs()}"
     finally:
-        if proc.poll() is None:
+        os.close(read_fd)
+        if proc is not None and proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=10)
+            proc.wait(timeout=30)
     stdout = stdout_path.read_text()
     stderr = stderr_path.read_text()
 

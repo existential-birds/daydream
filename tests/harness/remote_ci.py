@@ -9,7 +9,9 @@ and whose PR has no configured CI"; the cancellation test drives
 
 from __future__ import annotations
 
+import os
 import re
+import select
 import shlex
 import threading
 from collections.abc import Awaitable, Callable
@@ -31,47 +33,36 @@ BASE_REPOSITORY = "base-user/project"
 HEAD_REPOSITORY = "fork-user/project"
 
 
-def _wait_for_pushed_sha(sha_path: Path, stop: threading.Event, *, poll_seconds: float = 0.01,) -> str | None:
-    """Wait until the pre-push hook publishes one complete commit SHA."""
+def _read_pushed_sha(sha_fd: int, stop_fd: int) -> str | None:
+    """Wait via select() until the pre-push hook writes a 40-char SHA or stop is signalled."""
+    buf = bytearray()
     while True:
-        try:
-            candidate = sha_path.read_text().strip()
-        except FileNotFoundError:
-            candidate = ""
-        if _FULL_SHA_RE.fullmatch(candidate) is not None:
-            return candidate
-        if stop.wait(poll_seconds):
+        readable, _, _ = select.select([sha_fd, stop_fd], [], [])
+        if stop_fd in readable:
             return None
+        chunk = os.read(sha_fd, 256)
+        if not chunk:
+            return None
+        buf.extend(chunk)
+        if b"\n" in buf:
+            candidate = buf.split(b"\n", 1)[0].decode("utf-8").strip()
+            if _FULL_SHA_RE.fullmatch(candidate) is not None:
+                return candidate
+            buf.clear()
 
 
-def write_pre_push_sha_hook(project: Path, *, sha_path: Path, ready_path: Path, marker: Path | None = None,) -> None:
-    """Install a pre-push hook that publishes the pushed SHA and waits for ``ready_path``.
-
-    The hook atomically writes the pushed ``local_sha`` to *sha_path*, then blocks
-    until the test writes *ready_path* (bounded by a 3000 * 0.01s retry loop). When
-    *marker* is given, the hook also writes ``ran`` to it as evidence it executed.
-    """
+def write_pre_push_sha_hook(project: Path, *, sha_fifo: Path, ready_fifo: Path, marker: Path | None = None,) -> None:
+    """Install a pre-push hook that publishes the pushed SHA to *sha_fifo* and blocks on *ready_fifo*."""
     hook = project / ".git" / "hooks" / "pre-push"
     if hook.exists():
         raise AssertionError(f"refusing to replace existing pre-push hook: {hook}")
-    sha_temp_prefix = f"{sha_path}.tmp"
     marker_line = f"printf '%s\\n' ran > {shlex.quote(str(marker))}\n" if marker else ""
     hook.write_text(
         "#!/bin/sh\n"
         "read local_ref local_sha remote_ref remote_sha\n"
         f"{marker_line}"
-        f"sha_tmp={shlex.quote(sha_temp_prefix)}.$$\n"
-        "cleanup_sha_tmp() { rm -f \"$sha_tmp\"; }\n"
-        "trap cleanup_sha_tmp EXIT HUP INT TERM\n"
-        "printf '%s\\n' \"$local_sha\" > \"$sha_tmp\"\n"
-        f"mv \"$sha_tmp\" {shlex.quote(str(sha_path))}\n"
-        "trap - EXIT HUP INT TERM\n"
-        "i=0\n"
-        f"while [ ! -f {shlex.quote(str(ready_path))} ]; do\n"
-        "  i=$((i + 1))\n"
-        "  [ \"$i\" -lt 3000 ] || exit 91\n"
-        "  sleep 0.01\n"
-        "done\n"
+        f"printf '%s\\n' \"$local_sha\" > {shlex.quote(str(sha_fifo))}\n"
+        f"read _ < {shlex.quote(str(ready_fifo))}\n"
     )
     hook.chmod(0o755)
 
@@ -118,63 +109,67 @@ class RemoteCISeeder(NamedTuple):
 
     thread: threading.Thread
     errors: list[BaseException]
-    stop: threading.Event
+    stop_w: int
     pushed_shas: list[str]
+    fds: tuple[int, ...]
 
 
 def start_remote_ci_fake(
     project: Path, fake_gh: FakeGh, hook_marker: Path, *, on_pushed: Callable[[str], None] | None = None,
 ) -> RemoteCISeeder:
-    """Let the real pre-push hook publish the new SHA to the external fake.
+    """Let the real pre-push hook publish the new SHA to the external fake over POSIX FIFOs.
 
     *on_pushed* seeds the caller's evidence for that SHA; without it the PR read
-    becomes a gh process that never returns. The ``hook_marker``-derived sha and
-    ready files are the same either way.
+    becomes a gh process that never returns and writes its PIDs to a FIFO.
     """
-    sha_path = hook_marker.with_name(hook_marker.name + " sha")
-    ready_path = hook_marker.with_name(hook_marker.name + " ready")
-    write_pre_push_sha_hook(project, sha_path=sha_path, ready_path=ready_path, marker=hook_marker)
+    sha_fifo = hook_marker.with_name(hook_marker.name + " sha.fifo")
+    ready_fifo = hook_marker.with_name(hook_marker.name + " ready.fifo")
+    os.mkfifo(sha_fifo, 0o600)
+    os.mkfifo(ready_fifo, 0o600)
+    pid_fifo: Path | None = None
+    if on_pushed is None:
+        pid_fifo = hook_marker.with_name(hook_marker.name + " pids")
+        os.mkfifo(pid_fifo, 0o600)
+    sha_fd = os.open(sha_fifo, os.O_RDWR)
+    ready_fd = os.open(ready_fifo, os.O_RDWR)
+    stop_r, stop_w = os.pipe()
+    write_pre_push_sha_hook(project, sha_fifo=sha_fifo, ready_fifo=ready_fifo, marker=hook_marker)
     errors: list[BaseException] = []
-    stop = threading.Event()
     pushed_shas: list[str] = []
+
     def seed() -> None:
         try:
-            sha = _wait_for_pushed_sha(sha_path, stop)
+            sha = _read_pushed_sha(sha_fd, stop_r)
             if sha is None:
                 return
             pushed_shas.append(sha)
             if on_pushed is not None:
                 on_pushed(sha)
             else:
-                fake_gh.serve_blocking_process(
-                    f"GET repos/{BASE_REPOSITORY}/pulls/{PR_NUMBER}",
-                    pid_file=hook_marker.with_name(hook_marker.name + " pids"),
-                )
-            ready_path.write_text("ready\n")
+                assert pid_fifo is not None
+                fake_gh.serve_blocking_process(f"GET repos/{BASE_REPOSITORY}/pulls/{PR_NUMBER}", pid_file=pid_fifo)
+            os.write(ready_fd, b"ready\n")
         except BaseException as exc:  # thread failures are re-raised by the test
             errors.append(exc)
-            ready_path.write_text("failed\n")
+            os.write(ready_fd, b"failed\n")
+
     thread = threading.Thread(target=seed, daemon=True)
     thread.start()
-    return RemoteCISeeder(thread, errors, stop, pushed_shas)
+    return RemoteCISeeder(thread, errors, stop_w, pushed_shas, (sha_fd, ready_fd, stop_r))
 
 
 def finish_remote_ci_fake(seeder: RemoteCISeeder) -> None:
     """Stop and join a seeder before its owning test releases fixture state."""
-    seeder.stop.set()
-    seeder.thread.join(timeout=5)
+    os.close(seeder.stop_w)
+    seeder.thread.join(timeout=15)
+    for fd in seeder.fds:
+        os.close(fd)
     assert not seeder.thread.is_alive(), "remote-CI seeding thread did not stop"
     assert seeder.errors == []
 
 
-def _accelerate_empty_ci_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Advance only discovery time after real polls prove stable empty CI.
-
-    Request startup and cancellation keep their real clock and budgets. The
-    original waiter, fetcher, evaluator, and snapshot writer still own every
-    result; unrelated integration tests need not spend 45 seconds discovering
-    that their fixture deliberately has no CI producers.
-    """
+def _virtual_remote_ci_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Advance ``wait_for_remote_ci`` on a virtual monotonic clock with zero wall-clock sleeps."""
     real_wait = remote_ci.wait_for_remote_ci
 
     async def wait(
@@ -187,44 +182,17 @@ def _accelerate_empty_ci_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
         sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
         on_snapshot: Callable[[remote_ci.RemoteCIVerdict], None],
     ) -> remote_ci.RemoteCIVerdict:
-        advance = 0.0
-        observed: remote_ci.RemoteCIVerdict | None = None
+        del monotonic, sleep
+        now = 0.0 if monotonic_started_at is None else monotonic_started_at
 
-        def clock() -> float:
-            return monotonic() + advance
-
-        def persist(verdict: remote_ci.RemoteCIVerdict) -> None:
-            nonlocal observed
-            on_snapshot(verdict)
-            observed = verdict
-
-        async def discovery_sleep(delay: float) -> None:
-            nonlocal advance
-            if (
-                observed is not None
-                and observed.status == "pending"
-                and observed.binding is not None
-                and observed.binding.head_sha == target.pushed_sha
-                and observed.policy is not None
-                and not observed.policy.contexts
-                and observed.active_workflow_count == 0
-                and not observed.required_observations
-                and not observed.advisory_observations
-                and observed.stable_polls >= limits.stable_polls
-            ):
-                advance += max(0.0, limits.discovery_seconds - observed.elapsed_seconds)
-                await sleep(0)
-            else:
-                await sleep(delay)
+        async def advance(delay: float) -> None:
+            nonlocal now
+            now += delay
+            await anyio.sleep(0)
 
         return await real_wait(
-            target,
-            fetcher=fetcher,
-            limits=limits,
-            monotonic=clock,
-            monotonic_started_at=monotonic_started_at,
-            sleep=discovery_sleep,
-            on_snapshot=persist,
+            target, fetcher=fetcher, limits=limits, monotonic=lambda: now,
+            monotonic_started_at=now, sleep=advance, on_snapshot=on_snapshot,
         )
 
     monkeypatch.setattr(remote_ci, "wait_for_remote_ci", wait)
@@ -242,60 +210,28 @@ class NoCIRemote:
         self._tmp_path = tmp_path
         self._seeders: list[RemoteCISeeder] = []
         monkeypatch.setattr(remote_ci, "DEFAULT_LIMITS",
-            remote_ci.RemoteCILimits(poll_seconds=0.01,
-                # Real Git/gh subprocess startup under parallel CI exhausted
-                # a 5-second window; retain this loaded-host safety margin.
-                # Two concurrent 16-worker pytest runs (e.g. overlapping
-                # pre-push gates on one host) exhausted even 15s: the
-                # seeding threads starve behind 32 saturated workers and
-                # the run reports "missing" CI for an evidence payload
-                # that arrives moments later. 45s covers the worst
-                # observed starvation with room to spare; a genuinely
-                # broken harness still fails fast enough for CI.
-                # completion >= discovery is a RemoteCILimits invariant;
-                # the completion window itself is inert here because the
-                # fake gh serves final no-CI evidence during discovery.
-                discovery_seconds=45, completion_seconds=90, request_seconds=10,
-            ),
+            remote_ci.RemoteCILimits(poll_seconds=30, discovery_seconds=60, completion_seconds=120,
+                                     request_seconds=60),
         )
-        _accelerate_empty_ci_discovery(monkeypatch)
+        _virtual_remote_ci_clock(monkeypatch)
 
     def connect(self, repo: Path, bare: Path, *, remote: str = "origin") -> None:
         """Connect *remote* through a GitHub URL and seed exact-SHA no-CI state."""
         raw_remote = f"https://github.com/{self.head_repository}.git"
         git(repo, "config", f"url.{bare.resolve().as_uri()}.insteadOf", raw_remote)
-        remotes = git(repo, "remote").splitlines()
-        if remote in remotes:
-            git(repo, "remote", "set-url", remote, raw_remote)
-        else:
-            git(repo, "remote", "add", remote, raw_remote)
-
+        git(repo, "remote", "set-url" if remote in git(repo, "remote").splitlines() else "add", remote, raw_remote)
         branch = git(repo, "branch", "--show-current")
-        initial_sha = git(repo, "rev-parse", "HEAD")
-        self._serve_pr(branch=branch, head_sha=initial_sha)
+        seed_pr_identity(self._fake_gh, branch=branch, head_sha=git(repo, "rev-parse", "HEAD"), title="Fixture PR")
 
         def seed_pushed(head_sha: str) -> None:
-            """Rebind PR identity to the pushed SHA, then serve its no-CI catalog.
-
-            Both calls stay on ``self`` so a test can replace either half (the
-            mixed-case identity test overrides both) without touching the seeder.
-            """
-            self._serve_pr(branch=branch, head_sha=head_sha)
-            self._serve_no_ci(branch=branch, head_sha=head_sha)
+            seed_pr_identity(self._fake_gh, branch=branch, head_sha=head_sha, title="Fixture PR")
+            serve_no_ci_evidence(self._fake_gh, branch=branch, head_sha=head_sha)
 
         marker = self._tmp_path / f"remote-ci-{len(self._seeders)}"
-        self._seeders.append(
-            start_remote_ci_fake(repo, self._fake_gh, marker, on_pushed=seed_pushed)
-        )
+        self._seeders.append(start_remote_ci_fake(repo, self._fake_gh, marker, on_pushed=seed_pushed))
 
     def finish(self) -> None:
         """Join each seeding thread and surface its failure in the owning test."""
         for seeder in self._seeders:
             finish_remote_ci_fake(seeder)
             assert seeder.pushed_shas, "real push never reached the pre-push hook"
-
-    def _serve_pr(self, *, branch: str, head_sha: str) -> None:
-        seed_pr_identity(self._fake_gh, branch=branch, head_sha=head_sha, title="Fixture PR")
-
-    def _serve_no_ci(self, *, branch: str, head_sha: str) -> None:
-        serve_no_ci_evidence(self._fake_gh, branch=branch, head_sha=head_sha)
