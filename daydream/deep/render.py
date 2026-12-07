@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 # Merge and diagram steps share this heading for idempotent replacement.
@@ -66,13 +67,15 @@ def insert_diagrams_section(report_text: str, blocks: str) -> str:
 
 def insert_review_context(
     report_text: str, context: dict[str, Any], terminal_result: dict[str, Any] | None = None, *,
-    findings_count: int = 0,
+    findings_count: int = 0, confidence: Mapping[str, Any] | None = None,
 ) -> str:
     """Replace the host summary while retaining warnings, diagrams and finding sections."""
     from daydream.review_reporting import render_review_context
 
     lines = _remove_section(report_text.split('\n'), '## Review outcome')
-    section = render_review_context(context, terminal_result, findings_count=findings_count).split('\n')
+    section = render_review_context(
+        context, terminal_result, findings_count=findings_count, confidence=confidence,
+    ).split('\n')
     anchor = next((i for i, line in enumerate(lines) if line.strip() == _REVIEW_HEADING), None)
     if anchor is None:
         lines = [*section, '', *lines]

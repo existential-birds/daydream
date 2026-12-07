@@ -27,6 +27,7 @@ from daydream.review_source_refs import (
     source_revision,
     validate_source_refs,
 )
+from daydream.severity import model_facing_levels
 
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 4096}
 _ID = {"type": "string", "maxLength": 512}
@@ -204,13 +205,6 @@ REQUIRED_PHASES = ["challenge", "cross_assignment"]
 INVESTIGATION_KINDS = frozenset({"discovery", "follow_up", "cross_assignment"})
 WORK_KINDS = [*sorted(INVESTIGATION_KINDS), "challenge"]
 CONFIDENCE_SCORER_VERSION = 1
-_CONFIDENCE_LEVEL_LABELS = (
-    "Critical problems",
-    "Critical problems",
-    "Significant bugs",
-    "Implementation issues",
-    "Minor polish",
-)
 REVIEW_CONFIDENCE_CRITERIA: tuple[str, ...] = (
     "Critical problems: the change is broken or unsafe on a main path "
     "(data loss, a security hole, or a crash) and needs rework before merge.",
@@ -241,12 +235,10 @@ def scored_confidence(
         rationale = "Complete review with no findings."
     else:
         counts = Counter(finding["payload"]["severity"] for finding in findings)
-        breakdown = ", ".join(f"{counts[sev]} {sev}" for sev in severity_enum_schema()["enum"] if counts[sev])
+        breakdown = ", ".join(f"{counts[sev]} {sev}" for sev in model_facing_levels() if counts[sev])
         total = len(findings)
-        rationale = (
-            f"{_CONFIDENCE_LEVEL_LABELS[score]}: {total} "
-            f"finding{'' if total == 1 else 's'} to resolve ({breakdown})."
-        )
+        label = REVIEW_CONFIDENCE_CRITERIA[score].split(":", 1)[0]
+        rationale = f"{label}: {total} finding{'' if total == 1 else 's'} to resolve ({breakdown})."
     return {
         "score": score,
         "rationale": rationale,

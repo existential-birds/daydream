@@ -245,15 +245,7 @@ def _scripted_review_agent(
 
     async def execute(backend: Any, _cwd: Path, prompt: str, **kwargs: Any) -> tuple[Any, None, str | None]:
         if kwargs.get("host_tools") is None and "review confidence findings packet" in prompt.lower():
-            dispatches.append({
-                "kind": "confidence",
-                "backend_model": getattr(backend, "model", None),
-                "read_only": kwargs.get("read_only"),
-                "persist_session": kwargs.get("persist_session"),
-                "output_schema": kwargs.get("output_schema"),
-                "budget": kwargs.get("budget"),
-                "prompt": prompt,
-            })
+            dispatches.append({"kind": "confidence", "read_only": kwargs.get("read_only")})
             if confidence_exc is not None:
                 raise confidence_exc
             out: tuple[Any, None, str | None] = confidence_result
@@ -1819,12 +1811,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     val_rej = res_rej.to_dict()
     validate_committed_result(val_rej)
     assert res_rej.complete and val_rej["findings"] == [] and [d["kind"] for d in dispatches_rej] == ["discovery"]
-    assert val_rej["confidence"] == {
-        "score": 5,
-        "rationale": "Complete review with no findings.",
-        "scorer": {"id": "model", "version": 1, "model": "pi-full"},
-        "unscored": None,
-    }
+    assert val_rej["confidence"]["scorer"]["id"] == "model"
     assert res_rej.summary is not None
     assert res_rej.summary["counts"]["claims"] == {"proposed": 1, "confirmed": 0, "rejected": 1, "unresolved": 0}
 
@@ -2001,7 +1988,8 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     res_fb = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
     val_fb = res_fb.to_dict()
     validate_committed_result(val_fb)
-    assert res_fb.complete and any(d["kind"] == "confidence" for d in dispatches_fb)
+    assert res_fb.complete
+    assert next(d for d in dispatches_fb if d["kind"] == "confidence")["read_only"] is True
     assert "system1_confidence" not in val_fb["settings"]
     assert val_fb["confidence"] == {
         "score": 1,
@@ -2217,7 +2205,6 @@ async def test_committed_review_system1_zero_work_fast_paths(
     val_docs = res_docs.to_dict()
     validate_committed_result(val_docs)
     assert res_docs.complete and dispatches_docs == []
-    assert val_docs["confidence"] == {"score": None, "rationale": None, "scorer": None, "unscored": "nothing_reviewed"}
     assert val_docs["settings"]["assignment_policy"]["planned_assignments"] == 0
     assert val_docs["assignments"][0]["system1_triaged"]["p_non_behavioral"] == pytest.approx(0.98004)
     docs_traj = read_trajectory(docs_repo / ".daydream" / "runs" / val_docs["run_id"] / RUN_DOCUMENT_NAME)

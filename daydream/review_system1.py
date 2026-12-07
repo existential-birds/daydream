@@ -207,9 +207,8 @@ BATCH_PAIR_COUPLING_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guar
     ),
 })
 
-REVIEW_CONFIDENCE_QUESTION_KEY = "merge_readiness"
 REVIEW_CONFIDENCE_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
-    REVIEW_CONFIDENCE_QUESTION_KEY: ScoreQuestion(
+    "merge_readiness": ScoreQuestion(
         instructions="Rate how ready this reviewed change is to merge, given the review's confirmed findings.",
         criteria=REVIEW_CONFIDENCE_CRITERIA,
     ),
@@ -1564,17 +1563,17 @@ async def score_review_confidence(
         session_id=session_id,
         record_usage=True,
     )
-    response = outcome.response if outcome.ok and not injection_detected(outcome) else None
-    answer = outcome.score(REVIEW_CONFIDENCE_QUESTION_KEY) if response is not None else None
-    if response is None or answer is None:
+    answer = None if injection_detected(outcome) else outcome.score("merge_readiness")
+    if answer is None:
         logger.warning(
             "daydream system1: review confidence unusable (fallback=%s, injection=%s)",
             outcome.fallback_reason,
             outcome.noul(INJECTION_QUESTION_KEY),
         )
         return None
+    assert outcome.response is not None
     meta: dict[str, Any] = {
-        "model": response.model,
+        "model": outcome.response.model,
         "score": answer.score,
         "injection_probability": outcome.noul(INJECTION_QUESTION_KEY),
     }

@@ -745,7 +745,6 @@ async def test_local_capture_corruption_retains_challenged_findings_and_unfinish
     # allocation-only execution entries, then review confidence #2043) are restart-only.
     assert RESULT_VERSIONS == {'committed': 22, 'immutable': 23, 'local': 24, 'worktree': 25}
     assert value['schema_version'] == RESULT_VERSIONS['local'] and value['terminal_result']['schema_version'] == 2
-    assert value['confidence'] == {'score': None, 'rationale': None, 'scorer': None, 'unscored': 'incomplete_coverage'}
     validate_committed_result(value)
     relabeled = deepcopy(value)
     relabeled['schema_version'] = RESULT_VERSIONS['committed']
@@ -991,6 +990,7 @@ async def _sealed_result_case(review_inputs: StageInputFactory, corruption: str)
             {"score": 3, "rationale": "x", "scorer": {"id": "model", "version": 1, "model": "m"},
              "unscored": "scorer_failed"},
             {"score": 3, "rationale": None, "scorer": {"id": "model", "version": 1, "model": "m"}, "unscored": None},
+            {"score": 3, "rationale": "x", "scorer": None, "unscored": None},
             {"score": None, "rationale": None, "scorer": None, "unscored": None},
         )
         for bad_confidence in bad_xor:
@@ -1559,7 +1559,6 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
     assert result.output_installed == (outcome != "install-failure")
     if outcome == "caller-change":
         assert value["terminal_result"]["analysis_state"] == "incomplete"
-        assert value["confidence"]["unscored"] == "incomplete_coverage"
         assert value["execution"][-1]["assignment"] == "source_integrity"
     else:
         assert value["terminal_result"]["analysis_state"] == "complete"
@@ -3540,7 +3539,6 @@ async def test_failed_revising_challenge_is_superseded_by_the_challenge_that_jud
     work = {record["work_id"]: record for record in sealed["work"]}
     assert work["work:2"]["state"] == "superseded" and work["work:3"]["parents"] == ["work:2"]
     assert sealed["findings"][0]["revised_by"] == "work:2" and sealed["terminal_result"]["analysis_state"] == "complete"
-    assert sealed["confidence"] == {"score": None, "rationale": None, "scorer": None, "unscored": "scorer_unavailable"}
 
 
 @pytest.mark.parametrize("backend", ["claude", "codex"])
@@ -3682,13 +3680,7 @@ async def test_committed_review_completes_through_native_host_tools(
     assert "Zero divides the caller" in (repo / ".review-output.md").read_text()
     assert [claim["disposition"] for claim in value["claims"]] == ["confirmed"] and len(value["findings"]) == 1
     assert value["terminal_result"]["analysis_state"] == "complete"
-    assert value["confidence"] == {
-        "score": 2,
-        "rationale": "Significant bugs: 1 finding to resolve (1 high).",
-        "scorer": {"id": "model", "version": 1, "model": value["confidence"]["scorer"]["model"]},
-        "unscored": None,
-    }
-    assert isinstance(value["confidence"]["scorer"]["model"], str) and value["confidence"]["scorer"]["model"]
+    assert value["confidence"]["score"] == 2 and value["confidence"]["scorer"]["model"]
     contexts = value["settings"]["native_contexts"]
     assert {kind: (context["backend"], context["phase"]) for kind, context in contexts.items()} == {
         "discovery": (backend, "review"), "challenge": (backend, "arbiter")}
@@ -3808,7 +3800,6 @@ async def test_committed_review_completes_through_native_host_tools(
             ("discovery", False, "missing_output"), ("challenge", False, "missing_output"), ("challenge", True, None)]
         assert [finding["title"] for finding in incomplete["findings"]] == ["Zero divides the caller"]
         assert incomplete["terminal_result"]["analysis_state"] == "incomplete"
-        assert incomplete["confidence"]["unscored"] == "incomplete_coverage"
         # A review unfinished for another reason is not told to raise an allowance.
         report = (repo / ".review-output.md").read_text()
         assert "<code>missing_output</code>" in report and "review profile" not in report

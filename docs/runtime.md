@@ -323,13 +323,13 @@ scale:
 | `2` | Significant bugs |
 | `0`–`1` | Critical problems |
 
-A review seals `unscored` (`score`, `rationale` and `scorer` all `null`) with one of four
-reasons: `incomplete_coverage` when `terminal_result.analysis_state` is not `complete`;
-`nothing_reviewed` when there is no diff or every target was host-decided (binary or System 1
-non-behavioral triage) so no investigation work ran; `scorer_unavailable` when no scorer can
-run; or `scorer_failed` when the judge returned no usable answer, tripped the injection guard,
-hit an error/stop, or could not be funded by the remaining schedule ledger. Scorer failures are
-logged, never fail the review and never append to `execution`.
+A review seals `unscored` with one of four reasons: `incomplete_coverage` when
+`terminal_result.analysis_state` is not `complete`; `nothing_reviewed` when there is no diff or
+every target was host-decided (binary or System 1 non-behavioral triage) so no investigation work
+ran; `scorer_unavailable` when no scorer can run; or `scorer_failed` when no scorer returned a
+usable answer (an error, a stop, an unusable or injection-flagged answer, or a judge the
+remaining schedule ledger could not fund). Scorer failures are logged, never fail the review and
+never append to `execution`.
 
 Otherwise, a review with no delivered findings seals `5` without calling a judge (`scorer`
 still names the scorer that would have judged), and a review with delivered findings calls one
@@ -359,7 +359,8 @@ first>).` for `0`–`4`). `Review.seal` enforces final coverage and `nothing_rev
 sealing, and `validate_committed_result` enforces three invariants after schema validation:
 (1) `score`, `rationale` and `scorer` are all non-null iff `unscored` is `null`; (2) a non-complete
 result must carry `unscored == "incomplete_coverage"`, and a complete result must not; and
-(3) `score == 5` requires `findings == []`.
+(3) `score == 5` requires `findings == []`. The score appears on the console outcome line and in
+the report's "Review outcome" section.
 
 ### Assignment policy and work
 
@@ -640,9 +641,8 @@ may record `cross_assignment` as `complete (noop=True)` ONLY when zero local tar
 unfinished, a complete import-graph scan finds zero cross-batch import edges, injection checks
 are clean, and `p_cross_needed < threshold` (validated by `validate_committed_result`); when
 `cross_assignment` runs, top-K coupled batch pairs and bounded untrusted excerpts are supplied
-to focus investigation. Standalone `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE=1` enables System 1
-scoring for [review confidence](#review-confidence) without requiring `DAYDREAM_SYSTEM1_ENABLED`
-or enabling any other System 1 feature.
+to focus investigation. Standalone `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` is described under
+[review confidence](#review-confidence).
 
 ### Captured local source
 

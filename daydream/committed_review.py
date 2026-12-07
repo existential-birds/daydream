@@ -1868,28 +1868,20 @@ def _remaining(ledger: BudgetLedger) -> int:
     return remaining
 
 
-def _backend_model(backend: Any) -> str | None:
-    raw = getattr(backend, "model", None)
-    return raw if isinstance(raw, str) and raw.strip() else None
-
-
 def _confidence_packet(review: Review, findings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Build one bounded, severity-ordered findings packet for both confidence judges."""
-    ordered = sorted(
-        findings,
-        key=lambda finding: SEVERITY_RANK.get(str(finding["payload"]["severity"]), 1),
-    )
+    ordered = sorted(findings, key=lambda finding: SEVERITY_RANK[finding["payload"]["severity"]])
     entries = [
         {
             "severity": finding["payload"]["severity"],
-            "file": truncate_utf8_to_budget(str(finding["payload"]["file"]), _CONFIDENCE_FIELD_MAX_BYTES),
             "line": finding["payload"]["line"],
-            "title": truncate_utf8_to_budget(str(finding["title"]), _CONFIDENCE_FIELD_MAX_BYTES),
-            "claim": truncate_utf8_to_budget(str(finding["payload"]["claim"]), _CONFIDENCE_FIELD_MAX_BYTES),
-            "trigger": truncate_utf8_to_budget(str(finding["payload"]["trigger"]), _CONFIDENCE_FIELD_MAX_BYTES),
-            "consequence": truncate_utf8_to_budget(
-                str(finding["payload"]["consequence"]), _CONFIDENCE_FIELD_MAX_BYTES,
-            ),
+            **{
+                key: truncate_utf8_to_budget(
+                    finding[key] if key == "title" else finding["payload"][key],
+                    _CONFIDENCE_FIELD_MAX_BYTES,
+                )
+                for key in ("file", "title", "claim", "trigger", "consequence")
+            },
         }
         for finding in ordered[:_CONFIDENCE_MAX_FINDINGS]
     ]
@@ -2268,6 +2260,7 @@ class _Schedule:
                     _confidence_judge_prompt(packet),
                     phase=DaydreamPhase.CHALLENGE,
                     output_schema=strict_object({"score": {"type": "integer", "minimum": 0, "maximum": 4}}),
+                    require_full_schema=True,
                     read_only=True,
                     persist_session=False,
                     budget=budget,
@@ -2275,13 +2268,7 @@ class _Schedule:
         except Exception as exc:  # noqa: BLE001 -- scorer failures never raise or fail the review
             logger.warning("Review confidence model judge failed (%s): %s", type(exc).__name__, exc)
             return None
-        if (
-            stop is not None
-            or not isinstance(output, dict)
-            or set(output) != {"score"}
-            or type(output["score"]) is not int
-            or not 0 <= output["score"] <= 4
-        ):
+        if stop is not None or not isinstance(output, dict) or type(output["score"]) is not int:
             logger.warning(
                 "Review confidence model judge returned unusable result (stop=%s, output_type=%s)",
                 stop.code if stop is not None else None,
@@ -2301,15 +2288,14 @@ class _Schedule:
         s1_client = resolve_system1_confidence_client(self._system1_env)
         model_backend = None if self.settings.get("hosted_policy") else self.backends["challenge"]
         if s1_client is None and model_backend is None:
-            review.record_confidence(unscored_confidence("scorer_unavailable"))
             return
         findings = review.findings()
         if not findings:
-            scorer_id, model = (
-                ("system1", s1_client.config.model)
-                if s1_client is not None
-                else ("model", _backend_model(model_backend))
-            )
+            if s1_client is not None:
+                scorer_id, model = "system1", s1_client.config.model
+            else:
+                assert model_backend is not None
+                scorer_id, model = "model", model_backend.model
             review.record_confidence(scored_confidence(5, (), scorer_id=scorer_id, model=model))
             return
         packet = _confidence_packet(review, findings)
@@ -2334,7 +2320,7 @@ class _Schedule:
             model_score = await self._score_with_reviewer_model(model_backend, packet)
             if model_score is not None:
                 review.record_confidence(
-                    scored_confidence(model_score, findings, scorer_id="model", model=_backend_model(model_backend)),
+                    scored_confidence(model_score, findings, scorer_id="model", model=model_backend.model),
                 )
                 return
         review.record_confidence(unscored_confidence("scorer_failed"))

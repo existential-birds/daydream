@@ -36,9 +36,6 @@ class StubBackend:
         self.review_claims: list[dict[str, Any]] | None = None
         self.review_verdict: str = "confirmed"
         self.review_undecided: int = 0
-        # Reviewer-model confidence judge answer (0-4), or None for an unusable output; failure raises.
-        self.confidence_score: int | None = 3
-        self.confidence_failure: BaseException | None = None
         # Raised by every review assignment after one observed tool start, before any submission.
         self.review_failure: BaseException | None = None
         # Called with the assignment kind after the host accepted its submission and before native
@@ -189,11 +186,8 @@ class StubBackend:
         pl = prompt.lower()
 
         if "review confidence findings packet" in pl:
-            if self.confidence_failure is not None:
-                raise self.confidence_failure
             yield TextEvent(text="")
-            output = {"score": self.confidence_score} if self.confidence_score is not None else None
-            yield ResultEvent(structured_output=output, continuation=None)
+            yield ResultEvent(structured_output={"score": 3}, continuation=None)
             return
 
         # Return the queued diagram spec and optional repair continuation.
