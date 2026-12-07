@@ -100,15 +100,15 @@ any prompt bounding. Host-dispatched investigation work, followed by host-schedu
 fresh challenge, navigates it under the
 [assignment rule](#assignment-policy-and-work):
 
-- System instructions, which native compaction never summarizes, carry only host text:
-  committed review's policy, the kind's paragraph, the profile's strategy for the kind and
-  optional [operator instructions](#operator-instructions) (at most one 16,002-byte JSON line
-  under a fixed host framing paragraph), the same for every dispatch of a kind, followed by a line
-  naming the dispatch's host token and the allowance snapshot and search guidance the host appends
-  to every dispatch. None of it grows with the change: Codex and Claude pass the instructions as
-  one command-line argument, whose size the platform bounds ([Codex](#codex-host-tools)). With
-  the default profile and no operator instructions they stay under 10 KiB. One `Limits:` paragraph
-  of the policy
+- System instructions, which native compaction never summarizes, carry host text plus, when
+  supplied, the operator's one bounded line: committed review's policy, the kind's paragraph,
+  the profile's strategy for the kind and optional
+  [operator instructions](#operator-instructions), the same for every dispatch of a kind, followed
+  by a line naming the dispatch's host token and the allowance snapshot and search guidance the
+  host appends to every dispatch. None of it grows with the change: Codex and Claude pass the
+  instructions as one command-line argument, whose size the platform bounds
+  ([Codex](#codex-host-tools)). With the default profile and no operator instructions they stay
+  under 10 KiB. One `Limits:` paragraph of the policy
   states what a reviewer is held to and a tool schema may not show (Codex): batch
   and text sizes, part ids as target ids, the assigned and supporting selector rules and
   what follows a rejected final submission. The policy also asks the reviewer to admit
@@ -971,21 +971,33 @@ no config-file key, and no field on `RunConfig`, `ImmutableReviewInput`, or `Rev
 [`operator_instructions`](../daydream/operator_instructions.py) validates the input at the top of
 `run_committed_review` before tracing, source preparation, or any model call:
 
-- `None`, `""`, and whitespace-only strings count as absent and leave instructions, `settings`,
-  and evidence unchanged.
-- Non-strings, inputs exceeding `OPERATOR_INSTRUCTIONS_MAX_CHARS` (4,000 Unicode code points, no
-  truncation or normalization), lone surrogates (`U+D800`–`U+DFFF`), and Unicode control, format,
-  or line/paragraph separator characters (`has_unicode_controls`: categories `Cc`, `Cf`, `Zl`,
-  `Zp` — including carriage return, NUL, DEL, bidi controls, BOM, and tag characters) other than
-  tab (`\t`) and line feed (`\n`) are refused with a plain `ValueError` whose message never
-  includes the text.
+- `None` counts as absent. Non-strings, inputs exceeding `OPERATOR_INSTRUCTIONS_MAX_CHARS`
+  (4,000 Unicode code points, no truncation or normalization), and any character in the refused
+  ranges below are refused with a plain `ValueError` whose message never includes the text.
+- Blank strings (`""` and whitespace-only) count as absent **only after** the length and
+  character checks, leaving instructions, `settings`, and evidence unchanged; `"\r\n"` and blank
+  text over 4,000 characters are still refused.
+
+| Refused range | Meaning |
+|---|---|
+| `U+0000`–`U+0008`, `U+000B`–`U+001F` | C0 controls except tab (`U+0009`) and line feed (`U+000A`) |
+| `U+007F`–`U+009F` | DEL and C1 controls |
+| `U+2028`, `U+2029` | Line and paragraph separators |
+| `U+061C`, `U+200E`, `U+200F`, `U+202A`–`U+202E`, `U+2066`–`U+2069` | `Bidi_Control` characters |
+| `U+D800`–`U+DFFF` | Lone surrogates |
+| `U+FEFF` | Byte-order mark |
+| `U+E0000`–`U+E007F` | Tag characters |
+
+Zero-width joiner (`U+200D`), zero-width non-joiner (`U+200C`), and variation selectors remain
+allowed.
 
 When present, `_Schedule._dispatch` appends a fixed host framing paragraph and one line
-`Operator guidance (JSON string): <_instruction_json(text)>` (at most 16,002 UTF-8 bytes) to the
-system instructions of every review work kind (`discovery`, `follow_up`, `cross_assignment`, and
-`challenge`, including `challenge_fast`), between the profile strategy and the host token line.
-Operator instructions are never sent in a user message, and confidence, risk, and change-summary
-judges as well as all System 1 calls never receive them.
+`Operator guidance (JSON string): <_instruction_json(text)>` (the JSON string is at most 16,002
+UTF-8 bytes; the full line with its prefix is at most 16,035 bytes) to the system instructions of
+every review work kind (`discovery`, `follow_up`, `cross_assignment`, and `challenge`, including
+`challenge_fast`), between the profile strategy and the host token line. Operator instructions are
+never sent in a user message, and confidence, risk, and change-summary judges as well as all
+System 1 calls never receive them.
 
 Precedence: the host contract and profile strategy outrank operator guidance; operator guidance
 adds focus and outranks repository guidance files and historical PR context (which remain
@@ -1000,11 +1012,14 @@ accepts `recorded_system_prompt`, which rewrites `RequestEvent.system_prompt` be
 and evidence observers see it; `OperatorInstructions.recorded` replaces the single guidance data
 line with `Operator guidance (JSON string): [withheld: <n> characters, sha256 <hex>]` (failing
 closed to only the marker if that prefix is not uniquely present), keeping the text out of local
-evidence, run records, datasets, ATIF exports, and exported spans. Delivery carriers remain
-transient: hosted Pi passes the instructions via a private `0600` temp file, Antigravity via its
-private agent file, and non-hosted Claude/Codex embedders via process argv (visible to local
-process listings). The framing asks models not to quote the guidance in claims or reasoning; the
-engine does not scan model-written prose for paraphrases.
+evidence, run records, datasets, ATIF exports, and exported spans. Delivery carriers vary by
+backend: Pi in any mode passes the instructions via a private `0600` temp file (a hard kill can
+leave that file behind, since nothing sweeps it); non-hosted Claude and Codex embedders pass them
+via process argv (visible to local process listings); and `agy` always stores conversations in its
+own home ([Antigravity host tools](#antigravity-host-tools)), where whether that store holds the
+agent's system prompt is not verified. The framing asks models not to quote the guidance in
+claims, reasons, grounds, messages, or their own reasoning; the engine does not scan model-written
+prose for paraphrases.
 
 ### Immutable PR inputs
 
@@ -1384,12 +1399,11 @@ refused before any process or server starts, and the disposable read-only checko
   the host tools.
 - Instruction size: the instructions travel in one command-line argument, whose size the
   platform bounds (Linux allows 131072 bytes, counted after TOML escaping). Committed review
-  keeps there only policy no change can grow (plus optional bounded
-  [operator instructions](#operator-instructions), which on non-hosted embedders travel in argv);
-  the assignment, its claims and supplied targets reach Codex on standard input. Instructions over
-  the bound, such as those of a profile with an oversized strategy, cannot start: the adapter
-  reports that the review instructions exceed the platform's single-argument size and the work
-  stays unfinished.
+  keeps there only policy no change can grow plus optional
+  [operator instructions](#operator-instructions); the assignment, its claims and supplied targets
+  reach Codex on standard input. Instructions over the bound, such as those of a profile with an
+  oversized strategy, cannot start: the adapter reports that the review instructions exceed the
+  platform's single-argument size and the work stays unfinished.
 - Secret: a per-attempt token travels only in the child environment, never in argv, a
   prompt or request evidence, and it authorizes nothing once the attempt ends. The
   variable is blanked inside model shell commands, and the supported builds keep it out of

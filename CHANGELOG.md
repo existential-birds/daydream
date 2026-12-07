@@ -11,13 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Bounded operator custom instructions on `CommittedReviewRequest.operator_instructions`
   (`daydream/operator_instructions.py`, up to 4,000 Unicode code points; no CLI flag or
-  config-file key). Validated before tracing, source preparation, or dispatch and composed as a
-  single JSON-encoded line into the system instructions of review work (`discovery`, `follow_up`,
-  `cross_assignment`, `challenge`) only — never judges, System 1 calls, or user turns. Sealed
-  `settings.operator_instructions` records only `{"characters", "sha256"}` (no schema version
-  change), and `agent.run_agent(..., recorded_system_prompt=...)` replaces the guidance line in
-  `RequestEvent.system_prompt` with a size-and-digest marker before local evidence and spans
-  record it ([#2045](https://github.com/existential-birds/daydream/issues/2045)).
+  config-file key). Validated before tracing, source preparation, or dispatch — refusing carriage
+  return (embedders must normalize line endings before calling), other C0/DEL/C1 controls except
+  tab and line feed, Unicode line/paragraph separators, `Bidi_Control` characters, lone surrogates,
+  BOM, and tag characters — and composed as a single JSON-encoded line into the system instructions
+  of review work (`discovery`, `follow_up`, `cross_assignment`, `challenge`) only, never judges,
+  System 1 calls, or user turns. Sealed `settings.operator_instructions` records only
+  `{"characters", "sha256"}` (no schema version change), and `agent.run_agent` applies the caller's
+  `recorded_system_prompt` (`OperatorInstructions.recorded` replaces the guidance line with a
+  size-and-digest marker) before local evidence and spans record `RequestEvent.system_prompt`
+  ([#2045](https://github.com/existential-birds/daydream/issues/2045)).
 
 ### Changed
 

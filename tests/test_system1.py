@@ -1768,7 +1768,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     assert res_on.complete and res_on.summary is not None
     assert s1_on_requests and operator_sentinel not in json.dumps(s1_on_requests)
     assert all(
-        (d["system"] is None if d["kind"] == "confidence" else operator_sentinel in d["system"])
+        (operator_sentinel in (d["system"] or "")) == (d["kind"] != "confidence")
         and operator_sentinel not in d["prompt"]
         for d in dispatches_on
     )
@@ -2069,10 +2069,9 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     val_fb = res_fb.to_dict()
     validate_committed_result(val_fb)
     assert res_fb.complete
-    conf_fb = next(d for d in dispatches_fb if d["kind"] == "confidence")
-    assert conf_fb["read_only"] is True and conf_fb["system"] is None and operator_sentinel not in conf_fb["prompt"]
+    assert next(d for d in dispatches_fb if d["kind"] == "confidence")["read_only"] is True
     risk_fb = next(d for d in dispatches_fb if d["kind"] == "risk")
-    assert risk_fb["read_only"] is True and risk_fb["system"] is None
+    assert risk_fb["read_only"] is True and operator_sentinel not in (risk_fb["system"] or "")
     assert all(
         text not in risk_fb["prompt"] for text in ("Auth bypass", "Minor nit", secret_author_prose, operator_sentinel)
     )

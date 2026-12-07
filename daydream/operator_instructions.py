@@ -8,13 +8,22 @@ local evidence, and spans (recording only its character count and SHA-256).
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
-
-from daydream.backends import has_unicode_controls
 
 OPERATOR_INSTRUCTIONS_MAX_CHARS = 4_000
 OPERATOR_GUIDANCE_LINE = "Operator guidance (JSON string): "
-_HEX_DIGITS = frozenset("0123456789abcdef")
+_REFUSED_CHARS = re.compile(
+    "["
+    "\x00-\x08\x0b-\x1f"  # C0 controls except tab and line feed
+    "\x7f-\x9f"  # DEL and C1 controls
+    "\u2028\u2029"  # line and paragraph separators
+    "\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"  # Bidi_Control
+    "\ud800-\udfff"  # lone surrogates
+    "\ufeff"  # byte-order mark
+    "\U000e0000-\U000e007f"  # tag characters
+    "]"
+)
 
 
 @dataclass(frozen=True)
@@ -22,22 +31,17 @@ class OperatorInstructions:
     """Validated operator guidance; text is kept out of repr and recorded telemetry."""
 
     text: str = field(repr=False)
-    characters: int = field(init=False)
-    sha256: str = field(init=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "characters", len(self.text))
-        object.__setattr__(self, "sha256", hashlib.sha256(self.text.encode("utf-8")).hexdigest())
 
     @property
     def descriptor(self) -> dict[str, int | str]:
         """Sealed-result descriptor holding only length and SHA-256, never the text."""
-        return {"characters": self.characters, "sha256": self.sha256}
+        return {"characters": len(self.text), "sha256": hashlib.sha256(self.text.encode("utf-8")).hexdigest()}
 
     @property
     def marker(self) -> str:
         """Self-describing replacement for the guidance line in evidence and spans."""
-        return f"{OPERATOR_GUIDANCE_LINE}[withheld: {self.characters} characters, sha256 {self.sha256}]"
+        desc = self.descriptor
+        return f"{OPERATOR_GUIDANCE_LINE}[withheld: {desc['characters']} characters, sha256 {desc['sha256']}]"
 
     def recorded(self, system_prompt: str) -> str:
         """Replace the single guidance line with its marker; fail closed if not uniquely present."""
@@ -50,12 +54,10 @@ class OperatorInstructions:
 
 
 def validate_operator_instructions(value: object) -> OperatorInstructions | None:
-    """Validate optional operator instructions; blank text counts as absent.
+    """Validate optional operator instructions; blank text counts as absent after length/character checks.
 
-    Refuses non-strings, inputs exceeding ``OPERATOR_INSTRUCTIONS_MAX_CHARS``
-    Unicode code points, lone surrogates, and Unicode control, format, or line/
-    paragraph separator characters (via ``has_unicode_controls``) other than
-    tab and line feed. Error messages never include the text.
+    Refuses non-strings, inputs exceeding ``OPERATOR_INSTRUCTIONS_MAX_CHARS`` Unicode code points,
+    and characters in ``_REFUSED_CHARS``. Error messages never include the text.
     """
     if value is None:
         return None
@@ -63,12 +65,10 @@ def validate_operator_instructions(value: object) -> OperatorInstructions | None
         raise ValueError("operator instructions must be a string")
     if len(value) > OPERATOR_INSTRUCTIONS_MAX_CHARS:
         raise ValueError(f"operator instructions exceed {OPERATOR_INSTRUCTIONS_MAX_CHARS} characters: {len(value)}")
-    for index, ch in enumerate(value):
-        if ch in ("\n", "\t"):
-            continue
-        code = ord(ch)
-        if 0xD800 <= code <= 0xDFFF or has_unicode_controls(ch):
-            raise ValueError(f"operator instructions contain refused character U+{code:04X} at index {index}")
+    if match := _REFUSED_CHARS.search(value):
+        raise ValueError(
+            f"operator instructions contain refused character U+{ord(match[0]):04X} at index {match.start()}"
+        )
     if not value.strip():
         return None
     return OperatorInstructions(value)
@@ -82,16 +82,6 @@ def is_valid_operator_instructions_descriptor(value: object) -> bool:
     return (
         type(characters) is int
         and 1 <= characters <= OPERATOR_INSTRUCTIONS_MAX_CHARS
-        and isinstance(digest, str)
-        and len(digest) == 64
-        and all(ch in _HEX_DIGITS for ch in digest)
+        and type(digest) is str
+        and bool(re.fullmatch(r"[0-9a-f]{64}", digest))
     )
-
-
-__all__ = [
-    "OPERATOR_GUIDANCE_LINE",
-    "OPERATOR_INSTRUCTIONS_MAX_CHARS",
-    "OperatorInstructions",
-    "is_valid_operator_instructions_descriptor",
-    "validate_operator_instructions",
-]

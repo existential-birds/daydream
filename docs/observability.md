@@ -65,9 +65,8 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
   SHA-256), so a signal snapshot stays valid while the document grows.
 - **Privacy.** Local evidence uses the same redaction as before (credentials, keys and
   user paths), not the remote export scrubbing, which stays for remote destinations and
-  the opt-in `local` trace file below. For [operator instructions](runtime.md#operator-instructions),
-  `agent.run_agent` rewrites `RequestEvent.system_prompt` before observers run so both local
-  evidence and exported spans record only the size-and-digest marker in place of the guidance line.
+  the opt-in `local` trace file below; [operator instructions](runtime.md#operator-instructions)
+  are recorded only as their size-and-digest marker.
 - **Consumers.** Archive, evaluation, `daydream summarize`, PR run info and dataset
   capture read documents through one checked read that reduces them to a view.
   Dataset run records (`daydream.run.v5`) embed each document's exact lines with their
@@ -167,9 +166,7 @@ Claude host-tool attempts record the same lifecycle facts with `backend: claude`
 authority closure, native settlement, cleanup (the in-process MCP session ended after
 the client disconnected) and host call/rejection counts, on every exit path. Host
 calls keep their native `mcp__daydream__<tool>` names in the trajectory, and the
-assignment instructions are recorded as supplied system instructions (with any
-[operator instructions](runtime.md#operator-instructions) line replaced by its size-and-digest
-marker). A
+assignment instructions are recorded as supplied system instructions. A
 `claude_native_capacity` diagnostic records the context window and output limit from
 terminal model usage with `preflight: unavailable`; absent values stay absent. See
 [Claude host tools](runtime.md#claude-host-tools).
@@ -181,8 +178,7 @@ authority closure, native settlement, cleanup (the loopback server stopped after
 process was reaped) and host call/rejection counts, on every exit path. Host calls keep
 their bare tool names in the trajectory, as Codex reports them; a rejected call is a
 failed tool result, and the request event carries the assignment instructions as its
-system prompt (with any [operator instructions](runtime.md#operator-instructions) line replaced by
-its size-and-digest marker). Every Codex MCP tool result, from the loopback server or any other, is
+system prompt. Every Codex MCP tool result, from the loopback server or any other, is
 recorded as its text blocks joined with newlines, or as JSON for any other content,
 including a result that carries only structured content (earlier releases recorded a
 Python repr). No native capacity diagnostic exists. See
