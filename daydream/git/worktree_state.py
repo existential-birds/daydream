@@ -64,10 +64,6 @@ class RawIndexSnapshot:
     mode: int | None
 
 
-def _key(path: str) -> bytes:
-    return os.fsencode(path)
-
-
 def _write_blob(repo: GitRepo, content: bytes) -> str:
     oid = repo.run("hash-object", "-w", "--stdin", input=content, check="git hash-object failed").stdout
     return oid.decode().strip()
@@ -122,7 +118,7 @@ def snapshot_worktree_paths(repo: Path, paths: Iterable[str], *,
     """Binary-safe worktree states for exact confined paths, in byte order."""
     git = GitRepo(repo)
     return tuple(_worktree_state(git, path, allow_leaf_symlink=allow_leaf_symlink)
-                 for path in sorted(set(paths), key=_key))
+                 for path in sorted(set(paths), key=os.fsencode))
 
 
 def snapshot_untracked_paths(repo: Path, *, include_runtime_artifacts: bool = True) -> dict[str, GitPathState]:
@@ -151,11 +147,11 @@ def snapshot_worktree_delta(repo: Path, ref: str, *, preexisting_untracked: Mapp
     paths = (set(git.confined_changed_paths(ref, runtime_artifacts=False)) | set(preexisting_untracked)
              | {state.path for state in preexisting_gitlinks})
     return tuple(_worktree_state(git, path, allow_leaf_symlink=path in preexisting_untracked)
-                 for path in sorted(paths, key=_key))
+                 for path in sorted(paths, key=os.fsencode))
 
 
 def _tree_states(repo: Path, args: tuple[str, ...], paths: Iterable[str]) -> tuple[GitPathState, ...]:
-    unique = sorted(set(paths), key=_key)
+    unique = sorted(set(paths), key=os.fsencode)
     for path in unique:
         require_confined(repo, path, allow_leaf_symlink=True)
     found: dict[str, GitPathState] = {}
@@ -179,7 +175,7 @@ def snapshot_index(repo: Path) -> IndexSnapshot:
     git = GitRepo(repo)
     tree = git.read("write-tree", check=f"git write-tree failed in {repo}")
     paths = git.paths("diff", "--cached", "--name-only", "HEAD", "--", check=f"git diff --cached failed in {repo}")
-    return IndexSnapshot(tree_sha=tree, paths=tuple(sorted(set(paths), key=_key)))
+    return IndexSnapshot(tree_sha=tree, paths=tuple(sorted(set(paths), key=os.fsencode)))
 
 
 def snapshot_raw_index(repo: Path) -> RawIndexSnapshot:
@@ -212,10 +208,10 @@ def restore_raw_index(repo: Path, snapshot: RawIndexSnapshot) -> None:
 def tree_key(states: Iterable[GitPathState]) -> str:
     """Hash a canonical, length-prefixed sequence of content-only path states."""
     digest = hashlib.sha256()
-    for state in sorted(states, key=lambda item: _key(item.path)):
+    for state in sorted(states, key=lambda item: os.fsencode(item.path)):
         mode = b"-" if state.mode is None else format(state.mode, "o").encode()
         digest_bytes = b"-" if state.digest is None else state.digest.encode()
-        for value in (_key(state.path), state.state.encode(), mode, digest_bytes):
+        for value in (os.fsencode(state.path), state.state.encode(), mode, digest_bytes):
             digest.update(len(value).to_bytes(8, "big") + value)
     return digest.hexdigest()
 
@@ -267,7 +263,7 @@ def restore_group_worktree_from_snapshot(repo: Path, snapshot: WorktreeRollbackS
     Every gitlink is proven clean before any path changes, so restoration never discards
     nested user state.
     """
-    requested = sorted(set(paths), key=_key)
+    requested = sorted(set(paths), key=os.fsencode)
     tracked = {state.path: state for state in snapshot.path_states}
     committed = {state.path: state for state in snapshot_commit_paths(
         repo, snapshot.ref, [p for p in requested if p not in tracked and p not in snapshot.untracked])}
@@ -294,7 +290,7 @@ def restore_group_from_snapshot(repo: Path, snapshot: WorktreeRollbackSnapshot, 
 
 def restore_worktree_paths_from_ref(repo: Path, ref: str, paths: Iterable[str]) -> None:
     """Restore exact paths from ``ref`` without changing the index."""
-    unique = sorted(set(paths), key=_key)
+    unique = sorted(set(paths), key=os.fsencode)
     for state in snapshot_commit_paths(repo, ref, unique):
         require_confined(repo, state.path, allow_leaf_symlink=isinstance(state, SymlinkPath))
     if unique:
@@ -318,7 +314,7 @@ def copy_worktree_paths(source: Path, destination: Path, paths: Iterable[str]) -
 
 def build_recommended_patch_strict(repo: Path, base_ref: str, retained_paths: Iterable[str]) -> bytes:
     """Deterministic binary-capable patch of exact paths against ``base_ref``."""
-    unique = sorted(set(retained_paths), key=_key)
+    unique = sorted(set(retained_paths), key=os.fsencode)
     base = {state.path: state for state in snapshot_commit_paths(repo, base_ref, unique)}
     current = {state.path: state for state in snapshot_worktree_paths(repo, unique)}
     git, chunks = GitRepo(repo), []
@@ -361,14 +357,7 @@ def writable_copy(source: Path, destination: Path, *, include_untracked: bool) -
             destination.mkdir(parents=True)
             copy.run("init", "--quiet", f"--initial-branch={user.symbolic_head(strict=True)}", check="init failed")
         else:
-            user.run("clone", "--quiet", "--no-local", "--no-checkout", str(source), str(destination),
-                     timeout=300, check="snapshot clone failed")
-            copy.checkout_detach(user.head_sha())
-            for remote in copy.read("remote").split():
-                copy.run("remote", "remove", remote, check="snapshot remote removal failed")
-            copy.update_refs(dict(line.split() for line in user.read(
-                "for-each-ref", "refs/heads", "--format=%(refname) %(objectname)").splitlines()))
-            paths += [e.path for e in user.entries("ls-tree", "-r", "HEAD")]
+            paths += _clone_commit(user, copy)
         if copy.read("config", "--get-all", "remote.origin.url") or (destination / ".git/objects/info/alternates"
                                                                        ).exists():
             raise SnapshotPreparationError("snapshot retains alternates or remotes")
@@ -381,6 +370,18 @@ def writable_copy(source: Path, destination: Path, *, include_untracked: bool) -
     outward = frozenset(destination / rel for rel in set(paths) if (destination / rel).is_symlink()
                         and not (destination / rel).resolve().is_relative_to(destination))
     return IndependentSnapshot(destination, outward)
+
+
+def _clone_commit(user: GitRepo, copy: GitRepo) -> list[str]:
+    """Clone HEAD and every local branch without remotes; returns the committed paths."""
+    user.run("clone", "--quiet", "--no-local", "--no-checkout", str(user.root), str(copy.root),
+             timeout=300, check="snapshot clone failed")
+    copy.checkout_detach(user.head_sha())
+    for remote in copy.read("remote").split():
+        copy.run("remote", "remove", remote, check="snapshot remote removal failed")
+    copy.update_refs(dict(line.split() for line in user.read(
+        "for-each-ref", "refs/heads", "--format=%(refname) %(objectname)").splitlines()))
+    return [e.path for e in user.entries("ls-tree", "-r", "HEAD")]
 
 
 def _copy_leaf(source: Path, destination: Path, rel: str) -> None:

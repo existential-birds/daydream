@@ -9,11 +9,12 @@ import json
 import os
 import shutil
 import stat
-import tempfile
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import BaseModel
 
 from daydream.git.models import (
     FULL_SHA_RE,
@@ -181,11 +182,11 @@ def _nul(paths: Sequence[str]) -> bytes:
     return b"".join(os.fsencode(path) + b"\0" for path in paths)
 
 
-def _materialize(git: GitRepo, revision: str, *, symlinks: bool = False, write: bool = True) -> None:
+def _materialize(git: GitRepo, revision: str, *, write: bool = True) -> None:
     """Check out raw blobs of ``revision`` with no attributes; unwritten entries become skip-worktree."""
     inventory = _inventory(git, revision)
     git.run("read-tree", revision, check="isolated read-tree failed")
-    written = {p for mode, _, p in inventory if mode in _REGULAR or ((symlinks or not write) and mode == "120000")}
+    written = {p for mode, _, p in inventory if mode in _REGULAR or (not write and mode == "120000")}
     if write:
         git.run(f"--attr-source={_EMPTY_TREE[len(revision)]}", "checkout-index", "-z", "--stdin",
                 input=_nul(sorted(written)), check="isolated checkout failed")
@@ -196,8 +197,7 @@ def _materialize(git: GitRepo, revision: str, *, symlinks: bool = False, write: 
 
 def _accept(git: GitRepo, base: str, head: str, revision: str, *, exclude: Sequence[str] | None,
             write: bool = True) -> IsolatedRepo:
-    """Materialize ``revision`` (or adopt a tree in place) and freeze its diff; ``exclude=None`` is the
-    immutable form, exactly as ``immutable_review_diff`` computes it."""
+    """Materialize ``revision`` (or adopt a tree in place) and freeze its diff; ``exclude=None`` is immutable."""
     _materialize(git, revision, write=write)
     paths = ["--"] if exclude is None else [*_EXCLUDES, *(f":(exclude){path}" for path in exclude)]
     diff = _review_diff(git, base, revision, paths)
@@ -295,6 +295,16 @@ def _refuse_tracked_artifacts(git: GitRepo, *revisions: str) -> None:
         raise GitError("captured source contains tracked generated Daydream artifacts")
 
 
+def _capture_once(source: Path, destination: Path, base_sha: str, head_sha: str, scope: Sequence[str], *,
+                  local: bool) -> IsolatedRepo:
+    git = _init(destination, head_sha)
+    _copy_objects(source_git_dir(source)[1], destination / ".git")
+    _require_commits(git, base_sha, head_sha)
+    _refuse_tracked_artifacts(git, base_sha, head_sha)
+    revision = _local_revision(git, source, head_sha) if local else head_sha
+    return _accept(git, base_sha, head_sha, revision, exclude=scope)
+
+
 def capture_source(source: Path, destination: Path, *, base_sha: str, head_sha: str, local: bool,
                    exclude: Sequence[str] = ()) -> IsolatedRepo:
     """Capture pinned committed bytes, or a stable net base-to-working-tree change, into fresh storage."""
@@ -306,12 +316,7 @@ def capture_source(source: Path, destination: Path, *, base_sha: str, head_sha: 
     scope = sorted({path.rstrip("/") for path in exclude})
     for attempt in range(3):
         try:
-            git = _init(destination, head_sha)
-            _copy_objects(source_git_dir(source)[1], destination / ".git")
-            _require_commits(git, base_sha, head_sha)
-            _refuse_tracked_artifacts(git, base_sha, head_sha)
-            revision = _local_revision(git, source, head_sha) if local else head_sha
-            return _accept(git, base_sha, head_sha, revision, exclude=scope)
+            return _capture_once(source, destination, base_sha, head_sha, scope, local=local)
         except _Unstable as exc:
             shutil.rmtree(destination)
             if attempt == 2:
@@ -331,75 +336,50 @@ def _objects(git: GitRepo) -> list[list[str]]:
     return objects
 
 
-def _restore_identity(git: GitRepo, local: Mapping[str, Any], bundle: bytes | None) -> None:
+class _Materialization(BaseModel):
+    """The local objects an immutable input names; ``ImmutableReviewInput`` already validated the envelope."""
+
+    kind: Literal["exact", "synthetic"]
+    head_sha: str
+    requested_base_sha: str
+    comparison_base_sha: str
+    head_tree_sha: str
+    comparison_tree_sha: str
+    review_diff_key: str
+    bundle_sha256: str | None
+
+    def frozen_bundle(self, bundle: Path | None) -> bytes | None:
+        """The bundle's bytes, present exactly when attested and matching their digest."""
+        if (self.bundle_sha256 is None) != (bundle is None):
+            raise GitError("immutable frozen bundle evidence is missing or unexpected")
+        data = None if bundle is None else bundle.read_bytes()
+        if data is not None and hashlib.sha256(data).hexdigest() != self.bundle_sha256:
+            raise GitError("immutable frozen bundle digest mismatch")
+        return data
+
+
+def _restore_identity(git: GitRepo, local: _Materialization, bundle: bytes | None) -> None:
     """Populate storage from a frozen bundle, then prove every captured identity before any tree is used."""
+    synthetic = {local.comparison_base_sha, local.head_sha} if local.kind == "synthetic" else None
     if bundle is not None:
         frozen = _storage(git) / "input.bundle"
         frozen.write_bytes(bundle)
         heads = set(git.read("bundle", "list-heads", str(frozen), check="bundle unreadable").splitlines())
-        if local["kind"] == "synthetic" and heads != {f"{local['comparison_base_sha']} refs/heads/base",
-                                                      f"{local['head_sha']} refs/heads/head"}:
+        if synthetic and heads != {f"{local.comparison_base_sha} refs/heads/base", f"{local.head_sha} refs/heads/head"}:
             raise GitError("immutable synthetic bundle must advertise exactly base and head")
         git.run("bundle", "unbundle", str(frozen), check="bundle unbundle failed")
         frozen.unlink()
     objects = _objects(git)
     git.run("fsck", "--full", "--strict", "--no-reflogs", "--no-dangling", check="immutable source fsck failed")
-    _require_commits(git, local["head_sha"], local["requested_base_sha"], local["comparison_base_sha"])
-    if git.read("merge-base", local["requested_base_sha"], local["head_sha"]) != local["comparison_base_sha"]:
+    _require_commits(git, local.head_sha, local.requested_base_sha, local.comparison_base_sha)
+    if git.read("merge-base", local.requested_base_sha, local.head_sha) != local.comparison_base_sha:
         raise GitError("immutable comparison does not match the local merge base")
-    for commit, tree in (("head_sha", "head_tree_sha"), ("comparison_base_sha", "comparison_tree_sha")):
-        _inventory(git, local[commit], MAX_BLOB_BYTES)
-        if git.read("rev-parse", f"{local[commit]}^{{tree}}") != local[tree]:
+    for commit, tree in ((local.head_sha, local.head_tree_sha), (local.comparison_base_sha, local.comparison_tree_sha)):
+        _inventory(git, commit, MAX_BLOB_BYTES)
+        if git.read("rev-parse", f"{commit}^{{tree}}") != tree:
             raise GitError("immutable source tree identity mismatch")
-    commits = [name for name, kind, _ in objects if kind == "commit"]
-    if local["kind"] == "synthetic" and sorted(commits) != sorted({local["comparison_base_sha"], local["head_sha"]}):
+    if synthetic and sorted(name for name, kind, _ in objects if kind == "commit") != sorted(synthetic):
         raise GitError("immutable synthetic bundle contains extra commit history")
-
-
-def _bundle_bytes(local: Mapping[str, Any], bundle: Path | None) -> bytes | None:
-    if (local["bundle_sha256"] is None) != (bundle is None):
-        raise GitError("immutable frozen bundle evidence is missing or unexpected")
-    data = None if bundle is None else bundle.read_bytes()
-    if data is not None and hashlib.sha256(data).hexdigest() != local["bundle_sha256"]:
-        raise GitError("immutable frozen bundle digest mismatch")
-    return data
-
-
-def materialize_immutable_source(identity: ImmutableReviewInput, bundle: Path, destination: Path, *,
-                                 environment: Mapping[str, str] | None = None) -> None:
-    """Verify a frozen bundle, then write only its head tree (raw blobs, modes, symlinks) plus an empty ``.git``."""
-    local = identity.to_dict()["materialization"]
-    data = _bundle_bytes(local, bundle)
-    created = not (destination.exists() or destination.is_symlink())
-    if not created and (destination.is_symlink() or not destination.is_dir() or any(destination.iterdir())):
-        raise GitError("immutable materialization destination must be absent or an empty directory")
-    destination.mkdir(exist_ok=True)
-    try:
-        with tempfile.TemporaryDirectory(prefix="daydream-immutable-materialize-") as directory:
-            storage = Path(directory)
-            _init(storage, local["head_sha"], environment)
-            git = GitRepo(destination, inert_env(storage, base=environment, git_dir=storage / ".git",
-                                                 work_tree=destination))
-            _restore_identity(git, local, data)
-            _materialize(git, local["head_sha"], symlinks=True)
-        (destination / ".git").mkdir()
-    except BaseException:
-        shutil.rmtree(destination)
-        if not created:
-            destination.mkdir()
-        raise
-
-
-def immutable_review_diff(repo: Path, base_sha: str, head_sha: str) -> str:
-    """The review diff of two full commits, reading only ``repo``'s objects under inert configuration."""
-    if not (FULL_SHA_RE.fullmatch(base_sha) and FULL_SHA_RE.fullmatch(head_sha)):
-        raise GitError("immutable diff requires full commit IDs")
-    common = source_git_dir(repo)[1] if (repo / ".git").exists() else repo
-    with tempfile.TemporaryDirectory(prefix="daydream-immutable-diff-") as directory:
-        git = _init(Path(directory), head_sha)
-        (Path(directory) / ".git/objects/info/alternates").write_text(f"{(common / 'objects').resolve()}\n")
-        _objects(git)
-        return _review_diff(git, base_sha, head_sha, ["--"])
 
 
 @contextmanager
@@ -408,35 +388,35 @@ def prepare_immutable_source(source: Path, identity: ImmutableReviewInput, desti
                              environment: Mapping[str, str] | None = None) -> Iterator[IsolatedRepo]:
     """Prove the supplied identity and yield the reviewed isolated source; storage is removed on exit.
 
-    With a bundle, ``source`` must be exactly the tree ``materialize_immutable_source`` wrote and is
-    reviewed in place. Without one, the operator checkout supplies objects and refs (read under the
-    inert environment), must hold the head tree's raw bytes, and a private copy is reviewed.
+    With a bundle, ``source`` must be exactly its materialized head tree (raw blobs, modes and symlinks
+    plus an empty ``.git``) and is reviewed in place. Without one, the operator checkout supplies objects
+    and refs (read under the inert environment), must hold the head tree's raw bytes, and a private copy
+    is reviewed.
     """
-    local, marker = identity.to_dict()["materialization"], source / ".git"
-    data = _bundle_bytes(local, bundle)
+    local = _Materialization.model_validate(identity.to_dict()["materialization"])
+    data, marker, head = local.frozen_bundle(bundle), source / ".git", local.head_sha
     try:
-        _init(destination, local["head_sha"], environment)
+        _init(destination, head, environment)
         work_tree = source if bundle is not None else destination
-        git = GitRepo(work_tree, inert_env(destination, base=environment, git_dir=destination / ".git",
-                                           work_tree=work_tree))
+        env = inert_env(destination, base=environment, git_dir=destination / ".git", work_tree=work_tree)
+        git = GitRepo(work_tree, env)
         if bundle is None:
             git_dir, common = source_git_dir(source)
             _copy_objects(common, destination / ".git")
-            if source_head(git_dir, common) != local["head_sha"]:
+            if source_head(git_dir, common) != head:
                 raise GitError("immutable source checkout HEAD differs from requested local head")
         _restore_identity(git, local, data)
         if bundle is None:
-            checkout = GitRepo(source, {**git.env, "GIT_WORK_TREE": str(source)} if git.env else None)
-            checkout.run("read-tree", local["head_sha"], check="immutable source head unavailable")
-            attrs = f"--attr-source={_EMPTY_TREE[len(local['head_sha'])]}"
+            checkout = GitRepo(source, {**env, "GIT_WORK_TREE": str(source)})
+            checkout.run("read-tree", head, check="immutable source head unavailable")
+            attrs = f"--attr-source={_EMPTY_TREE[len(head)]}"
             checkout.run(attrs, "update-index", "-q", "--refresh", "--ignore-submodules")
             if checkout.run(attrs, "diff-files", "--quiet", "--ignore-submodules=all").returncode != 0:
                 raise GitError("immutable source checkout differs from captured raw bytes or modes")
         elif marker.is_symlink() or not marker.is_dir() or any(marker.iterdir()):
-            raise GitError("an in-place source must be the tree materialize_immutable_source writes")
-        isolated = _accept(git, local["comparison_base_sha"], local["head_sha"], local["head_sha"],
-                           exclude=None, write=bundle is None)
-        if hashlib.sha256(isolated.diff.encode()).hexdigest() != local["review_diff_key"]:
+            raise GitError("an in-place source must be the materialized head tree with an empty .git")
+        isolated = _accept(git, local.comparison_base_sha, head, head, exclude=None, write=bundle is None)
+        if hashlib.sha256(isolated.diff.encode()).hexdigest() != local.review_diff_key:
             raise GitError("immutable review diff identity mismatch")
         yield isolated
     finally:

@@ -1,7 +1,7 @@
 """The suite-wide GitHub guard and the fake's unowned-request and schema contracts."""
 
 import subprocess
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -10,6 +10,9 @@ from daydream.git.models import EnvTokenAuth, GitError
 from daydream.github_app import resolve_user_identity
 from tests.harness import github_schema
 from tests.harness.fake_gh import install_fake_gh, install_gh_guard
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_gh_guard_and_fake_gh_fail_unowned_calls(

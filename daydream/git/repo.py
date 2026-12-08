@@ -58,18 +58,15 @@ class Entry:
 def parse_entries(raw: bytes) -> list[Entry]:
     """Parse NUL-delimited tree or index records, the only listing parser."""
     entries = []
-    for record in raw.split(b"\0"):
-        if not record:
-            continue
+    for record in filter(None, raw.split(b"\0")):
         meta, sep, name = record.partition(b"\t")
         fields = meta.decode("ascii").split()
         if not sep or len(fields) not in (3, 4):
             raise GitError("git returned a malformed tree or index entry")
-        if fields[1] in {"blob", "tree", "commit"}:
-            size = int(fields[3]) if len(fields) == 4 and fields[3].isdigit() else None
-            entries.append(Entry(fields[0], fields[2], os.fsdecode(name), size))
-        else:
-            entries.append(Entry(fields[0], fields[1], os.fsdecode(name), stage=fields[2]))
+        mode, kind, third, *size = fields
+        tree = kind in {"blob", "tree", "commit"}
+        entries.append(Entry(mode, third, os.fsdecode(name), int(size[0]) if size and size[0].isdigit() else None)
+                       if tree else Entry(mode, kind, os.fsdecode(name), stage=third))
     return entries
 
 

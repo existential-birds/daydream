@@ -9,12 +9,10 @@ from __future__ import annotations
 
 import os
 import shutil
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 import pytest
 
-from daydream.git import snapshot
 from daydream.git.models import (
     FrozenSourceRejected,
     GitError,
@@ -23,9 +21,14 @@ from daydream.git.models import (
     TooLargeSource,
     blob_bytes,
 )
+from daydream.git.repo import GitRepo
 from daydream.git.snapshot import capture_source
 from daydream.git.worktree_state import writable_copy
 from tests.harness.git_helpers import commit, git, init_repo, write_and_stage
+
+if TYPE_CHECKING:
+    import subprocess
+    from pathlib import Path
 
 
 @pytest.fixture
@@ -51,7 +54,8 @@ def test_capture_uses_working_bytes_of_a_staged_addition(source: tuple[Path, str
     assert "added.py" in captured.files
     # A changed file over the retrieval limit is classified by size, never read back whole.
     oversized = captured.read("new", "oversized.bin")
-    assert isinstance(oversized, TooLargeSource) and oversized.size == 8 * 1024 * 1024 + 1
+    assert isinstance(oversized, TooLargeSource)
+    assert oversized.size == 8 * 1024 * 1024 + 1
     with pytest.raises(FrozenSourceRejected, match="bounded retrieval limit"):
         blob_bytes(oversized)
     assert "+value = 2\n" in captured.diff
@@ -76,23 +80,25 @@ def test_capture_of_a_shallow_clone_stays_copyable(source: tuple[Path, str, str]
 
 @pytest.mark.parametrize("persistent", [False, True])
 def test_capture_retries_working_tree_instability(
-    source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persistent: bool,
+    source: tuple[Path, str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, persistent: bool,
 ) -> None:
     """A write during capture retries finitely and never accepts torn source."""
     repo, base, head = source
     destination = tmp_path / "captured"
-    original = snapshot._native_entry
+    original = GitRepo.run
     writes = 0
 
-    def changing_entry(*args: Any) -> tuple[str, str] | None:
+    def changing_run(self: GitRepo, *args: str, input: bytes | None = None,
+                     timeout: float | None = 30, retries: int = 0, check: str | None = None,
+                     ) -> subprocess.CompletedProcess[bytes]:
         nonlocal writes
-        entry = original(*args)
-        if args[2] == "subject.py" and (persistent or writes == 0):
+        result = original(self, *args, input=input, timeout=timeout, retries=retries, check=check)
+        if args[0] == "hash-object" and args[-1] == str(repo / "subject.py") and (persistent or writes == 0):
             writes += 1
             (repo / "subject.py").write_bytes(f"value = {writes + 10}\n".encode())
-        return entry
+        return result
 
-    monkeypatch.setattr(snapshot, "_native_entry", changing_entry)
+    monkeypatch.setattr(GitRepo, "run", changing_run)
     if persistent:
         with pytest.raises(SnapshotPreparationError, match="stop concurrent writers and rerun"):
             capture_source(repo, destination, base_sha=base, head_sha=head, local=True)
@@ -168,11 +174,8 @@ def test_capture_integrity_rejects_tampered_content_until_restored(
     assert (repo / "subject.py").read_bytes() == b"value = 1\n"
 
 
-def test_capture_preserves_metadata_without_native_symlink_or_gitlink_expansion(
-    source: tuple[Path, str, str], tmp_path: Path,
-) -> None:
-    """Working gitlink HEAD, unlike its index entry, binds metadata without exposing nested contents."""
-    repo, _, _ = source
+def _seed_gitlinks(repo: Path, tmp_path: Path) -> tuple[str, str, str, str]:
+    """A checked-out submodule, an uninitialized gitlink and outward symlinks; returns base, head and module commits."""
     module_origin = tmp_path / "module-origin"
     init_repo(module_origin)
     write_and_stage(module_origin, "secret.py", "nested = 0\n")
@@ -193,30 +196,39 @@ def test_capture_preserves_metadata_without_native_symlink_or_gitlink_expansion(
     git(repo, "update-index", "--add", "--cacheinfo", f"160000,{module_base},uninitialized")
     (repo / "uninitialized").mkdir()
     (repo / "uninitialized/secret.py").write_text("uninitialized nested bytes")
+    return base, head, module_base, module_head
+
+
+def _source_state(repo: Path, *nested: str) -> tuple[object, ...]:
+    """HEAD, refs, index and nested checkout state a capture must never change."""
+    return tuple((git(root, "rev-parse", "HEAD"), git(root, "show-ref"), (repo / index).read_bytes())
+                 for root, index in ((repo, ".git/index"), *((repo / name, f".git/modules/{name}/index")
+                                                             for name in nested)))
+
+
+def test_capture_preserves_metadata_without_native_symlink_or_gitlink_expansion(
+    source: tuple[Path, str, str], tmp_path: Path,
+) -> None:
+    """Working gitlink HEAD, unlike its index entry, binds metadata without exposing nested contents."""
+    repo = source[0]
+    base, head, module_base, module_head = _seed_gitlinks(repo, tmp_path)
     unchanged = capture_source(repo, tmp_path / "unchanged", base_sha=base, head_sha=head, local=True)
     assert set(unchanged.files) == {"linked.py", "subject.py", "uninitialized"}
     git(repo / "module", "checkout", "--detach", module_head)
     (repo / "module/secret.py").write_text("dirty nested bytes")
-    original_index = (repo / ".git/index").read_bytes()
-    original_refs = git(repo, "show-ref")
-    module_index = (repo / ".git/modules/module/index").read_bytes()
-    module_refs = git(repo / "module", "show-ref")
+    before = _source_state(repo, "module")
     captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=True)
     assert set(captured.files) == {"linked.py", "module", "subject.py", "uninitialized"}
     assert f"-Subproject commit {module_base}\n+Subproject commit {module_head}\n" in captured.diff
     assert captured.source_id != unchanged.source_id
-    assert not (captured.root / ".daydream").exists()
-    assert not (captured.root / "linked.py").exists()
-    assert not (captured.root / "module").exists()
-    assert not (captured.root / "uninitialized").exists()
+    assert not any((captured.root / path).exists() for path in (".daydream", "linked.py", "module", "uninitialized"))
     assert "120000" in git(captured.root, "ls-tree", "HEAD", "linked.py")
     assert f"160000 commit {module_head}" in git(captured.root, "ls-tree", "HEAD", "module")
     assert f"160000 commit {module_base}" in git(captured.root, "ls-tree", "HEAD", "uninitialized")
-    for path in ("linked.py", "module", "uninitialized", "../private.py"):
+    for side, path in (*(("new", path) for path in ("linked.py", "module", "uninitialized", "../private.py")),
+                       ("old", "module")):
         with pytest.raises(FrozenSourceRejected):
-            blob_bytes(captured.read("new", path))
-    with pytest.raises(FrozenSourceRejected):
-        blob_bytes(captured.read("old", "module"))
+            blob_bytes(captured.read(side, path))
     captured.validate()
     (captured.root / "linked.py").mkdir()  # Ignore rules cannot hide files beneath accepted metadata paths.
     (captured.root / "linked.py/injected.py").write_text("shadow")
@@ -226,12 +238,7 @@ def test_capture_preserves_metadata_without_native_symlink_or_gitlink_expansion(
     (captured.root / "linked.py").write_text("shadow")  # Nor the accepted metadata path itself.
     with pytest.raises(GitError):
         captured.validate()
-    assert git(repo, "rev-parse", "HEAD") == head
-    assert git(repo, "show-ref") == original_refs
-    assert (repo / ".git/index").read_bytes() == original_index
-    assert git(repo / "module", "rev-parse", "HEAD") == module_head
-    assert git(repo / "module", "show-ref") == module_refs
-    assert (repo / ".git/modules/module/index").read_bytes() == module_index
+    assert _source_state(repo, "module") == before
     assert (repo / "module/secret.py").read_text() == "dirty nested bytes"
     assert (repo / "uninitialized/secret.py").read_text() == "uninitialized nested bytes"
     (repo / ".daydream").unlink()
@@ -259,11 +266,10 @@ def test_local_capture_requires_materialized_skip_worktree_contents(
         (repo / "support/helper.py").unlink()
     flags = git(repo, "ls-files", "-t", "--", "support/helper.py")
     assert flags == ("H" if state == "deleted" else "S") + " support/helper.py"
-    original_index = (repo / ".git/index").read_bytes()
-    original_refs = git(repo, "show-ref")
+    before = _source_state(repo)
     destination = tmp_path / "captured"
     if state == "noncone":
-        with pytest.raises(SnapshotPreparationError, match="skip-worktree.*materialize.*rerun"):
+        with pytest.raises(SnapshotPreparationError, match=r"skip-worktree.*materialize.*rerun"):
             capture_source(repo, destination, base_sha=base, head_sha=head, local=True)
         assert not destination.exists()
     else:
@@ -273,8 +279,7 @@ def test_local_capture_requires_materialized_skip_worktree_contents(
             blob_bytes(captured.read("new", "support/helper.py"))
         assert "deleted file mode" in captured.diff
         captured.validate()
-    assert (repo / ".git/index").read_bytes() == original_index
-    assert git(repo, "show-ref") == original_refs
+    assert _source_state(repo) == before
     assert (repo / "visible/subject.py").read_bytes() == b"value = 2\n"
     assert not (repo / "support/helper.py").exists()
 
@@ -282,14 +287,12 @@ def test_local_capture_requires_materialized_skip_worktree_contents(
 def test_capture_allows_native_index_stat_refresh(source: tuple[Path, str, str], tmp_path: Path) -> None:
     """Allowed native Git inspection may refresh index stat/cache bytes without changing source."""
     repo, base, head = source
-    original_index = (repo / ".git/index").read_bytes()
-    original_refs = git(repo, "show-ref")
+    before = _source_state(repo)
     captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=True)
     inventory = git(captured.root, "ls-files", "-t", "-v", "--stage", "-z")
     assert git(captured.root, "status", "--porcelain", env={"GIT_OPTIONAL_LOCKS": "1"}) == ""
     assert git(captured.root, "ls-files", "-t", "-v", "--stage", "-z") == inventory
     assert blob_bytes(captured.read("new", "subject.py"))[1] == b"value = 1\n"
     captured.validate()
-    assert (repo / ".git/index").read_bytes() == original_index
-    assert git(repo, "show-ref") == original_refs
+    assert _source_state(repo) == before
     assert (repo / "subject.py").read_bytes() == b"value = 1\n"
