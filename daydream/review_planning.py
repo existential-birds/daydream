@@ -402,14 +402,21 @@ def _enrichments(review: Review, terminal: TerminalResult,
     gate: Literal["incomplete_coverage", "nothing_reviewed"] | None = (
         "incomplete_coverage" if terminal.analysis_state != "complete"
         else None if review.investigated() else "nothing_reviewed")
-    confidence = (UnscoredConfidence(reason=gate) if gate is not None
-                  else review.confidence or UnscoredConfidence(reason="scorer_unavailable"))
-    risk = (UnratedRisk(reason="not_requested") if "risk" not in requested else UnratedRisk(reason=gate)
-            if gate is not None else review.risk or UnratedRisk(reason="scorer_unavailable"))
+    confidence = review.confidence or UnscoredConfidence(reason="scorer_unavailable")
+    risk = review.risk or UnratedRisk(reason="scorer_unavailable")
+    if gate is not None:
+        confidence, risk = UnscoredConfidence(reason=gate), UnratedRisk(reason=gate)
+    if "risk" not in requested:
+        risk = UnratedRisk(reason="not_requested")
+    return confidence, risk, _summary(review, terminal, requested)
+
+
+def _summary(review: Review, terminal: TerminalResult, requested: frozenset[str]) -> ChangeSummaryResult:
     interrupted = terminal.pipeline_state == "cancelled" or any(
         isinstance(e, HostStop) and e.kind == "source_integrity" for e in review.log)
-    summary = (UnavailableChangeSummary(reason="not_requested") if "change_summary" not in requested
-               else UnavailableChangeSummary(reason="incomplete_review") if interrupted
-               else UnavailableChangeSummary(reason="no_changes") if not review.targets
-               else review.change_summary or UnavailableChangeSummary(reason="generation_failed"))
-    return confidence, risk, summary
+    reason: Literal["not_requested", "incomplete_review", "no_changes"] | None = (
+        "not_requested" if "change_summary" not in requested else "incomplete_review" if interrupted
+        else None if review.targets else "no_changes")
+    if reason is not None:
+        return UnavailableChangeSummary(reason=reason)
+    return review.change_summary or UnavailableChangeSummary(reason="generation_failed")

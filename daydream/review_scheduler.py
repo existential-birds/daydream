@@ -307,10 +307,8 @@ class Schedule:
         route, backend = self.system1.route(attempt, self.backends)
         budget = parent.carve(f"committed:{attempt.kind}", limit=self.system1.fast_challenge_allocation(
             allocation or remaining(parent), MIN_WORK_CALLS) if route == "challenge_fast" else allocation)
-        # review_admit only when one assignment can outgrow a single batch, or on a no-supply fallback.
-        incremental = not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
+        incremental = self._announce(attempt, route, budget, supply=supply)
         binding, schema = review.open(attempt_id, budget=budget, reserves=reserves, incremental=incremental)
-        self._announce(attempt, route, budget, incremental=incremental)
         token = secrets.token_hex(16)
         binding.retry_context = lambda: (f"\n{token} Admitted by earlier attempts of this work: "
                                          f"{instruction_json(review.admitted(attempt_id))}\n")
@@ -341,7 +339,9 @@ class Schedule:
     def _recorded(self) -> Callable[[str], str] | None:
         return None if self.plan.operator is None else self.plan.operator.recorded
 
-    def _announce(self, attempt: Attempt, route: str, budget: BudgetLedger, *, incremental: bool) -> None:
+    def _announce(self, attempt: Attempt, route: str, budget: BudgetLedger, *, supply: bool) -> bool:
+        """Emit the dispatch event; review_admit is exposed when one batch may not hold the work, or without supply."""
+        incremental = not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
         recorder = get_current_recorder()
         if recorder is not None:
             # Host callbacks run outside the attempt's task context, so they read this captured recorder.
@@ -351,6 +351,7 @@ class Schedule:
             "trajectory_id": None if recorder is None else recorder.trajectory_id, "allocation": budget.limit,
             "wall_remaining_s": _seconds(budget.remaining_s()),
             "queue_wait_ns": self._queued.pop(attempt.attempt_id, 0), "incremental_admission": incremental})
+        return incremental
 
     def _settle(self, attempt_id: str, budget: BudgetLedger, stop: StopRecord | None, *, settled: bool,
                 cleaned: bool, route: str) -> None:

@@ -76,13 +76,12 @@ if TYPE_CHECKING:
     from daydream.run_artifacts import _RunWriteCapture
     from daydream.run_session import RunSession
 
+__all__ = ["CommittedReviewRequest", "HostedReviewPolicy", "run_committed_review"]
+
 
 @dataclass(frozen=True, kw_only=True)
 class HostedReviewPolicy:
-    """Trusted operator model/tool authority for hosted Pi review, never derived from reviewed content.
-
-    ``agent_dir`` holds only approved native configuration; ``environment`` is the complete child environment.
-    """
+    """Trusted operator Pi authority: isolated ``agent_dir`` config and the complete child ``environment``."""
 
     agent_dir: Path
     environment: Mapping[str, str] = field(repr=False, compare=False)
