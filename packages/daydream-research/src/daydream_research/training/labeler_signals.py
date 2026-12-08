@@ -28,8 +28,6 @@ def _is_daydream_comment(comment: Mapping[str, Any]) -> bool:
     return DAYDREAM_FOOTER_PREFIX in (comment.get("body") or "")
 
 
-# Result dataclasses
-
 
 @dataclass(frozen=True)
 class PRMergeSignal:
@@ -45,13 +43,7 @@ class PRMergeSignal:
 
 @dataclass(frozen=True)
 class CommentResolutionSignal:
-    """PR review-comment resolution proxy.
-
-    Attributes:
-        total: Top-level bot comments on the PR.
-        replied: Top-level bot comments that received at least one reply.
-        unresolved: ``total - replied``.
-    """
+    """Top-level Daydream comments on the PR, those with any reply, and the remainder."""
 
     total: int
     replied: int
@@ -157,8 +149,6 @@ def resolution_to_dict(r: PerFindingResolution) -> dict[str, Any]:
         "reply_captures": [thaw_json(capture) for capture in r.reply_captures],
     }
 
-
-# Signal extractors
 
 
 def pr_merge_signal(

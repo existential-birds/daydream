@@ -70,8 +70,6 @@ def is_benign_pr_absence(exc: GitError) -> bool:
     return isinstance(exc, GitHubHTTPError) and exc.status in _BENIGN_PR_ABSENCE_STATUSES
 
 
-# Rubric assembly — PR vs local branch.
-
 
 _FIX_APPLIED_STUB = FixAppliedSignal(
     verdict="unknown",
@@ -183,8 +181,6 @@ def _pr_state_for_rubric(rubric: Rubric) -> str | None:
         return "merged"
     return rubric.pr_merge.state if rubric.pr_merge.state in ("open", "closed") else "closed"
 
-
-# Per-run annotation builder
 
 
 @dataclass(frozen=True)

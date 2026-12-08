@@ -1,16 +1,10 @@
 """Harvest immutable bronze signals into bitemporal outcome-label annotations.
 
 One ``_HarvestPass`` holds a run's pinned records, store identity index, GitHub
-client and response cache; build_annotation reduces a validated row and frozen
-evidence without I/O. Qualifying decisive reply time pins PR outcomes, falling
-back to merge time; local outcomes have no valid-time pin.
-
-Each pass reads selected frozen run records. The record store deduplicates
-unchanged evidence and policy; changed evidence appends immutable observations.
-Dry-run suppresses all writes. A disposable response cache can skip completed
-rows; exhausted rate limits abort without losing already persisted evidence.
-PR/base enrichment is append-only and leaves captured records sealed.
-Exact reply text is retained separately from semantic evidence and its digest.
+client and response cache. Unchanged evidence and policy deduplicate; changed
+evidence appends immutable observations, and PR/base enrichment leaves captured
+records sealed. Dry-run suppresses all writes; exhausted rate limits abort
+without losing already persisted evidence.
 """
 
 from __future__ import annotations

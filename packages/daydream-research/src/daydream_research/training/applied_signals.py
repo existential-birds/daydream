@@ -30,19 +30,10 @@ class FixAppliedSignal:
 
 @dataclass(frozen=True)
 class LocalCommitAppliedSignal:
-    """Posterior signal for PR-less runs (local branch only).
-
-    Attributes:
-        verdict: ``"applied"`` if a later local commit contains the
-            recommended diff content; ``"rejected"`` if no qualifying
-            commit exists; ``"unknown"`` if the repo clone is missing or
-            the commit window could not be read.
-    """
+    """PR-less posterior: a later local commit carries the recommendation, none does, or the window is unreadable."""
 
     verdict: Literal["applied", "rejected", "unknown"]
 
-
-# Diff parsing helpers
 
 
 @dataclass(frozen=True)
