@@ -87,12 +87,12 @@ interactions as local OpenTelemetry evidence. Captured records feed the bitempor
 pipeline; benchmarks export Harbor-compatible ATIF from that evidence. One reviewer, the committed-review program, reviews the whole change; a review
 that ends with findings is the default, fixing is
 [selected explicitly](docs/runtime.md#validation-and-repair), and review/comment modes stop
-before fixes. Improve currently requires Claude for
+before fixes. Improve is the `daydream-improve` plugin package; it requires Claude for
 every model phase because it needs the snapshot-root tool boundary.
 
 ```text
 cli.py / commands/ → RunSpec → runner.run(spec, hooks) → deep/orchestrator.run_review
-                                                    → improve/orchestrator.run_improve
+                                                    → FlowMode.run (plugins, e.g. daydream_improve)
 orchestrator steps → fix/ (fix loop) → agent.run_agent() → Backend.execute()
 ```
 
@@ -103,7 +103,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `run_spec.py`, `repo_config.py` | The frozen run request (`RunMode` tagged unions, `ModelPolicy` precedence) and strict repository policy parsed once |
 | `runner.py`, `run_session.py`, `run_artifacts.py` | Workspace/identity resolution and mode dispatch, the resolved `RunSession` and backend pool, recorder lifecycle |
 | `hooks.py` | The one customization seam: frozen `Hooks` passed to `runner.run` |
-| `deep/`, `improve/` | Orchestrators calling their steps in order; typed run state in `deep/review_state.py` and the Improve orchestrator |
+| `deep/`, `packages/daydream-improve` | Orchestrators calling their steps in order; typed run state in `deep/review_state.py` and `daydream_improve/state.py`. Plugin flows subclass `run_spec.FlowMode` and register commands under the `daydream.commands` entry-point group; core never imports them |
 | `fix/`, `remote_ci/` | The fix loop behind the fix gate (`fix/loop.py`), confinement, test-and-heal, `commit_push` with one `TreeGuard`; exact-SHA remote CI as typed observations and outcomes. `fix/` never imports `deep/` |
 | `agent.py`, `agent_attempt.py`, `agent_output.py`, `retry.py` | `run_agent` and its attempt ladder, the `AgentOutcome` union and result selection, the one retry policy |
 | `committed_review*`, `review_*.py`, `system1*.py` | Explicit committed-review request/result and its typed records; `review_engine` state with `review_admission` (semantic claim revisions, mandatory fresh challenge), `review_scheduler` flat attempts, `review_enrichments` judges, `review_seal` and `review_output`; optional advisory System 1 behind `review_system1_hooks` |
@@ -218,6 +218,6 @@ rules in these owners rather than expanding this file with defaults and inventor
 | Fix, verify, test, commit, remote CI | [Flow gates](docs/extensions.md#built-in-flows-and-steps), [validation contracts](docs/runtime.md#validation-and-repair), [repair turns](docs/extensions.md#repair-turns-test-step) |
 | Artifacts, sanctioned inputs, recovery | [Working artifact paths](docs/extensions.md#working-artifact-paths), [artifact contracts](docs/runtime.md#artifacts-and-recovery), [terminal findings](docs/runtime.md#terminal-review-findings-contract) |
 | Tracing, timing, billing | [Observability](docs/observability.md); tracing is operator-controlled and owns a per-run provider, never a global provider or `Traceloop.init()` |
-| Improve audit/plans | [Improve implementation](daydream/improve/), [Improve flow](docs/extensions.md#improve); `services.py` owns service discovery |
+| Improve audit/plans | [Improve implementation](packages/daydream-improve/src/daydream_improve/), [Improve flow](docs/extensions.md#improve); `services.py` owns shared service discovery |
 | Capture, harvest, adjudication, dataset publication, corpus projection | [Research](README.md#research), [record dataset workflow](docs/runbooks/record-dataset.md); preserve immutable evidence, repository provenance, and C5 benchmark isolation |
 | Bot/workflow publication or CI policy | [Packaged workflows](daydream/templates/workflows/README.md), [self-hosted bot](docs/self-hosted-bot-setup.md), [CI spend policy](.github/workflows/README.md#ci-spend-policy) |

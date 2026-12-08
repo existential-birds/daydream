@@ -51,6 +51,8 @@ def _strict_dict(node: dict[str, Any], definitions: dict[str, Any]) -> dict[str,
     for key, value in node.items():
         if key == "properties":
             out[key] = {name: _strict_value(prop, definitions) for name, prop in value.items()}
+        elif key == "const":
+            out["enum"] = [value]
         elif key not in _DROPPED_KEYWORDS:
             out["anyOf" if key == "oneOf" else key] = _strict_value(value, definitions)
     if "properties" in out:
@@ -63,7 +65,8 @@ def strict_model_schema(tp: type[Any]) -> dict[str, Any]:
     """Render a Pydantic v2 type as a strict structured-output schema.
 
     ``$ref``s are inlined; ``title``, ``default`` and ``discriminator`` are dropped;
-    ``oneOf`` becomes ``anyOf``; every object requires all properties and closes extras.
+    ``oneOf`` becomes ``anyOf`` and ``const`` a one-value ``enum``; every object requires
+    all properties and closes extras.
     """
     schema = TypeAdapter(tp).json_schema()
     definitions = schema.pop("$defs", {})

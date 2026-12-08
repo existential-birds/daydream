@@ -10,6 +10,7 @@ resolution-markers = [
 members = [
     "daydream",
     "daydream-backend-antigravity",
+    "daydream-improve",
 ]
 
 [[package]]
@@ -412,6 +413,7 @@ dev = [
     { name = "actionlint-py" },
     { name = "complexipy" },
     { name = "daydream-backend-antigravity" },
+    { name = "daydream-improve" },
     { name = "import-linter" },
     { name = "mypy" },
     { name = "pytest" },
@@ -457,6 +459,7 @@ dev = [
     { name = "actionlint-py", specifier = "==1.7.12.25" },
     { name = "complexipy", specifier = ">=9.0.0" },
     { name = "daydream-backend-antigravity", editable = "packages/daydream-backend-antigravity" },
+    { name = "daydream-improve", editable = "packages/daydream-improve" },
     { name = "import-linter", specifier = ">=2.0" },
     { name = "mypy", specifier = ">=2.4.1" },
     { name = "pytest", specifier = ">=9.2.0" },
@@ -475,6 +478,17 @@ dev = [
 name = "daydream-backend-antigravity"
 version = "0.1.0"
 source = { editable = "packages/daydream-backend-antigravity" }
+dependencies = [
+    { name = "daydream" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "daydream", editable = "." }]
+
+[[package]]
+name = "daydream-improve"
+version = "0.1.0"
+source = { editable = "packages/daydream-improve" }
 dependencies = [
     { name = "daydream" },
 ]

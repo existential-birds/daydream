@@ -80,16 +80,20 @@ Models cannot authorize commits through completion prose.
 
 ### Improve
 
-`ImproveAuditMode` and `ImprovePlanMode` run the Improve orchestrator
-([assembly](../daydream/improve/orchestrator.py)): recon → audit → vet → select-plans →
-write-plans → publish-improve-issues → improve-report; a plan run skips audit, vet and
-select-plans. Read [service discovery](../daydream/services.py). All model phases require
-Claude's independent snapshot-root guard. Custom survey strategy text keeps two-pass recon;
-default discovery is combined. Primary manifests define assignment ownership, not reads.
-Gitlinks carry path/commit references, not captured nested content; retain explicit
-unavailable coverage. Host assembly owns deterministic plan repair and pointered issues;
-legacy Markdown-only plan output blocks publication. Issue publication requires
-`[improve.github] publish_issues = true` and reconciles existing issues before creation.
+Improve ships as the `daydream-improve` workspace plugin
+([package](../packages/daydream-improve/src/daydream_improve/)). It registers `improve` under
+the `daydream.commands` entry-point group, and its `ImproveAuditMode` and `ImprovePlanMode`
+subclass the core `FlowMode` seam in [run_spec.py](../daydream/run_spec.py); core never imports
+it. Steps: recon → audit → vet → select-plans → write-plans → publish-improve-issues →
+improve-report; a plan run skips audit, vet and select-plans. Read
+[service discovery](../daydream/services.py). All model phases require Claude's independent
+snapshot-root guard. Model output schemas are generated from the plugin's Pydantic models.
+Primary manifests define assignment ownership, not reads. Gitlinks carry path/commit
+references, not captured nested content; retain explicit unavailable coverage. Plans land in
+`daydream_plans/`, each stamped with the `planned_at` commit; `daydream_plans/.index.json` is the
+single source of truth for numbers, statuses and vet rejections, and `README.md` is a generated
+view of it. Issue publication requires `[improve.github] publish_issues = true` and reconciles
+existing issues before creation.
 
 ### Repair turns (`test` step)
 

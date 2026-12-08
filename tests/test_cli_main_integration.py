@@ -120,31 +120,6 @@ def test_cli_main_rejects_workspace_copy_traversal(repo_with_origin: Path, monke
     wt_root = repo_with_origin / ".daydream" / "worktrees"
     assert not wt_root.exists() or not any(wt_root.iterdir())
 
-def test_cli_main_prune_reanchor_removes_or_rejects_name(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    repo = git_repo
-    owner = resolve_private_workspace_owner(repo)
-    target = operational_worktree_root(owner) / "run-abcd-reanchor"
-    git(repo, "worktree", "add", "--detach", str(target), "HEAD")
-
-    _silence_all(monkeypatch)
-    monkeypatch.setattr("daydream.commands.improve.print_success", lambda *a, **k: None)
-    monkeypatch.setattr("daydream.cli.print_error", lambda *a, **k: None)
-    listed: list[str] = []
-    monkeypatch.setattr("daydream.commands.improve.print_info", lambda _console, name: listed.append(str(name)))
-    assert _cli_main_exit(monkeypatch, "improve", "list-reanchor", str(repo)) == 0
-    assert listed == ["run-abcd-reanchor"]
-    assert _cli_main_exit(monkeypatch, "improve", "prune-reanchor", "run-abcd-reanchor", str(repo)) == 0
-    assert not target.exists()
-    assert "run-abcd-reanchor" not in git(repo, "worktree", "list")
-    listed.clear()
-    assert _cli_main_exit(monkeypatch, "improve", "list-reanchor", str(repo)) == 0
-    assert listed == []
-    # A name outside the reanchor namespace is rejected with exit 1 and nothing is created.
-    assert _cli_main_exit(monkeypatch, "improve", "prune-reanchor", "run-abc", str(repo)) == 1
-    assert not any(p.name == "run-abc" for p in (repo / ".daydream" / "worktrees").glob("*"))
-    assert not (repo / ".daydream" / "worktrees" / "run-abc").exists()
-
-
 def test_cli_main_pre_config_failure_diagnoses_only_with_a_real_verbose_token(
     git_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

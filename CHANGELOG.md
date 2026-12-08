@@ -40,6 +40,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `deep/dependency.py` becomes `daydream/import_graph.py`
   ([#2065](https://github.com/existential-birds/daydream/issues/2065)).
 
+- **BREAKING — Improve:** Improve moves out of core into the `daydream-improve` workspace plugin, which
+  registers `daydream improve` through the new `daydream.commands` entry-point group and runs through the core
+  `FlowMode` seam; install it with `--with-editable packages/daydream-improve`. Its records are Pydantic v2
+  models (discriminated command scope/evidence, test-plan and plan-attempt unions) whose model-output schemas
+  are generated rather than hand-written. The plan re-anchor worktrees and their CLI verbs are removed: plans
+  land in `daydream_plans/` stamped with `planned_at`, and `daydream_plans/.index.json` (schema version 2)
+  becomes the single record of plan numbers, statuses and vet rejections, replacing `rejected.json`, with
+  `README.md` generated from it. Assembly issues carry their `stage`, the plan dict-patcher is gone, and
+  secret redaction reuses `daydream/redaction.py`
+  ([#2068](https://github.com/existential-birds/daydream/issues/2068)).
+
 ### Removed
 
 - **BREAKING — fix loop:** Remove out-of-scope GitHub issue filing (`--file-scope-issues`, `[fix]

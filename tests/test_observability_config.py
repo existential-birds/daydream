@@ -3,7 +3,7 @@
 
 import pytest
 
-from daydream.commands.improve import _parse_improve_args
+from daydream.cli import main
 from daydream.observability.config import ObservabilityConfig, ObservabilityError, resolve_observability_config
 
 
@@ -32,7 +32,7 @@ def test_invalid_operator_settings_do_not_echo_values() -> None:
 def test_cli_invalid_environment_is_parser_error( monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAYDREAM_TRACE_CONTENT", "invalid")
     with pytest.raises(SystemExit) as exc:
-        _parse_improve_args(["/tmp/project"])
+        main(["/tmp/project"])
     assert exc.value.code == 2
 
 

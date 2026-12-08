@@ -38,7 +38,7 @@ from daydream.run_spec import (
     BranchTarget,
     FindingsExportMode,
     FixLoopMode,
-    ImproveAuditMode,
+    FlowMode,
     LocalCheckout,
     LocalReviewMode,
     PinnedPRTarget,
@@ -67,8 +67,18 @@ _ARTIFACT_PR = PRInfo(
     url="https://example.invalid/owner/repo/pull/7",
 )
 
+class _UnbornFlow(FlowMode):
+    """A plugin flow that admits an unborn checkout and must never be dispatched here."""
+
+    flow = "improve"
+    allow_unborn = True
+
+    async def run(self, *_args: object) -> int:
+        pytest.fail("an approved-head mismatch must stop before flow dispatch")
+
+
 @pytest.mark.usefixtures("fake_gh")
-async def test_unborn_improve_approved_head_rejected_before_backend(
+async def test_unborn_flow_approved_head_rejected_before_backend(
     tmp_path: Path, make_spec: Callable[..., RunSpec],
 ) -> None:
     repo = tmp_path / "unborn"
@@ -76,7 +86,7 @@ async def test_unborn_improve_approved_head_rejected_before_backend(
     (repo / "staged.py").write_text("value = 1\n")
     _git(repo, "add", "staged.py")
     before = GitRepo(repo).staged_patch()
-    spec = make_spec(repo, ImproveAuditMode(), review=ReviewOptions(approved_head_sha="a" * 40))
+    spec = make_spec(repo, _UnbornFlow(), review=ReviewOptions(approved_head_sha="a" * 40))
     assert await runner.run(spec) == 1
     assert GitRepo(repo).is_unborn_head()
     assert GitRepo(repo).staged_patch() == before
@@ -259,8 +269,7 @@ async def test_run_rejects_head_mismatch_on_real_worktree(
     async def _forbidden(*_args: Any, **_kwargs: Any) -> int:
         pytest.fail("a head mismatch must stop before flow dispatch")
 
-    for name in ("run_review", "run_improve"):
-        monkeypatch.setattr(f"daydream.runner.{name}", _forbidden)
+    monkeypatch.setattr("daydream.runner.run_review", _forbidden)
     spec = make_spec(deep_target, FixLoopMode(), review=ReviewOptions(approved_head_sha="DEADBEEF"))
     assert await runner.run(spec) == 1
 

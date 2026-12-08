@@ -1,14 +1,12 @@
 """Shared model/effort defaults, budgets, artifact names, and rendering limits.
 
 PHASE_DEFAULT_MODELS and PHASE_DEFAULT_EFFORT map backend names to phase-keyed
-values. Improve categories and effort tiers are declared alongside their
-defaults so consumers share one policy.
+values. Flow modes supply their own phase tables, so this module holds only core defaults.
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -61,21 +59,13 @@ DEFAULT_REPAIR_EXECUTION_WALL_S = 1800.0
 # Overridable through [tool.daydream] retained_runs (a positive count).
 DEFAULT_RETAINED_RUNS = 10
 
-# Plan writers are long, expensive turns and hit Pi's provider rate limit when
-# they inherit the standard/deep audit fanout of ten. Keep plan generation at
-# the prior stable Pi fanout while audit retains its independent tier ceiling.
-PLAN_WRITE_MAX_CONCURRENCY = 2
-
-# Vetting prompts inline their candidate findings as JSON, so the batch size is
-# what keeps one vet turn readable at monorepo audit volume.
-VET_BATCH_MAX_FINDINGS: int = 20
 
 # Phase model fallback after explicit CLI/file resolution. Define shared phase
 # tiers once so backends cannot drift when a phase is added. Pi is absent because
 # PiBackend first honors Pi's own settings, then DEFAULT_PI_MODEL.
 _MODEL_PHASE_TIERS = (
-    ("fix", "test", "verify", "recon", "audit"),
-    ("review", "arbiter", "vet", "plan_write"),
+    ("fix", "test", "verify"),
+    ("review", "arbiter"),
 )
 PHASE_DEFAULT_MODELS: dict[str, dict[str, str]] = {
     backend: {phase: model for phases, model in zip(_MODEL_PHASE_TIERS, models, strict=True) for phase in phases}
@@ -88,13 +78,12 @@ PHASE_DEFAULT_MODELS: dict[str, dict[str, str]] = {
 
 # Lowest-precedence reasoning effort; missing backend/phase entries leave the
 # driver's ambient default. Each backend forwards through its native effort knob.
-# Merge deep and Improve tables independently so tuning one flow cannot move the other.
 
 # GPT-6.1 Sol defaults to medium: use it for bounded review and judgment work,
 # low for mechanical work, and high for arbitration. Explicit pins can raise effort;
 # xhigh needs measured benefit to justify its extra cost. Pi and Claude phases keep
 # the effort their own native settings give.
-DEEP_PHASE_DEFAULT_EFFORT: dict[str, dict[str, str]] = {
+PHASE_DEFAULT_EFFORT: dict[str, dict[str, str]] = {
     "codex": {
         "fix": "medium",
         "test": "medium",
@@ -102,77 +91,6 @@ DEEP_PHASE_DEFAULT_EFFORT: dict[str, dict[str, str]] = {
         "review": "medium",
         "arbiter": "high",
     },
-}
-
-# Improve tiers cover all backends. Plan authoring/repair uses max because
-# later executors depend on the plan alone and cannot recover missing context.
-IMPROVE_PHASE_DEFAULT_EFFORT: dict[str, dict[str, str]] = {
-    backend: {
-        "recon": "low",
-        "audit": "high",
-        "vet": "xhigh",
-        "plan_write": "max",
-    }
-    for backend in ("claude", "codex", "pi")
-}
-
-PHASE_DEFAULT_EFFORT: dict[str, dict[str, str]] = {
-    backend: {
-        **DEEP_PHASE_DEFAULT_EFFORT.get(backend, {}),
-        **IMPROVE_PHASE_DEFAULT_EFFORT.get(backend, {}),
-    }
-    for backend in {*DEEP_PHASE_DEFAULT_EFFORT, *IMPROVE_PHASE_DEFAULT_EFFORT}
-}
-
-AUDIT_CATEGORIES: tuple[str, ...] = (
-    "correctness",
-    "security",
-    "performance",
-    "tests",
-    "tech-debt",
-    "dependencies",
-    "dx",
-    "docs",
-)
-
-
-@dataclass(frozen=True)
-class EffortTier:
-    """Configuration for one improve audit effort tier."""
-
-    categories: tuple[str, ...] | None
-    max_concurrency: int
-    high_confidence_only: bool
-    max_findings: int | None
-    include_investigate: bool
-    max_partition_groups: int | None
-
-
-EFFORT_TIERS: dict[str, EffortTier] = {
-    "quick": EffortTier(
-        categories=("correctness", "security", "tests", "tech-debt"),
-        max_concurrency=1,
-        high_confidence_only=True,
-        max_findings=6,
-        include_investigate=False,
-        max_partition_groups=None,  # quick audits the whole repo as one group
-    ),
-    "standard": EffortTier(
-        categories=None,
-        max_concurrency=10,
-        high_confidence_only=False,
-        max_findings=None,
-        include_investigate=False,
-        max_partition_groups=8,
-    ),
-    "deep": EffortTier(
-        categories=None,
-        max_concurrency=10,
-        high_confidence_only=False,
-        max_findings=None,
-        include_investigate=True,
-        max_partition_groups=None,
-    ),
 }
 
 # Output file for review results

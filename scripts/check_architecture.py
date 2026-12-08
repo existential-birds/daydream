@@ -406,10 +406,11 @@ def _scan_test_private_imports(root: Path) -> list[str]:
 
 
 def _scan_prod_vulture(root: Path) -> list[str]:
-    prod_dir = root / "daydream"
+    # Workspace plugin packages are production callers of core, so they are scanned with it.
+    prod_dirs = [root / "daydream", *sorted(root.glob("packages/*/src"))]
     resolved_root = root.resolve()
     scanner = Vulture(verbose=False)
-    scanner.scavenge([str(prod_dir)])
+    scanner.scavenge([str(path) for path in prod_dirs])
     if scanner.exit_code not in (ExitCode.NoDeadCode, ExitCode.DeadCode):
         raise ArchitectureCheckError(f"prod-only vulture scan failed with exit code {scanner.exit_code}")
     entries: set[str] = set()
@@ -422,7 +423,7 @@ def _scan_prod_vulture(root: Path) -> list[str]:
 
 
 def scan_repository(root: Path) -> ScanSnapshot:
-    """Scan ``daydream/`` and ``tests/`` under ``root`` for all eight baseline surfaces."""
+    """Scan ``daydream/``, workspace package sources and ``tests/`` under ``root`` for all eight surfaces."""
     if not (root / "daydream").is_dir():
         raise ArchitectureCheckError(f"repository root {root} has no daydream/ package directory")
     snapshot = ScanSnapshot()

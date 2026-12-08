@@ -169,18 +169,9 @@ def test_feature_history_diff_and_publication_follow_the_same_commit_window(tmp_
     assert repo.remote_contains_commit("feat/slash-name", tip)
 
 
-def test_linked_worktree_lock_and_pre_push_hook_discovery(tmp_path: Path, git_repo: Path) -> None:
-    """A locked worktree refuses removal and lock metadata must be a regular file; hooks resolve through
-    ``core.hooksPath`` and need the mode bit."""
+def test_pre_push_hook_discovery(tmp_path: Path, git_repo: Path) -> None:
+    """Hooks resolve through ``core.hooksPath`` and need the mode bit."""
     repo = GitRepo(git_repo)
-    linked = tmp_path / "linked"
-    repo.worktree_add(linked, "main", lock_reason="run")
-    with pytest.raises(GitError, match="git worktree remove"):
-        repo.worktree_remove(linked)
-    repo.worktree_unlock(linked)
-    (GitRepo(linked).git_dirs()[0] / "locked").mkdir()
-    with pytest.raises(GitError, match="lock metadata is unsafe"):
-        GitRepo(linked).worktree_lock_mtime()
     hook = git_repo / ".git" / "hooks" / "pre-push"
     hook.parent.mkdir(exist_ok=True)
     hook.write_text("#!/bin/sh\n")
