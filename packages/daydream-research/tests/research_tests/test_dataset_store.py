@@ -6,7 +6,7 @@ import json
 import os
 import stat
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Unpack, cast
 
 import pytest
 from daydream_research.observation import reply_evidence_digest, semantic_evidence_digest
@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.evidence.accumulator import AttemptAccumulator
+    from tests.harness.trajectory import DocumentFields
 
 
 @pytest.fixture
@@ -272,10 +273,10 @@ def test_snapshot_reads_validate_only_pinned_shards(tmp_path: Path) -> None:
             store.read_snapshot(identity)
 
 
-def _document(session_id: str, trajectory_id: str, *, steps: tuple[dict[str, Any], ...] = (
-        {"step_id": 1, "source": "user", "message": "review"},), **fields: object) -> dict[str, Any]:
+def _document(session_id: str, trajectory_id: str, **fields: Unpack[DocumentFields]) -> dict[str, Any]:
     """One captured evidence document, with one step unless the caller supplies its own."""
-    return portable_document(trajectory_id, session_id=session_id, steps=steps, **fields)
+    fields.setdefault("steps", ({"step_id": 1, "source": "user", "message": "review"},))
+    return portable_document(trajectory_id, session_id=session_id, **fields)
 
 
 class _Captured(NamedTuple):
@@ -308,7 +309,7 @@ def _captured_run() -> _Captured:
     envelope = run_record(outcome="interrupted", trajectories={"status": "available", "value": value})
     raw = run_record(outcome="interrupted", trajectories={"status": "available", "value": {
         **value, "documents": documents}})
-    restored = parse_run(raw)
+    restored: dict[str, Any] = parse_run(raw)
     assert restored["outcome"] == "interrupted"
     assert restored["trajectories"]["value"]["documents"] == documents
     expected = json.dumps(restored, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
@@ -508,8 +509,8 @@ async def test_commit_run_preserves_request_contexts_and_step_redaction_flags(tm
     stored = store.read_records()["runs"][0]
     root_doc, child_doc = stored["trajectories"]["value"]["documents"]
     assert "sk-store-" not in json.dumps(stored)
-    root_view = evidence_document_view(root_doc)
-    child_view = evidence_document_view(child_doc)
+    root_view: dict[str, Any] = evidence_document_view(root_doc)
+    child_view: dict[str, Any] = evidence_document_view(child_doc)
 
     assert len(root_view["extra"]["request_contexts"]) == 1
     root_req = root_view["extra"]["subtrajectories"][0]["requests"][0]
@@ -662,7 +663,7 @@ async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatib
     immutable = _sample_immutable_input()
     run_id = "run-dedup-2079"
     raws = await _record_forks(tmp_path, run_id, immutable)
-    dedup_views = [read_document_view(raw) for raw in raws]
+    dedup_views: list[dict[str, Any]] = [read_document_view(raw) for raw in raws]
     dedup_docs = [
         portable_evidence_document(raw, trajectory_id=view["trajectory_id"], session_id=run_id)
         for raw, view in zip(raws, dedup_views, strict=True)
