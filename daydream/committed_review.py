@@ -25,17 +25,21 @@ from daydream.artifacts.session import open_artifact_session
 from daydream.artifacts.workspace_owner import operational_worktree_root, resolve_private_workspace_owner
 from daydream.backends import BackendExecutionInput
 from daydream.committed_review_model import CommittedReviewResult, SealedReview
-from daydream.committed_review_prompts import OperatorInstructions, validate_operator_instructions
+from daydream.committed_review_prompts import (
+    OperatorInstructions,
+    bounded_author_description,
+    fit_author_context,
+    validate_operator_instructions,
+)
 from daydream.committed_review_telemetry import resolve_telemetry
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamRunFlow, partial_document_path
 from daydream.git.models import GitError
 from daydream.git.snapshot import IsolatedRepo, capture_source, prepare_immutable_source
 from daydream.hosted_review import HOSTED_PI_TOOLS, HostedReviewPolicy, UnsupportedHostedPolicy, hosted_thinking
-from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput
+from daydream.immutable_review import ImmutableReviewInput
 from daydream.json_utils import canonical_json
 from daydream.observability.config import resolve_observability_config
 from daydream.observability.spans import trace_run
-from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repo_config import RepoConfig, load_repo_config
 from daydream.review_output import build_review_summary, write_committed_review_output
 from daydream.review_planning import (
@@ -55,7 +59,6 @@ from daydream.run_session import GitHubTarget, resolve_backend
 from daydream.run_spec import (
     DumpBundle,
     EvidenceOptions,
-    FrozenAuthorDescription,
     LocalReviewMode,
     ModelChoice,
     ModelPolicy,
@@ -98,27 +101,6 @@ class CommittedReviewRequest:
     @property
     def requested(self) -> frozenset[str]:
         return frozenset(name for name, on in (("change_summary", self.change_summary), ("risk", self.risk)) if on)
-
-
-def bounded_author_description(author: FrozenAuthorDescription | None) -> FrozenAuthorDescription | None:
-    """Refuse embedder-supplied author text over its UTF-8 bound before any source preparation."""
-    if author is not None and len(author.description.encode()) > HISTORICAL_CONTEXT_MAX_BYTES:
-        raise ValueError("frozen author description exceeds its encoded UTF-8 bound")
-    return author
-
-
-def fit_author_context(text: str) -> str:
-    """Keep the longest prefix of host-fetched author text that fits the UTF-8 bound, saying what was kept.
-
-    A pull request's author cannot avoid review with a long description: it is cut, never refused.
-    """
-    total, bound = len(text.encode()), HISTORICAL_CONTEXT_MAX_BYTES
-    if total <= bound:
-        return text
-    marker = "\n[author description truncated by the host: first {} of " + f"{total} UTF-8 bytes]"
-    # The kept count has the bound's digits, so the marker sized with the bound is the marker sent.
-    prefix = truncate_utf8_to_budget(text, bound - len(marker.format(bound).encode()))
-    return prefix + marker.format(len(prefix.encode()))
 
 
 async def run_committed_review(request: CommittedReviewRequest) -> CommittedReviewResult:
@@ -265,7 +247,7 @@ class _Run:
             private_owner=owner))
         assert original.head_sha is not None
         assert original.base_sha is not None
-        author = bounded_author_description(spec.review.author)
+        author = spec.review.author  # Bounded before any source preparation.
         if author is not None and author.for_head(original.head_sha).strip():
             historical = {"context": author.description}  # Opaque author text, with no title/body split invented.
         root = operational_worktree_root(owner) / run_id
@@ -312,11 +294,7 @@ class _Run:
         from daydream.run_session import BackendPool, RunSession  # noqa: PLC0415
 
         request, hosted = self.request, self.hosted
-        provenance = None if request.immutable_input is None else request.immutable_input.to_dict()["provenance"]
-        pinned = spec.github.slug if isinstance(spec.github, PinnedRepo) else None
-        target = (GitHubTarget(repo=pinned, pr_number=spec.pinned_pr) if provenance is None
-                  else GitHubTarget(repo=provenance["repository"], pr_number=provenance["pr_number"]))
-        historical = None if provenance is None else {key: provenance[key] for key in ("title", "body", "context")}
+        target, historical = self._provenance(spec)
         owner = resolve_private_workspace_owner(self.source if self.prepared is None else self.prepared.root,
                                                 base=None if hosted is None else hosted.private_base,
                                                 git=None if self.prepared is None else self.prepared.git)
@@ -349,6 +327,15 @@ class _Run:
                                   else request.immutable_input.to_dict())
         outputs = _Outputs.register(session, hosted, immutable=request.immutable_input is not None)
         return _Staged(program, session, outputs, capture, run_session, recorder, diff)
+
+    def _provenance(self, spec: RunSpec) -> tuple[GitHubTarget, dict[str, str] | None]:
+        """The pull request a review names, and an immutable input's captured author text."""
+        if self.request.immutable_input is None:
+            pinned = spec.github.slug if isinstance(spec.github, PinnedRepo) else None
+            return GitHubTarget(repo=pinned, pr_number=spec.pinned_pr), None
+        provenance = self.request.immutable_input.to_dict()["provenance"]
+        return (GitHubTarget(repo=provenance["repository"], pr_number=provenance["pr_number"]),
+                {key: provenance[key] for key in ("title", "body", "context")})
 
     def _subject(self, original: WorkContext, work: WorkContext) -> tuple[AnalyzedSubject, str]:
         """The analyzed subject and its captured diff; an immutable source must still match its materialization."""
@@ -384,7 +371,11 @@ class _Run:
                 write_committed_review_output(session, sealed, report_path=outputs.report, result_path=outputs.result,
                                               summary=built, summary_path=outputs.summary)
                 summary = built.model_dump(mode="json")
-                self._write_hosted(sealed, outputs, staged.run_session.work, staged.diff)
+                if outputs.findings is not None and (captured := staged.run_session.work.captured_source) is not None:
+                    from daydream.findings import build_committed_findings_artifact, write_findings_artifact  # noqa: PLC0415
+
+                    write_findings_artifact(outputs.findings, build_committed_findings_artifact(
+                        captured.git, sealed, snapshot_diff=staged.diff))
                 frozen = self._freeze(sealed, staged)
                 _require_allowance(program, "installation")
                 session.finalize(frozen, action="publish")
@@ -393,16 +384,6 @@ class _Run:
             output_error = type(exc).__name__
         return CommittedReviewResult(canonical_json(sealed.to_dict()), installed, capture_state,
                                      output_error=output_error, summary=summary)
-
-    @staticmethod
-    def _write_hosted(sealed: SealedReview, outputs: _Outputs, work: WorkContext, diff: str) -> None:
-        if outputs.findings is None:
-            return
-        from daydream.findings import build_committed_findings_artifact, write_findings_artifact  # noqa: PLC0415
-
-        assert work.captured_source is not None
-        write_findings_artifact(outputs.findings,
-                                build_committed_findings_artifact(work.captured_source.git, sealed, snapshot_diff=diff))
 
     def _freeze(self, sealed: SealedReview, staged: _Staged) -> ArtifactTreeSnapshot:
         session, outputs, capture, run_session = staged.session, staged.outputs, staged.capture, staged.run_session

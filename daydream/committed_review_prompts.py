@@ -5,9 +5,15 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
+from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES
 from daydream.json_utils import canonical_json
+from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
+
+if TYPE_CHECKING:
+    from daydream.run_spec import FrozenAuthorDescription
 
 OPERATOR_INSTRUCTIONS_MAX_CHARS = 4_000
 OPERATOR_GUIDANCE_LINE = "Operator guidance (JSON string): "
@@ -15,6 +21,27 @@ OPERATOR_GUIDANCE_LINE = "Operator guidance (JSON string): "
 # lone surrogates, the byte-order mark and tag characters.
 _REFUSED_CHARS = re.compile(r"(?![\t\n])[\x00-\x1f\x7f-\x9f\u2028\u2029\u061c\u200e\u200f\u202a-\u202e"
                             r"\u2066-\u2069\ud800-\udfff\ufeff\U000e0000-\U000e007f]")
+
+
+def bounded_author_description(author: FrozenAuthorDescription | None) -> FrozenAuthorDescription | None:
+    """Refuse embedder-supplied author text over its UTF-8 bound before any source preparation."""
+    if author is not None and len(author.description.encode()) > HISTORICAL_CONTEXT_MAX_BYTES:
+        raise ValueError("frozen author description exceeds its encoded UTF-8 bound")
+    return author
+
+
+def fit_author_context(text: str) -> str:
+    """Keep the longest prefix of host-fetched author text that fits the UTF-8 bound, saying what was kept.
+
+    A pull request's author cannot avoid review with a long description: it is cut, never refused.
+    """
+    total, bound = len(text.encode()), HISTORICAL_CONTEXT_MAX_BYTES
+    if total <= bound:
+        return text
+    marker = "\n[author description truncated by the host: first {} of " + f"{total} UTF-8 bytes]"
+    # The kept count has the bound's digits, so the marker sized with the bound is the marker sent.
+    prefix = truncate_utf8_to_budget(text, bound - len(marker.format(bound).encode()))
+    return prefix + marker.format(len(prefix.encode()))
 
 
 @dataclass(frozen=True)

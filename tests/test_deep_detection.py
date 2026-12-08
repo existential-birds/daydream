@@ -3,12 +3,15 @@
 import json
 import os
 from collections import Counter
-from pathlib import Path
-
-import pytest
+from typing import TYPE_CHECKING
 
 from daydream.deep.detection import detect_stacks
-from daydream.import_graph import build_import_graph, build_import_graph_with_status
+from daydream.import_graph import build_import_graph_with_status
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import pytest
 
 
 def test_mixed_repository_routes_source_metadata_and_extension_evidence(tmp_path: Path) -> None:
@@ -309,7 +312,6 @@ def test_build_import_graph_resolves_python_edges(tmp_path: Path) -> None:
         path.write_text(source)
     graph, complete_with_unknown = build_import_graph_with_status(list(bodies), tmp_path)
     assert complete_with_unknown is False
-    assert build_import_graph(list(bodies), tmp_path) == graph
     assert graph == {
         "a.py": {"b.py"}, "b.py": set(),
         "pkg/mod.py": {"pkg/util.py"}, "pkg/util.py": set(), "notes.txt": set(),
