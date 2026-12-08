@@ -420,7 +420,7 @@ class AttemptObserver:
         self.reason: str | None = None
         # Pending spans await this attempt's own generation ledger's final billing owner.
         self.generations: dict[str, dict[str, Any]] = {}
-        self._ledger = _GenerationLedger()
+        self._ledger = _GenerationLedger(bind_steps=False)
         self._saw_authoritative_total = False
 
     @property

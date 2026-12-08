@@ -10,6 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
 from daydream.backends import (
     CostEvent,
     GenerationEndEvent,
@@ -24,6 +26,9 @@ from daydream.backends import (
     ToolStartEvent,
     TurnEndEvent,
 )
+from daydream.observability.config import ObservabilityConfig
+from daydream.observability.runtime import trace_run
+from daydream.observability.spans import agent_scope, attempt_scope
 from daydream.trajectory import DaydreamPhase, Invocation, read_document_view
 from tests.harness.trajectory import make_recorder
 from tools.harbor_export.harbor import export_views
@@ -94,7 +99,7 @@ class TestPendingDraftLifecycle:
     """Decision 1: drafts stay UNENDED until billing ownership resolves."""
 
 
-    def test_end_happens_exactly_once_after_late_usage_and_resolution(self, tmp_path: Path) -> None:
+    async def test_end_happens_exactly_once_after_late_usage_and_resolution(self, tmp_path: Path) -> None:
         recorder, inv = _sealed_invocation(tmp_path)
         # Late usage lands after seal but before terminal resolution.
         _usage(recorder, inv)
@@ -107,6 +112,33 @@ class TestPendingDraftLifecycle:
         # Second finish()/drain must not re-end anything.
         inv.finish()
         assert _summary(inv)["drafts"][0]["ended"] is True
+
+        # Default ledger called without steps discards sealed hosts and clears unsealed hosts on finalize().
+        stepless_ledger = _iq(recorder)._generation_ledger
+        stepless_ledger.open(GenerationStartEvent(generation_id="g-sealed", observed_at_unix_ns=1_000))
+        stepless_ledger.seal(_end_event("g-sealed"))
+        assert stepless_ledger._binder is not None
+        assert stepless_ledger._binder._hosts == {}
+        assert stepless_ledger._binder._active_id is None
+        stepless_ledger.open(GenerationStartEvent(generation_id="g-unsealed", observed_at_unix_ns=2_000))
+        stepless_ledger.finalize()
+        assert stepless_ledger._binder._hosts == {}
+        assert stepless_ledger._binder._active_id is None
+        assert stepless_ledger._binder._pending is None
+
+        # AttemptObserver opts out of step binding so step-less tracing never accumulates host entries.
+        async with trace_run(
+            ObservabilityConfig(destinations=("memory",)),
+            {"memory": lambda _: InMemorySpanExporter()},
+            flow="review",
+        ):
+            with agent_scope("review", backend="pi"):
+                async with attempt_scope(1) as attempt:
+                    for gid in ("obs-g1", "obs-g2"):
+                        attempt.observe(GenerationStartEvent(generation_id=gid, observed_at_unix_ns=1_000))
+                        attempt.observe(_end_event(gid))
+                    assert attempt._ledger._binder is None
+                    assert len(attempt._ledger.to_dict()["drafts"]) == 2
 
     async def test_step_extra_generation_alignment_redaction_and_atif(self, tmp_path: Path) -> None:
         """Promoted lightweight fields land on steps across turn orderings without leaking secrets."""

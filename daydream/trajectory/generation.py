@@ -109,6 +109,16 @@ class _StepGenerationBinder:
                 host["open_dict"] = None
                 host["closed_index"] = closed_index
 
+    def discard(self, generation_id: str) -> None:
+        if self._active_id == generation_id:
+            self._active_id = None
+        self._hosts.pop(generation_id, None)
+
+    def clear(self) -> None:
+        self._hosts.clear()
+        self._active_id = None
+        self._pending = None
+
     def seal(self, generation_id: str, metadata: dict[str, Any], steps: list[dict[str, Any]]) -> None:
         if self._active_id == generation_id:
             self._active_id = None
@@ -147,9 +157,9 @@ class _GenerationLedger:
     retained drafts with a fixed count-only diagnostic, locks billing to structural-or-none,
     and leaves later children unbilled."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, bind_steps: bool = True) -> None:
         self._drafts: dict[str, _GenerationDraft] = {}
-        self._binder = _StepGenerationBinder()
+        self._binder: _StepGenerationBinder | None = _StepGenerationBinder() if bind_steps else None
         self._sealed_pending = 0
         self._retained_choice_bytes = 0
         self._cap_engaged = False
@@ -163,10 +173,12 @@ class _GenerationLedger:
         return bool(self._drafts)
 
     def on_step_opened(self, step_dict: dict[str, Any]) -> None:
-        self._binder.on_step_opened(step_dict)
+        if self._binder is not None:
+            self._binder.on_step_opened(step_dict)
 
     def on_step_closed(self, step_dict: dict[str, Any] | None = None, closed_index: int | None = None) -> None:
-        self._binder.on_step_closed(step_dict, closed_index)
+        if self._binder is not None:
+            self._binder.on_step_closed(step_dict, closed_index)
 
     def open(self, event: Any, open_step: dict[str, Any] | None = None) -> None:
         generation_id = getattr(event, "generation_id", None)
@@ -180,7 +192,16 @@ class _GenerationLedger:
             generation_id=generation_id,
             boundary_complete=bool(getattr(event, "boundary_complete", True)),
         )
-        self._binder.open(generation_id, open_step)
+        if self._binder is not None:
+            self._binder.open(generation_id, open_step)
+
+    def _bind_sealed(self, draft: _GenerationDraft, steps: list[dict[str, Any]] | None) -> None:
+        if self._binder is None:
+            return
+        if steps is not None:
+            self._binder.seal(draft.generation_id, draft.step_metadata(), steps)
+        else:
+            self._binder.discard(draft.generation_id)
 
     def seal(self, event: Any, steps: list[dict[str, Any]] | None = None) -> None:
         generation_id = getattr(event, "generation_id", None)
@@ -190,8 +211,7 @@ class _GenerationLedger:
         draft.sealed = True
         draft.boundary_complete = bool(getattr(event, "boundary_complete", True))
         self._seal_timing(draft, event)
-        if steps is not None:
-            self._binder.seal(draft.generation_id, draft.step_metadata(), steps)
+        self._bind_sealed(draft, steps)
         if self._cap_engaged:
             # Overflow mode: later children stay unbilled/custom and their
             # retained content is never admitted.
@@ -280,6 +300,8 @@ class _GenerationLedger:
         if self._resolved:
             return
         self._drain_all()
+        if self._binder is not None:
+            self._binder.clear()
         self._resolve_owner()
         self._resolved = True
 
