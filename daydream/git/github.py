@@ -271,7 +271,7 @@ class GitHubClient:
             url, query = _next_link(response), None
         return rows
 
-    def graphql(self, query: str, variables: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    def graphql(self, query: str, variables: Mapping[str, object]) -> dict[str, JsonValue]:
         """One GraphQL request; response-level errors raise like transport errors."""
         data = self.post("/graphql", {"query": query, "variables": dict(variables)})
         if not isinstance(data, dict) or data.get("errors"):
