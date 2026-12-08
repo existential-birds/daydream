@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from daydream.review_publish.models import DAYDREAM_FOOTER, DEFAULT_RENDERERS, PRInfo, finding_marker
+from daydream.review_publish.publish import ReviewSubmission, review_body
 from daydream.training.labeler_signals import (
     CommentResolutionSignal,
     LocalCommitAppliedSignal,
@@ -16,7 +17,6 @@ from daydream.training.labeler_signals import (
     pr_link_signal,
     pr_merge_signal,
 )
-from tests.harness.review_payload import payload_for
 from tests.harness.trajectory import diff_adding
 
 
@@ -44,12 +44,8 @@ def test_reviewed_commit_line_does_not_break_daydream_footer_detection() -> None
         repo="widgets",
         url="https://github.com/acme/widgets/pull/1",
     )
-    payload = payload_for(
-        pr,
-        renderers=DEFAULT_RENDERERS,
-        run_info="Fixture run info",
-    )
-    body = payload["body"]
+    body = review_body(ReviewSubmission(pr=pr, placements=(), run_info="Fixture run info",
+                                        renderers=DEFAULT_RENDERERS), ())
     assert "- **Reviewed commit:**" in body  # precondition: new line present
     assert body.count(DAYDREAM_FOOTER) == 1
     gh = _fake_gh_responder({("acme/widgets", "repos/acme/widgets/pulls/1/comments"): [

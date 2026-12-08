@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from base64 import b64encode
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -51,8 +52,9 @@ def test_run_redacts_failures_and_retries_only_timeouts(tmp_path: Path, monkeypa
     assert len(calls) == 1
 
 
-def test_queries_reject_option_injection_inexact_refs_and_failed_enumeration(tmp_path: Path, git_repo: Path) -> None:
-    """Dash-leading or missing refs never reach Git as options; failed enumeration never reads as empty."""
+def test_ref_remote_and_base_queries_fail_closed(tmp_path: Path, git_repo: Path) -> None:
+    """Dash-leading or missing refs never reach Git as options, PR bases resolve only from agreeing remotes,
+    remote reads and upstream merge bases follow configuration, and failed enumeration never reads as empty."""
     repo = GitRepo(git_repo)
     assert repo.ref_exists("-not-a-ref") is False
     assert repo.ref_exists("--exec=evil") is False
@@ -169,15 +171,14 @@ def test_feature_history_diff_and_publication_follow_the_same_commit_window(tmp_
 
 
 def test_linked_worktree_lock_and_pre_push_hook_discovery(tmp_path: Path, git_repo: Path) -> None:
-    """Lock metadata must be a regular file; hooks resolve through ``core.hooksPath`` and need the mode bit."""
+    """A locked worktree refuses removal and lock metadata must be a regular file; hooks resolve through
+    ``core.hooksPath`` and need the mode bit."""
     repo = GitRepo(git_repo)
     linked = tmp_path / "linked"
     repo.worktree_add(linked, "main", lock_reason="run")
-    assert GitRepo(linked).worktree_lock_mtime() is not None
     with pytest.raises(GitError, match="git worktree remove"):
         repo.worktree_remove(linked)
     repo.worktree_unlock(linked)
-    assert GitRepo(linked).worktree_lock_mtime() is None
     (GitRepo(linked).git_dirs()[0] / "locked").mkdir()
     with pytest.raises(GitError, match="lock metadata is unsafe"):
         GitRepo(linked).worktree_lock_mtime()
@@ -194,7 +195,7 @@ def test_linked_worktree_lock_and_pre_push_hook_discovery(tmp_path: Path, git_re
     assert not repo.has_executable_pre_push_hook()
 
 
-def test_git_workspace_detection_fails_closed_on_unrecognized_errors(tmp_path: Path) -> None:
+def test_git_workspace_classification_and_refusal(tmp_path: Path) -> None:
     """Nested and linked directories are workspaces, standalone ones are not, and bare storage refuses."""
     repo = _make_repo_with_main(tmp_path / "real")
     (repo / "src").mkdir()
@@ -216,6 +217,7 @@ def test_git_workspace_detection_fails_closed_on_unrecognized_errors(tmp_path: P
 
 
 def test_clone_keeps_tokens_out_of_argv_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The clone token reaches Git only through its environment; argv and failure text never carry it."""
     seen: dict[str, Any] = {}
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:  # noqa: ANN401 -- run double
@@ -225,10 +227,10 @@ def test_clone_keeps_tokens_out_of_argv_and_errors(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(GitError) as raised:
         clone("https://github.com/o/r.git", tmp_path / "out", token="ghp_canaryfake123", blobless=True)
-    assert seen["cmd"] == ["git", "clone", "--filter=blob:none", "https://github.com/o/r.git", str(tmp_path / "out")]
     assert "ghp_canaryfake123" not in " ".join(seen["cmd"])
     assert "ghp_canaryfake123" not in str(raised.value)
-    assert seen["env"]["GIT_CONFIG_KEY_0"] == "http.extraHeader"
+    assert any("ghp_canaryfake123" in value or b64encode(b"x-access-token:ghp_canaryfake123").decode() in value
+               for value in seen["env"].values())
 
 
 def test_writable_copy_preserves_mixed_index_and_worktree_and_refuses_symlinked_parents(

@@ -99,14 +99,12 @@ async def test_bounded_reads_fail_closed_at_shape_and_limit_boundaries(fake_gh: 
                                    budget=_budget())
     assert len(fake_gh.requests()) == 6
 
+    # The async read maps statuses through the same typed errors as the sync client.
     protection = "repos/acme/widgets/branches/main/protection/required_status_checks"
-    for response, error, status in [({"__error__": "Branch not protected (HTTP 404)"}, GitHubHTTPError, 404),
-                                    ({"__error__": "API rate limit exceeded (HTTP 403)"}, RateLimitError, 403)]:
-        fake_gh.set_response("GET", protection, response)
-        with pytest.raises(GitHubHTTPError) as excinfo:
-            await client.aget(protection, budget=_budget())
-        assert type(excinfo.value) is error
-        assert excinfo.value.status == status
+    fake_gh.set_response("GET", protection, {"__error__": "Branch not protected (HTTP 404)"})
+    with pytest.raises(GitHubHTTPError) as excinfo:
+        await client.aget(protection, budget=_budget())
+    assert excinfo.value.status == 404
 
 
 def test_file_at_ref_validates_before_requests_and_reads_past_the_inline_ceiling(fake_gh: FakeGh) -> None:

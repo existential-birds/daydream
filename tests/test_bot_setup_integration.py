@@ -218,8 +218,7 @@ def test_land_workflows_warns_before_overwriting_customized_workflow(
 
     warnings: list[str] = []
     monkeypatch.setattr("daydream.bot_setup.print_warning", lambda console, msg: warnings.append(msg))
-    fake_gh.set_response("pr-create", value="https://github.com/o/r/pull/5")
-    fake_gh.set_response("pr-list", value=[])
+    fake_gh.set_response("POST", "repos/o/r/pulls", {"html_url": "https://github.com/o/r/pull/5"})
 
     review_template = next(t for t in workflow_template_files() if t.name == "daydream-review.yml")
     url = bot_setup.land_workflows(repo_with_origin, branch="daydream/setup-bot", commit=_RELEASE_COMMIT,
@@ -248,8 +247,7 @@ def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant")
     # App already installed on the owner → the Install-click wait is satisfied.
     fake_gh.serve_installations([{"account": {"login": "o"}}])
-    fake_gh.set_response("pr-list", value=[])
-    fake_gh.set_response("pr-create", value="https://github.com/o/r/pull/5")
+    fake_gh.set_response("POST", "repos/o/r/pulls", {"html_url": "https://github.com/o/r/pull/5"})
 
     # A build whose version has no release tag refuses before registering or depositing anything.
     assert cli_main(["setup", str(repo_with_origin), "--repo", "o/r"]) == 1

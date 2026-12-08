@@ -1,22 +1,22 @@
-"""The suite-wide GitHub guard and the fake's absence and schema contracts."""
+"""The suite-wide GitHub guard and the fake's unowned-request and schema contracts."""
 
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from daydream.git.github import GitHubClient, file_at_ref
-from daydream.git.models import EnvTokenAuth, GitError, PathAbsentError, RepoId
+from daydream.git.github import GitHubClient
+from daydream.git.models import EnvTokenAuth, GitError
 from daydream.github_app import resolve_user_identity
 from tests.harness import github_schema
 from tests.harness.fake_gh import install_fake_gh, install_gh_guard
 
 
-def test_gh_guard_fails_unowned_calls_while_fake_gh_owns_classifiable_absence(
+def test_gh_guard_and_fake_gh_fail_unowned_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """No request or ``gh`` process reaches GitHub without a fake, and the owning test fails even when
-    production swallows the failure. A valueless canned response is an HTTP 404 production classifies."""
+    production swallows the failure; an unowned request through the fake fails instead of succeeding."""
     guard = install_gh_guard(tmp_path / "guard", monkeypatch)
     assert resolve_user_identity(EnvTokenAuth(token="explicit")) == "unknown"
     assert resolve_user_identity() == "unknown"  # ambient: `gh auth token` reaches the guard shim
@@ -26,9 +26,6 @@ def test_gh_guard_fails_unowned_calls_while_fake_gh_owns_classifiable_absence(
     assert failure.value.args[0].splitlines()[1:] == ["gh auth token", "gh auth status", "GET /user"]
 
     fake_gh = install_fake_gh(monkeypatch)
-    fake_gh.set_response("GET", "repos/o/r/contents/a.py")
-    with pytest.raises(PathAbsentError):
-        file_at_ref(GitHubClient(), RepoId(owner="o", name="r"), "0" * 40, "a.py")
     fake_gh.set_response("GET", "user", {"login": "fake"})
     assert resolve_user_identity() == "fake"
     with pytest.raises(GitError, match="no canned response"):

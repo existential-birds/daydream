@@ -38,24 +38,6 @@ _PULL = re.compile(r"repos/([^/]+/[^/]+)/pulls(?:/(\d+))?")
 _SCOPE = re.compile(r"(?:repos/([^/]+/[^/]+)|orgs/([^/]+))/actions/(secrets|variables)(?:/[^/]+)?")
 
 
-def rest_pull(row: dict[str, Any], *, base_sha: str = "0" * 40) -> dict[str, Any]:
-    """Convert a ``gh pr view``-shaped row into the REST pull request object."""
-    repo, owner = row.get("headRepository") or {}, row.get("headRepositoryOwner") or {}
-    state = str(row.get("state", "OPEN"))
-    full_name = repo.get("nameWithOwner") or f"{owner.get('login')}/{repo.get('name')}"
-    head_repo = ({"name": repo.get("name") or full_name.rpartition("/")[2], "full_name": full_name,
-                  "owner": owner or None} if repo else None)
-    return {
-        "number": row.get("number"), "title": row.get("title", ""), "body": row.get("body"),
-        "state": "open" if state == "OPEN" else "closed",
-        "merged_at": "2024-01-01T00:00:00Z" if state == "MERGED" else None,
-        "html_url": row.get("url", ""),
-        "head": {"ref": row.get("headRefName"), "sha": row.get("headRefOid"), "repo": head_repo,
-                 "user": owner or None},
-        "base": {"ref": row.get("baseRefName"), "sha": base_sha},
-    }
-
-
 _SYNC = "fake_gh_sync"
 
 
@@ -75,6 +57,18 @@ def _error(message: str) -> httpx.Response:
     """A canned failure: the ``HTTP nnn`` token in the message selects the status (default 500)."""
     match = re.search(r"\bHTTP (\d{3})\b", message)
     return _reply({"message": message}, int(match.group(1)) if match else 500)
+
+
+def thread(comment_id: str, body: str, *, author: str | None = None,
+           viewer_did_author: bool | None = None) -> dict[str, Any]:
+    """One unresolved reviewThreads node carrying a single comment; absent attribution stays absent."""
+    comment: dict[str, Any] = {"id": comment_id, "body": body, "isMinimized": False}
+    if author is not None:
+        comment["author"] = {"login": author}
+    if viewer_did_author is not None:
+        comment["viewerDidAuthor"] = viewer_did_author
+    return {"isResolved": False, "comments": {"nodes": [comment], "pageInfo": {"hasNextPage": False,
+                                                                              "endCursor": None}}}
 
 
 @dataclass
@@ -108,6 +102,8 @@ class FakeGh:
     # A ``serve_blocking`` request sets ``blocked`` once in flight and ``released`` when cancelled.
     blocked: threading.Event = field(default_factory=threading.Event)
     released: threading.Event = field(default_factory=threading.Event)
+    holding: set[str] = field(default_factory=set)
+    thread_pages: dict[str | None, Any] = field(default_factory=dict)
     _seq: int = 0
 
     # --- inspection ---------------------------------------------------------
@@ -144,16 +140,12 @@ class FakeGh:
     # --- canned-response configuration ---------------------------------------
 
     def set_response(self, method: str, endpoint: str | None = None, value: Any = None) -> None:
-        """Configure a ``METHOD endpoint`` reply, or a named key (``pr-view``, ``pr-list``,
-        ``pr-create``, ``repo-view``, ``diff-paths``, ``secret-list``, ``variable-list``).
+        """Configure a ``METHOD endpoint`` reply, or the named ``diff-paths`` key.
 
         ``None`` answers HTTP 404; ``{"__error__": msg}`` fails with the ``HTTP nnn`` in ``msg``; a callable
         computes each reply from the request payload.
-        ``repo-view`` selects the base repository through ``GH_REPO``, as local provenance reads it.
         """
         if endpoint is None:
-            if method == "repo-view":
-                self.monkeypatch.setenv("GH_REPO", value if isinstance(value, str) else value["nameWithOwner"])
             self.responses[method] = value
         else:
             self.responses[f"{method.upper()} {endpoint.lstrip('/')}"] = value
@@ -163,8 +155,8 @@ class FakeGh:
         return _Transport(cast("Callable[[httpx.Request], httpx.Response]", self.handle))
 
     def serve_blocking(self, method: str, endpoint: str) -> None:
-        """Hold one asynchronous request open until its caller cancels it."""
-        self.set_response(method, endpoint, {"__blocking__": True})
+        """Hold asynchronous requests open until their caller cancels; synchronous reads keep their reply."""
+        self.holding.add(f"{method.upper()} {endpoint.lstrip('/')}")
 
     async def _block(self) -> httpx.Response:
         self.blocked.set()
@@ -174,22 +166,28 @@ class FakeGh:
             self.released.set()
         raise AssertionError("unreachable")
 
-    def serve_pr_view(self, response: dict[str, Any], *, base_sha: str = "0" * 40) -> None:
-        """Serve one PR (``gh pr view`` shape) by number and as the open PR for its head branch."""
-        self.responses["pr-view"] = rest_pull(response, base_sha=base_sha)
+    def serve_pull(self, repo: str, number: int, *, head: tuple[str, str], base: tuple[str, str] = ("main", "0" * 40),
+                   head_repo: str | None = None) -> dict[str, Any]:
+        """Serve one open REST pull request (``head``/``base`` are ``(ref, sha)``) by number and as the open list."""
+        owner = {"login": head_repo.partition("/")[0]} if head_repo is not None else None
+        pull = {
+            "number": number, "title": "Fix", "body": "", "state": "open",
+            "html_url": f"https://github.com/{repo}/pull/{number}",
+            "head": {"ref": head[0], "sha": head[1], "user": owner, "repo": None if head_repo is None else {
+                "name": head_repo.partition("/")[2], "full_name": head_repo, "owner": owner}},
+            "base": {"ref": base[0], "sha": base[1]},
+        }
+        self.set_response("GET", f"repos/{repo}/pulls/{number}", pull)
+        self.set_response("GET", f"repos/{repo}/pulls", [pull])
+        return pull
 
     def serve_open_pr(self, target: Path, *, number: int = 7) -> None:
-        """Serve an open acme/widgets PR with the fixture's real head and base tip."""
+        """Select acme/widgets and serve its open PR at the fixture's real head and base tip."""
         from tests.harness.git_helpers import git
 
-        self.set_response("repo-view", value="acme/widgets")
-        self.serve_pr_view({
-            "number": number, "state": "OPEN", "headRefName": "feature", "baseRefName": "main",
-            "headRefOid": git(target, "rev-parse", "HEAD"),
-            "headRepository": {"name": "widgets", "nameWithOwner": "acme/widgets"},
-            "headRepositoryOwner": {"login": "acme"}, "url": f"https://github.com/acme/widgets/pull/{number}",
-            "body": "",
-        }, base_sha=git(target, "rev-parse", "main"))
+        self.monkeypatch.setenv("GH_REPO", "acme/widgets")
+        self.serve_pull("acme/widgets", number, head=("feature", git(target, "rev-parse", "HEAD")),
+                        base=("main", git(target, "rev-parse", "main")), head_repo="acme/widgets")
 
     def serve_secret_list(self, names: list[str]) -> None:
         self.responses["secret-list"] = names
@@ -206,23 +204,22 @@ class FakeGh:
         """Serve REST issue comments for a PR (diagram inventory needs node_id, a marked body, user.login)."""
         self.set_response("GET", f"repos/{repo}/issues/{number}/comments", comments)
 
+    def serve_thread_pages(self, *pages: list[dict[str, Any]]) -> None:
+        """Serve reviewThreads node pages; page ``i`` follows cursor ``CURSOR_i`` and links the next."""
+        self.thread_pages = {None if i == 0 else f"CURSOR_{i}": {"data": {"repository": {"pullRequest": {
+            "reviewThreads": {"pageInfo": {"hasNextPage": i + 1 < len(pages),
+                                           "endCursor": f"CURSOR_{i + 1}" if i + 1 < len(pages) else None},
+                              "nodes": nodes}}}}} for i, nodes in enumerate(pages)}
+
     def serve_prior_threads(self, *, fingerprints: list[str], authors: list[str] | None = None,
                             viewer_did_author: bool | None = None) -> None:
         """One unresolved inline thread per fingerprint; unspecified attribution fields stay absent."""
         if authors is not None and len(authors) != len(fingerprints):
             raise ValueError("authors must parallel fingerprints")
-        nodes = []
-        for i, fingerprint in enumerate(fingerprints, start=1):
-            comment: dict[str, Any] = {"id": f"RC_{i}", "body": finding_marker(fingerprint), "isMinimized": False}
-            if authors is not None:
-                comment["author"] = {"login": authors[i - 1]}
-            if viewer_did_author is not None:
-                comment["viewerDidAuthor"] = viewer_did_author
-            nodes.append({"isResolved": False, "comments": {
-                "nodes": [comment], "pageInfo": {"hasNextPage": False, "endCursor": None}}})
-        threads = json.loads(json.dumps(_EMPTY_THREADS))
-        threads["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"] = nodes
-        self.responses["graphql_threads"] = threads
+        self.serve_thread_pages([thread(f"RC_{i}", finding_marker(fingerprint),
+                                        author=None if authors is None else authors[i - 1],
+                                        viewer_did_author=viewer_did_author)
+                                 for i, fingerprint in enumerate(fingerprints, start=1)])
 
     # --- transport ------------------------------------------------------------
 
@@ -233,8 +230,10 @@ class FakeGh:
         token = request.headers.get("authorization", "").removeprefix("Bearer ") or None
         self.records.append({"method": request.method, "endpoint": endpoint, "payload": payload,
                              "query": query, "token": token, "accept": request.headers.get("accept")})
-        if endpoint == "graphql":
+        if endpoint == "graphql" and "POST graphql" not in self.responses:
             return self._graphql(payload or {})
+        if f"{request.method} {endpoint}" in self.holding and not request.extensions.get(_SYNC):
+            return self._block()
         for key in (f"{request.method} {endpoint}?{query}", f"{request.method} {endpoint}"):
             if key in self.responses:
                 value = self.responses[key]
@@ -242,18 +241,15 @@ class FakeGh:
                     return _reply({"message": "Not Found"}, 404)
                 if isinstance(value, dict) and isinstance(value.get("__error__"), str):
                     return _error(value["__error__"])
-                if isinstance(value, dict) and value.get("__blocking__"):
-                    if request.extensions.get(_SYNC):
-                        continue  # only an awaitable request can be held open; a sync read sees the defaults
-                    return self._block()
                 return _reply(value(payload) if callable(value) else value)
         return self._builtin(request.method, endpoint, payload)
 
     def _builtin(self, method: str, endpoint: str, payload: Any) -> httpx.Response:
         if method == "GET" and _EMPTY_LISTS.fullmatch(endpoint):
             return _reply([])
-        if (pull := _PULL.fullmatch(endpoint)) is not None:
-            return self._pulls(method, pull.group(2))
+        if method == "GET" and (pull := _PULL.fullmatch(endpoint)) is not None:
+            # No served PR: the open list is empty and a numbered read proves absence.
+            return _reply([]) if pull.group(2) is None else _reply({"message": "Not Found"}, 404)
         if method == "GET" and (scope := _SCOPE.fullmatch(endpoint)) is not None:
             names = self.responses.get(f"{scope.group(3)[:-1]}-list", [])
             return _reply({"total_count": len(names), scope.group(3): [{"name": n} for n in names]})
@@ -274,22 +270,6 @@ class FakeGh:
             return _reply({"id": 9000 + self._seq, "html_url": "https://github.test/fake/pull/7#discussion_r1"})
         return _error(f"fake gh: no canned response for {method} {endpoint}")
 
-    def _pulls(self, method: str, number: str | None) -> httpx.Response:
-        """PR reads fall back to ``pr-view``/``pr-list``; creation answers ``pr-create``."""
-        if method == "POST" and number is None:
-            if "pr-create" not in self.responses:
-                return _error("fake gh: no pr-create response configured (HTTP 422)")
-            return _reply({"html_url": self.responses["pr-create"]}, 201)
-        view = self.responses.get("pr-view")
-        if isinstance(view, dict) and isinstance(view.get("__error__"), str):
-            return _error(view["__error__"])
-        if number is None:
-            rows = self.responses.get("pr-list")
-            return _reply([rest_pull(row) for row in rows] if rows is not None else [view] if view else [])
-        if view is not None and str(view["number"]) == number:
-            return _reply(view)
-        return _reply({"message": "Not Found"}, 404)
-
     def _graphql(self, payload: dict[str, Any]) -> httpx.Response:
         query = payload.get("query", "")
         if "minimizeComment" in query:
@@ -297,9 +277,8 @@ class FakeGh:
         if "reviewThreads" in query:
             if unknown := github_schema.unknown_query_fields(query):
                 return _error(f"fake gh: graphql query requests fields not in GitHub schema: {sorted(unknown)}")
-            number = (payload.get("variables") or {}).get("number")
-            return _reply(self.responses.get(f"graphql_threads:{number}")
-                          or self.responses.get("graphql_threads") or _EMPTY_THREADS)
+            cursor = (payload.get("variables") or {}).get("cursor")
+            return _reply(self.thread_pages[cursor] if self.thread_pages else _EMPTY_THREADS)
         return _error("fake gh: unrecognized graphql query")
 
     def run_gh(self, argv: list[str], value: str) -> subprocess.CompletedProcess[str]:

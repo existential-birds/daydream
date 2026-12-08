@@ -15,8 +15,6 @@ from daydream.backends.claude import ClaudeBackend
 from daydream.backends.policy import Deny, evaluate_tool_call
 from daydream.config import AUDIT_CATEGORIES, EFFORT_TIERS, PHASE_DEFAULT_MODELS, VET_BATCH_MAX_FINDINGS
 from daydream.deep.detection import StackAssignment
-from daydream.git.github import GHIssue
-from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.improve import authoring
 from daydream.improve.audit import (
@@ -62,6 +60,7 @@ from daydream.runner import run
 from daydream.services import Service, enumerate_services
 from daydream.workspace import AuditWorkspace, WorkContext
 from tests.harness.backend import ScriptedBackend
+from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import (
     commit,
     git,
@@ -521,8 +520,11 @@ def _improve_observable_texts(repo: Path) -> list[str]:
 def _raise_enumeration_failure(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
     raise RuntimeError("unparseable repository manifest")
 
-def _no_open_issues(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("daydream.improve.publish.list_issues", lambda *args, **kwargs: [])
+_ISSUES = "repos/acme/widgets/issues"
+
+
+def _no_open_issues(fake_gh: FakeGh) -> None:
+    fake_gh.set_response("GET", _ISSUES, [])
 
 def _pin_stack_availability(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Use an absent registry so ambient Beagle plugins cannot alter stack availability or group count."""
@@ -693,10 +695,10 @@ class _AuditFindingCredentialBackend(ProductionPathBackend):
         return events
 
 
-@pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_capable_improve_partial_plan_failure_is_safe_and_publishes_the_rest(
     improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    fake_gh: FakeGh,
 ) -> None:
     """One blocked plan keeps planning successful, stays secret-free, and publishes only the landed plan."""
     _force_interactive(monkeypatch)
@@ -709,15 +711,10 @@ async def test_capable_improve_partial_plan_failure_is_safe_and_publishes_the_re
     monkeypatch.setattr("daydream.run_context._prompt_user", _answer)
     backend = _AuditFindingCredentialBackend(improve_monorepo_target, failed_title="Production finding 03",)
     install_capable_improve_backend(monkeypatch, backend)
-    _no_open_issues(monkeypatch)
-    created: list[str] = []
-
-    def _create_issue(*args: Any, **kwargs: Any) -> GHIssue:
-        created.append(str(kwargs["title"]))
-        return GHIssue(number=1, title=kwargs["title"], body=kwargs["body"],
-                       html_url="https://github.com/acme/widgets/issues/1", state="open")
-
-    monkeypatch.setattr("daydream.improve.publish.create_issue", _create_issue)
+    _no_open_issues(fake_gh)
+    fake_gh.set_response("POST", _ISSUES, lambda payload: {
+        "number": 1, "title": payload["title"], "body": payload["body"], "state": "open",
+        "html_url": "https://github.com/acme/widgets/issues/1"})
 
     _append_improve_config(improve_monorepo_target, _PUBLISH_ISSUES)
     code = await _run_publish(improve_monorepo_target, interactive=True)
@@ -729,7 +726,7 @@ async def test_capable_improve_partial_plan_failure_is_safe_and_publishes_the_re
     assert selected["selected"] == [vetted[1]["fingerprint"], vetted[0]["fingerprint"]]
     assert code == 2
     assert publication["status"] == "partial"
-    assert len(publication["published"]) == len(created) == 1
+    assert len(publication["published"]) == len(fake_gh.calls("POST", _ISSUES)) == 1
     assert [(entry["stage"], entry["plan_path"]) for entry in publication["failed"]] == [("plan-write", None)]
     assert len(publication["published"]) + len(publication["failed"]) == len(selected["selected"])
     recon = _load_improve_json(improve_monorepo_target, "recon.json")
@@ -1103,18 +1100,16 @@ def test_scope_narrowing_does_not_widen_for_a_repo_root_service(tmp_path: Path) 
     )
     assert [(stack.stack_name, list(stack.files)) for stack in scoped] == [("python", ["services/api/inner/main.py"])]
 
-@pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_publication_failures_are_not_reported_as_planning_failures(
     improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    fake_gh: FakeGh,
 ) -> None:
     """Issue-create and pathless-plan failures are publication failures, never planning failures."""
     repo = improve_monorepo_target
     install_improve_stub(monkeypatch, repo, n_findings=1,)
-    _no_open_issues(monkeypatch)
-    monkeypatch.setattr(
-        "daydream.improve.publish.create_issue", lambda *args, **kwargs: (_ for _ in ()).throw(GitError("offline")),
-    )
+    _no_open_issues(fake_gh)
+    fake_gh.set_response("POST", _ISSUES, {"__error__": "HTTP 503: offline"})
 
     _append_improve_config(repo, _PUBLISH_ISSUES)
     code = await _run_publish(repo)
@@ -1131,10 +1126,9 @@ async def test_publication_failures_are_not_reported_as_planning_failures(
 
     # An indexed package whose plan file vanished fails before GitHub reconciliation.
     next((repo / "daydream_plans").glob("[0-9][0-9][0-9]-*.md")).unlink()
-    monkeypatch.setattr("daydream.improve.publish.list_issues",
-        lambda *args, **kwargs: pytest.fail("a pathless package must fail before GitHub reconciliation"),
-    )
+    listed = len(fake_gh.calls("GET", _ISSUES))
     code = await _run_publish(repo)
+    assert len(fake_gh.calls("GET", _ISSUES)) == listed, "a pathless package must fail before GitHub reconciliation"
     publication = _load_improve_json(repo, "published-issues.json",)
     output = capsys.readouterr().out
     assert code == 1

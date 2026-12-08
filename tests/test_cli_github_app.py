@@ -24,7 +24,6 @@ from daydream.review_publish.models import finding_marker
 from daydream.run_spec import RunSpec
 from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.harness.dataset import read_records
-from tests.harness.fake_gh import FakeGh, rest_pull
 from tests.harness.git_helpers import bare_remote, git
 from tests.harness.rsa import generate_rsa_pem
 from tests.harness.stub_backend import StubBackend
@@ -32,6 +31,8 @@ from tests.harness.trajectory import read_trajectory
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from tests.harness.fake_gh import FakeGh
 
 _TOKEN = "ghs_scoped_installation_test_token"
 _AMBIENT = "ghp_unusable_ambient_test_token"
@@ -117,10 +118,11 @@ def test_cli_invalid_app_key_aborts_without_exposing_secret(
     assert not (feature_branch_repo / ".review-output.md").exists()
 
 
-def test_cli_no_app_uses_gh_selected_repository(
+def test_cli_without_app_records_the_selected_repository_using_the_ambient_token(
     feature_branch_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: _Transport,
 ) -> None:
-    """CLI artifacts must follow gh's upstream selection even when origin is a fork."""
+    """Without App credentials the run records the locally selected base repository and calls GitHub
+    only with the ambient token (remote-order selection is proven in test_git_repository_resolution)."""
     monkeypatch.delenv("DAYDREAM_APP_ID")
     monkeypatch.delenv("DAYDREAM_APP_PRIVATE_KEY")
     git(feature_branch_repo, "remote", "add", "origin", "https://github.com/contributor/widgets.git")
@@ -159,16 +161,10 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     git(repo, "remote", "add", "origin", str(remote))
     git(repo, "push", "origin", "main", "feature", "requested")
     monkeypatch.setenv("GH_REPO", "acme/widgets")
-    requested_pr = {
-        "number": 73, "headRefOid": requested_head, "headRefName": "requested", "baseRefName": "main",
-        "url": "https://github.com/acme/widgets/pull/73", "headRepository": {"name": "widgets"},
-        "headRepositoryOwner": {"login": "acme"},
-    }
-    current_pr = {**requested_pr, "number": 7, "headRefOid": current_head, "headRefName": "feature",
-                  "url": "https://github.com/acme/widgets/pull/7"}
-    transport.gh.set_response("GET", "repos/acme/widgets/pulls/73", rest_pull(requested_pr, base_sha=base))
-    transport.gh.set_response("GET", "repos/acme/widgets/pulls",
-                              [rest_pull(row, base_sha=base) for row in (requested_pr, current_pr)])
+    pulls = [transport.gh.serve_pull("acme/widgets", number, head=(ref, head), base=("main", base),
+                                     head_repo="acme/widgets")
+             for number, ref, head in ((73, "requested", requested_head), (7, "feature", current_head))]
+    transport.gh.set_response("GET", "repos/acme/widgets/pulls", pulls)
     stub = StubBackend(repo)
     # The second claim sits on a line that only the base side has.
     stub.review_claims = [{"title": "Sample issue", "file": "main.py", "line": 1, "severity": "high"},

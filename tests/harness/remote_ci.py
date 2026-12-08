@@ -73,17 +73,10 @@ def write_pre_push_sha_hook(project: Path, *, sha_fifo: Path, ready_fifo: Path, 
     hook.chmod(0o755)
 
 
-def seed_pr_identity(fake_gh: FakeGh, *, head_sha: str, branch: str = "feature", title: str = "Fix") -> None:
-    """Publish P04 identity for *head_sha*: the repo view plus the PR view."""
-    fake_gh.set_response("repo-view", value=BASE_REPOSITORY)
-    fake_gh.serve_pr_view(
-        {
-            "number": PR_NUMBER, "title": title, "body": "", "state": "OPEN", "headRefName": branch,
-            "baseRefName": "main", "headRefOid": head_sha,
-            "url": f"https://github.com/{BASE_REPOSITORY}/pull/{PR_NUMBER}",
-            "headRepository": {"nameWithOwner": HEAD_REPOSITORY}, "headRepositoryOwner": {"login": "fork-user"},
-        }
-    )
+def seed_pr_identity(fake_gh: FakeGh, *, head_sha: str, branch: str = "feature") -> None:
+    """Publish P04 identity for *head_sha*: the selected base repository and its PR."""
+    fake_gh.monkeypatch.setenv("GH_REPO", BASE_REPOSITORY)
+    fake_gh.serve_pull(BASE_REPOSITORY, PR_NUMBER, head=(branch, head_sha), head_repo=HEAD_REPOSITORY)
 
 
 def serve_no_ci_evidence(fake_gh: FakeGh, *, branch: str, head_sha: str) -> None:
@@ -222,10 +215,10 @@ class NoCIRemote:
         git(repo, "config", f"url.{bare.resolve().as_uri()}.insteadOf", raw_remote)
         git(repo, "remote", "set-url" if remote in git(repo, "remote").splitlines() else "add", remote, raw_remote)
         branch = git(repo, "branch", "--show-current")
-        seed_pr_identity(self._fake_gh, branch=branch, head_sha=git(repo, "rev-parse", "HEAD"), title="Fixture PR")
+        seed_pr_identity(self._fake_gh, branch=branch, head_sha=git(repo, "rev-parse", "HEAD"))
 
         def seed_pushed(head_sha: str) -> None:
-            seed_pr_identity(self._fake_gh, branch=branch, head_sha=head_sha, title="Fixture PR")
+            seed_pr_identity(self._fake_gh, branch=branch, head_sha=head_sha)
             serve_no_ci_evidence(self._fake_gh, branch=branch, head_sha=head_sha)
 
         marker = self._tmp_path / f"remote-ci-{len(self._seeders)}"

@@ -236,9 +236,7 @@ async def test_findings_out_rejects_dirty_moved_or_unresolved_heads_before_diagr
     source.write_bytes(committed)
 
     base = git(target, "rev-parse", "main")
-    fake_gh.serve_pr_view({"number": 7, "state": "OPEN", "headRefName": "feature", "baseRefName": "main",
-        "headRefOid": base, "headRepository": {"name": "widgets", "nameWithOwner": "acme/widgets"},
-        "headRepositoryOwner": {"login": "acme"}, "url": "https://github.com/acme/widgets/pull/7", "body": ""})
+    fake_gh.serve_pull("acme/widgets", 7, head=("feature", base), head_repo="acme/widgets")
     exit_code, panel = await export()
     assert exit_code == 1
     assert base[:12] in panel and GitRepo(target).head_sha()[:12] in panel
@@ -336,7 +334,7 @@ async def test_pr_lookup_failure_in_diagram_only_mode_exits_one_with_diagnostic(
 ) -> None:
     """An operational lookup failure is reported, not misclassified as absence."""
     target = dr.build_cross_module_repo(tmp_path)
-    fake_gh.set_response("repo-view", value="acme/widgets")
+    monkeypatch.setenv("GH_REPO", "acme/widgets")
     fake_gh.set_response("GET", "repos/acme/widgets/pulls", {"__error__": "authentication required (HTTP 401)"})
     errors: list[tuple[str, str]] = []
     monkeypatch.setattr(

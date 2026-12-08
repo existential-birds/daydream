@@ -25,6 +25,7 @@ from daydream.deep import review_terminal
 from daydream.findings import FindingsValidationError, load_findings_artifact
 from daydream.git.repo import GitRepo
 from daydream.host_tools import HostToolRejected
+from daydream.review_budget import review_warnings
 from daydream.run_spec import (
     EvidenceOptions,
     FindingsExportMode,
@@ -39,7 +40,6 @@ from tests.harness.console import collapse_panel_text
 from tests.harness.dataset import read_records
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import bare_remote, git, init_repo
-from tests.harness.review_payload import recording_submit
 from tests.harness.trajectory import read_trajectory
 from tests.harness.tree_manifest import tree_entries
 from tests.test_deep_orchestrator import _pin_findings_pr
@@ -84,7 +84,7 @@ def scopes(data: dict[str, Any]) -> dict[str, Any]:
 
 
 async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
-    review: ReviewRun, capsys: pytest.CaptureFixture[str],
+    review: ReviewRun, fake_gh: FakeGh, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Pin PR bytes independently; late capture corruption cannot authorize clean approval.
 
@@ -93,7 +93,6 @@ async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
     from collections.abc import AsyncIterator
 
     from daydream.backends import AgentEvent
-    from daydream.review_publish.publish import ReviewSubmission
 
     committed = GitRepo(review.repo).show(review.pr.head_sha, 'api.py').decode()
     (review.repo / 'api.py').write_text('LOCAL_COMMIT = True\n')
@@ -105,7 +104,6 @@ async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
     (review.repo / 'api.py').write_text('LOCAL_WORKING = True\n')
     (review.repo / 'untracked.py').write_text('LOCAL_UNTRACKED = True\n')
     before = (review.repo / '.git/index').read_bytes()
-    plans: dict[str, ReviewSubmission] = {}
     captured_roots: list[Path] = []
 
     class CommittedReader(EmptyReviewBackend):
@@ -124,18 +122,16 @@ async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
         return finalize(ctx, *args, **kwargs)
 
     review.patch.setattr(review_terminal, 'finalize_review', corrupt_before_finalization)
-    review.patch.setattr('daydream.review_publish.publish.submit_review', recording_submit(plans))
     (review.repo / '.daydream.toml').write_text('[phases.review]\nbackend = "codex"\n')
     assert await review.run(PRCommentMode(), approve_on_clean=True) == 0
     assert read_trajectory((review.tmp / RUN_DOCUMENT_NAME))['extra']['review_backend'] == 'codex'
     terminal = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())['terminal_result']
     assert terminal['analysis_state'] == 'incomplete'
-    plan = plans['plan']
-    assert plan.review_warnings and plan.review_summary == review_reporting.render_github_review_context(
-        terminal, review_warnings=plan.review_warnings)
-    assert plan.pr.head_sha == review.pr.head_sha != local_head
-    assert plan.pr.base_sha == review.pr.base_sha and plan.pr.pr_base_sha == review.pr.base_sha
-    assert not plan.approve
+    (posted,) = fake_gh.calls('POST', 'repos/o/r/pulls/7/reviews')
+    assert review_reporting.render_github_review_context(
+        terminal, review_warnings=review_warnings(terminal)) in posted.payload['body']
+    assert posted.payload['commit_id'] == review.pr.head_sha != local_head
+    assert posted.payload['event'] == 'COMMENT'
     assert 'evidence_incomplete' in terminal['reason_codes']
     patch = (review.repo / '.daydream/diff.patch').read_text()
     assert 'LOCAL_' not in patch and patch
@@ -430,7 +426,9 @@ async def test_atomic_public_failure(
 # admission can lose its checkout, read retained bytes, and install privately.
 @pytest.mark.parametrize('fault', ['coverage', 'fix', 'projection', 'unconfined-path', 'retired-lens', 'report',
                                    'pipeline', 'source-loss', 'placement-replacement-worktree', 'publication'])
-async def test_finalization_boundary(review: ReviewRun, capsys: pytest.CaptureFixture[str], fault: str) -> None:
+async def test_finalization_boundary(
+    review: ReviewRun, fake_gh: FakeGh, capsys: pytest.CaptureFixture[str], fault: str,
+) -> None:
     """A failure after admission publishes typed coverage atomically, never live or replaced Git."""
     force_worktree = fault.endswith('-worktree')
     if force_worktree:
@@ -564,10 +562,7 @@ async def test_finalization_boundary(review: ReviewRun, capsys: pytest.CaptureFi
             raise ArtifactVisibilityError('public installation failed')
         review.patch.setattr(ArtifactSession, 'finalize', fail_publication)
     # A retired lens is rewritten in comment mode, where the failed outcome is also posted.
-    plans: dict[str, Any] = {}
     comment = fault == 'retired-lens'
-    if comment:
-        review.patch.setattr('daydream.review_publish.publish.submit_review', recording_submit(plans))
     # The reviewer retains its own failures, so every row ends as an exit status, never as an exception.
     review.spec = replace(review.spec, evidence=EvidenceOptions(
         trajectory_path=review.spec.evidence.trajectory_path, capture=fault in ('source-loss', 'publication'),
@@ -591,10 +586,11 @@ async def test_finalization_boundary(review: ReviewRun, capsys: pytest.CaptureFi
         sealed = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())
         assert [finding['payload']['file'] for finding in sealed['findings']] == ['api.py']
         if comment:
-            plan, result = plans.pop('plan'), sealed['terminal_result']
-            assert not plan.approve and plan.placements == ()
+            (posted,), result = fake_gh.calls('POST', 'repos/o/r/pulls/7/reviews'), sealed['terminal_result']
+            assert (posted.payload['event'], posted.payload['comments']) == ('COMMENT', [])
+            assert not fake_gh.calls('POST', 'repos/o/r/pulls/7/comments')
             assert 'Merged items are unusable; posting the review outcome without findings.' in panel
-            summary = plan.review_summary
+            summary = posted.payload['body']
         else:
             data = review.load()
             result = data['terminal_result']
@@ -604,8 +600,9 @@ async def test_finalization_boundary(review: ReviewRun, capsys: pytest.CaptureFi
         assert (result['analysis_state'], result['projection_valid']) == ('failed', False)
         assert 'Review failed: no confirmed findings delivered (the reviewer confirmed 1).' in panel
         # Every scope finished, so the notice says only why it carries no findings, never that the review stopped.
-        assert summary == (
-            '⚠️ **Review failed.**\n\nThe findings could not be read after the review; the sealed result keeps them.')
+        expected = ('⚠️ **Review failed.**\n\n'
+                    'The findings could not be read after the review; the sealed result keeps them.')
+        assert expected in summary if comment else summary == expected
         return
     if fault == 'projection':
         data = review.load()

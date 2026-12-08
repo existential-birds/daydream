@@ -124,19 +124,9 @@ def _remote_identity_context(
     _git(repo, "add", "a.py")
     _commit(repo, "feature")
     sha = GitRepo(repo).head_sha()
-    head_row = None
-    head_owner = None
-    if head_repository is not None:
-        owner, name = head_repository.split("/", 1)
-        head_row = {"name": name, "nameWithOwner": head_repository}
-        head_owner = {"login": owner}
-    fake_gh.set_response("repo-view", value="base-user/project")
-    fake_gh.serve_pr_view({
-            "number": 7, "title": "Fix", "body": "", "state": "OPEN", "headRefName": "feature", "baseRefName": base_ref,
-            "headRefOid": sha, "url": "https://github.com/base-user/project/pull/7", "headRepository": head_row,
-            "headRepositoryOwner": head_owner,
-        }
-    )
+    fake_gh.monkeypatch.setenv("GH_REPO", "base-user/project")
+    fake_gh.serve_pull("base-user/project", 7, head=("feature", sha), base=(base_ref, "0" * 40),
+                       head_repo=head_repository)
     ctx = _direct_fix_context(repo, [], changed_files=set())
     ctx.session = replace(ctx.session, target=GitHubTarget(repo=configured_repository, pr_number=configured_pr))
     return ctx, sha

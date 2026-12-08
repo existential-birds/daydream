@@ -145,11 +145,11 @@ async def test_run_comment_pr_lookup_failure_and_absence_exit_nonzero(
     backend = install_stub_backend(monkeypatch, tmp_path)
     errors: list[str] = []
     monkeypatch.setattr("daydream.runner.print_error", lambda _console, _title, message: errors.append(message))
-    absent = "HTTP 404: Not Found"
-    fake_gh.set_response("repo-view", value="acme/widgets")
+    monkeypatch.setenv("GH_REPO", "acme/widgets")
     for outcome, expected in (("auth_failure", "authentication required"), ("absence", "No target PR found")):
         errors.clear()
-        fake_gh.set_response("pr-view", value={"__error__": expected if outcome == "auth_failure" else absent})
+        fake_gh.set_response("GET", "repos/acme/widgets/pulls/7",
+                             {"__error__": expected} if outcome == "auth_failure" else None)
         assert await run(make_spec(tmp_path, PRCommentMode(), git=PinnedPRTarget(number=7))) == 1, outcome
         assert any(expected in message for message in errors), (outcome, errors)
         assert outcome == "absence" or all("No target PR found" not in message for message in errors), outcome

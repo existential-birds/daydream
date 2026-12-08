@@ -8,6 +8,7 @@ import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import anyio
 import pytest
@@ -26,7 +27,6 @@ from daydream.workspace import (
     open_audit_workspace,
     open_workspace,
 )
-from tests.harness.fake_gh import FakeGh, rest_pull
 from tests.harness.git_helpers import (
     bare_remote as _bare_remote,
     commit as _commit,
@@ -35,6 +35,9 @@ from tests.harness.git_helpers import (
     init_repo as _init_repo,
     install_diff_base_git_shim,
 )
+
+if TYPE_CHECKING:
+    from tests.harness.fake_gh import FakeGh
 
 
 def _forbid_default_private_base(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,8 +69,7 @@ def test_resolve_base_and_ref_prefer_pr_base_and_warn_on_checked_out_branch(
     fake_gh.set_response("GET", "repos/acme/widgets/pulls", {"__error__": "HTTP 401: Bad credentials"})
     assert _resolve_base(git, "feature", None, auth=None, repository="acme/widgets") == "main"
     # An open PR's base wins over the default branch; without a known repository nothing is asked.
-    fake_gh.set_response("GET", "repos/acme/widgets/pulls", [rest_pull({
-        "number": 3, "url": "u", "headRefName": "feature", "headRefOid": "0" * 40, "baseRefName": "develop"})])
+    fake_gh.serve_pull("acme/widgets", 3, head=("feature", "0" * 40), base=("develop", "0" * 40))
     assert _resolve_base(git, "feature", None, auth=None, repository="acme/widgets") == "develop"
     assert _resolve_base(git, "feature", None, auth=None, repository=None) == "main"
     assert len(fake_gh.requests()) == 2

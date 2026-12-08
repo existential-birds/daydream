@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
 from pathlib import Path
-
-import pytest
+from typing import TYPE_CHECKING
 
 from daydream.committed_review_prompts import HISTORICAL_PREVIEW_LABEL
 from daydream.first_message_context import HISTORICAL_PREVIEW_MAX_BYTES
-from daydream.git.github import GHPullRequest
+from daydream.git.repo import GitRepo
 from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES
 from daydream.run_spec import PinnedPRTarget
 from daydream.runner import run
@@ -22,10 +20,14 @@ from tests.test_deep_orchestrator import (
     _silence,
 )
 
+if TYPE_CHECKING:
+    import pytest
 
-@pytest.mark.usefixtures("fake_gh")
+    from tests.harness.fake_gh import FakeGh
+
+
 async def test_pr_body_reaches_the_reviewer_as_bounded_untrusted_context(
-    multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch,
+    multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The pinned PR's body reaches each assignment via a bounded preview + review_source; oversized text is cut.
@@ -37,10 +39,11 @@ async def test_pr_body_reaches_the_reviewer_as_bounded_untrusted_context(
     # Exactly the bound, mostly quotes: delivered whole via review_source and truncated in the first-message preview.
     body = PR_SENTINEL.ljust(HISTORICAL_CONTEXT_MAX_BYTES, '"')
     view: dict[str, object] = {}
-    monkeypatch.setattr("daydream.deep.review_terminal.pull_request", lambda *_args: GHPullRequest.model_validate({
+    head = GitRepo(multi_stack_target).head_sha()
+    fake_gh.set_response("GET", "repos/o/r/pulls/7", lambda _payload: {
         "number": 7, "body": body, "state": "open", "html_url": "https://github.com/o/r/pull/7",
-        "head": {"ref": "feature", "sha": ""}, "base": {"ref": "main", "sha": ""}, **view}))
-    subprocess.run(["git", "remote", "add", "origin", "https://github.com/o/r.git"], cwd=multi_stack_target, check=True)
+        "head": {"ref": "feature", "sha": head}, "base": {"ref": "main", "sha": "0" * 40}, **view})
+    monkeypatch.setenv("GH_REPO", "o/r")
     stub = _install_stub_backend(monkeypatch, multi_stack_target)
 
     async def delivered() -> tuple[dict[str, object] | None, list[tuple[str, str, dict[str, str]]]]:

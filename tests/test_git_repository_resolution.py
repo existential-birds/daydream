@@ -38,8 +38,8 @@ def test_repository_identity_grammar_admits_only_unambiguous_github_identities(g
         assert resolve_repository(git_repo, environment={}) is None, origin
 
 
-def test_selection_follows_explicit_gh_repo_gh_resolved_upstream_then_origin(git_repo: Path) -> None:
-    """The base repository gh would select wins, and a non-github.com host resolves nothing."""
+def test_selection_follows_explicit_then_gh_repo_gh_resolved_upstream_origin(git_repo: Path) -> None:
+    """Local Git configuration selects the base repository in that order; a non-github.com host resolves nothing."""
     git(git_repo, "remote", "add", "origin", "https://github.com/fork/widgets.git")
     assert resolve_repository(git_repo, environment={}) == RepoId(owner="fork", name="widgets")
     git(git_repo, "remote", "add", "upstream", "git@github.com:acme/widgets.git")
