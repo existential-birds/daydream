@@ -45,15 +45,14 @@ SOURCE_REF_SCHEMA = strict_object({
 SOURCE_REFS_SCHEMA = {'type': 'array', 'maxItems': 4, 'items': SOURCE_REF_SCHEMA}
 _BASIS = {'enum': ['supplied_diff', 'source_inspection', 'executed_check']}
 SOURCE_SELECTORS_SCHEMA = {'type': 'array', 'maxItems': 4, 'items': {'anyOf': [
-    strict_object({
+    {**strict_object({
         'source_id': {'type': 'string', 'pattern': '^source:(?:[1-9][0-9]*|[0-9a-f]{64})$', 'maxLength': 71},
         'basis': _BASIS, 'source_range': {'anyOf': [_RANGE, {'type': 'null'}]},
-    }),
-    strict_object({
-        'path': {'type': 'string', 'minLength': 1, 'maxLength': 4096},
-        'side': {'enum': ['old', 'new']}, 'source_range': _RANGE,
-        'basis': {'enum': ['source_inspection', 'executed_check']},
-    }),
+    }), 'description': 'Assigned selector with exact source_id from source_options (required in non-empty refs).'},
+    {**strict_object({
+        'path': {'type': 'string', 'minLength': 1, 'maxLength': 4096}, 'side': {'enum': ['old', 'new']},
+        'source_range': _RANGE, 'basis': {'enum': ['source_inspection', 'executed_check']},
+    }), 'description': 'Optional supporting file selector; may accompany an assigned source_id, never replace it.'},
 ]}}
 
 

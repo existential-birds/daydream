@@ -45,7 +45,7 @@ def evidence_bytes(view, session_id, *, sealed=True):
     extra = dict(view.get("extra") or {})
     events = [("daydream.evidence.open", {
         "session_id": view.get("session_id", session_id), "trajectory_id": view["trajectory_id"],
-        "descriptor": "", "parent_trajectory_id": None, "run_flow": "deep", "agent_version": "test",
+        "descriptor": "", "parent_trajectory_id": view.get("parent_trajectory_id"), "run_flow": "deep", "agent_version": "test",
         "agent_model_name": (view.get("agent") or {}).get("model_name", "codex"),
         "extra": {key: value for key, value in extra.items() if key not in _REDUCED}})]
     events += [("daydream.transcript.step", step) for step in view.get("steps", [])]

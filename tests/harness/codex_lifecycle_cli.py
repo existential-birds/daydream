@@ -59,18 +59,51 @@ def _observe(stage: str, *, mode: str, host: dict[str, Any] | None = None) -> No
     os.replace(temporary, path)
 
 
+_FAILED_MCP: dict[str, Any] = {
+    "result": None,
+    "error": {"message": "user cancelled MCP tool call"},
+    "status": "failed",
+}
+
+
+async def _submit_discovery_batch(
+    call: Any,
+    prompt: str,
+    mode: str,
+    decisions: list[dict[str, Any]],
+    claim: dict[str, Any],
+) -> None:
+    if mode == "unsubmitted":
+        await call("structured_output", {
+            "targets": [decisions[0], {**decisions[1], "status": "not_reviewed", "reason": ""}],
+            "claims": [claim],
+        })
+        return
+    await call("structured_output", {"targets": [{**decisions[0], "target_id": "unplanned"}], "claims": []})
+    if "Retry dispatch-time snapshot" not in prompt:
+        return
+    await call("structured_output", {"targets": decisions, "claims": [claim]})
+    # After acceptance: one host call the host refuses, one Codex fails itself.
+    lookup = {"target_id": decisions[0]["target_id"], "path": None, "historical_context": None, "cursor": None}
+    await call("review_source", lookup)
+    late = {"type": "mcp_tool_call", "id": "late", "server": "daydream", "tool": "review_source",
+            "arguments": lookup}
+    _emit({"type": "item.started", "item": {**late, "status": "in_progress"}})
+    _emit({"type": "item.completed", "item": {**late, **_FAILED_MCP}})
+
+
 async def _host_tools(overrides: dict[str, Any], prompt: str, mode: str) -> None:
     """Drive the invocation's host tools over MCP, as a scripted model would.
 
     A committed-review assignment in the first message is reviewed (lookup, two
-    Codex-owned starts, a rejected submission, an admitted batch, the terminal submission
+    Codex-owned starts, a rejected submission, the terminal submission on retry,
     and two host calls after acceptance) or challenged, every assigned claim in one turn;
-    one with no targets submits an empty batch. The first review attempt admits its
-    targets and its claim and ends its turn unsubmitted; the host's retry admits the same
-    claim again, whatever its first message says, and submits. Mode ``unsubmitted`` admits its
-    claim, then its targets, and never submits its review, its retry repeating the claim twice,
-    and judges nothing until a challenge supersedes the unsubmitted one. Otherwise the user prompt
-    is the JSON submission, followed by as many Codex-owned shell starts as its ``shells`` asks.
+    one with no targets submits an empty batch. The first review attempt ends unsubmitted
+    after one rejected submission; the host's retry corrects it and submits. Mode ``unsubmitted``
+    submits a partially valid rejected final batch (whose valid target and claim survive
+    on close), repeats it on retry without an accepted submission, and judges nothing until a
+    challenge supersedes the unsubmitted one. Otherwise the user prompt is the JSON submission,
+    followed by as many Codex-owned shell starts as its ``shells`` asks.
     """
     import httpx2
     from mcp import ClientSession
@@ -160,31 +193,15 @@ async def _host_tools(overrides: dict[str, Any], prompt: str, mode: str) -> None
                     host["search"] = subprocess.run(f"{named} VALUE {option['path']}", shell=True,
                                                     capture_output=True, text=True, check=False).stdout
                 # Codex fails another server's call itself (the shape of a refused approval).
-                failed = {"result": None, "error": {"message": "user cancelled MCP tool call"}, "status": "failed"}
                 other = {"type": "mcp_tool_call", "id": "other", "server": "user", "tool": "search", "arguments": {}}
                 _emit({"type": "item.started", "item": {**other, "status": "in_progress"}})
-                _emit({"type": "item.completed", "item": {**other, **failed}})
+                _emit({"type": "item.completed", "item": {**other, **_FAILED_MCP}})
                 claim = {"uid": "", "revision": 0, "source_uids": [], "title": "Zero divides the caller", "payload": {
                     "claim": "VALUE becomes zero.", "trigger": "The caller divides by it.",
                     "consequence": "Requests fail.", "grounds": "The captured change sets zero.",
                     "file": option["path"], "line": 1, "severity": "high", "evidence_refs": [
                         {key: option[key] for key in ("source_id", "basis", "source_range")}]}}
-                if mode == "unsubmitted":
-                    await call("review_admit", {"targets": [], "claims": [claim]})
-                else:
-                    await call("structured_output", {"targets": [{**decisions[0], "target_id": "unplanned"}],
-                                                     "claims": []})
-                retry = "Retry dispatch-time snapshot" in prompt
-                await call("review_admit", {"targets": [] if retry else decisions,
-                                            "claims": [] if mode == "unsubmitted" and not retry else [claim]})
-                if retry and mode != "unsubmitted":
-                    await call("structured_output", {"targets": [], "claims": []})
-                    # After acceptance: one host call the host refuses, one Codex fails itself.
-                    await call("review_source", lookup)
-                    late = {"type": "mcp_tool_call", "id": "late", "server": "daydream", "tool": "review_source",
-                            "arguments": lookup}
-                    _emit({"type": "item.started", "item": {**late, "status": "in_progress"}})
-                    _emit({"type": "item.completed", "item": {**late, **failed}})
+                await _submit_discovery_batch(call, prompt, mode, decisions, claim)
     _emit({"type": "item.completed", "item": {"id": "final", "type": "agent_message", "text": "Assignment complete."}})
     _emit({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}})
     _observe("terminal", mode=mode, host=host)

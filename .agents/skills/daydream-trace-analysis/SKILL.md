@@ -28,6 +28,9 @@ python3 "$SKILL/scripts/trace.py" list "$HOME/.daydream/dataset/runs" --recent 1
 python3 "$SKILL/scripts/trace.py" summary "$RUN"
 python3 "$SKILL/scripts/trace.py" timeline "$RUN" --limit 12
 python3 "$SKILL/scripts/trace.py" mine "$RUN" --limit 8 --chars 240
+python3 "$SKILL/scripts/trace.py" measure "$RUN" --slow-turn-s 30
+# After freezing a cohort with cohort.py select -> $ANALYSIS/cohort.json:
+python3 "$SKILL/scripts/trace.py" measure --manifest "$ANALYSIS/cohort.json" --slow-turn-s 30
 ```
 
 If installed elsewhere, use this skill's actual directory. `RUN` can also be one

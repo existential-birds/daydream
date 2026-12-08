@@ -339,13 +339,7 @@ def _scripted_review_agent(
                     if propose_claims_fn is not None and work["work_id"] == "work:1"
                     else []
                 )
-                if defer:
-                    admit_id = f"admit-{binding.calls}"
-                    binding.admit(admit_id, "review_admit", {"targets": decisions, "claims": claims})
-                    binding.host_tools["review_admit"].callback({"targets": decisions, "claims": claims})
-                    accepted = _submit({"targets": [], "claims": []})
-                else:
-                    accepted = _submit({"targets": decisions, "claims": claims})
+                accepted = _submit({"targets": decisions, "claims": claims})
             binding.native_settled = True
         return accepted, None, None
 
@@ -1819,7 +1813,8 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     disc_on = next(d for d in dispatches_on if d["kind"] == "discovery")
     assert disc_on["targets"] == ["auth/tokens.py", "pkg/service.py", "README.md"]
     assert disc_on["profile_historical"] == val_on["settings"]["historical_context"]
-    assert secret_author_prose not in disc_on["prompt"]
+    assert secret_author_prose not in disc_on["system"]
+    assert secret_author_prose in disc_on["prompt"]
     assert disc_on["advisory_hints"] is not None
     assert disc_on["advisory_hints"]["historical_context"]["advisory"] == "fetch_recommended"
     assert {e["path"] for e in disc_on["advisory_hints"]["supporting_files"]} == {

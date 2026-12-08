@@ -15,6 +15,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
+from daydream.committed_review_prompts import instruction_json
 from daydream.hunk_index import parse_hunks
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repository_paths import git_observed_path_is_confined
@@ -28,8 +29,57 @@ PREINLINED_CHALLENGE_MAX_BYTES = 32 * 1024
 # Head-tree context bytes beside one supplied target, and beside all of one message's targets.
 SUPPLIED_TARGET_CONTEXT_MAX_BYTES = 8 * 1024
 SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES = 32 * 1024
+# Bounded JSON-escaped UTF-8 preview of captured author context in the first message.
+HISTORICAL_PREVIEW_MAX_BYTES = 4096
+HISTORICAL_PREVIEW_TITLE_MAX_BYTES = 512
+HISTORICAL_PREVIEW_FIELD_MAX_BYTES = 2048
+HISTORICAL_PREVIEW_FIELDS: tuple[str, ...] = ("title", "context", "body")
 
 type Block = tuple[dict[str, Any], str]
+
+
+def _truncate_instruction_json_text(text: str, max_bytes: int) -> tuple[str, bool, int]:
+    """Longest code-point prefix of *text* whose ``instruction_json`` encoding fits *max_bytes*."""
+    if len(text) <= max_bytes - 2:
+        full_used = len(instruction_json(text).encode("utf-8"))
+        if full_used <= max_bytes:
+            return text, False, full_used
+    low, high, used = 0, min(len(text), max(0, max_bytes - 2)), 2
+    while low < high:
+        mid = (low + high + 1) // 2
+        candidate = len(instruction_json(text[:mid]).encode("utf-8"))
+        if candidate <= max_bytes:
+            low, used = mid, candidate
+        else:
+            high = mid - 1
+    return text[:low], True, used
+
+
+def historical_context_preview(
+    historical_fields: Mapping[str, bytes],
+) -> dict[str, dict[str, Any]] | None:
+    """Build a bounded untrusted JSON preview of captured PR ``title``/``context``/``body``.
+
+    Bounds are measured on ``instruction_json``-escaped UTF-8 bytes so adversarial control-character
+    or quote-dense payloads never inflate a first message. Full bytes remain on ``review_source``.
+    """
+    preview: dict[str, dict[str, Any]] = {}
+    remaining = HISTORICAL_PREVIEW_MAX_BYTES
+    for name in HISTORICAL_PREVIEW_FIELDS:
+        raw = historical_fields.get(name)
+        if not raw or remaining <= 2:
+            continue
+        cap = HISTORICAL_PREVIEW_TITLE_MAX_BYTES if name == "title" else HISTORICAL_PREVIEW_FIELD_MAX_BYTES
+        text = raw.decode("utf-8", errors="replace")
+        excerpt, truncated, used = _truncate_instruction_json_text(text, min(cap, remaining))
+        remaining -= used
+        preview[name] = {
+            "text": excerpt,
+            "preview_bytes": len(excerpt.encode("utf-8")),
+            "total_bytes": len(raw),
+            "truncated": truncated,
+        }
+    return preview or None
 
 
 def _confined_file(repo: Path, rel_path: str) -> Path | None:

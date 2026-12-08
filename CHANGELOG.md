@@ -18,10 +18,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and prod-only `vulture` dead code with `--shrink-baseline`), wired into `Makefile` (`complexity`,
   `import-lint`, `arch-lint` in `STATIC_CHECKS`) and `.github/workflows/ci.yml`
   ([#2057](https://github.com/existential-birds/daydream/issues/2057)).
+- **trace analysis:** Add `measure` subcommand to `.agents/skills/daydream-trace-analysis/scripts/trace.py`
+  (`measure.py`) reporting `cross_assignment` ROI (cost, tokens, calls, claims) and >30s reasoning turns
+  from capture/evidence JSONL files or cohort manifests
+  ([#2081](https://github.com/existential-birds/daydream/issues/2081)).
 
 ### Changed
 
 - **BREAKING — UI & redaction:** Collapse `daydream/ui/` into `__init__.py`, `console.py` and `stream.py` (one `DisplaySink = LogSink | CallbackSink | LiveSink` renderer on Rich `Status`/`Syntax`/`Markdown`), drop the `pyfiglet` dependency and the shutdown panel, and unify secret redaction in `daydream/redaction.py` behind one `RedactOutcome` walker that also owns environment-literal scrubbing and the dataset egress gate (`credential_patterns.py` and `secret_scan.py` are removed). Pi scrubs its `auth.json` credential literals from every stdout line before parsing instead of re-parsing the stream, and the attribution diff for smart-quote normalization passes `--no-ext-diff --no-textconv --no-color` ([#2061](https://github.com/existential-birds/daydream/issues/2061)).
+- **committed review:** Surface bounded JSON-escaped previews of PR `historical_context` (`title`, `context`,
+  `body`, capped at 4 KiB JSON-escaped bytes on a host-token-framed first-message line, never in system
+  instructions and omitted on `supply=False` fallback) so workers read PR intent on turn 1 while keeping
+  `profile.historical_context` size+SHA-256 descriptors and exact `review_source` verification intact;
+  prune `review_admit` from tool schemas, standing instructions, and per-dispatch profile metadata when
+  incremental batch admission is inactive (≤16 assigned targets/claims on normal dispatches) with a strictly
+  narrower hosted Pi grant (`HOSTED_PI_SINGLE_BATCH_TOOLS`); and tighten challenge `structured_output`
+  `evidence_refs` JSON schema descriptions and prompt instructions so `[]` inheritance versus required
+  assigned `source_id` rules are explicit
+  ([#2081](https://github.com/existential-birds/daydream/issues/2081)).
 - **lint & typing:** Expand `[tool.ruff.lint]` to the strict AI-age ruleset (`E`, `W`, `F`, `I`, `UP`,
   `B`, `C90`, `PL`, `SIM`, `RET`, `TRY`, `BLE`, `FBT`, `ANN401`, `SLF`, `RUF`, `PERF`, `TC`, `ARG`,
   `C4`, `PTH`, `DTZ`, `PT`, with McCabe/Pylint complexity caps) using a shrinking legacy baseline in

@@ -297,6 +297,213 @@ class TraceCliTests(unittest.TestCase):
                 report = self.cli("mine", "--doc", "1")
                 self.assertTrue(any(r["kind"] == "unmatched_result_failure" for r in report["items"]))
 
+    def test_measure_reports_cross_assignment_roi_and_slow_reasoning_turns(self):
+        cross_doc = {
+            "trajectory_id": "cross-fork",
+            "parent_trajectory_id": "root",
+            "session_id": "run",
+            "steps": [
+                {"step_id": 1, "source": "user", "extra": {"daydream_phase": "review"},
+                 "message": 'tok Committed review assignment: {"kind":"cross_assignment","work":{"work_id":"work:6"}}'},
+                {"step_id": 2, "source": "agent", "extra": {"daydream_phase": "review"},
+                 "tool_calls": [
+                     {"tool_call_id": "c1", "function_name": "review_source", "arguments": {"target_id": None}},
+                     {"tool_call_id": "c2", "function_name": "structured_output",
+                      "arguments": {"targets": [], "claims": [{"uid": "", "title": "Cross bug"}]}},
+                 ],
+                 "observation": {"results": [
+                     {"source_call_id": "c1", "content": "{}"},
+                     {"source_call_id": "c2",
+                      "content": json.dumps({"admitted": {"claims": [{"uid": "run:claim:1"}]}})},
+                 ]}},
+            ],
+            "extra": {
+                # Multi-interval document: invocation has production Invocation.summary() shape (no scope_id/stage)
+                # and must join by phase + timestamp containment to committed-cross-assignment, not discovery.
+                "phase_events": [
+                    {"event": "phase_start", "session_id": "run", "scope_id": "scope-disc", "phase": "review",
+                     "timestamp": "2026-10-17T00:00:00Z", "metadata": {"stage": "committed-discovery"}},
+                    {"event": "phase_end", "session_id": "run", "scope_id": "scope-disc", "phase": "review",
+                     "timestamp": "2026-10-17T00:00:20Z", "metadata": {"stage": "committed-discovery"}},
+                    {"event": "phase_start", "session_id": "run", "scope_id": "scope-cross", "phase": "review",
+                     "timestamp": "2026-10-17T00:00:20Z", "metadata": {"stage": "committed-cross-assignment"}},
+                    {"event": "phase_end", "session_id": "run", "scope_id": "scope-cross", "phase": "review",
+                     "timestamp": "2026-10-17T00:01:35Z", "metadata": {"stage": "committed-cross-assignment"}},
+                ],
+                "subtrajectories": [{
+                    "trajectory_id": "cross-fork",
+                    "invocation_id": "inv-cross",
+                    "phase": "review",
+                    "started_at": "2026-10-17T00:00:22Z",
+                    "ended_at": "2026-10-17T00:01:30Z",
+                    "step_ids": [1, 2],
+                    "generation_lifecycle": {
+                        "drafts": [
+                            {"generation_id": "g-fast", "duration_ns": 12_000_000_000, "model_name": "m",
+                             "finish_reason": "tool_calls", "usage": {"output_tokens": 200, "reasoning_tokens": 50,
+                                                                      "cost_usd": 0.05},
+                             "choice_parts": [{"kind": "reasoning", "text": "quick"},
+                                              {"kind": "tool_call", "call_id": "tc0", "name": "read", "arguments": {}}]},
+                            {"generation_id": "g-slow", "duration_ns": 45_500_000_000, "model_name": "m",
+                             "finish_reason": "tool_calls", "usage": {"output_tokens": 2400, "reasoning_tokens": 2100,
+                                                                      "cost_usd": 0.45},
+                             "choice_parts": [{"kind": "reasoning", "text": "spiral " * 20},
+                                              {"kind": "tool_call", "call_id": "tc1", "name": "review_source",
+                                               "arguments": {}}]},
+                        ],
+                    },
+                }],
+            },
+            "final_metrics": {"total_cost_usd": 1.25, "total_prompt_tokens": 5000,
+                              "total_completion_tokens": 2600, "extra": {"reasoning_tokens": 2150}},
+        }
+        root = json.loads(json.dumps(self.record["trajectories"]["value"]["documents"][1]))
+        root.setdefault("extra", {}).setdefault("phase_events", []).extend([
+            {"event": "phase_start", "session_id": "run", "scope_id": "scope-chal", "phase": "challenge",
+             "timestamp": "2026-10-17T00:02:00Z", "metadata": {"stage": "committed-challenge"}},
+            {"event": "phase_end", "session_id": "run", "scope_id": "scope-chal", "phase": "challenge",
+             "timestamp": "2026-10-17T00:03:00Z", "metadata": {"stage": "committed-challenge"}},
+        ])
+        root["extra"]["subtrajectories"].append({
+            "trajectory_id": "root",
+            "invocation_id": "inv-challenge",
+            "phase": "challenge",
+            "started_at": "2026-10-17T00:02:05Z",
+            "ended_at": "2026-10-17T00:02:55Z",
+            "step_ids": [],
+            "generation_lifecycle": {
+                "drafts": [
+                    # Production kind="reasoning" with no usage.reasoning_tokens proves choice_parts drives has_reasoning.
+                    {"generation_id": "g-chal-reason", "duration_ns": 38_000_000_000, "model_name": "m",
+                     "finish_reason": "tool_calls", "usage": {"output_tokens": 500, "cost_usd": 0.20},
+                     "choice_parts": [{"kind": "reasoning", "text": "deep check " * 10},
+                                      {"kind": "tool_call", "call_id": "tc2", "name": "read", "arguments": {}}]},
+                    # Absent choice_parts must report None (never fabricated 0) for reasoning_chars and tool_calls.
+                    {"generation_id": "g-chal-noparts", "duration_ns": 33_000_000_000, "model_name": "m",
+                     "finish_reason": "stop", "usage": {"output_tokens": 120, "cost_usd": 0.10}},
+                ],
+            },
+        })
+        self.record["trajectories"]["value"]["documents"] = [cross_doc, root]
+        self.record["findings"] = {"status": "available", "value": {"items": [{"item_uid": "run:item:1"}]}}
+        self.save(self.record)
+
+        report = self.cli("measure", "--slow-turn-s", "30")
+        roi = report["cross_assignment_roi"]
+        self.assertEqual(roi["count"], 1)
+        self.assertEqual(roi["zero_claim_count"], 0)
+        self.assertEqual(roi["total_claims_proposed"], 1)
+        self.assertEqual(roi["total_delivered_findings"], 1)
+        self.assertEqual(roi["total_cost_usd"], 1.25)
+        entry = roi["items"][0]
+        self.assertEqual(entry["work_id"], "work:6")
+        self.assertEqual(entry["duration_s"], 75.0)
+        self.assertEqual(entry["cost_share"], 0.25)
+        self.assertEqual(entry["reasoning_tokens"], 2150)
+
+        slow = report["slow_reasoning_turns"]
+        self.assertEqual(slow["total_timed_generations"], 4)
+        self.assertEqual(slow["slow_turn_count"], 3)
+        self.assertEqual(slow["slow_reasoning_turn_count"], 2)
+        self.assertEqual(slow["max_duration_s"], 45.5)
+        self.assertEqual(slow["slow_turn_cost_usd"], 0.75)
+        # Root's original two invocations have no generation_lifecycle timing, reported honestly instead of invented.
+        self.assertEqual(slow["timing_unavailable_invocations"], 2)
+        by_gen = {item["generation_id"]: item for item in slow["items"]}
+        self.assertEqual(by_gen["g-slow"]["stage"], "committed-cross-assignment")
+        self.assertEqual(by_gen["g-slow"]["reasoning_tokens"], 2100)
+        self.assertEqual(by_gen["g-slow"]["reasoning_chars"], 140)
+        self.assertEqual(by_gen["g-slow"]["tool_calls"], 1)
+        self.assertTrue(by_gen["g-slow"]["has_reasoning"])
+        self.assertEqual(by_gen["g-chal-reason"]["stage"], "committed-challenge")
+        self.assertIsNone(by_gen["g-chal-reason"]["reasoning_tokens"])
+        self.assertEqual(by_gen["g-chal-reason"]["reasoning_chars"], 110)
+        self.assertEqual(by_gen["g-chal-reason"]["tool_calls"], 1)
+        self.assertTrue(by_gen["g-chal-reason"]["has_reasoning"])
+        self.assertIsNone(by_gen["g-chal-noparts"]["reasoning_chars"])
+        self.assertIsNone(by_gen["g-chal-noparts"]["tool_calls"])
+        self.assertFalse(by_gen["g-chal-noparts"]["has_reasoning"])
+        # Exact RFC 6901 pointer resolves back to the recorded draft.
+        shown = self.cli("show", "--pointer", by_gen["g-slow"]["pointer"], "--chars", "1000")
+        self.assertEqual(json.loads(shown["text"])["generation_id"], "g-slow")
+
+        # Directory & cohort manifest aggregation across multiple runs, including a sibling OTLP evidence.otlp.jsonl.
+        zero_cross = json.loads(json.dumps(cross_doc))
+        zero_cross["session_id"] = "run-2"
+        zero_cross["steps"][1]["tool_calls"][1]["arguments"] = {"targets": [], "claims": []}
+        zero_cross["steps"][1]["observation"]["results"][1]["content"] = json.dumps({"admitted": {"claims": []}})
+        zero_cross["extra"]["subtrajectories"][0]["generation_lifecycle"]["drafts"] = [
+            {"generation_id": "g-non-reason", "duration_ns": 35_000_000_000, "model_name": "m",
+             "finish_reason": "stop", "usage": {"output_tokens": 100},
+             "choice_parts": [{"kind": "text", "text": "ok"}]}
+        ]
+        second = {"schema_version": "daydream.run.v5", "run_id": "run-2", "outcome": "success",
+                  "captured_at": "2026-10-17T01:00:00Z",
+                  "trajectories": {"status": "available", "value": {
+                      "root_trajectory_id": "root-2",
+                      "documents": [zero_cross, {"trajectory_id": "root-2", "session_id": "run-2", "steps": [],
+                                                 "final_metrics": {"total_cost_usd": 5.0}}]}},
+                  "completeness": {"trajectory": "complete"}}
+        self.record["captured_at"] = "2026-10-17T00:00:00Z"
+        self.save(self.record, second)
+        # Sibling standalone OTLP evidence document in the same directory must not abort directory mode.
+        otlp_doc = json.loads(json.dumps(zero_cross))
+        otlp_doc["session_id"] = "run-otlp"
+        otlp_doc["trajectory_id"] = "otlp-root"
+        otlp_doc["parent_trajectory_id"] = None
+        (Path(self.temp.name) / "evidence.otlp.jsonl").write_bytes(evidence_bytes(otlp_doc, "run-otlp"))
+
+        dir_proc = subprocess.run([sys.executable, str(SCRIPT), "measure", self.temp.name, "--slow-turn-s", "30"],
+                                  capture_output=True, text=True)
+        self.assertEqual(dir_proc.returncode, 0, dir_proc.stderr)
+        agg = json.loads(dir_proc.stdout)
+        self.assertEqual(agg["runs_analyzed"], 3)
+        self.assertEqual(agg["cross_assignment_roi"]["runs_with_cross_assignment"], 3)
+        self.assertEqual(agg["cross_assignment_roi"]["zero_claim_runs"], 2)
+        self.assertEqual(agg["cross_assignment_roi"]["total_claims_proposed"], 1)
+        self.assertEqual(agg["cross_assignment_roi"]["total_delivered_findings"], 1)
+        self.assertEqual(agg["slow_reasoning_turns"]["slow_turn_count"], 5)
+        self.assertEqual(agg["slow_reasoning_turns"]["slow_reasoning_turn_count"], 2)
+        self.assertEqual(agg["slow_reasoning_turns"]["runs_with_slow_reasoning_turns"], 1)
+
+        # --phase filters consistently in directory mode and manifest mode.
+        dir_chal = subprocess.run(
+            [sys.executable, str(SCRIPT), "measure", self.temp.name, "--phase", "challenge", "--slow-turn-s", "30"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(dir_chal.returncode, 0, dir_chal.stderr)
+        chal_agg = json.loads(dir_chal.stdout)
+        self.assertEqual(chal_agg["cross_assignment_roi"]["total_cross_assignments"], 0)
+        self.assertEqual(chal_agg["slow_reasoning_turns"]["slow_turn_count"], 2)
+        self.assertEqual(chal_agg["slow_reasoning_turns"]["slow_reasoning_turn_count"], 1)
+
+        cohort_script = Path(__file__).with_name("cohort.py")
+        manifest_path = Path(self.temp.name) / "manifest.json"
+        sel = subprocess.run([sys.executable, str(cohort_script), "select", str(self.path)],
+                             capture_output=True, text=True)
+        self.assertEqual(sel.returncode, 0, sel.stderr)
+        manifest_path.write_text(sel.stdout, encoding="utf-8")
+        coh_proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "measure", "--manifest", str(manifest_path), "--phase", "review"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(coh_proc.returncode, 0, coh_proc.stderr)
+        coh = json.loads(coh_proc.stdout)
+        self.assertEqual(coh["scope"], "cohort")
+        self.assertEqual(coh["runs_analyzed"], 2)
+        self.assertEqual(coh["cross_assignment_roi"]["zero_claim_runs"], 1)
+        self.assertEqual(coh["slow_reasoning_turns"]["slow_turn_count"], 2)
+        self.assertEqual(coh["slow_reasoning_turns"]["slow_reasoning_turn_count"], 1)
+
+        # Unsupported single-run flags are rejected explicitly in directory and --manifest aggregate modes.
+        for base_cmd in ([self.temp.name], ["--manifest", str(manifest_path)]):
+            for bad_flags in (["--run-id", "run"], ["--line", "1"], ["--doc", "0"]):
+                bad = subprocess.run([sys.executable, str(SCRIPT), "measure", *base_cmd, *bad_flags],
+                                     capture_output=True, text=True)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn(bad_flags[0], bad.stderr)
+        self.cli("measure", "--slow-turn-s", "0", ok=False)
+
 
 if __name__ == "__main__":
     unittest.main()
