@@ -16,7 +16,7 @@ from daydream.config import REVIEW_OUTPUT_FILE
 from daydream.fix.footprint import AuthorizedFixFootprint, FixFootprintEvent
 from daydream.generated_files import is_generated_file, related_manifest_paths
 from daydream.git import worktree_state as ws
-from daydream.git.models import GitError, GitPathState
+from daydream.git.models import GitError, GitPathState, PathAbsentError
 from daydream.git.repo import GitRepo
 from daydream.quote_scrub import scrub_smart_quotes_changed_files
 
@@ -119,7 +119,7 @@ def restore_generated(cycle: FixCycle, *, phase: str, round_number: int | None) 
             continue
         try:
             baseline = git.show(cycle.base.stable_ref, path)
-        except GitError:
+        except PathAbsentError:
             current = cycle.work.repo / path
             if current.is_file() and is_generated_file(path, current.read_bytes()):
                 cycle.footprint.widen(cycle.work.repo, FixFootprintEvent(
@@ -179,7 +179,9 @@ def enforce_footprint(cycle: FixCycle, *, phase: str, round_number: int | None) 
             path_states=(*ws.snapshot_commit_paths(repo, cycle.base.stable_ref,
                                                    tracked - set(cycle.base.preexisting_untracked) - set(gitlinks)),
                          *(gitlinks[path] for path in links)),
-            untracked={path: cycle.base.preexisting_untracked[path] for path in mutated})
+            # A protected untracked file the run staged is restored from its own bytes, never deleted.
+            untracked={path: cycle.base.preexisting_untracked[path]
+                       for path in mutated | (tracked & set(cycle.base.preexisting_untracked))})
         ws.restore_group_from_snapshot(repo, rollback, to_restore)
         for path in sorted(to_restore, key=lambda value: value.encode("utf-8", "surrogateescape")):
             action, reason = _reason(cycle, path, new)

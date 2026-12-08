@@ -97,9 +97,11 @@ legacy Markdown-only plan output blocks publication. Issue publication requires
 the repair turns the operator allows (`--yes` allows one). Every turn is classified in memory
 as `RepairTurnResult = RepairTurnDone | RepairBudgetCut | RepairAborted`; a host
 [stop](runtime.md#budget-ledger) outranks model claims. Every outcome is confined before
-anything reruns. A budget cut earns exactly one bounded rerun of its confined partial work;
-anything else aborts and writes a deterministic `handoff.md` of verified facts. Only a passing
-suite proceeds, except an operator's explicit ignore when no repair touched the tree. Scope
+anything reruns. A completed turn reruns the suite; a budget cut earns exactly one bounded rerun
+of its confined partial work; an aborted turn, a second cut, or a red suite with no repair left
+writes a deterministic `handoff.md` of verified facts (printed instead if it cannot be written).
+Only a passing suite proceeds, except an operator's explicit ignore when no repair touched the
+tree, including a final no-heal rerun. Scope
 widening requires the turn's own structured path request and evidence, applied after
 confinement and never from test output alone. Read [models](../daydream/fix/models.py) and
 [testing](../daydream/fix/testing.py) before changing this step.

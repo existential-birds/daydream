@@ -207,8 +207,6 @@ class StubBackend:
 
         # Fix sentinels make gate authorization observable in real-path tests.
         if pl.startswith("fix this issue") or pl.startswith("fix these"):
-            # Single-finding prompts carry "File: <path>"; batched prompts name the
-            # one target file in their "Fix these N issues in <path>:" header.
             # Every finding names its "File: <path>"; a prompt naming several is one batched group turn.
             files = re.findall(r"^\s*File: (.+)$", prompt, re.M)
             fixed_file = files[0].strip() if files else "unknown"

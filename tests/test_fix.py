@@ -82,9 +82,12 @@ def test_command_resolution_names_each_miss_and_cli_outranks_config(tmp_path: Pa
     configured = resolve_recipe(None, config, repo=tmp_path).command
     assert configured == UnresolvedCommand(reason="unavailable", source="config")
     assert "test execution is blocked" in configured.message
-    # Unreadable package configuration voids the digest, so no run under it is reusable.
+    # Unreadable package configuration voids the digest, so no run under it is reusable; undecodable
+    # interpreter metadata is unknown, never a crash.
     (tmp_path / "uv.lock").mkdir()
-    assert resolve_recipe(None, config, repo=tmp_path).package.config_digest is None
+    (tmp_path / ".python-version").write_bytes(b"\xff\xfe")
+    package = resolve_recipe(None, config, repo=tmp_path).package
+    assert (package.config_digest, package.interpreter) == (None, None)
 
 
 async def test_run_suite_binds_each_outcome_to_its_tree_and_reuse_needs_complete_unchanged_evidence(
@@ -202,6 +205,10 @@ def test_enforce_footprint_restores_outside_edits_and_protected_untracked_state_
             ("remove", "odd\n$(ignored).txt")} <= recorded
     assert cycle.capture().paths == {"allowed.txt"}
     assert not enforce_footprint(cycle, phase="fix", round_number=2)
+    git(git_repo, "add", "scratch.bin")  # staging protected untracked bytes fails closed without deleting them
+    with pytest.raises(GitError, match="outside the authorized run footprint"):
+        enforce_footprint(cycle, phase="fix", round_number=3)
+    assert scratch.read_bytes() == b"\x00user-bytes\xff"
 
 
 def test_restore_generated_restores_existing_output_and_manifests_but_approves_new_output(git_repo: Path) -> None:

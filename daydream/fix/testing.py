@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import contextlib
 import hashlib
 import json
 import os
@@ -33,7 +34,7 @@ from daydream.fix.models import (
 )
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
-from daydream.process_teardown import terminate_process
+from daydream.process_teardown import ProcessCleanupTimeout, terminate_process
 from daydream.redaction import redact_structured_text
 
 if TYPE_CHECKING:
@@ -93,7 +94,7 @@ def _interpreter(root: Path) -> str | None:
             value = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get(
                 "project", {}).get("requires-python")
             return value.strip() if isinstance(value, str) and value.strip() else None
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, ValueError):  # TOMLDecodeError and UnicodeDecodeError are ValueErrors
         return None
     return None
 
@@ -197,7 +198,8 @@ async def run_command(argv: tuple[str, ...], *, cwd: Path, wall_s: float) -> Exe
             status = await asyncio.wait_for(proc.wait(), wall_s)
         except TimeoutError:
             timed_out = True
-            await terminate_process(proc)
+            with contextlib.suppress(ProcessCleanupTimeout):  # still a timed-out run, not a spawn failure
+                await terminate_process(proc)
             status = -1 if proc.returncode is None else proc.returncode
         except BaseException:
             await terminate_process(proc)

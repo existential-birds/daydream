@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from daydream.redaction import redact_structured_text
+from daydream.redaction import redact_structured_text, redact_url
 
 type ObservationState = Literal["pass", "pending", "fail"]
 _CHECK_STATES: dict[str, ObservationState] = {
@@ -139,10 +139,16 @@ type CIObservation = Annotated[CheckRunObs | LegacyStatusObs, Field(discriminato
 
 
 def _url(value: str | None) -> str | None:
-    if value is None or not value.startswith(("https://", "http://")) or "@" in value.split("/")[2]:
-        return None
-    redacted = redact_structured_text(value)
-    return None if redacted == "[REDACTION_FAILED]" else redacted[:_DIAGNOSTIC_CHARS]
+    return None if value is None else redact_url(value, limit=_DIAGNOSTIC_CHARS)
+
+
+def _raw_state(run: CheckRunRow) -> str:
+    """A completed run's conclusion or a live run's status; any other combination fails closed."""
+    if run.status == "completed" and run.conclusion is not None:
+        return run.conclusion
+    if run.status != "completed" and run.conclusion is None:
+        return run.status
+    raise ValueError("a check run's conclusion must exist exactly when it is completed")
 
 
 def diagnostic(*parts: str | None) -> str | None:
@@ -165,8 +171,7 @@ def observations(checks: list[dict[str, object]], statuses: list[dict[str, objec
         found: list[CIObservation] = [
             CheckRunObs(context=run.name, app_id=run.app.id, raw_state=raw, state=_CHECK_STATES[raw],
                         url=_url(run.details_url), diagnostic=diagnostic(run.output.title, run.output.summary))
-            for run in latest.values() for raw in [run.conclusion if run.status == "completed" else run.status]
-            if raw is not None]
+            for run in latest.values() for raw in [_raw_state(run)]]
         newest: dict[str, StatusRow] = {}
         for status in legacy:
             newest.setdefault(status.context.casefold(), status)

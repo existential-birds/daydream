@@ -151,12 +151,14 @@ class Healer:
 
     def _abort(self, run: TestFailed) -> HealResult:
         ui.print_error(agent.console, "Tests failed", "Aborting heal loop (no further auto-retries)")
+        body = handoff_markdown(self.cycle, run, self.result.repairs)
         try:
             self.handoff.parent.mkdir(parents=True, exist_ok=True)
-            self.handoff.write_text(handoff_markdown(self.cycle, run, self.result.repairs), encoding="utf-8")
+            self.handoff.write_text(body, encoding="utf-8")
             ui.print_info(agent.console, f"Handoff written: {self.handoff}")
         except OSError as exc:
-            ui.print_warning(agent.console, f"Failed to write the handoff ({exc}).")
+            ui.print_warning(agent.console, f"Failed to write the handoff ({exc}); printing it so it is not lost.")
+            agent.console.print(body, markup=False, highlight=False)
         return self._end("failed")
 
     def _prompt(self, run: TestFailed, wall_s: float) -> str:
@@ -179,7 +181,7 @@ class Healer:
         """One bounded repair turn; the host, not the turn, decides what happened to the tree."""
         git, started = GitRepo(self.cycle.work.repo), clock.monotonic()
         base, before = git.stash_create() or git.head_sha(), self.cycle.tree_key()
-        wall_s = min(config.DEFAULT_WALL_BUDGET_S, self.wall_s)
+        wall_s = self.wall_s
         ui.print_info(agent.console, "Launching agent to fix test failures...")
         try:
             outcome = await agent.run_agent(self.backend, self.cycle.work.repo, self._prompt(run, wall_s),
@@ -191,7 +193,8 @@ class Healer:
         diagnostics = [] if (error := self._confine()) is None else [f"confinement_failed: {error}"]
         requested = self._widen(scope_request(output), diagnostics)
         try:
-            changed = tuple(git.confined_changed_paths(base))
+            changed = tuple(path for path in git.confined_changed_paths(base)
+                            if path not in self.cycle.base.preexisting_untracked)
         except (GitError, OSError) as exc:
             changed, diagnostics = (), [*diagnostics, f"changed_paths_unavailable: {exc}"]
         stop = agent.stop_of(outcome)

@@ -94,7 +94,8 @@ async def _retest(run: FixRun, heal: HealResult) -> str | None:
         return f"final test failed to run: {exc}"
     heal.runs.append(evidence)
     red = not isinstance(evidence, (TestPassed, TestBlocked))
-    heal.outcome = "passed" if isinstance(evidence, TestPassed) else "ignored" if red and _override_red() else (
+    ignore = red and not heal.repairs and _override_red()  # a repaired tree proceeds only on a passing suite
+    heal.outcome = "passed" if isinstance(evidence, TestPassed) else "ignored" if ignore else (
         "blocked" if isinstance(evidence, TestBlocked) else "failed")
     run.record_tests(heal.outcome, heal.runs, heal)
     return f"final test could not run: {evidence.command.message}" if isinstance(evidence, TestBlocked) else None

@@ -11,7 +11,7 @@ import math
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from daydream.redaction_filters import LineQuoteScanner, is_exempt_block, is_exempt_pair, redact_env_var
 
@@ -45,6 +45,9 @@ _ENV_VAR = re.compile(r"\b((?:[A-Z][A-Z0-9]*_)*(?:KEY|SECRET|TOKEN|PASSWORD|PASS
 _API_KEY = re.compile(r"\b(?:sk-[\w\-]{6,}|ghp_[A-Za-z0-9]{6,}|ghs_[A-Za-z0-9]{6,}|xoxb-[A-Za-z0-9\-]{6,}"
                       r"|AKIA[A-Z0-9]{16})\b")
 _JWT = re.compile(r"\beyJ[\w\-]{4,}\.[\w\-]{4,}\.[\w\-]{4,}\b")
+_URL_SECRET_KEYS = frozenset({"access_token", "api_key", "apikey", "auth", "authorization", "credential", "key",
+                              "password", "secret", "sig", "signature", "token"})
+_URL_SECRET_SUFFIXES = ("_token", "_secret", "_password", "_signature", "_credential", "_api_key")
 _HOME_PATH = re.compile(r"(/Users/|/home/|[A-Z]:\\Users\\)([^/\\\s]+)")
 
 
@@ -321,3 +324,22 @@ def environment_secrets(environ: Mapping[str, str]) -> frozenset[str]:
                 userinfo = (urlsplit(value).username, urlsplit(value).password)
                 secrets.update(part for item in userinfo if item for part in (item, unquote(item)))
     return frozenset(secret for secret in secrets if secret)
+
+
+def _url_secret(key: str) -> bool:
+    normalized = key.casefold().replace("-", "_")
+    return normalized in _URL_SECRET_KEYS or normalized.endswith(_URL_SECRET_SUFFIXES)
+
+
+def redact_url(value: str, *, limit: int) -> str | None:
+    """A shareable HTTP(S) link: no userinfo or control characters, signed query values blanked; else ``None``."""
+    try:
+        parsed = None if not value.isprintable() or " " in value else urlsplit(value)
+    except ValueError:
+        return None
+    if parsed is None or parsed.scheme not in ("http", "https") or not parsed.hostname or "@" in parsed.netloc:
+        return None
+    query = urlencode([(key, _CREDENTIAL if _url_secret(key) else item)
+                       for key, item in parse_qsl(parsed.query, keep_blank_values=True)])
+    redacted = redact_structured_text(urlunsplit(parsed._replace(query=query)))
+    return None if redacted == "[REDACTION_FAILED]" or len(redacted) > limit else redacted

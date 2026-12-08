@@ -69,7 +69,8 @@ def test_observations_keep_the_latest_row_per_identity_and_fail_closed_on_foreig
     """The newest check per (name, app) and status per context count; URLs and prose are redacted and bounded."""
     found = observations(
         [_check(2, "Build", "failure"), _check(1, "Build"), _check(3, "Build", None, app_id=11, status="queued"),
-         _check(4, "Lint", url=f"https://ci.test/run?token={SECRET}", summary=f"Bearer {SECRET} " + "x" * 3000),
+         _check(4, "Lint", url=f"https://ci.test/run?token={SECRET}&X-Amz-Signature={SECRET}&sig={SECRET}",
+                summary=f"Bearer {SECRET} " + "x" * 3000),
          _check(5, "Unsafe", url="https://user:pw@ci.test/run")],
         [_status(9, "lint", "pending"), _status(8, "LINT", "failure")], sha=PUSHED)
     assert [(o.source, o.context, o.state, getattr(o, "app_id", None)) for o in found] == [
@@ -77,12 +78,14 @@ def test_observations_keep_the_latest_row_per_identity_and_fail_closed_on_foreig
         ("check_run", "Unsafe", "pass", 10), ("status", "lint", "pending", None)]
     lint, unsafe = found[2], found[3]
     assert SECRET not in (lint.url or "") + (lint.diagnostic or "") and len(lint.diagnostic or "") <= 2000
+    assert (lint.url or "").startswith("https://ci.test/run?")
     assert unsafe.url is None, "credentialed URLs never become evidence"
     rejected: list[tuple[list[dict[str, object]], list[dict[str, object]]]] = [
         ([_check(1, "Build", sha=MERGE)], []), ([_check(1, "Build", "mystery")], []),
-        ([], [_status(1, "ci", "exploded")]), ([{"id": 1}], [])]
+        ([], [_status(1, "ci", "exploded")]), ([{"id": 1}], []), ([_check(1, "Build", None)], []),
+        ([_check(1, "Build", "success", status="queued")], [])]
     for checks, statuses in rejected:
-        with pytest.raises(ValueError, match=r"different SHA|strict validation"):
+        with pytest.raises(ValueError, match=r"different SHA|strict validation|exactly when it is completed"):
             observations(checks, statuses, sha=PUSHED)
 
 
