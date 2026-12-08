@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import shlex
 import shutil
@@ -135,7 +136,12 @@ def test_footprint_authorizes_git_spelled_reviewed_primary_and_related_paths_onl
     git_repo: Path, reviewed_path: str,
 ) -> None:
     """Retargets stay inside an item's paths, widening counts once, and unconfined input fails closed."""
-    _seed(git_repo, {reviewed_path: b"r\n", "a.py": b"a\n", "b.py": b"b\n", "c.py": b"c\n"})
+    try:
+        _seed(git_repo, {reviewed_path: b"r\n", "a.py": b"a\n", "b.py": b"b\n", "c.py": b"c\n"})
+    except OSError as exc:
+        if exc.errno == errno.EILSEQ:
+            return  # UTF-8-only filesystems (macOS APFS) reject raw non-UTF-8 bytes; Linux CI covers them.
+        raise
     items = [_item("item:a", "a.py", "./b.py"), _item("item:c", "c.py")]
     footprint = _cycle(git_repo, {reviewed_path}, items).footprint
     assert footprint.run_allowed_paths == {reviewed_path, "a.py", "b.py", "c.py"}
