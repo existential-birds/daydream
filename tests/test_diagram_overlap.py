@@ -41,7 +41,7 @@ def config_for(target: Path, **overrides: Any) -> RunConfig:
     return RunConfig(**fields)
 
 
-@pytest.mark.parametrize("phase", ["diagram", "arbiter"])
+@pytest.mark.parametrize("phase", ["diagram", "arbiter"], ids=["unused-diagram-backend", "refused-author-text"])
 async def test_embedded_review_preserves_backend_dispatch_boundaries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], phase: str,
 ) -> None:

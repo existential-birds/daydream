@@ -628,7 +628,7 @@ def analyze_quality(
     includes tracked and nonignored untracked files for both targets and peers;
     standalone directories use recursive scope. Failed parses
     stay in scoped_files but are absent from every metric/index. Zero denominators
-    yield None ratios. Refuse unsafe tree-sitter versions even for empty scope.
+    yield None ratios.
     The workspace must remain the same real directory with no symlink ancestry;
     only missing or permission-denied roots are classified as source unavailability.
     """

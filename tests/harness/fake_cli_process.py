@@ -92,16 +92,12 @@ class FakeCliProcess:
 
     def __init__(self, lines: list[str], *, hang: bool = False, exit_code: int = 0, ignore_sigterm: bool = False,
         stderr_lines: list[str] | None = None, stderr_held_open: bool = False,
-        stdout_reader: asyncio.StreamReader | None = None, stderr_reader: asyncio.StreamReader | None = None,
     ) -> None:
-        if stdout_reader is not None:
-            self.stdout: asyncio.StreamReader = stdout_reader
-        else:
-            self.stdout = _ObservedStdout()
-            for line in lines:
-                self.stdout.feed_data((line + "\n").encode())
-        self.stderr: asyncio.StreamReader | None = stderr_reader
-        if self.stderr is None and (stderr_lines is not None or stderr_held_open):
+        self.stdout: asyncio.StreamReader = _ObservedStdout()
+        for line in lines:
+            self.stdout.feed_data((line + "\n").encode())
+        self.stderr: asyncio.StreamReader | None = None
+        if stderr_lines is not None or stderr_held_open:
             self.stderr = asyncio.StreamReader()
             for line in stderr_lines or []:
                 self.stderr.feed_data((line + "\n").encode())
@@ -185,11 +181,10 @@ class FakeCliScript:
 def install_fake_cli_process(
     monkeypatch: pytest.MonkeyPatch, cli: str, *, lines: list[str], hang: bool = False, exit_code: int = 0,
     ignore_sigterm: bool = False, stderr_lines: list[str] | None = None, stderr_held_open: bool = False,
-    stdout_reader: asyncio.StreamReader | None = None, stderr_reader: asyncio.StreamReader | None = None,
     scripts: list[FakeCliScript] | None = None,
 ) -> FakeCliSpawner:
     """Patch spawning at the transport seam and assert the declared CLI is argv[0]. Each launch gets a
-    fresh process recorded by the returned spawner. stderr options model Osprey's separate pipe,
+    fresh process recorded by the returned spawner. stderr options model a separate stderr pipe,
     including a descendant holding it open after child exit until teardown releases descriptors.
     """
     spawner = FakeCliSpawner()
@@ -203,7 +198,7 @@ def install_fake_cli_process(
         proc = FakeCliProcess(
             script.lines, hang=script.hang, exit_code=script.exit_code,
             ignore_sigterm=ignore_sigterm, stderr_lines=stderr_lines,
-            stderr_held_open=stderr_held_open, stdout_reader=stdout_reader, stderr_reader=stderr_reader,
+            stderr_held_open=stderr_held_open,
         )
         spawner.procs.append(proc)
         return proc

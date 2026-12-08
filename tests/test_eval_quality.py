@@ -1,7 +1,9 @@
 """Source-quality metrics scoped to a workspace's candidate files."""
 
+import math
 import os
 from pathlib import Path
+from textwrap import dedent
 from typing import IO, TYPE_CHECKING, Any, cast
 
 import pytest
@@ -253,3 +255,168 @@ def test_quality_parser_failure_keeps_scope_without_metrics(tmp_path: Path, monk
             "calibration": {"human_verbosity": 0.19, "human_erosion": 0.34, "paper": "arXiv:2603.24755"},
             "scoped_files": 1,
         }
+
+
+def test_quality_metrics_of_an_explicit_code_workspace_follow_its_edits(tmp_path: Path) -> None:
+    """Analyze one package before/after source edits, independently of the analyzed artifact root.
+
+    Literal per-file metrics expose rule regressions within a mixed source tree. The later edits
+    prove post-fix measurement rather than cached pre-fix results or reconstructed public artifacts.
+    """
+    files = {
+        "pkg/views.py": dedent("""\
+            def copied(items):
+                return [item for item in items]
+            def streamed(items):
+                return (item for item in items)
+            def filtered(items):
+                return [item for item in items if item > 0]
+            def paired(left, right):
+                return [item for item in left for other in right]
+            def selected_list(values):
+                return [x for x in values FILTERS]
+            def selected_set(values):
+                return {x for x in values FILTERS}
+            def selected_dict(values):
+                return {x: x for x in values FILTERS}
+            def selected_stream(values):
+                return (x for x in values FILTERS)
+            """).replace("FILTERS", _TEN_COMPREHENSION_FILTERS),
+        "pkg/forward.py": dedent("""\
+            def add(left, right):
+                return left + right
+            def documented(left, right):
+                "Pass through."
+                return add(left, right)
+            def plain(left, right):
+
+
+                return add(left, right)
+            def annotated(left: int, right: int):
+                return add(left, right)
+            def with_literal(left):
+                return add(left, 42)
+            def with_keywords(left, right):
+                return add(left=left, right=right)
+            def with_splat(*values):
+                return add(*values)
+            def with_default(left=1, right=2):
+                return add(left, right)
+            """),
+        "pkg/queue.py": dedent("""\
+            def process(items):
+                for item in items:
+                    if len(items) == 0:
+                        return None
+                    consume(item)
+            def nonempty(items):
+                while items:
+                    if not items:
+                        break
+            def counted(items):
+                while len(items) > 0:
+                    if not items:
+                        break
+            def conditional(items):
+                while should_continue(items):
+                    if not items:
+                        break
+            def draining(items):
+                while items:
+                    item = items.pop()
+                    if not items:
+                        break
+            def clearing(items):
+                while items:
+                    items.clear()
+                    if not items:
+                        break
+            def watched(items):
+                while items:
+                    observed = inspect()
+                    if not items:
+                        break
+            def ladder(a, b, c):
+                if a:
+                    if b:
+                        if c:
+                            return 1
+                return 0
+            def repeated_first(value):
+                if value > 1:
+                    return 1
+                return 0
+            def repeated_second(value):
+                if value > 1:
+                    return 1
+                return 0
+            """),
+        "pkg/calculate.py": dedent("""\
+            def simple(x):
+                pending = x + 1
+                return pending * 2
+            def same_row(x):
+                local = x + 1; return local * 2
+            def same_and_later(x):
+                candidate = x + 1; print(candidate)
+                return candidate * 2
+            def reassigned(x):
+                updated = x + 1
+                updated = x + 2
+                return updated * 2
+            def with_nested(x):
+                outer = x + 1
+                def nested(default=outer):
+                    return outer
+                return outer * 2
+            def with_shadow(x):
+                staged = x + 1
+                def nested(y):
+                    staged = y + 2
+                    return staged * 2
+                return staged * 3
+            def with_decorator(x):
+                context = x + 1
+                @decorate(context)
+                def nested():
+                    return context
+                return context * 2
+            def multiline(x):
+                intermediate = (
+                    x + intermediate
+                )
+                return x * 2
+            """),
+        "pkg/dispatch.py": "def fallback(value):\n    match value:\n        case _:\n            return 0\n\n"
+        + "def dispatch(value):\n    match value:\n"
+        + "".join(f"        case {index}:\n            return {index}\n" for index in range(1, 12)),
+    }
+    workspace = _quality_workspace(tmp_path, files, name="operational")
+    frozen = tmp_path / "frozen" / ".daydream"
+    quality = analyze_quality(frozen, code_workspace=workspace)
+    assert quality["scoped_files"] == 5
+    assert quality["per_file"] == {
+        "pkg/views.py": {"erosion": 0.8276, "verbosity": 0.125, "sloc": 16, "functions": 8, "high_cc_functions": 4},
+        "pkg/forward.py": {"erosion": 0.0, "verbosity": 0.4118, "sloc": 17, "functions": 8, "high_cc_functions": 0},
+        "pkg/queue.py": {"erosion": 0.0, "verbosity": 0.3478, "sloc": 46, "functions": 10, "high_cc_functions": 0},
+        "pkg/calculate.py": {"erosion": 0.0, "verbosity": 0.2059, "sloc": 34, "functions": 11, "high_cc_functions": 0},
+        "pkg/dispatch.py": {"erosion": 0.9671, "verbosity": 0.0, "sloc": 28, "functions": 2, "high_cc_functions": 1},
+    }
+    # Independent function-span/decision arithmetic, including nested functions and blank rows.
+    high_mass = 48 * math.sqrt(2) + 12 * math.sqrt(24)
+    mass = 67 * math.sqrt(2) + 4 * math.sqrt(3) + 32 + 14 * math.sqrt(5) + 6 * math.sqrt(6) + 12 * math.sqrt(24)
+    assert quality["erosion"] == round(high_mass / mass, 4)
+    assert quality["verbosity"] == round(32 / 141, 4)
+    assert quality["calibration"] == {"human_verbosity": 0.19, "human_erosion": 0.34, "paper": "arXiv:2603.24755"}
+
+    (workspace / "pkg/dispatch.py").write_text(_big_function(13))
+    eroded = analyze_quality(frozen, code_workspace=workspace)
+    assert eroded["erosion"] > quality["erosion"]
+    for path in workspace.rglob("*.py"):
+        path.write_text("def value():\n    return 1\n")
+    cleaned = analyze_quality(frozen, code_workspace=workspace)
+    assert cleaned["erosion"] == cleaned["verbosity"] == 0.0
+    assert cleaned["scoped_files"] == 5
+
+
+_TEN_COMPREHENSION_FILTERS = " ".join(f"if x != {i}" for i in range(10))

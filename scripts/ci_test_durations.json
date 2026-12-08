@@ -143,7 +143,7 @@
     "tests/deep_orchestrator/test_review_merge_and_verifier.py::test_resume_fix_skips_pr_post": 1.038813,
     "tests/deep_orchestrator/test_review_native_sources.py::test_oversized_renamed_source_is_omitted_without_buffering_the_blob": 3.588143,
     "tests/test_agent_budget.py::test_expiry_cleanup_is_shielded_and_bounded_by_the_grace": 0.211217,
-    "tests/test_deep_run_capture.py::test_default_deep_run_populates_eval_captures_patch_and_current_merge_phase_state": 6.233037,
+    "tests/test_deep_run_capture.py::test_deep_run_bundles_records_and_separates_recommended_from_reviewed_patch": 6.233037,
     "tests/test_artifact_visibility.py::test_absent_first_publication_refuses_concurrent_target_without_exchange": 0.126168,
     "tests/test_artifact_visibility.py::test_artifact_session_preserves_resume_mtimes_across_publication_and_reopen": 0.229774,
     "tests/test_artifact_visibility.py::test_artifact_session_projection_rejects_unowned_or_unsafe_paths": 0.159226,

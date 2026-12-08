@@ -39,11 +39,11 @@ class AgyReplay:
 
 def install_agy(
     monkeypatch: pytest.MonkeyPatch, *invocations: list[str], version: str = "1.5.15", exit_code: int = 0,
-    stderr_lines: list[str] | None = None, hang: bool = False,
+    stderr_lines: list[str] | None = None, hang: bool = False, stderr_held_open: bool = False,
 ) -> AgyReplay:
     """Script one version check followed by one launch per given stdout transcript."""
     spawner = install_fake_cli_process(
-        monkeypatch, "agy", lines=[], stderr_lines=stderr_lines,
+        monkeypatch, "agy", lines=[], stderr_lines=stderr_lines, stderr_held_open=stderr_held_open,
         scripts=[FakeCliScript([version]),
                  *(FakeCliScript(lines, hang=hang, exit_code=exit_code) for lines in invocations)])
     replay = AgyReplay(spawner)

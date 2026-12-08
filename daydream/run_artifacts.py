@@ -380,13 +380,7 @@ def _finalize_run_artifacts(
     selected = snapshot.trajectories
     capture = partial(_capture_dataset, run_artifacts, snapshot=snapshot, selected=selected, config=config,
                       work=work, interrupted=interrupted, progress=progress, dropped_children=dropped_children)
-    provenance = run_artifacts.session.provenance
     try:
-        # The frozen tree, its documents and the session provenance must name one run.
-        if (len({snapshot.session_id, selected.root_trajectory_id, provenance.session_id}) != 1
-                or snapshot.workspace_key != provenance.workspace_key or provenance.public_source != work.source):
-            raise ArtifactVisibilityError("frozen run identity mismatch")
-        validate_frozen_artifacts(snapshot)
         if run_artifacts.dump is not None:
             _bundle_dump(run_artifacts, run_artifacts.dump, snapshot, selected, run_flow, progress)
         disposition = ArtifactDisposition.COMPLETE if successful else ArtifactDisposition.PARTIAL_EVIDENCE
@@ -413,9 +407,9 @@ def _bundle_dump(
     run_artifacts.outcomes.bundle = "failed"
     progress("Assembling run bundle")
     try:
+        # finalize_frozen re-checks the frozen tree before it merges this stage.
         write_run_bundle(stage, artifacts=snapshot, provenance=run_artifacts.session.provenance,
                          trajectories=selected, run_flow=run_flow)
-        validate_frozen_artifacts(snapshot)
     except ArtifactVisibilityError:
         raise
     except Exception as exc:

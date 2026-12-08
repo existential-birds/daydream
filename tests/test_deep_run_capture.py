@@ -8,18 +8,12 @@ from __future__ import annotations
 import copy
 import json
 import sys
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from daydream import git_ops
-from daydream.backends import (
-    AgentEvent,
-    ResultEvent,
-    TextEvent,
-)
 from daydream.dataset import LocalRecordStore
 from daydream.run_config import RunConfig, resolved_model
 from daydream.runner import run
@@ -31,11 +25,9 @@ from tests.harness.remote_ci import NoCIRemote
 from tests.harness.stub_backend import (
     StubBackend,
     force_interactive,
-    install_stub_backend,
     silence,
 )
 from tests.harness.trajectory import diff_adding, read_trajectory
-from tests.test_deep_orchestrator import _noop_commit, _ok
 
 
 def _deep_run_config(target: Path, **overrides: Any) -> RunConfig:
@@ -47,64 +39,24 @@ def _deep_run_config(target: Path, **overrides: Any) -> RunConfig:
     return RunConfig(**config)
 
 
-class _CaptureBackend(StubBackend):
-    async def execute(self, cwd: Any, prompt: str, *args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
-        if prompt.startswith("The daydream changes are already staged"):
-            run_id = prompt.split("Daydream-Run: ", 1)[1].splitlines()[0]
-            version = prompt.split("Daydream-Version: ", 1)[1].splitlines()[0]
-            # The index is pre-staged by _do_commit (deterministic staging,
-            # issue #543) — commit it as-is, never `git add --all`.
-            git(cwd, "commit", "-m",
-                (f"fix: apply daydream recommendation\n\nDaydream-Run: {run_id}\nDaydream-Version: {version}"),
-            )
-            git(cwd, "push", "-u", "archive", git(cwd, "branch", "--show-current"))
-            yield TextEvent(text="Committed and pushed the recommendation.")
-            yield ResultEvent(structured_output=None, continuation=None)
-            return
-        async for event in super().execute(cwd, prompt, *args, **kwargs):
-            yield event
-
-
-def _install_deep_capture_backend(
-    multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch, *, real_internal_phases: bool = False,
-) -> Any:
-    """Install the shared deep-run backend and optional focused phase seams."""
+async def _run_real_phases_deep(
+    multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch, work_dir: Path, no_ci_remote: NoCIRemote,
+    dataset_store: Path,
+) -> tuple[Path, int]:
+    """Run real internal phases against a bare remote; return ``(remote, exit_code)``."""
+    remote = bare_remote(work_dir / "origin.git")
+    no_ci_remote.connect(multi_stack_target, remote)
     silence(monkeypatch)
     force_interactive(monkeypatch)
-    stub = install_stub_backend(monkeypatch, multi_stack_target)
-    if real_internal_phases:
-        stub = _CaptureBackend(multi_stack_target)
-        # One instance per resolved phase backend, as the real factory builds them; the copies share the script.
-        monkeypatch.setattr("daydream.runner.create_backend", lambda name, model=None, **kwargs: copy.copy(stub))
-    if not real_internal_phases:
-        monkeypatch.setattr("daydream.deep.fix_steps.phase_test_and_heal", lambda *a, **k: _ok(**k),)
-        monkeypatch.setattr("daydream.deep.fix_steps.phase_commit_push", _noop_commit)
-    return stub
-
-
-async def _run_real_phases_deep(
-    multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch, work_dir: Path, no_ci_remote: NoCIRemote, *,
-    remote_name: str = "origin.git", pr_repo: str | None = None,
-    fix_edit_line: str = "# daydream recommended change\n",
-    untracked_fix: str | None = None, dataset_store: Path | None = None,
-) -> tuple[Path, int]:
-    """Run real internal phases against a bare remote; return ``(remote, exit_code)``.
-
-    ``untracked_fix`` also seeds pre-existing notes.txt to test untracked-file exclusions.
-    """
-    remote = bare_remote(work_dir / remote_name)
-    no_ci_remote.connect(multi_stack_target, remote)
-    stub = _install_deep_capture_backend(multi_stack_target, monkeypatch, real_internal_phases=True)
-    stub.fix_edit_line = fix_edit_line
+    stub = StubBackend(multi_stack_target)
+    # One instance per resolved phase backend, as the real factory builds them; the copies share the script.
+    monkeypatch.setattr("daydream.runner.create_backend", lambda name, model=None, **kwargs: copy.copy(stub))
+    stub.fix_edit_line = "# daydream recommended change\n"
     stub.review_claims = [{"title": "Sample issue", "file": "api.py", "line": 1}]
-    if untracked_fix is not None:
-        stub.fix_new_generated = untracked_fix
-        (multi_stack_target / "notes.txt").write_text("pre-existing\n")
     exit_code = await run(_deep_run_config(
             multi_stack_target, backend="pi", review_backend="codex",
-            pr_number=no_ci_remote.pr_number, pr_repo=pr_repo or no_ci_remote.base_repository,
-            dataset_capture=dataset_store is not None, dataset_store_path=dataset_store,
-            dump_artifacts=str(work_dir / "bundle"),
+            pr_number=no_ci_remote.pr_number, pr_repo=no_ci_remote.base_repository,
+            dataset_capture=True, dataset_store_path=dataset_store, dump_artifacts=str(work_dir / "bundle"),
         )
     )
     # Review context stays on the reviewer's own instances: no turn that may edit the checkout runs on one.
@@ -113,7 +65,7 @@ async def _run_real_phases_deep(
     return remote, exit_code
 
 
-async def test_default_deep_run_populates_eval_captures_patch_and_current_merge_phase_state(
+async def test_deep_run_bundles_records_and_separates_recommended_from_reviewed_patch(
     multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_ci_remote: NoCIRemote,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -123,7 +75,7 @@ async def test_default_deep_run_populates_eval_captures_patch_and_current_merge_
     original_diff = git_ops.diff(multi_stack_target, "main")
     store = LocalRecordStore(tmp_path / "records")
     remote, exit_code = await _run_real_phases_deep(
-        multi_stack_target, monkeypatch, tmp_path, no_ci_remote, dataset_store=store.root)
+        multi_stack_target, monkeypatch, tmp_path, no_ci_remote, store.root)
     assert exit_code == 0
     join = capsys.readouterr().out.split("Verdict Join", 1)[1].split("Total", 1)[0]
     assert "Matched" in join
@@ -138,8 +90,9 @@ async def test_default_deep_run_populates_eval_captures_patch_and_current_merge_
     trajectory = read_trajectory(run_dir / RUN_DOCUMENT_NAME)
     siblings = [read_trajectory(path) for path in siblings_directory(run_dir).glob(f"*{DOCUMENT_SUFFIX}")]
     assert len(siblings) >= 1
-    for document in (trajectory, *siblings):
+    for document in siblings:
         assert document["session_id"] == trajectory["session_id"]
+    for document in (trajectory, *siblings):
         assert [step["step_id"] for step in document["steps"]] == list(range(1, len(document["steps"]) + 1))
         assert all(
             step["extra"]["daydream_run_flow"] == "deep" for step in document["steps"] if step["source"] == "agent"

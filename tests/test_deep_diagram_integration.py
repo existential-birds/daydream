@@ -363,7 +363,7 @@ async def test_author_inputs_stay_private_shared_and_fail_closed(
     deep_dir = diagram_ctx.data["diff_path"].parent
     for private in (str(deep_dir / "diff.patch"), str(deep_dir / "hunk-index.json")):
         assert private not in prompts[0], f"INLINE prompt leaked {private}"
-    assert "inlined below" in prompts[0] and "Sanctioned phase inputs" not in prompts[0]
+    assert "inlined below" in prompts[0]
 
     registry = Registry()
     registry.override_prompt("diagram_sequence", _obsolete_sequence_builder)

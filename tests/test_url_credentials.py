@@ -1,4 +1,4 @@
-"""Live trajectory redaction must satisfy the archive publication scanner."""
+"""Live trajectory redaction must satisfy the record-egress secret check."""
 
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ from daydream.trajectory import DaydreamPhase, redact_text
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 
-async def test_recorded_url_shapes_are_redacted_and_pass_publication_scan(tmp_path: Path) -> None:
+async def test_recorded_url_shapes_are_redacted_and_pass_the_egress_secret_check(tmp_path: Path) -> None:
     """One complete endpoint configuration retains safe context through all recorded surfaces."""
     payload = {
         "registry": "https://opaque-canary-credential@registry.example.com/pkg",

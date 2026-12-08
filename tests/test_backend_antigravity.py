@@ -72,9 +72,10 @@ async def test_recorded_read_only_turn_becomes_events_and_per_step_usage(
     """The recorded transcript maps to native tool events, streamed text and one usage record per step.
 
     Regressions: charging the cumulative ``result.usage`` again, inventing a cost, sending the prompt
-    through argv, running the default agent, or leaving the per-run directory behind.
+    through argv, running the default agent, leaving the per-run directory behind, or waiting for EOF
+    on a stderr pipe a descendant still holds open after the child exits.
     """
-    replay = install_agy(monkeypatch, _TRANSCRIPT)
+    replay = install_agy(monkeypatch, _TRANSCRIPT, stderr_held_open=True)
     events = await _events(AntigravityBackend(), tmp_path, "Review calc.py", read_only=True)
 
     version_check, invocation = replay.spawner.argvs
@@ -229,6 +230,8 @@ async def test_version_floor_is_checked_before_the_first_invocation(
     pytest.param([], 3, [_AGY_ERROR], "PROCESS_EXIT", False, "unknown component", id="startup-not-retryable"),
     pytest.param([], 3, [_AGY_ERROR.replace('"retryable":false', '"retryable":true')],
                  "PROCESS_EXIT", True, "return code 3", id="startup-retryable"),
+    # Stderr is diagnostic-only: an over-limit line is noted and discarded, never a transport failure.
+    pytest.param([], 3, ["x" * 70_000], "PROCESS_EXIT", False, "exceeded stream limit", id="oversized-stderr"),
     pytest.param(_TRANSCRIPT[:5], 0, None, "TRANSPORT", None, "without a terminal result", id="truncated"),
     pytest.param([_INIT, _result(status="ERROR", error="quota exhausted")], 0, None,
                  "TRANSPORT", False, "quota exhausted", id="error-status"),

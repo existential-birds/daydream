@@ -94,15 +94,12 @@ RUST_IMPORT_QUERY = """
 (use_declaration argument: (_) @import)
 """
 
-# Symbol captures also control generic-stem reverse-import eligibility.
 PYTHON_DEF_QUERY = """
 (function_definition) @def
 (class_definition) @def
 """
 
-# impl_item has no name and is skipped. Keep the symbol query stable: widening
-# it to TS/Go would grant generic index.ts/main.go files new reverse-import edges.
-# Diagram queries deliberately cover more definitions and use their own kinds.
+# Diagram queries deliberately cover more definitions than the Python one.
 # TS, TSX, and JS share the TypeScript grammars.
 TYPESCRIPT_DIAGRAM_DEF_QUERY = """
 (function_declaration name: (identifier)) @def
@@ -159,16 +156,7 @@ def _query_for_language(language_id: str) -> str | None:
     return _IMPORT_QUERIES.get(language_id)
 
 
-def _definition_kind(node_type: str) -> str:
-    """Map a tree-sitter definition node type to ``function``/``class``."""
-    if node_type in ("function_definition", "function_item"):
-        return "function"
-    return "class"
-
-
-# Kind buckets for the diagram definition queries. Kept separate from
-# :func:`_definition_kind`, whose ``else: return "class"`` fallback would stamp
-# ``method_definition``/``variable_declarator``/``type_spec`` as ``"class"``.
+# Kind buckets for the diagram definition queries.
 _DIAGRAM_FUNCTION_NODES = frozenset(
     {
         "function_definition",
@@ -225,8 +213,6 @@ def extract_definitions(
     parser: Parser,
     source: bytes,
     query_string: str,
-    *,
-    kind_for: Callable[[str], str] = _definition_kind,
 ) -> list[dict[str, object]]:
     """Return captured {name, line, end_line, kind} records with 1-based lines.
 
@@ -243,7 +229,7 @@ def extract_definitions(
                     "name": name_node.text.decode("utf-8", errors="replace"),
                     "line": node.start_point[0] + 1,
                     "end_line": node.end_point[0] + 1,
-                    "kind": kind_for(node.type),
+                    "kind": _diagram_definition_kind(node.type),
                 }
             )
         return result
@@ -281,7 +267,7 @@ def definitions_in_file(repo_root: Path, path: str) -> list[dict[str, object]]:
     """Return diagram definitions with 1-based ranges, or [] when unavailable.
 
     Ranges include bodies but exclude decorators; distinct definitions can share
-    a line. Unsafe parser versions still raise."""
+    a line."""
     if language_for_path(path) is None:
         return []
     try:
@@ -297,9 +283,7 @@ def definitions_in_source(path: str, source: bytes) -> list[dict[str, object]]:
     parser = None if language_id is None else get_parser(language_id)
     if language_id is None or parser is None:
         return []
-    return extract_definitions(
-        parser, source, _DIAGRAM_QUERIES[language_id], kind_for=_diagram_definition_kind
-    )
+    return extract_definitions(parser, source, _DIAGRAM_QUERIES[language_id])
 
 
 # The statement holding an import capture: Python, TS/JS, Go and Rust import declarations, and
@@ -320,7 +304,7 @@ _IMPORT_STATEMENT_NODES = frozenset(
 def import_line_ranges(path: str, source: bytes) -> list[tuple[int, int]]:
     """Return sorted 1-based inclusive line ranges of the top-level statements holding imports.
 
-    Unknown languages, parse and query failures yield []; unsafe parser versions still raise."""
+    Unknown languages, parse and query failures yield []."""
     language_id = language_for_path(path)
     parser = None if language_id is None else get_parser(language_id)
     if language_id is None or parser is None:

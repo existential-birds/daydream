@@ -1,4 +1,4 @@
-"""Shared recorder, evidence document, manifest, and unified-diff test builders."""
+"""Shared recorder, evidence document, and unified-diff test builders."""
 
 from __future__ import annotations
 

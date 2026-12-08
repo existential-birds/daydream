@@ -6,7 +6,6 @@ characterizes what the readers do today and keeps doing after the refactor.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
 
 import scripts.measure_finalization_memory as measure
 from daydream.run_bundle import project_documents
@@ -35,12 +34,12 @@ def _write_run(target: Path) -> Path:
     return root_document.parent
 
 
-def _snapshot(root_path: Path, status: Literal["complete", "partial"] = "complete") -> RunWriteSnapshot:
+def _snapshot(root_path: Path) -> RunWriteSnapshot:
     """The written root plus a completed child referenced at a differently named private (frozen) copy."""
     private_child = root_path.parents[3] / f"frozen-copy{DOCUMENT_SUFFIX}"
     child = evidence_document("fork-1", session_id=SESSION)
     private_child.write_bytes(child)
-    return RunWriteSnapshot(status=status, cutoff_at="2026-01-01T00:00:00Z", root_trajectory_id=SESSION,
+    return RunWriteSnapshot(status="complete", cutoff_at="2026-01-01T00:00:00Z", root_trajectory_id=SESSION,
         documents=(TrajectoryDocumentReference.written(SESSION, root_path, root_path, root_path.read_bytes()),
             TrajectoryDocumentReference.written(
                 "fork-1", root_path.parent / SIBLINGS_DIRNAME / SIBLING, private_child, child,

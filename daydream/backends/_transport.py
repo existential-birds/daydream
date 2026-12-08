@@ -157,8 +157,8 @@ class CliTransport:
         """Yield decoded, stripped lines under per-line idle windows.
 
         Re-evaluate the timeout for each line to support response/tool-active windows.
-        Propagate StreamStalledError and oversized-line ValueError; decoding is strict
-        unless the adapter requests replacement. An opted-in completed child may
+        Propagate StreamStalledError and oversized-line ValueError; decoding is strict.
+        An opted-in completed child may
         drain at most 1024 ready lines / one stream limit after expiry. Zero-time
         reads never wait for a descendant's pipe or extend the original deadline.
         """
