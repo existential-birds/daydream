@@ -31,19 +31,13 @@ def lookup(binding: HostToolBinding, target_id: str) -> dict[str, Any]:
     return cast("dict[str, dict[str, Any]]", result)["target"]
 
 
-def claim_on(target: dict[str, Any], title: str | None = None) -> dict[str, Any]:
+def _claim_on(target: dict[str, Any]) -> dict[str, Any]:
     option = next(o for o in target["source_options"] if o["side"] == "new")
-    return {"uid": "", "revision": 0, "title": title or f"Zero in {target['file']}", "payload": {
+    return {"uid": "", "revision": 0, "title": f"Zero in {target['file']}", "payload": {
         "claim": "VALUE becomes zero.", "trigger": "A caller divides by VALUE.", "consequence": "Requests fail.",
         "grounds": "The captured change sets zero.", "file": target["file"],
         "line": (option["source_range"] or {"start": 1})["start"], "severity": "high",
         "evidence_refs": [{key: option[key] for key in ("source_id", "basis", "source_range")}]}}
-
-
-def confirmations(claims: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """A challenge's verdicts confirming every claim it judges."""
-    return [{"uid": c["uid"], "revision": c["revision"], "verdict": "confirmed", "duplicate_of": None,
-             "grounds": "The caller divides by it.", "evidence_refs": []} for c in claims]
 
 
 type Hook = Callable[[HostToolBinding, dict[str, Any], int], dict[str, Any]]
@@ -51,13 +45,7 @@ type Hook = Callable[[HostToolBinding, dict[str, Any], int], dict[str, Any]]
 
 @dataclass
 class Reviewer:
-    """A scripted model: reviews every target, claims on files *claimed* selects, confirms every claim.
-
-    ``hooks[kind]`` sees the binding, the planned answer and how many dispatches of that kind came
-    before; it returns the answer to submit, or raises as a failing native turn would. ``after[kind]``
-    runs once the turn settled. Each call records the backend, prompt, assignment (``work``, None for
-    an enrichment judge), binding, cwd and the ``run_agent`` keyword arguments.
-    """
+    """A scripted model: reviews every target, claims on files *claimed* selects, confirms every claim."""
 
     claimed: Callable[[str], bool] = lambda file: file == "api.py"
     hooks: dict[str, Hook] = field(default_factory=dict)
@@ -78,12 +66,14 @@ class Reviewer:
         if judged is not None:
             value = judge_answer(*judged)
         elif kind == "challenge":
-            value = {"claims": [], "verdicts": confirmations(work["claims"])}  # type: ignore[index]
+            value = {"claims": [], "verdicts": [  # confirm every judged claim
+                {"uid": c["uid"], "revision": c["revision"], "verdict": "confirmed", "duplicate_of": None,
+                 "grounds": "The caller divides by it.", "evidence_refs": []} for c in work["claims"]]}  # type: ignore[index]
         else:
             targets = [lookup(binding, t) for t in work["work"]["targets"]["ids"]]  # type: ignore[index]
             value = {"targets": [{"target_id": t["target_id"], "status": "reviewed", "reason": "Inspected.",
                                   "evidence_refs": []} for t in targets],
-                     "claims": [claim_on(t) for t in targets if self.claimed(t["file"]) and not t["binary"]]}
+                     "claims": [_claim_on(t) for t in targets if self.claimed(t["file"]) and not t["binary"]]}
         async with binding.attempt(HostToolEndpoint):
             hook = self.hooks.get(kind)
             if hook is not None:
@@ -97,7 +87,6 @@ class Reviewer:
 
 
 def install(monkeypatch: pytest.MonkeyPatch, reviewer: Reviewer) -> None:
-    """Answer every review dispatch and enrichment judge with *reviewer*."""
     fake = scripted_agent(reviewer)
     monkeypatch.setattr(review_scheduler, "agent", fake)
     monkeypatch.setattr(review_enrichments, "agent", fake)

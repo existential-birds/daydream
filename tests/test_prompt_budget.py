@@ -28,26 +28,21 @@ def test_transport_selection_inline_scrubbing_and_aggregate_bytes(tmp_path: Path
     second.write_text("¢", encoding="utf-8")
     diff.write_text("UNIQUE_DIFF_SENTINEL\n" + "x" * SANCTIONED_INLINE_INPUT_AGGREGATE_MAX_BYTES)
     exact = prepare_sanctioned_inputs(ScriptedBackend(), tmp_path, {"zeta": second, "alpha": first}, read_only=False)
-    assert not exact.inline
-    assert [(item.label, item.text) for item in exact.inputs] == [("alpha", None), ("zeta", None)]
     prompt = exact.render_prompt("Review src/app.py")
-    assert prompt.startswith("Review src/app.py")
-    assert prompt.endswith(f"- zeta: {second.resolve()}")
-    assert exact.render_prompt(prompt) == prompt
-    assert "x" * 100 not in prompt
+    assert (exact.inline, [(item.label, item.text) for item in exact.inputs], exact.render_prompt(prompt)) == (
+        False, [("alpha", None), ("zeta", None)], prompt)
+    assert (prompt.startswith("Review src/app.py"), prompt.endswith(f"- zeta: {second.resolve()}"),
+            "x" * 100 in prompt) == (True, True, False)
     inline = prepare_sanctioned_inputs(ScriptedBackend(input_transport=InputTransport.INLINE), tmp_path,
                                        {"alpha": first, "zeta": second}, read_only=True)
-    assert inline.inline
-    assert "x" * 100 in inline.render()
     scrubbed = inline.render_prompt(f"Read {first.resolve()}")
-    assert str(first.resolve()) not in scrubbed
-    assert "sanctioned input 'alpha'" in scrubbed
+    assert (inline.inline, "x" * 100 in inline.render(), str(first.resolve()) in scrubbed,
+            "sanctioned input 'alpha'" in scrubbed) == (True, True, False, True)
     # A diff reference stays a pointer even when the call inlines other inputs.
     pointer = prepare_sanctioned_inputs(ScriptedBackend(input_transport=InputTransport.DIFF_REFERENCE), tmp_path,
                                         {"diff": diff}, read_only=True)
-    assert pointer.inputs[0].text is None
-    assert str(diff) in pointer.render()
-    assert "UNIQUE_DIFF_SENTINEL" not in pointer.render()
+    assert (pointer.inputs[0].text, str(diff) in pointer.render(), "UNIQUE_DIFF_SENTINEL" in pointer.render()) == (
+        None, True, False)
     # One byte over the inline aggregate: exact paths still admit it, inline refuses.
     second.write_text("¢x", encoding="utf-8")
     assert not prepare_sanctioned_inputs(ScriptedBackend(), tmp_path, {"a": first, "z": second}, read_only=False).inline

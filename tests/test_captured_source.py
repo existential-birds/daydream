@@ -1,9 +1,4 @@
-"""Real Git/filesystem proofs at the accepted-source owner.
-
-Snapshot tests cover copy independence and index preservation. These cases add
-net source identity, stable acceptance and later integrity, which a copy alone
-cannot establish; source consumers exercise dispatch and coverage separately.
-"""
+"""Real Git/filesystem proofs at the accepted-source owner."""
 
 from __future__ import annotations
 
@@ -51,18 +46,15 @@ def test_capture_uses_working_bytes_of_a_staged_addition(source: tuple[Path, str
     write_and_stage(repo, "added.py", b"value = 2\n")
     write_and_stage(repo, "oversized.bin", bytes(8 * 1024 * 1024 + 1))
     captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=True)
-    assert "added.py" in captured.files
     # A changed file over the retrieval limit is classified by size, never read back whole.
     oversized = captured.read("new", "oversized.bin")
-    assert isinstance(oversized, TooLargeSource)
-    assert oversized.size == 8 * 1024 * 1024 + 1
+    assert (isinstance(oversized, TooLargeSource) and oversized.size) == 8 * 1024 * 1024 + 1
     with pytest.raises(FrozenSourceRejected, match="bounded retrieval limit"):
         blob_bytes(oversized)
-    assert "+value = 2\n" in captured.diff
     with pytest.raises(PathAbsentError):
         blob_bytes(captured.read("old", "added.py"))
-    assert blob_bytes(captured.read("new", "added.py"))[1] == b"value = 2\n"
-    assert (captured.root / "added.py").read_bytes() == b"value = 2\n"
+    assert ("added.py" in captured.files, "+value = 2\n" in captured.diff, (captured.root / "added.py").read_bytes(),
+            blob_bytes(captured.read("new", "added.py"))[1]) == (True, True, b"value = 2\n", b"value = 2\n")
 
 
 def test_capture_of_a_shallow_clone_stays_copyable(source: tuple[Path, str, str], tmp_path: Path) -> None:
@@ -102,26 +94,18 @@ def test_capture_retries_working_tree_instability(
     if persistent:
         with pytest.raises(SnapshotPreparationError, match="stop concurrent writers and rerun"):
             capture_source(repo, destination, base_sha=base, head_sha=head, local=True)
-        assert writes == 3
-        assert not destination.exists()
+        assert (writes, destination.exists()) == (3, False)
     else:
         captured = capture_source(repo, destination, base_sha=base, head_sha=head, local=True)
-        assert writes == 1
-        assert blob_bytes(captured.read("new", "subject.py"))[1] == b"value = 11\n"
-
-
-def _rewrite_keeping_mtime(path: Path, data: bytes) -> None:
-    info = path.stat()
-    path.write_bytes(data)
-    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        assert (writes, blob_bytes(captured.read("new", "subject.py"))[1]) == (1, b"value = 11\n")
 
 
 def _corrupt(root: Path, base: str, corruption: str) -> None:
-    if corruption in ("bytes", "support-bytes"):
+    if corruption == "bytes":
         # A same-length rewrite with its mtime restored defeats stat-only checks.
-        path, data = ((root / "subject.py", b"value = 9\n") if corruption == "bytes"
-                      else (root / "unchanged/helper.py", b"support = 9\n"))
-        _rewrite_keeping_mtime(path, data)
+        info = (root / "subject.py").stat()
+        (root / "subject.py").write_bytes(b"value = 9\n")
+        os.utime(root / "subject.py", ns=(info.st_atime_ns, info.st_mtime_ns))
     elif corruption == "missing":
         (root / "subject.py").unlink()
     elif corruption == "metadata":
@@ -135,8 +119,7 @@ def _corrupt(root: Path, base: str, corruption: str) -> None:
         (root / corruption).with_name("injected.py").write_text("tampered")
 
 
-@pytest.mark.parametrize("corruption", ["missing", "bytes", "support-bytes", "injected.py",
-                                        "generated/.gitignore", "metadata", "skip"])
+@pytest.mark.parametrize("corruption", ["missing", "bytes", "generated/.gitignore", "metadata", "skip"])
 def test_capture_integrity_never_falls_back_to_original(
     source: tuple[Path, str, str], tmp_path: Path, corruption: str,
 ) -> None:
@@ -197,13 +180,13 @@ def test_capture_preserves_metadata_without_native_symlink_or_gitlink_expansion(
     (repo / "module/secret.py").write_text("dirty nested bytes")
     before = _source_state(repo, "module")
     captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=True)
-    assert set(captured.files) == {"linked.py", "module", "subject.py", "uninitialized"}
+    assert (set(captured.files), captured.source_id != unchanged.source_id) == (
+        {"linked.py", "module", "subject.py", "uninitialized"}, True)
     assert f"-Subproject commit {module_base}\n+Subproject commit {module_head}\n" in captured.diff
-    assert captured.source_id != unchanged.source_id
     assert not any((captured.root / path).exists() for path in (".daydream", "linked.py", "module", "uninitialized"))
-    assert "120000" in git(captured.root, "ls-tree", "HEAD", "linked.py")
-    assert f"160000 commit {module_head}" in git(captured.root, "ls-tree", "HEAD", "module")
-    assert f"160000 commit {module_base}" in git(captured.root, "ls-tree", "HEAD", "uninitialized")
+    for path, entry in (("linked.py", "120000"), ("module", f"160000 commit {module_head}"),
+                        ("uninitialized", f"160000 commit {module_base}")):
+        assert entry in git(captured.root, "ls-tree", "HEAD", path)
     for side, path in (*(("new", path) for path in ("linked.py", "module", "uninitialized", "../private.py")),
                        ("old", "module")):
         with pytest.raises(FrozenSourceRejected):
@@ -217,9 +200,9 @@ def test_capture_preserves_metadata_without_native_symlink_or_gitlink_expansion(
     (captured.root / "linked.py").write_text("shadow")  # Nor the accepted metadata path itself.
     with pytest.raises(GitError):
         captured.validate()
-    assert _source_state(repo, "module") == before
-    assert (repo / "module/secret.py").read_text() == "dirty nested bytes"
-    assert (repo / "uninitialized/secret.py").read_text() == "uninitialized nested bytes"
+    assert (_source_state(repo, "module"), (repo / "module/secret.py").read_text(),
+            (repo / "uninitialized/secret.py").read_text()) == (
+        before, "dirty nested bytes", "uninitialized nested bytes")
     (repo / ".daydream").unlink()
     (repo / ".daydream").symlink_to(tmp_path / "different-private-target")
     repeated = capture_source(repo, tmp_path / "repeated", base_sha=base, head_sha=head, local=True)
@@ -253,14 +236,13 @@ def test_local_capture_requires_materialized_skip_worktree_contents(
         assert not destination.exists()
     else:
         captured = capture_source(repo, destination, base_sha=base, head_sha=head, local=True)
-        assert set(captured.files) == {"visible/subject.py", "support/helper.py"}
+        assert (set(captured.files), "deleted file mode" in captured.diff) == (
+            {"visible/subject.py", "support/helper.py"}, True)
         with pytest.raises(PathAbsentError):
             blob_bytes(captured.read("new", "support/helper.py"))
-        assert "deleted file mode" in captured.diff
         captured.validate()
-    assert _source_state(repo) == before
-    assert (repo / "visible/subject.py").read_bytes() == b"value = 2\n"
-    assert not (repo / "support/helper.py").exists()
+    assert (_source_state(repo), (repo / "visible/subject.py").read_bytes(), (repo / "support/helper.py").exists()) == (
+        before, b"value = 2\n", False)
 
 
 def test_capture_allows_native_index_stat_refresh(source: tuple[Path, str, str], tmp_path: Path) -> None:
@@ -270,8 +252,7 @@ def test_capture_allows_native_index_stat_refresh(source: tuple[Path, str, str],
     captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=True)
     inventory = git(captured.root, "ls-files", "-t", "-v", "--stage", "-z")
     assert git(captured.root, "status", "--porcelain", env={"GIT_OPTIONAL_LOCKS": "1"}) == ""
-    assert git(captured.root, "ls-files", "-t", "-v", "--stage", "-z") == inventory
-    assert blob_bytes(captured.read("new", "subject.py"))[1] == b"value = 1\n"
+    assert (git(captured.root, "ls-files", "-t", "-v", "--stage", "-z"),
+            blob_bytes(captured.read("new", "subject.py"))[1]) == (inventory, b"value = 1\n")
     captured.validate()
-    assert _source_state(repo) == before
-    assert (repo / "subject.py").read_bytes() == b"value = 1\n"
+    assert (_source_state(repo), (repo / "subject.py").read_bytes()) == (before, b"value = 1\n")

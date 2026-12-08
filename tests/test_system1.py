@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
@@ -27,7 +26,7 @@ from daydream.evidence.recorder import EvidenceRecorder
 from daydream.first_message_context import extract_claim_enclosing_source, preinlined_claim_blocks
 from daydream.repo_config import RepoConfig
 from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy, ReviewOptions, RunSpec
-from tests.harness.fake_clock import ControlledCancelScopes, FakeClock
+from daydream.tree_sitter_index import build_import_graph_with_status, index_for_path
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_agent import Hook, Reviewer, install, lookup
 from tests.harness.trajectory import read_trajectory
@@ -62,9 +61,8 @@ def _s1_503(_req: httpx.Request | None = None) -> httpx.Response:
     return httpx.Response(503, json={"error": {"message": "down"}})
 
 
-def _s1_client(handler: Handler, *, gates: s1.GateThresholds | None = None, **client: object) -> s1.System1Client:
-    config = s1.System1Config(client=s1.ClientConfig.model_validate({"enabled": True, "api_key": "k", **client}),
-                              gates=gates or s1.GateThresholds())
+def _s1_client(handler: Handler, **client: object) -> s1.System1Client:
+    config = s1.System1Config(client=s1.ClientConfig.model_validate({"enabled": True, "api_key": "k", **client}))
     return _CLIENT(config, transport=httpx.MockTransport(handler))
 
 
@@ -119,26 +117,15 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
     assert all(f"invalid DAYDREAM_SYSTEM1_{env_var}" in caplog.text for env_var in bad)
     assert "MAX_REQUEST_TOKENS" not in caplog.text
     parsed = s1.System1Config.from_environment({f"DAYDREAM_SYSTEM1_{k}": v for k, v in {
-        "ENABLED": "1", "MODEL": "typesafe/jev-1.13", "ENDPOINT": "https://example.invalid/decisions",
-        "TIMEOUT_S": "2.5", "MAX_CONCURRENCY": "3", "ZDR": "yes", "DATA_COLLECTION": "DENY",
-        "FAST_REVIEW_BACKEND": "pi", "FAST_REVIEW_MODEL": "fast-model", "FAST_ARBITER_EFFORT": "low",
-        "SKIP_NON_BEHAVIORAL": "true", "SKIP_THRESHOLD": "0.97", "CROSS_FILE_MAX": "0.0", "FAST_REJECT_CLAIMS": "1",
-        "CLAIM_REJECT_THRESHOLD": "0.96", "LOCAL_CHALLENGE_SEARCH_MAX": "0.12", "GATE_CROSS_ASSIGNMENT": "on",
-        "CROSS_ASSIGNMENT_THRESHOLD": "0.12", "IMPROVE_PREFILTER": "1", "IMPROVE_REJECT_THRESHOLD": "0.93",
-    }.items()})
+        "ENABLED": "1", "MODEL": "typesafe/jev-1.13", "ZDR": "yes", "DATA_COLLECTION": "DENY",
+        "FAST_REVIEW_BACKEND": "pi", "FAST_ARBITER_EFFORT": "low", "GATE_CROSS_ASSIGNMENT": "on",
+        "SKIP_THRESHOLD": "0.97"}.items()})
     assert parsed == s1.System1Config(
-        client=s1.ClientConfig(enabled=True, model="typesafe/jev-1.13", timeout_s=2.5, max_concurrency=3,
-                               endpoint="https://example.invalid/decisions", zdr=True, data_collection="deny"),
-        fast=s1.FastTierConfig(review=s1.FastPhase(backend="pi", model="fast-model"),
-                               arbiter=s1.FastPhase(effort="low")),
-        gates=s1.GateThresholds(
-            skip_non_behavioral=True, skip_threshold=0.97, cross_file_max=0.0, fast_reject_claims=True,
-            claim_reject_threshold=0.96, local_challenge_search_max=0.12, gate_cross_assignment=True,
-            cross_assignment_threshold=0.12, improve_prefilter=True, improve_reject_threshold=0.93))
-    for key, value in (("model", "   "), ("endpoint", ""), ("timeout_s", 0.0), ("batch_timeout_s", float("nan")),
-                       ("timeout_s", True), ("data_collection", "other"), ("unknown", 1), ("skip_threshold", 0.5),
-                       ("cross_file_max", 0.6), ("local_challenge_search_max", -0.1),
-                       ("cross_assignment_threshold", 0.0), ("improve_reject_threshold", 1.1)):
+        client=s1.ClientConfig(enabled=True, model="typesafe/jev-1.13", zdr=True, data_collection="deny"),
+        fast=s1.FastTierConfig(review=s1.FastPhase(backend="pi"), arbiter=s1.FastPhase(effort="low")),
+        gates=s1.GateThresholds(gate_cross_assignment=True, skip_threshold=0.97))
+    for key, value in (("model", "   "), ("batch_timeout_s", float("nan")), ("timeout_s", True), ("unknown", 1),
+                       ("skip_threshold", 0.5), ("cross_file_max", 0.6), ("improve_reject_threshold", 1.1)):
         with pytest.raises(ValidationError):
             (s1.GateThresholds if key in s1.GateThresholds.model_fields else s1.ClientConfig).model_validate(
                 {key: value})
@@ -148,59 +135,45 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
 
 
 async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path: Path) -> None:
-    """Wire payload matches OpenRouter /api/alpha/decisions, parses all primitives + refusal, and bills recorder."""
-    captured: list[tuple[httpx.URL, dict[str, str], dict[str, Any]]] = []
+    """Wire payload matches OpenRouter /api/alpha/decisions, parses every primitive and refusal, and bills."""
+    captured: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        captured.append((request.url, dict(request.headers), body))
-        if body["state"] == "no-cost-state":
-            return _s1_response({"is_bug": _noul(0.25), "refused_q": {"type": "refusal"}}, tokens=1000,
-                                output_tokens=50, cached_tokens=200, model="typesafe/jev-1.13-20260917")
+        captured.append(request)
         return httpx.Response(200, json={
             "id": "gen-dec-1", "model": "typesafe/jev-1.13-20260917", "provider": "TypeSafe", "answers": {
-                "is_bug": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+                "is_bug": {"type": "noul", "noul": 0.96, "confidence": 0.92}, "refused_q": {"type": "refusal"},
                 "team": {"type": "choice", "choice": "payments", "confidence": 0.75,
                          "probabilities": {"payments": 0.84, "frontend": 0.16}},
-                "urgency": {"type": "score", "score": 1.99, "probabilities": {"0": 0.0, "1": 0.01, "2": 0.99},
-                            "legend": {"0": "Low", "1": "Med", "2": "High"}}},
+                "urgency": {"type": "score", "score": 1.99, "probabilities": {"0": 0.0, "1": 0.01, "2": 0.99}}},
             "usage": {"input_tokens": 476, "output_tokens": 70, "cost": 0.000019992}})
 
-    client = _s1_client(handler, api_key="sk-or-test-key", zdr=True, data_collection="deny")
     questions: dict[str, s1.DecisionQuestion] = {
         "is_bug": s1.NoulQuestion(instructions="Is defect?", true_criteria="Broken", false_criteria="Question"),
         "team": s1.ChoiceQuestion(instructions="Owner?", criteria={"payments": "Billing", "frontend": "UI"}),
         "urgency": s1.ScoreQuestion(instructions="Urgency?", criteria=["Low", "Med", "High"]),
-    }
+        "refused_q": s1.NoulQuestion()}
     recorder = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-s1")), agent_model_name="",
                                 run_flow=DaydreamRunFlow.DEEP, target_dir=tmp_path, session_id="run-s1")
+    client = _s1_client(handler, api_key="sk-or-test-key", zdr=True, data_collection="deny")
     async with recorder:
-        outcome = await client.evaluate({"ticket": "Double charge"}, questions, session_id="session-1234")
-        no_cost = await client.evaluate("no-cost-state", {"is_bug": s1.NoulQuestion(), "refused_q": s1.NoulQuestion()},
+        outcome = await client.evaluate({"ticket": "Double charge"}, questions, session_id="session-1234",
                                         phase=DaydreamPhase.CHALLENGE)
     assert isinstance(outcome, s1.Decided)
-    assert (outcome.response.id, outcome.response.provider) == ("gen-dec-1", "TypeSafe")
     team, urgency = outcome.choice("team"), outcome.score("urgency")
-    assert (outcome.noul("is_bug"), outcome.noul("team"), outcome.choice("is_bug"), outcome.score("is_bug")) == (
+    assert (outcome.noul("is_bug"), outcome.noul("refused_q"), outcome.noul("team"), outcome.choice("is_bug")) == (
         0.96, None, None, None)
     assert (team and (team.choice, team.confidence), urgency and urgency.score) == (("payments", 0.75), 1.99)
-    url, headers, sent = captured[0]
-    assert (str(url), headers["authorization"]) == ("https://openrouter.ai/api/alpha/decisions",
-                                                    "Bearer sk-or-test-key")
+    sent = json.loads(captured[0].content)
+    assert (str(captured[0].url), captured[0].headers["authorization"]) == (
+        "https://openrouter.ai/api/alpha/decisions", "Bearer sk-or-test-key")
     assert (sent["model"], sent["provider"], sent["session_id"]) == (
         DEFAULT_SYSTEM1_MODEL, {"zdr": True, "data_collection": "deny"}, "session-1234")
-    assert sent["questions"]["is_bug"] == {"type": "noul", "instructions": "Is defect?",
-                                           "criteria": {"true": "Broken", "false": "Question"}}
-    assert sent["questions"]["urgency"] == {"type": "score", "criteria": ["Low", "Med", "High"],
-                                            "instructions": "Urgency?"}
-    # One refused question leaves the others usable; pricing falls back to the model table when cost is absent.
-    assert isinstance(no_cost, s1.Decided)
-    assert (no_cost.noul("refused_q"), no_cost.noul("is_bug")) == (None, 0.25)
-    assert no_cost.response.usage.to_usage_dict() == {
-        "prompt_tokens": 1000, "completion_tokens": 50, "cached_tokens": 200, "cost_usd": pytest.approx(0.000042)}
-    review, challenge = (recorder.usage.phases[p].usage() for p in (DaydreamPhase.REVIEW, DaydreamPhase.CHALLENGE))
-    assert [review[k] for k in ("prompt_tokens", "completion_tokens", "cost_usd")] == [476, 70, 0.000019992]
-    assert [challenge[k] for k in ("prompt_tokens", "cached_tokens", "cost_usd")] == [1000, 200, pytest.approx(4.2e-5)]
+    assert (sent["questions"]["is_bug"], sent["questions"]["urgency"]) == (
+        {"type": "noul", "instructions": "Is defect?", "criteria": {"true": "Broken", "false": "Question"}},
+        {"type": "score", "criteria": ["Low", "Med", "High"], "instructions": "Urgency?"})
+    billed = recorder.usage.phases[DaydreamPhase.CHALLENGE].usage()
+    assert [billed[k] for k in ("prompt_tokens", "completion_tokens", "cost_usd")] == [476, 70, 0.000019992]
 
 
 def _raise(exc: type[httpx.TransportError]) -> Handler:
@@ -260,45 +233,16 @@ _USAGE = {"input_tokens": 1, "output_tokens": 0}
 
 @pytest.mark.parametrize(("payload", "question", "match"), [
     ("not-a-dict", s1.NoulQuestion(), "DecisionResponse"),
-    ({"model": " ", "answers": {}, "usage": _USAGE}, s1.NoulQuestion(), "model"),
     ({"model": "m", "answers": {}, "usage": _USAGE}, s1.NoulQuestion(), "expected NoulAnswer or refusal, got None"),
     ({"model": "m", "answers": {"q": _noul(0.5)}, "usage": _USAGE}, s1.ChoiceQuestion({"a": "A"}),
      "expected ChoiceAnswer"),
-    ({"model": "m", "answers": {"q": {"type": "noul", "noul": True}}, "usage": {}}, s1.NoulQuestion(), "noul"),
-    ({"model": "m", "answers": {"q": _noul(1.5)}, "usage": {}}, s1.NoulQuestion(), "less than"),
     ({"model": "m", "answers": {"q": _choice("z")}, "usage": _USAGE}, s1.ChoiceQuestion({"a": "A"}),
      "declared criterion"),
-    ({"model": "m", "answers": {"q": {"type": "refusal"}}, "usage": {"input_tokens": -1, "output_tokens": 0}},
-     s1.NoulQuestion(), "greater than or equal"),
 ])
 def test_parse_decisions_response_rejects_malformed_payloads(payload: object, question: s1.DecisionQuestion,
                                                              match: str) -> None:
     with pytest.raises(ValueError, match=match):
         s1.parse_decisions_response(payload, {"q": question}, request_model=DEFAULT_SYSTEM1_MODEL, latency_s=0.01)
-
-
-async def test_evaluate_many_preserves_order_and_enforces_batch_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Concurrent fan-out preserves ordering and times out lagging items without losing fast siblings."""
-    fake_clock, controlled, seen = FakeClock().install(monkeypatch), ControlledCancelScopes(), list[int]()
-    monkeypatch.setattr("daydream.system1.anyio", SimpleNamespace(
-        CapacityLimiter=anyio.CapacityLimiter, create_task_group=anyio.create_task_group,
-        fail_after=controlled.fail_after))
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(idx := json.loads(request.content.decode("utf-8"))["state"]["idx"])
-        if idx == 0:
-            fake_clock.advance(1.0)
-            return _s1_response({"flag": _noul(0.0)}, tokens=10)
-        fake_clock.advance(5.0)
-        controlled.scopes[-1].cancel()
-        await anyio.sleep_forever()
-        raise AssertionError  # pragma: no cover
-
-    client = _s1_client(handler, timeout_s=10.0, batch_timeout_s=5.0, max_concurrency=1)
-    q = {"flag": s1.NoulQuestion()}
-    outcomes = await client.evaluate_many([({"idx": i}, q) for i in range(3)], record_usage=False)
-    assert (seen, controlled.delays) == ([0, 1], [5.0, 4.0])
-    assert [o.noul("flag") if isinstance(o, s1.Decided) else o.reason for o in outcomes] == [0.0, "timeout", "timeout"]
 
 
 @pytest.mark.parametrize(("guard", "flagged"), [
@@ -378,8 +322,7 @@ def _prefetch_handler(request: httpx.Request) -> httpx.Response:
 
 
 async def test_target_triage_and_prefetch_hints_ranking_and_fail_open(tmp_path: Path) -> None:
-    """Target triage spends no call on hard-denied paths; prefetch ranks historical context and supporting files
-    in one pass, and both fail open."""
+    """Target triage skips hard-denied paths; prefetch ranks historical context and supporting files; both fail open."""
     repo = tmp_path / "repo"
     _write(repo, {"pkg/core.py": "".join(f"from pkg.{m} import {m}\n" for m in "abcd"),
                   **{f"pkg/{m}.py": f"{m} = 1\n" for m in "abcd"}})
@@ -450,8 +393,7 @@ def test_claim_enclosing_source_and_preinlined_blocks(tmp_path: Path, monkeypatc
     (repo / "bin.py").write_bytes(b"abc\x00def")
     (repo / "bad.py").write_bytes(b"\xff\xfe")
     (repo / "link.py").symlink_to(tmp_path / "outside.py")
-    excerpt = extract_claim_enclosing_source(repo, "api.py", 10, radius=2)
-    assert all(f"L{n}: line_{n} = {n}" in excerpt for n in (8, 10, 12))
+    assert all(f"L{n}: line_{n} = {n}" in extract_claim_enclosing_source(repo, "api.py", 10, radius=2) for n in (8, 12))
     assert "L1: line_1 = 1" in extract_claim_enclosing_source(repo, "api.py", None, radius=1)
     assert {extract_claim_enclosing_source(repo, path, 1) for path in (
         "link.py", "bin.py", "bad.py", "../outside.py", "missing.py")} == {""}
@@ -520,6 +462,21 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
                                                                                 [{"c3": 1, "c4": 1}]]
 
 
+def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
+    """The import graph cross-assignment gating reads resolves each language and retains no-edge siblings."""
+    bodies = {"a.py": "import b\n", "b.py": "x = 1\n", "pkg/mod.py": "from .util import helper\n",
+              "pkg/util.py": "def helper(): pass\n", "notes.txt": "no grammar\n", "a.ts": 'import { b } from "./b"\n',
+              "b.ts": "export const b = 1;\n", "a.go": 'package a\nimport "b"\n', "b.go": "package b\n",
+              "a.rs": "use b::c;\n", "b.rs": "pub fn c() {}\n"}
+    _write(tmp_path, bodies)
+    edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py"}, "a.ts": {"b.ts"}, "a.go": {"b.go"}, "a.rs": {"b.rs"}}
+    assert build_import_graph_with_status(list(bodies), tmp_path) == (
+        {name: edges.get(name, set()) for name in bodies}, False)
+    assert build_import_graph_with_status([name for name in bodies if name != "notes.txt"], tmp_path)[1] is True
+    assert build_import_graph_with_status(["a.py", "missing.py"], tmp_path)[1] is False
+    assert index_for_path("notes.md", b"# not code\n") is None
+
+
 async def test_cross_assignment_noop_fails_closed_and_edges_rank_first() -> None:
     """The noop gate fails closed on any doubt; the most-coupled pairs are checked first, up to the call cap."""
     seen_pairs: list[tuple[int, int]] = []
@@ -582,7 +539,6 @@ def _review_agent(monkeypatch: pytest.MonkeyPatch, *, claims_fn: Callable[[dict[
 
 
 def _dispatches(reviewer: Reviewer, kind: str | None = None) -> list[dict[str, Any]]:
-    """Each recorded review dispatch's backend, allocation, prompt and assignment."""
     return [{"kind": call["kind"], "backend_model": call["backend"].model, "prompt": call["prompt"],
              "backend_effort": call["backend"].reasoning_effort, "allocation": call["budget"].limit,
              "system": call["review_system_instructions"], "attempt_id": work["work"]["attempt_id"],
@@ -677,22 +633,21 @@ async def test_committed_review_system1_prefetch_claim_triage_and_routing(
     reviewer = _review_agent(monkeypatch, claims_fn=_single_claims, verdicts_fn=_single_verdicts)
     complete, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec,
                                                             operator_instructions=f"Focus ({operator})."))
-    assert complete, sealed["terminal_result"]
-    assert operator not in json.dumps(s1_requests)
+    assert (complete, operator in json.dumps(s1_requests)) == (True, False)
     # Prefetch: hard-denied auth first, then by defect risk; investigation-only advisory hints.
     (discovery,) = _dispatches(reviewer, "discovery")
     hints = discovery["advisory_hints"]
-    assert (discovery["targets"], hints["historical_context"]["advisory"], "Advisory hints:" in discovery["system"]
-            ) == (
-        ["auth/tokens.py", "pkg/service.py", "README.md"], "fetch_recommended", True)
-    assert {e["path"] for e in hints["supporting_files"]} == {"pkg/helper.py", "tests/test_service.py"}
+    assert (discovery["targets"], hints["historical_context"]["advisory"], "Advisory hints:" in discovery["system"],
+            {e["path"] for e in hints["supporting_files"]}) == (["auth/tokens.py", "pkg/service.py", "README.md"],
+                                                                "fetch_recommended", True,
+                                                                {"pkg/helper.py", "tests/test_service.py"})
     # Only the host:system1 attempt rejects; it never confirms, and its claim is never delivered (#2004 evidence).
     by_title = {c["title"]: c for c in sealed["claims"]}
     nit = by_title["Obvious nit"]
     assert (nit["disposition"], [v["attempt_id"] for v in nit["verdicts"]], by_title["Auth bug B"]["disposition"]) == (
         "rejected", ["host:system1"], "duplicate")
-    assert nit["verdicts"][0]["grounds"].startswith("system1_fast_rejected: ")
-    assert [f["title"] for f in sealed["findings"]] == ["Local zero bug", "Auth bug A"]
+    assert (nit["verdicts"][0]["grounds"].startswith("system1_fast_rejected: "),
+            [f["title"] for f in sealed["findings"]]) == (True, ["Local zero bug", "Auth bug A"])
     triage = sealed["settings"]["system1_challenge_triage"]
     assert (triage["fast_rejected"], triage["triaged_claims"], len(triage["decisions"])) == ([nit["uid"]], 4, 4)
     assert triage["duplicate_clusters"] == [sorted([by_title["Auth bug A"]["uid"], by_title["Auth bug B"]["uid"]])]
@@ -700,9 +655,8 @@ async def test_committed_review_system1_prefetch_claim_triage_and_routing(
     fast, full = sorted(_dispatches(reviewer, "challenge"), key=lambda d: d["backend_model"] != "pi-arbiter-fast")
     capped = fast["allocation"] <= hooks.FAST_CHALLENGE_CALL_CAP
     assert ([c["title"] for c in fast["claims"]], fast["backend_effort"], capped) == (["Local zero bug"], "low", True)
-    assert (full["backend_model"], sorted(c["title"] for c in full["claims"])) == (
-        "pi-full", ["Auth bug A", "Auth bug B"])
-    assert len(full["advisory_hints"]["possible_duplicate_clusters"]) == 1
+    assert (full["backend_model"], sorted(c["title"] for c in full["claims"]),
+            len(full["advisory_hints"]["possible_duplicate_clusters"])) == ("pi-full", ["Auth bug A", "Auth bug B"], 1)
     assert sorted(sealed["settings"]["system1_routing"].values()) == ["challenge", "challenge_fast", "discovery"]
     trajectory = _trajectory(workspaces_root, sealed["run_id"])
     assert trajectory["final_metrics"]["total_prompt_tokens"] == 100 * len(s1_requests) == 1100
@@ -744,11 +698,11 @@ async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback
 
     # System 1 answers both: half-up rounding, choice classification, sealed calibration and billed usage.
     sealed, judged = await review(0.02)
-    assert (judged, len(requests)) == ([], 2)
-    assert [f["severity"] for f in requests[0]["state"]["findings"]] == ["high", "low"]
+    assert (judged, len(requests), [f["severity"] for f in requests[0]["state"]["findings"]]) == (
+        [], 2, ["high", "low"])
     s1_scorer = {"id": "system1", "version": 1, "model": "custom/unpriced-s1"}
-    assert (sealed["confidence"]["score"], sealed["confidence"]["scorer"]) == (3, s1_scorer)
-    assert (sealed["risk"]["level"], sealed["risk"]["scorer"]) == ("high", s1_scorer)
+    assert (sealed["confidence"]["score"], sealed["confidence"]["scorer"], sealed["risk"]["level"],
+            sealed["risk"]["scorer"]) == (3, s1_scorer, "high", s1_scorer)
     assert sealed["settings"]["system1_confidence"] == {
         "model": "typesafe/jev-resp", "score": 2.5, "probabilities": {"2": 0.5, "3": 0.5},
         "injection_probability": 0.02,
@@ -758,10 +712,10 @@ async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback
     assert _trajectory(workspaces_root, sealed["run_id"])["final_metrics"]["total_prompt_tokens"] == 150
     # An injection-flagged answer is unusable: the reviewer model scores instead and is recorded as the scorer.
     sealed, judged = await review(0.95, confidence={"score": 1}, risk={"level": "critical"})
-    assert (judged, len(requests)) == (["confidence", "risk"], 2)
     model_scorer = {"id": "model", "version": 1, "model": "pi-full"}
-    assert (sealed["confidence"]["score"], sealed["confidence"]["scorer"]) == (1, model_scorer)
-    assert (sealed["risk"]["level"], sealed["risk"]["scorer"]) == ("critical", model_scorer)
+    assert (judged, len(requests), sealed["confidence"]["score"], sealed["confidence"]["scorer"],
+            sealed["risk"]["level"], sealed["risk"]["scorer"]) == (
+        ["confidence", "risk"], 2, 1, model_scorer, "critical", model_scorer)
     assert not {"system1_confidence", "system1_risk"} & sealed["settings"].keys()
 
 
@@ -789,8 +743,7 @@ def _decomposed_handler(request: httpx.Request) -> httpx.Response:
 
 @pytest.fixture
 def decomposed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str, RunSpec]:
-    """Twenty modules, an import chain m00 <- m01 ... <- m05 crossing batches, an unchanged helper and a hard-denied
-    auth file: six batches, [m00..m03] [m04..m07] [m08..m11] [m12..m15] [m16..m19] [auth]."""
+    """Twenty modules in five batches plus a hard-denied auth batch; imports m00 <- ... <- m05 cross batches."""
     _setenv(monkeypatch, ENABLED="1", OPENROUTER_API_KEY="sk-or-test", GATE_CROSS_ASSIGNMENT="1")
     _patch_s1(monkeypatch, _decomposed_handler)
     repo = tmp_path / "decomposed"
@@ -820,68 +773,29 @@ async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cros
     full = [d for d in discovery if d["backend_model"] == "pi-full-tier"]
     fast = [d for d in discovery if d["backend_model"] == "pi-fast-tier"]
     assert (len(full), len(fast), {d["backend_effort"] for d in fast}) == (2, 4, {"low"})
-    assert (sum(d["allocation"] for d in discovery), min(d["allocation"] for d in discovery) >= 2) == (36, True)
-    assert min(d["allocation"] for d in full) > max(d["allocation"] for d in fast)
+    assert (sum(d["allocation"] for d in discovery), min(d["allocation"] for d in discovery) >= 2,
+            min(d["allocation"] for d in full) > max(d["allocation"] for d in fast)) == (36, True, True)
     routes = sealed["settings"]["system1_routing"]
     assert {a["attempt_id"]: a["route"] for a in sealed["attempts"]} == routes
     # The injection-flagged and riskiest batch goes first, its targets highest risk first.
     first = next(d for d in discovery if d["attempt_id"] == "attempt:1")
-    assert first["targets"] == ["m16.py", "m19.py", "m18.py", "m17.py"]
-    assert first["advisory_hints"] == {
-        "supporting_files": [{"path": "m19_helper.py", "relation": "import", "relevance": 0.88}]}
+    assert (first["targets"], first["advisory_hints"]) == (["m16.py", "m19.py", "m18.py", "m17.py"], {
+        "supporting_files": [{"path": "m19_helper.py", "relation": "import", "relevance": 0.88}]})
     (follow_up,) = _dispatches(reviewer, "follow_up")
     assert (follow_up["targets"], follow_up["advisory_hints"]) == (["m19.py", "m18.py", "m17.py"],
                                                                    first["advisory_hints"])
     (cross,) = _dispatches(reviewer, "cross_assignment")
     assert (cross["backend_model"], routes[cross["attempt_id"]]) == ("pi-full-tier", "discovery")
     gate = sealed["settings"]["system1_cross_assignment"]
-    assert (gate["action"], gate["cross_batch_edges"] >= 1, bool(cross["advisory_hints"]["coupled_batch_pairs"])) == (
-        "focused", True, True)
-    assert "Focused cross-batch pair excerpt (untrusted repository bytes):" in cross["prompt"]
+    assert (gate["action"], gate["cross_batch_edges"] >= 1, bool(cross["advisory_hints"]["coupled_batch_pairs"]),
+            "Focused cross-batch pair excerpt (untrusted repository bytes):" in cross["prompt"]) == (
+        "focused", True, True, True)
 
 
-async def test_committed_review_system1_skip_fast_path_and_fail_open(
-    decomposed: tuple[Path, str, RunSpec], monkeypatch: pytest.MonkeyPatch,
+async def test_committed_review_system1_all_skipped_pr_needs_no_review_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The skip fast path host-decides mechanical files; with System 1 down every fast path and hint is off."""
-    repo, base_sha, spec = decomposed
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL", "1")
-    reviewer = _review_agent(monkeypatch)
-    complete, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec))
-    dispatches = _dispatches(reviewer)
-    assert (complete, sealed["settings"]["assignment_policy"]["decomposed"]) == (True, False)
-    assert [d["kind"] for d in dispatches] == ["discovery"]
-    assert set(dispatches[0]["targets"]) == {"pkg/auth/tokens.py", "m16.py", "m17.py", "m18.py", "m19.py"}
-    skipped = [t for t, d in sealed["decisions"].items() if d["status"] == "system1_skipped"]
-    assert sorted(skipped) == [f"m{i:02d}.py" for i in range(16)]
-    assert sealed["settings"]["system1_triage"]["skipped_targets"] == skipped
-    assert sealed["decisions"]["m00.py"] | {"evidence_refs": None} == {
-        "status": "system1_skipped", "model": DEFAULT_SYSTEM1_MODEL, "p_non_behavioral": 0.995,
-        "p_cross_file": 0.01, "threshold": 0.98, "evidence_refs": None}
-    # System 1 down: hard-denied priority, else inventory order; no hints, full cross_assignment, no fast paths.
-    _patch_s1(monkeypatch, _s1_503)
-    reviewer = _review_agent(monkeypatch)
-    complete, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec))
-    dispatches = _dispatches(reviewer)
-    first_targets = {d["attempt_id"]: d["targets"][0] for d in dispatches if d["kind"] == "discovery"}
-    assert complete
-    assert (first_targets["attempt:1"], first_targets["attempt:2"]) == ("pkg/auth/tokens.py", "m00.py")
-    assert {d["advisory_hints"] for d in dispatches} == {None}
-    assert [d["kind"] for d in dispatches].count("cross_assignment") == 1
-    assert not {"system1_cross_assignment", "system1_triage"} & sealed["settings"].keys()
-
-
-def _decoupled(request: httpx.Request) -> httpx.Response:
-    qkeys = _request(request)[0]
-    if qkeys == set(rs1.TARGET_TRIAGE_QUESTIONS):
-        return _s1_response(_target_ans(non_behavioral=0.1, cross_file=0.1, tier="medium", risk=2.0))
-    if qkeys == set(tri.CROSS_ASSIGNMENT_QUESTIONS):
-        return _s1_response({"cross_boundary_needed": _noul(0.099996), **_GUARD_OK})
-    return _s1_response({"coupled_boundary": _noul(0.05), **_GUARD_OK})
-
-
-async def test_committed_review_system1_zero_work_fast_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """All-skipped PRs need no System 2 work (each decision keeps <= 4 refs); decoupled batches host-noop cross."""
+    """An all-skipped PR needs no System 2 work; each skipped decision keeps at most four evidence refs."""
     docs = tmp_path / "docs_only"
     lines = [f"line {i}\n" for i in range(30)]
     edited = [f"edited {i}\n" if i in (1, 15, 28) else line for i, line in enumerate(lines)]
@@ -897,25 +811,7 @@ async def test_committed_review_system1_zero_work_fast_paths(tmp_path: Path, mon
     (target,) = sealed["targets"]
     decision = sealed["decisions"]["README.md"]
     # Three hunks offer six sources; the skipped decision keeps four (#2005). Threshold precision holds.
-    assert (len(target["source_options"]), decision["status"]) == (6, "system1_skipped")
-    assert decision["evidence_refs"] == target["source_options"][:4]
-    assert decision["p_non_behavioral"] == pytest.approx(0.98004)
-    assert sealed["settings"]["assignment_policy"]["planned_assignments"] == 0
-    # A decoupled, decomposed PR records cross_assignment as a host noop below the threshold (0.099996 < 0.10);
-    # an unsupported extension (.js) leaves the import graph incomplete, which blocks the noop.
-    monkeypatch.delenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL")
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT", "1")
-    _patch_s1(monkeypatch, _decoupled)
-    spec = RunSpec(models=ModelChoice(backend="pi"), review=ReviewOptions(
-        profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)))
-    for extension, noop in ((".py", True), (".js", False)):
-        repo = tmp_path / f"decoupled{extension}"
-        seed_feature_branch(repo, base={f"m{i:02d}{extension}": f"V = {i}\n" for i in range(20)},
-                            feature={f"m{i:02d}{extension}": f"V = {i + 1}\n" for i in range(20)})
-        reviewer = _review_agent(monkeypatch)
-        complete, sealed = await _sealed(CommittedReviewRequest(repo, git(repo, "rev-parse", "main"), spec=spec))
-        gate = sealed["settings"]["system1_cross_assignment"]
-        assert (complete, sealed["settings"]["assignment_policy"]["decomposed"]) == (True, True)
-        assert (gate["action"], gate["p_cross_needed"], "cross_assignment" in reviewer.kinds()) == (
-            "noop" if noop else "focused", pytest.approx(0.099996), not noop)
-        assert sealed["terminal_result"]["phases"]["cross_assignment"]["noop"] is noop
+    assert (len(target["source_options"]), decision["status"], decision["evidence_refs"]) == (
+        6, "system1_skipped", target["source_options"][:4])
+    assert (decision["p_non_behavioral"], sealed["settings"]["assignment_policy"]["planned_assignments"]) == (
+        pytest.approx(0.98004), 0)

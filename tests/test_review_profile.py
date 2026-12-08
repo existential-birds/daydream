@@ -1,7 +1,4 @@
-"""Strict review-profile parsing and precedence: explicit path, environment, confined repository path, default.
-
-Invalid higher-precedence sources fail naming their source and field, never falling through.
-"""
+"""Strict review-profile parsing and precedence: explicit path, environment, confined repository path, default."""
 from typing import TYPE_CHECKING
 
 import pytest
@@ -34,9 +31,8 @@ def test_invalid_profiles_fail_closed_naming_field_and_source() -> None:
     for body, named in invalid:
         with pytest.raises(rp.ProfileError) as error:
             _profile(body, source="/tmp/reviewer-profile.toml")
-        assert error.value.source == "/tmp/reviewer-profile.toml"
-        assert named in str(error.value)
-        assert "/tmp/reviewer-profile.toml" in str(error.value)
+        assert (error.value.source, named in str(error.value), "/tmp/reviewer-profile.toml" in str(error.value)) == (
+            "/tmp/reviewer-profile.toml", True, True)
 
 
 def test_precedence_and_repo_confinement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
