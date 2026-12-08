@@ -69,7 +69,7 @@ class _UnbornFlow(FlowMode):
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_approved_head_mismatch_stops_before_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deep_target: Path, make_spec: Callable[..., RunSpec],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
 ) -> None:
     """An unborn flow checkout and a differing born head both refuse an approved head without touching the tree."""
     repo = tmp_path / "unborn"
@@ -81,7 +81,8 @@ async def test_approved_head_mismatch_stops_before_dispatch(
     assert GitRepo(repo).is_unborn_head()
     assert GitRepo(repo).staged_patch() == before
     monkeypatch.setattr("daydream.runner.run_review", lambda *_a, **_k: pytest.fail("dispatched on a head mismatch"))
-    assert await runner.run(make_spec(deep_target, FixLoopMode(), review=ReviewOptions(approved_head_sha="F00D"))) == 1
+    spec = make_spec(feature_branch_repo, FixLoopMode(), review=ReviewOptions(approved_head_sha="F00D"))
+    assert await runner.run(spec) == 1
 
 
 def test_run_write_capture_retains_valid_final_without_io_and_records_invalid(
@@ -117,15 +118,15 @@ def test_run_write_capture_retains_valid_final_without_io_and_records_invalid(
 
 
 def test_findings_artifact_uses_the_captured_pr_without_github(
-    deep_target: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    feature_branch_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A captured identity replaces target resolution; the prepared notice never exposes the private write path."""
-    head = _git(deep_target, "rev-parse", "HEAD")
+    head = _git(feature_branch_repo, "rev-parse", "HEAD")
     monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number",
                         lambda *_a, **_k: pytest.fail("no live PR lookup at export"))
-    destination = deep_target.parent / "private" / "runtime" / "secret" / "findings.json"
+    destination = feature_branch_repo.parent / "private" / "runtime" / "secret" / "findings.json"
     assert write_findings_for(
-        GitRepo(deep_target), destination, [], captured_pr=replace(_ARTIFACT_PR, head_sha=head, base_sha=head),
+        GitRepo(feature_branch_repo), destination, [], captured_pr=replace(_ARTIFACT_PR, head_sha=head, base_sha=head),
         handoff=Handoff(terminal_result(head_sha=head), "", run_info="Fixture run info"),
     ) == 0
     assert json.loads(destination.read_text())["head_sha"] == head
@@ -156,7 +157,7 @@ def _assert_partial_run_sealed(reviewed: Path, private: Path) -> None:
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
-    tmp_path: Path, deep_target: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
+    tmp_path: Path, feature_branch_repo: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
 ) -> None:
     """A review cancelled on the ordinary route seals what it admitted before the cancellation escapes.
 
@@ -165,14 +166,14 @@ async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
     works in a captured source, so the checkout's public tree stays visible and unchanged meanwhile,
     and a user's edit or deletion under runs/ during the run is carried as it is.
     """
-    reviewed, public = deep_target, deep_target / ".daydream"
+    reviewed, public = feature_branch_repo, feature_branch_repo / ".daydream"
     for relative, content in (("runs/earlier/evidence", b"earlier"), ("runs/deleted/evidence", b"deleted"),
                               ("custom/keep.txt", b"kept")):
         (public / relative).parent.mkdir(parents=True, exist_ok=True)
         (public / relative).write_bytes(content)
     seeded = public_tree(reviewed)
     reviewer = StubBackend(reviewed)
-    reviewer.review_claims = [{"title": "Admitted before cancellation", "file": "foo.py", "line": 1}]
+    reviewer.review_claims = [{"title": "Admitted before cancellation", "file": "main.py", "line": 1}]
     cancel = AsyncMock()
     monkeypatch.setattr(reviewer, "cancel", cancel)
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *_args, **_kwargs: reviewer)
@@ -267,7 +268,7 @@ async def test_fix_cycle_failing_tests_bounded_fix_then_handoff(
 
     commit = AsyncMock()
     monkeypatch.setattr("daydream.fix.loop.verify_recommendations", AsyncMock(return_value=[]))
-    monkeypatch.setattr("daydream.fix.run.verify_fixes", resolved)
+    monkeypatch.setattr("daydream.fix.verify.verify_fixes", resolved)
     monkeypatch.setattr("daydream.fix.loop.fix_round", AsyncMock(return_value={}))
     monkeypatch.setattr("daydream.fix.finalize.commit_push", commit)
     monkeypatch.setattr("builtins.input", lambda *_a: pytest.fail("input() must not be called under --yes"))
