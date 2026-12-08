@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.harness.workflows import job_steps, load_workflow, workflow_triggers
+from tests.harness.github import job_steps, load_workflow, workflow_triggers
 
 _ROOT = Path(__file__).resolve().parents[1]
 

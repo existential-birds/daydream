@@ -24,7 +24,7 @@ from daydream.review_publish.models import finding_marker
 from daydream.run_spec import RunSpec
 from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import bare_remote, git
-from tests.harness.rsa import generate_rsa_pem
+from tests.harness.github import generate_rsa_pem
 from tests.harness.stub_backend import StubBackend
 from tests.harness.trajectory import read_trajectory
 

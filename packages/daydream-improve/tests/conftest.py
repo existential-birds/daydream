@@ -15,11 +15,7 @@ from daydream_improve.state import ImproveState
 from daydream.backends import AgentEvent, AgentRequest, InputTransport, ResultEvent
 from daydream.workspace import AuditWorkspace, WorkContext
 from tests.conftest import (  # noqa: F401 - the root suite's autouse isolation applies here too
-    _hermetic_skill_availability,
-    _isolate_github_app_env,
-    _isolate_github_cli,
-    _isolate_trace_environment,
-    _reset_trajectory_recorder,
+    _hermetic_environment,
     dataset_store,
     fake_gh,
     make_spec,

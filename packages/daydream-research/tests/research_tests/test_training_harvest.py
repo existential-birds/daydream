@@ -22,9 +22,8 @@ from daydream.review_publish.models import DAYDREAM_FOOTER, finding_marker
 from research_tests.harness.adjudication import snapshot_id
 from research_tests.harness.cli import cli_main
 from research_tests.harness.record_projection import projection_run
-from tests.conftest import _make_repo_with_main
 from tests.harness.fake_clock import sequential_iso_clock
-from tests.harness.git_helpers import commit, git
+from tests.harness.git_helpers import commit, git, repo_with_main
 from tests.harness.trajectory import diff_adding
 
 type GitHubResponder = Callable[..., Any]
@@ -421,7 +420,7 @@ def test_cli_orphan_relink_is_enrichment_without_rewriting_capture(
 def test_cli_local_commit_signal_labels_without_pr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, landed: bool
 ) -> None:
-    repo = _make_repo_with_main(tmp_path)
+    repo = repo_with_main(tmp_path)
     (repo / "app.py").write_text("existing\n")
     git(repo, "add", "app.py")
     head = commit(repo, "app baseline")
@@ -451,7 +450,7 @@ def test_cli_local_commit_signal_labels_without_pr(
 def test_cli_clone_uses_allowed_credential_free_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote: str, clone_root: str | None, expected: Path | None,
 ) -> None:
-    repo = _make_repo_with_main(tmp_path)
+    repo = repo_with_main(tmp_path)
     store = store_run(tmp_path / "records", remote_url=remote)
     destinations = []
 

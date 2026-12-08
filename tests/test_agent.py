@@ -22,8 +22,8 @@ from daydream.prompt_budget import (
     prepare_sanctioned_inputs,
 )
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from tests.conftest import capture_agent_console
 from tests.harness.backend import ScriptedBackend
+from tests.harness.specs import capture_agent_console
 
 if TYPE_CHECKING:
     from pathlib import Path

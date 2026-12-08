@@ -28,9 +28,8 @@ from daydream.artifacts.session import ArtifactSession, assert_model_cwd_clean, 
 from daydream.artifacts.workspace_owner import CodeWorkspace, park_public_roots, resolve_private_workspace_owner
 from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
 from daydream.evidence.models import run_document_path, sibling_document_path
-from tests.harness.git_helpers import commit, git
+from tests.harness.git_helpers import commit, git, public_tree, tree_entries
 from tests.harness.trajectory import evidence_document, read_trajectory, written_reference
-from tests.harness.tree_manifest import public_tree, tree_entries
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager

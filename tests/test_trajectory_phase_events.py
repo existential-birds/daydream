@@ -14,8 +14,8 @@ from daydream.remote_ci.wait import Limits
 from daydream.review_output import phase_wall_seconds
 from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo, RunSpec
 from daydream.runner import run
-from tests.harness.execution import host_test_command
 from tests.harness.git_helpers import bare_remote, git
+from tests.harness.specs import host_test_command
 from tests.harness.stub_backend import install_stub_backend
 from tests.harness.trajectory import (
     make_recorder,
