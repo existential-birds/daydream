@@ -27,20 +27,22 @@ from daydream.committed_review_model import (
     TargetSubmission,
     VerdictSubmission,
 )
-from daydream.host_tools import _MAX_REJECTION_BYTES, HostToolRejected
+from daydream.host_tool_state import MAX_REJECTION_BYTES, HostToolRejected
 from daydream.redaction import redact_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from daydream.committed_review_model import AttemptKind, ReviewTarget
-    from daydream.committed_review_telemetry import EvidenceContext
     from daydream.host_tools import HostToolBinding
     from daydream.review_source_refs import SourceResolver
     from daydream.review_stage_inputs import StageInputs
 
 
 _VERDICT: TypeAdapter[ChallengeVerdict] = TypeAdapter(ChallengeVerdict)
+# The ``(trajectory_id, invocation_id)`` of the evidence document an admission came from.
+type EvidenceContext = tuple[str | None, str | None]
+NO_CONTEXT: EvidenceContext = (None, None)
 
 
 @dataclass
@@ -55,7 +57,11 @@ class Attempt:
     judged: set[str] = field(default_factory=set)
     admitted_claims: list[str] = field(default_factory=list)
     progress: int = 0
-    origin: Callable[[], EvidenceContext] | None = None
+    origin: Callable[[], EvidenceContext] = lambda: NO_CONTEXT
+
+    def bound(self) -> HostToolBinding:
+        assert self.binding is not None
+        return self.binding
 
 
 class ReviewTables:
@@ -95,7 +101,7 @@ class Batch:
 
         if self.refused:
             message = text(3)
-            raise HostToolRejected(message if len(message.encode()) <= _MAX_REJECTION_BYTES else text(0))
+            raise HostToolRejected(message if len(message.encode()) <= MAX_REJECTION_BYTES else text(0))
 
 
 @dataclass

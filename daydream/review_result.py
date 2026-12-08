@@ -128,7 +128,6 @@ class ImmutableInput(TypedDict):
 
 
 _IMMUTABLE = TypeAdapter(ImmutableInput)
-_IDENTITY = ("head_sha", "requested_base_sha", "comparison_base_sha")
 
 
 def validate_immutable_input(value: object) -> ImmutableInput:
@@ -144,7 +143,9 @@ def validate_immutable_input(value: object) -> ImmutableInput:
     # Strict strings already refuse text that is not well-formed Unicode; only context has a byte bound.
     if len(original["context"].encode()) > HISTORICAL_CONTEXT_MAX_BYTES:
         raise ValueError("immutable historical context exceeds its UTF-8 bound")
-    if local["kind"] == "exact" and any(original[key] != local[key] for key in _IDENTITY):
+    if local["kind"] == "exact" and (original["head_sha"], original["requested_base_sha"],
+                                     original["comparison_base_sha"]) != (
+            local["head_sha"], local["requested_base_sha"], local["comparison_base_sha"]):
         raise ValueError("exact immutable objects differ from captured original identity")
     if local["kind"] == "synthetic" and (
             local["requested_base_sha"] != local["comparison_base_sha"] or local["bundle_sha256"] is None):

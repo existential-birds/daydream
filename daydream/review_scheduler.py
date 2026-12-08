@@ -27,7 +27,6 @@ from daydream.committed_review_prompts import (
     incremental_admission_active,
     instruction_json,
 )
-from daydream.committed_review_telemetry import emit_schedule_event, evidence_context
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
 from daydream.evidence.lifecycle import maybe_fork, phase_scope
 from daydream.evidence.models import DaydreamPhase
@@ -50,7 +49,7 @@ if TYPE_CHECKING:
     from daydream.committed_review_prompts import OperatorInstructions
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_admission import Attempt
-    from daydream.review_result import AnalyzedSubject, ImmutableReviewInput
+    from daydream.review_result import AnalyzedSubject, ImmutableReviewInput, JsonObject
     from daydream.review_system1_hooks import System1Hooks
 
 FANOUT_CEILING = 10
@@ -58,6 +57,15 @@ MIN_WORK_CALLS = 2
 FINALIZATION_S = 120
 type Reserves = Mapping[str, float]
 type Block = tuple[str, JsonValue, str]
+
+
+def emit_schedule_event(recorder: EvidenceRecorder | None, kind: str, name: str, metadata: JsonObject) -> None:
+    """Emit one planner/scheduler event (``review_plan``, ``work_round``, ``work_dispatch``) on the root document."""
+    while recorder is not None and recorder.parent is not None:
+        recorder = recorder.parent
+    if recorder is not None:
+        recorder.emit_phase_event(DaydreamPhase.CHALLENGE if kind == "challenge" else DaydreamPhase.REVIEW, name,
+                                  metadata=metadata)
 
 
 def split(total: int, count: int) -> list[int]:
@@ -339,7 +347,9 @@ class Schedule:
     def _announce(self, attempt: Attempt, route: str, budget: BudgetLedger, *, incremental: bool) -> None:
         """Link the attempt's admissions and its dispatch event to the evidence document it runs in."""
         recorder = get_current_recorder()
-        attempt.origin = evidence_context(recorder)
+        if recorder is not None:
+            # Host callbacks run outside the attempt's task context, so they read this captured recorder.
+            attempt.origin = lambda: (recorder.trajectory_id, recorder.active_invocation_id)
         emit_schedule_event(recorder, attempt.kind, "work_dispatch", {
             "attempt_id": attempt.attempt_id, "kind": attempt.kind, "route": route,
             "trajectory_id": None if recorder is None else recorder.trajectory_id, "allocation": budget.limit,

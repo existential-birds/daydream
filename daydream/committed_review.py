@@ -31,7 +31,6 @@ from daydream.committed_review_prompts import (
     fit_author_context,
     validate_operator_instructions,
 )
-from daydream.committed_review_telemetry import resolve_telemetry
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamRunFlow, partial_document_path
 from daydream.git.models import GitError
 from daydream.git.snapshot import IsolatedRepo, capture_source, prepare_immutable_source
@@ -203,7 +202,9 @@ class _Run:
             _refuse_external_routes(spec)
             return repo, spec, profile
         assert self.hosted_input is not None
-        telemetry = EvidenceOptions(telemetry=resolve_telemetry(hosted.telemetry, spec.evidence.telemetry))
+        if None not in (hosted.telemetry, spec.evidence.telemetry) and hosted.telemetry != spec.evidence.telemetry:
+            raise ValueError("conflicting telemetry identities on hosted_policy and spec.evidence")
+        telemetry = EvidenceOptions(telemetry=hosted.telemetry or spec.evidence.telemetry)
         spec = RunSpec(models=ModelChoice(backend=hosted.backend, model=hosted.model,
                                           reasoning_effort=hosted_thinking(self.hosted_input)), evidence=telemetry)
         return RepoConfig(), spec, ResolvedProfile(deepcopy(hosted.profile.profile), "operator")

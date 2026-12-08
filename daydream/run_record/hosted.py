@@ -17,8 +17,8 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from daydream.committed_review_model import SealedReview
-    from daydream.committed_review_telemetry import ClaimProvenance
     from daydream.evidence.documents import RunWriteSnapshot
+    from daydream.review_engine import ClaimProvenance
     from daydream.review_result import ImmutableReviewInput
     from daydream.run_record.capture import ManifestRunIdentity
     from daydream.run_record.model import JsonObject, Outcome
@@ -114,8 +114,8 @@ def _task(run: HostedRun) -> tuple[JsonObject, JsonValue]:
 
 def hosted_run_record_envelope(run: HostedRun) -> JsonObject:
     """Line 1 of a hosted committed-review record."""
-    from daydream.committed_review_telemetry import hosted_findings_value  # noqa: PLC0415
     from daydream.findings import classify_committed_findings  # noqa: PLC0415
+    from daydream.review_engine import hosted_findings_value  # noqa: PLC0415
 
     session, sealed, selected = run.session, run.sealed, run.selected
     task, immutable = _task(run)
