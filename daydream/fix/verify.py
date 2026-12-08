@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Literal, get_args
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from daydream import agent, config
+from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.fix.models import CheckResult, FixVerdict, ResolvedCommand
 from daydream.fix.testing import recipe_prompt, run_command
@@ -30,6 +31,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.backends import Backend
+    from daydream.fix.confine import RetainedTree
+    from daydream.fix.loop import FixRun
     from daydream.fix.models import FixItem, TestRecipe
 
 type CheckKind = Literal["lint", "typecheck", "test", "build", "check"]
@@ -221,3 +224,20 @@ async def _substantiate(repo: Path, claim: Claim, recipe: TestRecipe,
     retargeted = claim.verdict in ("wrong_target", "regressed")
     return FixVerdict(verdict=claim.verdict, issue_id=claim.issue_id, reason=claim.reason, checks=checks,
                       path=(claim.path or "").strip() or None if retargeted else None)
+
+
+async def verify_tree(run: FixRun, tree: RetainedTree, pass_number: int) -> dict[str, FixVerdict]:
+    """Verify every finding against the retained tree, record the verdicts, and return the previous ones."""
+    assert run.recipe is not None
+    async with phase_scope(DaydreamPhase.VERIFY):
+        verdicts = await verify_fixes(run.session.backend_for("verify"), run.session.work.repo, run.findings,
+                                      patch=tree.patch.decode("utf-8", errors="replace"), pass_number=pass_number,
+                                      recipe=run.recipe)
+    previous, policy = run.outcomes, run.cycle.footprint.policy_revision
+    run.outcomes = {item.item_uid: verdict if verdict.actionable else verdict.model_copy(
+        update={"path": run.cycle.targets.get(item.item_uid)}) for item, verdict in zip(run.findings, verdicts,
+                                                                                         strict=True)}
+    run.cycle.verified_tree = (tree.tree_key, policy)
+    run.record_outcomes(tree.tree_key)
+    run.audit(tree.tree_key)
+    return previous

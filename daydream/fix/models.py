@@ -1,7 +1,7 @@
-"""Typed fix-loop records: findings, test commands and runs, fix verdicts, repair turns and push receipts.
+"""Typed fix-loop records; unions are discriminated by ``kind``.
 
-Unions are discriminated by ``kind`` so callers ``match`` exhaustively. ``ExecutionKey`` is the one
-identity evidence reuse compares: a passing run is reused only when its key equals the target's.
+``ExecutionKey`` is the one identity evidence reuse compares: a passing run is reused only
+when its key equals the target's.
 """
 
 from __future__ import annotations

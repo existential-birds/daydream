@@ -371,7 +371,7 @@ async def test_fix_cycle_failing_tests_bounded_fix_then_handoff(
         commit_calls.append(True)
 
     monkeypatch.setattr("daydream.fix.loop.verify_recommendations", _no_recommendations)
-    monkeypatch.setattr("daydream.fix.run.verify_fixes", _resolved)
+    monkeypatch.setattr("daydream.fix.verify.verify_fixes", _resolved)
     monkeypatch.setattr("daydream.fix.loop.fix_round", _no_fix)
     monkeypatch.setattr("daydream.fix.finalize.commit_push", _spy_commit)
 

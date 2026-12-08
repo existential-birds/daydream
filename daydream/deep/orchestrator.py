@@ -29,8 +29,7 @@ from daydream.deep.review_terminal import (
 )
 from daydream.diff_parser import changed_files
 from daydream.evidence.models import DaydreamRunFlow
-from daydream.fix.loop import run_fix_loop
-from daydream.fix.run import FixRun
+from daydream.fix.loop import FixRun, run_fix_loop
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, GitTimeoutError
 from daydream.git.repo import GitRepo

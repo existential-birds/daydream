@@ -182,7 +182,7 @@ async def test_a_regressed_verdict_reruns_bounded_rounds_then_blocks_tests_and_c
         return [FixVerdict(verdict="regressed", issue_id=item.id, reason="new instance", path=None)
                 for item in items]
 
-    monkeypatch.setattr("daydream.fix.run.verify_fixes", regressed)
+    monkeypatch.setattr("daydream.fix.verify.verify_fixes", regressed)
     stub = _install_stub_backend(monkeypatch, tiny_diff_target)
     suite = tiny_diff_target.parent / "suite"
 
@@ -296,7 +296,7 @@ async def test_a_budget_cut_repair_turn_gets_one_validated_rerun_and_may_widen_s
 
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.parametrize("broken", ["daydream.fix.loop.fix_round", "daydream.fix.loop.confine",
-                                    "daydream.fix.run.verify_fixes"])
+                                    "daydream.fix.verify.verify_fixes"])
 async def test_a_failing_fix_step_stops_before_the_suite_and_the_commit(
     tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute, broken: str,
 ) -> None:

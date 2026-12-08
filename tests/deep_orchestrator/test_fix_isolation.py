@@ -54,17 +54,12 @@ def test_round_restores_parent_types_modes_ignored_owner_files_and_exact_index_t
     git(target, "add", "README.md")
     (target / "README.md").write_bytes(originals["README.md"])
     index_before = worktree_state.snapshot_raw_index(target)
-    isolation = _round(target, {"api.py", "App.tsx", "README.md"})
-    try:
+    with _round(target, {"api.py", "App.tsx", "README.md"}) as isolation:
         sibling, baseline = isolation.create_group(frozenset({"App.tsx"}))
         (sibling.repo / "App.tsx").write_text("// retained assigned fix\n")
         (sibling.repo / "api.py").write_text("unassigned sibling write\n")
         isolation.retain_group(sibling.repo, frozenset({"App.tsx"}), baseline)
         _write_through_every_path_type(target, tmp_path, outside)
-        isolation.restore_parent()
-        isolation.publish()
-    finally:
-        isolation.close()
     assert worktree_state.snapshot_raw_index(target) == index_before
     assert {name: (target / name).read_bytes() for name in originals} == originals
     assert stat.S_IMODE((target / "api.py").stat().st_mode) == 0o644
@@ -86,9 +81,6 @@ def test_round_accepts_owner_deletion_of_a_tracked_directory(multi_stack_target:
     git(target, "commit", "-m", "test: deleted directory baseline")
     (target / "pkg/removed.py").unlink()
     (target / "pkg").rmdir()
-    isolation = _round(target, {"App.tsx"})
-    try:
-        isolation.restore_parent()
-    finally:
-        isolation.close()
+    with _round(target, {"App.tsx"}):
+        pass
     assert not (target / "pkg").exists()

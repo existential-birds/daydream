@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import anyio
 
 import daydream
-from daydream import agent, ui
+from daydream import agent, remote_ci, ui
 from daydream.clock import now_iso
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
@@ -34,26 +34,26 @@ from daydream.fix.models import (
     TestBlocked,
     TestPassed,
 )
-from daydream.fix.run import step, verify_tree
 from daydream.fix.testing import head_sha, run_command, run_suite
+from daydream.fix.verify import verify_tree
 from daydream.git import worktree_state as ws
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, MissingPath, RegularPath, RepoId, RepoProvenance
 from daydream.git.repo import GitRepo
 from daydream.redaction import redact_structured_text
-from daydream.remote_ci import RemoteCIOutcome, RemoteCITarget, wait as remote_wait
+from daydream.remote_ci import RemoteCIOutcome, RemoteCITarget
 from daydream.review_publish.placement import find_pr_by_number
 from daydream.run_context import resolve_run_context
 
 if TYPE_CHECKING:
     from daydream.fix.confine import FixCycle, RetainedTree
     from daydream.fix.heal import HealResult
+    from daydream.fix.loop import FixRun
     from daydream.fix.models import FixItem, TestRecipe, TestRun
-    from daydream.fix.run import FixRun
     from daydream.git.models import GitPathState
 
 
-async def _test(run: FixRun) -> int | None:
+async def run_tests(run: FixRun) -> int | None:
     """The canonical suite with bounded repair; only a pass or an unrepaired ignore goes on to stabilize."""
     assert run.recipe is not None
     async with phase_scope(DaydreamPhase.TEST):
@@ -81,7 +81,7 @@ def _worsened(previous: dict[str, FixVerdict], current: dict[str, FixVerdict]) -
 
 
 def _unstable(run: FixRun, reason: str, pass_number: int | None) -> int:
-    run.record.stabilization = reason
+    run.stabilization = reason
     try:
         run.record_outcomes(run.cycle.tree_key())
     except (OSError, GitError) as exc:
@@ -126,30 +126,30 @@ async def _pass(run: FixRun, pass_number: int) -> tuple[RetainedTree, bool] | st
         previous = await verify_tree(run, tree, pass_number)
     except Exception as exc:  # noqa: BLE001 - reported as the stabilization failure
         return f"final verifier failed: {exc}"
-    return "final verifier remains actionable" if _worsened(previous, run.record.outcomes) else (tree, mutated)
+    return "final verifier remains actionable" if _worsened(previous, run.outcomes) else (tree, mutated)
 
 
-async def _stabilize(run: FixRun, heal: HealResult, pass_number: int = 1) -> int | None:
+async def _stabilize(run: FixRun, heal: HealResult) -> int | None:
     """A first pass that changed the tree or needs a rerun earns exactly one more; the last pass must settle."""
-    result = await _pass(run, pass_number)
-    if isinstance(result, str):
-        return _unstable(run, result, pass_number)
-    tree, mutated = result
-    settled = not mutated and _matches(heal.runs[-1], run, tree)
-    if pass_number == 1 and not settled:
-        if not _matches(heal.runs[-1], run, tree) and (failure := await _retest(run, heal)) is not None:
+    unsettled = "post-test tree did not stabilize"
+    for pass_number in (1, 2):
+        result = await _pass(run, pass_number)
+        if isinstance(result, str):
+            return _unstable(run, result, pass_number)
+        tree, mutated = result
+        if (matched := _matches(heal.runs[-1], run, tree)) and not mutated:
+            green = isinstance(heal.runs[-1], TestPassed) or heal.outcome == "ignored"
+            return _capture(run, tree, heal.runs[-1]) if green else _unstable(run, unsettled, pass_number)
+        if pass_number == 1 and not matched and (failure := await _retest(run, heal)) is not None:
             return _unstable(run, failure, pass_number)
-        return await _stabilize(run, heal, 2)
-    if not settled or not (isinstance(heal.runs[-1], TestPassed) or heal.outcome == "ignored"):
-        return _unstable(run, "post-test tree did not stabilize", pass_number)
-    return _capture(run, tree, heal.runs[-1])
+    return _unstable(run, unsettled, 2)
 
 
 def _capture(run: FixRun, tree: RetainedTree, evidence: TestRun) -> int | None:
     """The finalized tree and the evidence that validated it become one commit authorization."""
     try:
         (run.dd.parent / "recommended.patch").write_bytes(tree.patch)
-        run.record.recommended_capture = {"capture_point": "post_test", "tree_key": tree.tree_key,
+        run.recommended_capture = {"capture_point": "post_test", "tree_key": tree.tree_key,
                                           "evidence_key": run.cycle.evidence_key(tree.tree_key)}
         run.record_outcomes(tree.tree_key)
     except OSError as exc:
@@ -322,13 +322,13 @@ def _push_verdict(run: FixRun, receipt: PushReceipt, started_at: str, diagnostic
         "diagnostic": None if diagnostic is None else redact_structured_text(diagnostic)[:2_000]})
 
 
-async def _commit(run: FixRun) -> int | None:
+async def commit(run: FixRun) -> int | None:
     """Stage the finalized retained paths once, then commit and push them through ordinary hooks."""
     cycle, tree, started = run.cycle, run.cycle.retained, now_iso()
     assert tree is not None, "stabilization finalizes the retained tree"
     assert run.recipe is not None
     resolved = [item for item in run.findings
-                if (verdict := run.record.outcomes.get(item.item_uid)) is not None and not verdict.actionable]
+                if (verdict := run.outcomes.get(item.item_uid)) is not None and not verdict.actionable]
     try:
         for path in sorted(tree.paths):
             cycle.footprint.record(FixFootprintEvent(action="stage", path=path, origin="staging", phase="commit",
@@ -385,7 +385,7 @@ def report_ci(outcome: RemoteCIOutcome) -> None:
                          else "Remote CI was observably not configured.")
 
 
-async def _remote_ci(run: FixRun) -> int | None:
+async def check_remote_ci(run: FixRun) -> int | None:
     """Wait for the exact pushed SHA's CI, recording every complete poll; anything but green fails."""
     assert run.receipt is not None
     started, polls = now_iso(), [0]
@@ -403,7 +403,7 @@ async def _remote_ci(run: FixRun) -> int | None:
                 target = _target(run, run.receipt)
                 ui.print_info(agent.console, f"Verifying remote CI for {target.base_repository} PR "
                                              f"#{target.pr_number} at {target.pushed_sha}")
-                outcome = await remote_wait.wait(target, auth=run.session.github.auth, publish=publish)
+                outcome = await remote_ci.wait(target, auth=run.session.github.auth, publish=publish)
             except (GitError, ValueError) as exc:
                 outcome = RemoteCIOutcome(status="unavailable", reason="remote CI target identity is unavailable",
                                           diagnostic=str(exc))
@@ -420,13 +420,3 @@ async def _remote_ci(run: FixRun) -> int | None:
         raise interrupted
     report_ci(outcome)
     return None if outcome.status in ("passed", "no_ci") else 1
-
-
-async def finish(run: FixRun) -> int:
-    """Test, then commit (on the fix backend), then remote CI after a push."""
-    code = await step(run, "test", _test)
-    if code is None:
-        code = await step(run, "commit", _commit, phase="fix")
-    if code is None and run.receipt is not None:
-        code = await step(run, "remote-ci", _remote_ci)
-    return code or 0

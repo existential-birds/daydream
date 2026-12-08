@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import stat
 import tempfile
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -31,9 +30,7 @@ from daydream.git.repo import GitRepo
 from daydream.review_budget import BudgetLedger, ReasonCode
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable
-
-    from rich.text import Text
+    from collections.abc import Iterable
 
     from daydream.backends import Backend
     from daydream.fix.confine import AuthorizedFixFootprint
@@ -222,39 +219,22 @@ class FixIsolationRound:
         finally:
             ws.restore_raw_index(repo, self._raw_index)
 
-    def publish(self) -> None:
-        """Import only retained assigned states, after every writer has joined."""
-        for source, paths in self._published:
-            ws.copy_worktree_paths(source, self.work.repo, paths)
+    def __enter__(self) -> FixIsolationRound:
+        return self
 
-    def close(self) -> None:
-        self._temporary.cleanup()
-
-
-@asynccontextmanager
-async def isolated_round(work: WorkContext, footprint: AuthorizedFixFootprint) -> AsyncIterator[FixIsolationRound]:
-    """Join isolated writers, restore direct parent writes, then import fixes; restoration also follows failure."""
-    isolation = FixIsolationRound(work, footprint)
-    try:
+    def __exit__(self, kind: object, error: BaseException | None, traceback: object) -> None:
+        """Restore direct parent writes, then import retained assigned states; this also follows a failure."""
         try:
-            yield isolation
-        except BaseException as fanout_error:
-            try:
-                isolation.restore_parent()
-                isolation.publish()
-            except BaseException as restore_error:  # noqa: BLE001 - both failures are re-raised together
-                raise BaseExceptionGroup("fix fan-out failed and parent restoration also failed",
-                                         [fanout_error, restore_error]) from None
-            raise
-        isolation.restore_parent()
-        isolation.publish()
-    finally:
-        isolation.close()
-
-
-def _print(text: Text) -> None:
-    """Plain line output: concurrent groups must not each drive a Rich Live renderer."""
-    agent.console.print(text)
+            self.restore_parent()
+            for source, paths in self._published:
+                ws.copy_worktree_paths(source, self.work.repo, paths)
+        except BaseException as restore_error:
+            if error is None:
+                raise
+            raise BaseExceptionGroup("fix fan-out failed and parent restoration also failed",
+                                     [error, restore_error]) from None
+        finally:
+            self._temporary.cleanup()
 
 
 @dataclass(frozen=True)
@@ -293,7 +273,7 @@ class FanOut:
         prompt = fix_prompt(group.work.repo, items, (group.edit, self.footprint.run_allowed_paths), self.recipe)
         outcome = await agent.run_agent(
             self.backend, group.work.repo, prompt + concise(self.backend), phase=DaydreamPhase.FIX,
-            progress_callback=_print,
+            progress_callback=agent.console.print,  # plain lines: concurrent groups must not each drive Rich Live
             budget=BudgetLedger("fix", wall_s=config.DEFAULT_WALL_BUDGET_S * len(items), deadline=budget.deadline))
         stop = agent.stop_of(outcome)
         return None if stop is None else stop.code
@@ -357,21 +337,21 @@ async def fix_round(work: WorkContext, items: list[FixItem], fan: FanOut) -> dic
     recorder = get_current_recorder()
     limiter = anyio.CapacityLimiter(effective_fanout_concurrency(10, fan.backend))
     slug = {key: "fix-" + key.replace("/", "-").replace("\\", "-") for key in groups}
-    async with (dispatch_scope(recorder, phase=DaydreamPhase.FIX, descriptors=tuple(slug.values())) as dispatch,
-                isolated_round(work, fan.footprint) as isolation):
-        # Every checkout exists before any backend starts, so cloning never eats a sibling's wall budget.
-        prepared = [_Group(key, members, edit, *isolation.create_group(edit), isolation)
-                    for key, members in groups.items() for edit in [fan.footprint.group_paths(members)]]
 
-        async def run(group: _Group) -> None:
-            async with limiter, maybe_fork(recorder, slug[group.key], dispatch=dispatch):
-                await fan.run_group(group)
-                if group.key in fan.succeeded:
-                    isolation.retain_group(group.work.repo, group.edit, group.snapshot)
+    async def run(group: _Group, isolation: FixIsolationRound) -> None:
+        async with limiter, maybe_fork(recorder, slug[group.key], dispatch=dispatch):
+            await fan.run_group(group)
+            if group.key in fan.succeeded:
+                isolation.retain_group(group.work.repo, group.edit, group.snapshot)
 
-        async with anyio.create_task_group() as tasks:
-            for group in prepared:
-                tasks.start_soon(run, group)
-        if dispatch is not None and fan.failures:
-            dispatch.finish(*partial_or_failed_terminal(fan.succeeded))
+    async with dispatch_scope(recorder, phase=DaydreamPhase.FIX, descriptors=tuple(slug.values())) as dispatch:
+        with FixIsolationRound(work, fan.footprint) as isolation:
+            # Every checkout exists before any backend starts, so cloning never eats a sibling's wall budget.
+            prepared = [_Group(key, members, edit, *isolation.create_group(edit), isolation)
+                        for key, members in groups.items() for edit in [fan.footprint.group_paths(members)]]
+            async with anyio.create_task_group() as tasks:
+                for group in prepared:
+                    tasks.start_soon(run, group, isolation)
+            if dispatch is not None and fan.failures:
+                dispatch.finish(*partial_or_failed_terminal(fan.succeeded))
     return fan.failures

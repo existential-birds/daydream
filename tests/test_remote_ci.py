@@ -11,6 +11,7 @@ import pytest
 from daydream.fix.finalize import report_ci
 from daydream.remote_ci import (
     CIObservation,
+    Limits,
     ObservationState,
     Policy,
     Poll,
@@ -19,10 +20,11 @@ from daydream.remote_ci import (
     RemoteCITarget,
     RequiredContext,
     Timing,
+    branch_policy,
     evaluate,
     observations,
+    wait,
 )
-from daydream.remote_ci.wait import Limits, branch_policy, wait
 
 if TYPE_CHECKING:
     from tests.harness.fake_gh import FakeGh

@@ -1,4 +1,4 @@
-"""Exact pushed-SHA remote CI: typed GitHub REST rows, observations, and pure verdict evaluation.
+"""Exact pushed-SHA remote CI: typed GitHub REST rows, pure verdict evaluation, and the policy-once waiter.
 
 Required contexts union active rulesets and classic protection; app-pinned contexts match only that
 app's check runs. Without required contexts every reported observation must finish; with nothing
@@ -7,14 +7,23 @@ reported and no active workflow after discovery, the repository observably has n
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
+from urllib.parse import quote
 
+import anyio
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from daydream.git.github import GitHubClient
+from daydream.git.models import DeadlineExpired, GitError, GitHubHTTPError, GitHubPageLimits, GitHubRequestBudget
 from daydream.redaction import redact_structured_text, redact_url
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
+
+    from pydantic import JsonValue
+
+    from daydream.git.models import GitHubAuth
 
 type ObservationState = Literal["pass", "pending", "fail"]
 type CIStatus = Literal["pending", "passed", "no_ci", "failed", "missing", "timed_out", "unavailable", "superseded",
@@ -82,6 +91,30 @@ class StatusRow(Row):
     description: str | None = None
 
 
+class _Check(Row):
+    context: str
+    integration_id: int | None = None
+    app_id: int | None = None
+
+
+class _Rule(Row):
+    type: str
+    parameters: dict[str, object] | None = None
+
+
+class _RuleParameters(Row):
+    required_status_checks: tuple[_Check, ...] = ()
+
+
+class _Classic(Row):
+    contexts: tuple[str, ...] = ()
+    checks: tuple[_Check, ...] = ()
+
+
+class _Workflow(Row):
+    state: str
+
+
 class Frozen(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -139,14 +172,17 @@ def diagnostic(*parts: str | None) -> str | None:
     return redact_structured_text(text)[:_DIAGNOSTIC_CHARS] if text else None
 
 
+def _url(url: str | None) -> str | None:
+    return None if url is None else redact_url(url, limit=_DIAGNOSTIC_CHARS)
+
+
 def _check_observation(run: CheckRunRow) -> CIObservation:
     """A completed run's conclusion or a live run's status; any other combination fails closed."""
     if (run.status == "completed") != (run.conclusion is not None):
         raise ValueError("a check run's conclusion must exist exactly when it is completed")
     raw = run.conclusion or run.status
     return CIObservation(source="check_run", context=run.name, app_id=run.app.id, raw_state=raw, state=_STATES[raw],
-                         url=None if run.details_url is None else redact_url(run.details_url, limit=_DIAGNOSTIC_CHARS),
-                         diagnostic=diagnostic(run.output.title, run.output.summary))
+                         url=_url(run.details_url), diagnostic=diagnostic(run.output.title, run.output.summary))
 
 
 def observations(checks: Sequence[Mapping[str, object]], statuses: Sequence[Mapping[str, object]], *,
@@ -161,9 +197,8 @@ def observations(checks: Sequence[Mapping[str, object]], statuses: Sequence[Mapp
             newest.setdefault(status.context.casefold(), status)
         found = [*map(_check_observation, {(run.name, run.app.id): run for run in runs}.values()),
                  *(CIObservation(source="status", context=row.context, state=_STATES[row.state], raw_state=row.state,
-                                 url=None if row.target_url is None else redact_url(row.target_url,
-                                                                                    limit=_DIAGNOSTIC_CHARS),
-                                 diagnostic=diagnostic(row.description)) for row in newest.values())]
+                                 url=_url(row.target_url), diagnostic=diagnostic(row.description))
+                   for row in newest.values())]
     except (ValidationError, KeyError) as exc:
         raise ValueError("GitHub CI evidence failed strict validation") from exc
     return tuple(sorted(found, key=lambda o: (o.source, o.context.casefold(), o.app_id or 0)))
@@ -224,6 +259,21 @@ class Timing(Frozen):
     stable_polls: int
 
 
+def branch_policy(rules: Sequence[Mapping[str, object]], classic: object,
+                  workflows: Sequence[Mapping[str, object]]) -> Policy:
+    """Union ruleset and classic requirements; a context pinned to any app is required only from those apps."""
+    params = [_RuleParameters.model_validate(rule.parameters) for rule in map(_Rule.model_validate, rules)
+              if rule.type == "required_status_checks"]
+    row = _Classic() if classic is None else _Classic.model_validate(classic)
+    found = [(check.context, check.integration_id) for p in params for check in p.required_status_checks]
+    found += [(context, None) for context in row.contexts] + [(check.context, check.app_id) for check in row.checks]
+    pinned = {context for context, app in found if app is not None}
+    contexts = {RequiredContext(context=context, app_id=app) for context, app in found
+                if app is not None or context not in pinned}
+    return Policy(contexts=tuple(sorted(contexts, key=lambda r: (r.context, r.app_id or -1))),
+                  active_workflows=sum(_Workflow.model_validate(row).state == "active" for row in workflows))
+
+
 def _partition(policy: Policy, observed: tuple[CIObservation, ...]) -> dict[str, tuple[object, ...]]:
     matched = {req: [o for o in observed if o.satisfies(req)] for req in policy.contexts}
     states = {req.label: {o.state for o in found} for req, found in matched.items()}
@@ -273,3 +323,108 @@ def _classify(policy: Policy, evidence: CIEvidence, observed: tuple[CIObservatio
         (not discovered or not stable, ("pending", "discovering remote CI")),
     )
     return next((verdict for hit, verdict in rules if hit), ("no_ci", "no remote CI is configured"))
+
+
+@dataclass(frozen=True)
+class Limits:
+    poll_s: float = 10.0
+    discovery_s: float = 120.0
+    completion_s: float = 1800.0
+    request_s: float = 30.0
+    stable_polls: int = 2
+    pages: GitHubPageLimits = field(default_factory=GitHubPageLimits)
+
+
+@dataclass
+class _Waiter:
+    """One wait's GitHub reads, poll stability and last complete outcome."""
+
+    target: RemoteCITarget
+    limits: Limits
+    clock: Callable[[], float]
+    publish: Callable[[RemoteCIOutcome], None]
+    client: GitHubClient
+    started: float
+    budget: GitHubRequestBudget
+    stable: int = 0
+    bound: bool = False
+    last: tuple[object, ...] | None = None
+    outcome: RemoteCIOutcome | None = None
+
+    async def pages(self, path: str, envelope: str | None) -> list[dict[str, JsonValue]]:
+        return await self.client.bounded_pages(f"repos/{self.target.base_repository}/{path}", envelope=envelope,
+                                               limits=self.limits.pages, budget=self.budget)
+
+    async def policy(self) -> Policy:
+        ref = quote(self.target.base_ref, safe="")
+        rules = await self.pages(f"rules/branches/{ref}", None)
+        try:
+            classic = await self.client.aget(f"repos/{self.target.base_repository}/branches/{ref}/protection/"
+                                             "required_status_checks", budget=self.budget)
+        except GitHubHTTPError as exc:
+            if exc.status != 404:
+                raise
+            classic = None
+        return branch_policy(rules, classic, await self.pages("actions/workflows", "workflows"))
+
+    async def observed(self, sha: str) -> tuple[CIObservation, ...]:
+        return observations(await self.pages(f"commits/{sha}/check-runs?filter=latest", "check_runs"),
+                            await self.pages(f"commits/{sha}/statuses", None), sha=sha)
+
+    async def poll(self) -> Poll:
+        """The live PR and the pushed SHA's observations; the merge commit's only when the head has none."""
+        pull = PullRow.model_validate(await self.client.aget(
+            f"repos/{self.target.base_repository}/pulls/{self.target.pr_number}", budget=self.budget))
+        head, merge = await self.observed(self.target.pushed_sha), pull.merge_commit_sha
+        if head or merge is None or merge == self.target.pushed_sha:
+            return Poll(pull=pull, head=head)
+        return Poll(pull=pull, head=head, merge=await self.observed(merge))
+
+    def emit(self, outcome: RemoteCIOutcome) -> RemoteCIOutcome:
+        self.outcome = outcome
+        self.publish(outcome)
+        return outcome
+
+    def ended(self, status: CIStatus, reason: str, detail: str | None = None) -> RemoteCIOutcome:
+        """A terminal outcome that keeps the last complete poll's evidence."""
+        return RemoteCIOutcome(status=status, reason=reason, target=self.target, diagnostic=diagnostic(detail),
+                               evidence=None if self.outcome is None else self.outcome.evidence)
+
+    def judge(self, policy: Policy, poll: Poll) -> RemoteCIOutcome:
+        """Evaluate one poll; stability counts identical SHAs and observation states, not their prose."""
+        key = (poll.pull.head.sha, poll.pull.merge_commit_sha,
+               tuple((o.source, o.context, o.app_id, o.raw_state) for o in (*poll.head, *poll.merge)))
+        self.stable, self.last = (self.stable + 1 if key == self.last else 1), key
+        elapsed = max(0.0, self.clock() - self.started)
+        self.outcome = evaluate(self.target, policy, poll, Timing(
+            discovery_s=self.limits.discovery_s, completion_s=self.limits.completion_s,
+            stable_required=self.limits.stable_polls, elapsed_s=elapsed, stable_polls=self.stable))
+        at_head = poll.pull.head.sha == self.target.pushed_sha
+        if self.bound and not at_head:
+            return self.ended("superseded", "the pull request head changed after binding to the pushed commit")
+        self.bound = self.bound or at_head
+        if self.outcome.status == "pending" and elapsed >= self.limits.completion_s:
+            return self.ended("timed_out", "remote CI did not settle before the completion deadline")
+        return self.outcome
+
+
+async def wait(target: RemoteCITarget, *, auth: GitHubAuth | None, publish: Callable[[RemoteCIOutcome], None],
+               limits: Limits | None = None, clock: Callable[[], float] = anyio.current_time,
+               sleep: Callable[[float], Awaitable[None]] = anyio.sleep) -> RemoteCIOutcome:
+    """Publish every complete poll's outcome and return the first terminal one; interruption publishes cancelled."""
+    limits, started = limits or Limits(), clock()
+    waiter = _Waiter(target, limits, clock, publish, GitHubClient(auth), started, GitHubRequestBudget(
+        deadline=started + limits.completion_s, per_request_seconds=limits.request_s, monotonic=clock))
+    try:
+        policy = await waiter.policy()
+        while (outcome := waiter.emit(waiter.judge(policy, await waiter.poll()))).status == "pending":
+            await sleep(min(limits.poll_s, max(0.0, started + limits.completion_s - clock())))
+    except DeadlineExpired:
+        return waiter.emit(waiter.ended("timed_out", "remote CI deadline expired before a terminal state"))
+    except (GitError, ValidationError, ValueError) as exc:
+        return waiter.emit(waiter.ended("unavailable", "GitHub remote CI evidence is unavailable", str(exc)))
+    except (anyio.get_cancelled_exc_class(), KeyboardInterrupt):
+        with anyio.CancelScope(shield=True):
+            waiter.emit(waiter.ended("cancelled", "remote CI verification was interrupted"))
+        raise
+    return outcome

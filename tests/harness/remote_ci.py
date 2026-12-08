@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import anyio
 
-from daydream.remote_ci import wait as remote_wait
+from daydream import remote_ci
 from tests.harness.git_helpers import git
 
 if TYPE_CHECKING:
@@ -26,7 +26,6 @@ if TYPE_CHECKING:
 
     import pytest
 
-    from daydream import remote_ci
     from daydream.git.models import GitHubAuth
     from tests.harness.fake_gh import FakeGh
 
@@ -136,9 +135,9 @@ def finish_remote_ci_fake(seeder: RemoteCISeeder) -> None:
 
 
 def _virtual_remote_ci_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Drive ``remote_ci.wait.wait`` on a virtual monotonic clock with zero wall-clock sleeps and short spans."""
-    real_wait = remote_wait.wait
-    limits = remote_wait.Limits(poll_s=30, discovery_s=60, completion_s=120, request_s=60)
+    """Drive ``remote_ci.wait`` on a virtual monotonic clock with zero wall-clock sleeps and short spans."""
+    real_wait = remote_ci.wait
+    limits = remote_ci.Limits(poll_s=30, discovery_s=60, completion_s=120, request_s=60)
 
     async def wait(target: remote_ci.RemoteCITarget, *, auth: GitHubAuth | None,
                    publish: Callable[[remote_ci.RemoteCIOutcome], None], **_: object) -> remote_ci.RemoteCIOutcome:
@@ -150,7 +149,7 @@ def _virtual_remote_ci_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
         return await real_wait(target, auth=auth, publish=publish, limits=limits, clock=lambda: now[0], sleep=advance)
 
-    monkeypatch.setattr(remote_wait, "wait", wait)
+    monkeypatch.setattr(remote_ci, "wait", wait)
 
 
 class NoCIRemote:
