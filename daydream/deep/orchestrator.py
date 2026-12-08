@@ -43,6 +43,7 @@ from daydream.review_publish import placement
 from daydream.review_result import AnalyzedSubject, analyzed_subject, capture_revision
 from daydream.run_artifacts import open_recorder
 from daydream.run_context import resolve_run_context
+from daydream.run_record.capture import original_task_value
 from daydream.run_session import Stop
 from daydream.run_spec import FixLoopMode, PRCommentMode
 from daydream.severity import severity_sorted
@@ -129,29 +130,28 @@ class _FreezeError(Exception):
     """Tracked working edits could not be frozen for review."""
 
 
-def _capture(session: RunSession) -> _Captured | int:
-    """Freeze the endpoints and diff once, before any model work."""
-    work = session.work
+def _captured_source(work: WorkContext) -> _Captured | int:
+    """The embedder-frozen source, validated before any model work."""
     source = work.captured_source
+    assert source is not None
     try:
-        if source is not None:
-            source.validate()
-            pr = work.review_pr
-            return _Captured(work=work, diff=source.diff, head=source.head_sha, base=source.base_sha,
-                             pr=pr, pr_base_sha=None if pr is None else pr.pr_base_sha)
-        git = GitRepo(work.repo)
-        head = git.head_sha()
-        base = git.resolve_diff_merge_base(work.base_branch, head)
+        source.validate()
     except GitError as exc:
         return _git_failure(exc)
     pr = work.review_pr
-    if session.spec.findings_out is not None:
-        try:
-            pr = _findings_target(session, head, base)
-        except GitError as exc:
-            return _git_failure(exc, prefix="Unable to resolve pull request for findings export: ")
-        if pr is None:
-            return 1
+    return _Captured(work=work, diff=source.diff, head=source.head_sha, base=source.base_sha,
+                     pr=pr, pr_base_sha=None if pr is None else pr.pr_base_sha)
+
+
+def _export_target(session: RunSession, head: str, base: str) -> PRInfo | int:
+    try:
+        pr = _findings_target(session, head, base)
+    except GitError as exc:
+        return _git_failure(exc, prefix="Unable to resolve pull request for findings export: ")
+    return 1 if pr is None else pr
+
+
+def _frozen(session: RunSession, head: str, base: str, pr: PRInfo | None) -> _Captured | int:
     try:
         work, diff, tracked = _live_diff(session, base, head)
     except _FreezeError as exc:
@@ -166,10 +166,29 @@ def _capture(session: RunSession) -> _Captured | int:
                      tracked_edits=tracked)
 
 
+def _capture(session: RunSession) -> _Captured | int:
+    """Freeze the endpoints and diff once, before any model work."""
+    work = session.work
+    if work.captured_source is not None:
+        return _captured_source(work)
+    try:
+        git = GitRepo(work.repo)
+        head = git.head_sha()
+        base = git.resolve_diff_merge_base(work.base_branch, head)
+    except GitError as exc:
+        return _git_failure(exc)
+    pr = work.review_pr
+    if session.spec.findings_out is not None:
+        target = _export_target(session, head, base)
+        if isinstance(target, int):
+            return target
+        pr = target
+    return _frozen(session, head, base, pr)
+
+
 def _retain_task(session: RunSession, run_artifacts: _RunArtifacts, captured: _Captured) -> None:
     if not session.spec.evidence.capture:
         return
-    from daydream.run_record.capture import original_task_value
 
     try:
         run_artifacts.capture.original_task = original_task_value(
@@ -177,7 +196,7 @@ def _retain_task(session: RunSession, run_artifacts: _RunArtifacts, captured: _C
             analyzed_revision=capture_revision(captured.subject()),
             diff=captured.diff,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - evidence retention is best effort and never fails the review
         print_warning(console, f"Original run evidence could not be retained ({type(exc).__name__}).")
 
 
@@ -187,7 +206,7 @@ def _import_graph(changed: list[str], root: Path) -> ImportGraph:
         return ImportGraph(complete=True)
     try:
         edges, complete = build_import_graph_with_status(changed, root)
-    except Exception:
+    except Exception:  # noqa: BLE001 - batching falls back to an incomplete graph, never failing the run
         return ImportGraph()
     return ImportGraph(edges=edges, complete=complete)
 
@@ -285,7 +304,7 @@ def _seal_interrupted(run: DeepRun, exc: BaseException) -> None:
             finalize_review(run, "failed", stop=StopRecord.of(exc, "pipeline"))
         else:
             finalize_review(run, "cancelled")
-    except Exception as final_exc:
+    except Exception as final_exc:  # noqa: BLE001 - noted on the escaping failure, which still propagates
         exc.add_note(f"Terminal review finalization failed: {type(final_exc).__name__}")
         print_warning(console, f"Terminal review finalization failed: {type(final_exc).__name__}")
 

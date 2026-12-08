@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import hashlib
 from enum import StrEnum
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from daydream.artifacts.session import ArtifactSession, artifact_dir_for
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class DeepArtifact(StrEnum):

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 from daydream.deep.artifacts import DeepArtifact
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from pydantic import JsonValue
 
     from daydream.committed_review_model import ChangeSummaryResult, ConfidenceResult, RiskResult
     from daydream.review_output import ReviewContext
@@ -54,8 +56,8 @@ class ReviewInput:
 class TerminalReview:
     """The sealed review outcome every later presentation reads."""
 
-    result: dict[str, Any]
-    items: list[dict[str, Any]]
+    result: dict[str, JsonValue]
+    items: list[dict[str, JsonValue]]
     confidence: ConfidenceResult | None = None
     risk: RiskResult | None = None
     change_summary: ChangeSummaryResult | None = None

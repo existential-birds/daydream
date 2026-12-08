@@ -1,13 +1,13 @@
 """Acquire and render bounded existing report evidence without running checks or models."""
+
 from __future__ import annotations
 
 import html
 import json
 import re
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from daydream.json_utils import atomic_write_json
 from daydream.redaction import redact_structured_text, redact_value
@@ -20,8 +20,12 @@ from daydream.review_output import (
     findings_line,
     risk_sentence,
 )
+from daydream.review_result import validate_terminal_result
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
+
     from daydream.committed_review_model import ConfidenceResult, RiskResult
 
 REPORT_INPUT_MAX_BYTES = 64 * 1024
@@ -29,7 +33,25 @@ MAX_REVIEW_CONTEXT_CHARS = 20_000
 AUTHOR_CONTEXT = "review-author-context.json"
 REPORT_CONTEXT = "review-report-context.json"
 _VERIFICATION_BUDGET_BYTES = 256 * 1024
-def _exported_size(value: Any) -> int:
+_PRIORITY = {"test-verdict.json": 0, "remote-ci-verdict.json": 1}
+
+
+class _HostKey(BaseModel):
+    """The exact identity a host-runner execution recorded; other recorded fields are kept for display."""
+
+    model_config = ConfigDict(extra="allow")
+    argv: list[object] = Field(min_length=1)
+    session_id: str = Field(min_length=1)
+    head_sha: str = Field(min_length=1)
+
+
+class _HostRun(BaseModel):
+    kind: Literal["passed", "failed"]
+    key: _HostKey
+    outcome: object = None
+
+
+def _exported_size(value: object) -> int:
     """Conservatively include pretty JSON and enclosing findings-artifact indentation."""
     encoded = json.dumps(value, indent=2, ensure_ascii=False)
     return len(encoded.encode("utf-8")) + 8 * (encoded.count("\n") + 1)
@@ -43,41 +65,44 @@ def retain_author_context(deep: Path, body: str | None, head_sha: str | None) ->
     } if body else None)
 
 
-def collect_report_context(deep: Path, *, author_unavailable: bool = False) -> ReviewContext:
-    """Read the existing verification acquisition and the retained author context."""
-    from daydream.run_record.capture import collect_verification
-
-    failures: list[str] = []
-
-    def read_json(path: Path, *, redact: bool = True) -> Any:
-        try:
-            if path.stat().st_size > REPORT_INPUT_MAX_BYTES:
-                failures.append(path.name)
-                return None
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            return redact_value(payload) if redact else payload
-        except (OSError, UnicodeError, ValueError, RecursionError):
+def _read_json(path: Path, failures: list[str]) -> object:
+    """One bounded, redacted artifact, or ``None`` with its name recorded as a failure."""
+    try:
+        if path.stat().st_size > REPORT_INPUT_MAX_BYTES:
             failures.append(path.name)
             return None
+        return redact_value(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        failures.append(path.name)
+        return None
 
-    verification = collect_verification(deep, read_json)
-    retained: dict[str, Any] = {}
+
+def _budgeted(verification: dict[str, object]) -> tuple[dict[str, object], list[str]]:
+    """Keep test and remote-CI identity first, omitting whatever exceeds the evidence budget."""
+    retained: dict[str, object] = {}
     omitted: list[str] = []
     size = 0
-    priority = {"test-verdict.json": 0, "remote-ci-verdict.json": 1}
-    for name in sorted(verification, key=lambda name: (priority.get(name, 2), name)):
+    for name in sorted(verification, key=lambda name: (_PRIORITY.get(name, 2), name)):
         cost = _exported_size({name: verification[name]})
         if size + cost > _VERIFICATION_BUDGET_BYTES:
             omitted.append(name)
-            continue
-        retained[name], size = verification[name], size + cost
+        else:
+            retained[name], size = verification[name], size + cost
+    return retained, omitted
+
+
+def collect_report_context(deep: Path, *, author_unavailable: bool = False) -> ReviewContext:
+    """Read the existing verification acquisition and the retained author context."""
+    from daydream.run_record.capture import collect_verification  # noqa: PLC0415 - capture imports deep
+
+    failures: list[str] = []
+    retained, omitted = _budgeted(collect_verification(deep, lambda path: _read_json(path, failures)))
     status: Literal["available", "unproduced", "failed"] = (
         "failed" if failures or omitted else "available" if retained else "unproduced")
     author = None
     if not author_unavailable and (deep / AUTHOR_CONTEXT).is_file():
         try:
-            raw = read_json(deep / AUTHOR_CONTEXT)
-            author = None if raw is None else AuthorReported.model_validate(raw, strict=False)
+            author = AuthorReported.model_validate(_read_json(deep / AUTHOR_CONTEXT, failures), strict=False)
         except (ValidationError, RecursionError):
             author = None
     return ReviewContext(verification=Verification(status=status, value=retained or None, omitted_artifacts=omitted),
@@ -97,23 +122,37 @@ def _payload(value: object, limit: int = 4096) -> str:
     return "<pre>" + _text(json.dumps(value, sort_keys=True, ensure_ascii=False), limit) + "</pre>"
 
 
-def _host_attempt(attempt: object) -> dict[str, Any] | None:
-    """A recorded host-runner execution with its exact identity, else ``None`` (blocked runs never executed)."""
-    if not isinstance(attempt, dict) or attempt.get("kind") not in {"passed", "failed"}:
-        return None
-    key = attempt.get("key")
-    if (not isinstance(key, dict) or not isinstance(key.get("argv"), list) or not key["argv"]
-            or not all(isinstance(key.get(name), str) and key[name] for name in ("session_id", "head_sha"))):
-        return None
-    outcome = "passed" if attempt["kind"] == "passed" else attempt.get("outcome")
-    return {"command": key["argv"], "outcome": outcome, "key": key}
-
-
-def _host_attempts(artifact: object) -> tuple[list[dict[str, Any]], int]:
-    """Host-runner executions recorded by a test verdict, and how many attempts it records."""
+def _host_attempts(artifact: object) -> tuple[list[dict[str, object]], int]:
+    """Host-runner executions with their exact identity (blocked runs never executed), and the attempt count."""
     attempts = artifact.get("runs") if isinstance(artifact, dict) else None
     attempts = attempts if isinstance(attempts, list) else []
-    return [host for attempt in attempts if (host := _host_attempt(attempt)) is not None], len(attempts)
+    hosts: list[dict[str, object]] = []
+    for attempt in attempts:
+        try:
+            run = _HostRun.model_validate(attempt, strict=True)
+        except ValidationError:
+            continue
+        key = run.key.model_dump()
+        hosts.append({"command": key["argv"], "outcome": "passed" if run.kind == "passed" else run.outcome,
+                      "key": key})
+    return hosts, len(attempts)
+
+
+def _artifact_lines(name: str, artifact: object) -> list[str]:
+    lines = [f"<details><summary>Recorded artifact: {_text(name, 128)}</summary>"]
+    if name == "test-verdict.json":
+        host, total = _host_attempts(artifact)
+        if host:
+            lines.append("Checks actually executed by the recorded host runner:")
+            lines.extend(_payload(attempt) for attempt in host[:8])
+        if len(host) != total or not total:
+            lines.append("Other test assertions or no-execution records do not establish host execution; "
+                         "executable verification for those records is unavailable.")
+    elif name == "remote-ci-verdict.json":
+        lines.append("Recorded remote CI observation; this summary does not refresh GitHub status.")
+    else:
+        lines.append("Recorded evidence; artifact presence alone does not establish executable verification.")
+    return [*lines, _payload(artifact, 8192), "</details>"]
 
 
 def _verification_lines(verification: Verification) -> list[str]:
@@ -124,47 +163,32 @@ def _verification_lines(verification: Verification) -> list[str]:
     if not verification.value:
         return [*lines, f"Executable verification unavailable; check artifacts: {_code(verification.status)}."]
     lines.append("Recorded check artifacts are shown below; no checks or remote CI were refreshed for this summary.")
-    for name, artifact in sorted(verification.value.items()):
-        lines.append(f"<details><summary>Recorded artifact: {_text(name, 128)}</summary>")
-        if name == "test-verdict.json":
-            host, total = _host_attempts(artifact)
-            if host:
-                lines.append("Checks actually executed by the recorded host runner:")
-                lines.extend(_payload(attempt) for attempt in host[:8])
-            if len(host) != total or not total:
-                lines.append("Other test assertions or no-execution records do not establish host execution; "
-                             "executable verification for those records is unavailable.")
-        elif name == "remote-ci-verdict.json":
-            lines.append("Recorded remote CI observation; this summary does not refresh GitHub status.")
-        else:
-            lines.append("Recorded evidence; artifact presence alone does not establish executable verification.")
-        lines.extend([_payload(artifact, 8192), "</details>"])
-    return lines
+    return lines + [line for name, artifact in sorted(verification.value.items())
+                    for line in _artifact_lines(name, artifact)]
 
 
-def _outcome(terminal: dict[str, Any] | None, count: int, confidence: ConfidenceResult | None,
-             risk: RiskResult | None) -> str:
-    parts = [findings_line(terminal, count), *([confidence_sentence(confidence)] if confidence is not None else [])]
-    return " ".join([*parts, *filter(None, [risk_sentence(risk) if risk is not None else ""])])
-
-
-def render_review_context(context: ReviewContext, terminal: dict[str, Any] | None = None, *, findings_count: int = 0,
-                          confidence: ConfidenceResult | None = None, risk: RiskResult | None = None) -> str:
-    """Host evidence and attributed assertions within one publication budget; missing facts stay unavailable."""
-    lines = ["## Review outcome", _outcome(terminal, findings_count, confidence, risk)]
+def _terminal_lines(terminal: Mapping[str, object] | None) -> list[str]:
     if terminal is None:
-        lines.append("Terminal completion is not yet available.")
-    else:
-        lines.extend([f"Recorded analysis: {_code(terminal['analysis_state'])}; "
-                      f"pipeline: {_code(terminal['pipeline_state'])}.", f"Run: {_code(terminal['run_id'])}.",
-                      "Analyzed snapshot: " + _payload(terminal["analyzed_revision"]),
-                      "Reasons: " + (", ".join(map(_code, terminal["reason_codes"])) or "none recorded.")])
-        lines.extend(f"Phase {_code(name)}: {_code(outcome['status'])}; "
-                     + ", ".join(map(_code, outcome["reason_codes"])) + "."
-                     for name, outcome in terminal["phases"].items() if outcome["status"] != "complete")
-        lines.extend(filter(None, [allowance_sentence(terminal["reason_codes"])]))
-    lines.append("Completion records admitted decisions; it does not independently prove semantic coverage.")
-    header = "\n\n".join(lines)
+        return ["Terminal completion is not yet available."]
+    result = validate_terminal_result(terminal)
+    reasons = ", ".join(map(_code, result.reason_codes)) or "none recorded."
+    lines = [f"Recorded analysis: {_code(result.analysis_state)}; pipeline: {_code(result.pipeline_state)}.",
+             f"Run: {_code(result.run_id)}.",
+             "Analyzed snapshot: " + _payload(terminal["analyzed_revision"]),
+             f"Reasons: {reasons}"]
+    lines.extend(f"Phase {_code(name)}: {_code(outcome.status)}; " + ", ".join(map(_code, outcome.reason_codes)) + "."
+                 for name, outcome in result.phases.items() if outcome.status != "complete")
+    return lines + list(filter(None, [allowance_sentence(result.reason_codes)]))
+
+
+def render_review_context(context: ReviewContext, terminal: Mapping[str, object] | None = None, *,
+                          findings_count: int = 0, confidence: ConfidenceResult | None = None,
+                          risk: RiskResult | None = None) -> str:
+    """Host evidence and attributed assertions within one publication budget; missing facts stay unavailable."""
+    outcome = [findings_line(terminal, findings_count), confidence_sentence(confidence) if confidence else "",
+               risk_sentence(risk) if risk else ""]
+    header = "\n\n".join(["## Review outcome", " ".join(filter(None, outcome)), *_terminal_lines(terminal),
+                          "Completion records admitted decisions; it does not independently prove semantic coverage."])
     author = context.author_reported
     tail = ("Author-reported check context unavailable." if author is None else
             "\n\n".join(["<details><summary>Author-reported checks and context</summary>",
@@ -178,16 +202,10 @@ def render_review_context(context: ReviewContext, terminal: dict[str, Any] | Non
     # Keep the outcome whole; recorded verification and author context are excerpted within the budget.
     note = "\n\nAdditional details omitted to keep report context within its publication budget.\n\n<pre>"
     budget = max(0, MAX_REVIEW_CONTEXT_CHARS - len(header) - len(note) - len("</pre>"))
-    plain = html.unescape(re.sub(r"<[^>]*>", "", verification + "\n\n" + tail))
-    return header[:MAX_REVIEW_CONTEXT_CHARS] + note + _excerpt(plain, budget) + "</pre>"
-
-
-def _excerpt(text: str, budget: int) -> str:
-    """Escape and bound plain text without leaving a partial HTML entity."""
-    escaped = html.escape(text)
-    if len(escaped) <= budget:
-        return escaped
-    escaped = escaped[:max(0, budget - 22)]
-    if escaped.rfind("&") > escaped.rfind(";"):
-        escaped = escaped[:escaped.rfind("&")]
-    return escaped + " [details omitted]"
+    escaped = html.escape(html.unescape(re.sub(r"<[^>]*>", "", verification + "\n\n" + tail)))
+    if len(escaped) > budget:
+        # Never leave a partial HTML entity at the cut.
+        escaped = escaped[:max(0, budget - 22)]
+        escaped = (escaped[:escaped.rfind("&")] if escaped.rfind("&") > escaped.rfind(";") else escaped)
+        escaped += " [details omitted]"
+    return header[:MAX_REVIEW_CONTEXT_CHARS] + note + escaped + "</pre>"
