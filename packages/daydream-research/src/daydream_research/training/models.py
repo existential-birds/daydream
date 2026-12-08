@@ -64,7 +64,8 @@ def normalize_repo_slug(raw: str) -> str:
         # user@host prefix so the remainder reduces to 'owner/repo' below.
         userhost, __, scp_path = slug.rpartition(":")
         slug = scp_path if "@" in userhost else ""
-    slug = slug.removesuffix(".git")
+    if slug.casefold().endswith(".git"):
+        slug = slug[: -len(".git")]
     owner, sep, repo = slug.strip().partition("/")
     if not sep or not owner.strip() or not repo.strip() or "/" in repo:
         return ""

@@ -43,13 +43,13 @@ def test_record_evidence_digest_matches_shared_digest_with_nested_json() -> None
     assert record_evidence_digest([mutable["evidence"]]) == expected
 
 
-def test_build_canonical_record_rejects_missing_digest() -> None:
+def test_canonical_record_rejects_missing_digest() -> None:
     session = {"session_id": "s1", "trajectory_id": "t", "segment_id": "g", "resolutions": []}
     with pytest.raises(ValueError, match="evidence_digest"):
         canonical_record(session, _resolution(digest=""), evidence_observed_at="2026-01-01", as_of=None)
 
 
-def test_build_canonical_record_rejects_invalid_required_resolution_fields() -> None:
+def test_canonical_record_rejects_invalid_required_resolution_fields() -> None:
     for field, value in (("fingerprint", ""), ("disposition", "other")):
         resolution = _resolution()
         resolution[field] = value

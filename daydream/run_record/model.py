@@ -58,7 +58,7 @@ def invalid(name: str) -> Iterator[None]:
         yield
     except StoreError:
         raise
-    except (ValueError, TypeError, KeyError, UnicodeError) as error:
+    except (ValueError, TypeError, KeyError, UnicodeError, AttributeError) as error:
         field = "schema_version" if str(error) == "schema_version" else "record"
         raise InvalidRecord(f"invalid {name}: {field}") from None
 

@@ -323,8 +323,9 @@ def project_findings(session: Mapping[str, object]) -> tuple[list[Record], list[
     Returns ``(records, adjudication_entries)``. Raises ``ValueError`` naming the
     session and the offending key on a malformed resolution.
     """
+    # A run without findings projects to nothing; only an absent resolutions key is malformed.
     for name in ("session_id", "trajectory_id", "segment_id", "resolutions"):
-        if not session.get(name):
+        if session.get(name) is None if name == "resolutions" else not session.get(name):
             raise ValueError(f"project_findings: session missing required key {name!r}")
     resolutions = session["resolutions"]
     if not isinstance(resolutions, list):

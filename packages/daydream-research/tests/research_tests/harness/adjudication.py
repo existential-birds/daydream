@@ -6,10 +6,12 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-from daydream_research.store import LocalRecordStore, reply_evidence_digest
+from daydream_research.store import LocalRecordStore, SnapshotRecords, reply_evidence_digest
+from daydream_research.training.adjudication.judgments import effective_adjudication
 from daydream_research.training.models import record_finding_id
 from daydream_research.training.reply_classifier import classify_reply
 
+from daydream.run_record.model import StoreError
 from research_tests.harness.dataset import observation
 from research_tests.harness.record_projection import projection_run
 
@@ -127,3 +129,23 @@ def judgment(
         },
         **overrides,
     )
+
+
+def effective_judgment(records: SnapshotRecords, run_id: str, item_uid: str) -> dict[str, Any]:
+    """Resolve a finding's eligible snapshot history with the precedence reducer."""
+    history = [
+        {
+            **record,
+            **record["payload"],
+            "record_id": item_uid,
+            "labeler": record["author"],
+            "evidence": record["semantic_evidence"],
+        }
+        for record in records.eligible_observations
+        if record["run_id"] == run_id
+        and record.get("item_uid") == item_uid
+        and record["payload"]["type"] == "finding-judgment"
+    ]
+    if not history:
+        raise StoreError("missing_eligible_finding_judgment")
+    return effective_adjudication(history)

@@ -354,11 +354,16 @@ class SnapshotLedger:
         return sorted(rows, key=lambda row: str(row["record_id"]))
 
     def export(self, state_dir: Path, out: Path | None, *, dry_run: bool) -> list[dict[str, Any]]:
-        """Re-pin the preview ledger, then write canonical export rows unless ``dry_run``."""
+        """Write canonical export rows unless ``dry_run``, checked against the pinned preview ledger.
+
+        A missing ledger is pinned first; an existing one is never re-pinned here, so evidence that drifted
+        since ``preview`` raises AnnotationDriftError instead of exporting.
+        """
         self._output(state_dir)
         if out is not None:
             self._output(out)
-        self.preview(state_dir)
+        if not (state_dir / PREVIEW_LEDGER_FILENAME).is_file():
+            self.preview(state_dir)
         rows = self.export_rows(state_dir)
         if out is not None and not dry_run:
             payload = "".join(canonical_json(row) + "\n" for row in rows).encode("utf-8")

@@ -203,8 +203,9 @@ def write_run_text(envelope: Record, documents: Iterable[Any] | None, write: Cal
         return
     prefix, suffix = text.split(json.dumps(envelope["trajectories"]["value"]["documents"]))
     write(prefix + "[")
-    for index, (_document, document_text) in enumerate(checked_documents(envelope, documents)):
+    for index, (document, document_text) in enumerate(checked_documents(envelope, documents)):
         write(("," if index else "") + document_text)
+        del document, document_text  # loop variables would keep them alive while the next is read
     write("]" + suffix)
 
 

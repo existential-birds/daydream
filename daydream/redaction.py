@@ -81,7 +81,6 @@ _VALUE = re.compile(
     r"\"((?:\\.|[^\"\\])*)(?:\"|\\?$)|'((?:\\.|[^'\\])*)(?:'|\\?$)|(Basic|Bearer|Token)[ \t]+([^\s,;\"']+)"
     rf"|((?:(?i:{_MARKER})|[^;&\s\"'\[\]{{}}():,]|[;&]++(?![ \t]*[A-Za-z_][\w.\-]*[ \t]*[:=]))++)"
 )
-_COLON_VALUE_END = re.compile(r"[ \t]*(?:[,}\]\r\n;&]|$)")
 _BRACKET_TOKEN = re.compile(r"\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|[\[\]{}]")
 _YAML_BLOCK = re.compile(r"(?:(?:\n[ \t]*(?=\n))*\n[ \t]+\S[^\n]*)+")
 _JSON_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
@@ -138,6 +137,21 @@ def _sensitive_text(value: str) -> str:
     return " ".join(markers) or _CREDENTIAL
 
 
+def _escaped_close(text: str, quote: str, start: int) -> int:
+    """End of the first ``quote`` at or after ``start`` not preceded by a backslash, else the text end."""
+    index = text.find(quote, start)
+    while index > 0 and text[index - 1] == "\\":
+        index = text.find(quote, index + 1)
+    return len(text) if index == -1 else index + len(quote)
+
+
+def _colon_value_ends(text: str, index: int) -> bool:
+    """Whether only spaces/tabs separate ``index`` from a value terminator or the text end."""
+    while index < len(text) and text[index] in " \t":
+        index += 1
+    return index == len(text) or text[index] in ",}]\r\n;&"
+
+
 def _block_span(text: str, pair: re.Match[str], *, armed: bool) -> tuple[int, str] | None:
     """End and replacement of a bracketed (quote-aware, else to text end), JSON-escaped string or YAML block value."""
     start = pair.end()
@@ -150,8 +164,7 @@ def _block_span(text: str, pair: re.Match[str], *, armed: bool) -> tuple[int, st
                 break
         return None if not armed and is_exempt_block(text, pair, start, end) else (end, f'"{_CREDENTIAL}"')
     if escaped := re.match(r'\\+"', text[start:start + 64]):  # a JSON-escaped string ends at its own quote depth
-        close = next(re.compile(rf'(?<!\\){re.escape(escaped[0])}|\Z').finditer(text, start + len(escaped[0])))
-        return close.end(), f"{escaped[0]}{_CREDENTIAL}{escaped[0]}"
+        return _escaped_close(text, escaped[0], start + len(escaped[0])), f"{escaped[0]}{_CREDENTIAL}{escaped[0]}"
     block = _YAML_BLOCK.match(text, start)
     if block is None or (not armed and is_exempt_block(text, pair, start, block.end())):
         return None
@@ -171,7 +184,7 @@ def _value_span(
     raw = next((group for group in (quoted, single, token, bare) if group is not None), "")
     safe = _sensitive_text(raw)
     if not raw or safe == raw or (
-            bare is not None and ":" in pair.group(3) and not _COLON_VALUE_END.match(text, value.end())):
+            bare is not None and ":" in pair.group(3) and not _colon_value_ends(text, value.end())):
         return None
     if scheme:
         return value.end(), f"{scheme} {safe}"

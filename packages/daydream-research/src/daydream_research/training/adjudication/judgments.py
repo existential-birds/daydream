@@ -13,8 +13,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from daydream.json_utils import canonical_json
-from daydream.run_record.model import StoreError
-from daydream_research.store import MODEL_AUTHOR_RE, LocalRecordStore, SnapshotRecords
+from daydream_research.store import MODEL_AUTHOR_RE, LocalRecordStore
 from daydream_research.training.models import DECISIVE_DISPOSITIONS, HUMAN_LABELER_VERSION
 
 if TYPE_CHECKING:
@@ -183,6 +182,7 @@ def effective_adjudication(observations: Sequence[Mapping[str, Any]]) -> dict[st
         **retained_reply_content([o for o in ordered if o["evidence_digest"] == evidence_digest]),
         "disposition": disposition,
         "labeler": str(_required(effective, "labeler")),
+        "observation_id": effective.get("observation_id"),
         "evidence": evidence,
         "evidence_digest": evidence_digest,
         "role": str(_required(effective, "role")),
@@ -190,23 +190,3 @@ def effective_adjudication(observations: Sequence[Mapping[str, Any]]) -> dict[st
         "review_required": review_required,
         "gold_eligible": gold_eligible,
     }
-
-
-def effective_judgment(records: SnapshotRecords, run_id: str, item_uid: str) -> dict[str, Any]:
-    """Resolve a finding's eligible snapshot history with the precedence reducer."""
-    history = [
-        {
-            **record,
-            **record["payload"],
-            "record_id": item_uid,
-            "labeler": record["author"],
-            "evidence": record["semantic_evidence"],
-        }
-        for record in records.eligible_observations
-        if record["run_id"] == run_id
-        and record.get("item_uid") == item_uid
-        and record["payload"]["type"] == "finding-judgment"
-    ]
-    if not history:
-        raise StoreError("missing_eligible_finding_judgment")
-    return effective_adjudication(history)

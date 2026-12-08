@@ -105,12 +105,3 @@ class HfDatasetHub:
                 raise HubConflict("concurrent_update") from None
             raise HubError("network_failed") from None
         return _revision(getattr(result, "oid", None))
-
-
-def resolve_hub_repo(explicit: str | None) -> str | None:
-    """Select an operator destination from CLI config, then the environment.
-
-    Empty values are unset. Credentials and target-checkout config cannot enable
-    publication or choose its destination.
-    """
-    return explicit or os.environ.get("DAYDREAM_TRAJECTORY_HUB_REPO") or None

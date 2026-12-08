@@ -429,8 +429,6 @@ def _scan_prod_vulture(root: Path) -> list[str]:
         if item.typ not in VULTURE_PROD_TYPES:
             continue
         rel = Path(item.filename).resolve().relative_to(resolved_root).as_posix()
-        if not rel.startswith("daydream/"):
-            continue
         entries.add(f"{rel}::{item.typ}::{item.name}")
     return sorted(entries)
 

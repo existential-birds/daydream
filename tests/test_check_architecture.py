@@ -39,7 +39,7 @@ def test_clean_pydantic_strict_model_tagged_dataclass_and_multi_impl_protocol_pa
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Clean Pydantic v2 StrictModel (with a validator), tagged dataclass, TypedDict, multi-impl Protocol and
-    core code called only by a workspace package pass with empty stderr; package-only dead code is not core's."""
+    core code called only by a workspace package pass with empty stderr."""
     baseline = _seed_repo(
         tmp_path,
         {
@@ -87,8 +87,7 @@ def test_clean_pydantic_strict_model_tagged_dataclass_and_multi_impl_protocol_pa
             ),
             "packages/pkg/src/pkg/__init__.py": (
                 "from daydream.clean import called_by_workspace_package\n\n"
-                "def never_called() -> int:\n"
-                "    return called_by_workspace_package()\n"
+                "VALUE = called_by_workspace_package()\n"
             ),
             "tests/test_clean.py": (
                 "from daydream import __version__\n"
@@ -227,7 +226,7 @@ def test_flags_optional_soup_dataclasses_and_single_impl_protocols(
 def test_bans_test_private_imports_and_prod_only_dead_code_shielded_by_tests(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Reject private _foo/submodule imports in tests/ and dead prod callables referenced only by tests/."""
+    """Reject private _foo/submodule imports in tests/ and dead prod callables in core or packages."""
     baseline = _seed_repo(
         tmp_path,
         {
@@ -243,6 +242,7 @@ def test_bans_test_private_imports_and_prod_only_dead_code_shielded_by_tests(
                 "if __name__ == '__main__':\n"
                 "    public_live()\n"
             ),
+            "packages/pkg/src/pkg/__init__.py": "def package_dead() -> int:\n    return 4\n",
             "tests/test_mod.py": (
                 "import daydream._internal\n"
                 "from daydream import __version__\n"
@@ -265,6 +265,7 @@ def test_bans_test_private_imports_and_prod_only_dead_code_shielded_by_tests(
     assert "[arch:test-private-import] tests/test_mod.py::daydream._internal::helper" in err
     assert "__version__" not in err
     assert "[arch:vulture-prod-unused] daydream/mod.py::function::dead_but_tested" in err
+    assert "[arch:vulture-prod-unused] packages/pkg/src/pkg/__init__.py::function::package_dead" in err
     assert check_architecture.REMEDIATION_TEST_PRIVATE in err
     assert check_architecture.REMEDIATION_VULTURE_PROD in err
 

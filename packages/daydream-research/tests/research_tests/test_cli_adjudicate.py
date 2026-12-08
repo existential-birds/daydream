@@ -5,10 +5,16 @@ from pathlib import Path
 
 import pytest
 from daydream_research.store import LocalRecordStore
-from daydream_research.training.adjudication.judgments import effective_judgment
 from daydream_research.training.record_evidence import sessions_from_snapshot
 
-from research_tests.harness.adjudication import append_replies, judgment, record_store, reply_evidence, snapshot_id
+from research_tests.harness.adjudication import (
+    append_replies,
+    effective_judgment,
+    judgment,
+    record_store,
+    reply_evidence,
+    snapshot_id,
+)
 from research_tests.harness.cli import cli_main
 
 

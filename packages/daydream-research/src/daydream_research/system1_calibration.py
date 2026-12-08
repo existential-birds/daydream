@@ -166,17 +166,17 @@ def _find_committed_review(run_dir: Path) -> Path | None:
 
 def discover_run_dirs(paths: Sequence[Path]) -> list[Path]:
     """Resolve explicit run directories or archive roots into sorted, unique run directories."""
-    found: dict[Path, None] = {}
+    found: set[Path] = set()
     for root in paths:
         resolved = root.expanduser().resolve()
         if not resolved.is_dir():
             continue
         if _find_committed_review(resolved) is not None:
-            found[resolved] = None
+            found.add(resolved)
             continue
         for match in sorted(resolved.rglob("committed-review.json")):
-            found[match.parent.parent if match.parent.name == "deep" else match.parent] = None
-    return list(found)
+            found.add(match.parent.parent if match.parent.name == "deep" else match.parent)
+    return sorted(found)
 
 
 def _load_run(run_dir: Path) -> ShadowDataset:

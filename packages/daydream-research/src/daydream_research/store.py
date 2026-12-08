@@ -47,7 +47,8 @@ if TYPE_CHECKING:
 OBSERVATION_SCHEMA_VERSION = "daydream.observation.v4"
 SNAPSHOT_SCHEMA_VERSION = "daydream.snapshot.v2"
 MODEL_AUTHOR_RE = re.compile(
-    r"(?:^|[-_])(?:claude|gpt|llm|model|classifier|anthropic|openai|codex|gemini)(?:$|[-_0-9])", re.IGNORECASE
+    r"(?i)(?:^|[-_/])(?:claude|gpt|llm|model|classifier|anthropic|openai|codex|gemini|deepseek|qwen|llama|mistral|grok|glm)"
+    r"(?:$|[-_/.0-9])"
 )
 Availability = Literal["available", "unavailable", "unproduced", "withheld", "failed"]
 
@@ -348,11 +349,7 @@ class LocalRecordStore:
             raise StoreError("persistence_failed") from None
 
     def record_download_source(
-        self,
-        source: Mapping[str, Any],
-        *,
-        runs: Sequence[Record],
-        observations: Sequence[Record],
+        self, source: Mapping[str, Any], *, runs: Sequence[Record], observations: Sequence[Record]
     ) -> None:
         """Persist download provenance only while exact validated membership still matches."""
         with store_lock(self.root):
@@ -408,10 +405,13 @@ class LocalRecordStore:
         return data
 
     def _atomic_write(self, path: Path, data: bytes) -> None:
+        """Publish ``data``; on failure remove only a path this write created, never a prior file."""
+        existed = path.exists()
         try:
             atomic_write_bytes(path, data, fsync=True, dir_fsync=True, mode=0o600)
         except OSError:
-            path.unlink(missing_ok=True)
+            if not existed:
+                path.unlink(missing_ok=True)
             raise
 
     def _read_bytes(self, path: Path) -> bytes:
