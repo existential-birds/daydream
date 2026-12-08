@@ -35,7 +35,6 @@ INVESTIGATION_KINDS = frozenset({"discovery", "follow_up", "cross_assignment"})
 type AttemptKind = Literal["discovery", "follow_up", "cross_assignment", "challenge"]
 
 
-
 def section(settings: Settings, key: str) -> JsonObject:
     """One nested object of the recorded settings, created empty when absent."""
     value = settings.setdefault(key, {})
@@ -383,6 +382,7 @@ class UnavailableChangeSummary(StrictModel):
 type ConfidenceResult = Annotated[ScoredConfidence | UnscoredConfidence, Field(discriminator="kind")]
 type RiskResult = Annotated[RatedRisk | UnratedRisk, Field(discriminator="kind")]
 type ChangeSummaryResult = Annotated[BuiltChangeSummary | UnavailableChangeSummary, Field(discriminator="kind")]
+
 
 class SealedReview(StrictModel):
     """The one sealed committed-review record; ``subject.kind`` names what was reviewed."""
