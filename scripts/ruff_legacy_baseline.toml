@@ -287,7 +287,7 @@
 "../tests/test_cli_adjudicate.py" = ["PLC0415", "PLR0915", "PT018", "TC001", "TC002", "TC003"]
 "../tests/test_cli_corpus_namespace.py" = ["PT018", "TC002", "TC003"]
 "../tests/test_cli_github_app.py" = ["ANN401", "ARG005", "PLR0915", "PT018", "TC001", "TC006"]
-"../tests/test_cli_main_integration.py" = ["ANN401", "ARG001", "ARG005", "SIM117", "SLF001", "TC003"]
+"../tests/test_cli_main_integration.py" = ["ANN401", "ARG001", "ARG005", "SLF001", "TC003"]
 "../tests/test_clipboard.py" = ["ANN401", "ARG001", "ARG005", "SLF001", "TC002"]
 "../tests/test_codex_lifecycle_evidence.py" = ["FBT003", "PT018"]
 "../tests/test_codex_real_cli_contract.py" = ["PERF401", "PLC0208", "PLR0915", "PT018"]

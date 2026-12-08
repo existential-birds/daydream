@@ -60,7 +60,7 @@ from daydream.trajectory import (
     run_directory,
     run_document_path,
 )
-from daydream.ui import NEON_THEME, print_warning
+from daydream.ui import print_warning
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -72,7 +72,7 @@ _SESSION: ContextVar[ArtifactSession | None] = ContextVar("daydream_artifact_ses
 
 
 def _warn(message: str) -> None:
-    print_warning(Console(stderr=True, theme=NEON_THEME), message)
+    print_warning(Console(stderr=True), message)
 
 
 class ArtifactSession:
