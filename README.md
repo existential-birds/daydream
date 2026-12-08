@@ -11,7 +11,7 @@ intended base branch. Show me the findings and where the run evidence was saved.
 ```
 
 Daydream is an open-source CLI for agentic AI code review of Git changes. It
-reviews code changes, can fix findings and run tests, and records local
+can also fix findings, run tests, and record local
 [OpenTelemetry](https://opentelemetry.io/) evidence of every agent interaction for
 research toward an open-weight code-review model; benchmarks export it as
 [ATIF](https://www.harborframework.com/docs/agents/trajectory-format) trajectories.
