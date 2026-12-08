@@ -62,6 +62,8 @@ _console = ui.create_console()
 _BILLED = ("prompt", "completion", "cached", "cost")
 _USAGE = (("prompt", "input_tokens"), ("completion", "output_tokens"), ("cached", "cached_tokens"),
           ("reasoning", "reasoning_tokens"), ("cache_creation", "cache_creation_tokens"))
+
+
 @dataclass
 class _InFlight:
     """A started tool: its open turn, or the index of the step that turn closed into."""
@@ -378,7 +380,8 @@ class AttemptAccumulator:
             summary["backend_lifecycle"] = {**lifecycle.to_dict()}
         summary.update(copy.deepcopy(self._summary))
         if self._requests:
-            summary["requests"] = [*redact([entry for entry, _context in self._requests]).value]
+            requests: list[JsonValue] = [entry for entry, _context in self._requests]
+            summary["requests"] = redact(requests).value  # A whole-walk failure keeps the FAILED marker.
         return summary
 
     def flush_request_contexts(self, *, blocking: bool = True) -> bool:

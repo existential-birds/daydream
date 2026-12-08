@@ -458,7 +458,6 @@ async def test_sanctioned_input_preparation_expiry_never_dispatches_pi(
     assert recorded == stop.to_dict()
 
 
-
 def test_rule_based_tool_supervision_vetoes_denied_writes_and_commands() -> None:
     """Denied writes and shell commands are vetoed under Claude and Codex names; reads and other paths pass."""
     supervisor = RuleBasedToolSupervisor(deny_globs=["*.lock"], bash_deny=[r"\brm\b"])
@@ -475,9 +474,10 @@ def test_rule_based_tool_supervision_vetoes_denied_writes_and_commands() -> None
 
 
 async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None:
-    """Staged review keeps at most 128 KiB of assistant text per turn instead of growing without bound."""
+    """Staged review keeps at most 128 KiB of assistant text per turn; a lone surrogate is measured, not fatal."""
     limit = 128 * 1024
-    backend = ScriptedBackend(events=[TextEvent(text="x" * limit), TextEvent(text="overflow-tail"),
+    backend = ScriptedBackend(events=[TextEvent(text="\ud800"), TextEvent(text="x" * (limit - 3)),
+                                      TextEvent(text="overflow-tail"),
                                       ResultEvent(structured_output=None, continuation=None)])
     outcome = await run_agent(
         backend, tmp_path, "review", phase=DaydreamPhase.REVIEW, output_schema={"type": "object"},
@@ -487,7 +487,7 @@ async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None
     output, reason = outcome.output, stop_of(outcome)
     assert reason is None
     assert isinstance(output, str)
-    assert (len(output), "overflow-tail" in output) == (limit, False)
+    assert (len(output), output[0], "overflow-tail" in output) == (limit - 2, "\ud800", False)
 
 
 async def test_cancelling_one_codex_invocation_leaves_its_shared_backend_sibling_running(

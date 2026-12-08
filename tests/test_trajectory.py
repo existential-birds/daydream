@@ -498,6 +498,13 @@ async def test_request_context_redaction_failure_merges_onto_the_shared_context(
     (fail_ctx,) = fail_view["extra"]["request_contexts"].values()
     assert (fail_ctx["system_prompt"], fail_ctx["tools"], fail_ctx["tools_sha256"], fail_ctx["extra"]) == (
         FAILED, None, None, flags)
+    # A whole-walk failure keeps the fixed marker instead of spreading it into characters.
+    monkeypatch.setattr("daydream.evidence.accumulator.redact",
+                        lambda _value: RedactOutcome(FAILED, changed=True, failed=True))
+    whole = make_recorder(tmp_path / "whole")
+    async with whole, whole.invocation(phase=DaydreamPhase.REVIEW) as invocation:
+        invocation.observe(_request("p", "secret"))
+    assert read_trajectory(whole.path)["extra"]["subtrajectories"][0]["requests"] == FAILED
 
 
 async def test_request_contexts_deduplicate_by_redacted_digest_and_merge_request_flags(tmp_path: Path) -> None:

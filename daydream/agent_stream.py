@@ -216,7 +216,7 @@ class AttemptOutput:
 
     def _text(self, text: str) -> None:
         """A committed turn keeps at most 128 KiB of final text; an overflow is never salvaged."""
-        size = len(text.encode()) if self.committed else 0
+        size = _utf8(text) if self.committed else 0
         if self.turn_bytes + size > _COMMITTED_TURN_BYTES:
             self.overflow = True
         elif text or not self.committed:
