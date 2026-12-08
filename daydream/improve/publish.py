@@ -14,8 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from daydream import git_ops
-from daydream.git_ops import INHERIT_GITHUB_AUTH, GitHubAuth
+from daydream.git.github import GHIssue, GitHubClient, create_issue, list_issues, repository_from_git
+from daydream.git.models import GitError, GitHubAuth, RepoId
 
 PublicationDisposition = Literal["created", "existing", "reconciled"]
 _PACKAGE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -93,21 +93,19 @@ def issue_body(
     return f"{'\n'.join(markers)}\n\n{plan_markdown}"
 
 
-def _repo_slug(
-    repo: Path, explicit: str | None, *, auth: GitHubAuth
-) -> str:
+def _repository(repo: Path, explicit: str | None) -> RepoId:
     if explicit is not None:
-        parsed = git_ops.split_owner_repo(explicit)
-        if parsed is None or "/" in parsed[1]:
+        parsed = RepoId.parse(explicit)
+        if parsed is None:
             raise ImprovePublishError(f"Invalid GitHub repository slug {explicit!r}; expected owner/repo")
-        return explicit
+        return parsed
     try:
-        inferred = git_ops.gh_repo_view(repo, auth=auth)
-    except git_ops.GitError as exc:
+        inferred = repository_from_git(repo)
+    except GitError as exc:
         raise ImprovePublishError("Cannot infer the GitHub repository from this checkout") from exc
     if inferred is None:
         raise ImprovePublishError("Cannot infer the GitHub repository from this checkout")
-    return f"{inferred[0]}/{inferred[1]}"
+    return inferred
 
 
 class IssuePublisher:
@@ -117,54 +115,37 @@ class IssuePublisher:
     lookup doubles as a fail-closed preflight and is cached across all plans.
     """
 
-    def __init__(
-        self,
-        repo: Path,
-        repo_slug: str,
-        issues: list[dict[str, object]],
-        auth: GitHubAuth,
-    ) -> None:
-        self._repo = repo
-        self.repo_slug = repo_slug
+    def __init__(self, client: GitHubClient, repository: RepoId, issues: list[GHIssue]) -> None:
+        self._client = client
+        self.repository = repository
         self._issues = issues
-        self._auth = auth
+
+    @property
+    def repo_slug(self) -> str:
+        return self.repository.slug
 
     @classmethod
-    def connect(
-        cls,
-        repo: Path,
-        *,
-        repo_slug: str | None = None,
-        auth: GitHubAuth = INHERIT_GITHUB_AUTH,
-    ) -> IssuePublisher:
+    def connect(cls, repo: Path, *, repo_slug: str | None = None, auth: GitHubAuth | None = None) -> IssuePublisher:
         """Resolve the repository and load open and closed issues strictly."""
-        resolved = _repo_slug(repo, repo_slug, auth=auth)
+        resolved = _repository(repo, repo_slug)
+        client = GitHubClient(auth)
         try:
-            issues = git_ops.gh_issue_list_strict(
-                repo,
-                state="all",
-                repo_slug=resolved,
-                auth=auth,
-            )
-        except git_ops.GitError as exc:
+            issues = list_issues(client, resolved, state="all")
+        except GitError as exc:
             raise ImprovePublishError(
                 "Cannot safely reconcile existing Improve issues; no issues were created"
             ) from exc
-        return cls(repo, resolved, list(issues), auth)
+        return cls(client, resolved, issues)
 
-    def _matches(self, marker: str) -> list[dict[str, object]]:
-        return [issue for issue in self._issues if marker in str(issue.get("body") or "")]
-
-    @staticmethod
-    def _issue_key(issue: dict[str, object]) -> str:
-        return str(issue.get("url") or issue.get("number") or id(issue))
+    def _matches(self, marker: str) -> list[GHIssue]:
+        return [issue for issue in self._issues if marker in issue.body]
 
     def _existing(
         self,
         package: str,
         required_members: tuple[str, ...],
         related_members: tuple[str, ...],
-    ) -> dict[str, object] | None:
+    ) -> GHIssue | None:
         """Resolve one issue only when it covers the complete current package.
 
         Member aliases let a fresh checkout recognize a package whose wording
@@ -173,11 +154,11 @@ class IssuePublisher:
         overlapping issues.
         """
         package_matches = self._matches(package)
-        related: list[dict[str, object]] = []
-        full_member_matches: list[dict[str, object]] = []
+        related: list[GHIssue] = []
+        full_member_matches: list[GHIssue] = []
         if related_members:
             for issue in self._issues:
-                body = str(issue.get("body") or "")
+                body = issue.body
                 if any(marker in body for marker in related_members):
                     related.append(issue)
                 if required_members and all(
@@ -185,22 +166,12 @@ class IssuePublisher:
                 ):
                     full_member_matches.append(issue)
 
-        candidates = {
-            self._issue_key(issue): issue
-            for issue in [*package_matches, *full_member_matches]
-        }
-        related_keys = {self._issue_key(issue) for issue in related}
+        candidates = {issue.html_url: issue for issue in [*package_matches, *full_member_matches]}
+        related_keys = {issue.html_url for issue in related}
         if len(candidates) > 1 or (
             candidates and related_keys - set(candidates)
         ):
-            ambiguous = {
-                self._issue_key(issue): issue
-                for issue in [*candidates.values(), *related]
-            }
-            urls = ", ".join(
-                str(issue.get("url") or "unknown")
-                for issue in ambiguous.values()
-            )
+            urls = ", ".join(dict.fromkeys(issue.html_url for issue in [*candidates.values(), *related]))
             raise ImprovePublishError(
                 "Multiple GitHub issues overlap the same Improve work package: "
                 f"{urls}"
@@ -208,7 +179,7 @@ class IssuePublisher:
 
         if package_matches:
             existing = package_matches[0]
-            body = str(existing.get("body") or "")
+            body = existing.body
             has_member_metadata = (
                 _MEMBER_ALIAS_MARKER_PREFIX in body
                 or _MEMBER_FINGERPRINT_MARKER_PREFIX in body
@@ -230,15 +201,10 @@ class IssuePublisher:
             )
         return None
 
-    def _refresh_after_failed_create(self, create_error: git_ops.GitError) -> None:
+    def _refresh_after_failed_create(self, create_error: GitError) -> None:
         try:
-            self._issues = git_ops.gh_issue_list_strict(
-                self._repo,
-                state="all",
-                repo_slug=self.repo_slug,
-                auth=self._auth,
-            )
-        except git_ops.GitError as lookup_error:
+            self._issues = list_issues(self._client, self.repository, state="all")
+        except GitError as lookup_error:
             raise ImprovePublishError(
                 "GitHub issue creation failed and its outcome could not be reconciled; "
                 f"creation error: {create_error}; lookup error: {lookup_error}"
@@ -287,18 +253,12 @@ class IssuePublisher:
         if existing is not None:
             return PublishResult(
                 disposition="existing",
-                issue_url=str(existing["url"]),
+                issue_url=existing.html_url,
             )
 
         try:
-            url = git_ops.gh_issue_create(
-                self._repo,
-                title=title,
-                body=body,
-                repo_slug=self.repo_slug,
-                auth=self._auth,
-            )
-        except git_ops.GitError as create_error:
+            created = create_issue(self._client, self.repository, title=title, body=body)
+        except GitError as create_error:
             self._refresh_after_failed_create(create_error)
             existing = self._existing(marker, required_markers, related_markers)
             if existing is None:
@@ -307,19 +267,8 @@ class IssuePublisher:
                 ) from create_error
             return PublishResult(
                 disposition="reconciled",
-                issue_url=str(existing["url"]),
+                issue_url=existing.html_url,
             )
 
-        self._issues.append(
-            {
-                "number": None,
-                "title": title,
-                "body": body,
-                "url": url,
-                "state": "open",
-            }
-        )
-        return PublishResult(
-            disposition="created",
-            issue_url=url,
-        )
+        self._issues.append(created)
+        return PublishResult(disposition="created", issue_url=created.html_url)

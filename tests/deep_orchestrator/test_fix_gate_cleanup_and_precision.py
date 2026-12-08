@@ -8,7 +8,8 @@ from typing import Any
 import pytest
 
 from daydream.config import REVIEW_OUTPUT_FILE
-from daydream.git_ops import GitTimeoutError
+from daydream.git.models import GitTimeoutError
+from daydream.git.repo import GitRepo
 from tests.test_deep_orchestrator import (
     _force_interactive,
     _install_stub_backend,
@@ -75,7 +76,7 @@ async def test_deep_run_reports_persistent_git_timeout_distinctly(
     def always_timeout(*args: Any, **kwargs: Any) -> str:
         raise GitTimeoutError("git diff main...HEAD timed out after 30s (3 attempts)")
 
-    monkeypatch.setattr("daydream.git_ops.diff", always_timeout)
+    monkeypatch.setattr(GitRepo, "diff", always_timeout)
 
     errors: list[tuple[str, str]] = []
     monkeypatch.setattr(

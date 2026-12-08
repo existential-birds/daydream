@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from daydream.committed_review import ReviewProgram
     from daydream.deep.fix_state import FixCycleState, RetainedTreeSnapshot
     from daydream.phases import PushReceipt
-    from daydream.pr_review import PRInfo
+    from daydream.review_publish.models import PRInfo
     from daydream.review_result import ReviewCoverage
     from daydream.run_session import RunSession
     from daydream.test_execution import TestRecipe

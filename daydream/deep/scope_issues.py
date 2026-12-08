@@ -9,13 +9,14 @@ GitHub issues with cross-run fingerprint deduplication.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING
 
-from daydream import git_ops
 from daydream.agent import console
 from daydream.fix_footprint import AuthorizedFixFootprint, FixFootprintAction
-from daydream.git_ops import INHERIT_GITHUB_AUTH, GitHubAuth, GitPathState
+from daydream.git import worktree_state as ws
+from daydream.git.github import GitHubClient, create_issue, list_issues
+from daydream.git.models import GitError, GitHubAuth, GitPathState, RepoId
+from daydream.git.repo import GitRepo, literal
 from daydream.ui import print_warning
 
 if TYPE_CHECKING:
@@ -40,7 +41,8 @@ def enforce_authorized_fix_footprint(
     phase: str,
     round_number: int | None,
     file_scope_issues: bool = False,
-    auth: GitHubAuth = INHERIT_GITHUB_AUTH,
+    auth: GitHubAuth | None = None,
+    repository: str | None = None,
 ) -> ScopeEnforcementResult:
     """Restore every run-external edit while preserving authorized siblings.
 
@@ -51,25 +53,25 @@ def enforce_authorized_fix_footprint(
     worktree-only recovery operation.
     """
     repo = work.repo
-    index_before = git_ops.snapshot_index(repo)
-    tracked_changed = set(git_ops.changed_paths_z(repo, stable_ref, include_untracked=False))
+    index_before = ws.snapshot_index(repo)
+    tracked_changed = set(GitRepo(repo).changed_paths(stable_ref))
     gitlink_baseline = {state.path: state for state in preexisting_gitlinks}
     current_gitlinks = {
         state.path: state
-        for state in git_ops.snapshot_worktree_paths(repo, gitlink_baseline)
+        for state in ws.snapshot_worktree_paths(repo, gitlink_baseline)
     }
     mutated_gitlinks = {
         path
         for path, baseline in gitlink_baseline.items()
         if current_gitlinks[path] != baseline
     }
-    current_untracked = git_ops.snapshot_untracked_paths(repo, include_runtime_artifacts=False)
+    current_untracked = ws.snapshot_untracked_paths(repo, include_runtime_artifacts=False)
     current_protected: dict[str, GitPathState] = {}
     for path in preexisting_untracked:
         if path in current_untracked:
             current_protected[path] = current_untracked[path]
         else:
-            current_protected[path] = git_ops.snapshot_worktree_paths(repo, [path])[0]
+            current_protected[path] = ws.snapshot_worktree_paths(repo, [path])[0]
     mutated_protected = {
         path
         for path, baseline in preexisting_untracked.items()
@@ -101,7 +103,7 @@ def enforce_authorized_fix_footprint(
         )
         for path in paths_to_file:
             try:
-                patch = git_ops.diff_worktree_against(repo, stable_ref, [path])
+                patch = GitRepo(repo).diff(stable_ref, paths=[literal(path)])
             except Exception:  # noqa: BLE001 -- optional evidence must not block restoration
                 print_warning(
                     console,
@@ -112,12 +114,12 @@ def enforce_authorized_fix_footprint(
                 filing_evidence.append((path, patch))
 
     if to_restore:
-        stable_states = git_ops.snapshot_commit_paths(
+        stable_states = ws.snapshot_commit_paths(
             repo,
             stable_ref,
             residual_tracked - set(preexisting_untracked) - set(gitlink_baseline),
         )
-        rollback = git_ops.WorktreeRollbackSnapshot(
+        rollback = ws.WorktreeRollbackSnapshot(
             ref=stable_ref,
             index=index_before,
             path_states=tuple(
@@ -128,7 +130,7 @@ def enforce_authorized_fix_footprint(
             ),
             untracked={path: preexisting_untracked[path] for path in mutated_protected},
         )
-        git_ops.restore_group_from_snapshot(repo, rollback, to_restore)
+        ws.restore_group_from_snapshot(repo, rollback, to_restore)
 
         for path in sorted(to_restore, key=lambda value: value.encode("utf-8", "surrogateescape")):
             if path in residual_new and path not in preexisting_untracked:
@@ -154,69 +156,81 @@ def enforce_authorized_fix_footprint(
                 reason=reason,
             )
 
-    if git_ops.snapshot_index(repo) != index_before:
-        raise git_ops.GitError("scope enforcement changed the repository index")
-    untracked_after = git_ops.snapshot_untracked_paths(repo, include_runtime_artifacts=False)
+    if ws.snapshot_index(repo) != index_before:
+        raise GitError("scope enforcement changed the repository index")
+    untracked_after = ws.snapshot_untracked_paths(repo, include_runtime_artifacts=False)
     for path, baseline in preexisting_untracked.items():
         current = (
             untracked_after[path]
             if path in untracked_after
-            else git_ops.snapshot_worktree_paths(repo, [path])[0]
+            else ws.snapshot_worktree_paths(repo, [path])[0]
         )
         if current != baseline:
-            raise git_ops.GitError("scope enforcement did not restore protected untracked state")
-    remaining_tracked = set(git_ops.changed_paths_z(repo, stable_ref, include_untracked=False))
+            raise GitError("scope enforcement did not restore protected untracked state")
+    remaining_tracked = set(GitRepo(repo).changed_paths(stable_ref))
     final_gitlinks = {
         state.path: state
-        for state in git_ops.snapshot_worktree_paths(repo, gitlink_baseline)
+        for state in ws.snapshot_worktree_paths(repo, gitlink_baseline)
     }
     for path, baseline in gitlink_baseline.items():
         if path in protected_gitlink_mutations and final_gitlinks[path] != baseline:
-            raise git_ops.GitError("scope enforcement did not restore protected gitlink state")
+            raise GitError("scope enforcement did not restore protected gitlink state")
         if final_gitlinks[path] == baseline:
             remaining_tracked.discard(path)
     remaining_untracked = set(untracked_after) - set(preexisting_untracked)
     residual_after = (remaining_tracked | remaining_untracked) - set(footprint.run_allowed_paths)
     if residual_after:
-        raise git_ops.GitError("scope enforcement left paths outside the authorized run footprint")
+        raise GitError("scope enforcement left paths outside the authorized run footprint")
     retained = ((remaining_tracked | remaining_untracked) & set(footprint.run_allowed_paths)) - set(
         preexisting_untracked
     )
-    for path, patch in filing_evidence:
-        try:
-            _file_reverted_edit_issue(repo, path, patch, auth=auth)
-        except Exception:  # noqa: BLE001 -- all issue filing is best-effort
-            print_warning(
-                console,
-                "Could not file optional out-of-scope edit evidence after restoration.",
-            )
+    if filing_evidence:
+        file_scope_evidence(filing_evidence, auth, repository)
     return ScopeEnforcementResult(retained_paths=frozenset(retained), mutated=bool(to_restore))
 
 
+def file_scope_evidence(evidence: list[tuple[str, str]], auth: GitHubAuth | None, repository: str | None) -> None:
+    """File each restored edit best-effort; the restore stands whatever GitHub answers."""
+    target = RepoId.parse(repository) if repository is not None else None
+    if target is None:
+        print_warning(console, "Out-of-scope edits were restored but no GitHub repository is known to file them.")
+        return
+    client = GitHubClient(auth)
+    for path, patch in evidence:
+        try:
+            _file_reverted_edit_issue(client, target, path, patch)
+        except Exception:  # noqa: BLE001 -- all issue filing is best-effort
+            print_warning(console, "Could not file optional out-of-scope edit evidence after restoration.")
+
+
 def _file_scope_issue(
-    repo: Path,
+    client: GitHubClient,
+    repository: RepoId,
     *,
     title: str,
     body: str,
     noun: str,
     ident: str,
-    auth: GitHubAuth,
 ) -> None:
     """File a residual-edit issue best-effort; failures warn and leave the restore intact."""
     try:
-        url = git_ops.gh_issue_create(repo, title=title, body=body, auth=auth)
+        url = create_issue(client, repository, title=title, body=body).html_url
         print_warning(console, f"Filed out-of-scope {noun} as issue: {url}")
     except Exception as exc:  # noqa: BLE001 -- best-effort issue filing
         print_warning(console, f"Could not file out-of-scope {noun} '{ident}' as issue: {exc}")
 
 
-def _scope_already_filed(repo: Path, marker: str, *, auth: GitHubAuth) -> bool:
+def _scope_already_filed(client: GitHubClient, repository: RepoId, marker: str) -> bool:
     """Find an open issue carrying the caller's edit fingerprint marker.
 
     A failed lookup yields no match so the edit is filed rather than silently lost.
     """
-    issues = git_ops.gh_issue_list(repo, search="out-of-scope", auth=auth)
-    return any(marker in (issue.get("body") or "") for issue in issues)
+    try:
+        issues = list_issues(client, repository, state="open")
+    except GitError as exc:
+        print_warning(console, f"Could not list existing out-of-scope issues: {type(exc).__name__}")
+        return False
+    return any(marker in issue.body for issue in issues)
 
 
 def _scope_edit_fingerprint(path: str, patch: str) -> str:
@@ -225,7 +239,7 @@ def _scope_edit_fingerprint(path: str, patch: str) -> str:
     The scope-edit namespace is separate from finding fingerprints; identical edits
     at shifted lines retain their cross-run dedup identity.
     """
-    from daydream.pr_review import compute_fingerprint
+    from daydream.review_publish.models import compute_fingerprint
 
     changed_lines = [
         line
@@ -244,9 +258,7 @@ def _scope_edit_marker(fingerprint: str) -> str:
     return f"<!-- daydream-scope-edit: {fingerprint} -->"
 
 
-def _file_reverted_edit_issue(
-    repo: Path, path: str, patch: str, *, auth: GitHubAuth
-) -> None:
+def _file_reverted_edit_issue(client: GitHubClient, repository: RepoId, path: str, patch: str) -> None:
     """File restored out-of-scope work, with its diff and a cross-run fingerprint.
 
     An existing open issue suppresses duplicates. Creation failure only warns; the
@@ -255,7 +267,7 @@ def _file_reverted_edit_issue(
     # Compute the fingerprint marker once and thread it into both the dedup
     # lookup and the issue body, rather than recomputing it for each.
     marker = _scope_edit_marker(_scope_edit_fingerprint(path, patch))
-    if _scope_already_filed(repo, marker, auth=auth):
+    if _scope_already_filed(client, repository, marker):
         return
     title = f"[daydream] out-of-scope edit reverted: {path}"
     body = (
@@ -265,4 +277,4 @@ def _file_reverted_edit_issue(
         "Filed by daydream fix loop: out of scope for PR.\n"
         f"{marker}"
     )
-    _file_scope_issue(repo, title=title, body=body, noun="edit", ident=path, auth=auth)
+    _file_scope_issue(client, repository, title=title, body=body, noun="edit", ident=path)

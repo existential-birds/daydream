@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import os
-import selectors
 import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -85,42 +83,6 @@ def seed_feature_branch(repo: Path, *, base: dict[str, str] | dict[str, str | by
     git(repo, "checkout", "-b", "feature")
     _write_and_stage_files(repo, feature)
     return commit(repo, feature_message)
-
-
-def expire_selector_on_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Advance ``git_ops.process`` monotonic time past the deadline on the first read-only select."""
-    from daydream.git_ops import process as git_process
-    from tests.harness.fake_clock import FakeClock
-
-    fake_clock = FakeClock(monotonic_value=10.0)
-    real_selector = selectors.DefaultSelector
-
-    class _ExpiredOnReadSelector(selectors.BaseSelector):
-        def __init__(self) -> None:
-            self._inner = real_selector()
-
-        def register(self, fileobj: Any, events: int, data: Any = None) -> selectors.SelectorKey:
-            return self._inner.register(fileobj, events, data)
-
-        def unregister(self, fileobj: Any) -> selectors.SelectorKey:
-            return self._inner.unregister(fileobj)
-
-        def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
-            if not any(key.events & selectors.EVENT_WRITE for key in self._inner.get_map().values()):
-                fake_clock.advance(1.0)
-                return []
-            return self._inner.select(timeout)
-
-        def get_map(self) -> Any:
-            return self._inner.get_map()
-
-        def close(self) -> None:
-            self._inner.close()
-
-    monkeypatch.setattr(git_process, "time", SimpleNamespace(monotonic=fake_clock.monotonic))
-    monkeypatch.setattr(git_process, "selectors", SimpleNamespace(
-        DefaultSelector=_ExpiredOnReadSelector, EVENT_READ=selectors.EVENT_READ, EVENT_WRITE=selectors.EVENT_WRITE,
-    ))
 
 
 @contextlib.contextmanager

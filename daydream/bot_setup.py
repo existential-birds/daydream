@@ -14,20 +14,22 @@ from typing import Any
 import yaml
 
 import daydream
-from daydream import config, git_ops
+from daydream import config
 from daydream.agent import console
 from daydream.bot_manifest import register_app_via_manifest
-from daydream.git_ops import GitError
+from daydream.git.github import GitHubClient, open_pull_requests, repository_from_git, set_secret
+from daydream.git.models import BranchNotFoundError, GitError, GitHubHTTPError, RepoId
+from daydream.git.repo import GitRepo
 from daydream.github_app import (
     APP_ID_ENV,
     APP_PRIVATE_KEY_ENV,
     AppCredentials,
     GitHubAppError,
-    build_app_jwt_auth,
     get_app_metadata,
+    installations,
     resolve_credentials,
 )
-from daydream.reviews.identity import DAYDREAM_REPO_URL
+from daydream.review_publish.models import DAYDREAM_REPO_URL
 from daydream.templates import render_workflow, workflow_template_files
 from daydream.ui import print_error, print_info, print_success, print_warning
 
@@ -45,36 +47,41 @@ class Scope:
         if bool(self.repo) == bool(self.org):
             raise ValueError("Scope requires exactly one of repo='owner/repo' or org='name'")
 
-    def _secret_kwargs(self) -> dict[str, str]:
-        """Map the scope to the ``gh_secret_set``/``gh_variable_set`` keyword."""
-        if self.repo:
-            return {"repo_slug": self.repo}
-        return {"org": self.org} if self.org else {}
+    @property
+    def path(self) -> str:
+        """The REST path prefix owning Actions secrets and variables at this scope."""
+        return f"repos/{self.repo}" if self.repo else f"orgs/{self.org}"
+
+    def names(self, kind: str) -> set[str]:
+        """Actions secret or variable names at this scope; values never leave GitHub."""
+        rows = GitHubClient().paginate(f"/{self.path}/actions/{kind}", envelope=kind)
+        return {row["name"] for row in rows if isinstance(row, dict) and isinstance(row.get("name"), str)}
+
+    def set_variable(self, name: str, value: str) -> None:
+        """Create, or on conflict update, a non-secret Actions variable."""
+        client = GitHubClient()
+        body = {"name": name, "value": value, **({"visibility": "all"} if self.org else {})}
+        try:
+            client.post(f"/{self.path}/actions/variables", body)
+        except GitHubHTTPError as exc:
+            if exc.status != 409:
+                raise
+            client.post(f"/{self.path}/actions/variables/{name}", body, method="PATCH")
 
 
-def deposit_secrets(
-    repo_dir: Path,
-    creds: AppCredentials,
-    *,
-    anthropic_key: str,
-    bot_handle: str,
-    scope: Scope,
-) -> None:
+def deposit_secrets(repo_dir: Path, creds: AppCredentials, *, anthropic_key: str, bot_handle: str,
+                    scope: Scope) -> None:
     """Overwrite the three setup secrets and bot-handle variable at ``scope``.
 
     Secret values, including the PEM, travel on stdin and are never logged.
     GitHubAppError names any failed list/set operation; partial deposits cannot
     be reported as success.
     """
-    scope_kwargs = scope._secret_kwargs()
-    secret_values = {
-        "DAYDREAM_APP_ID": str(creds.app_id),
-        "DAYDREAM_APP_PRIVATE_KEY": creds.private_key,
-        "ANTHROPIC_API_KEY": anthropic_key,
-    }
+    secret_values = {"DAYDREAM_APP_ID": str(creds.app_id), "DAYDREAM_APP_PRIVATE_KEY": creds.private_key,
+                     "ANTHROPIC_API_KEY": anthropic_key}
 
     try:
-        existing = set(git_ops.gh_secret_list(repo_dir, **scope_kwargs, auth=git_ops.INHERIT_GITHUB_AUTH))
+        existing = scope.names("secrets")
     except GitError as exc:
         raise GitHubAppError(f"Could not list existing secrets: {exc}") from exc
 
@@ -84,19 +91,17 @@ def deposit_secrets(
 
     for name in config.SETUP_SECRET_NAMES:
         try:
-            git_ops.gh_secret_set(repo_dir, name, secret_values[name], **scope_kwargs, auth=git_ops.INHERIT_GITHUB_AUTH)
+            set_secret(repo_dir, name, secret_values[name], scope=scope.path)
         except GitError as exc:
             raise GitHubAppError(f"Failed to set secret {name}: {exc}") from exc
 
     try:
-        git_ops.gh_variable_set(
-            repo_dir, config.BOT_HANDLE_VAR, bot_handle, **scope_kwargs, auth=git_ops.INHERIT_GITHUB_AUTH,
-        )
+        scope.set_variable(config.BOT_HANDLE_VAR, bot_handle)
     except GitError as exc:
         raise GitHubAppError(f"Failed to set variable {config.BOT_HANDLE_VAR}: {exc}") from exc
 
 
-def _release_commit(repo_dir: Path) -> str:
+def _release_commit() -> str:
     """Resolve this release's ``v<version>`` tag to the full commit SHA installed workflows pin.
 
     GitHub peels an annotated tag to its commit. A build whose version has no
@@ -106,7 +111,7 @@ def _release_commit(repo_dir: Path) -> str:
     slug = DAYDREAM_REPO_URL.removeprefix("https://github.com/")
     endpoint = f"repos/{slug}/commits/refs/tags/{tag}"
     try:
-        commit = git_ops.gh_api(repo_dir, endpoint, idempotent=True)
+        commit = GitHubClient().get(endpoint)
     except GitError as exc:
         raise GitError(
             f"Could not resolve Daydream release tag {tag} on {slug} to a commit: {exc}. Setup pins the bot "
@@ -116,7 +121,7 @@ def _release_commit(repo_dir: Path) -> str:
         ) from exc
     sha = commit.get("sha") if isinstance(commit, dict) else None
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-        raise GitError(f"gh api {endpoint} returned no full commit SHA")
+        raise GitError(f"GitHub {endpoint} returned no full commit SHA")
     return sha
 
 
@@ -139,12 +144,13 @@ _PR_BODY = (
 )
 
 
-def land_workflows(repo_dir: Path, *, branch: str, commit: str) -> str:
+def land_workflows(repo_dir: Path, *, branch: str, commit: str, repository: str | None = None) -> str:
     """Land packaged workflows, pinned to ``commit``, through a branch and reviewable PR.
 
     Commit only changed workflow files. Customized files are replaced with a
     warning. If every file already matches, return WORKFLOWS_ALREADY_INSTALLED
-    without creating a branch or PR. Git/gh failures propagate.
+    without creating a branch or PR. The PR opens on ``repository``, else the checkout's GitHub
+    repository. Git/GitHub failures propagate.
     """
     workflows_dir = repo_dir / _WORKFLOWS_DIR
     workflows_dir.mkdir(parents=True, exist_ok=True)
@@ -156,11 +162,8 @@ def land_workflows(repo_dir: Path, *, branch: str, commit: str) -> str:
         if target.exists() and target.read_text() == content:
             continue
         if target.exists():
-            print_warning(
-                console,
-                f"{_WORKFLOWS_DIR}/{template.name} is a customized workflow — customization is "
-                "intentionally unsupported and it will be replaced by the packaged template.",
-            )
+            print_warning(console, f"{_WORKFLOWS_DIR}/{template.name} is a customized workflow — customization is "
+                          "intentionally unsupported and it will be replaced by the packaged template.")
         target.write_text(content)
         copied.append(Path(_WORKFLOWS_DIR) / template.name)
 
@@ -168,19 +171,22 @@ def land_workflows(repo_dir: Path, *, branch: str, commit: str) -> str:
         print_info(console, "Workflow files already present; skipping branch/PR.")
         return WORKFLOWS_ALREADY_INSTALLED
 
-    base = git_ops.default_branch(repo_dir)
-    if git_ops.branch_exists(repo_dir, branch):
-        git_ops.checkout_branch(repo_dir, branch)
-    else:
-        git_ops.create_branch(repo_dir, branch)
-    git_ops.commit_paths(repo_dir, copied, _PR_TITLE)
-    git_ops.push_branch(repo_dir, branch)
-    existing_prs = git_ops.gh_pr_list_for_branch(repo_dir, branch, auth=git_ops.INHERIT_GITHUB_AUTH)
+    git = GitRepo(repo_dir)
+    repo_id = RepoId.parse(repository) if repository is not None else repository_from_git(repo_dir)
+    if repo_id is None:
+        raise GitError("Cannot determine the GitHub repository of this checkout to open the workflow PR")
+    base = git.default_branch()
+    (git.checkout_branch if git.branch_exists(branch) else git.create_branch)(branch)
+    git.stage_paths(copied)
+    git.commit_staged(_PR_TITLE)
+    git.push_branch(branch)
+    client = GitHubClient()
+    existing_prs = open_pull_requests(client, repo_id, branch)
     if existing_prs:
-        return str(existing_prs[0]["url"])
-    return git_ops.gh_pr_create(
-        repo_dir, head=branch, base=base, title=_PR_TITLE, body=_PR_BODY, auth=git_ops.INHERIT_GITHUB_AUTH,
-    )
+        return existing_prs[0].html_url
+    created = client.post(f"/repos/{repo_id.slug}/pulls",
+                          {"head": branch, "base": base, "title": _PR_TITLE, "body": _PR_BODY})
+    return str(created["html_url"])
 
 
 @dataclass(frozen=True)
@@ -213,8 +219,8 @@ def _owner_of(scope: Scope) -> str:
     if scope.org:
         return scope.org
     # scope.repo is "owner/repo" (Scope validates exactly one is set).
-    parsed = git_ops.split_owner_repo(scope.repo or "")
-    return parsed[0] if parsed is not None else ""
+    parsed = RepoId.parse(scope.repo or "")
+    return parsed.owner if parsed is not None else ""
 
 
 def _bot_handle_for(slug: str | None, scope: Scope) -> str:
@@ -222,16 +228,9 @@ def _bot_handle_for(slug: str | None, scope: Scope) -> str:
     return slug if slug else _owner_of(scope)
 
 
-def _installed_owner_logins(repo_dir: Path, creds: AppCredentials) -> set[str | None]:
+def _installed_owner_logins(creds: AppCredentials) -> set[str | None]:
     """Read installed account logins under App JWT authentication; GitError propagates."""
-    jwt_auth, bearer = build_app_jwt_auth(creds.app_id, creds.private_key)
-    installations = git_ops.gh_api(
-        repo_dir, "/app/installations", headers=bearer, idempotent=True, auth=jwt_auth,
-    )
-    return {
-        (inst.get("account") or {}).get("login")
-        for inst in (installations if isinstance(installations, list) else [])
-    }
+    return {(inst.get("account") or {}).get("login") for inst in installations(creds)}
 
 
 def _skipped_no_app_credentials(name: str, purpose: str) -> Check:
@@ -247,7 +246,7 @@ def _skipped_no_app_credentials(name: str, purpose: str) -> Check:
     )
 
 
-def _check_app_installed(repo_dir: Path, scope: Scope, creds: AppCredentials | None) -> Check:
+def _check_app_installed(scope: Scope, creds: AppCredentials | None) -> Check:
     """Check the target owner installation, or skip without local App credentials."""
     if creds is None:
         return _skipped_no_app_credentials(
@@ -256,7 +255,7 @@ def _check_app_installed(repo_dir: Path, scope: Scope, creds: AppCredentials | N
         )
     owner = _owner_of(scope)
     try:
-        logins = _installed_owner_logins(repo_dir, creds)
+        logins = _installed_owner_logins(creds)
     except GitError as exc:
         return Check(
             name="app_installed",
@@ -275,12 +274,10 @@ def _check_app_installed(repo_dir: Path, scope: Scope, creds: AppCredentials | N
     )
 
 
-def _check_secrets_and_var(repo_dir: Path, scope: Scope) -> Check:
+def _check_secrets_and_var(scope: Scope) -> Check:
     """Check (2): all required secrets + the bot-handle variable are present."""
-    scope_kwargs = scope._secret_kwargs()
     try:
-        secrets = set(git_ops.gh_secret_list(repo_dir, **scope_kwargs, auth=git_ops.INHERIT_GITHUB_AUTH))
-        variables = set(git_ops.gh_variable_list(repo_dir, **scope_kwargs, auth=git_ops.INHERIT_GITHUB_AUTH))
+        secrets, variables = scope.names("secrets"), scope.names("variables")
     except GitError as exc:
         return Check(
             name="secrets",
@@ -312,12 +309,12 @@ def _check_secrets_and_var(repo_dir: Path, scope: Scope) -> Check:
     return Check(name="secrets", passed=False, detail=" ".join(parts))
 
 
-def _check_permissions(repo_dir: Path, creds: AppCredentials | None) -> Check:
+def _check_permissions(creds: AppCredentials | None) -> Check:
     """Check (3): App permissions are a superset of the required set."""
     if creds is None:
         return _skipped_no_app_credentials("permissions", "to read App permissions.")
     try:
-        meta = get_app_metadata(repo_dir, creds.app_id, creds.private_key)
+        meta = get_app_metadata(creds)
     except GitHubAppError as exc:
         return Check(
             name="permissions",
@@ -430,17 +427,14 @@ def _check_workflows(repo_dir: Path) -> Check:
     a pin from another release, pass with an unsupported-customization warning.
     """
     try:
-        commit = _release_commit(repo_dir)
+        commit = _release_commit()
     except GitError as exc:
         return Check(name="workflows", passed=False, detail=str(exc))
+    git = GitRepo(repo_dir)
     try:
-        base = git_ops.default_branch(repo_dir)
-    except git_ops.BranchNotFoundError as exc:
-        return Check(
-            name="workflows",
-            passed=False,
-            detail=f"Could not resolve the default branch: {exc}.",
-        )
+        base = git.default_branch()
+    except BranchNotFoundError as exc:
+        return Check(name="workflows", passed=False, detail=f"Could not resolve the default branch: {exc}.")
 
     missing: list[str] = []
     outdated: list[str] = []
@@ -448,7 +442,7 @@ def _check_workflows(repo_dir: Path) -> Check:
     for template in workflow_template_files():
         path = f"{_WORKFLOWS_DIR}/{template.name}"
         try:
-            installed = git_ops.show(repo_dir, f"origin/{base}", path)
+            installed = git.show(f"origin/{base}", path)
         except GitError:
             missing.append(path)
             continue
@@ -504,9 +498,9 @@ def run_verify(repo_dir: Path, *, scope: Scope) -> VerifyResult:
     """
     creds = resolve_credentials()
     checks = (
-        _check_app_installed(repo_dir, scope, creds),
-        _check_secrets_and_var(repo_dir, scope),
-        _check_permissions(repo_dir, creds),
+        _check_app_installed(scope, creds),
+        _check_secrets_and_var(scope),
+        _check_permissions(creds),
         _check_workflows(repo_dir),
     )
     return VerifyResult(checks=checks)
@@ -527,10 +521,10 @@ def print_verify_result(result: VerifyResult) -> None:
         print_warning(console, "Setup is incomplete; address the failed checks above.")
 
 
-def _confirm_installation(repo_dir: Path, scope: Scope, creds: AppCredentials) -> bool:
+def _confirm_installation(scope: Scope, creds: AppCredentials) -> bool:
     """Check installation, prompt for the manual Install click if needed, then re-check once."""
     owner = _owner_of(scope)
-    if _owner_installed(repo_dir, owner, creds):
+    if _owner_installed(owner, creds):
         return True
 
     install_url = (
@@ -543,13 +537,13 @@ def _confirm_installation(repo_dir: Path, scope: Scope, creds: AppCredentials) -
         f"Install the new App on '{owner}' to finish: {install_url}",
     )
     _wait_for_install_click()
-    return _owner_installed(repo_dir, owner, creds)
+    return _owner_installed(owner, creds)
 
 
-def _owner_installed(repo_dir: Path, owner: str, creds: AppCredentials) -> bool:
+def _owner_installed(owner: str, creds: AppCredentials) -> bool:
     """Read installation state; transport errors raise GitHubAppError instead of returning False."""
     try:
-        logins = _installed_owner_logins(repo_dir, creds)
+        logins = _installed_owner_logins(creds)
     except GitError as exc:
         raise GitHubAppError(f"Could not read App installations: {exc}") from exc
     return owner in logins
@@ -610,8 +604,8 @@ def run_setup(
         )
         return 1
 
-    commit = _release_commit(target_dir)
-    already = set(git_ops.gh_secret_list(target_dir, **scope._secret_kwargs(), auth=git_ops.INHERIT_GITHUB_AUTH))
+    commit = _release_commit()
+    already = scope.names("secrets")
     creds_present = all(name in already for name in config.SETUP_SECRET_NAMES)
 
     if creds_present and not force:
@@ -631,14 +625,14 @@ def run_setup(
             )
             return 1
         try:
-            slug = get_app_metadata(target_dir, creds.app_id, creds.private_key).get("slug") or None
+            slug = get_app_metadata(creds).get("slug") or None
         except GitHubAppError:
             slug = None
     else:
-        creds, slug = register_app_via_manifest(target_dir, org=scope.org)
+        creds, slug = register_app_via_manifest(org=scope.org)
         print_success(console, f"Registered GitHub App '{slug}'.")
 
-    if not _confirm_installation(target_dir, scope, creds):
+    if not _confirm_installation(scope, creds):
         print_error(
             console,
             "App not installed",
@@ -656,7 +650,7 @@ def run_setup(
     )
     print_success(console, "Deposited App credentials and bot handle as Actions secrets/variables.")
 
-    pr_url = land_workflows(target_dir, branch=_SETUP_BRANCH, commit=commit)
+    pr_url = land_workflows(target_dir, branch=_SETUP_BRANCH, commit=commit, repository=scope.repo)
     if pr_url == WORKFLOWS_ALREADY_INSTALLED:
         print_info(console, "Workflow files already present on this repository; nothing to land.")
     else:

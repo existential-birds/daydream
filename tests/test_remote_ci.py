@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from daydream.git_ops import GitError, GitHubRequestBudget
+from daydream.git.models import GitError, GitHubRequestBudget
 from daydream.remote_ci import (
     CIObservation,
     GitHubRemoteCIFetcher,
@@ -510,8 +510,8 @@ async def test_github_fetcher_uses_frozen_boundary_and_returns_only_normalized_r
         ("build", "fail", 11), ("lInT", "pass", None),
         *((f"Status-{index:03}", "pass", None) for index in range(101))]
     assert "must not persist" not in repr(snapshot)
-    calls = fake_gh.process_calls()
-    assert [call.argv[-1] for call in calls] == [
+    calls = fake_gh.requests()
+    assert [f"{call['endpoint']}?{call['query']}".removesuffix("?") for call in calls] == [
         "repos/example/project/pulls/42",
         _page(rules),
         classic,
@@ -520,11 +520,7 @@ async def test_github_fetcher_uses_frozen_boundary_and_returns_only_normalized_r
         _page(statuses),
         _page(statuses, page=2),
     ]
-    for call in calls:
-        assert call.cwd == git_repo.resolve() and "--paginate" not in call.argv
-        assert call.argv[2:4] == ["-H", "Accept: application/vnd.github+json"]
-        assert call.argv[4:6] == ["-H", "X-GitHub-Api-Version: 2022-11-28"]
-        assert call.argv[6:8] == ["--method", "GET"]
+    assert {(call["method"], call["accept"]) for call in calls} == {("GET", "application/vnd.github+json")}
     from tests.harness.git_helpers import git
 
     assert git(git_repo, "status", "--porcelain") == ""

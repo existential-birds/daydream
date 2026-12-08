@@ -1,12 +1,12 @@
 """Publish for review and fix phases."""
 
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import daydream
-from daydream import agent, git_ops, ui
+from daydream import agent, ui
 from daydream.deep.artifacts import (
     DeepArtifact,
     deep_dir,
@@ -18,7 +18,9 @@ from daydream.deep.evidence_reuse import (
     audit_payload,
     decide_reuse,
 )
-from daydream.git_ops import GitError, normalize_remote_url
+from daydream.git import worktree_state
+from daydream.git.models import GitError, GitPathState, MissingPath, RegularPath, RepoProvenance
+from daydream.git.repo import GitRepo
 from daydream.json_utils import atomic_write_json, read_json_object
 from daydream.phases.test_evidence import (
     TestAttemptEvidence,
@@ -35,9 +37,14 @@ from daydream.trajectory import (
 from daydream.workspace import WorkContext
 
 
-def require_empty_staged_index(work: WorkContext) -> git_ops.IndexSnapshot:
+def _pushed_repository(raw_remote: str | None) -> str | None:
+    provenance = None if raw_remote is None else RepoProvenance.from_remote_url(raw_remote)
+    return None if provenance is None or provenance.repository is None else provenance.repository.slug.lower()
+
+
+def require_empty_staged_index(work: WorkContext) -> worktree_state.IndexSnapshot:
     """Capture the pre-run index and reject any staged entry before mutation."""
-    snapshot = git_ops.snapshot_index(work.repo)
+    snapshot = worktree_state.snapshot_index(work.repo)
     if snapshot.paths:
         raise GitError(
             "Cannot start the fix cycle with staged changes. Unstage or commit "
@@ -50,35 +57,35 @@ def _stage_retained_once(
     work: WorkContext,
     *,
     retained_paths: frozenset[str],
-    retained_states: tuple[git_ops.GitPathState, ...],
-    initial_index: git_ops.IndexSnapshot,
-) -> tuple[git_ops.GitPathState, ...]:
+    retained_states: tuple[GitPathState, ...],
+    initial_index: worktree_state.IndexSnapshot,
+) -> tuple[GitPathState, ...]:
     """Validate the untouched index, then stage and validate retained paths once."""
     if initial_index.paths:
         raise GitError("Fix-cycle preflight index was not empty")
-    current_index = git_ops.snapshot_index(work.repo)
+    current_index = worktree_state.snapshot_index(work.repo)
     if current_index != initial_index:
         raise GitError("Index changed during the fix cycle; refusing to stage")
     expected_states = tuple(sorted(retained_states, key=lambda state: os.fsencode(state.path)))
     if frozenset(state.path for state in expected_states) != retained_paths:
         raise GitError("Retained path set does not match retained tree states")
-    current_states = git_ops.snapshot_worktree_paths(work.repo, retained_paths)
+    current_states = worktree_state.snapshot_worktree_paths(work.repo, retained_paths)
     if current_states != expected_states:
         raise GitError("Worktree changed after retained-tree verification")
     if not retained_paths:
         return ()
 
-    git_ops.stage_paths(work.repo, [Path(path) for path in sorted(retained_paths)])
-    staged_index = git_ops.snapshot_index(work.repo)
+    GitRepo(work.repo).stage_paths([Path(path) for path in sorted(retained_paths)])
+    staged_index = worktree_state.snapshot_index(work.repo)
     if frozenset(staged_index.paths) != retained_paths:
         raise GitError("Staged index path set does not match the retained path set")
-    staged_states = git_ops.snapshot_index_paths(work.repo, retained_paths)
+    staged_states = worktree_state.snapshot_index_paths(work.repo, retained_paths)
     # Git regular-file modes retain only the owner's executable bit. Keep
     # exact filesystem modes in retained/test/post-hook evidence and project
     # only this index comparison; staging does not chmod the worktree.
     expected_index_states = tuple(
-        replace(state, mode=0o100755 if state.mode & 0o100 else 0o100644)
-        if state.state == "regular" and state.mode is not None else state
+        state.model_copy(update={"mode": 0o100755 if state.mode & 0o100 else 0o100644})
+        if isinstance(state, RegularPath) else state
         for state in expected_states
     )
     if staged_states != expected_index_states:
@@ -91,33 +98,30 @@ def _verify_strict_commit_and_worktree(
     *,
     sha_before: str,
     retained_paths: frozenset[str],
-    staged_states: tuple[git_ops.GitPathState, ...],
+    staged_states: tuple[GitPathState, ...],
     precommit_paths: frozenset[str],
-    precommit_states: tuple[git_ops.GitPathState, ...],
+    precommit_states: tuple[GitPathState, ...],
 ) -> None:
     """Fail closed when commit hooks alter the commit, index, or worktree."""
-    committed_paths = frozenset(git_ops.diff_name_only_strict(work.repo, sha_before, "HEAD"))
+    committed_paths = frozenset(GitRepo(work.repo).changed_paths(sha_before, "HEAD"))
     if committed_paths != retained_paths:
         raise GitError("Committed path set does not match the validated staged index")
-    if git_ops.snapshot_commit_paths(work.repo, "HEAD", retained_paths) != staged_states:
+    if worktree_state.snapshot_commit_paths(work.repo, "HEAD", retained_paths) != staged_states:
         raise GitError("Committed content does not match the validated staged index")
 
-    post_index = git_ops.snapshot_index(work.repo)
+    post_index = worktree_state.snapshot_index(work.repo)
     if post_index.paths:
         raise GitError("Commit hooks left staged index changes")
     post_changed = frozenset(
-        git_ops.changed_paths_z(work.repo, "HEAD", include_runtime_artifacts=False)
+        GitRepo(work.repo).confined_changed_paths("HEAD", runtime_artifacts=False)
     )
     universe = precommit_paths | post_changed
     expected_by_path = {state.path: state for state in precommit_states}
     expected = tuple(
-        expected_by_path.get(
-            path,
-            git_ops.GitPathState(path=path, state="missing", mode=None, digest=None),
-        )
+        expected_by_path.get(path, MissingPath(path=path))
         for path in sorted(universe, key=os.fsencode)
     )
-    actual = git_ops.snapshot_worktree_paths(work.repo, universe)
+    actual = worktree_state.snapshot_worktree_paths(work.repo, universe)
     if actual != expected:
         raise GitError("Commit or validation hooks changed the worktree")
 
@@ -292,8 +296,8 @@ async def _do_commit(
     items: list[dict[str, Any]] | None = None,
     config: TestPolicy,
     retained_paths: frozenset[str] | None = None,
-    retained_states: tuple[git_ops.GitPathState, ...] | None = None,
-    initial_index: git_ops.IndexSnapshot | None = None,
+    retained_states: tuple[GitPathState, ...] | None = None,
+    initial_index: worktree_state.IndexSnapshot | None = None,
     recipe: TestRecipe | None = None,
     evidence: TestAttemptEvidence | None = None,
     retained_tree_key: str | None = None,
@@ -340,13 +344,14 @@ async def _do_commit(
         raise MissingTestCommandError(readiness.diagnostic)
     assert isinstance(readiness.value, tuple)
     cmd = list(readiness.value)
-    sha_before = git_ops.head_sha(work.repo)
+    git = GitRepo(work.repo)
+    sha_before = git.head_sha()
     # Runtime output may change during host phases. Tracked and retained paths
     # remain protected even when their names belong to the runtime namespace.
     precommit_paths = retained_paths | frozenset(
-        git_ops.changed_paths_z(work.repo, sha_before, include_runtime_artifacts=False)
+        git.confined_changed_paths(sha_before, runtime_artifacts=False)
     )
-    precommit_states = git_ops.snapshot_worktree_paths(work.repo, precommit_paths)
+    precommit_states = worktree_state.snapshot_worktree_paths(work.repo, precommit_paths)
     staged_states = _stage_retained_once(
         work, retained_paths=retained_paths, retained_states=retained_states, initial_index=initial_index,
     )
@@ -366,7 +371,7 @@ async def _do_commit(
                 precommit_states=precommit_states,
             )
         except GitError as exc:
-            local_sha = git_ops.head_sha(work.repo)
+            local_sha = git.head_sha()
             raise GitError(
                 f"Local commit {local_sha} was created, but {checked} validation "
                 f"failed; push blocked: {exc}"
@@ -378,12 +383,12 @@ async def _do_commit(
     # Issue #726 task 12: the commit is its own trajectory phase, so the
     # manifest can time it and tell it apart from test/hook/push phases.
     async with host_phase_scope(DaydreamPhase.COMMIT):
-        git_ops.commit_staged(work.repo, message)
+        git.commit_staged(message)
     _verify_strict("post-commit")
 
     # Reuse may skip Daydream's proactive test run after strict verification.
     # The repository's actual pre-push hook always runs during push_branch.
-    if push and git_ops.has_executable_pre_push_hook(work.repo):
+    if push and git.has_executable_pre_push_hook():
         reuse = _reuse_or_report(
             work, recipe, evidence, retained_tree_key, "pre-push", post_commit_verified=True
         )
@@ -404,19 +409,15 @@ async def _do_commit(
     # (issue #726 task 12).
     async with host_phase_scope(DaydreamPhase.PUSH):
         remote = "origin"
-        branch = git_ops.current_branch(work.repo)
+        branch = git.current_branch()
         if branch is None:
             raise GitError(
                 f"Cannot push: {work.repo} is in a detached-HEAD state "
                 "with no current branch"
             )
-        sha = git_ops.head_sha(work.repo)
-        raw_remote = git_ops.remote_url(work.repo, remote)
-        pushed_repository = None
-        if raw_remote is not None:
-            normalized_repository = normalize_remote_url(raw_remote)[0]
-            if normalized_repository is not None:
-                pushed_repository = normalized_repository.lower()
+        sha = git.head_sha()
+        raw_remote = git.remote_url(remote)
+        pushed_repository = _pushed_repository(raw_remote)
         attempted = PushReceipt(
             remote=remote,
             branch=branch,
@@ -424,11 +425,11 @@ async def _do_commit(
             pushed_repository=pushed_repository,
         )
         try:
-            git_ops.push_branch(work.repo, branch, remote=remote)
+            git.push_branch(branch, remote=remote)
             if (
-                git_ops.current_branch(work.repo) != branch
-                or git_ops.head_sha(work.repo) != sha
-                or git_ops.remote_url(work.repo, remote) != raw_remote
+                git.current_branch() != branch
+                or git.head_sha() != sha
+                or git.remote_url(remote) != raw_remote
             ):
                 raise GitError(
                     "Push verification failed: local branch, HEAD, or configured "
@@ -436,9 +437,7 @@ async def _do_commit(
                 )
             # Success requires the remote to actually hold the exact SHA
             # captured before push.
-            if not git_ops.remote_contains_commit(
-                work.repo, branch, sha, remote=remote
-            ):
+            if not git.remote_contains_commit(branch, sha, remote=remote):
                 raise GitError(
                     f"Push verification failed: remote {remote!r} does not report "
                     f"refs/heads/{branch} at {sha} after the push"
@@ -454,8 +453,8 @@ async def phase_commit_push(
     config: TestPolicy,
     items: list[dict[str, Any]] | None = None,
     retained_paths: frozenset[str] | None = None,
-    retained_states: tuple[git_ops.GitPathState, ...] | None = None,
-    initial_index: git_ops.IndexSnapshot | None = None,
+    retained_states: tuple[GitPathState, ...] | None = None,
+    initial_index: worktree_state.IndexSnapshot | None = None,
     recipe: TestRecipe | None = None,
     evidence: TestAttemptEvidence | None = None,
     retained_tree_key: str | None = None,

@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from daydream import git_ops
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.fix_isolation import FixIsolationRound
+from daydream.git import worktree_state
 from daydream.workspace import WorkContext
 from tests.harness.git_helpers import git
 from tests.test_deep_orchestrator import _merge_item
@@ -41,7 +41,7 @@ def test_round_recovers_parent_types_modes_ignored_owner_files_and_exact_index(
         git(target, "add", "-N", "intent.py")
     else:
         git(target, "update-index", "--assume-unchanged", "api.py")
-    index_before = git_ops.snapshot_raw_index(target)
+    index_before = worktree_state.snapshot_raw_index(target)
     item = {**_merge_item(1, "App.tsx", "high"), "item_uid": "item:1"}
     footprint = AuthorizedFixFootprint.build(target, {"api.py", "App.tsx", "README.md"}, [item])
     work = WorkContext(target, target, "main", git(target, "rev-parse", "main"), "feature",
@@ -64,7 +64,7 @@ def test_round_recovers_parent_types_modes_ignored_owner_files_and_exact_index(
         git(target, "add", "App.tsx")
         isolation.restore_parent()
         isolation.publish()
-        assert git_ops.snapshot_raw_index(target) == index_before
+        assert worktree_state.snapshot_raw_index(target) == index_before
         assert (target / "README.md").read_bytes() == original_readme
         assert (target / "api.py").read_bytes() == original_api
         assert stat.S_IMODE((target / "api.py").stat().st_mode) == 0o644

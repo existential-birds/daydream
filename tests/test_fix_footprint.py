@@ -10,16 +10,18 @@ import shutil
 import stat
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 import pytest
 
-from daydream import git_ops
 from daydream.backends import AgentEvent, Backend, ResultEvent
 from daydream.deep.scope_issues import ScopeEnforcementResult, enforce_authorized_fix_footprint
 from daydream.fix_footprint import AuthorizedFixFootprint
-from daydream.git_ops import GitError, GitPathState, WorktreeRollbackSnapshot
+from daydream.git import worktree_state
+from daydream.git.models import GitError, GitPathState
+from daydream.git.repo import GitRepo, literal
+from daydream.git.worktree_state import WorktreeRollbackSnapshot
 from daydream.phases import (
     phase_fix_parallel,
 )
@@ -40,6 +42,9 @@ from tests.harness.git_helpers import (
     write_and_stage,
 )
 
+if TYPE_CHECKING:
+    from tests.harness.fake_gh import FakeGh
+
 
 def _seed(repo: Path, files: dict[str, bytes]) -> None:
     for name, content in files.items():
@@ -58,17 +63,18 @@ def _enforce_fix(
     return enforce_authorized_fix_footprint(
         work_context(git_repo, run_id="test-run"), "HEAD", footprint, preexisting_untracked=preexisting_untracked,
         preexisting_gitlinks=preexisting_gitlinks, phase=phase, round_number=1, file_scope_issues=file_scope_issues,
+        repository="acme/widgets",
     )
 
 
 def _install_scope_boundary_shims(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fail_diff_path: str | None = None,
-    watched_paths: tuple[str, ...] = (), fail_issue_create: bool = False,
-) -> Path:
-    """Install executable Git/gh fakes while leaving production subprocess calls intact."""
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh, *,
+    fail_diff_path: str | None = None, watched_paths: tuple[str, ...] = (), fail_issue_create: bool = False,
+) -> list[dict[str, Any]]:
+    """Install a failing Git shim and answer issue filing through FakeGh; return the successful filings."""
     real_git = shutil.which("git")
     assert real_git is not None
-    bin_dir = tmp_path / "scope-bin"
+    bin_dir = git_repo.parent / "scope-bin"
     bin_dir.mkdir()
     git_script = bin_dir / "git"
     git_script.write_text(
@@ -87,46 +93,22 @@ def _install_scope_boundary_shims(
     )
     git_script.chmod(0o755)
 
-    record_path = tmp_path / "gh-calls.jsonl"
-    gh_script = bin_dir / "gh"
-    gh_script.write_text(
-        """#!/usr/bin/env python3
-import json
-import os
-from pathlib import Path
-import sys
-
-argv = sys.argv[1:]
-if argv[:2] == ["issue", "list"]:
-    record = Path(os.environ["P01_GH_RECORD"])
-    lines = record.read_text().splitlines() if record.is_file() else []
-    print(json.dumps([{"body": json.loads(line)["body"]} for line in lines]))
-    raise SystemExit(0)
-if argv[:2] != ["issue", "create"]:
-    print("unexpected gh invocation", file=sys.stderr)
-    raise SystemExit(2)
-body_path = Path(argv[argv.index("--body-file") + 1])
-watched = {
-    name: (Path.cwd() / name).read_bytes().hex()
-    for name in json.loads(os.environ["P01_GH_WATCHED"])
-}
-record = {"argv": argv, "body": body_path.read_text(), "watched": watched}
-with Path(os.environ["P01_GH_RECORD"]).open("a") as stream:
-    stream.write(json.dumps(record) + "\\n")
-if os.environ.get("P01_GH_FAIL") == "1":
-    print("offline", file=sys.stderr)
-    raise SystemExit(1)
-print("https://example.invalid/issues/1")
-""",
-        encoding="utf-8",
-    )
-    gh_script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("P01_GH_RECORD", str(record_path))
-    monkeypatch.setenv("P01_GH_WATCHED", json.dumps(watched_paths))
-    if fail_issue_create:
-        monkeypatch.setenv("P01_GH_FAIL", "1")
-    return record_path
+    filed: list[dict[str, Any]] = []
+    endpoint = "repos/acme/widgets/issues"
+
+    def create(payload: dict[str, Any]) -> dict[str, Any]:
+        # The watched bytes prove each filing happens only after its paths were restored.
+        filed.append({"body": payload["body"], "watched": {
+            name: (git_repo / name).read_bytes().hex() for name in watched_paths}})
+        return {"number": len(filed), "title": payload["title"], "body": payload["body"], "state": "open",
+                "html_url": "https://example.invalid/issues/1"}
+
+    fake_gh.set_response("POST", endpoint, {"__error__": "HTTP 503: offline"} if fail_issue_create else create)
+    fake_gh.set_response("GET", endpoint, lambda _payload: [
+        {"number": n, "title": "t", "body": call.payload["body"], "state": "open", "html_url": "u"}
+        for n, call in enumerate(fake_gh.calls("POST", endpoint), start=1)])
+    return filed
 
 
 def _items() -> list[dict[str, object]]:
@@ -168,7 +150,7 @@ def test_footprint_treats_reviewed_git_names_separately_from_model_paths(git_rep
             raise
         assert git_observed_path_is_confined(git_repo, reviewed_path)
         (git_repo / reviewed_path).write_bytes(b"reviewed\n")
-        reviewed = set(git_ops.changed_paths_z(git_repo, "HEAD"))
+        reviewed = set(GitRepo(git_repo).confined_changed_paths("HEAD"))
         assert reviewed == {reviewed_path}
         item = {"item_uid": "item:normal", "file": "normal.py"}
         named = {"item_uid": "item:named", "file": reviewed_path}
@@ -186,8 +168,8 @@ def test_footprint_treats_reviewed_git_names_separately_from_model_paths(git_rep
         if sibling == reviewed_path:
             continue
         (git_repo / sibling).write_bytes(b"sibling\n")
-        assert "+sibling" not in git_ops.diff_worktree_against(git_repo, "HEAD", [reviewed_path])
-        git_ops.restore_paths_from_ref(git_repo, "HEAD", [reviewed_path])
+        assert "+sibling" not in GitRepo(git_repo).diff("HEAD", paths=[literal(reviewed_path)])
+        GitRepo(git_repo).restore_paths_from_ref("HEAD", [reviewed_path])
         assert (git_repo / reviewed_path).read_bytes() == b"before\n"
         assert (git_repo / sibling).read_bytes() == b"sibling\n"
 
@@ -202,7 +184,7 @@ def test_preexisting_untracked_state_is_restored_exactly_and_new_residual_is_rem
     deleted = git_repo / "scratch-deleted"
     deleted.write_bytes(b"restore deleted bytes")
     deleted.chmod(0o600)
-    baseline = git_ops.snapshot_untracked_paths(git_repo)
+    baseline = worktree_state.snapshot_untracked_paths(git_repo)
     footprint = AuthorizedFixFootprint.build(git_repo, {"allowed.txt"}, [])
 
     (git_repo / "allowed.txt").write_bytes(b"authorized\n")
@@ -241,26 +223,26 @@ def test_preexisting_untracked_state_is_restored_exactly_and_new_residual_is_rem
 
 def test_scope_issue_diff_failure_skips_only_that_filing_after_restoring_all_residuals(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    fake_gh: FakeGh,
 ) -> None:
     _seed(git_repo, {"allowed.py": b"allowed\n", "outside-a.py": b"owner a\n", "outside-b.py": b"owner b\n"},)
     footprint = AuthorizedFixFootprint.build(git_repo, {"allowed.py"}, [])
-    index_before = git_ops.snapshot_index(git_repo)
+    index_before = worktree_state.snapshot_index(git_repo)
     (git_repo / "outside-a.py").write_bytes(b"unauthorized a\n")
     (git_repo / "outside-b.py").write_bytes(b"unauthorized b\n")
-    gh_record = _install_scope_boundary_shims(
-        tmp_path, monkeypatch, fail_diff_path="outside-a.py", watched_paths=("outside-a.py", "outside-b.py"),
+    calls = _install_scope_boundary_shims(
+        git_repo, monkeypatch, fake_gh, fail_diff_path="outside-a.py",
+        watched_paths=("outside-a.py", "outside-b.py"),
     )
     result = _enforce_fix(git_repo, footprint, phase="fix", preexisting_untracked={}, file_scope_issues=True)
 
     assert result.mutated is True
     assert (git_repo / "outside-a.py").read_bytes() == b"owner a\n"
     assert (git_repo / "outside-b.py").read_bytes() == b"owner b\n"
-    assert git_ops.snapshot_index(git_repo) == index_before
+    assert worktree_state.snapshot_index(git_repo) == index_before
     assert [(event.action, event.path) for event in footprint.events if event.origin == "guard"] == [
         ("restore", "outside-a.py"), ("restore", "outside-b.py"),
     ]
-    assert gh_record.is_file()
-    calls = [json.loads(line) for line in gh_record.read_text().splitlines()]
     assert len(calls) == 1
     assert calls[0]["watched"] == {"outside-a.py": b"owner a\n".hex(), "outside-b.py": b"owner b\n".hex()}
     assert "outside-b.py" in calls[0]["body"]
@@ -273,36 +255,33 @@ def test_scope_issue_diff_failure_skips_only_that_filing_after_restoring_all_res
     assert "outside-a.py" not in warning_output
 
 def test_scope_issue_filing_failure_occurs_after_verified_restore_and_is_best_effort(
-    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh,
 ) -> None:
     _seed(git_repo, {"allowed.py": b"allowed\n", "outside.py": b"owner\n"})
     footprint = AuthorizedFixFootprint.build(git_repo, {"allowed.py"}, [])
     (git_repo / "outside.py").write_bytes(b"unauthorized\n")
-    gh_record = _install_scope_boundary_shims(
-        tmp_path, monkeypatch, watched_paths=("outside.py",), fail_issue_create=True,
-    )
+    _install_scope_boundary_shims(git_repo, monkeypatch, fake_gh, fail_issue_create=True)
     result = _enforce_fix(git_repo, footprint, phase="fix", preexisting_untracked={}, file_scope_issues=True)
 
     assert result.mutated is True
     assert (git_repo / "outside.py").read_bytes() == b"owner\n"
-    calls = [json.loads(line) for line in gh_record.read_text().splitlines()]
-    assert len(calls) == 1
-    assert calls[0]["watched"] == {"outside.py": b"owner\n".hex()}
-    assert "+unauthorized" in calls[0]["body"]
+    (call,) = fake_gh.calls("POST", "repos/acme/widgets/issues")
+    assert "+unauthorized" in call.payload["body"]
     # An identical edit already carried by an open issue is restored without a duplicate filing.
     (git_repo / "outside.py").write_bytes(b"unauthorized\n")
     assert _enforce_fix(git_repo, footprint, phase="fix", preexisting_untracked={}, file_scope_issues=True).mutated
     assert (git_repo / "outside.py").read_bytes() == b"owner\n"
-    assert len(gh_record.read_text().splitlines()) == 1
+    assert len(fake_gh.calls("POST", "repos/acme/widgets/issues")) == 1
 
 @pytest.mark.asyncio
 async def test_parallel_fix_cancellation_closes_backend_before_restoring_round_index(git_repo: Path,) -> None:
 
 
     _seed(git_repo, {"a.py": b"A = 1\n"})
-    round_index = git_ops.snapshot_index(git_repo)
+    round_index = worktree_state.snapshot_index(git_repo)
     snapshot = WorktreeRollbackSnapshot(
-        ref="HEAD", index=round_index, path_states=git_ops.snapshot_worktree_paths(git_repo, ["a.py"]), untracked={},
+        ref="HEAD", index=round_index, untracked={},
+        path_states=worktree_state.snapshot_worktree_paths(git_repo, ["a.py"]),
     )
     item = {"id": 1, "item_uid": "item:a", "file": "a.py", "description": "a"}
     footprint = AuthorizedFixFootprint.build(git_repo, {"a.py"}, [item])
@@ -336,7 +315,7 @@ async def test_parallel_fix_cancellation_closes_backend_before_restoring_round_i
         task_group.cancel_scope.cancel()
 
     assert stream_closed.is_set()
-    assert git_ops.snapshot_index(git_repo) == round_index
+    assert worktree_state.snapshot_index(git_repo) == round_index
     assert (git_repo / "a.py").read_bytes() == b"A = 1\n"
 
 @pytest.mark.asyncio
@@ -349,7 +328,7 @@ async def test_fanout_cancellation_and_index_restore_failure_are_both_reported(g
     with pytest.raises(BaseExceptionGroup) as raised:
         async with _isolated_fix_fanout(
             work_context(git_repo, run_id="test-run"), footprint,
-            file_scope_issues=False, auth=git_ops.INHERIT_GITHUB_AUTH,
+            file_scope_issues=False, auth=None, repository=None,
         ):
             lock.write_bytes(b"held")
             raise asyncio.CancelledError("primary cancellation")
@@ -372,11 +351,11 @@ def test_authorized_symlink_substitution_fails_before_read_restore_or_stage(git_
     assert "nested/allowed.txt" in footprint.run_allowed_paths
     for paths in ({"nested/allowed.txt"}, {"allowed.txt"}):
         with pytest.raises(GitError, match="not confined"):
-            git_ops.snapshot_worktree_paths(git_repo, frozenset(paths))
+            worktree_state.snapshot_worktree_paths(git_repo, frozenset(paths))
         with pytest.raises(GitError, match="not confined"):
-            git_ops.restore_worktree_paths_from_ref(git_repo, "HEAD", frozenset(paths))
+            worktree_state.restore_worktree_paths_from_ref(git_repo, "HEAD", frozenset(paths))
         with pytest.raises(GitError, match="not confined"):
-            git_ops.stage_paths(git_repo, [Path(next(iter(paths)))])
+            GitRepo(git_repo).stage_paths([Path(next(iter(paths)))])
     assert (outside / "allowed.txt").read_bytes() == b"outside"
 
 def _add_gitlink(git_repo: Path) -> Path:
@@ -391,8 +370,9 @@ def _add_gitlink(git_repo: Path) -> Path:
 
 def _gitlink_rollback_snapshot(repo: Path, path: str = "dependency") -> WorktreeRollbackSnapshot:
     return WorktreeRollbackSnapshot(
-        ref="HEAD", index=git_ops.snapshot_index(repo), path_states=git_ops.snapshot_worktree_paths(repo, [path]),
-        untracked=git_ops.snapshot_untracked_paths(repo),
+        ref="HEAD", index=worktree_state.snapshot_index(repo),
+        path_states=worktree_state.snapshot_worktree_paths(repo, [path]),
+        untracked=worktree_state.snapshot_untracked_paths(repo),
     )
 
 def test_dirty_gitlink_cannot_claim_evidence_or_be_rolled_back(git_repo: Path,) -> None:
@@ -402,14 +382,14 @@ def test_dirty_gitlink_cannot_claim_evidence_or_be_rolled_back(git_repo: Path,) 
     original_head = _git(nested, "rev-parse", "HEAD")
     (nested / "source.py").write_bytes(b"owner dirty bytes\n")
     with pytest.raises(GitError, match="dirty gitlink"):
-        git_ops.snapshot_worktree_paths(git_repo, ["dependency"])
+        worktree_state.snapshot_worktree_paths(git_repo, ["dependency"])
     write_and_stage(git_repo, "agent-staged.txt", b"agent index mutation\n")
     with pytest.raises(GitError, match="dirty gitlink"):
-        git_ops.restore_group_from_snapshot(git_repo, snapshot, ["dependency"])
+        worktree_state.restore_group_from_snapshot(git_repo, snapshot, ["dependency"])
 
     assert _git(nested, "rev-parse", "HEAD") == original_head
     assert (nested / "source.py").read_bytes() == b"owner dirty bytes\n"
-    assert git_ops.snapshot_index(git_repo) == snapshot.index
+    assert worktree_state.snapshot_index(git_repo) == snapshot.index
     assert (git_repo / "agent-staged.txt").read_bytes() == b"agent index mutation\n"
 
 def test_scope_guard_restores_pre_run_non_index_gitlink_checkout(git_repo: Path) -> None:
@@ -418,7 +398,7 @@ def test_scope_guard_restores_pre_run_non_index_gitlink_checkout(git_repo: Path)
     _seed(nested, {"source.py": b"value = 2\n"})
     protected = _git(nested, "rev-parse", "HEAD")
     assert protected != indexed
-    gitlinks = git_ops.snapshot_worktree_gitlinks(git_repo)
+    gitlinks = worktree_state.snapshot_worktree_gitlinks(git_repo)
     footprint = AuthorizedFixFootprint.build(git_repo, set(), [])
     _git(nested, "checkout", "--detach", indexed)
     result = _enforce_fix(

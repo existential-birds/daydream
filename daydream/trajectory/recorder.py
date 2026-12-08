@@ -671,13 +671,6 @@ class EvidenceRecorder:
             raise _EvidenceIncomplete(f"evidence document is incomplete ({self._journal.failure or 'not sealed'})")
         registry._publish(self, "partial" if failed else "complete", self._run_ended_at, [self._reference()])
 
-    def completed_child_documents(self) -> tuple[TrajectoryDocumentReference, ...]:
-        """Return the run's completed child references in trajectory-id order."""
-        registry = self._signal_registry
-        if registry is None:
-            raise RuntimeError("recorder is not active")
-        return tuple(reference for _, reference in sorted(registry._completed.items()))
-
     def current_document(self) -> TrajectoryDocumentReference:
         """Reference this live document's accepted prefix."""
         return self._reference()

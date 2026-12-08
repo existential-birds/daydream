@@ -10,10 +10,11 @@ from typing import Any
 
 import pytest
 
-from daydream import git_ops, runner
+from daydream import runner
 from daydream.backends import BackendExecutionInput, create_backend as real_create_backend
 from daydream.config import PHASE_DEFAULT_MODELS
 from daydream.dataset import LocalRecordStore
+from daydream.git.models import EnvTokenAuth
 from daydream.github_app import GitHubExecutionInput
 from daydream.repo_config import PhaseSettings, RepoConfig
 from daydream.review_result import FinalizedReview
@@ -68,7 +69,7 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
     }
     backend_input = BackendExecutionInput.from_environment(environment, backend="codex")
     execution = runner.RunnerExecutionInput(
-        BackendInputs(backend_input), GitHubExecutionInput(git_ops.StaticGitHubAuth(environment)),
+        BackendInputs(backend_input), GitHubExecutionInput(EnvTokenAuth(token="embedded-token")),
     )
     created: list[str] = []
 

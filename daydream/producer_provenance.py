@@ -10,8 +10,8 @@ from importlib.metadata import distribution
 from pathlib import Path
 
 import daydream
-from daydream import git_ops
-from daydream.git_ops import GitError
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 
 
 def _install_source() -> str:
@@ -33,12 +33,12 @@ def capture_producer_provenance() -> dict[str, str | bool]:
     """Capture version, install source, commit, dirty state, and image digest independently."""
     package_dir = Path(daydream.__file__).parent
     try:
-        commit = git_ops.head_sha(package_dir)
+        commit = GitRepo(package_dir).head_sha()
     except GitError:
         commit = "unknown"
     dirty: bool | str
     try:
-        dirty = bool(git_ops.status_porcelain(package_dir))
+        dirty = bool(GitRepo(package_dir).status_porcelain())
     except GitError:
         dirty = "unknown"
     return {

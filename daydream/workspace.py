@@ -1,7 +1,4 @@
-"""Open in-place, ephemeral worktree, and independent audit workspaces.
-
-All Git operations pass through git_ops.
-"""
+"""Open in-place, ephemeral worktree, and independent audit workspaces."""
 
 from __future__ import annotations
 
@@ -16,7 +13,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, AsyncIterator, Iterable
 
-from daydream import git_ops
 from daydream.artifacts.models import ArtifactVisibilityError, PrivateWorkspaceOwner
 from daydream.artifacts.workspace_owner import (
     CodeWorkspace,
@@ -25,11 +21,14 @@ from daydream.artifacts.workspace_owner import (
     resolve_private_workspace_owner,
     validate_private_workspace_owner,
 )
-from daydream.git_ops import BranchNotFoundError, GitError
+from daydream.git.github import GitHubClient, open_pull_requests
+from daydream.git.models import BranchNotFoundError, GitError, GitHubAuth, RepoId, SnapshotPreparationError
+from daydream.git.repo import GitRepo
+from daydream.git.worktree_state import writable_copy
 
 if TYPE_CHECKING:
-    from daydream.git_ops.captured_source import CapturedSource
-    from daydream.pr_review import PRInfo
+    from daydream.git.snapshot import IsolatedRepo
+    from daydream.review_publish.models import PRInfo
 
 
 def reject_public_operational_storage(source: Path) -> None:
@@ -90,7 +89,7 @@ class WorkContext:
     head_sha: str | None
     is_ephemeral: bool
     run_id: str
-    captured_source: CapturedSource | None = field(default=None, kw_only=True, repr=False, compare=False)
+    captured_source: IsolatedRepo | None = field(default=None, kw_only=True, repr=False, compare=False)
     review_pr: PRInfo | None = field(default=None, kw_only=True, repr=False, compare=False)
     reviewed_worktree: str | None = field(default=None, kw_only=True, repr=False, compare=False)
 
@@ -104,9 +103,15 @@ class WorkContext:
         return self.head_sha is None
 
     @property
-    def checkout(self) -> Path | CapturedSource:
+    def checkout(self) -> Path | IsolatedRepo:
         """What the run's models read: the captured source when there is one, else ``repo``."""
         return self.repo if self.captured_source is None else self.captured_source
+
+    @property
+    def source_git(self) -> GitRepo:
+        """Git for ``source``: a prepared immutable tree reads its private storage, never discovered storage."""
+        captured = self.captured_source
+        return captured.git if captured is not None and captured.root == self.source else GitRepo(self.source)
 
 
 
@@ -122,7 +127,7 @@ async def open_workspace(
     skip_tests: bool,
     allow_unborn: bool = False,
     private_owner: PrivateWorkspaceOwner | None = None,
-    auth: git_ops.GitHubAuth = git_ops.INHERIT_GITHUB_AUTH,
+    auth: GitHubAuth | None = None, repository: str | None = None,
 ) -> AsyncIterator[WorkContext]:
     """Open in-place unless ``branch`` or ``force_ephemeral`` requests a detached worktree.
 
@@ -135,19 +140,19 @@ async def open_workspace(
     requires explicit opt-in, a symbolic HEAD, and no branch/base/ephemeral override.
     Mode-specific wrong-branch checks belong to the runner.
     """
-    git_ops.assert_is_worktree(source)
+    GitRepo(source).assert_is_worktree()
     if private_owner is None:
         private_owner = resolve_private_workspace_owner(source)
     else:
         validate_private_workspace_owner(private_owner, source=source)
     source = private_owner.source
-    source_code = CodeWorkspace(source)
+    source_code, source_git = CodeWorkspace(source), GitRepo(source)
     reject_public_operational_storage(source)
 
-    if allow_unborn and source_code.run(lambda: git_ops.is_unborn_head(source)):
+    if allow_unborn and source_code.run(source_git.is_unborn_head):
         if branch is not None or base is not None or force_ephemeral:
             raise UnbornWorkspaceError("unborn improve requires an in-place checkout without branch/base overrides")
-        symbolic = source_code.run(lambda: git_ops.symbolic_head(source, strict=True))
+        symbolic = source_code.run(lambda: source_git.symbolic_head(strict=True))
         if symbolic is None:
             raise UnbornWorkspaceError("unborn improve requires a symbolic HEAD")
         yield WorkContext(
@@ -161,10 +166,10 @@ async def open_workspace(
 
     if is_ephemeral:
         # Fetch from the source -- the ephemeral worktree does not exist yet.
-        source_code.run(lambda: git_ops.fetch(source))
+        source_code.run(source_git.fetch)
 
-    resolved_ref = source_code.run(lambda: _resolve_ref(source, branch)) if is_ephemeral else None
-    base_branch = source_code.run(lambda: _resolve_base(source, branch, base, auth=auth))
+    resolved_ref = source_code.run(lambda: _resolve_ref(source_git, branch)) if is_ephemeral else None
+    base_branch = source_code.run(lambda: _resolve_base(source_git, branch, base, auth=auth, repository=repository))
 
     run_id = _make_run_id()
     worktree_path: Path | None = None
@@ -174,7 +179,7 @@ async def open_workspace(
             assert resolved_ref is not None  # narrows for the type-checker
             assert operational_root is not None
             worktree_path = operational_root / run_id
-            source_code.run(lambda: git_ops.worktree_add(source, worktree_path, resolved_ref, detach=True))
+            source_code.run(lambda: source_git.worktree_add(worktree_path, resolved_ref))
             repo = worktree_path
         else:
             repo = source
@@ -182,20 +187,20 @@ async def open_workspace(
         # Validate the resolved base exists relative to the working repo.
         # --base accepts any commit-ish (SHA, tag, relative expr), so use
         # ref_exists rather than the named-ref-only branch_exists.
-        code = CodeWorkspace(repo)
+        code, git = CodeWorkspace(repo), GitRepo(repo)
         if is_ephemeral:
             source_code.run(lambda: code.run(lambda: copy_files_into_ephemeral(
                 source, repo, configured=copy_paths, extra=extra_copy, skip=skip_tests,
             )))
-        if not code.run(lambda: git_ops.ref_exists(repo, base_branch)):
+        if not code.run(lambda: git.ref_exists(base_branch)):
             raise BranchNotFoundError(f"base ref '{base_branch}' not found in {repo}")
 
-        base_sha = code.run(lambda: git_ops.merge_base(repo, base_branch))
+        base_sha = code.run(lambda: git.merge_base(base_branch))
         if base_sha is None:
             raise BranchNotFoundError(f"could not resolve merge-base for '{base_branch}' in {repo}")
 
-        head_sha = code.run(lambda: git_ops.head_sha(repo))
-        head_branch = code.run(lambda: git_ops.current_branch(repo))
+        head_sha = code.run(git.head_sha)
+        head_branch = code.run(git.current_branch)
 
         ctx = WorkContext(
             repo=repo,
@@ -260,58 +265,54 @@ async def open_audit_workspace(
     active, in which case that primary error is retained and cleanup is warned.
     """
     if (branch_base_ref is None) != (expected_head_sha is None):
-        raise git_ops.SnapshotPreparationError(
+        raise SnapshotPreparationError(
             "audit snapshot branch-base inputs must be paired"
         )
     source = source.resolve(strict=True)
-    git_ops.assert_is_worktree(source)
+    source_git = GitRepo(source)
+    source_git.assert_is_worktree()
     temporary = tempfile.TemporaryDirectory(prefix=f"daydream-audit-{run_id}-")
     primary_error = False
     try:
         branch_base_sha: str | None = None
         if branch_base_ref is not None and expected_head_sha is not None:
             try:
-                current_head = git_ops.head_sha(source)
+                current_head = source_git.head_sha()
                 if current_head != expected_head_sha:
-                    raise git_ops.SnapshotPreparationError(
+                    raise SnapshotPreparationError(
                         "source HEAD changed after workspace resolution"
                     )
-                branch_base_sha = git_ops.resolve_diff_merge_base(
-                    source, branch_base_ref, expected_head_sha
-                )
-            except git_ops.SnapshotPreparationError:
+                branch_base_sha = source_git.resolve_diff_merge_base(branch_base_ref, expected_head_sha)
+            except SnapshotPreparationError:
                 raise
-            except git_ops.GitError as exc:
-                raise git_ops.SnapshotPreparationError(
+            except GitError as exc:
+                raise SnapshotPreparationError(
                     "cannot resolve branch-focus diff merge-base"
                 ) from exc
         temporary_root = Path(temporary.name).resolve()
         if source.is_relative_to(temporary_root) or temporary_root.is_relative_to(source):
-            raise git_ops.SnapshotPreparationError("audit temporary directory must be outside source")
-        snapshot = git_ops.prepare_independent_snapshot(
-            source, temporary_root / "repo", include_untracked=False,
-        )
+            raise SnapshotPreparationError("audit temporary directory must be outside source")
+        snapshot = writable_copy(source, temporary_root / "repo", include_untracked=False)
         if expected_head_sha is not None and branch_base_sha is not None:
             try:
-                snapshot_head = git_ops.head_sha(snapshot.repo)
-                base_present = git_ops.commit_exists(snapshot.repo, branch_base_sha)
-                base_is_ancestor = base_present and git_ops.is_ancestor(
-                    snapshot.repo, branch_base_sha, expected_head_sha
-                )
-            except git_ops.GitError as exc:
-                raise git_ops.SnapshotPreparationError(
+                snapshot_git = GitRepo(snapshot.repo)
+                snapshot_head = snapshot_git.head_sha()
+                base_present = snapshot_git.sha(branch_base_sha) is not None
+                base_is_ancestor = base_present and snapshot_git.is_ancestor(branch_base_sha, expected_head_sha)
+            except GitError as exc:
+                raise SnapshotPreparationError(
                     "cannot verify branch-focus commits in audit snapshot"
                 ) from exc
             if snapshot_head != expected_head_sha:
-                raise git_ops.SnapshotPreparationError(
+                raise SnapshotPreparationError(
                     "audit snapshot HEAD does not match the recorded source HEAD"
                 )
             if not base_present:
-                raise git_ops.SnapshotPreparationError(
+                raise SnapshotPreparationError(
                     "branch-focus diff base object is missing from audit snapshot"
                 )
             if not base_is_ancestor:
-                raise git_ops.SnapshotPreparationError(
+                raise SnapshotPreparationError(
                     "branch-focus diff base is not an ancestor of audit snapshot HEAD"
                 )
         yield AuditWorkspace(
@@ -410,21 +411,20 @@ def _make_run_id() -> str:
     return f"{timestamp}-{secrets.token_hex(4)}"
 
 
-def _resolve_ref(source: Path, branch: str | None) -> str:
+def _resolve_ref(source: GitRepo, branch: str | None) -> str:
     """Resolve the git ref to check out in the ephemeral worktree."""
     if branch is None:
-        return git_ops.head_sha(source)
+        return source.head_sha()
 
-    if not git_ops.branch_exists(source, branch):
-        raise BranchNotFoundError(f"branch '{branch}' not found locally or on origin in {source}")
+    if not source.branch_exists(branch):
+        raise BranchNotFoundError(f"branch '{branch}' not found locally or on origin in {source.root}")
 
     # Emit the staleness warning when the requested branch is also the
     # currently checked out branch in source. ``upstream_ahead_count`` returns
     # 0 (rather than raising) when no upstream is configured -- the message
     # still mentions the count for transparency.
-    current = git_ops.current_branch(source)
-    if current == branch:
-        ahead = git_ops.upstream_ahead_count(source, branch)
+    if source.current_branch() == branch:
+        ahead = source.upstream_ahead_count(branch)
         from daydream.agent import console
         from daydream.ui import print_warning
 
@@ -438,26 +438,20 @@ def _resolve_ref(source: Path, branch: str | None) -> str:
 
 
 def _resolve_base(
-    source: Path, branch: str | None, base: str | None, *,
-    auth: git_ops.GitHubAuth = git_ops.INHERIT_GITHUB_AUTH,
+    source: GitRepo, branch: str | None, base: str | None, *, auth: GitHubAuth | None, repository: str | None,
 ) -> str:
-    """Pick the base branch per the locked resolution rules."""
+    """An explicit base, else the branch's open PR base, else the repository default branch."""
     if base is not None:
         return base
-    if branch is None or shutil.which("gh") is None:
-        return git_ops.default_branch(source)
-    prs: list[object] = []
+    target = RepoId.parse(repository) if repository is not None else None
+    if branch is None or target is None:
+        return source.default_branch()
     try:
-        prs = list(git_ops.gh_pr_list_for_branch(source, branch, auth=auth))
+        pulls = open_pull_requests(GitHubClient(auth), target, branch)
     except GitError as exc:
         _logger.debug("PR base lookup failed for branch %r: %s", branch, exc)
-    if not prs:
-        _logger.debug("gh_pr_list_for_branch returned empty for branch %r", branch)
-    for pr in prs:
-        base_ref = pr.get("baseRefName") if isinstance(pr, dict) else None
-        if isinstance(base_ref, str) and base_ref:
-            return base_ref
-    return git_ops.default_branch(source)
+        pulls = []
+    return pulls[0].base.ref if pulls else source.default_branch()
 
 
 def _resolve_copy_entries(source: Path, configured: list[str] | None) -> list[Path]:
@@ -469,4 +463,5 @@ def _resolve_copy_entries(source: Path, configured: list[str] | None) -> list[Pa
     candidates.extend(p.name for p in source.glob(_DEFAULT_COPY_GLOB))
 
     unique = _dedupe_ordered(candidates)
-    return [p for p in unique if git_ops.check_ignore(source, str(p))]
+    git = GitRepo(source)
+    return [p for p in unique if git.check_ignore(str(p))]

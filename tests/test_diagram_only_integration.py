@@ -14,11 +14,12 @@ from typing import Any
 
 import pytest
 
-from daydream import git_ops
 from daydream.config import DIAGRAM_MAX_NODES
 from daydream.findings import FINDINGS_SCHEMA_VERSION, write_findings_artifact
-from daydream.pr_review import parse_diagram_markers, validate_diagram_payload
-from daydream.reviews.identity import diagram_marker
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
+from daydream.review_publish.models import diagram_marker, parse_diagram_markers
+from daydream.reviews.diagrams import validate_diagram_payload
 from daydream.run_spec import DiagramKind, DiagramOnlyMode, DiscoverRepo, LocalCheckout, PinnedPRTarget, PinnedRepo
 from daydream.runner import run
 from daydream.trajectory import RUN_DOCUMENT_NAME
@@ -43,7 +44,7 @@ def diagram_run(monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., Any], 
     """Run a ``--diagram-only`` flow with a diagram-scripted stub backend."""
     for module in (
         "daydream.deep.diagram_steps", "daydream.phases",
-        "daydream.runner", "daydream.pr_review",
+        "daydream.runner", "daydream.review_publish.publish",
     ):
         silence_console(module)
     # The orchestrator's error panels stay observable: a run that refuses to
@@ -128,7 +129,7 @@ async def test_second_diagram_run_minimizes_only_its_own_kind(
     fake_gh.serve_open_pr(target)
     monkeypatch.setenv("DAYDREAM_BOT_HANDLE", "daydream")
 
-    head = git_ops.head_sha(target)
+    head = GitRepo(target).head_sha()
 
     fake_gh.serve_prior_issue_comments([{"id": 1, "node_id": "IC_prior_sequence",
                 "body": f"{diagram_marker('sequence', head)}\n\nold sequence",
@@ -240,16 +241,16 @@ async def test_findings_out_rejects_dirty_moved_or_unresolved_heads_before_diagr
         "headRepositoryOwner": {"login": "acme"}, "url": "https://github.com/acme/widgets/pull/7", "body": ""})
     exit_code, panel = await export()
     assert exit_code == 1
-    assert base[:12] in panel and git_ops.head_sha(target)[:12] in panel
+    assert base[:12] in panel and GitRepo(target).head_sha()[:12] in panel
     assert "re-run against the new head" in panel
     exit_code, _ = await diagram_run(target, diagram="flowchart", specs={"flowchart": [dr.flowchart_spec()]})
     assert exit_code == 1 and _issue_comments(fake_gh) == []
 
     def explode(*_a: Any, **_k: Any) -> Any:
-        raise git_ops.GitError("gh pr view: connection reset")
+        raise GitError("GitHub GET pulls failed: connection reset")
 
-    monkeypatch.setattr("daydream.deep.orchestrator.find_pr_by_number", explode)
-    monkeypatch.setattr("daydream.deep.orchestrator.find_open_pr", explode)
+    monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", explode)
+    monkeypatch.setattr("daydream.review_publish.placement.find_open_pr", explode)
     exit_code, panel = await export()
     assert exit_code == 1
     assert "Unable to resolve pull request for findings export" in panel
@@ -267,7 +268,7 @@ async def test_phase_b_reposts_a_diagram_artifact_without_any_checkout(
     head_sha = artifact["head_sha"]
     fake_gh.set_response("GET", "repos/acme/widgets/contents/app/pipeline.py",
         value={"type": "file", "path": "app/pipeline.py", "sha": "d" * 40, "encoding": "base64",
-            "content": base64.b64encode(git_ops.show(target, head_sha, "app/pipeline.py")).decode(),
+            "content": base64.b64encode(GitRepo(target).show(head_sha, "app/pipeline.py")).decode(),
         },
     )
 
@@ -280,9 +281,8 @@ async def test_phase_b_reposts_a_diagram_artifact_without_any_checkout(
     posted = _issue_comments(fake_gh)
     assert len(posted) == 1
     assert expected in posted[0]["body"]
-    assert [call.endpoint for call in fake_gh.calls("GET")].count(
-        f"repos/acme/widgets/contents/app/pipeline.py?ref={head_sha}"
-    ) == 1
+    assert [(call.endpoint, call.query) for call in fake_gh.calls("GET")].count(
+        ("repos/acme/widgets/contents/app/pipeline.py", f"ref={head_sha}")) == 1
 
 _INVALID_REFERENCES: list[tuple[str, Callable[[dict[str, Any]], Any], str]] = [
     ("sequence", lambda s: s["participants"].append(s["participants"][0]), "duplicate participant"),
@@ -336,7 +336,8 @@ async def test_pr_lookup_failure_in_diagram_only_mode_exits_one_with_diagnostic(
 ) -> None:
     """An operational lookup failure is reported, not misclassified as absence."""
     target = dr.build_cross_module_repo(tmp_path)
-    fake_gh.set_response("pr-view", value={"__error__": "authentication required"})
+    fake_gh.set_response("repo-view", value="acme/widgets")
+    fake_gh.set_response("GET", "repos/acme/widgets/pulls", {"__error__": "authentication required (HTTP 401)"})
     errors: list[tuple[str, str]] = []
     monkeypatch.setattr(
         "daydream.deep.diagram_steps.print_error", lambda _console, title, message: errors.append((title, message)),

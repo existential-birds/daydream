@@ -8,7 +8,10 @@ from pathlib import Path
 import pytest
 
 from daydream.commands.admin import summarize
+from daydream.pricing import MODEL_PRICES
+from daydream.review_publish.models import RunUsageSummary, render_run_info, usage_from_documents
 from daydream.trajectory import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME
+from daydream.trajectory.billing import UsageLedger
 from tests.harness.trajectory import evidence_document
 
 _FIXTURE_DIR = Path(__file__).parent / "fixtures" / "trajectories"
@@ -103,3 +106,20 @@ def test_summarize_uses_user_price_override_for_unknown_model(
     assert "not in the price table" not in out
 
 # --- Per-phase token cells reflect whole-invocation usage --------------------
+
+
+def test_run_info_folds_forks_by_phase_and_never_shows_unknown_cost_as_zero() -> None:
+    """Parent and fork documents fold into one per-phase table; a ledger's unobserved cost renders a dash."""
+    views = [json.loads(path.read_text()) for path in (_DEEP_PARENT, _DEEP_FORK_A, _DEEP_FORK_B)]
+    out = render_run_info(usage_from_documents(views, MODEL_PRICES))
+    assert "- **Cost:** $0.19" in out
+    assert "- **Tokens:** 14,000 in (7,300 cached, 52% hit) → 3,000 out" in out
+    assert "| Review | 8,000 (50%) | 1,500 | $0.10 |" in out
+    assert "| Fix | 5,000 (50%) | 1,300 | $0.07 |" in out
+    ledger = UsageLedger()
+    ledger.charge(phase="review", prompt_tokens=10, completion_tokens=-1, cached_tokens=20, cost_usd=0.001)
+    ledger.charge(phase="fix", prompt_tokens=None, completion_tokens=None, cached_tokens=None, cost_usd=None)
+    live = render_run_info(RunUsageSummary.from_ledger(ledger))
+    for line in ("- **Cost:** —", "- **Tokens:** 10 in (10 cached, 100% hit) → 0 out",
+                 "| Review | 10 (100%) | 0 | <$0.01 |", "| Fix | 0 | 0 | — |"):
+        assert line in live

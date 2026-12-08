@@ -1,8 +1,8 @@
 """Strict findings handoff from unprivileged analysis to privileged posting.
 
 Artifacts carry raw finding fields and placement, never rendered comments. The
-poster validates size, schema and event identity before rendering without PR
-checkout access. Dependencies flow from findings to pr_review.
+poster validates size, schema and event identity, reconciles prior bot comments and
+publishes without PR checkout access.
 """
 
 from __future__ import annotations
@@ -11,19 +11,27 @@ import copy
 import hashlib
 import json
 import logging
-from collections.abc import Mapping
-from dataclasses import dataclass, fields, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jsonschema
 
-from daydream import git_ops, pr_review
+from daydream.git.models import RepoId
 from daydream.immutable_review import IMMUTABLE_REVIEW_INPUT_SCHEMA, validate_immutable_input
 from daydream.json_utils import atomic_write_bytes, validate_json_schema
 from daydream.output_schema import strict_object
-from daydream.pr_review import ParsedIssue, PRInfo
 from daydream.review_budget import ReasonCode
+from daydream.review_publish.models import (
+    FindingPlacement,
+    InlineComment,
+    PRInfo,
+    ReviewFinding,
+    placement_entry,
+    placement_from_entry,
+)
+from daydream.review_publish.placement import place_findings
 from daydream.review_reporting import REVIEW_CONTEXT_SCHEMA
 from daydream.review_result import (
     RUN_TARGET_DECISIONS_MAX_BYTES,
@@ -31,6 +39,10 @@ from daydream.review_result import (
     published_attribution_bytes,
     validate_terminal_result,
 )
+
+if TYPE_CHECKING:
+
+    from daydream.git.repo import GitRepo
 
 FINDINGS_SCHEMA_VERSION = 6
 IMMUTABLE_FINDINGS_SCHEMA_VERSION = 7
@@ -133,23 +145,6 @@ class FindingsValidationError(Exception):
 
 
 @dataclass
-class ArtifactFinding:
-    """Validated finding with placement, identity and approval-gate severity.
-
-    Non-inline placements have no line; body remains raw until posting.
-    """
-
-    fingerprint: str
-    path: str
-    line: int | None
-    placement: str
-    title: str
-    body: str
-    severity: str | None
-    confidence: str | None
-
-
-@dataclass
 class FindingsArtifact:
     """Event-bound findings and optional diagrams for the privileged poster.
 
@@ -162,7 +157,7 @@ class FindingsArtifact:
     pr_number: int
     head_sha: str
     run_info: str | None
-    findings: list[ArtifactFinding]
+    findings: tuple[FindingPlacement, ...]
     kind: str = "review"
     diagrams: dict[str, Any] | None = None
     review_warnings: tuple[str, ...] = ()
@@ -186,38 +181,26 @@ class FindingsArtifact:
         return (f"Review analysis is {state}; required coverage was not completed ({reasons}).",)
 
 
-def _finding_dict(issue: ParsedIssue, *, placement: str, line: int | None) -> dict[str, Any]:
-    """Map one classified issue onto an artifact finding entry."""
-    finding = {field.name: getattr(issue, field.name) for field in fields(ArtifactFinding)
-               if field.name not in {'placement', 'line'}}
-    return {**finding, 'placement': placement, 'line': line}
-
-
 def build_findings_artifact(
-    target_dir: Path,
+    git: GitRepo,
     pr: PRInfo,
-    issues: list[ParsedIssue],
+    findings: Sequence[ReviewFinding],
     *,
     run_info: str | None,
     review_warnings: tuple[str, ...] = (),
     kind: str = "review",
     diagrams: dict[str, Any] | None = None,
-    renderers: pr_review.ReviewRenderers | None = None,
     review_context: dict[str, Any] | None = None,
     terminal_result: dict[str, Any] | None = None,
     snapshot_diff: str | None = None,
     frozen_only: bool = False,
     immutable_input: dict[str, Any] | None = None,
-    auth: git_ops.GitHubAuth = git_ops.INHERIT_GITHUB_AUTH,
 ) -> dict[str, Any]:
-    """Classify against the PR diff before producing the handoff artifact.
+    """Place findings against the captured diff in ``git`` and produce the handoff artifact.
 
-    Inline findings retain snapped lines; file/body findings have line=None.
-    Diagram-only callers provide empty issues and specs without stored Mermaid.
-    Classification runs where PR Git objects are available, before privileged posting.
-    Immutable callers supply the validated input and keep the prepared source's
-    inert Git context active; classification uses its local commits, while the
-    envelope retains the original captured publication identity.
+    Inline findings retain their posted lines; file/body findings have line=None. Diagram-only
+    callers provide no findings. Immutable callers pass the prepared source's repository and the
+    validated input; placement reads its local commits while the envelope keeps the captured identity.
     """
     if (kind == 'review') != (terminal_result is not None):
         raise FindingsValidationError('review requires terminal_result; diagram forbids code coverage')
@@ -228,32 +211,24 @@ def build_findings_artifact(
         raise FindingsValidationError('frozen findings placement requires the bound snapshot diff')
     artifact: dict[str, Any] = {
         "schema_version": IMMUTABLE_FINDINGS_SCHEMA_VERSION if immutable_input is not None else FINDINGS_SCHEMA_VERSION,
-        "repo": f"{pr.owner}/{pr.repo}",
-        "pr_number": pr.number,
-        "head_sha": pr.head_sha,
-        "run_info": run_info,
-        "kind": kind,
-        "diagrams": diagrams,
-        "findings": [],
-        "review_warnings": list(review_warnings),
+        "repo": pr.slug, "pr_number": pr.number, "head_sha": pr.head_sha, "run_info": run_info, "kind": kind,
+        "diagrams": diagrams, "findings": [], "review_warnings": list(review_warnings),
         **({"terminal_result": copy.deepcopy(terminal_result)} if terminal_result is not None else {}),
         **({"review_context": copy.deepcopy(review_context)} if review_context is not None else {}),
         **({"immutable_input": copy.deepcopy(immutable_input)} if immutable_input is not None else {}),
     }
+    head_sha = pr.head_sha
     if immutable_input is not None:
         _validate_artifact(artifact)
-        local = immutable_input['materialization']
-        pr = replace(pr, head_sha=local['head_sha'], base_sha=local['comparison_base_sha'])
-    classified = pr_review.classify(target_dir, pr, issues, auth=auth, renderers=renderers,
-                                    snapshot_diff=snapshot_diff, frozen_only=frozen_only)
-    findings = [
-        _finding_dict(issue, placement="inline", line=entry.line)
-        for entry, issue in zip(classified.inline, classified.inline_issues, strict=True)
-    ]
-    findings.extend(_finding_dict(issue, placement="file", line=None) for issue in classified.file_level)
-    findings.extend(_finding_dict(issue, placement="body", line=None) for issue in classified.body_only)
-    artifact['findings'] = findings
+        head_sha = immutable_input['materialization']['head_sha']
+    placements = place_findings(git, head_sha, findings, diff=snapshot_diff or "", frozen_only=frozen_only)
+    artifact['findings'] = [placement_entry(placement) for placement in _ordered(placements)]
     return artifact
+
+
+def _ordered(placements: Sequence[FindingPlacement]) -> list[FindingPlacement]:
+    """Inline, then file, then body placements, each in finding order."""
+    return sorted(placements, key=lambda placement: ("inline", "file", "body").index(placement.kind))
 
 
 def committed_finding_item(finding: dict[str, Any]) -> dict[str, Any]:
@@ -272,15 +247,14 @@ def committed_finding_item(finding: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_committed_findings_artifact(
-    target_dir: Path, payload: dict[str, Any], *, snapshot_diff: str,
+    git: GitRepo, payload: dict[str, Any], *, snapshot_diff: str,
 ) -> dict[str, Any]:
-    """Project a sealed immutable review through snapshot-local finding placement.
+    """Project a sealed immutable review through placement in the prepared source ``git``.
 
-    The caller retains the prepared source's inert Git context and its artifact
-    session. Unresolved concerns and native diagnostics remain in the paired
-    committed result; this handoff retains confirmed findings and typed coverage.
+    Unresolved concerns and native diagnostics remain in the paired committed result;
+    this handoff retains confirmed findings and typed coverage.
     """
-    from daydream.committed_review_model import RESULT_VERSIONS, fragment_spans, head_line, validate_committed_result
+    from daydream.committed_review_model import RESULT_VERSIONS, validate_committed_result
 
     validate_committed_result(payload)
     if payload['schema_version'] != RESULT_VERSIONS['immutable']:
@@ -289,67 +263,36 @@ def build_committed_findings_artifact(
         raise FindingsValidationError('committed findings differ from the captured review diff')
     immutable = payload['immutable_input']
     original = immutable['provenance']
-    owner, repo = original['repository'].split('/', 1)
+    repo = RepoId.require(original['repository'])
     pr = PRInfo(original['pr_number'], original['head_sha'], original['comparison_base_sha'],
-                '', '', owner, repo, '')
-    spans = fragment_spans(payload['assignments'])
+                '', '', repo.owner, repo.name, '')
     return build_findings_artifact(
-        # Placement reads the line as a head line, so a location only the old side has carries none.
-        target_dir, pr, [_committed_issue(finding, head_line(finding, spans)) for finding in payload['findings']],
-        run_info=f"Committed review {payload['run_id']}",
+        git, pr, _committed_findings(payload), run_info=f"Committed review {payload['run_id']}",
         terminal_result=payload['terminal_result'], snapshot_diff=snapshot_diff, immutable_input=immutable,
     )
 
 
-def _committed_issue(claim: dict[str, Any], line: int | None) -> ParsedIssue:
-    issue, = pr_review.parsed_issues_from_items([{**committed_finding_item(claim), 'line': line}])
-    return issue
+def _committed_findings(payload: Mapping[str, Any]) -> list[ReviewFinding]:
+    """Confirmed claims as findings; placement reads head lines, so an old-side-only location carries none."""
+    from daydream.committed_review_model import fragment_spans, head_line
+
+    spans = fragment_spans(payload['assignments'])
+    findings = []
+    for claim in payload['findings']:
+        finding = ReviewFinding.from_item({**committed_finding_item(claim), 'line': head_line(claim, spans)})
+        assert finding is not None, 'committed claims always cite a file'
+        findings.append(finding.model_copy(update={'source_uids': tuple(claim['source_uids']) or (claim['uid'],)}))
+    return findings
 
 
 def classify_committed_findings(
-    target_dir: Path, payload: Mapping[str, Any], *, snapshot_diff: str,
+    git: GitRepo, payload: Mapping[str, Any], *, snapshot_diff: str,
 ) -> list[dict[str, Any]]:
-    """Project confirmed committed findings onto canonical items via local diff placement."""
-    if not payload["findings"]:
-        return []
-    from daydream.committed_review_model import fragment_spans, head_line
-    from daydream.deep.records import item_source_uids
-
-    revision = payload["analyzed_revision"]
-    pr = PRInfo(0, revision["head_sha"], revision["merge_base_sha"], "", "", "local", "local", "")
-    spans = fragment_spans(payload["assignments"])
-
-    def _build_issues() -> tuple[list[ParsedIssue], dict[int, tuple[str, list[str]]]]:
-        issues: list[ParsedIssue] = []
-        meta_by_id: dict[int, tuple[str, list[str]]] = {}
-        for finding in payload["findings"]:
-            issue = _committed_issue(finding, head_line(finding, spans))
-            issues.append(issue)
-            meta_by_id[id(issue)] = (finding["item_uid"], item_source_uids(finding))
-        return issues, meta_by_id
-
-    issues, meta_by_id = _build_issues()
-    try:
-        classified = pr_review.classify(target_dir, pr, issues, snapshot_diff=snapshot_diff)
-    except git_ops.GitError:
-        issues, meta_by_id = _build_issues()
-        classified = pr_review.classify(target_dir, pr, issues, snapshot_diff=snapshot_diff, frozen_only=True)
-
-    def _entry(issue: ParsedIssue, *, placement: str, line: int | None) -> dict[str, Any]:
-        item_uid, source_uids = meta_by_id[id(issue)]
-        return {
-            "item_uid": item_uid,
-            "source_uids": source_uids,
-            **_finding_dict(issue, placement=placement, line=line),
-        }
-
-    items = [
-        _entry(issue, placement="inline", line=entry.line)
-        for entry, issue in zip(classified.inline, classified.inline_issues, strict=True)
-    ]
-    items.extend(_entry(issue, placement="file", line=None) for issue in classified.file_level)
-    items.extend(_entry(issue, placement="body", line=None) for issue in classified.body_only)
-    return items
+    """Project confirmed committed findings onto placed canonical items in ``git``'s analyzed head."""
+    placements = place_findings(git, payload["analyzed_revision"]["head_sha"], _committed_findings(payload),
+                                diff=snapshot_diff)
+    return [{"item_uid": placement.finding.item_uid, "source_uids": list(placement.finding.source_uids),
+             **placement_entry(placement)} for placement in _ordered(placements)]
 
 
 def committed_export_bytes(coverage: dict[str, Any], immutable_input: dict[str, Any] | None,
@@ -370,15 +313,14 @@ def committed_export_bytes(coverage: dict[str, Any], immutable_input: dict[str, 
         'uncovered_stacks': scopes, 'analysis_state': 'incomplete', 'reason_codes': reasons,
     }
     provenance = (immutable_input or {}).get('provenance', {})
-    posted = 10**10 - 1
-    issues = [_committed_issue(claim, claim['payload']['line']) for claim in claims]
-    for issue in issues:
-        pr_review._note_relocation(issue, posted)
+    findings = [ReviewFinding.from_item({**committed_finding_item(claim), 'line': claim['payload']['line']})
+                for claim in claims]
     artifact = {
         'schema_version': IMMUTABLE_FINDINGS_SCHEMA_VERSION, 'repo': provenance.get('repository', 'r' * 256),
         'pr_number': provenance.get('pr_number', 2**63), 'head_sha': '0' * 64,
         'run_info': f"Committed review {coverage['run_id']}", 'kind': 'review', 'diagrams': None,
-        'findings': [_finding_dict(issue, placement='inline', line=posted) for issue in issues],
+        'findings': [placement_entry(InlineComment(finding=finding, posted_line=10**10 - 1))
+                     for finding in findings if finding is not None],
         'review_warnings': [], 'terminal_result': terminal,
         **({'immutable_input': immutable_input} if immutable_input is not None else {}),
     }
@@ -518,5 +460,6 @@ def load_findings_artifact(
                 f"artifact run_id {declared!r} does not match expected run_id {expected_run_id!r}"
             )
 
-    return FindingsArtifact(**{**data, 'findings': [ArtifactFinding(**f) for f in data['findings']],
+    return FindingsArtifact(**{**data, 'findings': tuple(placement_from_entry(entry) for entry in data['findings']),
                                'review_warnings': tuple(data['review_warnings'])})
+

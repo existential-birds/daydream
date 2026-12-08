@@ -19,7 +19,7 @@ Read supporting files only for the current branch of work.
 Read current `AGENTS.md` architecture details before changing these areas:
 
 - `agent.run_agent()` is the sole agent execution entrypoint. Phases must not call backends/SDKs directly. Runtime fanout is bounded and preserves recorder context.
-- `git_ops/` is the single Git/GitHub subprocess boundary. Preserve process/auth policy and keep credentials out of command lines, remote URLs, and published artifacts.
+- `git/` is the single Git/GitHub boundary. Preserve process/auth policy and keep credentials out of command lines, remote URLs, and published artifacts.
 - Resolve private artifact ownership once and carry that owner/session throughout the run. Join writers before freezing immutable evidence; archive/evaluate/publish after freezing. Preserve snapshot binding and do not broaden backend read roots.
 - Host-owned identity differs from provenance. Preserve `uid`, `item_uid`, and `source_uids` semantics; display numbering is not durable identity.
 - Vendored `tools/harbor_export/atif/` is updated wholesale, not patched locally. Evidence recording belongs in trajectory code and ATIF export in `tools/harbor_export/`, not phases or UI.

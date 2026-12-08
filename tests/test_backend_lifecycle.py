@@ -119,7 +119,7 @@ asyncio.run(run_pi())
 assert sys.modules["uvicorn"] is None
 
 import daydream.committed_review, daydream.dataset_capture, daydream.run_bundle  # noqa: E401
-import daydream.eval.quality, daydream.pr_run_info, daydream.commands.admin  # noqa: E401
+import daydream.eval.quality, daydream.review_publish.publish, daydream.commands.admin  # noqa: E401
 from daydream.trajectory import DaydreamPhase, DaydreamRunFlow, EvidenceRecorder, default_trajectory_path
 
 async def record():

@@ -10,6 +10,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -23,7 +24,7 @@ from typing import Any
 import anyio
 import jsonschema
 
-from daydream import agent, clock, git_ops
+from daydream import agent, clock
 from daydream.artifacts.models import ArtifactVisibilityError, HostedOutputDir, PublicCheckoutTarget
 from daydream.artifacts.session import open_artifact_session
 from daydream.artifacts.workspace_owner import (
@@ -92,14 +93,15 @@ from daydream.committed_review_prompts import (
 from daydream.committed_review_summary import build_review_summary
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE, system1_flag_enabled
 from daydream.deep.detection import StackAssignment
-from daydream.deep.diff import diff_file_stats
+from daydream.diff_parser import diff_file_stats, write_hunk_index
 from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_bytes
 from daydream.first_message_context import (
     historical_context_preview,
     preinlined_claim_blocks,
     supplied_target_context,
 )
-from daydream.git_ops.captured_source import CapturedSource, capture_source
+from daydream.git.models import GitError
+from daydream.git.snapshot import IsolatedRepo, capture_source, prepare_immutable_source
 from daydream.host_tools import (
     _MAX_REJECTION_BYTES,
     HostTool,
@@ -116,7 +118,6 @@ from daydream.hosted_review import (
     UnsupportedHostedPolicy,
     hosted_thinking,
 )
-from daydream.hunk_index import write_hunk_index
 from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput
 from daydream.json_utils import canonical_json, validate_json_schema
 from daydream.observability.config import resolve_observability_config
@@ -1356,7 +1357,6 @@ class ReviewProgram:
     backends: dict[str, Any]
     finish: float
     # Re-checks an adopted immutable tree, the counterpart of a captured source's validation.
-    verify_source: Callable[[], None] | None = None
 
     async def dispatch(self, recorder: Any) -> None:
         if self.review.inputs.stack.files:
@@ -1379,11 +1379,10 @@ class ReviewProgram:
     def seal(self, *, projection_valid: bool = True) -> dict[str, Any]:
         """Freeze coverage once; a reviewed source that changed makes every scope unfinished."""
         captured = self.review.inputs.captured_source
-        check = self.verify_source if captured is None else captured.validate
-        if check is not None:
+        if captured is not None:
             try:
-                check()
-            except (git_ops.GitError, OSError):
+                captured.validate()
+            except (GitError, OSError):
                 self.fail(StopRecord(ReasonCode.EVIDENCE_INCOMPLETE, "source_integrity"))
         return self.review.seal(self.settings, projection_valid=projection_valid)
 
@@ -1537,22 +1536,18 @@ async def _review_request(
     local = request.immutable_input.to_dict()["materialization"]
     if request.base != local["requested_base_sha"]:
         raise ValueError("immutable request base differs from materialized requested base")
-    from daydream.git_ops.immutable import prepare_immutable_source
-
     destination = request.hosted_policy.private_base / "immutable-inputs" / str(uuid.uuid4())
     # With a bundle, only Git storage is written here and the materialized source is reviewed in place.
     with prepare_immutable_source(
         source, request.immutable_input, destination, bundle=request.immutable_bundle,
         environment=request.hosted_policy.environment,
-    ) as (prepared, verify):
-        return await _run_committed_review(
-            request, started=started, prepared_source=prepared, verify_source=verify, operator=operator,
-        )
+    ) as prepared:
+        return await _run_committed_review(request, started=started, prepared_source=prepared, operator=operator)
 
 
 async def _run_committed_review(
     request: CommittedReviewRequest, *, started: float, operator: OperatorInstructions | None,
-    prepared_source: Path | None = None, verify_source: Callable[[], None] | None = None,
+    prepared_source: IsolatedRepo | None = None,
 ) -> CommittedReviewResult:
     """Review a pinned detached worktree; retain concerns and interrupted coverage before propagating cancellation."""
     from daydream.run_artifacts import _open_recorder, _RunArtifacts, _RunWriteCapture
@@ -1615,8 +1610,9 @@ async def _run_committed_review(
         hosted_input=hosted_input,
     )
     if prepared_source is not None:
-        source = prepared_source
-    owner = resolve_private_workspace_owner(source, base=None if hosted is None else hosted.private_base)
+        source = prepared_source.root
+    owner = resolve_private_workspace_owner(source, base=None if hosted is None else hosted.private_base,
+                                            git=None if prepared_source is None else prepared_source.git)
     context = RunContext(InteractionPolicy(interactive=False, quiet=spec.presentation.quiet),
                          hooks=resolve_run_context().hooks)
     async with AsyncExitStack() as lifetime:
@@ -1643,11 +1639,10 @@ async def _run_committed_review(
             original = work = WorkContext(
                 repo=source, source=source, base_branch=local["requested_base_sha"],
                 base_sha=local["comparison_base_sha"], head_branch=None, head_sha=local["head_sha"],
-                is_ephemeral=True, run_id=run_id,
+                is_ephemeral=True, run_id=run_id, captured_source=prepared_source,
             )
         assert original.head_sha is not None and original.base_sha is not None
-        if work.captured_source is None:
-            git_ops.validate_committed_worktree(captured_root, original.head_sha)
+        assert work.captured_source is not None
         lifetime.enter_context(bind_run_context(context))
         session = await lifetime.enter_async_context(open_artifact_session(
             work.checkout, session_id=run_id, owner=owner, retained_runs=repo.retained_runs,
@@ -1675,26 +1670,19 @@ async def _run_committed_review(
         capture = _RunWriteCapture(session_id=run_id)
         artifacts = _RunArtifacts(session, owner, trajectory, capture,
                                   execution_input=inputs_by_kind["discovery"])
-        if request.immutable_input is None:
-            assert work.captured_source is not None
-            diff = work.captured_source.diff
-        else:
-            from daydream.git_ops.immutable import immutable_review_diff
-
-            diff = immutable_review_diff(git_ops.git_common_dir(captured_root), original.base_sha, original.head_sha)
+        diff = work.captured_source.diff
         revision = AnalyzedRevision(
             original.head_sha, original.base_sha, hashlib.sha256(diff.encode()).hexdigest(),
-            source_id=None if work.captured_source is None else work.captured_source.source_id,
+            source_id=work.captured_source.source_id,
         ).to_dict()
         if local is not None and revision != {
             "head_sha": local["head_sha"], "merge_base_sha": local["comparison_base_sha"],
             "diff_key": local["review_diff_key"],
         }:
-            raise git_ops.GitError("immutable source review diff changed during preparation")
+            raise GitError("immutable source review diff changed during preparation")
         diff_path = session.write_review_input(work.repo, Path("committed/diff.patch"), diff)
         index_path = write_hunk_index(diff_path.parent, diff)
-        files = (list(work.captured_source.files) if work.captured_source is not None else
-                 git_ops.diff_name_only_strict(captured_root, original.base_sha, original.head_sha))
+        files = list(work.captured_source.files)
         program = await plan_review(
             profile, work, backends, settings, run_id=run_id, revision=revision, diff_path=diff_path,
             index_path=index_path, files=files, started=started, historical_context=historical,
@@ -1704,7 +1692,6 @@ async def _run_committed_review(
             risk=request.risk,
             operator_instructions=operator,
         )
-        program.verify_source = verify_source
         finish = program.finish
         run_session = RunSession(spec=spec, repo=repo, work=work, profile=profile, backends=BackendPool(models),
                                  target=target, artifacts=session, owner=owner)
@@ -1753,7 +1740,8 @@ async def _run_committed_review(
 
                         write_findings_artifact(
                             findings_path,
-                            build_committed_findings_artifact(captured_root, payload, snapshot_diff=diff),
+                            build_committed_findings_artifact(
+                                work.captured_source.git, payload, snapshot_diff=diff),
                         )
                     selected = capture.final or capture.partial
                     if hosted is not None:
@@ -1820,12 +1808,15 @@ def _refuse_external_routes(spec: RunSpec) -> None:
         raise ValueError("committed review owns its bundle; external export routes belong to entry integration")
 
 
-def _remove_capture(capture: CapturedSource) -> None:
+def _remove_capture(capture: IsolatedRepo) -> None:
     from daydream.ui import print_warning
 
+    storage = capture.root / ".git"
     try:
-        capture.remove()
-    except (git_ops.GitError, OSError):
+        if storage.is_symlink() or not storage.is_dir():
+            raise GitError("captured source storage was replaced")
+        shutil.rmtree(capture.root)
+    except (GitError, OSError):
         print_warning(agent.console, 'Captured source cleanup skipped: storage ownership changed; source retained.')
 
 

@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, cast
 
-from daydream.hunk_index import parse_hunks
-from daydream.pr_review import DAYDREAM_FOOTER_PREFIX, parse_finding_markers
+from daydream.diff_parser import parse_diff
+from daydream.review_publish.models import DAYDREAM_FOOTER_PREFIX, parse_finding_markers
 from daydream.training._immutable_json import thaw_json
 from daydream.training.labeler_versions import reply_evidence_digest
 from daydream.training.reply_classifier import (
@@ -209,9 +209,9 @@ def _parse_diff_hunks(patch_text: str) -> list[_Hunk]:
 
     Preserve new-line order and omit hunks without additions."""
     hunks: list[_Hunk] = []
-    for path, meta in parse_hunks(patch_text).items():
+    for path, meta in parse_diff(patch_text).items():
         grouped: dict[int, list[str]] = {}
-        for hunk_index, text in meta["added_text"].values():
+        for hunk_index, text in meta.added_text.values():
             grouped.setdefault(hunk_index, []).append(text)
         for added in grouped.values():
             hunks.append(_Hunk(file=path, added_lines=tuple(added)))

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from daydream.committed_review_prompts import HISTORICAL_PREVIEW_LABEL
 from daydream.first_message_context import HISTORICAL_PREVIEW_MAX_BYTES
+from daydream.git.github import GHPullRequest
 from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES
 from daydream.run_spec import PinnedPRTarget
 from daydream.runner import run
@@ -35,8 +37,10 @@ async def test_pr_body_reaches_the_reviewer_as_bounded_untrusted_context(
     # Exactly the bound, mostly quotes: delivered whole via review_source and truncated in the first-message preview.
     body = PR_SENTINEL.ljust(HISTORICAL_CONTEXT_MAX_BYTES, '"')
     view: dict[str, object] = {}
-    monkeypatch.setattr("daydream.git_ops.gh_pr_view",
-                        lambda repo, pr=None, **_kwargs: {"number": 7, "body": body, **view})
+    monkeypatch.setattr("daydream.deep.review_terminal.pull_request", lambda *_args: GHPullRequest.model_validate({
+        "number": 7, "body": body, "state": "open", "html_url": "https://github.com/o/r/pull/7",
+        "head": {"ref": "feature", "sha": ""}, "base": {"ref": "main", "sha": ""}, **view}))
+    subprocess.run(["git", "remote", "add", "origin", "https://github.com/o/r.git"], cwd=multi_stack_target, check=True)
     stub = _install_stub_backend(monkeypatch, multi_stack_target)
 
     async def delivered() -> tuple[dict[str, object] | None, list[tuple[str, str, dict[str, str]]]]:
@@ -85,8 +89,10 @@ async def test_pr_body_reaches_the_reviewer_as_bounded_untrusted_context(
 
     # A closed pull request, or one whose head moved off the analyzed commit, does not speak for this change.
     body = PR_SENTINEL
-    stale: list[dict[str, object]] = [{"state": "CLOSED"}, {"state": "OPEN", "headRefOid": "0" * 40}]
-    for view in stale:
+    stale: list[dict[str, object]] = [{"state": "closed"}, {"head": {"ref": "feature", "sha": "0" * 40}}]
+    for changed in stale:
+        view.clear()
+        view.update(changed)
         descriptor, delivered_texts = await delivered()
-        assert descriptor is None and all(fetched == {} for *_, fetched in delivered_texts), view
+        assert descriptor is None and all(fetched == {} for *_, fetched in delivered_texts), changed
         assert "is not open at the analyzed head" in " ".join(capsys.readouterr().out.replace("│", " ").split())

@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 
-from daydream import git_ops
 from daydream.findings import (
     IMMUTABLE_FINDINGS_SCHEMA_VERSION,
     MAX_ARTIFACT_BYTES,
@@ -16,7 +15,8 @@ from daydream.findings import (
     load_findings_artifact,
     write_findings_artifact,
 )
-from daydream.pr_review import PRInfo
+from daydream.git.repo import GitRepo
+from daydream.review_publish.models import PRInfo
 from tests.harness.execution import test_execution_identity as execution_identity
 from tests.harness.review_result import findings_artifact, review_coverage, terminal_result
 from tests.test_review_result import attribution_bytes, large_attributed_terminal
@@ -83,19 +83,18 @@ def test_immutable_handoff_rejects_mixed_identities_before_replacing_prior_outpu
         assert path.read_bytes() == b'prior completed output'
 
 
-@pytest.mark.usefixtures("fake_gh")
 def test_build_write_load_preserves_the_diagram_contract(tmp_path: Path, git_repo: Path) -> None:
-    head = git_ops.head_sha(git_repo)
+    head = GitRepo(git_repo).head_sha()
     pr = PRInfo(7, head, head, "main", "feature", "o", "r", "u")
     payload = _diagram_payload()
-    artifact = build_findings_artifact(git_repo, pr, [], run_info=None, kind="diagram", diagrams=payload)
+    artifact = build_findings_artifact(GitRepo(git_repo), pr, [], run_info=None, kind="diagram", diagrams=payload)
     assert (artifact["repo"], artifact["pr_number"], artifact["head_sha"]) == ("o/r", 7, head)
     path = tmp_path / "findings.json"
     write_findings_artifact(path, artifact)
     loaded = _load(path, head_sha=head)
     assert json.loads(path.read_text())["schema_version"] == loaded.schema_version == 6
     assert loaded.kind == "diagram" and loaded.diagrams == payload
-    assert loaded.findings == [] and not loaded.analysis_complete
+    assert loaded.findings == () and not loaded.analysis_complete
 
 
 def test_review_defaults_and_known_run_freshness(tmp_path: Path) -> None:

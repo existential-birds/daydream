@@ -8,17 +8,34 @@ import re
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
-from daydream import git_ops
 from daydream.dataset import LocalRecordStore
-from daydream.reviews.identity import DAYDREAM_FOOTER, finding_marker
+from daydream.git.models import GitError, RateLimitError
+from daydream.review_publish.models import DAYDREAM_FOOTER, finding_marker
 from daydream.training import labeler_versions
 from daydream.training.harvest import HarvestConfig, make_harvest_services
 from daydream.training.harvest_types import HarvestRow
 from tests.harness.adjudication import snapshot_id
 from tests.harness.record_projection import projection_run
 from tests.harness.scripts import cli_main
+
+
+def serve_github(monkeypatch: pytest.MonkeyPatch, request: Any) -> None:
+    """Answer harvest's GitHub reads from ``request(repo, endpoint, paginate=...)``; raised errors become statuses."""
+    def handle(http: httpx.Request) -> httpx.Response:
+        endpoint = http.url.raw_path.decode().split("?")[0].lstrip("/")
+        try:
+            return httpx.Response(200, json=request("owner/repo", endpoint, paginate="per_page" in str(http.url)))
+        except RateLimitError:
+            return httpx.Response(429, json={"message": "rate limit"}, headers={"retry-after": "0"})
+        except GitError as exc:
+            status = re.search(r"HTTP (\d{3})", str(exc))
+            return httpx.Response(int(status.group(1)) if status else 500, json={"message": str(exc)})
+
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setattr("daydream.git.github.TRANSPORT", httpx.MockTransport(handle))
 
 
 def store_run(
@@ -138,7 +155,7 @@ def test_cli_harvest_retains_every_scoped_reply_and_explicit_content_availabilit
         {"id": 401, "in_reply_to_id": 4, "user": {"login": "alice"},
          "author_association": "OWNER", "body": "Outside run"},
     ])
-    monkeypatch.setattr(git_ops, "gh_api", response)
+    serve_github(monkeypatch, response)
     assert harvest_cli(store, tmp_path / "cache") == 0
     judgments = {o["item_uid"]: o for o in store.read_records()["observations"]
                  if o["payload"]["type"] == "finding-judgment"}
@@ -207,14 +224,14 @@ def test_cli_invalid_reply_binding_is_row_isolated_without_fabricating_content(
         responses[endpoint] = github(store, ("applied",), run_id=run_ids[number - 1])("owner/repo", endpoint)
         responses[endpoint][1]["id"] = reply_id
     for number, status in ((5, 404), (6, 422), (7, 401), (8, 500)):
-        responses[f"repos/owner/repo/pulls/{number}"] = git_ops.GitError(f"HTTP {status}")
+        responses[f"repos/owner/repo/pulls/{number}"] = GitError(f"HTTP {status}")
     for number, state in ((9, "open"), (10, "closed")):
         responses[f"repos/owner/repo/pulls/{number}"].update(merged=False, state=state)
     reviewer = "repos/owner/repo/pulls/12"
     responses[reviewer + "/comments"] = github(store, ("applied",), run_id="reviewer")(
         "owner/repo", reviewer + "/comments",
     )
-    responses[reviewer + "/reviews"] = git_ops.GitError("HTTP 503")
+    responses[reviewer + "/reviews"] = GitError("HTTP 503")
     def request(repo: str, endpoint: str, **kwargs: Any) -> Any:
         result = responses[endpoint]
         if isinstance(result, Exception):
@@ -223,7 +240,7 @@ def test_cli_invalid_reply_binding_is_row_isolated_without_fabricating_content(
     original = store.read_records()["runs"]
     cache = tmp_path / "cache"
     monkeypatch.setenv("COLUMNS", "240")
-    monkeypatch.setattr(git_ops, "gh_api", request)
+    serve_github(monkeypatch, request)
     assert harvest_cli(store, cache) == 1
     output = " ".join(capsys.readouterr().out.split())
     assert str({
@@ -234,7 +251,8 @@ def test_cli_invalid_reply_binding_is_row_isolated_without_fabricating_content(
         r"harvest: session (\S+) failed: ([^│]+)", output,
     )} == {
         "missing-id": invalid, "string-id": invalid, "zero-id": invalid, "bool-id": invalid,
-        "401": "GitError: HTTP 401", "500": "GitError: HTTP 500",
+        "401": "GitHubHTTPError: GitHub GET repos/owner/repo/pulls/7 failed: HTTP 401: HTTP 401",
+        "500": "GitHubHTTPError: GitHub GET repos/owner/repo/pulls/8 failed: HTTP 500: HTTP 500",
     }
     history = store.read_records()["observations"]
     annotations = {o["run_id"]: o["payload"]["annotation"] for o in history
@@ -271,7 +289,7 @@ def test_cli_interruption_keeps_captured_replies_and_resumes_remaining_rows(
         return first(repo, endpoint, **kwargs)
 
     cache = tmp_path / "cache"
-    monkeypatch.setattr(git_ops, "gh_api", interrupted)
+    serve_github(monkeypatch, interrupted)
     assert harvest_cli(store, cache) == 130
     completed = [o for o in store.read_records()["observations"] if o["payload"]["type"] == "finding-judgment"]
     assert len(completed) == 1 and completed[0]["run_id"] == "one"
@@ -279,7 +297,7 @@ def test_cli_interruption_keeps_captured_replies_and_resumes_remaining_rows(
     progress = [json.loads(line) for line in (cache / "progress.jsonl").read_text().splitlines()]
     assert [entry["session_id"] for entry in progress] == ["one"]
     assert all(set(entry) == {"session_id", "labeler_policy_version", "completed_at"} for entry in progress)
-    monkeypatch.setattr(git_ops, "gh_api", second)
+    serve_github(monkeypatch, second)
     assert harvest_cli(store, cache) == 0
     judgments = [o for o in store.read_records()["observations"] if o["payload"]["type"] == "finding-judgment"]
     assert len(judgments) == 2 and completed[0] in judgments
@@ -294,7 +312,7 @@ def test_harvest_record_idempotence_policy_bump_and_dry_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     store = store_run(tmp_path / "records")
-    monkeypatch.setattr(git_ops, "gh_api", github(store, ("applied",)))
+    serve_github(monkeypatch, github(store, ("applied",)))
     before = store.read_records()
     assert harvest_cli(store, tmp_path / "dry-run-cache", "--dry-run") == 0
     assert "'would_annotate': 1" in capsys.readouterr().out
@@ -331,10 +349,10 @@ def test_harvest_rate_limit_preserves_successful_record_progress(
 
     def request(repo: str, endpoint: str, **kwargs: Any) -> Any:
         if "/pulls/2" in endpoint:
-            raise git_ops.RateLimitError("rate_limit")
+            raise RateLimitError("rate_limit", status=429, retry_after=0)
         return successful(repo, endpoint, **kwargs)
 
-    monkeypatch.setattr(git_ops, "gh_api", request)
+    serve_github(monkeypatch, request)
     monkeypatch.setattr("daydream.training.harvest.time.sleep", lambda seconds: None)
     config = HarvestConfig(store.root, snapshot_id(store), cache_dir=tmp_path / "cache", gh_request_spacing_sec=0)
     assert harvest_cli(store, tmp_path / "cache") == 1
@@ -376,7 +394,7 @@ def test_cli_orphan_relink_is_enrichment_without_rewriting_capture(
             [{"number": 7, "head": {"sha": head}}] if "/commits/" in endpoint else responder(repo, endpoint, **kwargs)
         )
 
-    monkeypatch.setattr(git_ops, "gh_api", request)
+    serve_github(monkeypatch, request)
     assert harvest_cli(store, tmp_path / "cache") == 0
     history = store.read_records()["observations"]
     pr = next(o for o in history if o["payload"]["type"] == "enrichment" and o["payload"]["kind"] == "pr")
@@ -412,7 +430,7 @@ def test_cli_local_commit_signal_labels_without_pr(tmp_path: Path, monkeypatch: 
                 head_sha=head,
                 recommended_patch=diff_adding("guarded = True"),
             )
-            patch.setattr(git_ops, "gh_api", lambda repo, endpoint, **kwargs: [])
+            serve_github(patch, lambda repo, endpoint, **kwargs: [])
             assert harvest_cli(store, root / "cache") == 0
             annotation = next(
                 o["payload"]["annotation"]
@@ -438,14 +456,14 @@ def test_cli_clone_uses_allowed_credential_free_identity(tmp_path: Path, monkeyp
             store = store_run(root / "records", remote_url=remote)
             destinations = []
 
-            def clone(url: str, target: Path, token: str | None, **kwargs: Any) -> None:
+            def clone(url: str, target: Path, *, token: str | None, **kwargs: Any) -> None:
                 assert url == "https://github.com/owner/repo" and token == "out-of-band-token"
                 destinations.append(target)
                 shutil.copytree(repo, target)
 
             patch.setenv("DAYDREAM_GIT_TOKEN", "out-of-band-token")
-            patch.setattr(git_ops, "clone_with_token", clone)
-            patch.setattr(git_ops, "gh_api", github(store, ("applied",)))
+            patch.setattr("daydream.training.harvest.clone", clone)
+            serve_github(patch, github(store, ("applied",)))
             extra = ("--repo-clone-root", str(root / clone_root)) if clone_root is not None else ()
             assert harvest_cli(store, root / "cache", *extra) == 0
             assert destinations == ([root / expected] if expected is not None else [])
@@ -464,7 +482,7 @@ def test_cli_edited_automatic_evidence_becomes_new_generation_and_requeues_old_h
 
     monkeypatch.setattr(_ProductionHarvestServices, "now_iso", staticmethod(sequential_iso_clock()))
     store = store_run(tmp_path / "records")
-    monkeypatch.setattr(git_ops, "gh_api", github(store, ("Needs investigation.",)))
+    serve_github(monkeypatch, github(store, ("Needs investigation.",)))
     assert harvest_cli(store, tmp_path / "first-cache") == 0
     state = tmp_path / "state"
     assert (
@@ -503,10 +521,10 @@ def test_cli_edited_automatic_evidence_becomes_new_generation_and_requeues_old_h
         )
         == 0
     )
-    monkeypatch.setattr(git_ops, "gh_api", github(store, ("applied",)))
+    serve_github(monkeypatch, github(store, ("applied",)))
     assert harvest_cli(store, tmp_path / "accepted-cache") == 0
     old_snapshot = snapshot_id(store)
-    monkeypatch.setattr(git_ops, "gh_api", github(store, ("not applicable",)))
+    serve_github(monkeypatch, github(store, ("not applicable",)))
     assert harvest_cli(store, tmp_path / "fresh-cache") == 0
     selected = store.read_snapshot(snapshot_id(store))
     digests = {o["payload"]["disposition"]: o["evidence_digest"] for o in selected.observations

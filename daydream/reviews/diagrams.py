@@ -7,13 +7,14 @@ from typing import TYPE_CHECKING, Any
 
 import jsonschema
 
-from daydream import git_ops
 from daydream.config import DIAGRAM_KINDS
-from daydream.git_ops import INHERIT_GITHUB_AUTH, GitError, GitHubAuth, PathAbsentError
+from daydream.git.github import GitHubClient, file_at_ref
+from daydream.git.models import GitError, GitHubAuth, PathAbsentError, RepoId
+from daydream.git.repo import GitRepo
 from daydream.json_utils import validate_json_schema
+from daydream.reconcile import fetch_prior_diagram_comments, minimize_comment
 from daydream.repository_paths import valid_git_observed_path
-from daydream.reviews.identity import DAYDREAM_FOOTER, diagram_marker
-from daydream.reviews.models import PRInfo
+from daydream.review_publish.models import DAYDREAM_FOOTER, PRInfo, diagram_marker
 from daydream.ui import print_error, print_success, print_warning
 
 if TYPE_CHECKING:
@@ -21,13 +22,12 @@ if TYPE_CHECKING:
 
 
 def post_diagram_comment_to_pr(
-    target_dir: Path,
     pr: PRInfo,
     *,
     body: str,
     kinds: list[str],
     bot_login: str | None,
-    auth: GitHubAuth = INHERIT_GITHUB_AUTH,
+    auth: GitHubAuth | None = None,
 ) -> tuple[str | None, str | None]:
     """Post an attributed diagram comment, then minimize prior comments of the same kinds.
 
@@ -35,8 +35,8 @@ def post_diagram_comment_to_pr(
     minimization, and minimization failures warn without undoing the new comment.
     Return (URL, None) on success or (None, optional error) on failure."""
     from daydream.agent import console
-    from daydream.reconcile import fetch_prior_diagram_comments, minimize_comment
 
+    client = GitHubClient(auth)
     repo_slug = f"{pr.owner}/{pr.repo}"
     prior = []
     if bot_login is None:
@@ -48,9 +48,7 @@ def post_diagram_comment_to_pr(
         )
     else:
         try:
-            prior = fetch_prior_diagram_comments(
-                target_dir, repo_slug, pr.number, bot_login=bot_login, auth=auth
-            )
+            prior = fetch_prior_diagram_comments(client, repo_slug, pr.number, bot_login=bot_login)
         except GitError as exc:
             print_warning(console, f"Could not inventory prior diagram comments: {exc}")
             prior = []
@@ -59,13 +57,7 @@ def post_diagram_comment_to_pr(
     chunks = [chunk for chunk in (markers, body.strip(), DAYDREAM_FOOTER) if chunk]
     endpoint = f"/repos/{pr.owner}/{pr.repo}/issues/{pr.number}/comments"
     try:
-        data = git_ops.gh_api(
-            target_dir,
-            endpoint,
-            method="POST",
-            input_data={"body": "\n\n".join(chunks)},
-            auth=auth,
-        )
+        data = client.post(endpoint, {"body": "\n\n".join(chunks)})
     except GitError as exc:
         return None, str(exc)
     if not isinstance(data, dict):
@@ -78,7 +70,7 @@ def post_diagram_comment_to_pr(
     for comment in prior:
         if not set(comment.kinds) & current_kinds:
             continue
-        if not minimize_comment(target_dir, comment.node_id, auth=auth):
+        if not minimize_comment(client, comment.node_id):
             print_warning(
                 console,
                 f"Failed to minimize prior diagram comment {comment.node_id}",
@@ -154,7 +146,7 @@ class _HeadEvidence:
         head_sha: str,
         repo_slug: str | None,
         *,
-        auth: GitHubAuth,
+        auth: GitHubAuth | None,
     ) -> None:
         self._target_dir = target_dir
         self._head_sha = head_sha
@@ -168,7 +160,7 @@ class _HeadEvidence:
         """Whether ``target_dir`` is a repository that already holds the head commit."""
         if self._local is None:
             try:
-                self._local = git_ops.commit_exists(self._target_dir, self._head_sha)
+                self._local = GitRepo(self._target_dir).sha(self._head_sha) is not None
             except GitError:
                 self._local = False
         return self._local
@@ -189,13 +181,11 @@ class _HeadEvidence:
         if not valid_git_observed_path(path):
             raise GitError("invalid repository file path")
         if self._reads_locally():
-            data = git_ops.show(self._target_dir, self._head_sha, path)
+            data = GitRepo(self._target_dir).show(self._head_sha, path)
         elif self._repo_slug is None:
             raise GitError(f"{self._target_dir} does not contain commit {self._head_sha}")
         else:
-            data = git_ops.gh_file_at_ref(
-                self._target_dir, self._repo_slug, self._head_sha, path, auth=self._auth
-            )
+            data = file_at_ref(GitHubClient(self._auth), RepoId.require(self._repo_slug), self._head_sha, path)
         self._bytes[path] = data
         return data
 
@@ -332,7 +322,7 @@ def validate_diagram_payload(
     target_dir: Path | None = None,
     head_sha: str | None = None,
     repo_slug: str | None = None,
-    auth: GitHubAuth = INHERIT_GITHUB_AUTH,
+    auth: GitHubAuth | None = None,
 ) -> str | None:
     """Validate model-derived specs, render caps, references, and immutable head evidence.
 
@@ -417,7 +407,7 @@ def post_diagram_artifact(
     *,
     console: Console,
     bot_login: str | None,
-    auth: GitHubAuth,
+    auth: GitHubAuth | None,
 ) -> int:
     """Validate and post a standalone diagram payload; return 0 on success, 1 on failure."""
     if not isinstance(payload, dict):
@@ -440,7 +430,7 @@ def post_diagram_artifact(
     body = render_diagram_comment_body(payload)
     kinds = diagram_comment_kinds(payload)
     url, error = post_diagram_comment_to_pr(
-        target_dir, pr, body=body, kinds=kinds, bot_login=bot_login, auth=auth
+        pr, body=body, kinds=kinds, bot_login=bot_login, auth=auth
     )
     if url is None:
         suffix = f" ({error})" if error else ""

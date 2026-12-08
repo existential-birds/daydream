@@ -1,15 +1,50 @@
 """Admin commands and their argument parsing."""
 
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
 
-from daydream import git_ops
 from daydream.agent import console
-from daydream.pr_comment_renderer import FALLBACK_NOTE, render_run_info_block
-from daydream.trajectory import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, collect_trajectory_paths
-from daydream.ui import create_console, print_error
+from daydream.findings import FindingsArtifact, FindingsValidationError, load_findings_artifact
+from daydream.git.github import GitHubClient
+from daydream.git.models import GitError, GitHubAuth, RepoId
+from daydream.pricing import effective_prices
+from daydream.reconcile import fetch_prior_findings, partition, resolve_threads
+from daydream.review_publish.models import (
+    FALLBACK_RUN_INFO,
+    PRInfo,
+    PublishFailed,
+    RunUsageSummary,
+    render_run_info,
+    usage_from_documents,
+)
+from daydream.review_publish.publish import (
+    DEFAULT_RENDERERS,
+    PublishPolicy,
+    ReviewSubmission,
+    bot_login,
+    publish_review,
+)
+from daydream.review_reporting import render_github_review_context, render_review_run_id
+from daydream.reviews.diagrams import (
+    post_diagram_artifact,
+    render_diagram_blocks_from_payload,
+    validate_diagram_payload,
+)
+from daydream.trajectory import (
+    DOCUMENT_SUFFIX,
+    RUN_DOCUMENT_NAME,
+    SIBLINGS_DIRNAME,
+    collect_trajectory_paths,
+    read_document_view,
+)
+from daydream.ui import create_console, print_error, print_info, print_warning
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 def _build_summarize_parser() -> argparse.ArgumentParser:
@@ -58,9 +93,21 @@ def summarize(path: Path) -> int:
         # Errors go to stderr so stdout stays clean for the markdown summary.
         print_error(Console(stderr=True), "Invalid Path", paths)
         return 1
-    output = render_run_info_block(paths)
+    try:
+        output = render_run_info(usage_from_documents(_documents(paths), effective_prices()))
+    except (KeyError, TypeError, ValueError):
+        output = render_run_info(RunUsageSummary())
     print(output)
-    return 2 if FALLBACK_NOTE in output else 0
+    return 2 if FALLBACK_RUN_INFO in output else 0
+
+
+def _documents(paths: list[Path]) -> Iterator[dict[str, Any]]:
+    """Read each evidence document independently, skipping unreadable ones so the rest still count."""
+    for path in paths:
+        try:
+            yield read_document_view(path.read_bytes())
+        except Exception:  # noqa: BLE001 - per-file resilience
+            continue
 
 
 def _handle_summarize_command(argv: list[str]) -> int:
@@ -181,8 +228,6 @@ def _handle_post_findings_command(argv: list[str]) -> int:
     Rejected diagrams warn and are dropped without failing valid findings. Return
     1 for validation, inventory, or posting failures; otherwise 0. No agent runs.
     """
-    from daydream import pr_review
-
     parser = _build_post_findings_parser()
     args = parser.parse_args(argv)
     if "/" not in args.repo:
@@ -192,18 +237,87 @@ def _handle_post_findings_command(argv: list[str]) -> int:
     if not target_dir.is_dir():
         parser.error(f"--target must be an existing directory: {target_dir}")
 
-    return pr_review.post_findings_from_artifact(
-        target_dir,
-        args.artifact,
-        pr_number=args.pr_number,
-        head_sha=args.head_sha,
-        repo=args.repo,
-        console=create_console(),
-        base_sha=args.base_sha,
-        comparison_sha=args.comparison_sha,
-        bot_login=args.bot_login,
-        approve_on_clean=args.approve_on_clean, auth=git_ops.INHERIT_GITHUB_AUTH,
-    )
+    event = ArtifactEvent(repo=args.repo, pr_number=args.pr_number, head_sha=args.head_sha, base_sha=args.base_sha,
+                          comparison_sha=args.comparison_sha, bot_login=args.bot_login,
+                          approve_on_clean=args.approve_on_clean)
+    return publish_findings_artifact(target_dir, args.artifact, event, auth=None, console=create_console())
+
+
+@dataclass(frozen=True)
+class ArtifactEvent:
+    """Event-derived facts a privileged poster trusts over anything the artifact declares."""
+
+    repo: str
+    pr_number: int
+    head_sha: str
+    base_sha: str | None = None
+    comparison_sha: str | None = None
+    bot_login: str | None = None
+    approve_on_clean: bool = False
+
+
+def publish_findings_artifact(target_dir: Path, artifact_path: Path, event: ArtifactEvent, *,
+                              auth: GitHubAuth | None, console: Console) -> int:
+    """Validate an artifact against event facts, reconcile prior bot comments, then publish.
+
+    No agent work or prompting occurs. Every current finding, including ones already posted,
+    takes part in the approval gate. An invalid optional diagram is dropped; a diagram-only
+    artifact fails when its only deliverable is invalid. Return 0 for success or nothing new.
+    """
+
+    login = bot_login(event.bot_login, console)
+    try:
+        artifact = load_findings_artifact(
+            artifact_path, expected_repo=event.repo, expected_pr_number=event.pr_number,
+            expected_head_sha=event.head_sha, expected_base_sha=event.base_sha,
+            expected_comparison_sha=event.comparison_sha)
+    except FindingsValidationError as exc:
+        print_error(console, "Findings Artifact Rejected", str(exc))
+        return 1
+    repo = RepoId.require(event.repo)
+    pr = PRInfo(event.pr_number, event.head_sha, "", "", "", repo.owner, repo.name, "")
+    # A diagram artifact carries no fingerprints: reconciling it would minimize every open finding.
+    if artifact.kind == "diagram":
+        return post_diagram_artifact(artifact.diagrams, pr, target_dir, console=console, bot_login=login, auth=auth)
+    client = GitHubClient(auth)
+    try:
+        prior = fetch_prior_findings(client, event.repo, event.pr_number, bot_login=login, console=console)
+    except GitError as exc:
+        print_error(console, "Prior-Finding Inventory Failed", str(exc))
+        return 1
+    warnings = artifact.review_warnings + artifact.coverage_notice
+    plan = partition([placement.finding.fingerprint for placement in artifact.findings], prior)
+    if plan.stale and artifact.analysis_complete and not warnings:
+        resolved, failed = resolve_threads(client, plan.stale, console=console)
+        print_info(console, f"Stale findings minimized: {resolved} succeeded, {failed} failed.")
+    run_id = render_review_run_id(artifact.terminal_result)
+    run_info = (artifact.run_info if artifact.run_info is not None else render_run_info(RunUsageSummary()))
+    submission = ReviewSubmission(
+        pr=pr, placements=tuple(p for p in artifact.findings if p.finding.fingerprint in set(plan.new)),
+        run_info=run_info + (f"\n\n{run_id}" if run_id else ""), renderers=DEFAULT_RENDERERS,
+        approve=event.approve_on_clean and artifact.analysis_complete and not warnings
+        and not any(placement.finding.blocks_approval for placement in artifact.findings),
+        diagram_blocks=_artifact_diagrams(artifact, target_dir, pr, auth, console),
+        review_warnings=artifact.review_warnings,
+        review_summary=render_github_review_context(artifact.terminal_result,
+                                                    review_warnings=artifact.review_warnings))
+    policy = PublishPolicy(author=login, complete=artifact.analysis_complete, has_findings=bool(artifact.findings))
+    result = publish_review(client, submission, policy, console=console)
+    return int(isinstance(result, PublishFailed))
+
+
+def _artifact_diagrams(artifact: FindingsArtifact, target_dir: Path, pr: PRInfo, auth: GitHubAuth | None,
+                       console: Console) -> str | None:
+    """Render optional diagrams that validate; a problem drops only the diagram, never the findings."""
+
+    if not isinstance(artifact.diagrams, dict):
+        return None
+    problem = validate_diagram_payload(artifact.diagrams, target_dir=target_dir, head_sha=pr.head_sha,
+                                       repo_slug=pr.slug, auth=auth)
+    if problem is not None:
+        print_warning(console, f"Diagram dropped (the findings are still posted): {problem}")
+        return None
+    return render_diagram_blocks_from_payload(artifact.diagrams) or None
 
 
 def _build_setup_parser() -> argparse.ArgumentParser:
@@ -252,7 +366,7 @@ def _handle_setup_command(argv: list[str]) -> int:
     on failure.
     """
     from daydream import bot_setup
-    from daydream.git_ops import GitError
+    from daydream.git.models import GitError
     from daydream.github_app import GitHubAppError
 
     parser = _build_setup_parser()

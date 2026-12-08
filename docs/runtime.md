@@ -767,7 +767,7 @@ to focus investigation. Standalone `DAYDREAM_SYSTEM1_SCORE_CONFIDENCE` and
 
 ### Captured local source
 
-[`git_ops.captured_source`](../daydream/git_ops/captured_source.py) owns accepted
+[`git.snapshot.capture_source`](../daydream/git/snapshot.py) owns accepted
 before/after contents, eligible population, scope, full target inventory and native
 materialization. Ordinary review mode uses this same owner; comment and commit-bound
 `--findings-out` select an independently pinned committed PR subject instead, with a
@@ -1048,7 +1048,7 @@ source references, complete planned-work binding and independent execution outco
 
 ```python
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
-from daydream.git_ops.immutable import materialize_immutable_source
+from daydream.git.snapshot import materialize_immutable_source
 from daydream.immutable_review import ImmutableReviewInput
 
 identity = ImmutableReviewInput.from_dict(captured_envelope)
@@ -1107,7 +1107,7 @@ author field at its bound in control characters, which JSON escapes to six bytes
 the envelope takes about 770 KiB of the 1 MiB export, and a one-file review still retains
 a dozen claims at the largest text size. Readers older than this bound refuse envelopes,
 results and findings that use it.
-The [inert Git owner](../daydream/git_ops/immutable.py) owns source limits:
+The [inert Git owner](../daydream/git/snapshot.py) owns source limits:
 100,000 files and objects, 8 MiB per source blob and 256 MiB of source bytes per
 tree. Bundles and physical object stores, including metadata, are bounded at
 2 GiB; the aggregate reconstructed object population also stops at 2 GiB before

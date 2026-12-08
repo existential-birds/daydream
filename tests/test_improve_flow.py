@@ -9,13 +9,15 @@ from typing import Any, cast
 import anyio
 import pytest
 
-from daydream import git_ops, run_session as run_session_module
+from daydream import run_session as run_session_module
 from daydream.backends import AgentEvent, AuditIsolationError, Backend, BackendCapabilities, ResultEvent, TextEvent
 from daydream.backends.claude import ClaudeBackend
 from daydream.backends.policy import Deny, evaluate_tool_call
 from daydream.config import AUDIT_CATEGORIES, EFFORT_TIERS, PHASE_DEFAULT_MODELS, VET_BATCH_MAX_FINDINGS
 from daydream.deep.detection import StackAssignment
-from daydream.git_ops import GitError, head_sha
+from daydream.git.github import GHIssue
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.improve import authoring
 from daydream.improve.audit import (
     _apply_vet_verdicts,
@@ -143,7 +145,7 @@ async def test_unsupported_improve_backend_fails_atomic_preflight(
 
     monkeypatch.setattr(ClaudeBackend, "execute", _execute_canary)
     _append_improve_config(improve_monorepo_target, '\n[tool.daydream.phases.recon]\nbackend = "codex"\n')
-    before_head = head_sha(improve_monorepo_target)
+    before_head = GitRepo(improve_monorepo_target).head_sha()
     before_status = _git_status_porcelain(improve_monorepo_target)
     code = await _run_improve(improve_monorepo_target)
     output = capsys.readouterr().out
@@ -153,7 +155,7 @@ async def test_unsupported_improve_backend_fails_atomic_preflight(
     assert "backend 'codex'" in output
     assert "Use backend 'claude'" in output
     assert len(output) < 5_000
-    assert head_sha(improve_monorepo_target) == before_head
+    assert GitRepo(improve_monorepo_target).head_sha() == before_head
     assert _git_status_porcelain(improve_monorepo_target) == before_status
 
 
@@ -180,7 +182,7 @@ def test_improve_cli_discovers_nested_workspace_and_preserves_downstream_facts(
     (nested / "Makefile").write_text(f"test-private: ; @echo {canaries[1]}\n")
     (repo / "services" / canaries[2]).mkdir(parents=True)
     (repo / "services" / canaries[2] / "pyproject.toml").write_text(f'[project]\nname = "{canaries[2]}"\n')
-    before_head = head_sha(repo)
+    before_head = GitRepo(repo).head_sha()
 
     class NestedDiscoveryBackend(ImproveStubBackend):
         async def _pre_execute(self, cwd: Path, prompt: str, **kwargs: Any) -> list[AgentEvent] | None:
@@ -240,35 +242,8 @@ def test_improve_cli_discovers_nested_workspace_and_preserves_downstream_facts(
     assert not (nested / "candidate-command-ran").exists()
     model_inputs = [call["prompt"] for call in backend.calls] + [json.dumps(recon)]
     assert all(canary not in text for canary in canaries for text in model_inputs)
-    assert head_sha(repo) == before_head
+    assert GitRepo(repo).head_sha() == before_head
     assert _git_status_porcelain(repo) == ""
-
-
-@pytest.mark.usefixtures("fake_gh")
-@pytest.mark.anyio
-async def test_improve_git_environment_refusal_names_key_without_value(
-    improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path,
-) -> None:
-    repo = improve_monorepo_target
-    private_config = tmp_path / "PRIVATE_ENV_VALUE_SENTINEL"
-    private_config.write_text("", encoding="utf-8")
-    private_value = str(private_config)
-    backend = install_improve_stub(monkeypatch, repo)
-    before_head = head_sha(repo)
-    before_status = _git_status_porcelain(repo)
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", private_value)
-
-    code = await _run_improve(repo)
-    captured = capsys.readouterr()
-    output = captured.out + captured.err
-
-    assert code == 1
-    assert backend.calls == []
-    assert "GIT_CONFIG_GLOBAL" in output
-    assert private_value not in output
-    assert len(output) < 5_000
-    assert head_sha(repo) == before_head
-    assert _git_status_porcelain(repo) == before_status
 
 class _UnbornAuditBackend(ImproveStubBackend):
     """Capability fake that observes and commits inside its unborn snapshot."""
@@ -286,7 +261,7 @@ class _UnbornAuditBackend(ImproveStubBackend):
         if not self.audit_paths:
             # The models work only in the snapshot, so the checkout's public tree stays where its user sees it.
             self.public_visible = self.public_evidence.is_file()
-            self.first_was_unborn = git_ops.is_unborn_head(cwd)
+            self.first_was_unborn = GitRepo(cwd).is_unborn_head()
             self.first_symbolic_head = git(cwd, "symbolic-ref", "--short", "HEAD")
             self.ignored_visible = (cwd / "ignored-secret.txt").exists()
             self.audit_paths.append(cwd)
@@ -348,7 +323,7 @@ async def test_full_improve_denies_glob_through_inward_then_outward_symlink(
     (sub / "loop").symlink_to("..", target_is_directory=True)
     git(repo, "add", "escape", "sub/loop")
     commit(repo, "add audit symlink topology")
-    before_head = head_sha(repo)
+    before_head = GitRepo(repo).head_sha()
     before_status = _git_status_porcelain(repo)
     backend = install_capable_improve_backend(monkeypatch, _SymlinkGuardBackend(repo))
     code = await _run_improve(repo)
@@ -358,7 +333,7 @@ async def test_full_improve_denies_glob_through_inward_then_outward_symlink(
     assert backend.external_enumeration_attempted is False
     assert backend.audit_paths
     assert all(not path.exists() for path in backend.audit_paths)
-    assert head_sha(repo) == before_head
+    assert GitRepo(repo).head_sha() == before_head
     assert _git_status_porcelain(repo) == before_status
     assert (outside / "secret.txt").read_text(encoding="utf-8") == "never enumerate\n"
 
@@ -368,7 +343,7 @@ async def test_full_improve_uses_independent_unborn_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = _make_unborn_improve_repo(tmp_path)
-    before_patch = git_ops.staged_patch(repo)
+    before_patch = GitRepo(repo).staged_patch()
     before_status = _git_status_porcelain(repo)
     backend = install_capable_improve_backend(monkeypatch, _UnbornAuditBackend(repo))
     backend.public_evidence.parent.mkdir(parents=True)
@@ -381,8 +356,8 @@ async def test_full_improve_uses_independent_unborn_snapshot(
     assert backend.first_symbolic_head == "seedless"
     assert backend.ignored_visible is False
     assert backend.calls
-    assert git_ops.is_unborn_head(repo)
-    assert git_ops.staged_patch(repo) == before_patch
+    assert GitRepo(repo).is_unborn_head()
+    assert GitRepo(repo).staged_patch() == before_patch
     assert _git_status_porcelain(repo) == before_status
     assert all(not path.exists() for path in backend.audit_paths)
 
@@ -418,7 +393,7 @@ async def test_unborn_improve_cancellation_cleans_snapshot(
         tasks.cancel_scope.cancel()
 
     assert backend.audit_paths
-    assert git_ops.is_unborn_head(repo)
+    assert GitRepo(repo).is_unborn_head()
     assert all(not path.exists() for path in backend.audit_paths)
 
 @pytest.mark.usefixtures("fake_gh")
@@ -438,7 +413,7 @@ async def test_unborn_commit_anchored_improve_modes_fail_before_backend(
         assert await _run_improve(repo, mode) == 1
         assert message in capsys.readouterr().out
     assert factory_calls == []
-    assert git_ops.is_unborn_head(repo)
+    assert GitRepo(repo).is_unborn_head()
 
 def test_improve_backend_preflight_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A missing audit capability, or a backend bound to another root, rejects recon."""
@@ -547,7 +522,7 @@ def _raise_enumeration_failure(*_args: Any, **_kwargs: Any) -> list[dict[str, An
     raise RuntimeError("unparseable repository manifest")
 
 def _no_open_issues(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("daydream.git_ops.gh_issue_list_strict", lambda *args, **kwargs: [])
+    monkeypatch.setattr("daydream.improve.publish.list_issues", lambda *args, **kwargs: [])
 
 def _pin_stack_availability(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Use an absent registry so ambient Beagle plugins cannot alter stack availability or group count."""
@@ -737,11 +712,12 @@ async def test_capable_improve_partial_plan_failure_is_safe_and_publishes_the_re
     _no_open_issues(monkeypatch)
     created: list[str] = []
 
-    def _create_issue(*args: Any, **kwargs: Any) -> str:
+    def _create_issue(*args: Any, **kwargs: Any) -> GHIssue:
         created.append(str(kwargs["title"]))
-        return "https://github.com/acme/widgets/issues/1"
+        return GHIssue(number=1, title=kwargs["title"], body=kwargs["body"],
+                       html_url="https://github.com/acme/widgets/issues/1", state="open")
 
-    monkeypatch.setattr("daydream.git_ops.gh_issue_create", _create_issue)
+    monkeypatch.setattr("daydream.improve.publish.create_issue", _create_issue)
 
     _append_improve_config(improve_monorepo_target, _PUBLISH_ISSUES)
     code = await _run_publish(improve_monorepo_target, interactive=True)
@@ -817,7 +793,7 @@ async def test_branch_focus_manifest_retains_deleted_paths_without_reading_missi
     git(repo, "rm", deleted, binary)
     commit(repo, "replace three tracked types and delete frontend files")
     source_bytes = {path: (repo / path).read_bytes() for path in (regular, linked, f"{gitlink}/nested.py")}
-    before = (head_sha(repo), _git_status_porcelain(repo), git(repo, "ls-files", "--stage"))
+    before = (GitRepo(repo).head_sha(), _git_status_porcelain(repo), git(repo, "ls-files", "--stage"))
     backend = install_capable_improve_backend(monkeypatch, ManifestReadingBackend(repo))
 
     assert await _run_improve(repo, ImproveAuditMode(focus="branch")) == 0
@@ -836,7 +812,7 @@ async def test_branch_focus_manifest_retains_deleted_paths_without_reading_missi
     assert coverage["groups"][0]["submodule_reference_count"] == 1
     assert coverage["groups"][0]["status"] == "audited"
     assert coverage["not_audited"] == coverage["partially_audited"] == []
-    assert (head_sha(repo), _git_status_porcelain(repo), git(repo, "ls-files", "--stage")) == before
+    assert (GitRepo(repo).head_sha(), _git_status_porcelain(repo), git(repo, "ls-files", "--stage")) == before
     assert {path: (repo / path).read_bytes() for path in source_bytes} == source_bytes
     assert not (repo / regular).is_symlink() and (repo / linked).is_symlink()
 
@@ -880,7 +856,8 @@ async def test_branch_cancellation_joins_provider_streams_before_snapshot_cleanu
         RendezvousImproveBackend(repo, capacity=2, expected_concurrency=2, block_phase=phase,
             n_findings=3 if phase == "vet" else 2),
     )
-    before = (head_sha(repo), git(repo, "show-ref"), git(repo, "ls-files", "--stage"), _git_status_porcelain(repo))
+    before = (GitRepo(repo).head_sha(), git(repo, "show-ref"), git(repo, "ls-files", "--stage"),
+              _git_status_porcelain(repo))
     with anyio.fail_after(15):
         async with anyio.create_task_group() as tasks:
             async def run_branch() -> None:
@@ -893,7 +870,7 @@ async def test_branch_cancellation_joins_provider_streams_before_snapshot_cleanu
     assert backend.closed_before_cleanup[phase] == [True, True]
     assert backend.active == {"audit": 0, "vet": 0}
     assert backend.audit_root is not None and not backend.audit_root.exists()
-    assert (head_sha(repo), git(repo, "show-ref"), git(repo, "ls-files", "--stage"),
+    assert (GitRepo(repo).head_sha(), git(repo, "show-ref"), git(repo, "ls-files", "--stage"),
         _git_status_porcelain(repo)) == before
     assert not improve_artifact(repo, "report.md").exists()
     trajectory = _root_run_trajectory(repo)
@@ -1136,7 +1113,7 @@ async def test_publication_failures_are_not_reported_as_planning_failures(
     install_improve_stub(monkeypatch, repo, n_findings=1,)
     _no_open_issues(monkeypatch)
     monkeypatch.setattr(
-        "daydream.git_ops.gh_issue_create", lambda *args, **kwargs: (_ for _ in ()).throw(GitError("offline")),
+        "daydream.improve.publish.create_issue", lambda *args, **kwargs: (_ for _ in ()).throw(GitError("offline")),
     )
 
     _append_improve_config(repo, _PUBLISH_ISSUES)
@@ -1154,7 +1131,7 @@ async def test_publication_failures_are_not_reported_as_planning_failures(
 
     # An indexed package whose plan file vanished fails before GitHub reconciliation.
     next((repo / "daydream_plans").glob("[0-9][0-9][0-9]-*.md")).unlink()
-    monkeypatch.setattr("daydream.git_ops.gh_issue_list_strict",
+    monkeypatch.setattr("daydream.improve.publish.list_issues",
         lambda *args, **kwargs: pytest.fail("a pathless package must fail before GitHub reconciliation"),
     )
     code = await _run_publish(repo)

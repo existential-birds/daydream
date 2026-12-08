@@ -14,7 +14,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from daydream import git_ops, phases
+from daydream import phases
 from daydream.artifacts.models import ArtifactVisibilityError, PublicCheckoutTarget
 from daydream.artifacts.session import open_artifact_session
 from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
@@ -27,7 +27,9 @@ from daydream.config import DEFAULT_WALL_BUDGET_S, TEST_WALL_BUDGET_S
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.verify import phase_fix_verify
 from daydream.fix_footprint import AuthorizedFixFootprint
-from daydream.git_ops import GitError, WorktreeRollbackSnapshot
+from daydream.git import worktree_state
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.phases import (
     PushAttemptError,
     TestAttemptEvidence,
@@ -106,8 +108,8 @@ def _execution_identity(
 ) -> TestExecutionIdentity:
     """Match the gate identity; unborn HEAD fixtures use empty revision facts."""
     try:
-        head_sha = git_ops.head_sha(repo)
-        branch = git_ops.current_branch(repo) or ""
+        head_sha = GitRepo(repo).head_sha()
+        branch = GitRepo(repo).current_branch() or ""
     except GitError:
         head_sha = ""
         branch = ""
@@ -175,12 +177,12 @@ async def test_phase_entry_points_require_explicit_authority_contracts(
     assert backend.prompts == []
 
 
-def _round_snapshot(repo: Path, paths: frozenset[str]) -> WorktreeRollbackSnapshot:
+def _round_snapshot(repo: Path, paths: frozenset[str]) -> worktree_state.WorktreeRollbackSnapshot:
     """Capture the caller's real round state without changing findings or authority."""
-    return WorktreeRollbackSnapshot(
-        ref=git_ops.head_sha(repo), index=git_ops.snapshot_index(repo),
-        path_states=git_ops.snapshot_worktree_paths(repo, paths),
-        untracked=git_ops.snapshot_untracked_paths(repo, include_runtime_artifacts=False),
+    return worktree_state.WorktreeRollbackSnapshot(
+        ref=GitRepo(repo).head_sha(), index=worktree_state.snapshot_index(repo),
+        path_states=worktree_state.snapshot_worktree_paths(repo, paths),
+        untracked=worktree_state.snapshot_untracked_paths(repo, include_runtime_artifacts=False),
     )
 
 
@@ -195,7 +197,7 @@ def _seed_healing_repo(tmp_path: Path, path: str,
     file_path.write_text(contents)
     git(tmp_path, "add", path)
     git_commit(tmp_path, message)
-    return file_path, git_ops.stash_create(tmp_path)
+    return file_path, GitRepo(tmp_path).stash_create()
 
 
 def _reject_violations(tmp_path: Path, snapshot: str | None) -> list[str] | None:
@@ -236,7 +238,7 @@ def test_test_healing_guard_restores_generated_population_and_paired_manifests(
     }
     for name, content in protected.items():
         (tmp_path / name).write_bytes(content)
-    snapshot = git_ops.stash_create(tmp_path)
+    snapshot = GitRepo(tmp_path).stash_create()
     for name in originals:
         (tmp_path / name).write_text("REPAIR = True\n")
 
@@ -278,12 +280,12 @@ def test_test_healing_guard_fails_safe_when_discovery_or_restore_fails(
     migration, snapshot = _seed_healing_repo(tmp_path, "migrations/0001_init.sql")
     migration.write_text("-- healing edit\n")
     with monkeypatch.context() as patch:
-        patch.setattr("daydream.git_ops.changed_files_against",
+        patch.setattr(GitRepo, "changed_paths",
             lambda *args, **kwargs: (_ for _ in ()).throw(GitError("unavailable")),
         )
         assert _reject_violations(tmp_path, snapshot) == []
     assert migration.read_text() == "-- healing edit\n"
-    monkeypatch.setattr("daydream.git_ops.restore_paths_from_ref",
+    monkeypatch.setattr(GitRepo, "restore_paths_from_ref",
         lambda *args, **kwargs: (_ for _ in ()).throw(GitError("restore failed")),
     )
     assert _reject_violations(tmp_path, snapshot) is None
@@ -299,8 +301,8 @@ def _retained_commit_tree(repo: Path, paths: set[str]) -> dict[str, Any]:
     """Supply real retained-tree evidence with the test's explicit authorized paths."""
     return {
         "retained_paths": frozenset(paths),
-        "retained_states": git_ops.snapshot_worktree_paths(repo, paths),
-        "initial_index": git_ops.snapshot_index(repo),
+        "retained_states": worktree_state.snapshot_worktree_paths(repo, paths),
+        "initial_index": worktree_state.snapshot_index(repo),
     }
 
 
@@ -341,11 +343,11 @@ async def test_push_verification_failure_surfaces_even_when_push_succeeds(
     tmp_path: Path, make_work: Callable[..., WorkContext], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A successful push still fails unless the remote reports the pushed SHA."""
-    monkeypatch.setattr(git_ops, "remote_contains_commit", lambda *a, **k: False)
+    monkeypatch.setattr(GitRepo, "remote_contains_commit", lambda *a, **k: False)
     work_repo = _pushable_repo(tmp_path)
     (work_repo / "fix.py").write_text("fixed\n")
     work = make_work(work_repo)
-    with pytest.raises(git_ops.GitError):
+    with pytest.raises(GitError):
         await _do_commit(
             work, push=True, interactive=False, items=[{"file": "fix.py", "description": "fix bug"}],
             **_retained_commit_tree(work.repo, {"fix.py"}),
@@ -363,11 +365,11 @@ async def test_do_commit_requires_retained_tree_authority(
     (git_repo / "app.py").write_text("x = 1\n")
     (git_repo / "notes.txt").write_text("user scratch\n")
     before = git(git_repo, "status", "--porcelain")
-    head = git_ops.head_sha(git_repo)
+    head = GitRepo(git_repo).head_sha()
     with pytest.raises(TypeError, match="retained_paths, retained_states, and initial_index are required"):
         await _do_commit(make_work(git_repo), push=False, config=_hook_run_config(),)
     assert git(git_repo, "status", "--porcelain") == before
-    assert git_ops.head_sha(git_repo) == head
+    assert GitRepo(git_repo).head_sha() == head
     assert git(git_repo, "diff", "--cached") == ""
 
 
@@ -708,7 +710,7 @@ async def test_fix_entrypoints_reject_invalid_finding_file_refs(
     def refuse_restore(*_a: Any, **_k: Any) -> None:
         raise OSError("restore refused")
 
-    monkeypatch.setattr(git_ops, "restore_group_worktree_from_snapshot", refuse_restore)
+    monkeypatch.setattr("daydream.phases.fix_fanout.restore_group_worktree_from_snapshot", refuse_restore)
     assert await phases.phase_fix_parallel(
         backend, work, confined, footprint=footprint, round_snapshot=_round_snapshot(
             git_repo, footprint.run_allowed_paths), group_max_wall_s=DEFAULT_WALL_BUDGET_S + 600,
@@ -807,7 +809,7 @@ async def test_approved_investigator_command_stays_host_side(
 
     result = await phases.phase_test_and_heal(
         backend, make_work(tmp_path), config=config, feedback_items=None, allow_standalone=True,
-        session_id="healing-menu", capture_tree_key=lambda: git_ops.tree_key(()),
+        session_id="healing-menu", capture_tree_key=lambda: worktree_state.tree_key(()),
         footprint=_footprint(tmp_path),
     )
 
@@ -839,7 +841,7 @@ async def test_approved_investigator_backtick_only_command_is_skipped_not_crash(
 
     result = await phases.phase_test_and_heal(
         backend, make_work(tmp_path), config=config, feedback_items=None, allow_standalone=True,
-        session_id="healing-menu", capture_tree_key=lambda: git_ops.tree_key(()),
+        session_id="healing-menu", capture_tree_key=lambda: worktree_state.tree_key(()),
         footprint=_footprint(tmp_path),
     )
 
@@ -881,7 +883,7 @@ async def test_unreplaced_test_command_retries_original_host_command(
         config = _host_suite_config(repo)
         result = await phases.phase_test_and_heal(
             backend, make_work(repo), config=config, allow_standalone=True,
-            session_id="healing-menu", capture_tree_key=lambda: git_ops.tree_key(()),
+            session_id="healing-menu", capture_tree_key=lambda: worktree_state.tree_key(()),
             footprint=_footprint(repo),
         )
         assert result.passed is True
@@ -933,7 +935,7 @@ async def _run_option4_handoff(
     backend = ScriptedBackend(script=[turn])
     result = await phases.phase_test_and_heal(
         backend, make_work(tmp_path), config=_host_suite_config(tmp_path, mode="all"), allow_standalone=True,
-        session_id="healing-menu", capture_tree_key=lambda: git_ops.tree_key(()),
+        session_id="healing-menu", capture_tree_key=lambda: worktree_state.tree_key(()),
         footprint=_footprint(tmp_path),
     )
     return backend, result.passed, result.retries
@@ -1087,7 +1089,7 @@ def test_changed_files_skips_unsafe_lexical_names(
     names = [
         "safe.py", "", "/absolute.py", ".", "./nested.py", "nested/../escape.py", "../escape.py", "nested//empty.py",
     ]
-    monkeypatch.setattr("daydream.git_ops.changed_files", lambda _repo: names)
+    monkeypatch.setattr(GitRepo, "changed_paths", lambda *_a, **_k: names)
 
     with caplog.at_level("WARNING", logger="daydream.phases"):
         paths = _changed_files(repo)
@@ -1266,7 +1268,7 @@ async def test_strict_commit_real_hook_distinguishes_runtime_artifacts_from_user
     git_commit(repo, "baseline")
     initial_index = phases.require_empty_staged_index(make_work(repo))
     (repo / "app.py").write_text("after\n")
-    retained_states = git_ops.snapshot_worktree_paths(repo, ["app.py"])
+    retained_states = worktree_state.snapshot_worktree_paths(repo, ["app.py"])
     hook = repo / ".git" / "hooks" / "post-commit"
     hook.write_text(
         "#!/bin/sh\n"
@@ -1275,7 +1277,7 @@ async def test_strict_commit_real_hook_distinguishes_runtime_artifacts_from_user
         f"printf '%s\\n' 'hook runtime' > '{artifact_path}'\n"
     )
     hook.chmod(0o755)
-    with pytest.raises(git_ops.GitError, match="push blocked"):
+    with pytest.raises(GitError, match="push blocked"):
         await publish._do_commit(
             make_work(repo), retained_paths=frozenset({"app.py"}), retained_states=retained_states,
             initial_index=initial_index, config=_hook_run_config(),

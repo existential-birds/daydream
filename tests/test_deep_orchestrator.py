@@ -11,10 +11,10 @@ from typing import Any
 
 import pytest
 
-from daydream import git_ops
 from daydream.backends import AgentEvent
-from daydream.pr_review import PRInfo
+from daydream.git.repo import GitRepo
 from daydream.review_profile import ResolvedProfile, build_default_profile, parse_profile
+from daydream.review_publish.models import PRInfo
 from daydream.run_spec import FixLoopMode, Interactive, ReviewOptions, RunSpec
 from daydream.runner import run
 from tests.harness.git_helpers import (
@@ -88,7 +88,7 @@ def _migration_project(tmp_path: Path, name: str) -> tuple[Path, Path]:
 
 def _pin_findings_pr(monkeypatch: pytest.MonkeyPatch, target: Path) -> "PRInfo":
     """Provide the PR metadata required by the findings-out artifact."""
-    head = git_ops.head_sha(target)
+    head = GitRepo(target).head_sha()
     base = subprocess.run(  # noqa: S603 - arguments are not user-controlled
         ["git", "rev-parse", "main"],  # noqa: S607 - git is a trusted command
         cwd=target, capture_output=True, text=True, check=True,
@@ -96,7 +96,7 @@ def _pin_findings_pr(monkeypatch: pytest.MonkeyPatch, target: Path) -> "PRInfo":
     pr = PRInfo(number=7, head_sha=head, base_sha=base, base_ref="main", head_ref="feature", owner="o", repo="r",
         url="https://example.invalid/pr/7", pr_base_sha=base,
     )
-    monkeypatch.setattr("daydream.pr_review.find_pr_by_number", lambda target_dir, n, **_kwargs: pr)
+    monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", lambda target_dir, n, **_kwargs: pr)
     return pr
 
 def _feature_branch_repo(tmp_path: Path, name: str, *, initial: dict[str, str], changed: dict[str, str],) -> Path:

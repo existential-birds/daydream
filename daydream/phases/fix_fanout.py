@@ -8,7 +8,7 @@ from typing import Any
 import anyio
 
 import daydream.phases.fix as fixing
-from daydream import agent, config as phase_config, git_ops, ui
+from daydream import agent, config as phase_config, ui
 from daydream.backends import (
     Backend,
     effective_fanout_concurrency,
@@ -16,6 +16,8 @@ from daydream.backends import (
 from daydream.file_group_budget import FileGroupBudget
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.fix_isolation import FixIsolationRound
+from daydream.git.models import GitHubAuth
+from daydream.git.worktree_state import WorktreeRollbackSnapshot, restore_group_worktree_from_snapshot
 from daydream.phases.fix import (
     _preflight_finding_file_refs,
     group_items_by_footprint,
@@ -38,7 +40,8 @@ async def _isolated_fix_fanout(
     footprint: AuthorizedFixFootprint,
     *,
     file_scope_issues: bool,
-    auth: git_ops.GitHubAuth,
+    auth: GitHubAuth | None,
+    repository: str | None,
 ) -> AsyncIterator[FixIsolationRound]:
     """Join isolated writers, restore direct parent writes, then import fixes."""
     isolation = FixIsolationRound(work, footprint, capture_discarded_edits=file_scope_issues)
@@ -59,10 +62,9 @@ async def _isolated_fix_fanout(
             isolation.restore_parent()
             isolation.publish()
             if file_scope_issues:
-                from daydream.deep.scope_issues import _file_reverted_edit_issue
+                from daydream.deep.scope_issues import file_scope_evidence
 
-                for path, patch in isolation.discarded_edits:
-                    _file_reverted_edit_issue(work.repo, path, patch, auth=auth)
+                file_scope_evidence(list(isolation.discarded_edits), auth, repository)
     finally:
         isolation.close()
 
@@ -74,8 +76,8 @@ async def phase_fix_parallel(
     *,
     footprint: AuthorizedFixFootprint | None = None,
     file_scope_issues: bool = False,
-    auth: git_ops.GitHubAuth = git_ops.INHERIT_GITHUB_AUTH,
-    round_snapshot: git_ops.WorktreeRollbackSnapshot | None = None,
+    auth: GitHubAuth | None = None, repository: str | None = None,
+    round_snapshot: WorktreeRollbackSnapshot | None = None,
     limiter_size: int = 10, recipe: TestRecipe | None = None,
     group_max_wall_s: float = phase_config.DEFAULT_GROUP_MAX_WALL_S,
     group_max_serial_items: int = phase_config.DEFAULT_GROUP_MAX_SERIAL_ITEMS,
@@ -145,12 +147,12 @@ async def phase_fix_parallel(
 
     def _restore_group_or_raise(
         context: str, paths: frozenset[str], group_work: WorkContext,
-        group_snapshot: git_ops.WorktreeRollbackSnapshot,
+        group_snapshot: WorktreeRollbackSnapshot,
     ) -> None:
         """Restore the complete group from the round snapshot, or fail the group."""
         try:
             isolation.audit_group(group_work.repo, group_snapshot)
-            git_ops.restore_group_worktree_from_snapshot(group_work.repo, group_snapshot, paths)
+            restore_group_worktree_from_snapshot(group_work.repo, group_snapshot, paths)
         except Exception as restore_err:  # noqa: BLE001
             raise RuntimeError(
                 f"failed to restore the complete fix group {context}"
@@ -162,7 +164,7 @@ async def phase_fix_parallel(
         budget: FileGroupBudget,
         edit_scope: frozenset[str],
         group_work: WorkContext,
-        group_snapshot: git_ops.WorktreeRollbackSnapshot,
+        group_snapshot: WorktreeRollbackSnapshot,
     ) -> None:
         """Apply findings serially within the remaining group deadline and call count.
 
@@ -209,7 +211,7 @@ async def phase_fix_parallel(
         descriptors=dispatch_descriptors,
     ) as dispatch:
         async with _isolated_fix_fanout(
-            work, footprint, file_scope_issues=file_scope_issues, auth=auth,
+            work, footprint, file_scope_issues=file_scope_issues, auth=auth, repository=repository,
         ) as isolation, anyio.create_task_group() as tg:
             # Complete host checkout preparation before starting any backend.
             # Synchronous cloning must not block a live sibling or consume its

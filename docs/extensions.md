@@ -37,8 +37,8 @@ always-on guards still apply. `[fix.supervisor] mode = "rules"` builds the built
 
 ### Renderers
 
-`finding(finding, ctx)` returns inner finding Markdown; `summary(ctx)` returns
-inner summary Markdown. Preserve summary finding `body_block` dedup markers and
+`finding(finding, ctx)` receives a frozen `ReviewFinding` and returns inner finding
+Markdown; `summary(ctx)` returns inner summary Markdown. Preserve summary finding `body_block` dedup markers and
 `ctx.diagrams` verbatim. The host adds comment count, incomplete warnings, reviewed
 commit, footer, and review event. Empty/invalid output or exceptions fall back to
 the built-in renderer.

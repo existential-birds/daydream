@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import pytest
 
-from daydream import git_ops
 from daydream.diagnostics import format_verbose_exception, sanitize_verbose_message
+from daydream.git.models import GitError
 
 
 def test_verbose_diagnostic_preserves_structure_within_privacy_and_size_bounds(
@@ -45,7 +45,7 @@ def test_verbose_diagnostic_preserves_structure_within_privacy_and_size_bounds(
     # over the COMPLETE value first, so no pre-cap windowing can leave a straddling fragment behind.
     message = "x" * 100_000 + " token=ghp_" + "R" * 10 + " " + "y" * 100_000
     outer = RuntimeError(message)
-    outer.__cause__ = git_ops.GitError("root tail")
+    outer.__cause__ = GitError("root tail")
     out = format_verbose_exception(outer)
     assert "ghp_" not in out
     assert "R" * 10 not in out

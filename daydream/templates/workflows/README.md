@@ -107,7 +107,7 @@ fingerprint markers in each comment body:
 
 - **Exact fingerprint match only.** Identity is file + normalized description
   + sorted anchors + normalized rationale (`compute_fingerprint` in
-  `daydream/pr_review.py`). A finding whose message drifts between
+  `daydream/review_publish/models.py`). A finding whose message drifts between
   runs reads as one stale finding plus one new finding — expect an occasional
   duplicate with rephrased wording.
 - **Matched findings are left untouched** — no comment editing.

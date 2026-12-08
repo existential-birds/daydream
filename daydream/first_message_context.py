@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 from daydream.committed_review_prompts import instruction_json
-from daydream.hunk_index import parse_hunks
+from daydream.diff_parser import parse_diff
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repository_paths import git_observed_path_is_confined
 from daydream.tree_sitter_index import definitions_in_source, import_line_ranges, language_for_path
@@ -208,16 +208,16 @@ def conventional_test_paths(file_path: str) -> tuple[str, ...]:
 
 def _changed_spans(path: str, diff: str) -> list[tuple[int, int]]:
     """Per hunk of *diff*, the head-side lines it adds, or its whole head-side range when it only removes."""
-    parsed = parse_hunks(diff).get(path)
+    parsed = parse_diff(diff).get(path)
     if parsed is None:
         return []
     added: dict[int, list[int]] = {}
-    for line, (hunk, _) in parsed["added_text"].items():
-        added.setdefault(hunk, []).append(line)
+    for line, (ordinal, _) in parsed.added_text.items():
+        added.setdefault(ordinal, []).append(line)
     spans = []
-    for index, hunk in enumerate(parsed["hunks"]):
+    for index, hunk in enumerate(parsed.hunks):
         lines = added.get(index)
-        spans.append((min(lines), max(lines)) if lines else (hunk["new_start"], hunk["new_end"]))
+        spans.append((min(lines), max(lines)) if lines else (hunk.new_start, hunk.new_end))
     return spans
 
 

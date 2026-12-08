@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from daydream.git.github import GHIssue
 from daydream.run_spec import FixLoopMode, Interactive, PinnedPRTarget, PinnedRepo, ReviewOptions
 from daydream.runner import run
 from tests.harness.execution import host_test_command
@@ -82,11 +83,13 @@ async def test_fix_reverts_post_fix_edit_outside_reviewed_diff(
 
     issues: list[tuple[Any, ...]] = []
 
-    def _record_issue(repo: Any, *, title: str, body: str, **kwargs: Any) -> str:
+    def _record_issue(_client: Any, repo: Any, *, title: str, body: str) -> GHIssue:
         issues.append((repo, title, body))
-        return "https://github.com/owner/repo/issues/9"
+        return GHIssue(number=9, title=title, body=body, state="open",
+                       html_url="https://github.com/owner/repo/issues/9")
 
-    monkeypatch.setattr("daydream.git_ops.gh_issue_create", _record_issue)
+    monkeypatch.setattr("daydream.deep.scope_issues.list_issues", lambda *_a, **_k: [])
+    monkeypatch.setattr("daydream.deep.scope_issues.create_issue", _record_issue)
 
     exit_code = await run(make_spec(
         target, FixLoopMode(), interaction=Interactive("yes"),

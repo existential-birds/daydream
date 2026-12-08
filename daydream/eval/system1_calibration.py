@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from daydream.dataset import LocalRecordStore
-from daydream.deep.diff import iter_diff_blocks
+from daydream.diff_parser import iter_diff_blocks
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.review_system1 import (
     CLAIM_TRIAGE_QUESTIONS,

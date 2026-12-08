@@ -7,11 +7,12 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from daydream import git_ops, trajectory
+from daydream import trajectory
 from daydream.agent import console, run_agent
 from daydream.config import DEFAULT_WALL_BUDGET_S
 from daydream.deep.detection import StackAssignment, detect_stacks
-from daydream.deep.diff import _diff_changed_files
+from daydream.diff_parser import changed_files
+from daydream.git.repo import GitRepo
 from daydream.improve import artifacts
 from daydream.improve.command_contract import (
     RECON_COMMAND_SCHEMA,
@@ -233,8 +234,8 @@ async def _step_recon(run: ImproveRun) -> Stop | None:
         audit = run.session.audit_workspace
         if audit is None or audit.branch_base_sha is None or work.head_sha is None:
             raise RuntimeError("branch-focus improve has no pinned audit diff base")
-        branch_diff = git_ops.diff(target, audit.branch_base_sha, head=work.head_sha)
-    branch_files = _diff_changed_files(branch_diff) if branch_focus else []
+        branch_diff = GitRepo(target).branch_diff(audit.branch_base_sha, work.head_sha)
+    branch_files = changed_files(branch_diff) if branch_focus else []
     if branch_focus:
         # Branch focus needs every category over one small diff. The requested
         # tier still owns concurrency, confidence filtering, finding caps, and
@@ -259,7 +260,7 @@ async def _step_recon(run: ImproveRun) -> Stop | None:
     # Survey remains repository-wide even for branch/scoped/description runs.
     # Reuse this inventory for partitioning instead of having repo_scan query it.
     try:
-        repository_files = git_ops.ls_files(target)
+        repository_files = GitRepo(target).ls_files()
     except Exception:
         # In branch/description modes the old optional survey alone owned this
         # query and degraded to an empty sample. Full audits require inventory.

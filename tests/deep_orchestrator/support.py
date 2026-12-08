@@ -10,10 +10,11 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from daydream import git_ops
 from daydream.deep.fix_state import FixCycleState, capture_retained_tree
 from daydream.deep.review_state import TerminalReview
 from daydream.fix_footprint import AuthorizedFixFootprint
+from daydream.git import worktree_state
+from daydream.git.repo import GitRepo
 from daydream.run_session import GitHubTarget
 from daydream.run_spec import FixLoopMode
 from tests.harness.git_helpers import (
@@ -92,10 +93,10 @@ def _direct_fix_context(repo: Path, items: list[dict[str, Any]], *, changed_file
 def _direct_fix_state(ctx: DeepRun, items: list[dict[str, Any]], reviewed: set[str]) -> FixCycleState:
     repo = ctx.session.work.repo
     footprint = AuthorizedFixFootprint.build(repo, reviewed, items)
-    state = FixCycleState(session_id="session-current", stable_ref=git_ops.head_sha(repo),
-        stable_head=git_ops.head_sha(repo), initial_index=git_ops.snapshot_index(repo),
-        preexisting_untracked=git_ops.snapshot_untracked_paths(repo, include_runtime_artifacts=False),
-        preexisting_gitlinks=git_ops.snapshot_worktree_gitlinks(repo), footprint=footprint,
+    state = FixCycleState(session_id="session-current", stable_ref=GitRepo(repo).head_sha(),
+        stable_head=GitRepo(repo).head_sha(), initial_index=worktree_state.snapshot_index(repo),
+        preexisting_untracked=worktree_state.snapshot_untracked_paths(repo, include_runtime_artifacts=False),
+        preexisting_gitlinks=worktree_state.snapshot_worktree_gitlinks(repo), footprint=footprint,
     )
     ctx.fix.cycle_state = state
     ctx.fix.items = items
@@ -122,7 +123,7 @@ def _remote_identity_context(
     (repo / "a.py").write_text("A = 2\n")
     _git(repo, "add", "a.py")
     _commit(repo, "feature")
-    sha = git_ops.head_sha(repo)
+    sha = GitRepo(repo).head_sha()
     head_row = None
     head_owner = None
     if head_repository is not None:

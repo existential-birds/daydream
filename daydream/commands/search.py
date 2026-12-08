@@ -13,7 +13,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from daydream import git_ops
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 
 _MAX_FILES = 2000
 _MAX_FILE_BYTES = 1024 * 1024
@@ -61,9 +62,9 @@ def search_repository(cwd: Path, pattern: str, roots: list[str], *, expand: list
     expanded = [_relative_root(cwd, value) for value in expand]
     # Each query has a five-second timeout without retries. Ignored traversal
     # occurs only under explicitly named expansion paths.
-    files = git_ops.search_files(cwd, roots)
+    files = GitRepo(cwd).search_files(roots)
     if expanded:
-        files.extend(git_ops.search_files(cwd, expanded, include_ignored=True))
+        files.extend(GitRepo(cwd).search_files(expanded, include_ignored=True))
     files = list(dict.fromkeys(files))
     result: dict[str, Any] = {
         "roots": roots, "expansion": {"paths": expanded, "reason": reason if expanded else ""},
@@ -128,7 +129,7 @@ def handle_search_command(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         result = search_repository(Path.cwd(), args.pattern, args.roots, expand=args.expand, reason=args.reason)
-    except (ValueError, OSError, git_ops.GitError) as exc:
+    except (ValueError, OSError, GitError) as exc:
         print(json.dumps({"error": str(exc)}))
         return 2
     # Inventory/visited counts remain observable without dumping an unbounded manifest.

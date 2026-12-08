@@ -17,19 +17,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import time
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 import anyio
 from rich.console import Console
 
-from daydream import git_ops
 from daydream.dataset import LocalRecordStore
-from daydream.git_ops import GitError, GitHubAuth, RateLimitError, normalize_remote_url
+from daydream.git.github import GitHubClient
+from daydream.git.models import GitError, GitHubHTTPError, RateLimitError, RepoProvenance
+from daydream.git.repo import GitRepo, clone
 from daydream.json_utils import canonical_json
 from daydream.training import labeler_versions
 from daydream.training.adjudication.snapshot import record_evidence_digest
@@ -57,6 +56,7 @@ from daydream.ui import create_console, print_warning
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from pathlib import Path
 
 
 class HarvestServices(Protocol):
@@ -124,22 +124,19 @@ _MAX_RATE_LIMIT_RETRIES = 5
 
 
 def _github_with_retry(
-    repo: str,
     endpoint: str,
     *,
-    auth: GitHubAuth,
     backoff_sleep: Callable[[float], None],
-    **kwargs: Any,
+    paginate: bool = False,
 ) -> Any:
-    """Call gh_api from the current directory with bounded rate-limit backoff.
+    """Read one GitHub endpoint with bounded rate-limit backoff.
 
     Honor Retry-After, including zero; use the default only when absent and cap
-    delays at _MAX_BACKOFF_SEC. Exhaustion propagates for resumable abort.
-    repo is the fetcher-interface slug, not host selection: gh uses its configured
-    host, so one harvest cannot mix repositories from different GitHub hosts."""
+    delays at _MAX_BACKOFF_SEC. Exhaustion propagates for resumable abort."""
+    client = GitHubClient()
     for attempt in range(_MAX_RATE_LIMIT_RETRIES):
         try:
-            return git_ops.gh_api(Path("."), endpoint, **kwargs, auth=auth)
+            return client.paginate(endpoint) if paginate else client.get(endpoint)
         except RateLimitError as exc:
             if attempt == _MAX_RATE_LIMIT_RETRIES - 1:
                 raise
@@ -153,6 +150,14 @@ def _github_with_retry(
             backoff_sleep(backoff)
     # Unreachable: the loop either returns or raises on the final attempt.
     raise RuntimeError("rate-limit retry loop exited without returning")  # pragma: no cover
+
+
+def _diff_names(repo: Path, base: str, head: str) -> list[str]:
+    """Best-effort two-dot changed paths; an unanswerable query is an empty list."""
+    try:
+        return GitRepo(repo).changed_paths(f"{base}..{head}")
+    except GitError:
+        return []
 
 
 # Rubric assembly — PR vs local branch.
@@ -200,9 +205,8 @@ _BENIGN_PR_ABSENCE_STATUSES = (404, 422)
 
 
 def _is_benign_pr_absence(exc: GitError) -> bool:
-    """Recognize HTTP 404 as absent; unknown statuses propagate as transient failures."""
-    match = re.search(r"\bHTTP (\d{3})\b", str(exc))
-    return match is not None and int(match.group(1)) in _BENIGN_PR_ABSENCE_STATUSES
+    """Recognize HTTP 404/422 as absent; unknown statuses propagate as transient failures."""
+    return isinstance(exc, GitHubHTTPError) and exc.status in _BENIGN_PR_ABSENCE_STATUSES
 
 
 def _build_rubric_pr(
@@ -462,7 +466,7 @@ def _resolve_repo_for_row(
     try:
         if (cached_repo / ".git").exists():
             if fetched_repos is None or cached_repo not in fetched_repos:
-                git_ops.fetch(cached_repo)
+                GitRepo(cached_repo).fetch()
                 if fetched_repos is not None:
                     fetched_repos.add(cached_repo)
         else:
@@ -470,11 +474,10 @@ def _resolve_repo_for_row(
             # Issue #981: never clone the archived raw URL. Normalize it to a
             # credential-free HTTPS identity and fail closed on untrusted
             # hosts or unparseable input. Token, if any, travels out-of-band.
-            identity, canonical = normalize_remote_url(remote_url)
-            if identity is None or canonical is None:
+            provenance = RepoProvenance.from_remote_url(remote_url)
+            if provenance is None or provenance.repository is None:
                 return None
-            token = os.environ.get("DAYDREAM_GIT_TOKEN")
-            git_ops.clone_with_token(canonical, cached_repo, token, blobless=True)
+            clone(provenance.url, cached_repo, token=os.environ.get("DAYDREAM_GIT_TOKEN"), blobless=True)
     except (GitError, OSError) as exc:
         redacted = _redact_text(str(exc))
         print_warning(
@@ -538,14 +541,8 @@ class _ProductionHarvestServices:
     def progress_path(self) -> Path | None:
         return self._config.cache_dir / "progress.jsonl" if self._config.cache_dir is not None else None
 
-    def _uncached_github(self, repo: str, endpoint: str, **kwargs: Any) -> Any:
-        return _github_with_retry(
-            repo,
-            endpoint,
-            auth=git_ops.INHERIT_GITHUB_AUTH,
-            backoff_sleep=self.backoff_sleep,
-            **kwargs,
-        )
+    def _uncached_github(self, repo: str, endpoint: str, **kwargs: Any) -> Any:  # noqa: ARG002 - cache key only
+        return _github_with_retry(endpoint, backoff_sleep=self.backoff_sleep, **kwargs)
 
     def _cache_instance(self) -> BackfillCache | None:
         if self._config.cache_dir is None or self._config.dry_run:
@@ -633,7 +630,7 @@ class _ProductionHarvestServices:
         if repo_clone is None or not row.base_branch or not row.head_sha:
             return
         try:
-            resolved = git_ops.merge_base(repo_clone, row.base_branch, row.head_sha)
+            resolved = GitRepo(repo_clone).merge_base(row.base_branch, row.head_sha)
         except GitError as exc:
             print_warning(console, f"harvest: base revision enrichment failed: {type(exc).__name__}")
             return
@@ -659,7 +656,7 @@ class _ProductionHarvestServices:
     @staticmethod
     def _file_at(repo: Path, path: str, sha: str) -> str:
         try:
-            return git_ops.show(repo, sha, path).decode("utf-8", errors="replace")
+            return GitRepo(repo).show(sha, path).decode("utf-8", errors="replace")
         except GitError:
             return ""
 
@@ -674,8 +671,8 @@ class _ProductionHarvestServices:
             row.as_signal_row(),
             changed_files=list(changed_files),
             repo_clone=repo_clone,
-            diff_fetcher=git_ops.diff_name_only,
-            commits_in_window_fetcher=lambda repo, head, base: list(reversed(git_ops.log_shas_since(repo, head, base))),
+            diff_fetcher=_diff_names,
+            commits_in_window_fetcher=lambda repo, head, base: list(reversed(GitRepo(repo).log_shas(head, base) or [])),
             file_at_fetcher=self._file_at,
         )
 
@@ -688,11 +685,7 @@ class _ProductionHarvestServices:
         return local_commit_applied_signal(
             row.as_signal_row(),
             repo_clone=repo_clone,
-            commits_since_fetcher=lambda repo, branch, since: git_ops.log_shas(
-                repo,
-                branch,
-                since=since,
-            ),
+            commits_since_fetcher=lambda repo, branch, since: GitRepo(repo).log_shas(since, branch),
             file_at_fetcher=self._file_at,
         )
 

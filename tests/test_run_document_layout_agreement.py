@@ -66,12 +66,12 @@ def test_every_reader_resolves_the_same_document_set(tmp_path: Path) -> None:
 
 
 def test_every_finalization_reader_holds_one_document_at_a_time() -> None:
-    """Live and CLI run info, the run bundle, and capture keep a flat heap peak as forks are added.
+    """CLI run info, the run bundle, and capture keep a flat heap peak as forks are added.
 
     A reader that retains every document, such as a list where a one-at-a-time pass belongs,
     grows by about one decoded document per added fork and fails this bound.
     """
     # The smaller run goes first, so one-time warm-up cannot inflate the larger one.
     few, many = [measure._scenario(forks, 32, 2, 1) for forks in (2, 8)]
-    for stage in ("runinfo", "summarize", "bundle", "capture"):
+    for stage in ("summarize", "bundle", "capture"):
         assert many[f"{stage}_peak"] - few[f"{stage}_peak"] < few["largest_mib"], (stage, few, many)

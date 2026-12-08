@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Collection
 from pathlib import Path
@@ -10,7 +11,8 @@ from typing import Any
 from daydream.deep.diagram_types import (
     as_int as _norm_line,
 )
-from daydream.git_ops import GitError, grep_fixed_matches
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.repository_paths import (
     git_observed_path_is_confined,
     path_is_confined,
@@ -47,10 +49,10 @@ def token_hits(
         lines = SourceCache(repo_root).lines
         return sorted(path for path in map(strip_dot_slash, files) if token_on_line("\n".join(lines(path)), symbol))
     try:
-        matches = grep_fixed_matches(repo_root, [symbol], word=True)
+        proc = GitRepo(repo_root).run("grep", "-l", "-z", "-w", "-F", "-e", symbol, retries=2)
     except (GitError, OSError):
         return []
-    return sorted({path for path, _ in matches})
+    return sorted(os.fsdecode(path) for path in proc.stdout.split(b"\0") if path) if proc.returncode == 0 else []
 
 
 class RepoSymbols:

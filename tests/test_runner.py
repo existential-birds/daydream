@@ -12,18 +12,19 @@ from typing import Any, Literal
 import anyio
 import pytest
 
-from daydream import git_ops, runner
+from daydream import runner
 from daydream.backends import (
     AgentEvent,
     ResultEvent,
     TextEvent,
 )
-from daydream.deep.review_terminal import write_findings_for_parsed
+from daydream.deep.review_terminal import write_findings_for
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
-from daydream.pr_review import PRInfo
 from daydream.repo_config import PhaseSettings, RepoConfig
 from daydream.review_capture import capture_review_workspace
-from daydream.reviews.rendering import DEFAULT_RENDERERS
+from daydream.review_publish.models import PRInfo
 from daydream.run_artifacts import (
     _RunSnapshotCaptureError,
     _RunWriteCapture,
@@ -74,11 +75,11 @@ async def test_unborn_improve_approved_head_rejected_before_backend(
     _init_repo(repo)
     (repo / "staged.py").write_text("value = 1\n")
     _git(repo, "add", "staged.py")
-    before = git_ops.staged_patch(repo)
+    before = GitRepo(repo).staged_patch()
     spec = make_spec(repo, ImproveAuditMode(), review=ReviewOptions(approved_head_sha="a" * 40))
     assert await runner.run(spec) == 1
-    assert git_ops.is_unborn_head(repo)
-    assert git_ops.staged_patch(repo) == before
+    assert GitRepo(repo).is_unborn_head()
+    assert GitRepo(repo).staged_patch() == before
 
 _FIX_TURN: tuple[AgentEvent, ...] = (TextEvent(text="Applied fix attempt"), _RESULT)
 # Raised if the heal loop calls the backend past its script -- the bounded-loop guard.
@@ -132,10 +133,10 @@ def test_run_write_capture_retains_valid_final_without_io_and_records_invalid(
         capture.retain(capture_recorder, prepared)
     assert (capture.partial, capture.final, capture.validation_error) == (None, None, None)
 
-def test_diagram_artifact_uses_the_captured_pr_and_the_run_auth(
+def test_diagram_artifact_uses_the_captured_pr_without_github(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A captured identity replaces target resolution; classification keeps the run auth.
+    """A captured identity replaces target resolution and the writer reaches no GitHub endpoint.
 
     The prepared-artifact notice never exposes the private write path.
     """
@@ -144,43 +145,22 @@ def test_diagram_artifact_uses_the_captured_pr_and_the_run_auth(
     (repo / "app.py").write_text("VALUE = 1\n")
     _git(repo, "add", "app.py")
     _commit(repo, "base")
-    head = git_ops.head_sha(repo)
-    auth = git_ops.StaticGitHubAuth({"PATH": "/usr/bin", "GH_TOKEN": "artifact-owner"})
-    seen: list[git_ops.GitHubAuth] = []
-    monkeypatch.setattr("daydream.pr_review.find_pr_by_number",
+    head = _git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number",
                         lambda *_a, **_k: pytest.fail("no live PR lookup at export"))
-
-    def read_diff(
-        target_dir: Path, number: int, *, auth: git_ops.GitHubAuth = git_ops.INHERIT_GITHUB_AUTH,
-    ) -> str:
-        assert target_dir == repo
-        assert number == 7
-        seen.append(auth)
-        return ""
-    monkeypatch.setattr(git_ops, "gh_pr_diff", read_diff)
     destination = tmp_path / "private" / "runtime" / "secret" / "findings.json"
 
-    assert write_findings_for_parsed(
-        repo, destination, [], auth=auth, kind="diagram",
-        renderers=DEFAULT_RENDERERS,
-        run_info="Fixture run info", captured_pr=replace(_ARTIFACT_PR, head_sha=head, base_sha=head),
+    assert write_findings_for(
+        GitRepo(repo), destination, [], kind="diagram", run_info="Fixture run info",
+        captured_pr=replace(_ARTIFACT_PR, head_sha=head, base_sha=head),
     ) == 0
-
-    # base == head leaves the local changed-file diff empty, so the GitHub-side
-    # read is reached and must carry the owning session's auth.
-    assert seen == [auth]
     assert json.loads(destination.read_text())["head_sha"] == head
-    assert "artifact-owner" not in destination.read_text()
     output = capsys.readouterr().out
     assert "Findings artifact prepared." in output and str(destination) not in output
 
     # The captured identity is required: the writer has no live-lookup fallback left.
     with pytest.raises(TypeError):
-        write_findings_for_parsed(  # type: ignore[call-arg]
-            repo, destination, [], auth=auth, kind="diagram",
-            renderers=DEFAULT_RENDERERS,
-            run_info="Fixture run info",
-        )
+        write_findings_for(GitRepo(repo), destination, [], kind="diagram", run_info="Fixture run info")  # type: ignore[call-arg]
 
 def _feature_repo(tmp_path: Path) -> Path:
     """Real git repo with one committed change on ``feature`` over ``main``."""
@@ -197,10 +177,10 @@ def _feature_repo(tmp_path: Path) -> Path:
 
 def _pin_findings_pr(monkeypatch: pytest.MonkeyPatch, target: Path) -> None:
     """Pin PR 7 at the checkout's head over ``main`` for the findings-out artifact."""
-    head, base = git_ops.head_sha(target), _git(target, "rev-parse", "main")
+    head, base = GitRepo(target).head_sha(), _git(target, "rev-parse", "main")
     pr = PRInfo(number=7, head_sha=head, base_sha=base, base_ref="main", head_ref="feature", owner="o", repo="r",
                 url="https://example.invalid/pr/7", pr_base_sha=base)
-    monkeypatch.setattr("daydream.pr_review.find_pr_by_number", lambda *_a, **_k: pr)
+    monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", lambda *_a, **_k: pr)
 
 @pytest.fixture
 def silence_runner_ui(silence_console: Callable[..., None]) -> None:
@@ -307,7 +287,7 @@ async def test_owner_preflight_failure_never_reaches_identity_or_backend(
         pytest.fail("owner preflight failure must not mint an App installation token")
     def backend_forbidden(*_args: object, **_kwargs: object) -> None:
         pytest.fail("owner preflight failure must not construct a backend")
-    monkeypatch.setattr("daydream.github_app._mint_installation_token", mint_forbidden)
+    monkeypatch.setattr("daydream.github_app.find_installation", mint_forbidden)
     monkeypatch.setattr("daydream.run_session.create_backend", backend_forbidden)
     # A valid directory with no Git repository, on a posting run that would mint a token.
     spec = make_spec(tmp_path, PRCommentMode(), github=PinnedRepo("acme/widgets"))
@@ -320,13 +300,12 @@ async def test_capture_review_workspace_refuses_an_unpinned_comment_base(
     work = WorkContext(repo=tmp_path, source=tmp_path, base_branch="main", base_sha="1" * 40, head_branch="feature",
                        head_sha="2" * 40, is_ephemeral=False, run_id="run-1")
     owner: Any = None
-    monkeypatch.setattr("daydream.pr_review.find_pr_by_number", lambda *_a, **_k: _ARTIFACT_PR)
-    monkeypatch.setattr("daydream.pr_review.capture_pr_base_tip", lambda *_a, **_k: None)
-    monkeypatch.setattr("daydream.pr_review.find_open_pr", lambda *_a, **_k: _ARTIFACT_PR)
+    monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", lambda *_a, **_k: _ARTIFACT_PR)
+    monkeypatch.setattr("daydream.review_publish.placement.find_open_pr", lambda *_a, **_k: _ARTIFACT_PR)
     for git, target in ((PinnedPRTarget(number=7), GitHubTarget(pr_number=7)),
                         (BranchTarget(branch="feature"), GitHubTarget()), (LocalCheckout(), GitHubTarget())):
         spec = RunSpec(mode=PRCommentMode(), git=git)
-        with pytest.raises(git_ops.GitError, match="base could not be pinned"):
+        with pytest.raises(GitError, match="base could not be pinned"):
             async with capture_review_workspace(work, spec, owner, GitHubExecutionInput(), target):
                 pytest.fail("an unpinned base yielded a captured workspace")
 

@@ -17,7 +17,7 @@ from daydream.deep.diagram_trigger import (
     count_function_branch_points,
     decide_eligibility,
 )
-from daydream.hunk_index import head_side_ranges_by_file, parse_hunks
+from daydream.diff_parser import parse_diff
 from daydream.services import Service, enumerate_services
 from tests.harness.git_helpers import commit, git, init_repo
 
@@ -123,8 +123,8 @@ def _diff_repo(
     _write(repo, head)
     git(repo, "add", ".")
     commit(repo, "change")
-    parsed = parse_hunks(git(repo, "diff", "HEAD~1", "HEAD"))
-    return sorted(parsed), head_side_ranges_by_file(parsed)
+    parsed = parse_diff(git(repo, "diff", "HEAD~1", "HEAD"))
+    return sorted(parsed), {path: info.ranges for path, info in parsed.items()}
 
 
 def _decide(

@@ -6,11 +6,10 @@ from typing import TYPE_CHECKING
 
 import anyio
 
-from daydream import git_ops
 from daydream.agent import console
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.review_state import DeepRun
-from daydream.git_ops import GitError
+from daydream.git.models import GitError, RepoId
 from daydream.phases import PushReceipt
 from daydream.run_session import Stop
 from daydream.trajectory import DaydreamPhase, host_phase_scope, now_iso
@@ -22,21 +21,20 @@ if TYPE_CHECKING:
 
 def _resolve_remote_ci_target(ctx: DeepRun, receipt: PushReceipt) -> RemoteCITarget:
     """Bind the pushed repository/ref to one configured P04 pull request."""
-    from daydream import pr_review
+    from daydream.git.github import GitHubClient
     from daydream.remote_ci import RemoteCITarget
+    from daydream.review_publish.placement import find_pr_by_number
 
     configured_repo = ctx.session.target.repo
     configured_pr = ctx.session.target.pr_number
-    if configured_repo is None or git_ops.split_owner_repo(configured_repo) is None:
+    if configured_repo is None or RepoId.parse(configured_repo) is None:
         raise GitError("remote CI requires a configured GitHub base repository")
     if configured_pr is None or configured_pr <= 0:
         raise GitError("remote CI requires a configured pull request number")
     if receipt.pushed_repository is None:
         raise GitError("the successful push remote has no GitHub repository identity")
 
-    pr = pr_review.find_pr_by_number(
-        ctx.session.work.repo, configured_pr, auth=ctx.session.github.auth
-    )
+    pr = find_pr_by_number(ctx.session.work.repo, configured_pr, client=GitHubClient(ctx.session.github.auth))
     if pr is None:
         raise GitError(f"configured pull request #{configured_pr} was not found")
     base_repository = f"{pr.owner}/{pr.repo}"

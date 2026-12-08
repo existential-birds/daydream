@@ -5,11 +5,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from daydream import agent, git_ops, ui
+from daydream import agent, ui
 from daydream.deep.evidence_reuse import (
     ReuseTarget,
 )
-from daydream.git_ops import GitError
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.phases.repair_outcome import RepairOutcome
 from daydream.review_budget import ReasonCode, StopRecord
 from daydream.test_execution import (
@@ -61,7 +62,8 @@ async def _run_host_test_command(
 def _git_revision_facts(repo: Path) -> tuple[str, str]:
     """Read HEAD/branch tolerantly: unborn checkouts compare empty revision facts like any other identity."""
     try:
-        return git_ops.head_sha(repo), git_ops.current_branch(repo) or ""
+        git = GitRepo(repo)
+        return git.head_sha(), git.current_branch() or ""
     except GitError:
         return "", ""
 

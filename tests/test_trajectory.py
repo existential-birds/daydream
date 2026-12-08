@@ -289,10 +289,6 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
                         async with leaf.invocation(phase=DaydreamPhase.REVIEW) as inner:
                             observe_text_and_result(inner, 'completed nested evidence')
                     completed_bytes = leaf.path.read_bytes()
-                    # Once a fork exits, the run keeps only its written-file reference.
-                    leaf_reference, = root.completed_child_documents()
-                    assert isinstance(leaf_reference, TrajectoryDocumentReference)
-                    assert (leaf_reference.private_path, leaf_reference.size) == (leaf.path, len(completed_bytes))
                     async with root.fork(second_label, dispatch=dispatch) as second:
                         async with second.invocation(phase=DaydreamPhase.REVIEW):
                             root.write_partial()
@@ -322,8 +318,8 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
                                         target = documents[entry['trajectory_id']]
                                         logical = target.path.relative_to(tmp_path / '.daydream').as_posix()
                                         assert logical == reference
-                            assert documents[leaf.trajectory_id] == leaf_reference
-                            assert leaf_reference.read_bytes() == completed_bytes  # Standalone writes exact bytes.
+                            # Standalone writes exact bytes.
+                            assert documents[leaf.trajectory_id].read_bytes() == completed_bytes
                             partial = read_trajectory(documents[parent.trajectory_id])
                             assert partial['final_metrics']['total_prompt_tokens'] == 0
                             assert 'total_completion_tokens' not in partial['final_metrics']
@@ -398,8 +394,7 @@ async def test_fork_write_failure_degrades_to_truthful_incomplete_capture(
                 monkeypatch.setattr(os, "fsync", denied)
 
         assert get_current_recorder() is recorder
-        assert recorder.completed_child_documents() == ()  # A failed child keeps no reference.
-        # Nor does its usage fold, in total or in its phase's share.
+        # A failed child's usage does not fold, in total or in its phase's share.
         assert (recorder.usage.prompt, recorder.usage.phases) == (None, {})
         flush_active_signal_recorders()
         assert [document.trajectory_id for document in snapshots[-1].documents] == [recorder.trajectory_id]

@@ -11,10 +11,12 @@ from typing import Any
 
 import anyio
 
-from daydream import agent, git_ops, ui
+from daydream import agent, ui
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.artifacts.session import ArtifactSession, artifact_dir_for, artifact_session_active
 from daydream.backends import Backend
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.json_utils import atomic_write_bytes
 from daydream.output_schema import strict_object
 from daydream.phases.inputs import _prepare_existing_phase_inputs, _tail_test_output
@@ -208,26 +210,23 @@ def _build_failure_summarizer_prompt(
     )
 
 
-FAILURE_SUMMARIZER_SCHEMA: dict[str, Any] = strict_object({
-    "handoff_prompt": {"type": "string"},
-})
+FAILURE_SUMMARIZER_SCHEMA: dict[str, Any] = strict_object({"handoff_prompt": {"type": "string"}})
 
 
 def _changed_files(repo: Path) -> list[Path]:
-    """Join validated Git-relative changed names to repo without resolving leaves.
-
-    Daydream's own ``.daydream/`` evidence is not a change under review. Unavailable
-    Git or a repository without commits returns no paths.
-    """
+    """Join validated Git-relative changed names to repo without resolving leaves; ``.daydream/`` evidence
+    is not a change under review, and unavailable Git or a repository without commits returns no paths."""
+    try:
+        names = GitRepo(repo).changed_paths("HEAD", untracked=True)
+    except GitError:
+        return []
     paths: list[Path] = []
-    for name in git_ops.changed_files(repo):
+    for name in names:
         parts = name.split("/")
         if "\0" in name or Path(name).is_absolute() or any(p in ("", ".", "..") for p in parts):
             _logger.warning("skipping unsafe changed-file name: %r", name)
-            continue
-        if parts[0] == ".daydream":
-            continue
-        paths.append(repo.joinpath(*parts))
+        elif parts[0] != ".daydream":
+            paths.append(repo.joinpath(*parts))
     return paths
 
 

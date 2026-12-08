@@ -6,26 +6,35 @@ import json
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jsonschema
 
-from daydream import git_ops
 from daydream.agent import console
 from daydream.artifacts.models import ArtifactSourceUnavailableError
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.review_state import DeepRun, TerminalReview
-from daydream.findings import FindingsValidationError, build_findings_artifact, write_findings_artifact
+from daydream.findings import (
+    FindingsValidationError,
+    build_findings_artifact,
+    committed_finding_item,
+    write_findings_artifact,
+)
+from daydream.git.github import GitHubClient, pull_request
+from daydream.git.models import GitError, RepoId
+from daydream.git.repo import GitRepo
 from daydream.json_utils import atomic_write_bytes, atomic_write_json, validate_json_schema
 from daydream.phases.schemas import MERGED_ITEMS_SCHEMA
-from daydream.pr_review import ParsedIssue, PRInfo, parsed_issues_from_items, resolve_review_renderers
-from daydream.pr_run_info import LiveRunInfoSource, render_live_run_info
 from daydream.repository_paths import git_observed_path_is_confined
 from daydream.review_budget import ReasonCode, StopRecord, render_review_warnings, review_warnings
+from daydream.review_publish.models import PRInfo, ReviewFinding, live_usage, render_run_info
 from daydream.review_result import FinalizedReview, validate_terminal_result
 from daydream.run_context import current_run_context, resolve_run_context
 from daydream.trajectory import DaydreamPhase, get_current_recorder, phase_scope, run_usage
 from daydream.ui import print_error, print_info, print_success, print_warning
+
+if TYPE_CHECKING:
+    from daydream.workspace import WorkContext
 
 # MERGED_ITEMS_SCHEMA relaxed for canonical records that a filter_findings hook may rewrite.
 _CANONICAL_ITEMS_SCHEMA = copy.deepcopy(MERGED_ITEMS_SCHEMA)
@@ -114,19 +123,20 @@ def _author_description(ctx: DeepRun) -> str | None:
         description = frozen.for_head(head)
     elif pr_number is not None:
         try:
-            view = git_ops.gh_pr_view(work.source if work.captured_source is not None else work.repo,
-                                      pr_number, auth=ctx.session.github.auth)
-        except git_ops.GitError as exc:
+            slug = ctx.session.target.repo
+            view = (None if slug is None else
+                    pull_request(GitHubClient(ctx.session.github.auth), RepoId.require(slug), pr_number))
+        except GitError as exc:
             print_warning(console, f"Could not load PR #{pr_number} description ({exc}); "
                                    "continuing without PR description context")
             view = None
         if view is not None:
-            state, head = view.get("state", ""), view.get("headRefOid") or None
+            state, head = view.state, view.head.sha or None
             if state and state.upper() != "OPEN" or head and work.head_sha and head != work.head_sha:
                 print_warning(console, f"PR #{pr_number} is not open at the analyzed head; "
                                        "skipping its description")
             else:
-                description = view.get("body") or None
+                description = view.body or None
                 if description is not None and (fitted := fit_author_context(description)) != description:
                     print_warning(console, f"PR #{pr_number} description exceeds the reviewer's context "
                                            "bound; the reviewer receives a truncated copy")
@@ -170,8 +180,6 @@ async def plan_committed_review(
 
 async def _step_committed_review(ctx: DeepRun) -> None:
     """Dispatch the planned review; its confirmed findings become the canonical items, even when it ends early."""
-    from daydream.findings import committed_finding_item
-
     program = ctx.review.program
     assert program is not None, "the review is planned before its step runs"
     filter_findings = resolve_run_context().hooks.filter_findings
@@ -284,16 +292,11 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
         return failed
     if pr is None:
         return 1
-    info = render_live_run_info(LiveRunInfoSource(get_current_recorder(), ctx.session.artifacts))
-    if info.diagnostic is not None:
-        print_warning(console, info.diagnostic)
     write_findings = partial(
-        write_findings_for_parsed,
-        ctx.session.work.repo, out, parsed_issues_from_items(items), run_info=info.markdown,
-        review_warnings=review_warnings(result), renderers=resolve_review_renderers(),
-        diagrams=(ctx.review.diagrams or {}).get("payload"), auth=ctx.session.github.auth,
-        captured_pr=pr, terminal_result=result, snapshot_diff=ctx.input.snapshot_diff,
-        review_context=context,
+        write_findings_for, review_git(ctx.session.work), out, findings_from_items(items),
+        run_info=render_run_info(live_usage()),
+        review_warnings=review_warnings(result), diagrams=(ctx.review.diagrams or {}).get("payload"),
+        captured_pr=pr, terminal_result=result, snapshot_diff=ctx.input.snapshot_diff, review_context=context,
     )
     if ctx.session.artifacts is None:
         return write_findings(frozen_only=False) or failed
@@ -303,8 +306,19 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
         return write_findings(frozen_only=True) or failed
 
 
-def write_findings_for_parsed(
-    target_dir: Path, out_path: Path, parsed: list[ParsedIssue], *, captured_pr: PRInfo,
+def review_git(work: WorkContext) -> GitRepo:
+    """Git for the reviewed tree: the captured source's own storage when there is one."""
+    captured = work.captured_source
+    return captured.git if captured is not None and captured.root == work.repo else GitRepo(work.repo)
+
+
+def findings_from_items(items: list[dict[str, Any]]) -> list[ReviewFinding]:
+    """The postable findings of canonical items; an item without a file path has none."""
+    return [finding for item in items if (finding := ReviewFinding.from_item(item)) is not None]
+
+
+def write_findings_for(
+    git: GitRepo, out_path: Path, findings: list[ReviewFinding], *, captured_pr: PRInfo,
     **options: Any,  # noqa: ANN401 -- build_findings_artifact keyword arguments
 ) -> int:
     """Write the artifact for the PR identity the caller captured at run start; return the exit code.
@@ -313,7 +327,7 @@ def write_findings_for_parsed(
     its analysis read. Empty findings still produce an artifact so Phase B can clear stale
     comments. ``options`` are ``build_findings_artifact``'s keyword arguments.
     """
-    artifact = build_findings_artifact(target_dir, captured_pr, parsed, **options)
+    artifact = build_findings_artifact(git, captured_pr, findings, **options)
     try:
         write_findings_artifact(out_path, artifact)
     except FindingsValidationError as exc:

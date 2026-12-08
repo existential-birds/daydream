@@ -9,25 +9,18 @@ import base64
 import importlib
 import json
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import pytest
 from rich.console import Console
 
+from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.findings import write_findings_artifact
-from daydream.pr_review import (
-    ClassifiedIssues,
-    PRInfo,
-    ReviewEvent,
-    build_payload_for_event,
-    parse_finding_markers,
-    post_findings_from_artifact,
-    validate_diagram_payload,
-)
-from daydream.reviews.rendering import DEFAULT_RENDERERS
+from daydream.review_publish.models import PRInfo, parse_finding_markers
+from daydream.review_publish.publish import ReviewSubmission, review_body
+from daydream.reviews.diagrams import validate_diagram_payload
 from tests.harness.console import collapse_panel_text as _console_text
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import commit, git
@@ -35,7 +28,8 @@ from tests.harness.review_result import findings_artifact
 from tests.harness.scripts import cli_main
 from tests.test_findings import immutable_findings_artifact
 
-_RENDERERS = DEFAULT_RENDERERS
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _post_argv(
@@ -130,11 +124,10 @@ def test_post_findings_rejects_invalid_targets_and_provenance_before_github(
     artifact = immutable_findings_artifact([_inline_finding('Confirmed concern')])
     artifact['pr_number'] = artifact['immutable_input']['provenance']['pr_number'] = 1
     write_findings_artifact(path, artifact)
-    assert post_findings_from_artifact(
-        tmp_path, path, pr_number=True, head_sha='a' * 40, repo='o/r', console=Console(),
-        base_sha='b' * 40, comparison_sha='c' * 40,
-    ) == 1
-    assert fake_gh.process_calls() == [], 'Rejected provenance must not reach even GitHub inventory reads'
+    assert publish_findings_artifact(tmp_path, path, ArtifactEvent(
+        pr_number=True, head_sha='a' * 40, repo='o/r', base_sha='b' * 40, comparison_sha='c' * 40,
+    ), auth=None, console=Console()) == 1
+    assert fake_gh.requests() == [], 'Rejected provenance must not reach even GitHub inventory reads'
 
 
 def test_immutable_publisher_uses_original_head_and_gates_approval_on_complete_coverage(
@@ -264,7 +257,8 @@ def _serve_contents(fake_gh: FakeGh, path: str, source: str) -> None:
 
 def _contents_calls(fake_gh: FakeGh) -> list[str]:
     """Every contents-API endpoint the run requested, in order."""
-    return [call.endpoint for call in fake_gh.calls("GET") if call.endpoint.startswith("repos/o/r/contents/")]
+    return [f"{call.endpoint}?{call.query}" for call in fake_gh.calls("GET")
+            if call.endpoint.startswith("repos/o/r/contents/")]
 
 def test_post_findings_posts_sequence_evidence_read_without_a_checkout(fake_gh: FakeGh, tmp_path: Path,) -> None:
     _serve_contents(fake_gh, "api.py",
@@ -456,8 +450,7 @@ def test_artifact_post_never_acquires_live_trajectory_details(
     with monkeypatch.context() as patch:
         # Every get_current_recorder alias reads this ContextVar at call time, including names bound before patching.
         patch.setattr("daydream.trajectory.context._RECORDER_VAR", SimpleNamespace(get=forbidden))
-        patch.setattr("daydream.pr_run_info.render_live_run_info", forbidden)
-        patch.setattr("daydream.pr_comment_renderer.render_run_info_block", forbidden)
+        patch.setattr("daydream.review_publish.models.live_usage", forbidden)
         patch.setattr("tempfile.TemporaryDirectory", forbidden)
         assert cli_main(_post_argv(artifact)) == 0
     assert attempts == []
@@ -498,7 +491,7 @@ def test_post_findings_orders_file_writes_and_folds_failed_thread_once(
             in _console_text(capsys))
 
 @pytest.mark.parametrize("file_posts", [False, True], ids=["zero-writes", "partial-write"])
-def test_post_findings_final_failure_reports_writes_and_safe_recovery_path(
+def test_post_findings_final_failure_reports_writes_without_echoing_github(
     fake_gh: FakeGh, tmp_path: Path, capsys: pytest.CaptureFixture[str], file_posts: bool,
 ) -> None:
     artifact = _write_artifact(tmp_path / "findings.json", [
@@ -512,21 +505,11 @@ def test_post_findings_final_failure_reports_writes_and_safe_recovery_path(
 
     writes = [call for call in fake_gh.calls("POST") if call.endpoint != "graphql"]
     assert [call.endpoint for call in writes] == ["repos/o/r/pulls/7/comments", "repos/o/r/pulls/7/reviews"]
-    review = writes[-1]
-    assert review.argv is not None
-    payload_path = Path(review.argv[review.argv.index("--input") + 1])
-    try:
-        assert json.loads(payload_path.read_text()) == review.payload
-        message = _console_text(capsys)
-        already = " 1 file-level comment(s) were already posted." if file_posts else ""
-        assert f"PR Review Unconfirmed Could not confirm the PR review was posted.{already} (GitHub review" in message
-        assert "payload preserved at" in message
-        # Rich may wrap this machine path; removing whitespace recovers the displayed value.
-        assert str(payload_path) in message.replace(" ", "")
-        assert "No comments were posted." not in message
-        assert secret not in message
-    finally:
-        payload_path.unlink(missing_ok=True)
+    message = _console_text(capsys)
+    already = " 1 file-level comment(s) were already posted." if file_posts else ""
+    assert (f"PR Review Unconfirmed Could not confirm the PR review was posted.{already} "
+            "(GitHub review submission failed)") in message
+    assert secret not in message
 
 
 def _review(review_id: int, commit_id: str, body: str, *, login: str = "daydream-bot[bot]") -> dict[str, Any]:
@@ -552,9 +535,9 @@ def test_complete_clean_review_supersedes_only_a_current_unfinished_notice(
     pr = PRInfo(number=7, head_sha=head, base_sha="", base_ref="", head_ref="", owner="o", repo="r", url="")
 
     def notice(commit_id: str, **warning: str) -> str:
-        return build_payload_for_event(replace(pr, head_sha=commit_id), ClassifiedIssues(), event=ReviewEvent.COMMENT,
-                                       run_info="run", renderers=_RENDERERS,
-                                       review_warnings=tuple(warning.values())).body
+        submission = ReviewSubmission(pr=replace(pr, head_sha=commit_id), placements=(), run_info="run",
+                                      review_warnings=tuple(warning.values()))
+        return review_body(submission, ())
 
     unfinished = notice(head, warning="python: Review limit exhausted: tool_call_budget_exceeded")
     reviews = {
