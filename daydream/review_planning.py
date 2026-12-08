@@ -43,6 +43,7 @@ from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.git.snapshot import capture_source
 from daydream.review_budget import ReasonCode, StopRecord, review_scale_for_diff
+from daydream.review_diagram import UnavailableDiagram
 from daydream.review_engine import SUBMISSION_MAX_BYTES, Review
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_publish import placement
@@ -60,9 +61,15 @@ if TYPE_CHECKING:
     from daydream import github_app
     from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.backends import Backend, BackendExecutionInput
-    from daydream.committed_review_model import ChangeSummaryResult, ConfidenceResult, RiskResult, Settings
+    from daydream.committed_review_model import (
+        ChangeSummaryResult,
+        ConfidenceResult,
+        RiskResult,
+        Settings,
+    )
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.git.snapshot import IsolatedRepo
+    from daydream.review_diagram import DiagramResult
     from daydream.review_publish.models import PRInfo
     from daydream.review_result import JsonObject
     from daydream.run_session import GitHubTarget
@@ -371,7 +378,8 @@ def seal(review: Review, settings: Settings, *, projection_valid: bool, requeste
         targets=list(review.inputs.targets), decisions=dict(review.decisions), claims=list(review.claims.values()),
         findings=review.findings(), attempts=[e for e in review.log if isinstance(e, AttemptRecord)],
         host_stops=[e for e in review.log if isinstance(e, HostStop)], terminal_result=terminal,
-        confidence=confidence, risk=risk, change_summary=summary, settings=settings, immutable_input=immutable_input)
+        confidence=confidence, risk=risk, change_summary=summary, diagram=_diagram(review, terminal, requested),
+        settings=settings, immutable_input=immutable_input)
 
 
 def _terminal(review: Review, phases: dict[str, PhaseOutcome], pipeline: Pipeline, *, projection_valid: bool,
@@ -411,12 +419,24 @@ def _enrichments(review: Review, terminal: TerminalResult,
     return confidence, risk, _summary(review, terminal, requested)
 
 
-def _summary(review: Review, terminal: TerminalResult, requested: frozenset[str]) -> ChangeSummaryResult:
-    interrupted = terminal.pipeline_state == "cancelled" or any(
+def _interrupted(review: Review, terminal: TerminalResult) -> bool:
+    """Cancelled, or its reviewed source failed integrity: no requested generation stands on it."""
+    return terminal.pipeline_state == "cancelled" or any(
         isinstance(e, HostStop) and e.kind == "source_integrity" for e in review.log)
+
+
+def _summary(review: Review, terminal: TerminalResult, requested: frozenset[str]) -> ChangeSummaryResult:
     reason: Literal["not_requested", "incomplete_review", "no_changes"] | None = (
-        "not_requested" if "change_summary" not in requested else "incomplete_review" if interrupted
+        "not_requested" if "change_summary" not in requested else "incomplete_review" if _interrupted(review, terminal)
         else None if review.targets else "no_changes")
     if reason is not None:
         return UnavailableChangeSummary(reason=reason)
     return review.change_summary or UnavailableChangeSummary(reason="generation_failed")
+
+
+def _diagram(review: Review, terminal: TerminalResult, requested: frozenset[str]) -> DiagramResult:
+    if "diagram" not in requested:
+        return UnavailableDiagram(reason="not_requested")
+    if _interrupted(review, terminal):
+        return UnavailableDiagram(reason="incomplete_review")
+    return review.diagram or UnavailableDiagram(reason="generation_failed" if review.targets else "not_eligible")

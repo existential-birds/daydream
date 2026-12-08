@@ -35,6 +35,7 @@ from daydream.redaction import redact_structured_text
 from daydream.repo_config import StrictModel
 from daydream.retry import FailureClass
 from daydream.review_budget import BUDGET_REASON_CODES, ReasonCode
+from daydream.review_diagram import DiagramResult, SequenceDiagram
 from daydream.review_result import JsonObject, TerminalResult, validate_terminal_result
 
 if TYPE_CHECKING:
@@ -111,6 +112,13 @@ def render_change_summary_section(summary: ChangeSummaryResult) -> str:
                 *([f"<p><em>And {more} more file{'' if more == 1 else 's'} changed.</em></p>"] if more else [])])
 
 
+def render_diagram_section(diagram: DiagramResult) -> str:
+    """A sealed sequence diagram as a Mermaid block; the host rendered it with sanitized labels."""
+    if not isinstance(diagram, SequenceDiagram):
+        return ""
+    return "\n".join(["## Sequence diagram", "", "```mermaid", diagram.mermaid, "```"])
+
+
 def _claim_lines(claim: Claim) -> list[str]:
     payload = claim.payload
     location = ":".join(_code(value) for value in (payload.file, payload.line) if value is not None)
@@ -140,7 +148,8 @@ def render_committed_review(sealed: SealedReview) -> str:
     if reasons:
         lines.append("Unfinished work: " + ", ".join(map(_code, reasons)) + ".")
     lines.extend(filter(None, [allowance_sentence(reasons)]))
-    if section := render_change_summary_section(sealed.change_summary):
+    for section in filter(None, [render_change_summary_section(sealed.change_summary),
+                                 render_diagram_section(sealed.diagram)]):
         lines.extend(["", section])
     lines.extend(["", "## Findings", "", *([] if sealed.findings else ["No confirmed findings."])])
     for claim in sealed.findings:
@@ -192,7 +201,7 @@ class ReviewSummary(StrictModel):
 
     schema_version: Literal[1] = 1
     run_id: Annotated[str, Field(min_length=1)]
-    result_schema_version: Literal[1] = 1
+    result_schema_version: Literal[2] = 2
     daydream_version: Annotated[str, Field(min_length=1)]
     profile: dict[Literal["name", "source_kind", "digest"], str | None]
     terminal: JsonObject

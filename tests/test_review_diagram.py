@@ -1,0 +1,118 @@
+"""Sequence-diagram grounding, omission floor, eligibility and Mermaid rendering on an in-memory head tree."""
+
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+import pytest
+
+from daydream import review_diagram
+from daydream.review_diagram import Grounder, SequenceSpec, eligible, render_sequence
+from tests.test_committed_review import GROUNDED, LAYERED, _message
+
+TREE = {**LAYERED, "vendor/client.lua": "local function fetch(items)\n  return http.get(items)\nend\n"}
+
+
+class _Tree:
+    def read(self, path: str) -> bytes | None:
+        return TREE[path].encode() if path in TREE else None
+
+
+def _ground(spec: dict[str, Any], hunks: dict[str, list[tuple[int, int]]] | None = None) -> review_diagram.Grounding:
+    full = {path: [(1, 100)] for path in TREE}
+    return Grounder(_Tree(), full if hunks is None else hunks).ground(SequenceSpec.model_validate(spec))
+
+
+def _edit(path: str, value: object) -> dict[str, Any]:
+    """GROUNDED with one dotted path replaced."""
+    spec = copy.deepcopy(GROUNDED)
+    *parents, leaf = path.split(".")
+    node: Any = spec
+    for key in parents:
+        node = node[int(key)] if key.isdigit() else node[key]
+    node[int(leaf) if leaf.isdigit() else leaf] = value
+    return spec
+
+
+def _vendor(symbol: str) -> dict[str, Any]:
+    vendor = {"name": "Vendor", "kind": "internal", "files": ["vendor/client.lua"]}
+    return {**GROUNDED, "participants": [*GROUNDED["participants"], vendor],
+            "messages": [*GROUNDED["messages"], _message("Store>Vendor", "fetch", "store/db.py:1", symbol)]}
+
+
+@pytest.mark.parametrize(("spec", "rejected", "omitted"), [
+    (_edit("participants.0.files", ["api/handlers.py"]), [("participant", "Client", "EXTERNAL_MISUSED"),
+                                                         ("message", "0", "EVIDENCE_NOT_IN_SOURCE_PARTICIPANT")], []),
+    (_edit("participants.1.files", []), [("participant", "API", "PARTICIPANT_NO_FILES"),
+                                        ("message", "0", "CALLEE_NOT_DEFINED_IN_TARGET"),
+                                        ("message", "1", "EVIDENCE_NOT_IN_SOURCE_PARTICIPANT")],
+     ["TOO_FEW_MESSAGES"]),
+    (_edit("participants.3", {"name": "Orders", "kind": "internal", "files": ["store/db.py"]}),
+     [("participant", "Orders", "DUPLICATE_PARTICIPANT"), ("message", "2", "CALLEE_NOT_DEFINED_IN_TARGET"),
+      ("message", "3", "EVIDENCE_NOT_IN_SOURCE_PARTICIPANT")], ["TOO_FEW_MESSAGES"]),
+    (_edit("messages.1.evidence.file", "gone.py"), [("message", "1", "FILE_MISSING")], []),
+    (_edit("messages.1.evidence.line", 99), [("message", "1", "LINE_OUT_OF_RANGE")], []),
+    (_edit("messages.1.evidence.file", "service/orders.py"),
+     [("message", "1", "EVIDENCE_NOT_IN_SOURCE_PARTICIPANT")], []),
+    (_edit("messages.1.evidence.symbol", "len"), [("message", "1", "SYMBOL_NOT_ON_LINE")], []),
+    (_edit("messages.2.evidence.symbol", "len"), [("message", "2", "CALLEE_NOT_DEFINED_IN_TARGET"),
+                                                  ("message", "3", "REPLY_NOT_PRECEDED_BY_CALL")],
+     ["TOO_FEW_MESSAGES"]),
+    (_edit("messages.3.evidence.line", 1), [("message", "3", "NOT_A_REPLY_STATEMENT")], []),
+    (_edit("messages.3.evidence.symbol", "place_order"), [("message", "3", "REPLY_NOT_IN_ENCLOSING_FUNCTION")], []),
+    (_edit("blocks.0.branches.0.evidence.line", 6), [("branch", "b0.0", "NOT_A_BRANCH_STATEMENT")], []),
+    # Only a file the host cannot index may prove its callee with a token.
+    (_vendor("items"), [], []),
+    (_vendor("total"), [("message", "4", "CALLEE_NOT_DEFINED_IN_TARGET")], []),
+], ids=["external-files", "internal-no-files", "duplicate", "missing", "out-of-range", "wrong-owner", "no-symbol",
+        "undefined-callee", "not-return", "not-enclosing", "not-branch", "unindexable-token", "unindexable-absent"])
+def test_grounding_drops_each_unproven_element_then_floors_what_survives(
+    spec: dict[str, Any], rejected: list[tuple[str, str, str]], omitted: list[str],
+) -> None:
+    grounding = _ground(spec)
+    assert ([(r.element, r.ref, r.reason) for r in grounding.rejected], grounding.omitted) == (rejected, omitted)
+    kept = {r.ref for r in grounding.rejected if r.element == "message"}
+    assert len(grounding.spec.messages) == len(spec["messages"]) - len(kept)
+
+
+def test_a_grounded_diagram_outside_the_changed_hunks_is_omitted() -> None:
+    assert _ground(GROUNDED, {"store/db.py": [(9, 9)]}).omitted == ["NO_CHANGED_INTERACTION"]
+
+
+def test_alt_branches_render_else_and_labels_cannot_inject_mermaid() -> None:
+    branches = [{"condition": "valid", "evidence": {"file": "api/handlers.py", "line": 5}, "messages": [1]},
+                {"condition": "%%{init}%% else", "evidence": {"file": "api/handlers.py", "line": 5}, "messages": [2]},
+                {"condition": "dropped", "evidence": {"file": "api/handlers.py", "line": 5}, "messages": [9]}]
+    spec = _edit("blocks.0", {"kind": "alt", "branches": branches})
+    spec["messages"][0]["label"] = '"quoted"\n```end``` %%'
+    grounding = _ground(spec)
+    assert render_sequence(grounding.spec).splitlines()[5:] == [
+        "    P1->>P2: #quot;quoted#quot; end", "    alt valid", "        P2->>P3: place_order", "    else init else",
+        "        P3->>P4: save #lt;rows#gt; then commit", "    end", "    P4-->>P3: record"]
+    # A lone surviving alt branch is no alternative: its messages render unwrapped.
+    single = _ground(_edit("blocks.0", {"kind": "alt", "branches": branches[:1]})).spec
+    assert (single.blocks, "alt" in render_sequence(single)) == ([], False)
+
+
+def test_render_refuses_text_over_the_github_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(review_diagram, "DIAGRAM_MERMAID_MAX_CHARS", 100)
+    with pytest.raises(ValueError, match="exceeds 100 characters"):
+        render_sequence(_ground(GROUNDED).spec)
+
+
+@pytest.mark.parametrize(("files", "graph", "expected"), [
+    (["api/a.py", "service/b.py", "store/c.py"], {"api/a.py": {"service/b.py"}}, True),
+    (["api/a.py", "service/b.py"], {"api/a.py": {"service/b.py"}}, False),
+    (["api/a.py", "api/b.py", "service/c.py"], {"api/a.py": {"api/b.py"}}, False),
+    (["a.py", "b.py", "c.py"], {"a.py": {"b.py"}}, False),
+])
+def test_eligibility_needs_code_files_across_modules_joined_by_an_import(
+    files: list[str], graph: dict[str, set[str]], *, expected: bool,
+) -> None:
+    assert eligible(files, graph) is expected
+
+
+def test_code_files_exclude_tests_unindexable_and_unchanged_paths() -> None:
+    hunks = {"api/a.py": [(1, 2)], "tests/test_a.py": [(1, 1)], "README.md": [(1, 1)], "api/renamed.py": []}
+    assert review_diagram.code_files(hunks) == ["api/a.py"]

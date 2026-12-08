@@ -186,7 +186,7 @@ class Schedule:
         if self.system1.routes:
             self.settings["system1_routing"] = dict(self.system1.routes)
         await Enrichments(self.review, self.backends, self.settings, self.ledger, self.plan.system1_env,
-                          self.plan.requested, self.diff_by_file).run()
+                          self.plan.requested, self.diff_by_file, self.system1.import_graph).run()
 
     async def _challenge(self, recorder: EvidenceRecorder | None) -> None:
         """Challenge pending revisions; re-dispatch only for new revisions, after progress, or once after a stop."""

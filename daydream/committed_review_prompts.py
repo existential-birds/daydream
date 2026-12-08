@@ -305,3 +305,42 @@ REVIEW_RISK_CRITERIA: dict[str, str] = {
                 "migrations, or access controls where a mistake could cause a breach, data loss, or severe "
                 "irreversible harm).",
 }
+
+
+DIAGRAM_SEQUENCE_RULES = """\
+You are the sequence-diagram author for this captured change. Propose ONE sequence diagram of the interaction the \
+change is about, as the structured spec, where every element cites file:line evidence in the captured head tree.
+
+Spec rules:
+- participants: name (as a reader would call the component), kind (internal | external) and files (head-tree paths; \
+at least one for internal, none for external). Internal participants must own changed code files from the packet's \
+changed_code_files; never invent a component.
+- messages, in order: sender and receiver (participant names exactly), label (at most 80 characters, what happens), \
+kind (call | reply | self) and evidence {file, line, symbol}.
+- call and self: cite the call-site line in one of the sender's files, symbol = the callee name on that line; for an \
+internal receiver the callee must be defined in one of the receiver's files. A call to an external receiver cites the \
+outbound call line, symbol = the client method token on it.
+- reply: placed right after the reversed call; cite a `return` line in one of the sender's files, symbol = the \
+enclosing function's name.
+- An external participant may only send the FIRST message (the entrypoint), whose evidence is the handler \
+definition line in a receiver file, or receive replies.
+- blocks (may be empty): alt (two or more branches), opt or loop (one branch). Each branch: condition text, evidence \
+{file, line} on the branch or loop statement itself, and the 0-based indices of the messages it contains; an index \
+belongs to at most one branch.
+- The host renders only with at least 3 grounded messages, 2 participants and 1 message whose evidence line is \
+inside a changed line range. Anchor the interaction on the change, not untouched plumbing.
+
+Grounding: the host verifies every citation deterministically: the file must exist at head, the line must be in \
+range, the symbol must be on the line (a 3-line snap is tried), and a reply or branch line must be that kind of \
+statement. Unverifiable elements are dropped and a diagram left too small is omitted. You never write Mermaid, \
+HTML or Markdown; prefer fewer fully grounded elements over a complete-looking diagram on invented evidence."""
+
+DIAGRAM_REPAIR_RULES = """\
+This is the ONLY repair turn for the sequence diagram in the packet's previous_spec: the host's deterministic \
+grounding rejected the elements listed in rejected (element, ref, reason). The repository did not change, so \
+re-sending the same evidence cannot pass. For each rejected element, read the cited file now and either cite real \
+evidence that satisfies its reason, or remove it and anything that only supported it. Removing an element you \
+cannot ground is correct; never substitute an invented one. Submit the FULL corrected spec, repeating elements you \
+keep verbatim with consistent message indices. Afterwards every ungrounded element is dropped.
+
+""" + DIAGRAM_SEQUENCE_RULES.split("\n\n", 1)[1]
