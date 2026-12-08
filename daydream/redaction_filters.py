@@ -77,9 +77,7 @@ _LOGICAL_EXPR_TAIL_PATTERN = re.compile(
     r"|\"[^\"]*\"|'[^']*'|[\[\(\{])"
 )
 _TEMPLATE_INTERP_INNER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:![rsa])?$")
-_CODE_BLOCK_HEADER_PREFIX = re.compile(
-    r"[ \t]*(?:[+-][ \t]*)?(?:class|if|elif|while|for|with|except|match|case)\s+"
-)
+_CODE_BLOCK_HEADER_KEYWORDS = ("class", "if", "elif", "while", "for", "with", "except", "match", "case")
 _ENV_CALL_OR_SUBSCRIPT_PREFIX = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:\??\.[A-Za-z_][A-Za-z0-9_]*)*)([(\[])")
 
 
@@ -398,7 +396,11 @@ def _is_exempt_code_block_header(text: str, pair: re.Match[str]) -> bool:
     newline_pos = text.rfind("\n", lookback, pair.start())
     if newline_pos == -1 and lookback > 0:
         return False
-    return _CODE_BLOCK_HEADER_PREFIX.match(text, newline_pos + 1, pair.start()) is not None
+    # Hand-scanned (an optional diff marker, then a keyword and whitespace) so the lookback stays linear.
+    line = text[newline_pos + 1 : pair.start()].lstrip(" \t")
+    if line.startswith(("+", "-")):
+        line = line[1:].lstrip(" \t")
+    return any(line.startswith(word) and line.removeprefix(word)[:1].isspace() for word in _CODE_BLOCK_HEADER_KEYWORDS)
 
 
 def is_exempt_block(text: str, pair: re.Match[str], block_start: int, block_end: int) -> bool:

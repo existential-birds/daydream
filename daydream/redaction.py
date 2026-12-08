@@ -163,8 +163,10 @@ def _block_span(text: str, pair: re.Match[str], *, armed: bool) -> tuple[int, st
                 end = token.end()
                 break
         return None if not armed and is_exempt_block(text, pair, start, end) else (end, f'"{_CREDENTIAL}"')
-    if escaped := re.match(r'\\+"', text[start:start + 64]):  # a JSON-escaped string ends at its own quote depth
-        return _escaped_close(text, escaped[0], start + len(escaped[0])), f"{escaped[0]}{_CREDENTIAL}{escaped[0]}"
+    slashes = len(text[start : start + 63]) - len(text[start : start + 63].lstrip("\\"))
+    if slashes and text.startswith('"', start + slashes):  # a JSON-escaped string ends at its own quote depth
+        escaped = text[start : start + slashes + 1]
+        return _escaped_close(text, escaped, start + len(escaped)), f"{escaped}{_CREDENTIAL}{escaped}"
     block = _YAML_BLOCK.match(text, start)
     if block is None or (not armed and is_exempt_block(text, pair, start, block.end())):
         return None
