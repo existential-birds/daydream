@@ -104,11 +104,7 @@ def _identity_gates_pass(reply: dict[str, Any]) -> bool:
     if user_str(reply, "type") == "Bot":
         return False
     login = user_str(reply, "login")
-    if not login or login.lower() in _DAYDREAM_AGENT_LOGINS:
-        return False
-    if login.lower().endswith("[bot]"):
-        return False
-    return True
+    return bool(login) and login.lower() not in _DAYDREAM_AGENT_LOGINS and not login.lower().endswith("[bot]")
 
 
 def qualification_reason(
@@ -127,14 +123,14 @@ def qualification_reason(
     if not _identity_gates_pass(reply):
         return "excluded:bot"
     assoc = reply.get("author_association")
+    login = user_str(reply, "login")
     if isinstance(assoc, str) and assoc in _QUALIFYING_ASSOCIATIONS:
         return f"assoc:{assoc}"
-    login = user_str(reply, "login")
-    if login in pr_author_logins:
-        return "pr_author"
-    if login in review_author_logins:
-        return "review_author"
-    return "excluded:non-qualifying"
+    return (
+        "pr_author" if login in pr_author_logins
+        else "review_author" if login in review_author_logins
+        else "excluded:non-qualifying"
+    )
 
 
 def classify_reply(reply: dict[str, Any]) -> str:
