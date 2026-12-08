@@ -1,4 +1,4 @@
-"""Real Git helpers, deterministic seed repositories and no-follow tree snapshots."""
+"""Real Git helpers, seed repositories, no-follow tree snapshots, workflow triggers and signable App keys."""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ import hashlib
 import os
 import stat
 import subprocess
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from daydream.workspace import WorkContext
 
@@ -16,10 +19,9 @@ if TYPE_CHECKING:
 type Files = dict[str, str] | dict[str, str | bytes]
 
 
-def git(repo: Path, *args: str, check: bool = True, env: dict[str, str] | None = None) -> str:
-    """Run a git command in *repo* and return stripped stdout."""
+def git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
     env = {**os.environ, **env} if env else None
-    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, env=env, check=check).stdout.strip()
+    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, env=env, check=True).stdout.strip()
 
 
 def configure_identity(repo: Path) -> None:
@@ -27,8 +29,8 @@ def configure_identity(repo: Path) -> None:
     git(repo, "config", "user.name", "Tester")
 
 
-def commit(repo: Path, message: str, *, env: dict[str, str] | None = None) -> str:
-    git(repo, "commit", "-m", message, env=env)
+def commit(repo: Path, message: str) -> str:
+    git(repo, "commit", "-m", message)
     return git(repo, "rev-parse", "HEAD")
 
 
@@ -68,19 +70,14 @@ def write_and_stage(repo: Path, files: Files | str, content: str | bytes = "") -
         git(repo, "add", "--", *files)
 
 
-def seed_feature_branch(repo: Path, *, base: Files, feature: Files, base_message: str = "base",
-                        feature_message: str = "feature", base_ref: str | None = None) -> str:
-    """Create main and feature commits from path/content maps; return feature HEAD.
-
-    ``base_ref`` also branches the base commit under that name for configs that resolve a literal ref."""
+def seed_feature_branch(repo: Path, *, base: Files, feature: Files) -> str:
+    """Create main and feature commits from path/content maps; return feature HEAD."""
     init_repo(repo)
     write_and_stage(repo, base)
-    commit(repo, base_message)
-    if base_ref is not None:
-        git(repo, "branch", base_ref)
+    commit(repo, "base")
     git(repo, "checkout", "-b", "feature")
     write_and_stage(repo, feature)
-    return commit(repo, feature_message)
+    return commit(repo, "feature")
 
 
 def bare_remote(path: Path) -> Path:
@@ -96,31 +93,37 @@ def tracked_source_state(repo: Path) -> dict[str, object]:
             "bytes": {name: (repo / name).read_bytes() for name in git(repo, "ls-files").splitlines()}}
 
 
-class TreeEntry(NamedTuple):
-    path: str
-    kind: str
-    mode: int
-    sha256: str | None
+type TreeEntry = tuple[str, int, str | None]
 
 
 def tree_entries(root: Path, *paths: Path) -> tuple[TreeEntry, ...]:
-    """Every entry under each existing *path*, relative to *root*, without following links."""
+    """Every (path, st_mode, link target or digest) under each existing *path*, without following links."""
     entries: list[TreeEntry] = []
     pending = sorted((path for path in paths if os.path.lexists(path)), reverse=True)
     while pending:
         path = pending.pop()
-        info = path.lstat()
-        relative, mode = path.relative_to(root).as_posix(), stat.S_IMODE(info.st_mode)
-        if stat.S_ISDIR(info.st_mode):
-            entries.append(TreeEntry(relative, "directory", mode, None))
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
             pending.extend(sorted(path.iterdir(), key=lambda child: os.fsencode(child.name), reverse=True))
-        elif stat.S_ISLNK(info.st_mode):
-            entries.append(TreeEntry(relative, "symlink", mode, str(path.readlink())))
-        else:
-            entries.append(TreeEntry(relative, "file", mode, hashlib.sha256(path.read_bytes()).hexdigest()))
+        content = None if stat.S_ISDIR(mode) else (
+            str(path.readlink()) if stat.S_ISLNK(mode) else hashlib.sha256(path.read_bytes()).hexdigest())
+        entries.append((path.relative_to(root).as_posix(), mode, content))
     return tuple(entries)
 
 
 def public_tree(root: Path) -> tuple[TreeEntry, ...]:
     """The checkout's generated public roots."""
     return tree_entries(root, root / ".daydream", root / ".review-output.md")
+
+
+def workflow_triggers(wf: dict[str, Any]) -> dict[str, Any]:
+    """The ``on:`` trigger map; PyYAML parses the bare key as ``True``."""
+    on = next((value for key, value in wf.items() if key in ("on", True)), None)
+    return on if isinstance(on, dict) else {}
+
+
+def generate_rsa_pem() -> str:
+    """A real RSA private-key PEM so JWT signing can be exercised."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption()).decode()

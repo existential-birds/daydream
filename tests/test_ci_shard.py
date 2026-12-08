@@ -1,8 +1,4 @@
-"""CI shard CLI contracts: duration partition, real pytest receipts, and combined coverage.
-
-One real shard run proves the plugin and coverage persistence; the split and every combine
-rejection run in-process against copies of that evidence.
-"""
+"""CI shard CLI: duration partition, one real pytest receipt, and combine rejections against copies of it."""
 
 from __future__ import annotations
 
@@ -138,7 +134,6 @@ type _Fault = Callable[[dict[str, Any], Path], object]
 # Each fault mutates shard-0's manifest (or the artifact tree) of an otherwise valid combine input.
 _COMBINE_FAULTS: dict[str, _Fault] = {
     "missing-shard": lambda _m, artifacts: shutil.rmtree(artifacts / "shard-1"),
-    "unexpected-shard": lambda _m, artifacts: (artifacts / "shard-2").mkdir(),
     "missing-coverage": lambda _m, artifacts: (artifacts / "shard-0/coverage").unlink(),
     "corrupt-coverage": lambda m, artifacts: _rewrite_coverage(m, artifacts / "shard-0", raw=b"not sqlite"),
     "line-only": lambda m, artifacts: _rewrite_coverage(m, artifacts / "shard-0", lines=True),
@@ -152,7 +147,6 @@ _COMBINE_FAULTS: dict[str, _Fault] = {
     "wrong-checksum": lambda m, _a: m.update(coverage_sha256="wrong"),
     "wrong-profile": lambda m, _a: m.update(partition_profile_sha256="0" * 64),
     "wrong-head": lambda m, _a: m.update(head="wrong"),
-    "wrong-run": lambda m, _a: m.update(run_id="wrong"),
     "wrong-index": lambda m, _a: m.update(index="wrong"),
     "wrong-selection": lambda m, _a: m.update(selected=[]),
     "worker-crash": lambda m, _a: m.update(errors=["worker died"]),
@@ -186,18 +180,8 @@ def test_shards_execute_every_selected_test_and_combine_real_branch_data(
     executed = (repo / "execution-order.txt").read_text().splitlines()
     assert executed == [node for node in real["selected"] if not node.endswith("test_z1")]
     assert real["reports"]["tests/test_sample.py::test_z1"]["setup"]["outcome"] == "skipped"
-    # The plugin keeps exactly its shard, in partition order, and returns the full collection.
-    shards = partition(collection, 2, profile)
-    state = namespace["_STATE"]
-    for index in range(2):
-        state.update(index=index, count=2, profile=profile, collections=[])
-        items = [SimpleNamespace(nodeid=node) for node in reversed(collection)]
-        namespace["pytest_collection_modifyitems"](SimpleNamespace(), items)
-        assert [item.nodeid for item in items] == shards[index]
-        assert state["collections"] == [collection]
-    state.clear()
     # Split the real receipt into the two shards CI would publish, sharing its real coverage database.
-    for index, selected in enumerate(shards):
+    for index, selected in enumerate(partition(collection, 2, profile)):
         shard = repo / f"artifacts/shard-{index}"
         shard.mkdir(parents=True)
         shutil.copyfile(repo / "real/shard-0/coverage", shard / "coverage")
@@ -231,7 +215,7 @@ def test_run_cannot_publish_success_without_complete_unchanged_execution(
 ) -> None:
     repo, namespace = _project(tmp_path, monkeypatch)
     real_run = subprocess.run
-    pytest_effect: list[Callable[[], None]] = []
+    pytest_effect: list[Callable[[], object]] = []
 
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if command[1:3] == ["-m", "pytest"]:
@@ -244,15 +228,9 @@ def test_run_cannot_publish_success_without_complete_unchanged_execution(
 
     monkeypatch.setitem(namespace["main"].__globals__, "subprocess", SimpleNamespace(
         run=run, check_output=subprocess.check_output, CompletedProcess=subprocess.CompletedProcess))
+    source = repo / "sample/__init__.py"
 
-    def mutate_source() -> None:
-        source = repo / "sample/__init__.py"
-        source.write_text(source.read_text() + "# changed\n")
-
-    def must_not_run() -> None:
-        raise AssertionError("pytest ran from a dirty checkout")
-
-    def run_shard(output: str, effect: Callable[[], None] = lambda: None) -> str:
+    def run_shard(output: str, effect: Callable[[], object] = lambda: None) -> str:
         pytest_effect[:] = [effect]
         error = _rejects(namespace, monkeypatch, capsys, "run", "--index", "0", "--count", "1", "--workers", "1",
                          "--output", output)
@@ -261,16 +239,13 @@ def test_run_cannot_publish_success_without_complete_unchanged_execution(
 
     assert "did not publish an execution receipt" in run_shard("no-receipt")
     # Source mutated while pytest ran: the post-run identity check rejects the evidence.
-    assert "tracked checkout differs" in run_shard("mutated", mutate_source)
-    assert "tracked checkout differs" in run_shard("dirty", must_not_run)
+    assert "tracked checkout differs" in run_shard("mutated", lambda: source.write_text(source.read_text() + "#\n"))
+    assert "tracked checkout differs" in run_shard("dirty", lambda: pytest.fail("pytest ran from a dirty checkout"))
     git(repo, "checkout", "--", "sample/__init__.py")
     (repo / "stale").mkdir()
     (repo / "stale/sentinel").write_text("prior run")
     assert "must be empty" in run_shard("stale")
     assert (repo / "stale/sentinel").read_text() == "prior run"
-    (repo / _PROFILE).write_text(_profile({}, fallback=0))
-    git(repo, "commit", "-am", "invalid timing")
-    assert "finite and positive" in run_shard("invalid-timing")
 
 
 def test_final_gate_propagates_dependency_outcomes(

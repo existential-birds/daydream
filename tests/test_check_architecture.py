@@ -16,25 +16,14 @@ if TYPE_CHECKING:
     import pytest
 
 _MAIN = "if __name__ == '__main__':\n"
-# Clean shapes that must not trip any rule: validated Pydantic schemas, tagged dataclasses, TypedDicts,
-# multi-impl Protocols, core code used only by a workspace package and allowlisted framework hooks.
+# Clean shapes that must not trip any rule: a validated Pydantic schema with a private validator and core code
+# used only by a workspace package (the gate's own run over the real tree covers the other clean shapes).
 _CLEAN = (
-    "from dataclasses import dataclass\nfrom typing import ClassVar, Literal, Protocol, TypedDict\n"
     "from pydantic import BaseModel, model_validator\n"
     "class StrictPayload(BaseModel):\n    name: str\n"
     "    @model_validator(mode='after')\n    def _named(self) -> 'StrictPayload':\n        return self\n"
     "def called_by_workspace_package() -> int:\n    return 3\n"
-    "PAYLOAD_SCHEMA = StrictPayload.model_json_schema()\n"
-    "@dataclass(frozen=True)\nclass CleanResult:\n    status: Literal['ok'] = 'ok'\n    detail: str | None = None\n"
-    "    TAG: ClassVar[str] = 'clean'\n"
-    "class CleanRow(TypedDict):\n    key: str\n"
-    "class MultiRunner(Protocol):\n    name: str\n    def execute(self) -> int: ...\n"
-    "class AlphaRunner:\n    def __init__(self) -> None:\n        self.name = 'alpha'\n"
-    "    def execute(self) -> int:\n        return 1\n"
-    "class BetaRunner(AlphaRunner):\n    def execute(self) -> int:\n        return 2\n"
-    "def use_all(runner: MultiRunner, row: CleanRow) -> tuple[object, ...]:\n"
-    "    return (PAYLOAD_SCHEMA, CleanResult(), row, runner.execute())\n"
-    f"{_MAIN}    use_all(AlphaRunner(), {{'key': 'a'}})\n    use_all(BetaRunner(), {{'key': 'b'}})\n"
+    f"PAYLOAD_SCHEMA = StrictPayload.model_json_schema()\n{_MAIN}    print(PAYLOAD_SCHEMA)\n"
 )
 _FILES = {
     "daydream/__init__.py": '__version__ = "0.1.0"\n',
@@ -90,9 +79,11 @@ def _check(root: Path, baseline: dict[str, object] | None) -> int:
     return check_architecture.main(["--root", str(root), "--baseline", str(path)])
 
 
-def test_every_ratchet_rejects_exactly_the_new_violations_with_remediation(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+def test_every_ratchet_rejects_exactly_the_new_violations_with_remediation_and_fails_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert _check(tmp_path, {}) == 2
+    assert "[arch:error]" in capsys.readouterr().err
     for rel, content in _FILES.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text(content)
@@ -114,36 +105,17 @@ def test_every_ratchet_rejects_exactly_the_new_violations_with_remediation(
         "[arch:vulture-prod-unused] daydream/github_app.py::method::do_POST",
         "[arch:vulture-prod-unused] packages/pkg/src/pkg/__init__.py::function::package_dead",
     ])
-    for remediation in (check_architecture.REMEDIATION_FILE_LOC, check_architecture.REMEDIATION_FUNC_LOC,
-                        check_architecture.REMEDIATION_SCHEMA, check_architecture.REMEDIATION_OPTIONAL_SOUP,
-                        check_architecture.REMEDIATION_PROTOCOL, check_architecture.REMEDIATION_TEST_PRIVATE,
-                        check_architecture.REMEDIATION_VULTURE_PROD):
-        assert remediation in err
+    remediations = [value for name, value in vars(check_architecture).items() if name.startswith("REMEDIATION_")]
+    assert len(remediations) == 7
+    assert all(remediation in err for remediation in remediations)
     # A legacy cap admits only its recorded size.
     assert _check(tmp_path, {"function_loc": {"daydream/big.py::oversized": 64}}) == 1
     assert "65 LOC grew above legacy baseline cap 64" in capsys.readouterr().err
-
-
-def test_fails_closed_on_missing_tree_or_baseline_and_vulture_error(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert _check(tmp_path, {}) == 2
-    assert "[arch:error]" in capsys.readouterr().err
-    (tmp_path / "daydream").mkdir()
-    (tmp_path / "daydream/ok.py").write_text("X = 1\n")
     (tmp_path / "baseline.json").unlink()
     assert _check(tmp_path, None) == 2
     assert "baseline file not found" in capsys.readouterr().err
-
-    class _FailingVulture:
-        exit_code = ExitCode.InvalidInput
-
-        def __init__(self, **_options: object) -> None:
-            pass
-
-        def scavenge(self, _paths: list[str]) -> None:
-            pass
-
-    monkeypatch.setattr(check_architecture, "Vulture", _FailingVulture)
+    monkeypatch.setattr(check_architecture, "Vulture", type("FailingVulture", (), {
+        "exit_code": ExitCode.InvalidInput, "__init__": lambda _self, **_options: None,
+        "scavenge": lambda _self, _paths: None}))
     assert _check(tmp_path, {}) == 2
     assert "vulture scan failed" in capsys.readouterr().err
