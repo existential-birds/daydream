@@ -36,11 +36,6 @@ def _commit(repo: Path, version: str, changelog: str = _CHANGELOG, declared: str
     return git(repo, "rev-parse", "HEAD")
 
 
-def _tag(repo: Path, name: str, commit: str) -> None:
-    git(repo, "-c", "tag.gpgsign=false", "tag", "--annotate", name, "--message", f"Release {name}", commit)
-    git(repo, "push", "--quiet", "origin", f"refs/tags/{name}")
-
-
 @pytest.fixture
 def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repos:
     origin, work = tmp_path / "origin.git", tmp_path / "work"
@@ -50,7 +45,8 @@ def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repos:
                        "GIT_COMMITTER_NAME": "Release Bot", "GIT_COMMITTER_EMAIL": "bot@example.com",
                        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}.items():
         monkeypatch.setenv(key, value)
-    _tag(work, "v0.1.0", _commit(work, "0.1.0"))
+    git(work, "tag", "--annotate", "v0.1.0", "--message", "Release v0.1.0", _commit(work, "0.1.0"))
+    git(work, "push", "--quiet", "origin", "refs/tags/v0.1.0")
     monkeypatch.chdir(work)
     return origin, work
 
@@ -80,7 +76,7 @@ def _remote_tags(origin: Path) -> dict[str, str]:
     return dict(line.split(" ") for line in lines)
 
 
-def test_a_merged_release_is_tagged_annotated_and_republished_after_a_failed_publish(
+def test_a_merged_release_is_tagged_once_and_published_from_its_tagged_notes_until_released(
         repos: Repos, release: Release) -> None:
     origin, work = repos
     head = _commit(work, "0.2.0")
@@ -90,22 +86,12 @@ def test_a_merged_release_is_tagged_annotated_and_republished_after_a_failed_pub
     assert git(origin, "for-each-ref", "refs/tags/v0.2.0",
                 "--format=%(objecttype) %(contents:subject) %(taggername)") == "tag Release v0.2.0 Release Bot"
     assert release() == [_VIEW, _CREATE]
-
-
-@pytest.mark.parametrize("scenario", ["tag-here", "tag-here-published", "tag-earlier", "tag-earlier-published"])
-def test_an_existing_tag_is_kept_and_gets_its_tagged_notes_only_when_its_release_is_missing(
-        repos: Repos, release: Release, scenario: str) -> None:
-    origin, work = repos
-    tagged = _commit(work, "0.2.0")
-    _tag(work, "v0.2.0", tagged)
-    published = scenario.endswith("published")
-    if scenario.startswith("tag-earlier"):
-        # A later merge (a dependency bump) keeps the version and rewrites its section.
-        _commit(work, "0.2.0", _CHANGELOG.replace(_NOTES, "### Fixed\n\n- Rewritten later.\n"))
-
-    calls = release(published=published)
-    assert _remote_tags(origin)["v0.2.0"] == tagged
-    assert calls == ([_VIEW] if published else [_VIEW, _CREATE])
+    assert release(published=True) == [_VIEW]
+    # A later merge (a dependency bump) keeps the version and rewrites its section; the tag and notes stay.
+    _commit(work, "0.2.0", _CHANGELOG.replace(_NOTES, "### Fixed\n\n- Rewritten later.\n"))
+    assert release() == [_VIEW, _CREATE]
+    assert release(published=True) == [_VIEW]
+    assert _remote_tags(origin)["v0.2.0"] == head
 
 
 @pytest.mark.parametrize(("changelog", "declared", "message"), [

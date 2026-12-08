@@ -60,7 +60,7 @@ async def _run_deep(
 
 def _feature_branch_repo(tmp_path: Path, name: str, *, initial: dict[str, str], changed: dict[str, str]) -> Path:
     """Commit ``initial`` on the default branch, branch, then commit ``changed``."""
-    seed_feature_branch(tmp_path / name, base=initial, feature=changed, base_message="init", feature_message="change")
+    seed_feature_branch(tmp_path / name, base=initial, feature=changed)
     return tmp_path / name
 
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import os
 import re
 import sys
@@ -55,10 +54,7 @@ os.fsync = _fsync_without_durability
 
 @pytest.hookimpl(wrapper=True)
 def pytest_sessionstart() -> Iterator[None]:
-    """Drop package attributes naming submodules that coverage imported and then unloaded.
-
-    In an xdist worker a dotted ``--cov`` source reimports ``daydream`` after this conftest did, so a
-    stale attribute would bind while ``patch()`` targets the reimported module."""
+    """Drop stale ``daydream`` submodule attributes left when an xdist worker's ``--cov`` reimports it."""
     yield
     for name, package in list(sys.modules.items()):
         loaded: object = package
@@ -91,9 +87,7 @@ def feature_branch_repo(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def linked_worktree(tmp_path: Path) -> tuple[Path, Path]:
-    """Main and linked feature worktrees sharing one Git directory; only the feature has services/taste.
-
-    Re-rooting through Git topology would therefore resolve relative paths against the wrong tree."""
+    """Main and linked feature worktrees sharing one Git directory; only the feature has services/taste."""
     main_repo = repo_with_main(tmp_path, name="main_repo")
     git(main_repo, "checkout", "-b", "feature")
     write_and_stage(main_repo, {f"services/taste/{name}.go": f"package taste\n\nfunc {name.title()}() {{}}\n"
@@ -116,22 +110,23 @@ def repo_with_origin(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -
     return repo
 
 
+def _stack(repo: Path, *, readme: bool) -> Path:
+    docs = ({"README.md": "# Project\n"}, {"README.md": "# Project\n\nUpdated.\n"}) if readme else ({}, {})
+    seed_feature_branch(repo, base={"api.py": _HELLO[0], "App.tsx": _APP[0], **docs[0]},
+                        feature={"api.py": _HELLO[1], "App.tsx": _APP[1], **docs[1]})
+    return repo
+
+
 @pytest.fixture
 def multi_stack_target(tmp_path: Path) -> Path:
     """Feature-branch diff with one Python, React, and Markdown file."""
-    repo = tmp_path / "multi_stack"
-    seed_feature_branch(repo, base={"api.py": _HELLO[0], "App.tsx": _APP[0], "README.md": "# Project\n"},
-                        feature={"api.py": _HELLO[1], "App.tsx": _APP[1], "README.md": "# Project\n\nUpdated.\n"})
-    return repo
+    return _stack(tmp_path / "multi_stack", readme=True)
 
 
 @pytest.fixture
 def tiny_diff_target(tmp_path: Path) -> Path:
     """Two-language diff of two small files."""
-    repo = tmp_path / "tiny_diff"
-    seed_feature_branch(repo, base={"api.py": _HELLO[0], "App.tsx": _APP[0]},
-                        feature={"api.py": _HELLO[1], "App.tsx": _APP[1]})
-    return repo
+    return _stack(tmp_path / "tiny_diff", readme=False)
 
 
 @pytest.fixture
@@ -155,21 +150,6 @@ def install_backend(monkeypatch: pytest.MonkeyPatch) -> Callable[[object], objec
         return backend
 
     return _install
-
-
-@pytest.fixture
-def silence_console(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
-    """Silence a module's callable print_* helpers and console, preserving names passed in keep."""
-
-    def _silence(module: str, *, keep: tuple[str, ...] = ()) -> None:
-        mod = importlib.import_module(module)
-        for name in dir(mod):
-            if name.startswith("print_") and name not in keep and callable(getattr(mod, name, None)):
-                monkeypatch.setattr(f"{module}.{name}", lambda *_a, **_kw: None)
-        if "console" not in keep and hasattr(getattr(mod, "console", None), "print"):
-            monkeypatch.setattr(f"{module}.console", type("C", (), {"print": lambda *_a, **_kw: None})())
-
-    return _silence
 
 
 @pytest.fixture

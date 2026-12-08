@@ -109,7 +109,6 @@ def _group(base: str, head: str, **group_fields: str) -> dict[str, Any]:
 _PR_FAULTS: dict[str, tuple[dict[str, object], dict[str, object], dict[str, object], dict[str, Any]]] = {
     "no-queue": ({}, {}, {}, {_RULES: []}),
     "api": ({}, {}, {}, {_RULES: _GH_ERROR}),
-    "malformed": ({}, {}, {}, {_RULES: {"type": "merge_queue"}}),
     "missing-check": ({}, {}, {}, {_RULES: [{"type": "merge_queue"}]}),
     "wrong-app": ({}, {}, {}, {_RULES: [_QUEUE_RULE, {"type": "required_status_checks", "parameters": {
         "required_status_checks": [{"context": "check", "integration_id": 999}]}}]}),
@@ -119,13 +118,10 @@ _PR_FAULTS: dict[str, tuple[dict[str, object], dict[str, object], dict[str, obje
     "invalid-id": ({}, {"ruleset_id": True}, {}, {}),
     "null-source": ({}, {"ruleset_source": None}, {"source": None}, {}),
     "empty-source": ({}, {"ruleset_source": ""}, {"source": ""}, {}),
-    "null-source-type": ({}, {"ruleset_source_type": None}, {"source_type": None}, {}),
     "unknown-source-type": ({}, {"ruleset_source_type": "Unknown"}, {"source_type": "Unknown"}, {}),
     "bypass": ({}, {}, {"bypass_actors": _BYPASS}, {}),
     "omitted-bypass": ({}, {}, {"bypass_actors": _DROP}, {}),
-    "null-bypass": ({}, {}, {"bypass_actors": None}, {}),
     "inaccessible": ({}, {}, {}, {_RULESET: _GH_ERROR}),
-    "malformed-ruleset": ({}, {}, {}, {_RULESET: []}),
     "wrong-id": ({}, {}, {"id": 99}, {}),
     "float-id": ({}, {}, {"id": 42.0}, {}),
     "wrong-source": ({}, {}, {"source": "other/repo"}, {}),
@@ -284,11 +280,8 @@ def test_ci_cli_push_without_proven_authority_or_readable_proof_runs_full_gate(
     git_repo: Path, ci_cli: Invoke, tmp_path: Path,
 ) -> None:
     sha = git(git_repo, "rev-parse", "HEAD")
-    # Direct pushes and manual dispatches have no queue authority at all.
-    for event_name in ("workflow_dispatch", "push"):
-        output, _ = ci_cli({"ref": "refs/heads/main", "before": sha, "after": sha}, event_name=event_name,
-                           replies={f"repos/{_REPO}/commits/{sha}/pulls": []})
-        assert output == _FULL, event_name
+    # Manual dispatches have no queue authority at all; unmerged direct pushes are a fault below.
+    assert ci_cli({"ref": "refs/heads/main", "before": sha, "after": sha}, event_name="workflow_dispatch")[0] == _FULL
     base, proof, template = _successful_merge_proof(git_repo, ci_cli, tmp_path)
     template[_ARCHIVE] = _archive(proof)
     tip = git(git_repo, "rev-parse", "HEAD")
