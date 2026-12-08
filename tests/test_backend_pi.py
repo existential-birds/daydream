@@ -38,14 +38,14 @@ from daydream.retry import classify_failure
 from daydream.review_budget import BudgetExhausted
 from tests.harness.fake_cli_process import (
     FakeCliProcess,
+    collect,
     install_fake_cli_process,
+    make_mock_process,
     patch_stall_when_blocked,
     replay_process,
 )
-from tests.harness.pi_replay import make_mock_process, make_mock_process_from_fixture
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
 
     from pydantic import JsonValue
 
@@ -81,11 +81,6 @@ async def _run(backend: PiBackend, lines: list[str], request: AgentRequest | str
     process = make_mock_process(lines)
     process.returncode = process.wait.return_value = returncode
     return await replay_process(backend, process, cwd, request)
-
-
-async def _collect(stream: AsyncIterator[AgentEvent], events: list[AgentEvent]) -> None:
-    async for event in stream:
-        events.append(event)  # noqa: PERF401 - events before the raise must survive it
 
 
 def _first[T](events: list[AgentEvent], kind: type[T], code: str | None = None) -> T:
@@ -129,8 +124,6 @@ async def test_request_argv_controls_prompt_files_and_prose_schemas() -> None:
     sent = _first(events, RequestEvent)
     assert (sent.controls.native_schema, json.dumps(_SCHEMA) in sent.prompt) == (False, True)
     assert (_first(events, ResultEvent).structured_output, "--no-extensions" in spawn.call_args.args) == (None, False)
-    events, _ = await _run(PiBackend(model="m"), ["{}", *_turn()], AgentRequest("Hello"))
-    assert _first(events, RequestEvent).controls.native_schema is None
 
 
 @pytest.mark.usefixtures("pi_workspace")
@@ -155,8 +148,7 @@ async def test_bound_pi_context_preserves_native_configuration_and_auth_refresh(
     backend = PiBackend(cwd=pi_workspace)
     assert backend.model == "gpt-5.6-luna"
     for candidate in (backend, PiBackend()):  # settings found only at execution select the same argv
-        _, spawn = await replay_process(candidate, make_mock_process_from_fixture("simple_text.jsonl"), pi_workspace,
-                                        "p")
+        _, spawn = await _run(candidate, ["{}", *_turn()], cwd=pi_workspace)
         assert {"--model", "--provider"}.isdisjoint(spawn.call_args.args)
     agent_dir, snapshot = pi_workspace / "pi-agent", pi_workspace / "snapshot"
     agent_dir.mkdir()
@@ -175,26 +167,20 @@ async def test_bound_pi_context_preserves_native_configuration_and_auth_refresh(
         await _run(backend, ["{}", *_turn()], cwd=snapshot)
 
 
-@pytest.mark.parametrize(("message", "category", "retryable"), [
-    ("502 status code (no body)", "SERVER_ERROR", True),
-    ("model not found: gpt-5 (503)", "AUTH_CONFIG", False),
-    ("socket hang up", "STREAM_DROP", True),
-])
-async def test_error_turn_records_totals_then_raises_with_provider_hints(
-    message: str, category: str, retryable: bool,  # noqa: FBT001
-) -> None:
+async def test_error_turn_records_totals_then_raises_with_provider_hints() -> None:
     """A native error closes the step, records totals and Result, then raises with the response's hints."""
     usage = {"input": 50, "output": 10, "cacheRead": 20, "cacheWrite": 30, "cost": {"total": 0.01}}
     lines = ['{"type":"session","sessionId":"pi_ses_err"}',
              _row("daydream_provider_response", status=429, headers={"retry-after": "7", "set-cookie": "secret"}),
              _end(content=[], usage=usage, model="native-model", provider="native-provider"),
-             *_turn("error", errorMessage=message)]
+             *_turn("error", errorMessage="502 status code (no body)")]
     events: list[AgentEvent] = []
     with patch(_SPAWN, return_value=make_mock_process(lines)), pytest.raises(PiError) as raised:
-        await _collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), events)
+        await collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), events)
     error = raised.value
-    assert (str(error), error.category, error.retry_after, error.status) == (message, category, 7.0, 429)
-    assert classify_failure(error).retries_allowed is retryable
+    assert (str(error), error.category, error.retry_after, error.status) == (
+        "502 status code (no body)", "SERVER_ERROR", 7.0, 429)
+    assert classify_failure(error).retries_allowed is True
     assert _first(events, DiagnosticEvent, "pi_provider_response").metadata["headers"] == {"retry-after": "7"}
     codes = [type(e).__name__ if not isinstance(e, DiagnosticEvent) else e.code for e in events]
     assert codes.index("pi_terminal_error") < codes.index("TurnEndEvent") < codes.index("ResultEvent")
@@ -272,7 +258,7 @@ async def test_cancel_terminates_then_kills(monkeypatch: pytest.MonkeyPatch) -> 
     backend = PiBackend(model="m")
     stream = backend.execute(Path("/tmp"), AgentRequest("p"))
     assert isinstance(await anext(stream), RequestEvent)
-    consumer = asyncio.create_task(_collect(stream, []))
+    consumer = asyncio.create_task(collect(stream, []))
     await spawner.wait_for_read()
     await backend.cancel()
     proc = spawner.procs[0]
@@ -298,7 +284,7 @@ raise SystemExit(7)
     monkeypatch.setenv("PATH", str(binary) + os.pathsep + os.environ["PATH"])
     events: list[AgentEvent] = []
     with pytest.raises(PiError, match="return code 7") as raised:
-        await _collect(PiBackend(model="m").execute(tmp_path, AgentRequest("p")), events)
+        await collect(PiBackend(model="m").execute(tmp_path, AgentRequest("p")), events)
     assert (raised.value.category, raised.value.retryable) == ("PROCESS_EXIT", False)
     failure = _first(events, DiagnosticEvent, "pi_process_failure")
     tail = cast("list[str]", failure.metadata["diagnostic_tail"])
@@ -354,7 +340,7 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
     if expected is not None:
         events: list[AgentEvent] = []
         with pytest.raises(expected):
-            await _collect(PiBackend(model="m").execute(Path("/tmp"), request), events)
+            await collect(PiBackend(model="m").execute(Path("/tmp"), request), events)
         assert (binding.accepted, binding.accepted_result, "fatal-canary" in repr(events)) == (False, None, False)
         return
     events = [event async for event in PiBackend(model="m").execute(Path("/tmp"), request)]

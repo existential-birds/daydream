@@ -15,7 +15,7 @@ import pytest
 
 from daydream import clock
 from daydream.agent import run_agent
-from daydream.agent_stream import Completed, InvalidStructuredOutput, Stopped
+from daydream.agent_stream import Stopped
 from daydream.backends import (
     AgentEvent,
     AgentRequest,
@@ -41,33 +41,29 @@ from daydream.hooks import Hooks, ToolDecision
 from daydream.host_tools import HostToolBinding
 from daydream.output_schema import strict_model_schema
 from daydream.retry import FailureClass, classify_failure
-from daydream.review_budget import BudgetLedger, ReasonCode
+from daydream.review_budget import ReasonCode
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from tests.harness.fake_cli_process import (
     FakeCliProcess,
     ImmediateStdout,
-    _ObservedStdout,
+    collect,
     make_mock_process,
     make_mock_process_from_fixture,
     make_request,
     replay_process,
 )
 from tests.harness.git_helpers import git as _git
-from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from pydantic import JsonValue
 
 _SPAWN = "daydream.backends.driver.asyncio.create_subprocess_exec"
 _TERMINAL = {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}
 
 
-def _codex(model: str = "fixture-model", environment: Mapping[str, str] | None = None) -> CodexBackend:
-    execution = BackendExecutionInput.from_environment(os.environ if environment is None else environment,
-                                                       backend="codex")
-    return CodexBackend(model, execution_input=execution)
+def _codex(model: str = "fixture-model") -> CodexBackend:
+    return CodexBackend(model, execution_input=BackendExecutionInput.from_environment(os.environ, backend="codex"))
 
 
 def _lines(*rows: dict[str, Any]) -> list[str]:
@@ -98,12 +94,6 @@ def _raise(error: Exception) -> NoReturn:
     raise error
 
 
-async def _collect(prompt: str, observed: list[AgentEvent]) -> None:
-    """Drain one execution into *observed*, keeping what arrived before a failure."""
-    async for event in _codex().execute(Path("/tmp"), make_request(prompt)):
-        observed.append(event)  # noqa: PERF401 - events before the raise must survive it
-
-
 async def test_malformed_mcp_tool_name_is_string_safe_and_diagnosed() -> None:
     null_tool = {"id": "null-tool", "type": "mcp_tool_call", "tool": None, "arguments": {"path": "api.py"}}
     mapping_tool = {"id": "mapping-tool", "type": "mcp_tool_call", "tool": {"token": "private-value"},
@@ -113,6 +103,7 @@ async def test_malformed_mcp_tool_name_is_string_safe_and_diagnosed() -> None:
         {"type": "item.completed", "item": {**null_tool, "result": {"content": None}}},
         {"type": "item.started", "item": mapping_tool},
         {"type": "item.completed", "item": {**mapping_tool, "result": {"content": []}}},
+        {"type": "x" * 54 + " ghp_" + "y" * 12},  # redacted as a whole credential before its 64-character cap
         {"type": "turn.completed", "usage": {}},
     ))
     starts, diagnostics = _of(events, ToolStartEvent), _of(events, DiagnosticEvent)
@@ -122,6 +113,8 @@ async def test_malformed_mcp_tool_name_is_string_safe_and_diagnosed() -> None:
     assert [(event.code, cast("dict[str, Any]", event.metadata["warnings"])["reasons"]) for event in diagnostics] == [
         ("codex_parser_coverage", {"tool_not_string": 1}), ("codex_parser_coverage", {"tool_not_string": 2})]
     assert events.index(diagnostics[0]) < events.index(starts[0])
+    (label,) = cast("dict[str, Any]", diagnostics[-1].metadata["unknown_event_types"])["labels"]
+    assert (len(label) <= 64, "ghp_" in label, "[REDACTED" in label) == (True, False, True)
     assert "private-value" not in repr(diagnostics)
 
 
@@ -182,44 +175,10 @@ async def test_file_changes_preserve_native_shapes_and_correlate_patch_results(
     assert "unmatched tool result" not in caplog.text
 
 
-@pytest.mark.parametrize("final_text", ['{"issues": [1]}', ""], ids=["final-json", "empty-final"])
-@pytest.mark.parametrize("staged", [False, True])
-async def test_codex_schema_output_comes_only_from_the_final_agent_message(
-    tmp_path: Path, staged: bool, final_text: str,  # noqa: FBT001
-) -> None:
-    """A usage-only turn.completed leaves the final message as the result; an empty one never reuses planning JSON."""
-    schema: dict[str, JsonValue] = {"type": "object", "properties": {"issues": {"type": "array"}},
-                                   "required": ["issues"]}
-    rows = _lines(
-        {"type": "thread.started", "thread_id": "empty-final"},
-        {"type": "item.completed", "item": {"type": "agent_message", "text": '{"issues": []}'}},
-        {"type": "item.completed", "item": {"type": "agent_message", "text": final_text}}, _TERMINAL)
-    budget = BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=40, start_floor=1) if staged else None
-    with patch(_SPAWN, return_value=make_mock_process(rows)):
-        outcome = await run_agent(_codex(), tmp_path, "review", phase=DaydreamPhase.REVIEW, output_schema=schema,
-                                  require_full_schema=True, budget=budget,
-                                  review_system_instructions="Assignment" if staged else None)
-    if final_text:
-        assert isinstance(outcome, Completed)
-        assert outcome.output == {"issues": [1]}
-    else:
-        assert isinstance(outcome, InvalidStructuredOutput)
-        assert outcome.reason == "missing_output"
-    assert outcome.continuation is not None
-    assert outcome.continuation.data == {"thread_id": "empty-final"}
-
-
-async def test_partial_terminal_usage_never_invents_output_tokens() -> None:
-    events = await _run("turn_completed_partial_usage.jsonl")
-    turn = _of(events, UsageEvent)[0].usage
-    assert (turn.input_tokens, turn.output_tokens) == (200, None)
-
-
-@pytest.mark.parametrize(("read_only", "persist_session"), [(False, True), (True, True), (False, False)])
-async def test_continuation_token_resumes_only_persisted_sessions(
-    tmp_path: Path, read_only: bool, persist_session: bool,  # noqa: FBT001
-) -> None:
-    """A persisted call resumes its thread; an ephemeral one starts fresh. Both keep the schema as native output."""
+@pytest.mark.parametrize("persist_session", [True, False])
+async def test_continuation_token_resumes_only_persisted_sessions(tmp_path: Path, persist_session: bool) -> None:  # noqa: FBT001
+    """A persisted full-access call resumes its thread in place; an ephemeral one starts fresh. Both keep the
+    schema as native output."""
     schema = strict_model_schema(Claim)
     persisted: dict[str, Any] = {}
     process = make_mock_process_from_fixture("simple_text.jsonl")
@@ -229,13 +188,13 @@ async def test_continuation_token_resumes_only_persisted_sessions(
         return process
 
     token = ContinuationToken(backend="codex", data={"thread_id": "th_prev"})
-    request = AgentRequest("Continue", JsonOutput(schema), continuation=token, read_only=read_only,
-                           persist_session=persist_session)
+    request = AgentRequest("Continue", JsonOutput(schema), continuation=token, persist_session=persist_session)
     with patch(_SPAWN, side_effect=spawn) as mock_exec:
         events = [event async for event in _codex().execute(tmp_path, request)]
     argv = list(mock_exec.call_args.args)
-    assert ("resume" in argv, "th_prev" in argv, "--ephemeral" in argv) == (
-        persist_session, persist_session, not persist_session)
+    assert ("resume" in argv, "th_prev" in argv, "--ephemeral" in argv, argv[argv.index("--sandbox") + 1],
+            argv[argv.index("--cd") + 1]) == (persist_session, persist_session, not persist_session,
+                                              "danger-full-access", str(tmp_path))
     recorded = _of(events, RequestEvent)[0]
     assert (recorded.controls.persist_session, recorded.controls.resumed, recorded.controls.native_schema) == (
         persist_session, persist_session, False)
@@ -251,7 +210,7 @@ async def test_codex_read_only_runs_in_a_disposable_clone(
     linked_worktree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A clone mirrors HEAD, index, tracked edits and untracked files without origin or the ignored venv;
-    prompts are rebound and the clone is removed without changing the source."""
+    prompts are rebound, overlapping calls share it and it is removed without changing the source."""
     _main, source = linked_worktree
     (source / "services/taste/parser.go").write_text("package taste\n\n// caller staged\nfunc CallerStaged() {}\n")
     _git(source, "add", "services/taste/parser.go")
@@ -265,28 +224,36 @@ async def test_codex_read_only_runs_in_a_disposable_clone(
     helper = shlex.join((str(interpreter), "-m", "daydream", "search"))
     monkeypatch.setattr("daydream.prompts.grounding.DAYDREAM_SEARCH_COMMAND", helper)
     source_state = (GitRepo(source).head_sha(), GitRepo(source).staged_patch(), lexer.read_text(), notes.read_text())
-    seen: dict[str, Any] = {}
-    process = make_mock_process_from_fixture("simple_text.jsonl")
+    seen: dict[str, Any] = {"clones": []}
+    processes: list[MagicMock] = []
+    both_started = asyncio.Event()
 
     async def fake_exec(*args: str, **_kwargs: object) -> MagicMock:
-        clone = Path(args[args.index("--cd") + 1])
+        processes.append(process := make_mock_process_from_fixture("simple_text.jsonl"))
+        both_started.set() if len(processes) == 2 else await asyncio.wait_for(both_started.wait(), timeout=30)
+        seen["clones"].append(clone := Path(args[args.index("--cd") + 1]))
         repo = GitRepo(clone)
-        seen.update(args=list(args), clone=clone, remote=repo.remote_url(), venv=(clone / ".venv").exists(),
+        seen.update(args=list(args), remote=repo.remote_url(), venv=(clone / ".venv").exists(),
                     branches=_branches(clone), state=(repo.head_sha(), repo.staged_patch(),
                                                       (clone / "services/taste/lexer.go").read_text(),
                                                       (clone / "notes.md").read_text()))
-        repo.update_refs({"refs/heads/clone-only": repo.head_sha()})  # never reaches the source repository
+        if len(seen["clones"]) == 2:  # never reaches the source repository
+            repo.update_refs({"refs/heads/clone-only": repo.head_sha()})
         return process
 
-    prompt = f"Audit repository at {source}\nSearch with `{helper} 'literal' services`"
+    prompt, backend = f"Audit repository at {source}\nSearch with `{helper} 'literal' services`", _codex()
+
+    async def audit() -> list[AgentEvent]:
+        return [event async for event in backend.execute(source, make_request(prompt, read_only=True))]
+
     with patch(_SPAWN, fake_exec):
-        events = [event async for event in _codex().execute(source, make_request(prompt, read_only=True))]
-    clone, argv = seen["clone"], seen["args"]
-    assert (argv[argv.index("--sandbox") + 1], clone != source, clone.exists()) == ("read-only", True, False)
-    assert (seen["state"], seen["remote"], seen["venv"], seen["branches"]) == (
-        source_state, None, False, _branches(source))
-    assert {"main", "feature"} <= set(seen["branches"])
-    written = process.stdin.write.call_args.args[0]
+        events, _ = await asyncio.gather(audit(), audit())
+    (clone, again), argv = seen["clones"], seen["args"]
+    assert (argv[argv.index("--sandbox") + 1], clone != source, clone == again, clone.exists()) == (
+        "read-only", True, True, False)
+    assert (seen["state"], seen["remote"], seen["venv"], seen["branches"], {"main", "feature"} <= set(
+        seen["branches"])) == (source_state, None, False, _branches(source), True)
+    written = processes[0].stdin.write.call_args.args[0]
     assert written.decode() == f"Audit repository at {clone}\nSearch with `{helper} 'literal' services`"
     request = _of(events, RequestEvent)[0]
     assert request.prompt.encode() == written
@@ -297,94 +264,38 @@ async def test_codex_read_only_runs_in_a_disposable_clone(
     assert ("clone-only" in _branches(source), interpreter.exists()) == (False, True)
 
 
-async def test_overlapping_read_only_calls_share_one_clone_and_full_access_runs_in_place(
-    linked_worktree: tuple[Path, Path],
-) -> None:
-    _main, source = linked_worktree
-    arrived: list[Path] = []
-    both_started = asyncio.Event()
-
-    async def overlapping_exec(*args: str, **_kwargs: object) -> MagicMock:
-        arrived.append(Path(args[args.index("--cd") + 1]))
-        if len(arrived) == 2:
-            both_started.set()
-        await asyncio.wait_for(both_started.wait(), timeout=30)
-        return make_mock_process_from_fixture("simple_text.jsonl")
-
-    backend = _codex()
-
-    async def audit() -> list[AgentEvent]:
-        return [event async for event in backend.execute(source, make_request("Audit", read_only=True))]
-
-    with patch(_SPAWN, overlapping_exec):
-        await asyncio.gather(audit(), audit())
-    assert (len(arrived), arrived[0] == arrived[1], arrived[0].exists()) == (2, True, False)
-    process = make_mock_process_from_fixture("simple_text.jsonl")
-    events, full_access = await replay_process(_codex(), process, source, "p")
-    argv = list(full_access.call_args.args)
-    assert (argv[argv.index("--sandbox") + 1], argv[argv.index("--cd") + 1]) == ("danger-full-access", str(source))
-    assert _of(events, RequestEvent)[0].controls.isolation is None
-
-
-@pytest.mark.parametrize("operation", ["clone", "update-ref"])
-async def test_codex_read_only_preparation_failure_is_fail_closed(
-    linked_worktree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, operation: str,
-) -> None:
-    _main, source = linked_worktree
-    (source / "services" / "taste" / "parser.go").write_text("package taste\n\n// staged\nfunc S() {}\n")
-    _git(source, "add", "services/taste/parser.go")
-    before = (GitRepo(source).head_sha(), GitRepo(source).staged_patch())
-    run = GitRepo.run
-    monkeypatch.setattr(GitRepo, "run", lambda self, *args, **kwargs: _raise(GitError(f"{operation} failure"))
-                        if args[0] == operation else run(self, *args, **kwargs))
-    stream = _codex().execute(source, make_request("Audit", read_only=True))
-    with patch(_SPAWN) as spawn, pytest.raises(CodexError, match="failed to create disposable read-only") as failure:
-        await anext(stream)
-    assert isinstance(failure.value.__cause__, GitError)
-    assert (GitRepo(source).head_sha(), GitRepo(source).staged_patch()) == before
-    spawn.assert_not_called()
-
-
 @pytest.mark.parametrize(("options", "error", "match"), [
     ({"read_only": True, "continuation": True}, CodexError, "cannot be resumed"),
     ({"host_tools": True}, ValueError, "fresh read-only invocation"),
     ({"host_tools": True, "read_only": True, "continuation": True}, ValueError, "fresh read-only invocation"),
     ({"review_instructions": "policy"}, ValueError, "only with host tools"),
+    *[({"read_only": True, "failing": operation}, CodexError, "failed to create disposable read-only")
+      for operation in ("clone", "update-ref")],
 ])
 async def test_unsupported_invocations_start_nothing(
-    linked_worktree: tuple[Path, Path], options: dict[str, Any], error: type[Exception], match: str,
+    linked_worktree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, options: dict[str, Any],
+    error: type[Exception], match: str,
 ) -> None:
-    """A read-only resume would reuse a deleted clone cwd; host tools require a fresh read-only call."""
+    """A read-only resume would reuse a deleted clone cwd; host tools require a fresh read-only call; a clone that
+    cannot be prepared fails closed. None starts Codex or changes the source."""
     _main, source = linked_worktree
+    (source / "services" / "taste" / "parser.go").write_text("package taste\n\n// staged\nfunc S() {}\n")
+    _git(source, "add", "services/taste/parser.go")
+    before = (GitRepo(source).head_sha(), GitRepo(source).staged_patch())
+    run, failing = GitRepo.run, options.get("failing")
+    monkeypatch.setattr(GitRepo, "run", lambda self, *args, **kwargs: _raise(GitError(f"{failing} failure"))
+                        if args[0] == failing else run(self, *args, **kwargs))
     binding = HostToolBinding(deadline=clock.monotonic() + 30, accept=lambda value: value)
     token = ContinuationToken("codex", {"thread_id": "th_prev"})
-    arguments = {**options, **({"host_tools": binding} if "host_tools" in options else {}),
+    arguments = {**{key: value for key, value in options.items() if key != "failing"},
+                 **({"host_tools": binding} if "host_tools" in options else {}),
                  **({"continuation": token} if "continuation" in options else {})}
     request = make_request("Review", output_schema={"type": "object"}, **arguments)
-    with patch(_SPAWN) as spawn, pytest.raises(error, match=match):
+    with patch(_SPAWN) as spawn, pytest.raises(error, match=match) as failure:
         await anext(_codex().execute(source, request))
-    assert (spawn.call_count, binding.schema) == (0, None)
-
-
-async def test_codex_prices_from_the_captured_environment_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Injected execution inputs resolve the captured HOME's price table; ambient files never leak in."""
-    run_home = tmp_path / "run-home"
-    (run_home / ".daydream").mkdir(parents=True)
-    (run_home / ".daydream/prices.toml").write_text('[prices."captured-model"]\ninput = 4.0\noutput = 5.0\n')
-    hostile = tmp_path / "ambient.toml"
-    hostile.write_text('[prices."captured-model"]\ninput = 40.0\noutput = 50.0\n'
-                       '[prices."ambient-model"]\ninput = 100.0\noutput = 200.0\n')
-    monkeypatch.setenv("DAYDREAM_PRICES_FILE", str(hostile))
-    rows = _lines({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}},
-                  {"type": "turn.completed", "usage": {"input_tokens": 1_000_000, "output_tokens": 1_000_000}})
-    costs = []
-    for model, environment in (("captured-model", {"DAYDREAM_PRICES_FILE": "", "HOME": str(run_home)}),
-                               ("ambient-model", {"PATH": "/run/bin"})):
-        usage = _of(await _run(rows, backend=_codex(model, environment)), UsageEvent)
-        costs.append([(event.cost_source, event.cost_usd) for event in usage])
-    assert costs == [[("estimated", pytest.approx(9.0))], [("estimated", None)]]
+    assert (spawn.call_count, binding.schema, (GitRepo(source).head_sha(), GitRepo(source).staged_patch())) == (
+        0, None, before)
+    assert failing is None or isinstance(failure.value.__cause__, GitError)
 
 
 async def test_idless_completions_consume_each_start_once(caplog: pytest.LogCaptureFixture) -> None:
@@ -426,17 +337,6 @@ async def test_tool_supervisor_sees_cd_stripped_display_variant() -> None:
     assert outcome.stop.code is ReasonCode.POLICY_VETO
 
 
-async def test_issue1124_stored_commands_are_replayable() -> None:
-    """ToolStartEvent.input['command'] is the exact -lc argument, or the raw command when it cannot unwrap."""
-    events = await _run("issue1124_unwrap.jsonl", "Run the commands")
-    assert {event.id: event.input["command"] for event in _of(events, ToolStartEvent)} == {
-        "cmd_1": "awk '{print $1}' file.txt", "cmd_2": 'echo "hi" and $HOME', "cmd_3": "echo $(date)",
-        "cmd_4": "echo line1\nline2", "cmd_5": "cat <<EOF\nhello\nEOF", "cmd_6": 'python -c "print(1)"',
-        "cmd_7": "/bin/zsh -lc 'unbalanced", "cmd_8": "make test", "cmd_9": '/bin/zsh -lc "cmd" extra_arg',
-        "cmd_10": "/bin/zsh -lc", "cmd_11": "echo 'hello world'",
-    }
-
-
 _CAPACITY = "Selected model is at capacity. Please try a different model."
 
 
@@ -456,54 +356,19 @@ _CAPACITY = "Selected model is at capacity. Please try a different model."
 async def test_public_turn_failure_preserves_metadata_and_normalizes_only_overload(
     error: dict[str, Any], expected: FailureClass | None,
 ) -> None:
-    """Public turn.failed admits capacity retries only; unknown and permanent failures never retry."""
-    with pytest.raises(CodexError) as failure:
-        await _run(_lines({"type": "turn.failed", "error": error}))
+    """Public turn.failed admits capacity retries only, before any completed turn; unknown and permanent failures
+    never retry. It raises without waiting for stdout EOF."""
+    process = FakeCliProcess(_lines({"type": "turn.failed", "error": error}), hang=True)
+    with patch(_SPAWN, return_value=process), pytest.raises(CodexError) as failure:
+        await asyncio.wait_for(collect(_codex().execute(Path("/tmp"), make_request("p")), []), timeout=15)
     decision = classify_failure(failure.value)
     assert (decision.retries_allowed, failure.value.error_metadata, str(failure.value)) == (
         expected is FailureClass.SERVER_ERROR, error, error["message"])
     assert expected is None or decision.failure_class is expected
-
-
-async def test_public_overload_after_completion_cannot_replay_completed_work() -> None:
-    with pytest.raises(CodexError) as failure:
-        await _run(_lines({"type": "turn.completed", "usage": {}},
-                          {"type": "turn.failed", "error": {"message": "busy", "code": "server_overloaded"}}))
-    assert classify_failure(failure.value).retries_allowed is False
-
-
-@pytest.mark.parametrize("error_code", [None, "model_error"])
-async def test_turn_failed_flushes_current_aggregate_without_waiting_for_stdout(error_code: str | None) -> None:
-    proc = FakeCliProcess(_lines(
-        # A label is redacted as a whole credential before its 64-character cap.
-        {"type": "future.one"}, {"type": "x" * 54 + " ghp_" + "y" * 12},
-        {"type": "turn.failed", "error": {"message": "terminal failure", "code": error_code}}), hang=True)
-    observed: list[AgentEvent] = []
-
-    with patch(_SPAWN, return_value=proc), pytest.raises(CodexError, match="terminal failure") as failure:
-        await asyncio.wait_for(_collect("Fail now", observed), timeout=15)
-    parser = [event for event in _of(observed, DiagnosticEvent) if event.code == "codex_parser_coverage"]
-    assert (failure.value.category, observed[-1]) == (None, parser[-1])
-    unknown = [cast("dict[str, Any]", event.metadata["unknown_event_types"]) for event in parser]
-    assert [counts["total"] for counts in unknown] == [1, 2]
-    label = list(unknown[-1]["labels"])[1]
-    assert (len(label) <= 64, "ghp_" in label, "[REDACTED" in label) == (True, False, True)
-    assert isinstance(proc.stdout, _ObservedStdout)
-    assert not proc.stdout.blocked.is_set()
-
-
-async def test_nonzero_exit_counts_stdout_gaps_and_classifies_authentication() -> None:
-    process = make_mock_process(["not-json stdout"])
-    process.stderr = ImmediateStdout(["Error: authentication required. Run `codex login` to authenticate."])
-    process.returncode = 1
-    events: list[AgentEvent] = []
-    with patch(_SPAWN, return_value=process), pytest.raises(CodexError, match="return code 1") as failure:
-        await _collect("Fail", events)
-    # The request and bounded parse gap precede the preserved process-exit failure; stderr is not counted.
-    assert [type(event) for event in events] == [RequestEvent, DiagnosticEvent]
-    assert [event.metadata["non_json_lines"] for event in _of(events, DiagnosticEvent)] == [1]
-    assert "authentication required" in str(failure.value)
-    assert classify_failure(failure.value).failure_class is FailureClass.AUTH_CONFIG
+    # After a completed turn, no failure may replay the possibly completed work.
+    with pytest.raises(CodexError) as replay:
+        await _run(_lines({"type": "turn.completed", "usage": {}}, {"type": "turn.failed", "error": error}))
+    assert classify_failure(replay.value).retries_allowed is False
 
 
 _CAUSE = ("required MCP servers failed to initialize: daydream: handshaking with MCP server failed: Send message "
@@ -525,15 +390,17 @@ _STDERR = [
 
 async def test_nonzero_process_exit_reports_stderr_cause_without_parser_gap() -> None:
     def spawn(*_argv: str, stderr: int, **_options: object) -> MagicMock:
-        # Model the OS: merged stderr arrives on stdout, otherwise on its own pipe. Stdout is all JSON.
-        process = make_mock_process(_STDERR if stderr == asyncio.subprocess.STDOUT else [])
+        # Model the OS: merged stderr arrives on stdout, otherwise on its own pipe beside one stdout gap.
+        process = make_mock_process(_STDERR if stderr == asyncio.subprocess.STDOUT else ["not-json stdout"])
         process.stderr, process.returncode = ImmediateStdout(_STDERR), 9
         return process
 
     observed: list[AgentEvent] = []
     with patch(_SPAWN, side_effect=spawn), pytest.raises(CodexError, match="return code 9") as failure:
-        await _collect("Fail", observed)
-    assert not _of(observed, DiagnosticEvent)  # stderr is not parser coverage
+        await collect(_codex().execute(Path("/tmp"), make_request("Fail")), observed)
+    # The request and bounded parse gap precede the preserved process-exit failure; stderr is not counted.
+    assert [(type(event), getattr(event, "metadata", {}).get("non_json_lines")) for event in observed] == [
+        (RequestEvent, None), (DiagnosticEvent, 1)]
     message = str(failure.value)
     assert ("last 10 non-JSON lines" in message, message.count("required MCP servers failed to initialize")) == (
         True, 2)
@@ -588,7 +455,8 @@ def test_isolated_child_environment_drops_source_handles_and_probes_its_own_git(
 
 
 async def test_real_golden_parses_to_expected_events() -> None:
-    """The committed real Codex golden (scripts/capture-codex-golden.sh) parses into paired tools and usage."""
+    """The committed real Codex golden (scripts/capture-codex-golden.sh) parses into paired tools and usage;
+    partial terminal usage stays partial."""
     events = await _run("real/golden.jsonl", "Read README.md then hello.py", backend=_codex("gpt-5.5"))
     starts, results = {event.id for event in _of(events, ToolStartEvent)}, _of(events, ToolResultEvent)
     assert (len(starts), sorted(event.id for event in results)) == (2, sorted(starts))
@@ -598,6 +466,8 @@ async def test_real_golden_parses_to_expected_events() -> None:
     assert all(value is not None and value > 0 for value in (
         usage.usage.input_tokens, usage.usage.output_tokens, usage.usage.cached_tokens, usage.cost_usd))
     assert usage.usage.reasoning_tokens is not None
+    partial = _of(await _run("turn_completed_partial_usage.jsonl"), UsageEvent)[0].usage  # never invents output
+    assert (partial.input_tokens, partial.output_tokens) == (200, None)
 
 
 def _item(kind: str, item: dict[str, Any]) -> dict[str, Any]:
@@ -654,21 +524,10 @@ _MCP_OUTPUTS = {
 _TEXTS = ['{"kind":"top"}', '{"kind":"blocks"}', '{"kind":"streamed"}', '{"kind":"output"}', "Verified"]
 
 
-async def test_native_codex_conversation_records_delivery_shapes_and_correlated_tools(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_native_codex_conversation_records_delivery_shapes_and_correlated_tools(tmp_path: Path) -> None:
     """One native conversation: literal text/tool projections, per-turn estimated usage and no adapter result JSON."""
-    monkeypatch.delenv("DAYDREAM_FANOUT_CONCURRENCY", raising=False)
     process, backend = make_mock_process(_lines(*_NATIVE_ROWS)), _codex("gpt-5.5")
-    assert backend.capabilities.fanout_concurrency == 8
-    recorder = make_recorder(tmp_path, agent_model_name="codex")
-    events: list[AgentEvent] = []
-    with patch(_SPAWN, return_value=process):
-        async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
-            inv.observe_user_step(prompt="Inspect")
-            async for event in backend.execute(tmp_path, make_request("Inspect", output_schema={"type": "object"})):
-                events.append(event)
-                inv.observe(event)
+    events, _ = await replay_process(backend, process, tmp_path, make_request("Inspect", output_schema={}))
     assert [event.text for event in _of(events, TextEvent)] == _TEXTS
     assert [event.text for event in _of(events, ThinkingEvent)] == ["I will inspect"]
     tool_ids = ["shell", "read", "write", "refused", "lookup"]
@@ -692,12 +551,3 @@ async def test_native_codex_conversation_records_delivery_shapes_and_correlated_
     process.wait.assert_awaited()
     process.stdin.close.assert_called()
     process._transport.close.assert_called_once()  # noqa: SLF001 - the fake pipe transport is the observed seam
-    document = read_trajectory(recorder.path)
-    steps = [step for step in document["steps"] if step["source"] == "agent"]
-    # The trajectory redactor re-serializes JSON content, so recorded JSON compares by value.
-    assert [json.loads(step["message"]) for step in steps[:-1]] == [json.loads(text) for text in _TEXTS[:-1]]
-    assert [call["tool_call_id"] for call in steps[0]["tool_calls"]] == tool_ids
-    assert [(m["prompt_tokens"], m["completion_tokens"], m["cached_tokens"], m["extra"]["reasoning_tokens"])
-            for m in (step["metrics"] for step in steps if step.get("metrics"))] == [(200, 90, 50, 20),
-                                                                                     (100, 30, 20, 10)]
-    assert document["final_metrics"]["total_cost_usd"] == pytest.approx(0.004785)

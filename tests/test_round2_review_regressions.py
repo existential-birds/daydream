@@ -7,7 +7,7 @@ from unittest.mock import patch
 import daydream.agent as agent_module
 from daydream.backends.pi import PiBackend
 from daydream.evidence.models import DaydreamPhase
-from tests.harness.pi_replay import make_mock_process_from_fixture
+from tests.harness.fake_cli_process import PI_FIXTURES, make_mock_process_from_fixture
 
 if TYPE_CHECKING:
     import pathlib
@@ -21,7 +21,7 @@ async def test_pi_backend_honors_structured_output_opt_out(tmp_path: pathlib.Pat
                                   "properties": {"id": {"type": "integer"}}}
     schema: dict[str, JsonValue] = {"type": "object", "additionalProperties": False, "required": ["issues"],
                                     "properties": {"issues": {"type": "array", "items": item}}}
-    process = make_mock_process_from_fixture("issue1445_empty_results.jsonl")
+    process = make_mock_process_from_fixture("issue1445_empty_results.jsonl", PI_FIXTURES)
     with patch("daydream.backends.driver.asyncio.create_subprocess_exec", return_value=process):
         outcome = await agent_module.run_agent(PiBackend(model="glm-5.2"), tmp_path, "Parse",
                                                phase=DaydreamPhase.REVIEW, output_schema=schema,

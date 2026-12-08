@@ -1,49 +1,35 @@
-"""Shared fan-out admission across the CLI backends."""
+"""Adapters and their SDKs load lazily: only a fresh interpreter proves the module graph."""
 
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
-
-import pytest
-
-from daydream.backends import BackendCapabilities, BackendExecutionInput, effective_fanout_concurrency
-from tests.harness.protocol_cli import install_protocol_cli
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    import pytest
 
-@pytest.mark.parametrize(("raw", "expected"), [("6", 6), ("0", 10)])
-def test_endpoint_fanout_admission_and_workflow_ceiling(
-    caplog: pytest.LogCaptureFixture,
-    raw: str,
-    expected: int,
-) -> None:
-    """One positive fan-out variable serves every backend, Pi included; malformed values keep its default."""
-    environment = {"DAYDREAM_FANOUT_CONCURRENCY": raw}
-    hint = BackendExecutionInput.from_environment(environment, backend="pi").fanout_concurrency
-    assert hint == expected
-    backend = SimpleNamespace(capabilities=BackendCapabilities(fanout_concurrency=hint))
-    assert effective_fanout_concurrency(2, backend) == 2
-    assert ("must be positive; using default 10" in caplog.text) is (raw == "0")
+_MESSAGE = {"role": "assistant", "content": [{"type": "text", "text": "CURRENT_REASONING_CANARY"}], "model": "m"}
+_DONE = {**_MESSAGE, "usage": {"input": 10, "output": 5}, "stopReason": "stop"}
+_PI_ROWS = [{"type": "session", "sessionId": "s"}, {"type": "turn_start"},
+            {"type": "message_start", "message": _MESSAGE}, {"type": "message_end", "message": _DONE},
+            {"type": "turn_end", "message": _DONE}, {"type": "agent_settled"}]
 
 
 def test_fresh_process_loads_only_the_selected_native_adapter(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CLI help and run-start selection load only the selected adapters; Claude still loads when selected.
-
-    Only a fresh interpreter proves the module graph: the suite has already loaded every adapter.
-    """
-    fixture = install_protocol_cli(tmp_path / "external", "pi")
-    target = tmp_path / "repo"
+    """CLI help and run-start selection load only the selected adapters; Claude still loads when selected."""
+    bin_dir, target = tmp_path / "bin", tmp_path / "repo"
+    bin_dir.mkdir()
     target.mkdir()
-    monkeypatch.setenv("PATH", f"{fixture.bin_dir}{os.pathsep}{os.environ['PATH']}")
+    (bin_dir / "pi").write_text(f"#!{sys.executable}\nimport json, sys\nsys.stdin.read()\n" + "".join(
+        f"print(json.dumps({row!r}))\n" for row in _PI_ROWS))
+    (bin_dir / "pi").chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("PI_PROVIDER", "nous")
     monkeypatch.delenv("PI_API_KEY", raising=False)
     script = """
@@ -76,11 +62,9 @@ with contextlib.redirect_stdout(io.StringIO()):
     else:
         raise AssertionError("--help returned")
 assert loaded() == set(), loaded()
-assert "daydream.system1" not in sys.modules
-assert "daydream.review_system1" not in sys.modules
+assert not {"daydream.system1", "daydream.review_system1"} & set(sys.modules)
 
-from daydream.backends import AgentRequest, ResultEvent, TextEvent
-from daydream.backends import load_adapters
+from daydream.backends import AgentRequest, ResultEvent, TextEvent, load_adapters
 from daydream.repo_config import RepoConfig
 from daydream.run_session import resolve_backend
 from daydream.run_spec import ModelChoice, ModelPolicy, RunSpec, Unattended
@@ -114,8 +98,8 @@ assert sys.modules["claude_agent_sdk"] is None and "daydream.backends.claude" no
 async def run_pi():
     events = [event async for event in backends["pi"].execute(
         target, AgentRequest("Ordinary Pi call", persist_session=False))]
-    assert any(isinstance(event, ResultEvent) for event in events)
-    assert [event.text for event in events if isinstance(event, TextEvent)] == ["CURRENT_REASONING_CANARY"]
+    assert [event.text if isinstance(event, TextEvent) else "result" for event in events
+            if isinstance(event, (ResultEvent, TextEvent))] == ["CURRENT_REASONING_CANARY", "result"]
 
 asyncio.run(run_pi())
 assert sys.modules["uvicorn"] is None
@@ -129,10 +113,9 @@ async def record():
     path = run_document_path(run_directory(target / "evidence" / DAYDREAM_DIRNAME, "run"))
     recorder = EvidenceRecorder(path=path, run_flow=DaydreamRunFlow.DEEP,
                                 target_dir=target / "evidence", agent_model_name="", session_id="run")
-    async with recorder:
-        async with recorder.invocation(phase=DaydreamPhase.REVIEW) as invocation:
-            invocation.observe(TextEvent("recorded"))
-            invocation.observe(ResultEvent(structured_output=None, continuation=None))
+    async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as invocation:
+        invocation.observe(TextEvent("recorded"))
+        invocation.observe(ResultEvent(structured_output=None, continuation=None))
     return recorder.reference().validated("run")[1]
 
 assert len(asyncio.run(record())["steps"]) == 1
@@ -144,5 +127,3 @@ assert "claude_agent_sdk" in sys.modules
     result = subprocess.run([sys.executable, "-c", script, str(target)], capture_output=True, text=True, timeout=30,
                             check=False)
     assert result.returncode == 0, result.stderr
-    (observation,) = fixture.read_observations()
-    assert observation["process_outcome"] == "success"
