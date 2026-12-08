@@ -39,6 +39,7 @@ from daydream.backends import (
 from daydream.backends._pi_codec import PiError, PiPlan, PiStream
 from daydream.backends.driver import (
     SubprocessJsonlDriver,
+    selection_identity,
 )
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.backends.lifecycle import current_lifecycle
@@ -57,9 +58,6 @@ _READ_ONLY_TOOLS = ("read", "find", "ls", "grep")
 _DEFAULT_PROVIDER = "nous"
 _API_KEY_ENV = {"openrouter": "OPENROUTER_API_KEY", "zai": "ZAI_API_KEY", "nous": "NOUS_API_KEY"}
 _SUBMIT_DESCRIPTION = "Submit the final result. Call this tool alone as your final action."
-_RESPONSE_HEADERS = ("x-request-id", "request-id", "x-amzn-requestid", "x-amz-request-id", "cf-ray",
-                     "retry-after", "retry-after-ms")
-_MAX_PAYLOAD_BYTES = 128 * 1024
 _PREAMBLE = """\
 You are an efficient coding agent.
 {allowance}
@@ -161,8 +159,7 @@ class _ReviewContext:
     inputs: tuple[tuple[Path, str | None], ...]
 
     def identity(self) -> dict[str, object]:
-        encoded = json.dumps([(str(path), digest) for path, digest in self.inputs]).encode()
-        return {"configuration_identity": hashlib.sha256(encoded).hexdigest()}
+        return selection_identity(*((str(path), digest) for path, digest in self.inputs))
 
 
 def _native_output(request: AgentRequest) -> bool:

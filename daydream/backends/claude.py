@@ -232,17 +232,15 @@ class _Invocation:
         if self.last_model is None and len(models) == 1:
             self.last_model = next(iter(models))
         events: list[core.AgentEvent] = []
-        structured = message.structured_output
         if self.binding is not None:
-            # Host acceptance is the result; native completion settles it separately.
-            structured = self.binding.accepted_result
+            # Host acceptance is the result (result_event); native completion settles it separately.
             self.binding.native_settled = self.binding.accepted and not message.is_error
         cost = message.total_cost_usd
         if cost is not None or message.usage is not None or models:
             events.append(core.UsageEvent(scope="total", usage=_usage(message.usage), cost_usd=cost,
                                      cost_source="reported" if cost is not None else None,
                                      model_name=self.last_model, provider_name=provider, models=models or None))
-        self.terminal = self.result_event(structured, provider, message)
+        self.terminal = self.result_event(message.structured_output, provider, message)
         if not message.is_error:
             return events
         fatal = self.binding.fatal_error if self.binding is not None else None
@@ -252,7 +250,7 @@ class _Invocation:
 
     def result_event(self, structured: object, provider: str | None,
                      message: sdk.ResultMessage | None = None) -> core.ResultEvent:
-        if message is None and self.binding is not None:
+        if self.binding is not None:
             structured = self.binding.accepted_result
         persisted = "no-session-persistence" not in self.options.extra_args
         ok = message is None or not message.is_error

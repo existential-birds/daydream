@@ -11,7 +11,6 @@ count as success.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import re
 from contextlib import AsyncExitStack
@@ -28,7 +27,7 @@ from daydream.backends import (
     RequestControls,
     RequestEvent,
 )
-from daydream.backends.driver import SpawnSpec, SubprocessJsonlDriver
+from daydream.backends.driver import SpawnSpec, SubprocessJsonlDriver, selection_identity
 from daydream.backends.host_endpoint import McpHostEndpoint, exempt_loopback_from_proxy
 from daydream.backends.lifecycle import current_lifecycle
 from daydream.prompts.grounding import NO_SHELL_SEARCH_GUIDANCE
@@ -99,8 +98,7 @@ class AntigravityBackend:
     def bind_review_context(self, original_source: Path) -> dict[str, object]:
         """Opaque identity of this adapter's native selection, without credentials or environment."""
         del original_source
-        selection = json.dumps([self._model, self.reasoning_effort]).encode()
-        return {"configuration_identity": hashlib.sha256(selection).hexdigest()}
+        return selection_identity(self._model, self.reasoning_effort)
 
     def _environment(self) -> dict[str, str]:
         """The run-owned environment, with the dedicated agy home as HOME when one is selected."""

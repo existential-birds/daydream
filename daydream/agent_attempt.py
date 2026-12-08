@@ -34,7 +34,6 @@ from daydream.backends import (
     AgentRequest,
     Backend,
     ContinuationToken,
-    HostToolOutput,
     JsonOutput,
     RequestEvent,
     ResultEvent,
@@ -50,7 +49,7 @@ from daydream.outage_circuit import Closed, HalfOpen
 from daydream.retry import classify_failure, plan_retry_delay, retry_hint
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import resolve_run_context
-from daydream.shell_display import supervisor_shell_command
+from daydream.shell_display import display_shell_command
 from daydream.trajectory import DaydreamPhase, get_current_recorder
 from daydream.ui.stream import AgentDisplay
 
@@ -93,8 +92,7 @@ class Call:
 
     @property
     def host_tools(self) -> HostToolBinding | None:
-        output = self.request.output
-        return output.binding if isinstance(output, HostToolOutput) else None
+        return self.request.host_tools
 
     @property
     def committed(self) -> bool:
@@ -323,7 +321,7 @@ class AttemptLadder:
         command = arguments.get("command") if event.name == "shell" else None
         if isinstance(command, str):
             # The strip-only entry point keeps start-anchored deny patterns meaningful.
-            arguments = {**arguments, "command": supervisor_shell_command(command)}
+            arguments = {**arguments, "command": display_shell_command(command)}
         try:
             decision = supervisor(event.name, arguments, self.call.phase)
         except Exception as exc:

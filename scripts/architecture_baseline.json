@@ -17,7 +17,7 @@
     "daydream/git_ops/process.py": 642,
     "daydream/git_ops/queries.py": 1064,
     "daydream/git_ops/state.py": 551,
-    "daydream/host_tools.py": 728,
+    "daydream/host_tools.py": 681,
     "daydream/improve/audit.py": 690,
     "daydream/improve/command_contract.py": 557,
     "daydream/improve/plan_contract.py": 639,

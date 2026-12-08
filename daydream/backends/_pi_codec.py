@@ -12,7 +12,7 @@ import re
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from daydream import clock, host_tools as host_policy
@@ -34,6 +34,7 @@ from daydream.backends import (
 )
 from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, process_exit_message
 from daydream.backends.lifecycle import current_lifecycle
+from daydream.clock import now_iso
 from daydream.hosted_review import UnsupportedHostedPolicy
 from daydream.redaction import redact_structured_text, scrub_literals
 from daydream.retry import decode_retry_seconds, message_category
@@ -185,11 +186,7 @@ class PiStream:
     def _on_daydream_system_prompt(self, event: dict[str, Any]) -> Iterator[AgentEvent]:
         prompt = event.get("system_prompt")
         if isinstance(prompt, str) and prompt:
-            request = self.plan.request
-            yield RequestEvent(prompt=request.prompt, controls=request.controls, system_prompt=prompt,
-                               model_name=request.model_name, provider_name=request.provider_name,
-                               session_id=request.session_id, reasoning_effort=request.reasoning_effort,
-                               output_schema=request.output_schema)
+            yield replace(self.plan.request, system_prompt=prompt, timestamp=now_iso())
 
     def _on_daydream_provider_response(self, event: dict[str, Any]) -> Iterator[AgentEvent]:
         status, headers = event.get("status"), event.get("headers")

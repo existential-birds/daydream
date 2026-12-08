@@ -231,7 +231,6 @@
 "../tests/harness/remote_ci.py" = ["BLE001", "PLR0913", "TC001", "TC002", "TC003"]
 "../tests/harness/review_result.py" = ["ANN401", "TC003"]
 "../tests/harness/stub_backend.py" = ["ANN401", "ARG001", "ARG005", "C901", "FBT001", "FBT002", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917", "TC002", "TC003"]
-"../tests/harness/test_backend.py" = ["ANN401", "PT018"]
 "../tests/harness/trajectory.py" = ["ANN401", "PLR0913", "TC003"]
 "../tests/harness/workflows.py" = ["PT018", "TC003", "TC006"]
 "../tests/test_agent.py" = ["ANN401", "ARG001", "PT018", "RUF059", "TC003"]

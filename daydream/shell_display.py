@@ -37,8 +37,3 @@ def unwrap_shell_command(command: str) -> str:
 def display_shell_command(command: str) -> str:
     """Decode a shell wrapper and strip one leading ``cd <dir> &&`` for display."""
     return _CD_PREFIX.sub("", unwrap_shell_command(command), count=1)
-
-
-def supervisor_shell_command(command: str) -> str:
-    """The command start-anchored supervisor rules such as ``^make`` match; never redacted or capped."""
-    return display_shell_command(command)

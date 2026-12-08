@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
     from pathlib import Path
 
-    from daydream.host_tools import HostToolBinding
 
 HOSTED_PI_TOOLS = frozenset({"read", "find", "ls", "grep", "review_source", "review_admit", "structured_output"})
 # Narrower read-only review grant when incremental review_admit batching is not active.
@@ -98,7 +97,7 @@ def hosted_agent_dir(settings: PiSettings, environment: Mapping[str, str], model
     return agent_dir
 
 
-def check_hosted_request(request: AgentRequest, *, bound: bool) -> HostToolBinding:
+def check_hosted_request(request: AgentRequest, *, bound: bool) -> None:
     """A fresh, nonpersistent read-only invocation with bound native submission and the exact grant."""
     binding = request.host_tools
     if (not request.read_only or request.persist_session or binding is None
@@ -109,7 +108,6 @@ def check_hosted_request(request: AgentRequest, *, bound: bool) -> HostToolBindi
     binding.restrict(allowed_tools=expected)
     if binding.allowed_tools != expected:
         raise UnsupportedHostedPolicy("Hosted Pi requires the exact operator read/search/submission grant")
-    return binding
 
 
 @dataclass(frozen=True, kw_only=True)

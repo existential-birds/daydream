@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Set
+from collections.abc import AsyncIterator, Callable, Mapping, Set
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -226,7 +226,6 @@ class HostToolBinding:
         self._session_active = self._cleanup_failed = self._final_charged = False
         self._admitted: set[str] = set()
         self._pending: dict[str, str] = {}
-        self._late_cleanup: set[asyncio.Task[None]] = set()
         self.host_tools: dict[str, HostTool] = dict(host_tools or {})
         if NATIVE_SUBMIT in self.host_tools:
             raise ValueError("the terminal submission tool cannot be a nonterminal host tool")
@@ -584,56 +583,10 @@ class HostToolBinding:
                 try:
                     async with asyncio.timeout(CLEANUP_TIMEOUT_S):
                         await server.close()
-                        await asyncio.gather(*self._late_cleanup, return_exceptions=True)
                 except TimeoutError:
-                    self.mark_cleanup_failed()
-                    # Direct assignment widens mypy's narrowed `_cleanup_failed` from the entry guard above.
                     self._cleanup_failed = True
             self._session_active = False
-            self.cleanup_complete = not self._cleanup_failed and not self._late_cleanup and server.closed
-
-    async def start[T](self, operation: Coroutine[Any, Any, T],
-                       cleanup: Callable[[T], Coroutine[Any, Any, None]]) -> T:
-        """Keep process ownership when native startup returns after cancellation."""
-        task = asyncio.create_task(operation)
-        try:
-            return await asyncio.shield(task)
-        except BaseException:
-            self.close_attempt()
-            joined = False
-            try:
-                with anyio.CancelScope(shield=True):
-                    async with asyncio.timeout(CLEANUP_TIMEOUT_S):
-                        await cleanup(await asyncio.shield(task))
-                        joined = True
-            except Exception:
-                pass  # Preserve the original startup failure.
-            finally:
-                if not joined and not task.cancelled() and (not task.done() or task.exception() is None):
-                    self.mark_cleanup_failed()
-
-                    def finish(completed: asyncio.Task[T]) -> None:
-                        if not completed.cancelled() and completed.exception() is None:
-                            self.track_cleanup(cleanup(completed.result()))
-
-                    task.add_done_callback(finish)
-            raise
-
-    def track_cleanup(self, cleanup: Coroutine[Any, Any, Any]) -> None:
-        """Own late transport cleanup without writing frozen evidence."""
-        task = asyncio.create_task(cleanup)
-        self._late_cleanup.add(task)
-
-        def finished(completed: asyncio.Task[None]) -> None:
-            self._late_cleanup.discard(completed)
-            if completed.cancelled() or completed.exception() is not None:
-                self.mark_cleanup_failed()
-
-        task.add_done_callback(finished)
-
-    def mark_cleanup_failed(self) -> None:
-        self._cleanup_failed = True
-        self.cleanup_complete = False
+            self.cleanup_complete = not self._cleanup_failed and server.closed
 
     def close_authority(self) -> None:
         """Permanently revoke the capability before joining native resources."""
