@@ -25,6 +25,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING — backends & agent:** One `SubprocessJsonlDriver` (`daydream/backends/driver.py`) runs every CLI
+  adapter through pure codecs; `Backend.execute(cwd, AgentRequest)` takes a typed `OutputMode`
+  (`TextOutput | JsonOutput | HostToolOutput`) and backends declare `BackendCapabilities` instead of being probed.
+  `run_agent` returns `AgentOutcome = Completed | InvalidStructuredOutput | Stopped` (its `result_schema`
+  parameter and `StructuredOutputFailure` are removed), retry lives in `daydream/retry.py`, and usage is one
+  `UsageEvent` with `TokenUsage` (the Generation events are retired, so new evidence records neither
+  `generation_lifecycle` nor per-step `extra.generation`; readers still accept older shards that carry them). One loopback endpoint
+  (`backends/host_endpoint.py`) serves host tools to Claude, Codex and Pi (`host_tools_server.py` and Claude's
+  private SDK patches are removed; Pi has one 140-line extension), one declarative `ToolPolicy` decides native
+  tool calls, and `HostToolBinding` state is a `BindingState` union. Antigravity moves to the
+  `daydream-backend-antigravity` uv workspace package, registered under the `daydream.backends` entry-point
+  group; the core wheel no longer ships its guard
+  ([#2062](https://github.com/existential-birds/daydream/issues/2062)).
 - **trajectory evidence deduplication:** Promote lightweight non-null per-generation metadata
   (`generation_id`, `duration_ns`, `finish_reason`, `response_id`, `provider_name`,
   `native_started_at_unix_ns`, `ended_at_unix_ns`) onto `daydream.transcript.step` under

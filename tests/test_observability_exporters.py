@@ -26,7 +26,7 @@ from tests.harness.otlp import exporting_provider, grpc_trace_server, otlp_colle
 def _emit(exporter: SpanExporter) -> None:
     with exporting_provider(exporter, resource=Resource({"service.name": "daydream-test"})) as provider:
         with provider.get_tracer("daydream-test").start_as_current_span("attempt",
-            attributes={"daydream.span.kind": "attempt", "daydream.billing.owner": "structural_attempt",
+            attributes={"daydream.span.kind": "attempt",
                 "gen_ai.usage.input_tokens": 100, "gen_ai.usage.output_tokens": 10, "gen_ai.usage.total_tokens": 110,
                 "gen_ai.usage.cache_read.input_tokens": 40, "gen_ai.usage.cache_creation.input_tokens": 20,
                 "gen_ai.usage.reasoning.output_tokens": 5, "gen_ai.usage.cost": 0.123,
@@ -39,7 +39,7 @@ def _emit(exporter: SpanExporter) -> None:
 def _emit_spans() -> list[ReadableSpan]:
     """One attributable attempt span for direct exporter.export() calls."""
     return [ReadableSpan("attempt", resource=Resource({"service.name": "daydream-test"}),
-            attributes={"daydream.span.kind": "attempt", "daydream.billing.owner": "structural_attempt",
+            attributes={"daydream.span.kind": "attempt",
                 "gen_ai.usage.input_tokens": 100,
             },
             context=trace_api.SpanContext(

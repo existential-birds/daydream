@@ -13,9 +13,10 @@ import pytest
 from daydream.agent import run_agent
 from daydream.backends import (
     AgentEvent,
-    MetricsEvent,
     ResultEvent,
     TextEvent,
+    TokenUsage,
+    UsageEvent,
 )
 from daydream.trajectory import DaydreamPhase
 from tests.harness.backend import ScriptedBackend
@@ -35,10 +36,7 @@ def _metrics_only_backend(*, turns: int, in_tok: int, out_tok: int) -> ScriptedB
     turn: list[AgentEvent | BaseException] = []
     for i in range(turns):
         turn += [TextEvent(text=f"turn {i + 1}"),
-            MetricsEvent(
-                message_id=f"m-{i}", prompt_tokens=in_tok, completion_tokens=out_tok,
-                cached_tokens=(2, None, 4)[i], cost_usd=0.01,
-            ),
+            UsageEvent("turn", TokenUsage(in_tok, out_tok, (2, None, 4)[i]), cost_usd=0.01, message_id=f"m-{i}"),
         ]
     turn.append(ResultEvent(structured_output=None, continuation=None))
     return ScriptedBackend(events=turn, model="mock-model")

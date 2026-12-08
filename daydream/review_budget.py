@@ -12,10 +12,10 @@ from typing import TYPE_CHECKING, Any
 
 from daydream import clock
 from daydream.output_schema import strict_object
-from daydream.retry_policy import FailureClass, classify_failure
+from daydream.retry import FailureClass, classify_failure
 
 if TYPE_CHECKING:
-    from daydream.backends.lifecycle import BackendLifecycleSnapshot
+    from daydream.backends.lifecycle import AttemptLifecycle
 
 
 _review_deadline: ContextVar[tuple[float, float] | None] = ContextVar("review_deadline", default=None)
@@ -117,7 +117,7 @@ STOP_SCHEMA = strict_object({
         'retryable': {'type': 'boolean'},
     })]},
     'progress': {'anyOf': [{'type': 'null'}, strict_object({
-        'idle_s': _SECONDS, 'active_tools': {'type': 'integer', 'minimum': 0}, 'generation_open': {'type': 'boolean'},
+        'idle_s': _SECONDS, 'active_tools': {'type': 'integer', 'minimum': 0},
     })]},
 })
 
@@ -281,7 +281,7 @@ class BudgetLedger:
             ledger.charged -= amount
 
     def stop(self, code: ReasonCode, *, error: BaseException | None = None,
-             progress: BackendLifecycleSnapshot | None = None) -> StopRecord:
+             progress: AttemptLifecycle | None = None) -> StopRecord:
         """Record this owner's one stop; a ledger limit names the ledger whose limit applied."""
         bound: BudgetLedger | None = None
         limit = spent = None
@@ -301,7 +301,7 @@ class BudgetLedger:
                             progress.progress_facts() if progress is not None else None)
         return self.stopped
 
-    def fail(self, exc: BaseException, *, progress: BackendLifecycleSnapshot | None = None) -> StopRecord:
+    def fail(self, exc: BaseException, *, progress: AttemptLifecycle | None = None) -> StopRecord:
         """Record a failure that ended this owner's work: the one exception-to-code mapping and its facts."""
         return self.stop(reason_for_exception(exc), error=exc, progress=progress)
 

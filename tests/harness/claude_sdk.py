@@ -67,20 +67,13 @@ class MockResultMessage:
 
 
 def patch_claude_sdk(monkeypatch: pytest.MonkeyPatch, client_class: type,) -> None:
-    """Patch the SDK classes resolved by ClaudeBackend, including the supplied client_class."""
+    """Patch the SDK client and message/block classes ClaudeBackend resolves, for this test only."""
     monkeypatch.setattr("daydream.backends.claude.ClaudeSDKClient", client_class)
-
-    def _injected_client(*, options: Any, transport: Any, initialize_timeout_s: float,) -> Any:
-        return client_class(options=options)
-
-    monkeypatch.setattr("daydream.backends.claude._RunLocalClaudeSDKClient", _injected_client)
-    monkeypatch.setattr("daydream.backends.claude.AssistantMessage", MockAssistantMessage)
-    monkeypatch.setattr("daydream.backends.claude.UserMessage", MockUserMessage)
-    monkeypatch.setattr("daydream.backends.claude.ResultMessage", MockResultMessage)
-    monkeypatch.setattr("daydream.backends.claude.TextBlock", MockTextBlock)
-    monkeypatch.setattr("daydream.backends.claude.ThinkingBlock", MockThinkingBlock)
-    monkeypatch.setattr("daydream.backends.claude.ToolUseBlock", MockToolUseBlock)
-    monkeypatch.setattr("daydream.backends.claude.ToolResultBlock", MockToolResultBlock)
+    for name, mock in (("AssistantMessage", MockAssistantMessage), ("UserMessage", MockUserMessage),
+                       ("ResultMessage", MockResultMessage), ("TextBlock", MockTextBlock),
+                       ("ThinkingBlock", MockThinkingBlock), ("ToolUseBlock", MockToolUseBlock),
+                       ("ToolResultBlock", MockToolResultBlock)):
+        monkeypatch.setattr(f"daydream.backends.claude.sdk.{name}", mock)
 
 
 def scripted_client(messages: Sequence[Any], *, captured: dict[str, Any] | None = None) -> type:

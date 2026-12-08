@@ -1,95 +1,62 @@
-"""Agent interaction and backend management."""
+"""Agent invocation: one budget ledger, retried attempts, supervision and the resolved outcome.
+
+``run_agent`` composes the prompt once, then runs attempts until one completes, a
+host limit stops the call, or a failure cannot be retried. Each attempt owns and
+closes its event stream; recorder observation precedes presentation and
+supervision. Backend failures may retry; supervisor failures never do.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import sys
-from collections.abc import AsyncIterator, Callable
-from contextlib import nullcontext
-from dataclasses import replace
+from collections.abc import Callable
 from pathlib import Path
-from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
 import anyio
 from rich.console import Console
 
+from daydream.agent_attempt import AttemptLadder, Call as _Call, Observation
+from daydream.agent_output import (
+    AgentOutcome as AgentOutcome,
+    Completed as Completed,
+    InvalidStructuredOutput as InvalidStructuredOutput,
+    Stopped as Stopped,
+    stop_of as stop_of,
+)
+from daydream.agent_stream import ToolSupervisorFailure as _ToolSupervisorFailure
+from daydream.backends import (
+    AgentRequest,
+    Backend,
+    ContinuationToken,
+    HostToolOutput,
+    JsonOutput,
+    OutputMode,
+    TextOutput,
+)
+from daydream.config import BUDGET_CLEANUP_GRACE_S
+from daydream.diagnostics import exception_text, sanitize_verbose_message
+from daydream.observability.spans import agent_scope
+from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
+from daydream.review_budget import BudgetLedger, StopRecord
+from daydream.run_context import current_run_context, resolve_gate as resolve_gate, resolve_run_context
+from daydream.trajectory import DaydreamPhase, get_current_recorder, redact_text
+from daydream.ui import print_error
+from daydream.ui.stream import present_result
+
 if TYPE_CHECKING:
     from rich.text import Text
 
-from daydream import clock
-from daydream.agent_output import StructuredOutputFailure as StructuredOutputFailure, resolve_output
-from daydream.agent_retry import _plan_retry_delay, _resolve_retry_settings, _retry_hint
-from daydream.artifacts.session import artifact_session_active, assert_model_cwd_clean
-from daydream.backends import (
-    AgentEvent,
-    AgentEventStream,
-    Backend,
-    ContinuationToken,
-    PiRequestConfig,
-    RequestEvent,
-    ResultEvent,
-    TextEvent,
-    ToolStartEvent,
-    TurnEndEvent,
-    is_adapter_instance,
-)
-from daydream.backends.lifecycle import BackendLifecycleCollector, BackendLifecycleSnapshot
-from daydream.config import BUDGET_CLEANUP_GRACE_S
-from daydream.diagnostics import exception_text, sanitize_verbose_message
-from daydream.host_tools import HostToolBinding
-from daydream.observability.spans import agent_scope, attempt_scope
-from daydream.outage_circuit import Closed, HalfOpen
-from daydream.prompt_budget import PreparedSanctionedInputs
-from daydream.prompts.grounding import (
-    READ_ONLY_ANTIGRAVITY_SEARCH_GUIDANCE,
-    READ_ONLY_PI_SEARCH_GUIDANCE,
-    REPOSITORY_SEARCH_GUIDANCE,
-)
-from daydream.retry_policy import FailureClass, classify_failure
-from daydream.review_budget import (
-    BUDGET_REASON_CODES,
-    BudgetLedger,
-    ReasonCode,
-    StopRecord,
-    reason_for_exception,
-)
-from daydream.run_context import (
-    current_run_context,
-    resolve_gate as resolve_gate,
-    resolve_run_context,
-)
-from daydream.trajectory import DaydreamPhase, get_current_recorder, redact_text
-from daydream.ui import print_error, print_warning
-from daydream.ui.stream import AgentDisplay, present_result
+    from daydream.host_tools import HostToolBinding
+    from daydream.prompt_budget import PreparedSanctionedInputs
 
 _logger = logging.getLogger(__name__)
-
-
-class _ToolSupervisorFailure(Exception):
-    """Internal marker that keeps supervisor failures out of backend retries."""
-
-    #: Names this failure for the shared classifier; a supervisor veto is a
-    #: permanent, never-retryable decision.
-    failure_class = FailureClass.TOOL_POLICY
-
-    def __init__(self, original: Exception) -> None:
-        self.original = original
-        super().__init__(exception_text(original) or "")
-
-    @property
-    def subtype(self) -> str:
-        """Expose the original error's type name for trajectory recording."""
-        return type(self.original).__name__
+_SEARCH_PHASES = frozenset({DaydreamPhase.REVIEW, DaydreamPhase.DEEP, DaydreamPhase.VERIFY, DaydreamPhase.CHALLENGE})
 
 
 class _RedactedSupervisorError(RuntimeError):
-    """Fallback preserving exception type name and a scrubbed message.
-
-    Use when rebuilding cannot remove secrets from custom str/repr or OSError
-    fields; outer handlers may print this exception without another redaction pass.
-    """
+    """Stand-in keeping the type name and a scrubbed message when rebuilding cannot remove secrets."""
 
     def __init__(self, original_type_name: str, message: str) -> None:
         self.original_type_name = original_type_name
@@ -98,121 +65,30 @@ class _RedactedSupervisorError(RuntimeError):
 
 
 def _scrubbed_supervisor_error(original: BaseException) -> BaseException:
-    """Rebuild from scrubbed args, falling back if construction fails or str stays unsafe.
-
-    Preserve retryable for outer retry consumers; custom str/repr and OSError fields
-    must never leak the original credential.
-    """
+    """Rebuild from scrubbed args; custom str/repr and OSError fields must never leak a credential."""
     scrubbed_args = tuple(redact_text(a) if isinstance(a, str) else a for a in original.args)
     try:
         clone = type(original)(*scrubbed_args)
     except (AttributeError, TypeError):
         clone = None
     clone_text = exception_text(clone) if clone is not None else None
+    retryable = getattr(original, "retryable", False)
     if clone is not None and clone_text is not None and redact_text(clone_text) == clone_text:
-        setattr(clone, "retryable", getattr(original, "retryable", False))
+        setattr(clone, "retryable", retryable)
         return clone
     try:
         message = redact_text(exception_text(original) or "")
     except Exception:  # noqa: BLE001 - fail closed if redaction itself fails
         message = ""
     stand_in = _RedactedSupervisorError(type(original).__name__, message)
-    stand_in.retryable = getattr(original, "retryable", False)
+    stand_in.retryable = retryable
     return stand_in
-
-
-class _EventStreamScope:
-    """Idempotent owner for one backend invocation's event stream."""
-
-    def __init__(
-        self, event_iter: AgentEventStream, *, lifecycle: BackendLifecycleCollector,
-        record_lifecycle: Callable[[BackendLifecycleSnapshot], None],
-        host_tools: HostToolBinding | None = None,
-    ) -> None:
-        self.event_iter = event_iter
-        self._closed = False
-        self._lifecycle = lifecycle
-        self._record_lifecycle = record_lifecycle
-        self._host_tools = host_tools
-        self.ledger_stop: ReasonCode | None = None
-
-    async def __aenter__(self) -> AgentEventStream:
-        self._lifecycle_token = self._lifecycle.bind()
-        return self.event_iter
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        _traceback: TracebackType | None,
-    ) -> None:
-        if self._host_tools is not None and (
-            isinstance(exc, _ToolSupervisorFailure) or (exc is not None and not isinstance(exc, Exception))
-        ):
-            self._host_tools.close_authority()
-        try:
-            await self.aclose()
-        finally:
-            await self._lifecycle.stop_sampling()
-            # No await/yield between freezing and handing evidence to the scopes
-            # that finalize next. GeneratorExit/cancellation cannot drop this.
-            try:
-                snapshot = self._lifecycle.finalize()
-                if snapshot is not None:
-                    self._record_lifecycle(snapshot)
-            finally:
-                self._lifecycle.reset(self._lifecycle_token)
-
-    async def events(self) -> AsyncIterator[AgentEvent]:
-        """Observe demand separately from adapter yields and recorder delivery.
-
-        A ledger limit that ends the adapter stream (a deadline-cut read or a
-        binding's deadline/allocation failure) ends iteration with ``ledger_stop``
-        set to its code, so it takes the in-flight stop path instead of a retry.
-        """
-        while True:
-            self._lifecycle.consumer_requested()
-            try:
-                event = await anext(self.event_iter)
-            except StopAsyncIteration:
-                return
-            except Exception as exc:
-                # Only a ledger limit, never a backend failure; a binding failure only before possible acceptance.
-                failure = _observed_failure(exc, self._host_tools)
-                code = reason_for_exception(failure)
-                if code not in BUDGET_REASON_CODES or not getattr(failure, "preacceptance", True):
-                    raise
-                self.ledger_stop = code
-                return
-            self._lifecycle.consumer_event()
-            yield event
-
-    async def aclose(self) -> None:
-        """Close the invocation once without masking its outcome."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._host_tools is not None:
-            self._host_tools.close_attempt()
-        try:
-            with anyio.move_on_after(BUDGET_CLEANUP_GRACE_S, shield=True) as scope:
-                await self.event_iter.aclose()
-            if scope.cancel_called:
-                self._lifecycle.expiry("cleanup")
-        except Exception:  # noqa: BLE001 - cleanup must not mask the invocation outcome
-            pass
-
-
-def _observed_failure(exc: BaseException, host_tools: HostToolBinding | None) -> BaseException:
-    """The binding's fatal error when it caused ``exc``: the failure the host observed, not its wrapper."""
-    fatal = host_tools.fatal_error if host_tools is not None else None
-    return fatal if fatal is not None and fatal in (exc, exc.__cause__) else exc
 
 
 class _LogRedactingConsole(Console):
     """Redact string console payloads in verbose mode, including UI calls outside agent-event emission."""
 
-    def print(self, *objects: Any, **kwargs: Any) -> None:
+    def print(self, *objects: Any, **kwargs: Any) -> None:  # noqa: ANN401 - Console's signature
         context = current_run_context()
         if context is not None and context.policy.log_mode:
             objects = tuple(redact_text(obj) if isinstance(obj, str) else obj for obj in objects)
@@ -224,125 +100,98 @@ console = _LogRedactingConsole()
 
 def is_environmental_failure(test_output: str) -> bool:
     """Recognize infrastructure failures case-insensitively to stop futile code-heal turns."""
-    if not test_output:
-        return False
-    output_lower = test_output.lower()
-    infra_signatures = (
-        "connection refused", "localhost:5432", ":6379", "container is not running", "make db-up", "econnrefused",
-    )
-    return any(signature in output_lower for signature in infra_signatures)
+    lowered = test_output.lower()
+    return any(signature in lowered for signature in (
+        "connection refused", "localhost:5432", ":6379", "container is not running", "make db-up", "econnrefused"))
 
 
-async def run_agent(
-    backend: Backend,
-    cwd: Path,
-    prompt: str,
-    *,
-    phase: DaydreamPhase,
-    output_schema: dict[str, Any] | None = None,
-    result_schema: dict[str, Any] | None = None,
-    progress_callback: Callable[[Text], Any] | None = None,
-    continuation: ContinuationToken | None = None,
-    read_only: bool = False,
-    persist_session: bool = True,
-    budget: BudgetLedger | None = None,
-    validate_structured_output: bool = True,
-    require_full_schema: bool = False,
-    sanctioned_inputs: PreparedSanctionedInputs | None = None,
-    review_system_instructions: str | None = None,
-    review_stage_scope_id: str | None = None,
-    host_tools: HostToolBinding | None = None,
-    recorded_system_prompt: Callable[[str], str] | None = None,
-) -> tuple[str | Any, ContinuationToken | None, StopRecord | None]:
-    """Run one logical agent, tracing its actual returned or salvaged result.
-
-    Backend retry, supervision, budget and ATIF semantics live in the invocation
-    executor. The outer scope owns exactly the result the phase receives.
-    ``budget`` is the invocation's one ledger: an absolute deadline and a charged
-    tool-call count. Its relative wall allowance is anchored here, after admission,
-    so queue time is never charged. ``review_system_instructions`` marks a committed-review
-    dispatch: its ledger must have an absolute deadline, and its dispatch-time allocation
-    snapshots are rendered to the model. Host tools charge the same ledger. When set,
-    ``recorded_system_prompt`` rewrites ``RequestEvent.system_prompt`` before telemetry
-    and evidence observers see it. The third value is the invocation's :class:`StopRecord`,
-    or ``None`` when the turn ended on its own; an invocation that raises leaves its stop
-    on the ledger's ``stopped``.
-    """
+def _output_mode(output_schema: dict[str, Any] | None, host_tools: HostToolBinding | None, *,
+                 validate: bool) -> OutputMode:
     if host_tools is not None:
-        if not getattr(backend, "supports_host_tools", False):
+        return HostToolOutput(output_schema or {}, host_tools)
+    return TextOutput() if output_schema is None else JsonOutput(output_schema, validate)
+
+
+def _compose(backend: Backend, prompt: str, *, phase: DaydreamPhase, budget: BudgetLedger, read_only: bool,
+             instructions: str | None, sanctioned_inputs: PreparedSanctionedInputs | None) -> tuple[str, str | None]:
+    """The dispatched prompt and system instructions: budget snapshot, search guidance, sanctioned inputs."""
+    if sanctioned_inputs is not None:
+        # Callers may already have rendered this suffix; move it after the budget instructions.
+        prompt = prompt.removesuffix(sanctioned_inputs.render_prompt("") or "\0")
+    if instructions is not None:
+        snapshot = ("Reviewer dispatch-time snapshot: hard wall allowance: "
+                    f"{budget.remaining_s() or 0.0:g} seconds until the absolute deadline; "
+                    f"current invocation allocation: {budget.remaining_tool_calls} tool calls. "
+                    "Future-stage reserves are already excluded from this allocation; do not subtract them again. ")
+        prompt += "\n\n" + snapshot
+        instructions = "\n\n".join(item for item in (instructions, snapshot) if item)
+    if (read_only or instructions is not None) and phase in _SEARCH_PHASES:
+        # The only insertion of the guidance: composed text can quote it as untrusted data.
+        guidance = (backend.capabilities.search_guidance if read_only else None) or REPOSITORY_SEARCH_GUIDANCE
+        prompt += "\n\n" + guidance
+        instructions = instructions and instructions + "\n\n" + guidance
+    if sanctioned_inputs is not None:
+        prompt = sanctioned_inputs.render_prompt(prompt)
+    return prompt, instructions
+
+
+def _invocation_ledger(backend: Backend, phase: DaydreamPhase, budget: BudgetLedger | None,
+                       host_tools: HostToolBinding | None, *, continuation: ContinuationToken | None) -> BudgetLedger:
+    """The one ledger, anchored after admission; host tools must charge their own."""
+    if host_tools is not None:
+        if not backend.capabilities.host_tools:
             raise NotImplementedError(f"{type(backend).__name__} does not support host tools")
         if continuation is not None:
             raise ValueError("host tools require a fresh invocation")
-        if budget is None:
-            budget = host_tools.budget
-        elif budget is not host_tools.budget:
+        if budget is not None and budget is not host_tools.budget:
             raise ValueError("host tools must charge the invocation's budget ledger")
-    budget = (budget if budget is not None else BudgetLedger(phase.value)).anchor().begin()
-    committed = review_system_instructions is not None
-    if committed and budget.deadline is None:
+        budget = host_tools.budget
+    return (budget if budget is not None else BudgetLedger(phase.value)).anchor().begin()
+
+
+async def run_agent(  # noqa: PLR0913 - the phase-facing invocation surface
+    backend: Backend, cwd: Path, prompt: str, *, phase: DaydreamPhase,
+    output_schema: dict[str, Any] | None = None, progress_callback: Callable[[Text], Any] | None = None,
+    continuation: ContinuationToken | None = None, read_only: bool = False, persist_session: bool = True,
+    budget: BudgetLedger | None = None, validate_structured_output: bool = True, require_full_schema: bool = False,
+    sanctioned_inputs: PreparedSanctionedInputs | None = None, review_system_instructions: str | None = None,
+    review_stage_scope_id: str | None = None, host_tools: HostToolBinding | None = None,
+    recorded_system_prompt: Callable[[str], str] | None = None,
+) -> AgentOutcome:
+    """Run one logical agent, tracing exactly the outcome the phase receives.
+
+    ``budget`` is the invocation's one ledger (absolute deadline and charged tool calls),
+    anchored here after admission so queue time is never charged; host tools charge the
+    same ledger. ``review_system_instructions`` marks a committed-review dispatch: its
+    ledger needs a deadline and its dispatch-time allocation is rendered to the model.
+    ``recorded_system_prompt`` rewrites ``RequestEvent.system_prompt`` before observers
+    see it. An invocation that raises leaves its stop on the ledger's ``stopped``.
+    """
+    budget = _invocation_ledger(backend, phase, budget, host_tools, continuation=continuation)
+    if review_system_instructions is not None and budget.deadline is None:
         raise ValueError("a committed-review dispatch requires an absolute deadline")
-    if sanctioned_inputs is not None:
-        # Callers may already have rendered this suffix. Move it after the
-        # host's budget instructions without duplicating inputs.
-        rendered_suffix = sanctioned_inputs.render_prompt("")
-        if rendered_suffix and prompt.endswith(rendered_suffix):
-            prompt = prompt.removesuffix(rendered_suffix)
-    review_instructions = review_system_instructions
-    if committed:
-        budget_instructions = (
-            "Reviewer dispatch-time snapshot: hard wall allowance: "
-            f"{budget.remaining_s() or 0.0:g} seconds until the absolute deadline; "
-            f"current invocation allocation: {budget.remaining_tool_calls} tool calls. "
-            "Future-stage reserves are already excluded from this allocation; do not subtract them again. "
-        )
-        prompt += "\n\n" + budget_instructions
-        review_instructions = "\n\n".join(
-            item for item in (review_system_instructions, budget_instructions) if item
-        )
-    search_turn = read_only or committed
-    if search_turn and phase in {
-        DaydreamPhase.REVIEW, DaydreamPhase.DEEP, DaydreamPhase.VERIFY,
-        DaydreamPhase.CHALLENGE,
-    }:
-        # The only insertion of the guidance: composed text can quote either variant as untrusted data.
-        # Read-only Pi and Antigravity have only their bounded native tools: no shell, Git or helper.
-        search_guidance = REPOSITORY_SEARCH_GUIDANCE
-        if read_only and is_adapter_instance(backend, "PiBackend"):
-            search_guidance = READ_ONLY_PI_SEARCH_GUIDANCE
-        elif read_only and is_adapter_instance(backend, "AntigravityBackend"):
-            search_guidance = READ_ONLY_ANTIGRAVITY_SEARCH_GUIDANCE
-        prompt += "\n\n" + search_guidance
-        if review_instructions:
-            review_instructions += "\n\n" + search_guidance
-    if sanctioned_inputs is not None:
-        prompt = sanctioned_inputs.render_prompt(prompt)
+    prompt, instructions = _compose(backend, prompt, phase=phase, budget=budget, read_only=read_only,
+                                    instructions=review_system_instructions, sanctioned_inputs=sanctioned_inputs)
+    request = AgentRequest(prompt, _output_mode(output_schema, host_tools, validate=validate_structured_output),
+                           continuation, read_only, persist_session, instructions)
+    call = _Call(backend, cwd, request, phase, budget, require_full_schema, sanctioned_inputs,
+                 Observation(review_stage_scope_id, progress_callback, recorded_system_prompt))
     backend_name = type(backend).__name__.removesuffix("Backend").lower()
     with agent_scope(phase.value, backend=backend_name, model=backend.model) as observed:
         observed.content("traceloop.entity.input", {"prompt": prompt, "output_schema": output_schema})
         try:
-            result = await _run_agent(
-                backend, cwd, prompt, phase=phase, budget=budget, output_schema=output_schema,
-                result_schema=result_schema, progress_callback=progress_callback,
-                continuation=continuation, read_only=read_only,
-                persist_session=persist_session,
-                validate_structured_output=validate_structured_output,
-                require_full_schema=require_full_schema,
-                sanctioned_inputs=sanctioned_inputs,
-                review_instructions=review_instructions,
-                review_stage_scope_id=review_stage_scope_id,
-                host_tools=host_tools,
-                recorded_system_prompt=recorded_system_prompt,
-            )
+            outcome = await _execute(call)
         finally:
             # One record per stop, including one that ends in an exception.
             if budget.stopped is not None:
                 observed.attrs(budget.stopped.attributes())
                 _retain_stop(phase, budget.stopped)
-        if output_schema is not None and not committed and not isinstance(result[0], str):
-            present_result(resolve_run_context().policy, result[0])
-        observed.output(result[0])
-        observed.finish(1 if result[2] else 0, reason=result[2].code if result[2] else None)
-        return result
+        if output_schema is not None and instructions is None and not isinstance(outcome.output, str):
+            present_result(resolve_run_context().policy, outcome.output)
+        observed.output(outcome.output)
+        stop = stop_of(outcome)
+        observed.finish(1 if stop else 0, reason=stop.code if stop else None)
+        return outcome
 
 
 def _retain_stop(phase: DaydreamPhase, stop: StopRecord) -> None:
@@ -355,560 +204,50 @@ def _retain_stop(phase: DaydreamPhase, stop: StopRecord) -> None:
             _logger.exception("failed to record a stop")
 
 
-def _measure_host_dispatch(
-    *, prompt: str, system_instructions: str | None, system_instructions_supported: bool,
-    attempt: int, stage_scope_id: str | None,
-) -> dict[str, int | str] | None:
-    """Measure exact UTF-8 sizes of host execute arguments, or warn and return None."""
+def _report_failure(exc: Exception) -> None:
+    """Print a sanitized fatal diagnostic: error messages can embed secrets or terminal controls."""
+    if isinstance(exc, _ToolSupervisorFailure):
+        detail = exception_text(exc.original) or ""
+        name = type(exc.original).__name__
+        print_error(console, "Tool Supervisor Failure", sanitize_verbose_message(f"{name}: {detail}" if detail
+                                                                                 else name))
+        return
+    category = getattr(exc, "category", None)
+    message = (exception_text(exc) or "").strip()
+    diagnostic = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    if isinstance(category, str):
+        diagnostic += f" [{category}]"
+    print_error(console, "Backend Execution Error", sanitize_verbose_message(diagnostic))
+
+
+async def _shutdown(backend: Backend) -> None:
+    """Reap a backend's subprocesses on interruption without masking the signal."""
     try:
-        disposition = (
-            "supplied" if system_instructions is not None else
-            "absent" if system_instructions_supported else "unsupported"
-        )
-        measured: dict[str, int | str] = {
-            "attempt": attempt, "user_utf8_bytes": len(prompt.encode("utf-8")), "system_disposition": disposition,
-        }
-        if system_instructions is not None:
-            measured["system_utf8_bytes"] = len(system_instructions.encode("utf-8"))
-        if stage_scope_id is not None:
-            measured["stage_scope_id"] = stage_scope_id
-        return measured
-    except Exception as exc:  # noqa: BLE001 - measurement must never interrupt agent work
-        print_warning(console, f"Host dispatch measurement failed: {type(exc).__name__}")
-        return None
+        with anyio.move_on_after(BUDGET_CLEANUP_GRACE_S, shield=True) as scope:
+            await backend.cancel()
+        if scope.cancel_called:
+            _logger.warning("backend shutdown exceeded its %ss grace", BUDGET_CLEANUP_GRACE_S)
+    except BaseException:  # noqa: BLE001 -- even a CancelledError from cancel() must not mask the original signal
+        _logger.exception("backend.cancel() failed during shutdown")
 
 
-def _sync_request_event(
-    event: AgentEvent, dispatch: dict[str, int | str] | None, observed: Any, inv: Any,
-    recorded_system_prompt: Callable[[str], str] | None,
-) -> AgentEvent:
-    """Reconcile host_dispatch bytes with the effective request prompt, then apply recording redaction."""
-    if not isinstance(event, RequestEvent) or event.system_prompt is None:
-        return event
-    if dispatch is not None and dispatch.get("system_disposition") != "unsupported":
-        try:
-            updated = {**dispatch, "system_disposition": "supplied",
-                       "system_utf8_bytes": len(event.system_prompt.encode("utf-8"))}
-            observed.record_host_dispatch(updated)
-            if inv is not None:
-                inv.record_host_dispatch(updated)
-        except Exception as exc:  # noqa: BLE001 - measurement must never interrupt agent work
-            print_warning(console, f"Host dispatch measurement failed: {type(exc).__name__}")
-    if recorded_system_prompt is not None:
-        return replace(event, system_prompt=recorded_system_prompt(event.system_prompt))
-    return event
-
-
-async def _run_agent(
-    backend: Backend,
-    cwd: Path,
-    prompt: str,
-    *,
-    phase: DaydreamPhase,
-    budget: BudgetLedger,
-    output_schema: dict[str, Any] | None = None,
-    result_schema: dict[str, Any] | None = None,
-    progress_callback: Callable[[Text], Any] | None = None,
-    continuation: ContinuationToken | None = None,
-    read_only: bool = False,
-    persist_session: bool = True,
-    validate_structured_output: bool = True,
-    require_full_schema: bool = False,
-    sanctioned_inputs: PreparedSanctionedInputs | None = None,
-    review_instructions: str | None = None,
-    review_stage_scope_id: str | None = None,
-    host_tools: HostToolBinding | None = None,
-    recorded_system_prompt: Callable[[str], str] | None = None,
-) -> tuple[str | Any, ContinuationToken | None, StopRecord | None]:
-    """Execute attempts under one budget ledger.
-
-    Recorder observation precedes presentation and supervision. Backend failures
-    may retry; supervisor failures never do. Each attempt owns and closes its
-    stream. A retry after a retryable provider failure refunds that attempt's tool
-    charges; elapsed time is never refunded. A deadline/tool/veto stop returns
-    partial output and its :class:`StopRecord`, with bounded cleanup; a pre-dispatch or
-    pre-backoff stop discards failed partials. Every stop, returned or raised, is
-    recorded once on the ledger, keeping the last backend failure and the last
-    attempt's progress.
-
-    Structured primary and extracted results share the salvage gate. Callers that
-    validate downstream may opt out. ``review_instructions`` exists only for a
-    committed-review dispatch, which stages its output.
-    """
-    committed = review_instructions is not None
-    output_parts: list[str] = []
-    assistant_turn_bytes, assistant_turn_overflow = 0, False
-    completed_assistant_text: str | None = None
-    completed_assistant_overflow = False
-    structured_result: Any = None
-    result_continuation: ContinuationToken | None = None
-    stop_code: ReasonCode | None = None
-    stop: StopRecord | None = None
-    # The last backend failure, kept even when a deadline later ends the call.
-    last_error: BaseException | None = None
-    lifecycle: BackendLifecycleCollector | None = None
+async def _execute(call: _Call) -> AgentOutcome:
     run_context = resolve_run_context()
-    tool_supervisor = run_context.hooks.tool_supervisor
-
-    with run_context.backend_registration(backend):
+    with run_context.backend_registration(call.backend):
         try:
-            # Open Invocation scope when a recorder is active; nullcontext keeps the
-            # with-shape uniform otherwise (CORE-09 no-op). D-19: no ATIF construction
-            # here — only inv.observe()/inv.observe_user_step() against the recorder.
-            recorder = get_current_recorder()
-            settings = _resolve_retry_settings(backend)
-            max_attempts = settings.attempts
-            base_delay = settings.base_delay_s
-            max_delay = settings.max_delay_s
-
-            # One absolute ledger deadline covers attempts and backoff.
-            effective_deadline = budget.deadline
-            # Calls a failed attempt charged, refunded only when a retry actually dispatches.
-            pending_refund = 0
-
-            def last_progress() -> BackendLifecycleSnapshot | None:
-                return lifecycle.snapshot() if lifecycle is not None else None
-
-            _logger.debug("invocation ledger %s: deadline=%s limit=%s", budget.owner, effective_deadline, budget.limit)
-
-            # The FailureClass that admitted the next attempt, retained on that attempt's evidence.
-            retry_failure_class: str | None = None
-            native_output = False
-            for attempt in range(max_attempts + 1):
-                # Reset accumulated state BEFORE the deadline checks: a failed
-                # attempt's partial output must never leak into the invocation
-                # return when the pre-dispatch break (or the retry branch's
-                # pre-backoff break) ends the ladder, so the caller sees only
-                # output from the attempt that actually completed the turn.
-                output_parts = []
-                assistant_turn_bytes, assistant_turn_overflow = 0, False
-                completed_assistant_text = None
-                completed_assistant_overflow = False
-                structured_result = None
-                native_output = False
-                result_continuation = None
-                remaining_calls = budget.remaining_tool_calls
-                if remaining_calls is not None:
-                    remaining_calls += pending_refund  # what this retry gets once it dispatches
-                refund_point = budget.charged
-                # A retried attempt starts with no stop: one observed before an escaped failure is not its own.
-                stop_code, stop, budget.stopped = None, None, None
-                # Never dispatch an attempt once the deadline is spent: the
-                # ladder stops here with the reset state.
-                if budget.expired():
-                    stop_code = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
-                    if host_tools is not None:
-                        host_tools.close_authority()
-                    break
-                # The ledger refuses an attempt whose remaining calls cannot fit its minimum work.
-                if remaining_calls is not None and remaining_calls < budget.start_floor:
-                    stop_code = ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
-                    if host_tools is not None:
-                        host_tools.close_authority()
-                    break
-                # Dispatch bookkeeping: the opening attempt is useful work, every
-                # later one is retry overhead.
-                display = AgentDisplay(
-                    console, run_context.policy, progress_callback, structured=output_schema is not None,
-                )
-
-                try:
-                    if artifact_session_active():
-                        assert_model_cwd_clean(cwd)
-                    if sanctioned_inputs is not None:
-                        sanctioned_inputs.revalidate(backend, cwd, read_only)
-                    dispatch_time = clock.monotonic()
-                    if effective_deadline is not None and dispatch_time >= effective_deadline:
-                        stop_code = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
-                        if host_tools is not None:
-                            host_tools.close_authority()
-                        break
-                    # The retry is a fresh conversation, so it regains the failed attempts' calls.
-                    budget.refund(budget.charged - pending_refund)
-                    pending_refund = 0
-                    refund_point = budget.dispatch()
-                    execute_kwargs: dict[str, Any] = {"read_only": read_only}
-                    if host_tools is not None:
-                        execute_kwargs["host_tools"] = host_tools
-                    # Host-tool adapters serve committed-review instructions as the system prompt.
-                    supports_review_instructions = (host_tools is not None
-                                                    or bool(getattr(backend, "supports_review_instructions", False)))
-                    if review_instructions and supports_review_instructions:
-                        execute_kwargs["review_instructions"] = review_instructions
-                    if not validate_structured_output and getattr(
-                        backend, "supports_structured_output_opt_out", False
-                    ):
-                        execute_kwargs["validate_structured_output"] = False
-                    if not persist_session:
-                        execute_kwargs["persist_session"] = False
-                    if getattr(backend, "supports_budget_preamble", False):
-                        # The absolute ledger deadline already reflects preparation,
-                        # earlier stages and retry/backoff time.
-                        execute_kwargs["deadline"] = effective_deadline
-                        execute_kwargs["tool_call_budget"] = remaining_calls
-                    attempt_prompt = prompt
-                    if committed and attempt > 0:
-                        retry_budget_update = (
-                            "\n\nRetry dispatch-time snapshot (supersedes the earlier invocation allocation): "
-                            f"current invocation allocation: {remaining_calls} tool calls. "
-                            "Failed-attempt calls were refunded, elapsed time was not; "
-                            "future-stage reserves remain excluded."
-                        )
-                        attempt_prompt += retry_budget_update
-                        if "review_instructions" in execute_kwargs:
-                            execute_kwargs["review_instructions"] += retry_budget_update
-                        if host_tools is not None and host_tools.retry_context is not None:
-                            attempt_prompt += host_tools.retry_context()
-                    event_iter = backend.execute(
-                        cwd, attempt_prompt, output_schema, continuation,
-                        **execute_kwargs,
-                    )
-                    invocation_cm: Any = (
-                        recorder.invocation(phase=phase) if recorder is not None else nullcontext(None)
-                    )
-                    lifecycle = BackendLifecycleCollector(
-                        attempt=attempt + 1, started_at=dispatch_time,
-                        wall_allowance_s=(
-                            max(0.0, effective_deadline - dispatch_time) if effective_deadline is not None else None
-                        ),
-                        deadline=effective_deadline,
-                    )
-
-                    def record_lifecycle(snapshot: BackendLifecycleSnapshot) -> None:
-                        if inv is not None:
-                            inv.record_backend_lifecycle(snapshot)
-                        observed.record_backend_lifecycle(snapshot)
-
-                    event_stream_scope = _EventStreamScope(
-                        event_iter, lifecycle=lifecycle, record_lifecycle=record_lifecycle,
-                        host_tools=host_tools,
-                    )
-
-                    async with (
-                        attempt_scope(attempt + 1) as observed,
-                        invocation_cm as inv,
-                        event_stream_scope,
-                    ):
-                        if inv is not None:
-                            inv.observe_backend_lifecycle(lifecycle)
-                            if retry_failure_class is not None:
-                                inv.record_retry(retry_failure_class)
-                            inv.observe_user_step(prompt=attempt_prompt)
-                        dispatch = _measure_host_dispatch(
-                            prompt=attempt_prompt,
-                            system_instructions=execute_kwargs.get("review_instructions"),
-                            system_instructions_supported=supports_review_instructions,
-                            attempt=attempt + 1, stage_scope_id=review_stage_scope_id,
-                        )
-                        if dispatch is not None:
-                            observed.record_host_dispatch(dispatch)
-                            if inv is not None:
-                                inv.record_host_dispatch(dispatch)
-
-                        # Per-invocation abort controls live here so both backends
-                        # are covered without a backend-signature change: the tool-call
-                        # ceiling and supervisor veto break in-loop, while the deadline
-                        # is read per event and also backstopped by a real-time
-                        # move_on_after over the time the effective deadline has left.
-                        remaining_s = (
-                            max(effective_deadline - clock.monotonic(), 0.0)
-                            if effective_deadline is not None
-                            else None
-                        )
-                        wall_scope: Any = (
-                            anyio.move_on_after(remaining_s) if remaining_s is not None else nullcontext()
-                        )
-
-                        with wall_scope:
-                            async for event in event_stream_scope.events():
-                                # Host tools charge the ledger at admission, before Pi emits the start.
-                                over_limit = (isinstance(event, ToolStartEvent) and host_tools is None
-                                              and not budget.charge())
-                                event = _sync_request_event(event, dispatch, observed, inv, recorded_system_prompt)
-                                # The sole telemetry observer runs before UI callbacks,
-                                # supervision and budgets can interrupt event handling.
-                                observed.observe(event)
-                                # Parser/transport evidence and the invocation ledger must be forwarded
-                                # before any branch-specific break; _dispatch is UI-free.
-                                if inv is not None:
-                                    inv.observe(event)
-                                # After expiry, supervise/charge received native starts;
-                                # reject completions/checkpoints.
-                                deadline_expired = budget.expired()
-                                if deadline_expired and not (native_output and isinstance(event, ToolStartEvent)):
-                                    stop_code = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
-                                    break
-                                if isinstance(event, RequestEvent):
-                                    # A host-tool submission is the only output; prose never becomes it.
-                                    native_output = host_tools is not None or (
-                                        isinstance(event.config, PiRequestConfig)
-                                        and event.output_schema is not None
-                                        and event.config.schema_emulated is False)
-                                elif isinstance(event, TextEvent) and not native_output:
-                                    if not committed:
-                                        output_parts.append(event.text)
-                                    elif event.text:
-                                        size = len(event.text.encode())
-                                        if assistant_turn_bytes + size > 128 * 1024:
-                                            assistant_turn_overflow = True
-                                        else:
-                                            output_parts.append(event.text)
-                                            assistant_turn_bytes += size
-                                elif isinstance(event, TurnEndEvent) and output_schema is not None:
-                                    completed_assistant_text = ''.join(output_parts)
-                                    completed_assistant_overflow = assistant_turn_overflow
-                                    output_parts = []
-                                    assistant_turn_bytes, assistant_turn_overflow = 0, False
-                                elif isinstance(event, ResultEvent):
-                                    structured_result = event.structured_output
-                                    result_continuation = event.continuation
-                                if isinstance(event, ToolStartEvent):
-                                    if tool_supervisor is not None:
-                                        try:
-                                            # Use the strip-only entry point for start-anchored deny patterns.
-                                            supervisor_input = event.input
-                                            if event.name == "shell" and isinstance(event.input, dict):
-                                                from daydream.backends.codex import supervisor_shell_command
-
-                                                command = event.input.get("command")
-                                                if isinstance(command, str):
-                                                    supervisor_input = dict(event.input)
-                                                    supervisor_input["command"] = supervisor_shell_command(command)
-                                            decision = tool_supervisor(event.name, supervisor_input, phase)
-                                        except Exception as exc:  # noqa: BLE001 - policy failures must propagate
-                                            raise _ToolSupervisorFailure(exc) from exc
-                                        if decision.veto:
-                                            if recorder is not None:
-                                                recorder.emit_tool_veto(
-                                                    event.name, decision.reason, phase=phase
-                                                )
-                                            stop_code = ReasonCode.POLICY_VETO
-                                            break
-
-                                    if deadline_expired:
-                                        stop_code = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
-                                        break
-                                    if over_limit:
-                                        stop_code = ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
-                                        break
-
-                                await display.observe(event)
-
-                            if event_stream_scope.ledger_stop is not None:
-                                stop_code = event_stream_scope.ledger_stop
-                            await display.flush()
-
-                        # Abort handling: a spent deadline cut the loop, the wall
-                        # backstop cancelled it, a quantitative tool ceiling fired, or
-                        # a supervisor veto broke out. Mark the ATIF turn aborted and
-                        # let the invocation's event-stream scope close its resources
-                        # before returning partial output.
-                        wall_cancelled = bool(getattr(wall_scope, "cancelled_caught", False))
-                        if stop_code is None and wall_cancelled:
-                            stop_code = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
-                        if stop_code is not None:
-                            # The stop is described when observed, before cleanup can add time.
-                            stop = budget.stop(stop_code, error=last_error, progress=last_progress())
-                            if host_tools is not None:
-                                host_tools.close_authority()
-                            observed.abort(stop_code)
-                            # Cleanup can hang on a backend subprocess that never
-                            # exits. Bound it with a shielded grace so it cannot
-                            # extend or abort the already-captured partial result.
-                            with anyio.move_on_after(
-                                BUDGET_CLEANUP_GRACE_S, shield=True
-                            ) as cleanup_scope:
-                                # Stamp the abort reason BEFORE aclose(): a hung
-                                # backend subprocess can block the close until the
-                                # grace fires, and the turn must still carry its
-                                # stop_reason and partial mark.
-                                if inv is not None:
-                                    inv.mark_aborted(stop_code)
-                                    inv.observe(TurnEndEvent())
-                                await event_stream_scope.aclose()
-                            if cleanup_scope.cancel_called:
-                                _logger.warning(
-                                    "post-expiry cleanup exceeded its %ss grace; "
-                                    "continuing with the captured partial result",
-                                    BUDGET_CLEANUP_GRACE_S,
-                                )
-                            await display.aborted(stop_code)
-
-                    # A completed, un-aborted attempt closes the run circuit;
-                    # budget aborts share this break but are not a success.
-                    if stop_code is None:
-                        run_context.outage_circuit.record_success()
-                    break  # success — exit the retry loop
-
-                except _ToolSupervisorFailure:
-                    raise
-                except Exception as exc:
-                    await display.flush()
-                    failure = _observed_failure(exc, host_tools)
-                    last_error = failure
-                    # Classify once per failure, before the per-failure cap: a
-                    # permanent condition (bad credentials, an unknown model, a
-                    # schema rejection) wins even when the message also carries
-                    # a transient token or the exception advertises a higher
-                    # retry cap.
-                    classification = classify_failure(exc)
-                    # A completed turn that only lacks its output is the provider answering, not an outage.
-                    completed = getattr(exc, "reason_code", None) == "missing_output"
-                    if completed:
-                        run_context.outage_circuit.record_success()
-                    exception_max_retries = min(
-                        max_attempts, getattr(exc, "max_retries", max_attempts)
-                    )
-                    if host_tools is not None and (host_tools.possibly_accepted or host_tools.fatal_error is not None):
-                        # A terminal host failure cannot be corrected by replay; a
-                        # callback may also have installed state before settlement failed.
-                        exception_max_retries = 0
-                    if classification.retries_allowed and exception_max_retries > 0 and budget.expired():
-                        # A spent deadline permits no further sleep or dispatch, on any attempt: the
-                        # deadline ended the call and the failure stays on its stop. Discard failed partials.
-                        output_parts = []
-                        assistant_turn_bytes, assistant_turn_overflow = 0, False
-                        completed_assistant_text = None
-                        completed_assistant_overflow = False
-                        structured_result = None
-                        result_continuation = None
-                        stop_code = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
-                        break
-                    if attempt < exception_max_retries and classification.retries_allowed:
-                        # The circuit gates retries only; stale open state cannot block a first attempt.
-                        # Denial propagates the current failure with its retryable attribute intact.
-                        circuit_now = clock.monotonic()
-                        admission = run_context.outage_circuit.admit_retry(circuit_now)
-                        opened_here = (
-                            False
-                            if completed or admission.allowed
-                            and isinstance(admission.state, HalfOpen)
-                            else run_context.outage_circuit.record_failure(circuit_now)
-                        )
-                        if not admission.allowed:
-                            raise
-                        # The delay and the ladder's remaining bound are decided by
-                        # one pure callable: a server hint replaces jitter but never
-                        # extends the deadline, and a hint longer than the remaining
-                        # deadline stops the ladder exactly as exhaustion does.
-                        hint = _retry_hint(exc)
-                        delay = _plan_retry_delay(
-                            attempt=attempt,
-                            base_delay_s=base_delay,
-                            max_delay_s=max_delay,
-                            deadline_remaining_s=budget.remaining_s(),
-                            hint=hint,
-                        )
-                        if delay is None:
-                            budget.stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, error=failure,
-                                        progress=last_progress())
-                            raise
-                        # A provider-advertised wait is distinguished in the notice so an
-                        # operator can tell a server-directed recovery from jitter backoff;
-                        # the printed value is the already-admitted delay, never the raw header.
-                        hint_note = " (server-advertised wait)" if hint is not None else ""
-                        retry_msg = (
-                            f"Backend error ({type(exc).__name__}), retrying "
-                            f"attempt {attempt + 2}/{exception_max_retries + 1} after {delay:.1f}s{hint_note}..."
-                        )
-                        await display.retry(retry_msg)
-                        # The event-stream scope has already closed only this failed
-                        # invocation. Backend-wide cancel() is reserved for shutdown.
-                        display.discard()
-                        await anyio.sleep(delay)
-                        # Recheck after backoff because a sibling may have opened the circuit.
-                        # Do not consume a granted half-open probe twice; the tripper retains its retry.
-                        if (
-                            not opened_here
-                            and isinstance(admission.state, Closed)
-                            and not run_context.outage_circuit.admit_retry(
-                                clock.monotonic()
-                            ).allowed
-                        ):
-                            raise
-                        # Every gate passed. This attempt's calls are refunded only if
-                        # the retry dispatches; time is never refunded.
-                        pending_refund += budget.charged - refund_point
-                        retry_failure_class = classification.failure_class.value
-                        continue
-                    raise
-                finally:
-                    primary_error = sys.exception()
-                    # Every failure or cancellation that ends the ladder is its stop, unless one was recorded first.
-                    if isinstance(primary_error, asyncio.CancelledError) and budget.stopped is None:
-                        budget.stop(ReasonCode.INTERRUPTION, error=last_error, progress=last_progress())
-                    elif isinstance(primary_error, Exception) and budget.stopped is None:
-                        budget.fail(_observed_failure(primary_error, host_tools), progress=last_progress())
-                    try:
-                        display.finish()
-                    except Exception as exc:  # noqa: BLE001 - preserve the active attempt failure
-                        if primary_error is None:
-                            raise
-                        primary_error.add_note(f"Log text unavailable ({type(exc).__name__[:64]})")
-
-            if stop_code is not None and stop is None:  # a stop before any attempt dispatched
-                stop = budget.stop(stop_code, error=last_error, progress=last_progress())
-
+            return await AttemptLadder(call, console).run()
         except _ToolSupervisorFailure as exc:
-            original = exc.original
-            detail = exception_text(original) or ""
-            diagnostic = (
-                f"{type(original).__name__}: {detail}" if detail else type(original).__name__
-            )
-            print_error(console, "Tool Supervisor Failure", sanitize_verbose_message(diagnostic))
-            # Outer handlers may print str(exc) without redaction. Rebuild instead of only
-            # changing args: custom str/repr and OSError fields can retain credentials.
-            raise _scrubbed_supervisor_error(original) from original
+            _report_failure(exc)
+            # Outer handlers may print str(exc) unredacted; rebuild rather than only changing args.
+            raise _scrubbed_supervisor_error(exc.original) from exc.original
         except Exception as exc:
-            category = getattr(exc, "category", None)
-            msg = (exception_text(exc) or "").strip()
-            diagnostic = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
-            if isinstance(category, str):
-                diagnostic += f" [{category}]"
-            # Error messages can embed secrets (a leaked env var, an API key in a
-            # provider error); sanitize (redact AND neutralize terminal control
-            # codes) at this host boundary like every other surfaced text, so a
-            # hostile exception message cannot paint or escape the operator's
-            # terminal in the fatal path.
-            print_error(console, "Backend Execution Error", sanitize_verbose_message(diagnostic))
+            _report_failure(exc)
             raise
         except asyncio.CancelledError:
-            # The attempt stream already closed during unwinding. Cancellation
-            # of one fanout task must not terminate a shared backend's siblings.
-            if host_tools is not None:
-                host_tools.close_authority()
+            # The attempt stream already closed; one fanout task must not terminate a shared backend's siblings.
+            call.close_authority()
             raise
         except BaseException:
-            # Shutdown path: SIGINT (KeyboardInterrupt) / task cancellation
-            # (CancelledError) are BaseException, so the generic `except Exception`
-            # above never sees them. Deterministically reap the tracked subprocesses
-            # via backend.cancel() before unwinding.
-            try:
-                # AnyIO task groups keep scopes cancelled at each await; existing bounded grace lets teardown reap
-                # without masking the original cancellation.
-                with anyio.move_on_after(BUDGET_CLEANUP_GRACE_S, shield=True) as shutdown_scope:
-                    await backend.cancel()
-                if shutdown_scope.cancel_called:
-                    _logger.warning("backend shutdown exceeded its %ss grace", BUDGET_CLEANUP_GRACE_S)
-            except Exception:  # cancel() must not mask the original signal
-                _logger.exception("backend.cancel() failed during shutdown")
+            await _shutdown(call.backend)
             raise
 
-
-    if output_schema is not None:
-        raw = (''.join(output_parts) if output_parts or assistant_turn_overflow
-               else completed_assistant_text or '')
-        text_overflow = (assistant_turn_overflow if output_parts or assistant_turn_overflow
-                         else completed_assistant_overflow)
-    else:
-        raw, text_overflow = ''.join(output_parts), False
-
-    if native_output and stop is not None:
-        structured_result = None
-    output = resolve_output(
-        structured_result, raw, native_output=native_output, text_overflow=text_overflow,
-        output_schema=result_schema if result_schema is not None else output_schema,
-        validate_structured_output=validate_structured_output,
-        require_full_schema=require_full_schema, staged=committed,
-    )
-    return output, result_continuation, stop

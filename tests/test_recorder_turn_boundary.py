@@ -1,7 +1,7 @@
 """Recorder closes one step per TurnEndEvent — never collapses multi-turn invocations."""
 from pathlib import Path
 
-from daydream.backends import MetricsEvent, TextEvent, ToolResultEvent, ToolStartEvent, TurnEndEvent
+from daydream.backends import TextEvent, TokenUsage, ToolResultEvent, ToolStartEvent, TurnEndEvent, UsageEvent
 from daydream.trajectory import DaydreamPhase
 from tests.harness.trajectory import make_recorder, read_trajectory
 
@@ -19,8 +19,7 @@ async def test_tool_calls_spanning_turn_boundaries_stay_with_their_turns(tmp_pat
             inv.observe(ToolResultEvent(id="tool_2", output="second", is_error=False))
             inv.observe(ToolResultEvent(id="tool_1", output="first", is_error=False))
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
-            inv.observe(MetricsEvent(message_id="", prompt_tokens=1, completion_tokens=1, cached_tokens=None,
-                                     cost_usd=None, model_name="native-model", usage_scope="invocation"))
+            inv.observe(UsageEvent("turn", TokenUsage(1, 1), model_name="native-model"))
             inv.observe(TextEvent(text="Done."))
             inv.observe(TurnEndEvent())
     agent = [s for s in read_trajectory(recorder.path)["steps"] if s["source"] == "agent"]

@@ -371,7 +371,7 @@ def _preserved_attributes(
 
 
 class _NativeSpanExporter(SpanExporter):
-    """Shared delegation and billing-owner resolution for native exporters."""
+    """Shared delegation and billing attribution for native exporters."""
 
     def __init__(self, exporter: SpanExporter) -> None:
         self._exporter = exporter
@@ -385,16 +385,8 @@ class _NativeSpanExporter(SpanExporter):
 
     @staticmethod
     def _is_billed_owner(attributes: Mapping[str, AttributeValue]) -> bool:
-        """Bill the resolved structural attempt or a generation explicitly marked billed.
-
-        Unresolved/none ownership and other span kinds receive no native billing aliases.
-        """
-        kind = attributes.get("daydream.span.kind")
-        if kind == "generation":
-            return bool(attributes.get("daydream.generation.billed"))
-        if kind == "attempt":
-            return attributes.get("daydream.billing.owner") == "structural_attempt"
-        return False
+        """Each attempt span owns its usage; no other span kind receives native billing aliases."""
+        return attributes.get("daydream.span.kind") == "attempt"
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return self._exporter.force_flush(timeout_millis)
@@ -407,8 +399,7 @@ class _NativeSpanExporter(SpanExporter):
 
 
 # Structural aggregates (run/step/logical agent/attempt) are chains in every
-# vendor's native vocabulary and tool calls are tool events; only the approved
-# generation kind differs per vendor.
+# vendor's native vocabulary and tool calls are tool events.
 _STRUCTURAL_EVENT_TYPES = {
     "run": "chain",
     "step": "chain",
@@ -421,7 +412,7 @@ _STRUCTURAL_EVENT_TYPES = {
 class HoneyHiveExporter(_NativeSpanExporter):
     """Add native event types and billed metadata without changing portable spans."""
 
-    _EVENT_TYPES = {**_STRUCTURAL_EVENT_TYPES, "generation": "model"}
+    _EVENT_TYPES = _STRUCTURAL_EVENT_TYPES
 
     @staticmethod
     def _adapt(span: ReadableSpan) -> ReadableSpan:
@@ -451,7 +442,7 @@ class HoneyHiveExporter(_NativeSpanExporter):
 class LangSmithExporter(_NativeSpanExporter):
     """Add LangSmith compatibility attributes to copies; keep portable spans untouched."""
 
-    _RUN_TYPES = {**_STRUCTURAL_EVENT_TYPES, "generation": "llm"}
+    _RUN_TYPES = _STRUCTURAL_EVENT_TYPES
 
     @staticmethod
     def _adapt(span: ReadableSpan) -> ReadableSpan:
@@ -463,9 +454,8 @@ class LangSmithExporter(_NativeSpanExporter):
         if kind == "agent" and role in ("root", "subagent"):
             attributes["langsmith.metadata.ls_agent_type"] = role
         if LangSmithExporter._is_billed_owner(attributes):
-            if kind == "attempt":
-                # LangSmith's documented aggregation hook for the structural chain.
-                attributes["langsmith.metadata.invocation_aggregate"] = True
+            # LangSmith's documented aggregation hook for the structural chain.
+            attributes["langsmith.metadata.invocation_aggregate"] = True
             usage = _langsmith_usage(attributes)
             if usage:
                 attributes["langsmith.usage_metadata"] = json.dumps(usage, separators=(",", ":"))

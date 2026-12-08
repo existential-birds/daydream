@@ -18,16 +18,16 @@ import daydream.trajectory as trajectory_module
 from daydream import redaction as redaction_mod
 from daydream.backends import (
     AgentEvent,
-    CostEvent,
     DiagnosticEvent,
-    MetricsEvent,
-    PiRequestConfig,
+    RequestControls,
     RequestEvent,
     ResultEvent,
     TextEvent,
+    TokenUsage,
     ToolResultEvent,
     ToolStartEvent,
     TurnEndEvent,
+    UsageEvent,
 )
 from daydream.cli import _signal_handler
 from daydream.json_utils import canonical_json
@@ -52,6 +52,8 @@ from tests.harness.trajectory import (
 )
 from tools.harbor_export.harbor import export_views
 
+_PI_CONTROLS = RequestControls(backend="pi", read_only=True)
+
 
 def _agent_steps(traj: dict[str, Any]) -> list[dict[str, Any]]:
     """The trajectory's agent-sourced steps, in order."""
@@ -68,18 +70,14 @@ async def test_diagnostic_is_json_safe_redacted_and_persisted_in_arrival_order(t
                 "unsupported_key": {42: "retained safely"}, "non_finite": float("nan"),
             },
         ), DiagnosticEvent(code="second", message="safe", metadata={"count": 2}),
-        MetricsEvent(message_id="m1", prompt_tokens=5, completion_tokens=3, cached_tokens=0, cost_usd=0.001),
+        UsageEvent("turn", TokenUsage(5, 3, 0), cost_usd=0.001, message_id="m1"),
         TurnEndEvent(message_id="m1"),
         DiagnosticEvent(code="post_turn_lifecycle", message="cleanup", metadata={"calls": 0}),
         ResultEvent(structured_output=None, continuation=None),
-        MetricsEvent(message_id="m-late", prompt_tokens=2, completion_tokens=1, cached_tokens=0, cost_usd=0.002),
+        UsageEvent("turn", TokenUsage(2, 1, 0), cost_usd=0.002, message_id="m-late"),
     )
 
-    lifecycle = inv._generation_ledger.to_dict()
-    assert lifecycle["drafts"] == [] and lifecycle["billing_owner"] == "unresolved"
-    document = read_trajectory(inv.recorder.path)
-    export_views(document, ())
-    assert "generation_lifecycle" not in document["extra"]["subtrajectories"][0]
+    export_views(read_trajectory(inv.recorder.path), ())
     assert len(steps) == 2
     assert steps[0]["llm_call_count"] == 1
     assert steps[0]["metrics"]["prompt_tokens"] == 7 and steps[0]["metrics"]["completion_tokens"] == 4
@@ -281,9 +279,9 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
                     invocation.observe(TextEvent(secret[split:]))
                     events: list[AgentEvent] = [ToolStartEvent('private', 'Inspect',
                         {'type': 'api_key', 'key': 'opaque-input-canary'}), ToolResultEvent('private', secret, False),
-                        RequestEvent(prompt='Private prompt', config=PiRequestConfig(read_only=True),
+                        RequestEvent(prompt='Private prompt', controls=_PI_CONTROLS,
                             model_name='sk-request-canary', provider_name='public-provider', reasoning_effort='medium'),
-                        CostEvent(input_tokens=0, output_tokens=None, cached_tokens=0, cost_usd=1.5e-05),
+                        UsageEvent("total", TokenUsage(0, None, 0), cost_usd=1.5e-05),
                         TurnEndEvent()]
                     for event in events:
                         invocation.observe(event)
@@ -388,8 +386,7 @@ async def test_fork_write_failure_degrades_to_truthful_incomplete_capture(
         with patch("daydream.ui.print_warning", lambda _console, message: warnings_emitted.append(message)):
             async with recorder.fork("fail-child") as child:
                 async with child.invocation(phase=DaydreamPhase.FIX) as inv:
-                    inv.observe(MetricsEvent(message_id="lost", prompt_tokens=5, completion_tokens=1,
-                                             cached_tokens=None, cost_usd=None))
+                    inv.observe(UsageEvent("turn", TokenUsage(5, 1), message_id="lost"))
                     observe_text_and_result(inv)
                 journal, fsync = child._journal, os.fsync
 
@@ -473,7 +470,7 @@ async def test_signal_flush_prepare_failure_never_publishes_disconnected_snapsho
         async with root.invocation(phase=DaydreamPhase.REVIEW) as root_inv:
             root_inv.observe(RequestEvent(
                 prompt="p", system_prompt="pending-signal-prompt", tools=None,
-                config=PiRequestConfig(read_only=True), system_prompt_source="configured",
+                controls=_PI_CONTROLS,
             ))
             # Holding the non-reentrant journal lock simulates a signal arriving mid-write:
             # signal flush must return non-blockingly without deadlocking or dropping the pending context.
@@ -623,22 +620,22 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
     async with recorder:
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv1:
             inv1.observe(RequestEvent(prompt="p1", system_prompt=raw_prompt, tools=raw_tools,
-                                      config=PiRequestConfig(read_only=True)))
+                                      controls=_PI_CONTROLS))
             inv1.observe(RequestEvent(prompt="p2", system_prompt=raw_prompt, tools=raw_tools,
-                                      config=PiRequestConfig(read_only=True)))
+                                      controls=_PI_CONTROLS))
             observe_text_and_result(inv1, "turn 1")
         async with recorder.invocation(phase=DaydreamPhase.FIX) as inv2:
             inv2.observe(RequestEvent(prompt="p3", system_prompt=raw_prompt, tools=raw_tools,
-                                      config=PiRequestConfig(read_only=True)))
+                                      controls=_PI_CONTROLS))
             inv2.observe(RequestEvent(prompt="p4", system_prompt=raw_prompt, tools=modified_tools,
-                                      config=PiRequestConfig(read_only=True)))
+                                      controls=_PI_CONTROLS))
             observe_text_and_result(inv2, "turn 2")
         async with recorder.fork("child") as child:
             async with child.invocation(phase=DaydreamPhase.REVIEW) as child_inv:
                 child_inv.observe(RequestEvent(prompt="cp1", system_prompt=raw_prompt, tools=raw_tools,
-                                               config=PiRequestConfig(read_only=True)))
+                                               controls=_PI_CONTROLS))
                 child_inv.observe(RequestEvent(prompt="cp2", system_prompt=raw_prompt, tools=raw_tools,
-                                               config=PiRequestConfig(read_only=True)))
+                                               controls=_PI_CONTROLS))
                 observe_text_and_result(child_inv, "child turn")
 
     root_raw = recorder.path.read_bytes()
@@ -684,7 +681,7 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
     async with empty_rec:
         async with empty_rec.invocation(phase=DaydreamPhase.REVIEW) as empty_inv:
             empty_inv.observe(RequestEvent(prompt="p", system_prompt=None, tools=None,
-                                           config=PiRequestConfig(read_only=True)))
+                                           controls=_PI_CONTROLS))
             observe_text_and_result(empty_inv, "done")
     empty_raw = empty_rec.path.read_bytes()
     assert [r for r in read_journal(empty_raw).records if r.event_name == REQUEST_CONTEXT_EVENT] == []
@@ -704,7 +701,7 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
     async with clean_rec:
         async with clean_rec.invocation(phase=DaydreamPhase.REVIEW) as clean_inv:
             clean_inv.observe(RequestEvent(prompt=committed_user, system_prompt=committed_sys, tools=None,
-                                           config=PiRequestConfig(read_only=True)))
+                                           controls=_PI_CONTROLS))
             observe_text_and_result(clean_inv, code_reply)
     clean_view = read_document_view(clean_rec.path.read_bytes())
     (clean_ctx,) = clean_view["extra"]["request_contexts"].values()
@@ -724,11 +721,11 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
     async with merge_rec:
         async with merge_rec.invocation(phase=DaydreamPhase.REVIEW) as merge_inv:
             merge_inv.observe(RequestEvent(prompt="m1", system_prompt="OPENAI_API_KEY=[REDACTED_ENV_VAR]",
-                                           tools=clean_tools, config=PiRequestConfig(read_only=True)))
+                                           tools=clean_tools, controls=_PI_CONTROLS))
             merge_inv.observe(RequestEvent(prompt="m2", system_prompt="OPENAI_API_KEY=sk-merge-prompt-canary",
-                                           tools=clean_tools, config=PiRequestConfig(read_only=True)))
+                                           tools=clean_tools, controls=_PI_CONTROLS))
             merge_inv.observe(RequestEvent(prompt="m3", system_prompt="OPENAI_API_KEY=[REDACTED_ENV_VAR]",
-                                           tools=secret_tools, config=PiRequestConfig(read_only=True)))
+                                           tools=secret_tools, controls=_PI_CONTROLS))
             observe_text_and_result(merge_inv, "done")
     merge_raw = merge_rec.path.read_bytes()
     assert b"sk-merge-" not in merge_raw
@@ -748,11 +745,11 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
         async with fail_rec:
             async with fail_rec.invocation(phase=DaydreamPhase.REVIEW) as fail_inv:
                 fail_inv.observe(RequestEvent(prompt="p0", system_prompt="[REDACTION_FAILED]", tools=None,
-                                              config=PiRequestConfig(read_only=True)))
+                                              controls=_PI_CONTROLS))
                 with monkeypatch.context() as patcher:
                     patcher.setattr("daydream.redaction._redact_plain", _boom)
                     fail_inv.observe(RequestEvent(prompt="p", system_prompt="secret", tools=None,
-                                                  config=PiRequestConfig(read_only=True)))
+                                                  controls=_PI_CONTROLS))
                 observe_text_and_result(fail_inv, "done")
         return rec_id, fail_rec.path.read_bytes()
 
@@ -775,29 +772,6 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
         "redaction_failed": True,
     }
 
-    # A native RequestEvent supersedes its preceding configured request context; an un-superseded one still flushes.
-    supersede_rec = make_recorder(tmp_path / "supersede")
-    async with supersede_rec:
-        async with supersede_rec.invocation(phase=DaydreamPhase.REVIEW) as sup_inv:
-            sup_inv.observe(RequestEvent(
-                prompt="p", system_prompt="configured-only", tools=None,
-                config=PiRequestConfig(read_only=True), system_prompt_source="configured",
-            ))
-            sup_inv.observe(RequestEvent(
-                prompt="p", system_prompt="full-wire-prompt", tools=None,
-                config=PiRequestConfig(read_only=True), system_prompt_source="native",
-            ))
-            observe_text_and_result(sup_inv, "ok")
-        async with supersede_rec.invocation(phase=DaydreamPhase.FIX) as fallback_inv:
-            fallback_inv.observe(RequestEvent(
-                prompt="p2", system_prompt="startup-configured", tools=None,
-                config=PiRequestConfig(read_only=True), system_prompt_source="configured",
-            ))
-    sup_view = read_document_view(supersede_rec.path.read_bytes())
-    prompts = {ctx["system_prompt"] for ctx in sup_view["extra"]["request_contexts"].values()}
-    assert prompts == {"full-wire-prompt", "startup-configured"}
-    assert len(sup_view["extra"]["subtrajectories"][0]["requests"]) == 1
-    assert len(sup_view["extra"]["subtrajectories"][1]["requests"]) == 1
 
 
 async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(

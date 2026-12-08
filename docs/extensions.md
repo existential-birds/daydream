@@ -128,14 +128,14 @@ review profile configures its behavior.
 ## Invocation-scoped host tools
 
 Review work binds `HostToolBinding(budget=ledger, accept=...)` through
-`run_agent(budget=ledger, host_tools=..., output_schema=..., result_schema=...)`; a bare
+`run_agent(budget=ledger, host_tools=..., output_schema=...)`; a bare
 `HostToolBinding(deadline=...)` builds its own ledger, which `run_agent` then uses. The synchronous
 callback prepares and atomically admits one complete canonical submission or raises
 `HostToolRejected` for a correctable preacceptance submission fault. It raises
 `HostToolFatal` for a confirmed host/input/lifecycle failure, preserving its cause;
 unexpected callback exceptions have an indeterminate mutation outcome and cannot
-authorize replay. `output_schema` describes model selectors;
-`result_schema` describes canonical retained output. The callback, counters and
+authorize replay. `output_schema` describes model selectors; the accepted canonical
+submission is the `Completed` output. The callback, counters and
 deadline belong to the live assignment, including preacceptance retries. Each
 attempt owns its endpoint and credentials. `close_attempt()` revokes that endpoint;
 `close_authority()` permanently prevents another session. Consumers must close

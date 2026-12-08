@@ -5,7 +5,7 @@ import os
 import signal
 import sys
 
-from daydream.backends._subprocess import cancel_processes, terminate_process
+from daydream.process_teardown import cancel_processes, terminate_process
 from tests.harness.processes import (
     fd_count,
     wait_for_fd_baseline,

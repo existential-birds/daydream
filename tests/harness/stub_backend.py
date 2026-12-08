@@ -12,12 +12,15 @@ import pytest
 
 from daydream.backends import (
     AgentEvent,
+    AgentRequest,
     ContinuationToken,
     InputTransport,
     ResultEvent,
     TextEvent,
     ToolStartEvent,
 )
+from daydream.host_tools import HostToolEndpoint
+from tests.harness.backend import harness_capabilities, turn_arguments
 
 
 def extract_summary_packet(prompt: str) -> dict[str, Any]:
@@ -157,7 +160,12 @@ class StubBackend:
             {"target_id": target["target_id"], "status": "reviewed", "reason": "Captured change inspected.",
              "evidence_refs": []} for target in decided]}
 
-    async def execute(
+    capabilities = property(harness_capabilities)
+
+    def execute(self, cwd: Path, request: AgentRequest) -> AsyncIterator[AgentEvent]:
+        return self._turn(cwd, request.prompt, **turn_arguments(request, host=True))
+
+    async def _turn(
         self, cwd: Path, prompt: str, output_schema: Any = None, continuation: Any = None,
         read_only: bool = False, persist_session: bool = True, review_instructions: str | None = None,
         host_tools: Any = None,
@@ -181,7 +189,7 @@ class StubBackend:
                         for row in packet["selected_files"]
                     ],
                 }
-                async with host_tools.session():
+                async with host_tools.attempt(HostToolEndpoint):
                     host_tools.admit("terminal", "structured_output", summary_payload, terminal=True)
                     accepted = host_tools.submit("terminal", summary_payload)
                     host_tools.native_settled = True
@@ -190,7 +198,7 @@ class StubBackend:
             if self.review_failure is not None:
                 yield ToolStartEvent(id="failed-tool", name="Read", input={"file_path": "api.py"})
                 raise self.review_failure
-            async with host_tools.session():
+            async with host_tools.attempt(HostToolEndpoint):
                 value = self._scripted_review(prompt, host_tools)
                 host_tools.admit("terminal", "structured_output", value, terminal=True)
                 accepted = host_tools.submit("terminal", value)

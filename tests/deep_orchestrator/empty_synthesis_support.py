@@ -22,7 +22,7 @@ class EmptyReviewBackend(StubBackend):
         self.review_claims = []
         self.responder = responder
 
-    async def execute(self, cwd: Path, prompt: str, *args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
+    async def _turn(self, cwd: Path, prompt: str, *args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
         events = self.responder(prompt) if self.responder is not None else None
         if events is not None:
             self.calls.append({"prompt": prompt, "model": self.model})
@@ -31,7 +31,7 @@ class EmptyReviewBackend(StubBackend):
                     raise event
                 yield event
             return
-        async for event in super().execute(cwd, prompt, *args, **kwargs):
+        async for event in super()._turn(cwd, prompt, *args, **kwargs):
             yield event
 
 

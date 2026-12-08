@@ -8,11 +8,11 @@ from __future__ import annotations
 import inspect
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from daydream.agent import run_agent
+from daydream.agent import Completed, run_agent
 from daydream.backends import (
     AgentEvent,
     Backend,
@@ -29,11 +29,14 @@ from daydream.trajectory import (
 from tests.harness.backend import ScriptedBackend
 from tests.harness.trajectory import make_recorder, read_trajectory
 
+if TYPE_CHECKING:
+    from daydream.agent_output import AgentOutcome
+
 
 async def _run_with_recorder(
     backend: Backend, tmp_path: Path, *, phase: DaydreamPhase = DaydreamPhase.REVIEW,
     run_flow: DaydreamRunFlow = DaydreamRunFlow.NORMAL, prompt: str = "hello",
-) -> tuple[dict[str, Any] | None, tuple[Any, Any, Any]]:
+) -> tuple[dict[str, Any] | None, AgentOutcome]:
     """Drive run_agent inside an EvidenceRecorder. Return (document view, return_value)."""
     recorder = make_recorder(tmp_path, run_flow=run_flow)
     target_path = recorder.path
@@ -71,7 +74,7 @@ async def test_unencodable_dispatch_measurement_does_not_change_agent_result(
     trajectory, result = await _run_with_recorder(
         backend, tmp_path, prompt=UnencodablePrompt("API_KEY=private-unencodable-credential"), phase=DaydreamPhase.FIX,
     )
-    assert result == ("done", None, None)
+    assert result == Completed("done", None)
     assert trajectory is not None
     assert "host_dispatch" not in trajectory["extra"]["subtrajectories"][0]
     assert _single_agent_step(trajectory)["message"] == "done"

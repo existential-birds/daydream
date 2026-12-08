@@ -8,18 +8,27 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from daydream.backends import AgentEvent, Backend
+from daydream.backends import AgentEvent, AgentRequest, Backend, HostToolOutput, JsonOutput, TextOutput
 from tests.harness.fake_cli_process import ImmediateStdout, cli_process
 
 
+def make_request(prompt: str, *, output_schema: dict[str, Any] | None = None, host_tools: Any = None,
+                 review_instructions: str | None = None, **options: Any) -> AgentRequest:
+    """Build an AgentRequest from the legacy keyword spelling tests use."""
+    output = (HostToolOutput(output_schema or {}, host_tools) if host_tools is not None
+              else JsonOutput(output_schema) if output_schema is not None else TextOutput())
+    return AgentRequest(prompt, output, instructions=review_instructions, **options)
+
+
 async def replay_process(
-    backend: Backend, process: MagicMock, cwd: Path, prompt: str, **options: Any,
+    backend: Backend, process: MagicMock, cwd: Path, prompt: str | AgentRequest, **options: Any,
 ) -> tuple[list[AgentEvent], AsyncMock]:
     """Collect a canned execution and expose spawn arguments. Tests observing partial output,
     cancellation, or concurrency drive execute directly to retain explicit observation timing.
     """
-    with patch("daydream.backends._transport.asyncio.create_subprocess_exec", return_value=process) as spawn:
-        events = [event async for event in backend.execute(cwd, prompt, **options)]
+    request = prompt if isinstance(prompt, AgentRequest) else make_request(prompt, **options)
+    with patch("daydream.backends.driver.asyncio.create_subprocess_exec", return_value=process) as spawn:
+        events = [event async for event in backend.execute(cwd, request)]
     return events, spawn
 
 

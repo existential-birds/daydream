@@ -4,7 +4,6 @@ import json
 import logging
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,16 +18,16 @@ from opentelemetry.trace import NonRecordingSpan, SpanContext, StatusCode, Trace
 
 from daydream.agent import run_agent
 from daydream.backends import (
-    CostEvent,
     DiagnosticEvent,
-    MetricsEvent,
-    PiRequestConfig,
+    RequestControls,
     RequestEvent,
     ResultEvent,
     TextEvent,
     ThinkingEvent,
+    TokenUsage,
     ToolResultEvent,
     ToolStartEvent,
+    UsageEvent,
 )
 from daydream.observability.config import (
     ObservabilityConfig,
@@ -174,10 +173,12 @@ async def test_startup_failure_and_retry_keep_dispatch_facts_failed_billing_and_
     exporter, registry = _memory_tracing()
     backend = ScriptedBackend(script=[
             [RetryableError("startup")],
-            [TextEvent("failed content"), CostEvent(0.05, 4, 2), ResultEvent(None, None), RetryableError("retry")],
-            [RequestEvent("effective prompt", system_prompt="effective system"), TextEvent('{"ok":true}'),
-                ResultEvent({"wrong": True}, None), MetricsEvent("", 30, 6, 4, 0.2, usage_scope="invocation"),
-                CostEvent(0.3, 0, None),
+            [TextEvent("failed content"), UsageEvent("total", TokenUsage(4, 2), cost_usd=0.05), ResultEvent(None, None),
+             RetryableError("retry")],
+            [RequestEvent("effective prompt", RequestControls(backend="scripted"), system_prompt="effective system"),
+                TextEvent('{"ok":true}'), ResultEvent({"wrong": True}, None),
+                UsageEvent("turn", TokenUsage(30, 6, 4), cost_usd=0.2),
+                UsageEvent("total", TokenUsage(0), cost_usd=0.3),
             ],
         ], model="requested", retry_attempts=2, retry_base_delay_s=0, retry_max_delay_s=0,
     )
@@ -186,7 +187,7 @@ async def test_startup_failure_and_retry_keep_dispatch_facts_failed_billing_and_
             output_schema={"type": "object", "required": ["ok"]},
             recorded_system_prompt=lambda text: text.replace("effective", "recorded"),
         )
-    assert result[0] == {"ok": True}
+    assert result.output == {"ok": True}
     attempts = [
         span for span in exporter.get_finished_spans() if (span.attributes or {}).get("daydream.span.kind") == "attempt"
     ]
@@ -214,19 +215,16 @@ async def test_startup_failure_and_retry_keep_dispatch_facts_failed_billing_and_
 @pytest.mark.anyio
 async def test_metadata_policy_omits_all_content_and_exception_strings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A custom request-config subclass exports no request-config fields, so its private fields cannot leak."""
-    @dataclass(frozen=True)
-    class CustomConfig(PiRequestConfig):
-        private_data: str = "PRIVATE CONFIG"
-
+    """Metadata mode exports only content-free request controls, usage and diagnostic codes."""
     monkeypatch.setenv("LANGSMITH_API_KEY", "opaque-secret")
     exporter, registry = _memory_tracing()
     backend = ScriptedBackend(script=[[
-                RequestEvent("PRIVATE PROMPT", system_prompt="PRIVATE SYSTEM", config=CustomConfig(read_only=True)),
+                RequestEvent("PRIVATE PROMPT", RequestControls(backend="pi", read_only=True),
+                             system_prompt="PRIVATE SYSTEM"),
                 TextEvent("PRIVATE TEXT"),
                 DiagnosticEvent("parser_gap", "PRIVATE DIAGNOSTIC", {"raw": "PRIVATE METADATA"}),
                 ThinkingEvent("PRIVATE REASON"), ToolStartEvent("tool", "Read", {"arg": "PRIVATE INPUT"}),
-                ToolResultEvent("tool", "PRIVATE OUTPUT", True), CostEvent(0.1, 2, 3),
+                ToolResultEvent("tool", "PRIVATE OUTPUT", True), UsageEvent("total", TokenUsage(2, 3), cost_usd=0.1),
                 ResultEvent({"verdict": "PRIVATE STRUCTURED"}, None), RuntimeError("PRIVATE ERROR opaque-secret"),
             ]
         ]
@@ -251,7 +249,8 @@ async def test_metadata_policy_omits_all_content_and_exception_strings(tmp_path:
         span for span in exporter.get_finished_spans() if (span.attributes or {}).get("daydream.span.kind") == "attempt"
     )
     assert (attempt.attributes or {})["gen_ai.usage.output_tokens"] == 3
-    assert not any(key.startswith("daydream.request.config.") for key in attempt.attributes or {})
+    assert {key: value for key, value in (attempt.attributes or {}).items()
+            if key.startswith("daydream.request.config.")} == {"daydream.request.config.read_only": True}
     events = [dict(event.attributes or {}) for event in attempt.events if event.name == "daydream.backend_diagnostic"]
     assert events == [{"daydream.backend_diagnostic.code": "parser_gap"}]
     assert attempt.status.description == "error"
@@ -267,7 +266,7 @@ async def test_hydration_ignores_ambient_length_limit_and_serialization_is_fail_
     text = "long source and result " * 1000
     async with trace_run(ObservabilityConfig(destinations=("memory",)), registry, flow="review"):
         async with attempt_scope(1) as observer:
-            observer.observe(RequestEvent(text))
+            observer.observe(RequestEvent(text, RequestControls(backend="scripted")))
             # Streamed deltas join one assistant text part, so the whole output survives hydration.
             observer.observe(TextEvent(text[:7]))
             observer.observe(TextEvent(text[7:]))
@@ -372,14 +371,11 @@ async def test_run_trace_identity_and_delivery_failures_never_block_the_run(
 
 async def test_codex_lifecycle_export_retains_exit_without_creating_usage() -> None:
     returncode = -9
-    from daydream.backends.lifecycle import BackendLifecycleSnapshot
+    from daydream.backends.lifecycle import AttemptLifecycle
 
     exporter, registry = _memory_tracing()
-    snapshot = BackendLifecycleSnapshot(
-        attempt=1, backend="codex", last_native_event_kind="turn_completed", terminal_received_s=0.0,
-        process_exit_s=0.1, process_returncode=returncode, expiry_stage="terminal_drain",
-        teardown_started_s=0.2, teardown_completed_s=0.3, loop_sample_count=4, loop_max_lag_s=0.01,
-    )
+    snapshot = AttemptLifecycle(attempt=1, backend="codex", elapsed_s=0.3, lines=4, terminal_s=0.0,
+                                returncode=returncode, expired="terminal_drain")
     async with trace_run(
         ObservabilityConfig(destinations=("memory",), capture_content=False), registry, flow="review",
     ):
@@ -390,9 +386,9 @@ async def test_codex_lifecycle_export_retains_exit_without_creating_usage() -> N
     span = next(span for span in exporter.get_finished_spans()
                 if (span.attributes or {}).get("daydream.span.kind") == "attempt")
     attrs = dict(span.attributes or {})
-    assert attrs["daydream.backend_lifecycle.process_returncode"] == returncode
-    assert attrs["daydream.backend_lifecycle.terminal_received_s"] == 0.0
-    assert attrs["daydream.backend_lifecycle.expiry_stage"] == "terminal_drain"
-    assert attrs["daydream.backend_lifecycle.loop_sample_count"] == 4
-    assert "daydream.backend_lifecycle.stdout_eof_s" not in attrs
+    assert attrs["daydream.backend_lifecycle.returncode"] == returncode
+    assert attrs["daydream.backend_lifecycle.terminal_s"] == 0.0
+    assert attrs["daydream.backend_lifecycle.expired"] == "terminal_drain"
+    assert attrs["daydream.backend_lifecycle.lines"] == 4
+    assert "daydream.backend_lifecycle.last_progress_s" not in attrs
     assert not any(key.startswith("gen_ai.usage.") for key in attrs)

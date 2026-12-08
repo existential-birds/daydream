@@ -13,13 +13,13 @@ from rich.text import Text
 from daydream.agent import run_agent
 from daydream.backends import (
     AgentEvent,
-    CostEvent,
-    MetricsEvent,
     ResultEvent,
     TextEvent,
     ThinkingEvent,
+    TokenUsage,
     ToolResultEvent,
     ToolStartEvent,
+    UsageEvent,
 )
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase
@@ -62,7 +62,8 @@ async def test_every_sink_redacts_whole_values_before_cutting(sink: str, capsys:
     policy = InteractionPolicy(log_mode=sink == "log", quiet=sink == "quiet")
     display = AgentDisplay(console, policy, lines.append if sink == "callback" else None, structured=False)
     events = [TextEvent(f"narration token={_CANARY[:5]}"), TextEvent(_CANARY[5:]), ThinkingEvent("pondering"),
-              *_tool_events(), MetricsEvent("m", 12, 3, None, None), CostEvent(0.5, 1, 1)]
+              *_tool_events(), UsageEvent("turn", TokenUsage(12, 3), message_id="m"),
+              UsageEvent("total", TokenUsage(1, 1), cost_usd=0.5)]
     for event in events:
         await display.observe(event)
     await display.retry("retrying soon")
@@ -105,8 +106,8 @@ async def test_agent_transcript_keeps_thought_order_and_coalesces_callback_text(
     assert not console._live_stack
 
     lines: list[Text] = []
-    result, _, _ = await run_agent(ScriptedBackend(events=events, model="mock-model"), tmp_path, "fix",
-                                   phase=DaydreamPhase.FIX, progress_callback=lines.append)
+    result = (await run_agent(ScriptedBackend(events=events, model="mock-model"), tmp_path, "fix",
+                              phase=DaydreamPhase.FIX, progress_callback=lines.append)).output
     assert isinstance(result, str) and result.endswith("Bash is blocked.")
     plain_lines = [line.plain for line in lines]
     assert "    Bash is blocked." in plain_lines and "    B" not in plain_lines

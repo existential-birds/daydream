@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar, Token
@@ -17,37 +18,23 @@ from opentelemetry.context import Context
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
 from daydream.backends import (
-    _DIAG_LIST_MEMBER_UNSAFE,
-    _DIAG_LIST_OVERFLOW,
-    _MAX_MODEL_NAME_CHARS,
-    _MAX_ORDERED_IDENTITY_ENTRIES,
-    _MAX_PROVIDER_NAME_CHARS,
     AgentEvent,
-    AssistantChoicePart,
-    CostEvent,
     DiagnosticEvent,
-    GenerationEndEvent,
-    GenerationStartEvent,
-    MetricsEvent,
-    ReasoningChoicePart,
     RequestEvent,
     ResultEvent,
-    TextChoicePart,
     TextEvent,
     ThinkingEvent,
-    ToolCallChoicePart,
     ToolResultEvent,
     ToolStartEvent,
-    _admit_identity_label,
-    request_config_controls,
-    unix_ms_to_ns,
+    TurnEndEvent,
+    UsageEvent,
 )
-from daydream.backends.lifecycle import BackendLifecycleSnapshot
-from daydream.diagnostics import exception_text
+from daydream.backends.lifecycle import AttemptLifecycle
+from daydream.diagnostics import exception_text, has_unicode_controls
 from daydream.observability.privacy import PrivacyPolicy
 from daydream.observability.runtime import current_session
+from daydream.redaction import redact_structured_text
 from daydream.trajectory import get_current_recorder
-from daydream.trajectory.generation import _GenerationLedger
 
 if TYPE_CHECKING:
     from daydream.observability.runtime import TraceSession
@@ -59,8 +46,22 @@ _scope_attributes: ContextVar[dict[str, Any]] = ContextVar("daydream_trace_attri
 _agent_depth: ContextVar[int] = ContextVar("daydream_agent_depth", default=0)
 
 
+_MAX_MODEL_NAME_CHARS = 256
+_MAX_PROVIDER_NAME_CHARS = 128
+_MAX_ORDERED_IDENTITY_ENTRIES = 16
+_DIAG_LIST_MEMBER_UNSAFE = "config_list_member_unsafe"
+_DIAG_LIST_OVERFLOW = "config_list_overflow"
+_PRIVATE_PATH = re.compile(r"^(?:/|\\\\|~|[A-Za-z]:[\\/]|home/|Users/)")
+
+
+def _safe_label(value: object, max_chars: int) -> bool:
+    """A nonempty bounded label without controls, credentials or a private path; never truncated."""
+    return (isinstance(value, str) and 0 < len(value) <= max_chars and not has_unicode_controls(value)
+            and redact_structured_text(value) == value and _PRIVATE_PATH.match(value) is None)
+
+
 def _admit_observed_identity_list(
-    values: object, *, max_chars: int, context: str
+    values: object, *, max_chars: int
 ) -> tuple[tuple[str, ...] | None, str | None]:
     """Admit ordered distinct identities; omit the whole list on unsafe values or overflow."""
     if values is None:
@@ -69,11 +70,10 @@ def _admit_observed_identity_list(
         return None, _DIAG_LIST_MEMBER_UNSAFE
     distinct: list[str] = []
     for value in values:
-        admitted, _diagnostic = _admit_identity_label(value, max_chars=max_chars, context=context)
-        if admitted is None:
+        if not _safe_label(value, max_chars):
             return None, _DIAG_LIST_MEMBER_UNSAFE
-        if admitted not in distinct:
-            distinct.append(admitted)
+        if value not in distinct:
+            distinct.append(value)
     if len(distinct) > _MAX_ORDERED_IDENTITY_ENTRIES:
         # A partial list would falsely claim complete identity evidence.
         return None, _DIAG_LIST_OVERFLOW
@@ -180,7 +180,7 @@ class SpanScope:
             )
             self.span = self.session.tracer.start_span(
                 self.session.policy.text(self.name),
-                # CLI/SDK scopes are local; only sealed provider generations are CLIENT spans.
+                # CLI/SDK scopes are local spans; Daydream records no provider request spans.
                 kind=SpanKind.INTERNAL,
                 context=Context() if self.kind == "run" else None,
             )
@@ -363,24 +363,10 @@ _USAGE_ATTRIBUTES = {
     "cost_usd": "gen_ai.usage.cost",
 }
 
-# Lifecycle evidence has a closed export surface independent of diagnostics
-# and future snapshot additions. No native payloads belong here.
+# Lifecycle evidence has a closed export surface independent of future snapshot additions.
 _BACKEND_LIFECYCLE_FIELDS = frozenset({
-    "attempt", "backend", "timestamp_source", "clock", "state",
-    "response_idle_timeout_s", "tool_idle_timeout_s", "idle_detection_enabled",
-    "wall_allowance_s", "remaining_wall_s", "elapsed_s", "request_prepared_s",
-    "spawn_pending_s", "spawn_completed_s", "first_raw_line_s", "first_native_event_s",
-    "generation_started_s", "last_progress_s", "last_progress_age_s", "raw_line_count",
-    "native_event_count", "generation_count", "text_delta_count", "thinking_delta_count",
-    "toolcall_delta_count", "tool_progress_count", "active_tool_count", "generation_open",
-    "host_authority_closed", "host_native_settled", "host_cleanup_complete",
-    "host_tool_call_count", "host_tool_rejection_count",
-    "read_observation", "stream_idle_timeout_s", "terminal_drain_timeout_s", "process_reap_timeout_s",
-    "cleanup_timeout_s", "last_raw_line_s", "last_native_event_s", "last_native_event_kind",
-    "terminal_received_s", "stdout_eof_s", "process_exit_s", "process_returncode", "teardown_started_s",
-    "teardown_completed_s", "expiry_stage", "cleanup_expired", "adapter_yield_count", "last_adapter_yield_s",
-    "consumer_request_count", "consumer_event_count", "last_consumer_request_s", "last_consumer_event_s",
-    "recorder_event_count", "last_recorder_event_s", "loop_sample_count", "last_loop_sample_s", "loop_max_lag_s",
+    "attempt", "backend", "elapsed_s", "lines", "last_progress_s", "active_tools", "terminal_s", "stdout_eof",
+    "returncode", "expired",
 })
 
 
@@ -389,15 +375,6 @@ def _usage_attributes(usage: dict[str, int | float]) -> dict[str, int | float]:
     if "input_tokens" in usage and "output_tokens" in usage:
         attributes["gen_ai.usage.total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
     return attributes
-
-
-def _choice_part_payload(part: AssistantChoicePart) -> dict[str, Any]:
-    payload = {"type": getattr(part, "kind", "text")}
-    if isinstance(part, (TextChoicePart, ReasoningChoicePart)):
-        payload["text"] = part.text
-    if isinstance(part, ToolCallChoicePart):
-        payload.update(id=part.call_id, name=part.name, arguments=part.arguments)
-    return payload
 
 
 class AttemptObserver:
@@ -413,15 +390,11 @@ class AttemptObserver:
         self.tools: dict[str, trace.Span] = {}
         self.message_usage: dict[str, dict[str, int | float]] = {}
         self.usage_metadata: dict[str, dict[str, Any]] = {}
-        self.invocation_usage: dict[str, int | float] = {}
         self.final_usage: dict[str, int | float] = {}
         self.models: list[str] = []
         self.providers: list[str] = []
+        self.turn_durations_ms: list[float] = []
         self.reason: str | None = None
-        # Pending spans await this attempt's own generation ledger's final billing owner.
-        self.generations: dict[str, dict[str, Any]] = {}
-        self._ledger = _GenerationLedger(bind_steps=False)
-        self._saw_authoritative_total = False
 
     @property
     def capture(self) -> bool:
@@ -447,6 +420,8 @@ class AttemptObserver:
                 ),
             }
         )
+        if isinstance(event, TurnEndEvent) and event.duration_ms is not None:
+            self.turn_durations_ms.append(event.duration_ms)
         if isinstance(event, ResultEvent):
             self.scope.attrs(
                 {
@@ -459,31 +434,19 @@ class AttemptObserver:
         if self.scope.session is None:
             return
         try:
-            self._account(event)
             self._identity(event)
             self._observe(event, self.scope.session.policy)
         except Exception:
             _logger.warning("Trace event could not be recorded; execution continues")
 
-    def _account(self, event: AgentEvent) -> None:
-        """Keep this attempt's generation accounting, as the evidence invocation does for its own."""
-        if isinstance(event, GenerationStartEvent):
-            self._ledger.open(event)
-        elif isinstance(event, GenerationEndEvent):
-            self._ledger.seal(event)
-        elif isinstance(event, MetricsEvent) and event.generation_id:
-            self._ledger.record_usage(event)
-        elif isinstance(event, CostEvent) and event.measurement_source in ("terminal", "session"):
-            self._ledger.record_authoritative_total(event)
-
-    def record_backend_lifecycle(self, snapshot: BackendLifecycleSnapshot) -> None:
-        """Attach finalized host observations to this attempt without generation billing."""
-        if type(snapshot) is not BackendLifecycleSnapshot:
+    def record_backend_lifecycle(self, snapshot: AttemptLifecycle) -> None:
+        """Attach finalized host observations to this attempt."""
+        if type(snapshot) is not AttemptLifecycle:
             return
         self.scope.attrs({
             f"daydream.backend_lifecycle.{key}": value
             for key, value in snapshot.to_dict().items()
-            if key in _BACKEND_LIFECYCLE_FIELDS
+            if key in _BACKEND_LIFECYCLE_FIELDS and value is not None
         })
 
     def record_host_dispatch(self, dispatch: dict[str, int | str]) -> None:
@@ -509,8 +472,8 @@ class AttemptObserver:
     def _observe_request(self, event: RequestEvent, policy: PrivacyPolicy) -> None:
         self.scope.attrs({
             f"daydream.request.config.{key}": value
-            for key, value in request_config_controls(event.config).items()
-            if value is not None
+            for key, value in asdict(event.controls).items()
+            if value is not None and key != "backend"
         })
         self.scope.attrs(
             {
@@ -552,65 +515,35 @@ class AttemptObserver:
             self.reasoning.append(policy.text(event.text))
 
     @_observe.register
-    def _observe_metrics(self, event: MetricsEvent, policy: PrivacyPolicy) -> None:
+    def _observe_metrics(self, event: UsageEvent, policy: PrivacyPolicy) -> None:
         values = self._usage(event)
-        if event.generation_id:
-            # Late per-generation usage lands on the matching pending
-            # generation (custom evidence until the billing owner closes).
-            draft = self.generations.get(event.generation_id)
-            if draft is not None:
-                draft_usage = draft.setdefault("usage", {})
-                for name, value in values.items():
-                    if name not in draft_usage:
-                        draft_usage[name] = value
-        if event.usage_scope == "invocation":
-            self.invocation_usage.update(values)
-            self.scope.attrs({"daydream.started_at": event.started_at})
-        else:
-            key = event.message_id or f"anonymous:{len(self.message_usage)}"
-            self.message_usage[key] = values
-            self.usage_metadata[key] = {
-                "message_id": event.message_id,
-                "model": event.model_name,
-                "provider": event.provider_name,
-                "started_at": event.started_at,
-                "timestamp": event.timestamp,
-                "duration_ms": event.duration_ms,
-                "usage": values,
-            }
-
-    @_observe.register
-    def _observe_cost(self, event: CostEvent, policy: PrivacyPolicy) -> None:
-        self.final_usage.update(self._usage(event))
-        if event.measurement_source in ("terminal", "session"):
-            # Terminal/session totals close billing; absent generations bill the attempt.
-            self._saw_authoritative_total = True
-        if event.model_usage is not None:
-            self.scope.attrs(
-                {"daydream.model_usage": {key: asdict(value) for key, value in event.model_usage.items()}}
-            )
+        if event.scope == "total":
+            self.final_usage.update(values)
+            if event.models is not None:
+                self.scope.attrs({"daydream.model_usage": {key: asdict(value) for key, value in event.models.items()}})
+            return
+        key = event.message_id or f"anonymous:{len(self.message_usage)}"
+        self.message_usage[key] = values
+        self.usage_metadata[key] = {
+            "message_id": event.message_id,
+            "model": event.model_name,
+            "provider": event.provider_name,
+            "timestamp": event.timestamp,
+            "usage": values,
+        }
 
     @_observe.register
     def _observe_result(self, event: ResultEvent, policy: PrivacyPolicy) -> None:
         if self.capture:
             self.structured = policy.value(event.structured_output) if event.structured_output is not None else None
 
-    @_observe.register
-    def _observe_generation_start(self, event: GenerationStartEvent, policy: PrivacyPolicy) -> None:
-        # Native start arrives at sealing; retain host receipt as an explicit fallback.
-        self.generations.setdefault(
-            event.generation_id,
-            {"observed_at_unix_ns": event.observed_at_unix_ns, "span": None, "sealed_end_unix_ns": None},
-        )
-
     @staticmethod
-    def _usage(event: MetricsEvent | CostEvent) -> dict[str, int | float]:
-        values: dict[str, int | float] = {}
-        for name in _USAGE_ATTRIBUTES:
-            source = {"input_tokens": "prompt_tokens", "output_tokens": "completion_tokens"}.get(name, name)
-            value = getattr(event, source if isinstance(event, MetricsEvent) else name, None)
-            if value is not None:
-                values[name] = value
+    def _usage(event: UsageEvent) -> dict[str, int | float]:
+        values: dict[str, int | float] = {
+            name: value for name, value in asdict(event.usage).items() if value is not None
+        }
+        if event.cost_usd is not None:
+            values["cost_usd"] = event.cost_usd
         return values
 
     @_observe.register
@@ -666,7 +599,6 @@ class AttemptObserver:
                 "daydream.tool.error": event.is_error,
                 "daydream.tool.status": event.status,
                 "daydream.tool.exit_code": event.exit_code,
-                "daydream.tool.duration_ms": event.duration_ms,
                 "daydream.tool.cancelled": event.cancelled,
                 "daydream.tool.truncated": event.truncated,
                 "daydream.tool.completed_at": event.timestamp,
@@ -695,111 +627,19 @@ class AttemptObserver:
                 }
             )
 
-    @_observe.register
-    def _seal_generation(self, event: GenerationEndEvent, policy: PrivacyPolicy) -> None:
-        """Create a pending span at native start, falling back to host receipt time.
-
-        End it only after the trajectory ledger freezes the billing owner. Standard
-        response/usage aliases appear only on the billed generation child.
-        """
-        session = self.scope.session
-        draft = self.generations.get(event.generation_id)
-        if session is None or draft is None or draft["span"] is not None:
-            return
-        model = event.model_name or self.scope.attributes.get("daydream.configured.model")
-        native_start_ms = event.native_started_at_unix_ms
-        native_start_ns = unix_ms_to_ns(native_start_ms) if native_start_ms is not None else None
-        span = session.tracer.start_span(
-            session.policy.text(f"chat {model}" if model else "chat"),
-            kind=SpanKind.CLIENT,
-            context=trace.set_span_in_context(self.scope.span) if self.scope.span else None,
-            start_time=native_start_ns if native_start_ns is not None else draft["observed_at_unix_ns"],
-        )
-        draft["span"] = span
-        draft["generation_id"] = event.generation_id
-        draft["sealed_end_unix_ns"] = event.ended_at_unix_ns
-        draft["response_id"] = event.response_id
-        draft["model_name"] = event.model_name
-        draft["provider_name"] = event.provider_name
-        draft["finish_reason"] = event.finish_reason
-        # Every generation inherits session identity for vendor tree routing.
-        for key, value in _scope_attributes.get().items():
-            if key in _INHERITED_ATTRIBUTES and value is not None:
-                span.set_attribute(key, session.policy.value(value))
-        span.set_attribute("traceloop.entity.name", session.policy.text(f"chat {model}" if model else "chat"))
-        for key, value in {
-            "daydream.span.kind": "generation",
-            "gen_ai.operation.name": "chat",
-            "traceloop.span.kind": "llm",
-            "daydream.generation.id": event.generation_id,
-            "daydream.generation.boundary_complete": event.boundary_complete,
-            "daydream.generation.end_source": event.end_source,
-            "daydream.generation.native_started_at_unix_ms": native_start_ms,
-            "daydream.generation.native_started_at_unix_ns": native_start_ns,
-            "daydream.generation.sealed_end_unix_ns": event.ended_at_unix_ns,
-        }.items():
-            if value is not None:
-                span.set_attribute(key, session.policy.value(value))
-        if native_start_ns is not None and event.ended_at_unix_ns is not None:
-            span.set_attribute("daydream.generation.duration_ns", event.ended_at_unix_ns - native_start_ns)
-        if event.choice_parts and self.capture:
-            # Choice text/arguments require full capture; metadata mode excludes them.
-            parts = [_choice_part_payload(part) for part in event.choice_parts]
-            span.set_attribute("gen_ai.output.messages", session.policy.json({"role": "assistant", "parts": parts}))
-            span.set_attribute("daydream.generation.choice_parts", session.policy.json(parts))
-
-    def _resolve_billing_owner(self) -> str:
-        """Freeze this attempt's generation ownership, or bill the attempt on an authoritative total.
-
-        Absent generation evidence and absent authoritative total leave ownership unresolved.
-        """
-        lifecycle = self._generation_lifecycle()
-        if lifecycle is not None:
-            return str(lifecycle.get("billing_owner", "unresolved"))
-        return "structural_attempt" if self._saw_authoritative_total else "unresolved"
-
-    def _generation_lifecycle(self) -> dict[str, Any] | None:
-        """This attempt's finalized generation lifecycle, when it observed any generation."""
-        if not self._ledger.has_drafts():
-            return None
-        self._ledger.finalize()
-        return self._ledger.to_dict()
-
-    def _end_generations(self, owner: str) -> None:
-        """End pending spans once at sealed historical ends; only billed children get aliases.
-
-        Unbilled children retain their custom generation evidence.
-        """
-        billed_by_id = {
-            draft.get("generation_id"): bool(draft.get("billed"))
-            for draft in (self._generation_lifecycle() or {}).get("drafts", [])
-        }
-        for draft in self.generations.values():
-            span = draft.get("span")
-            if span is None:
-                continue
-            session = self.scope.session
-            billed = owner == "generation_children" and billed_by_id.get(draft.get("generation_id"), False)
-            span.set_attribute("daydream.generation.billed", billed)
-            if billed and session is not None:
-                attrs = {
-                    "gen_ai.response.id": draft.get("response_id"),
-                    "gen_ai.response.model": draft.get("model_name"),
-                    "gen_ai.provider.name": draft.get("provider_name"),
-                    "gen_ai.response.finish_reasons": [draft["finish_reason"]] if draft.get("finish_reason") else None,
-                }
-                for key, value in attrs.items():
-                    if value is not None:
-                        span.set_attribute(key, session.policy.value(value))
-                usage = draft.get("usage") or {}
-                for key, value in _usage_attributes(usage).items():
-                    span.set_attribute(key, value)
-                span.set_status(Status(StatusCode.OK))
-            sealed_end = draft.get("sealed_end_unix_ns")
-            if sealed_end is not None:
-                span.end(end_time=sealed_end)
-            else:
-                span.end()
+    def _record_usage(self) -> None:
+        """Summed turn usage, raised but never lowered by the authoritative total, with turn metadata."""
+        usage: dict[str, int | float] = {}
+        for values in self.message_usage.values():
+            for name, value in values.items():
+                usage[name] = usage.get(name, 0) + value
+        for name, value in self.final_usage.items():
+            usage[name] = max(value, usage.get(name, value))
+        self.scope.attrs(_usage_attributes(usage))
+        self.scope.attrs({
+            "daydream.message_usage": list(self.usage_metadata.values()) or None,
+            "daydream.turn_duration_ms": list(self.turn_durations_ms) or None,
+        })
 
     def _close_tool(self, tool_id: str, *, reason: str, message: str | None = None) -> None:
         span = self.tools.pop(tool_id)
@@ -822,25 +662,12 @@ class AttemptObserver:
                     reason=self.reason
                     or ("cancelled" if exc is not None and not isinstance(exc, Exception) else "interrupted"),
                 )
-            # Invocation finalization freezes one billing owner before generation spans end.
-            owner = self._resolve_billing_owner()
-            self.scope.attrs({"daydream.billing.owner": owner})
-            self._end_generations(owner)
-            usage: dict[str, int | float] = {}
-            for values in self.message_usage.values():
-                for name, value in values.items():
-                    usage[name] = usage.get(name, 0) + value
-            usage.update(self.invocation_usage)
-            for name, value in self.final_usage.items():
-                usage[name] = max(value, usage.get(name, value))
-            self.scope.attrs(_usage_attributes(usage))
-            if self.usage_metadata:
-                self.scope.attrs({"daydream.message_usage": list(self.usage_metadata.values())})
+            self._record_usage()
             admitted_models, model_diagnostic = _admit_observed_identity_list(
-                self.models, max_chars=_MAX_MODEL_NAME_CHARS, context="models"
+                self.models, max_chars=_MAX_MODEL_NAME_CHARS
             )
             admitted_providers, provider_diagnostic = _admit_observed_identity_list(
-                self.providers, max_chars=_MAX_PROVIDER_NAME_CHARS, context="providers"
+                self.providers, max_chars=_MAX_PROVIDER_NAME_CHARS
             )
             for diagnostic in (model_diagnostic, provider_diagnostic):
                 if diagnostic is not None and self.scope.span is not None:

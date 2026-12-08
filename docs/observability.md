@@ -24,8 +24,7 @@ Read [config](../daydream/observability/config.py) and
 ## Ownership and evidence
 
 Use a per-run provider and task-local context, never the global provider or
-`Traceloop.init()`. Flow steps contain logical invocations, attempts, generations,
-and tools. Parallel invocations are siblings. Join observers and cleanup before
+`Traceloop.init()`. Flow steps contain logical invocations, attempts and tools. Parallel invocations are siblings. Join observers and cleanup before
 freezing evidence. Export errors emit sanitized diagnostics without changing review
 outcomes. Flush success and HTTP acknowledgement do not establish vendor ingestion;
 verify native trees using [readback tooling](../scripts/verify_observability_readback.py).
@@ -48,17 +47,11 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
   immutable input is present, the root carries the full `extra.immutable_input` envelope
   once and forks record a compact digest reference `{"ref": "root", "envelope_sha256", "schema_version"}`),
   `daydream.transcript.step` (one finished, redacted transcript step: messages,
-  reasoning, tool calls with their results, usage, diagnostics, `extra.turn_boundary`,
-  and lightweight non-null per-generation metadata under `extra.generation` —
-  `generation_id`, `duration_ns`, `finish_reason`, `response_id`, `provider_name`,
-  `native_started_at_unix_ns`, `ended_at_unix_ns`;
+  reasoning, tool calls with their results, usage, diagnostics and `extra.turn_boundary`;
   diagnostic-only agent steps with no model text, reasoning, tool calls, or usage emit
   `llm_call_count: 0`),
   `daydream.agent.model`, `daydream.phase_event`, `daydream.subtrajectory`
-  (invocation and fork summaries, including generation billing and backend lifecycle;
-  sealed `generation_lifecycle.drafts` omit duplicated `choice_parts`, and parent fork
-  wrappers carry compact child invocation metadata without re-embedding child
-  `generation_lifecycle` blobs that already live on each fork's sibling document),
+  (invocation and fork summaries, including request controls and backend lifecycle),
   `daydream.profile`, `daydream.evidence.snapshot` (a signal flush's in-flight work) and
   `daydream.evidence.seal`. GenAI attributes (`gen_ai.response.model`,
   `gen_ai.usage.*`) name usage where a convention covers it; the record body keeps
@@ -97,21 +90,26 @@ write failure logs one warning naming only the exception type and stops local re
 leaving the file without its root span while the review and remote export continue. The
 file is never frozen, published, bundled or captured.
 
-Only the resolved billing owner emits usage/cost; parent aggregation must not
-charge it again. Cache tokens are within input; reasoning tokens within output.
-Missing values stay absent; observed zero stays zero. Usage repeated under one message
-id counts once, and an invocation total can raise but never lower summed turn usage, so
-evidence steps and attempt spans report the same totals (except two Codex turns in one
-invocation, [#1796](https://github.com/existential-birds/daydream/issues/1796)). Pi
-generation intervals need native boundaries; unfinished generations create no invented
-completion or billing.
+Backends report usage as one `UsageEvent` type: `scope: "turn"` for one turn's usage and
+`scope: "total"` for the invocation's authoritative total, with `cost_source` telling
+provider-reported cost from a host price-table estimate. Each attempt charges usage once;
+parent aggregation must not charge it again. Cache tokens are within input; reasoning
+tokens within output. Missing values stay absent; observed zero stays zero. Usage repeated
+under one message id counts once, and a total can raise but never lower summed turn usage
+(a per-dimension residual), so evidence steps and attempt spans report the same totals
+(except two Codex turns in one invocation,
+[#1796](https://github.com/existential-birds/daydream/issues/1796)). Daydream records no
+provider request spans: a `TurnEndEvent`'s host-observed `duration_ms` is kept on its step
+as `extra.generation_duration_ms` and on the attempt span as `daydream.turn_duration_ms`.
+Each `RequestEvent` records its `RequestControls` (read-only, session persistence, resume,
+tool count, native schema, host tools, isolation) as `daydream.request.config.*`; absent
+controls stay absent.
 Use interval unions for overlapping wall time. Host-rendered request sizes measure exact attempt inputs, not provider tokenization or
 provider-hidden context. Each attempt span records them as attributes before backend
 startup, so a startup failure keeps them; when a backend reports its effective wire
-system prompt (such as Pi's assembled system prompt via `pi_diagnostics.ts` or its
-initial native `system` message), `daydream.request.context` supersedes the pre-spawn
-configured prompt and `host_dispatch.system_utf8_bytes` reconciles to the wire prompt
-byte length (preserving operator-instruction redaction in recorded prompt text). Each
+system prompt (such as Pi's assembled system prompt via `pi_extension.ts`), its
+`RequestEvent` records that prompt as `daydream.request.context` and
+`host_dispatch.system_utf8_bytes` reconciles to the wire prompt byte length (preserving operator-instruction redaction in recorded prompt text). Each
 attempt span records each backend diagnostic as an event in observed order: the code
 always, the message and metadata only with full content. The run span carries the run's GitHub
 repository and, when known, its pull request number as `daydream.pr_repo` and
@@ -135,16 +133,14 @@ distinct. Never infer provider root causes or missing tools from absent telemetr
 ## Pi host-tool lifecycle evidence
 
 Pi records HTTP response status and allowlisted request/retry headers through
-the native response hook, with host receipt time and correlation to the following
-assistant generation, and reports Pi's assembled wire system prompt via the
+the native response hook, with host receipt time, and reports Pi's assembled wire system prompt via the
 `agent_start` hook (`daydream_system_prompt`). Pi tool observations unwrap
 `AgentToolResult.content` to the exact model-visible text blocks (newline-joined, or
 serialized `content` for non-text blocks) while retaining compact redacted non-redundant
 `details` metadata under `observation.results[].extra.details` (omitting empty
 `details`, `structuredContent`, accepted `structured_output` payloads, and duplicated
 `truncation.content` bodies).
-Responses without an observed generation retain a null generation ID. Missing
-responses remain unknown: the hook need not run for rejected requests or a
+Missing responses remain unknown: the hook need not run for rejected requests or a
 connection failure before headers arrive. These observations do not establish a
 provider outage or change retry decisions.
 
@@ -165,15 +161,15 @@ child was still running when host cleanup began.
 An exit or EOF after that boundary cannot establish an independent native crash.
 Underlying exception causes discarded inside Pi remain unavailable.
 
-Host requests/rejections retain native IDs, roles and generation history;
-admission creates no synthetic tool events or billing. Lifecycle observations
-separately record authority closure, native settlement and aggregate cleanup of
-callbacks, native process and endpoint, after cleanup on every exit path. Domain
+Host requests/rejections retain native IDs and roles; admission creates no synthetic
+tool events or billing. Domain acceptance, native settlement and cleanup completion are
+host-tool binding state, recorded on committed-review execution entries (`accepted`,
+`settled`, `cleanup_complete`), not attempt lifecycle evidence; authority closure is the
+binding's own transition and is not one of these fields. Domain
 acceptance retains canonical findings independently of later native failure;
 rejected selector payloads remain raw evidence without entering semantic handoffs.
 A terminal host-admission diagnostic retains the typed failure code, mutation
-certainty, safe condition/input context and available native call/generation
-correlation. The binding's failure and underlying cause remain host evidence;
+certainty, safe condition/input context and available native call correlation. The binding's failure and underlying cause remain host evidence;
 native details alone cannot establish acceptance, safe rejection or retryability.
 Observed usage remains billable even when the host failure stops the invocation.
 A successful callback cannot establish native settlement; suppressing a late
@@ -182,10 +178,8 @@ result cannot prove cleanup. See
 
 ## Claude host-tool lifecycle evidence
 
-Claude host-tool attempts record the same lifecycle facts with `backend: claude`:
-authority closure, native settlement, cleanup (the in-process MCP session ended after
-the client disconnected) and host call/rejection counts, on every exit path. Host
-calls keep their native `mcp__daydream__<tool>` names in the trajectory, and the
+Claude host-tool attempts record the common attempt lifecycle with `backend: claude`;
+binding outcomes appear on the committed-review execution entries. Host calls keep their native `mcp__daydream__<tool>` names in the trajectory, and the
 assignment instructions are recorded as supplied system instructions. A
 `claude_native_capacity` diagnostic records the context window and output limit from
 terminal model usage with `preflight: unavailable`; absent values stay absent. See
@@ -193,9 +187,8 @@ terminal model usage with `preflight: unavailable`; absent values stay absent. S
 
 ## Codex host-tool lifecycle evidence
 
-Codex host-tool attempts add the same host facts to the Codex lifecycle record:
-authority closure, native settlement, cleanup (the loopback server stopped after the
-process was reaped) and host call/rejection counts, on every exit path. Host calls keep
+Codex host-tool attempts record the common attempt lifecycle; binding outcomes appear on
+the committed-review execution entries. Host calls keep
 their bare tool names in the trajectory, as Codex reports them; a rejected call is a
 failed tool result, and the request event carries the assignment instructions as its
 system prompt. Every Codex MCP tool result, from the loopback server or any other, is
@@ -254,10 +247,15 @@ lines, without backtrace frames, is kept only for the exception raised on a non-
 The host tears the process down before it formats that exception, so the excerpt includes
 stderr that a descendant kept open.
 
-Lifecycle milestones are host-observed monotonic elapsed times. Pull-driven read
-absence does not prove empty OS buffers. Child exit is independent of pipe EOF;
-an event-loop sampler cannot diagnose a blocked loop until it resumes. Retain the
-first expiry stage and secondary cleanup expiry. Supported native shutdown can
+Every attempt's lifecycle (`AttemptLifecycle` in
+[the lifecycle module](../daydream/backends/lifecycle.py)) is a closed, content-free
+record: attempt number, backend, elapsed seconds, stdout line count, last progress time,
+active tools, terminal time, stdout EOF, child return code and the first expired stage
+(`preterminal_stream`, `terminal_drain`, `process_reap` or `cleanup`). Times are
+host-observed monotonic seconds since dispatch; absent observations stay null. It is
+exported as `daydream.backend_lifecycle.*` attributes and in the invocation summary.
+Pull-driven read absence does not prove empty OS buffers, and child exit is independent
+of pipe EOF. Supported native shutdown can
 contain sequential fallback waits; the host drain allowance is policy, not proof
 that all native awaits terminate. The historical stall's upstream cause remains
 unresolved; public milestones support diagnosis without inventing private events.

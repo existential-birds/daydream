@@ -16,9 +16,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from daydream.backends._subprocess import terminate_process
 from daydream.config import DEFAULT_REPAIR_EXECUTION_WALL_S
 from daydream.json_utils import atomic_write_json, dataclass_payload
+from daydream.process_teardown import terminate_process
 from daydream.redaction import redact_structured_text
 from daydream.repo_config import TestConfig
 from daydream.repository_paths import (

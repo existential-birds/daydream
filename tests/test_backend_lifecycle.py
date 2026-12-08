@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from daydream.backends import BackendExecutionInput, effective_fanout_concurrency
+from daydream.backends import BackendCapabilities, BackendExecutionInput, effective_fanout_concurrency
 from tests.harness.protocol_cli import install_protocol_cli
 
 
@@ -24,7 +24,8 @@ def test_endpoint_fanout_admission_and_workflow_ceiling(
     environment = {"DAYDREAM_FANOUT_CONCURRENCY": raw}
     hint = BackendExecutionInput.from_environment(environment, backend="pi").fanout_concurrency
     assert hint == expected
-    assert effective_fanout_concurrency(2, SimpleNamespace(fanout_concurrency=hint)) == 2
+    backend = SimpleNamespace(capabilities=BackendCapabilities(fanout_concurrency=hint))
+    assert effective_fanout_concurrency(2, backend) == 2
     assert ("must be positive; using default 10" in caplog.text) is (raw == "0")
 
 
@@ -50,14 +51,15 @@ import sys
 from pathlib import Path
 
 assert not any(name == "daydream" or name.startswith("daydream.") for name in sys.modules)
-# Ordinary Pi runs need no host admission endpoint; only the selected adapter may load an SDK.
-sys.modules["daydream.host_tools_server"] = None
+# Only the selected adapter may load an SDK.
 sys.modules["claude_agent_sdk"] = None
-# Codex serves host tools over MCP only for an invocation that carries them.
+# The host endpoint serves MCP only for an invocation that carries host tools.
 sys.modules["mcp"] = sys.modules["uvicorn"] = None
 # ATIF export is benchmark-only: recording and every evidence consumer must run without it.
 sys.modules["tools.harbor_export"] = sys.modules["harbor"] = None
-ADAPTERS = {f"daydream.backends.{name}" for name in ("antigravity", "claude", "codex", "pi")}
+MODULES = {"antigravity": "daydream_backend_antigravity", **{name: f"daydream.backends.{name}"
+                                                             for name in ("claude", "codex", "pi")}}
+ADAPTERS = set(MODULES.values())
 
 def loaded():
     return ADAPTERS & set(sys.modules)
@@ -75,7 +77,7 @@ assert "daydream.system1" not in sys.modules
 assert "daydream.review_system1" not in sys.modules
 assert "daydream.eval.system1_calibration" not in sys.modules
 
-from daydream.backends import ResultEvent, TextEvent
+from daydream.backends import AgentRequest, ResultEvent, TextEvent
 from daydream.backends import load_adapters
 from daydream.repo_config import RepoConfig
 from daydream.run_session import resolve_backend
@@ -91,12 +93,12 @@ for name in ("codex", "antigravity", "pi"):
         {"backend": "codex", "phases": {"review": {"backend": name, "model": "fixture-model"}}})
     policy = ModelPolicy(ModelChoice(), repo)
     load_adapters(policy.selectable_backends())
-    assert loaded() - before == {f"daydream.backends.{name}"}, (name, loaded() - before)
+    assert loaded() - before == {MODULES[name]}, (name, loaded() - before)
     backends[name] = resolve_backend(policy, "review", cwd=target)
     # Each adapter declares its sanctioned-input transport; consumers read it without importing adapters.
     assert backends[name].input_transport == {"codex": "inline_when_read_only", "pi": "diff_reference"}.get(
         name, "exact_paths")
-    assert loaded() - before == {f"daydream.backends.{name}"}, (name, loaded() - before)
+    assert loaded() - before == {MODULES[name]}, (name, loaded() - before)
 # runner.run fails at start, before any work, when any phase selects Claude without its SDK.
 try:
     asyncio.run(run(RunSpec(target=target, models=ModelChoice(backend="claude"), interaction=Unattended())))
@@ -108,12 +110,13 @@ assert not any(target.iterdir())
 assert sys.modules["claude_agent_sdk"] is None and "daydream.backends.claude" not in sys.modules
 
 async def run_pi():
-    events = [event async for event in backends["pi"].execute(target, "Ordinary Pi call", persist_session=False)]
+    events = [event async for event in backends["pi"].execute(
+        target, AgentRequest("Ordinary Pi call", persist_session=False))]
     assert any(isinstance(event, ResultEvent) for event in events)
     assert [event.text for event in events if isinstance(event, TextEvent)] == ["CURRENT_REASONING_CANARY"]
 
 asyncio.run(run_pi())
-assert sys.modules["daydream.host_tools_server"] is None
+assert sys.modules["uvicorn"] is None
 
 import daydream.committed_review, daydream.dataset_capture, daydream.run_bundle  # noqa: E401
 import daydream.eval.quality, daydream.pr_run_info, daydream.commands.admin  # noqa: E401

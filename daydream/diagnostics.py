@@ -28,6 +28,17 @@ _DIRECT_CAUSE_LINK = "\nThe above exception was directly caused by the following
 _CONTEXT_LINK = "\nThe above exception occurred while handling the following exception:\n\n"
 
 
+_CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def has_unicode_controls(value: str) -> bool:
+    """Reject C0/C1 controls, line/paragraph separators and every Unicode format (Cf) character.
+
+    Cf covers bidi controls and zero-width, soft-hyphen and BOM marks; all are refused deliberately.
+    """
+    return any(unicodedata.category(ch) in _CONTROL_CATEGORIES for ch in value)
+
+
 def exception_text(exc: BaseException) -> str | None:
     """Read untrusted exception text; None means its formatter failed.
 

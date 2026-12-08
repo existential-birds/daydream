@@ -53,7 +53,7 @@ async def _run_verifier(
     schema: dict[str, Any],
 ) -> Any:
     """Run one read-only VERIFY turn and return its JSON-decoded result."""
-    result, _, _ = await agent.run_agent(
+    outcome = await agent.run_agent(
         backend,
         work.repo,
         prompt,
@@ -62,6 +62,7 @@ async def _run_verifier(
         phase=DaydreamPhase.VERIFY,
         read_only=True,
     )
+    result = outcome.output
     return _json_or_none(result)
 
 

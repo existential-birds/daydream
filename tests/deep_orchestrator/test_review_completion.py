@@ -108,11 +108,11 @@ async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
     captured_roots: list[Path] = []
 
     class CommittedReader(EmptyReviewBackend):
-        async def execute(self, cwd: Path, prompt: str, *args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
+        async def _turn(self, cwd: Path, prompt: str, *args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
             assert cwd != review.repo and (cwd / 'api.py').read_text() == committed
             assert not (cwd / 'untracked.py').exists()
             captured_roots.append(cwd)
-            async for event in super().execute(cwd, prompt, *args, **kwargs):
+            async for event in super()._turn(cwd, prompt, *args, **kwargs):
                 yield event
 
     review.backend = CommittedReader(review.repo)

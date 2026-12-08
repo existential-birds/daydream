@@ -291,7 +291,7 @@ async def _step_recon(run: ImproveRun) -> Stop | None:
 
     backend = run.session.backend_for("recon")
     async with trajectory.phase_scope(trajectory.DaydreamPhase.RECON, stage="combined"):
-        recon, _, _ = await run_agent(
+        recon = (await run_agent(
             backend,
             target,
             _build_discovery_prompt(target, services, groups, repository_files),
@@ -301,7 +301,7 @@ async def _step_recon(run: ImproveRun) -> Stop | None:
             persist_session=False,
             validate_structured_output=False,
             budget=BudgetLedger("recon", wall_s=DEFAULT_WALL_BUDGET_S, limit=_RECON_TOOL_CALL_LIMIT),
-        )
+        )).output
 
     total_candidates = 0
     valid_commands: list[dict[str, Any]] = []

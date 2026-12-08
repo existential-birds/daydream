@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import anyio
 
 from daydream import clock
-from daydream.agent import console, run_agent
+from daydream.agent import console, run_agent, stop_of
 from daydream.artifacts.session import artifact_dir_for
 from daydream.backends import effective_fanout_concurrency
 from daydream.config import DEFAULT_WALL_BUDGET_S, DIAGRAM_KINDS
@@ -198,10 +198,8 @@ async def _diagram_turn(
     """
     try:
         async with maybe_fork(recorder, descriptor, dispatch=dispatch):
-            output, token, budget_reason = await run_agent(
-                backend,
-                ctx.session.work.repo,
-                prompt,
+            outcome = await run_agent(
+                backend, ctx.session.work.repo, prompt,
                 phase=DaydreamPhase.DIAGRAM,
                 output_schema=schema,
                 continuation=continuation,
@@ -209,6 +207,7 @@ async def _diagram_turn(
                 budget=BudgetLedger("diagram", wall_s=DEFAULT_WALL_BUDGET_S, deadline=deadline),
                 sanctioned_inputs=sanctioned_inputs,
             )
+            output, token, budget_reason = outcome.output, outcome.continuation, stop_of(outcome)
     except SanctionedInputUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 -- the kind still fails, keep both facts

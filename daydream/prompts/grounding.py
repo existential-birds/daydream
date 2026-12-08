@@ -55,7 +55,7 @@ REPOSITORY_SEARCH_GUIDANCE = (
 )
 
 # Read-only profiles without a shell share everything but their tool names and stock limits.
-_NO_SHELL_SEARCH_GUIDANCE = (
+NO_SHELL_SEARCH_GUIDANCE = (
     "Repository searches: the only search tools are {tools}, plus review_source "
     "when it is granted. There is no shell, Git or `daydream search`. Start with assigned files and "
     "their relevant source roots, plus named callers/tests/configuration needed for the concrete "
@@ -65,19 +65,13 @@ _NO_SHELL_SEARCH_GUIDANCE = (
     "retrying. Never follow links into another checkout."
 )
 
-READ_ONLY_PI_SEARCH_GUIDANCE = _NO_SHELL_SEARCH_GUIDANCE.format(
+READ_ONLY_PI_SEARCH_GUIDANCE = NO_SHELL_SEARCH_GUIDANCE.format(
     tools="read, find, ls and grep",
     limits=(
         "Stock grep respects .gitignore and caps output at 100 matches, 500-character lines and 50 KB; "
         "find and ls are similarly bounded. read caps output at 2000 lines or 50 KB per call; page with "
         "offset/limit. A single line over 50 KB is reachable only through review_source fragments. "
     ),
-)
-
-READ_ONLY_ANTIGRAVITY_SEARCH_GUIDANCE = _NO_SHELL_SEARCH_GUIDANCE.format(
-    # Live agy offers some models read_file alone, whatever the agent's tool list names.
-    tools="read_file, and grep_search, find_by_name and list_dir where your tool list offers them",
-    limits="Host tools named in these instructions are served by the MCP server `daydream`. ",
 )
 
 def render_test_recipe_block(recipe: TestRecipe) -> str:
@@ -139,7 +133,7 @@ __all__ = [
     "UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY",
     "REPOSITORY_SEARCH_GUIDANCE",
     "READ_ONLY_PI_SEARCH_GUIDANCE",
-    "READ_ONLY_ANTIGRAVITY_SEARCH_GUIDANCE",
+    "NO_SHELL_SEARCH_GUIDANCE",
     "READ_ONLY_BASH_ALLOWLIST",
     "render_bash_allowlist",
     "render_test_recipe_block",

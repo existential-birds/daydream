@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,17 +17,19 @@ import httpx
 import pytest
 
 from daydream import clock
-from daydream.agent import StructuredOutputFailure, run_agent
+from daydream.agent import Completed, InvalidStructuredOutput, Stopped, run_agent, stop_of
 from daydream.backends import (
     AgentEvent,
-    PiRequestConfig,
+    AgentRequest,
+    BackendExecutionInput,
+    RequestControls,
     RequestEvent,
     ResultEvent,
-    RetryPolicy,
     TextEvent,
     ToolStartEvent,
 )
 from daydream.backends.codex import CodexBackend
+from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.backends.pi import PiBackend
 from daydream.config import BUDGET_CLEANUP_GRACE_S, RETRY_CIRCUIT_FAILURE_THRESHOLD
 from daydream.hooks import RuleBasedToolSupervisor
@@ -33,12 +37,14 @@ from daydream.host_tools import (
     NATIVE_SUBMIT,
     HostToolBinding,
     HostToolCallBudgetExceeded,
+    HostToolEndpoint,
     HostToolFatal,
     HostToolRejected,
     UnsubmittedTurn,
 )
 from daydream.outage_circuit import Closed, HalfOpen, Open
 from daydream.prompt_budget import prepare_sanctioned_inputs
+from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase, RunWriteSnapshot
@@ -108,8 +114,9 @@ async def test_run_agent_tool_call_ceiling(tmp_path: Path, monkeypatch: pytest.M
     ledger = BudgetLedger("fix", limit=5)
     with anyio.fail_after(5):
         async with recorder:
-            output, continuation, reason = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX,
+            outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX,
                                                            budget=ledger)
+            output, continuation, reason = outcome.output, outcome.continuation, stop_of(outcome)
     stop = StopRecord(TOOL, "fix", bound="fix", limit=5, spent=5, attempts=1)
     assert (output, continuation, reason) == ("partial output", None, stop) and ledger.stopped == stop
     assert closed and backend.cancel_calls == 0
@@ -120,7 +127,7 @@ async def test_run_agent_tool_call_ceiling(tmp_path: Path, monkeypatch: pytest.M
 
     # A native result that arrived in a turn the budget then cut is discarded with the turn.
     async def late_result(*args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
-        yield RequestEvent(prompt="go", config=PiRequestConfig(read_only=True, schema_emulated=False),
+        yield RequestEvent(prompt="go", controls=RequestControls("pi", read_only=True, native_schema=True),
                            output_schema={"type": "object"})
         yield ResultEvent(structured_output={"submitted": "before the cut"}, continuation=None)
         for index in range(8):
@@ -129,7 +136,7 @@ async def test_run_agent_tool_call_ceiling(tmp_path: Path, monkeypatch: pytest.M
     cut = await run_agent(ScriptedBackend(responder=late_result, model="mock-model"), tmp_path, "go",
                           phase=DaydreamPhase.FIX, output_schema={"type": "object"},
                           budget=BudgetLedger("fix", limit=5))
-    assert cut == ("", None, StopRecord(TOOL, "fix", bound="fix", limit=5, spent=5, attempts=1))
+    assert cut == Stopped(StopRecord(TOOL, "fix", bound="fix", limit=5, spent=5, attempts=1))
     # The received over-limit start is retained as evidence even though it is not displayed or executed further.
     assert [call["tool_call_id"] for call in step["tool_calls"]] == [f"tool-{index}" for index in range(6)]
     assert trajectory["extra"]["partial"] is True
@@ -145,7 +152,7 @@ async def test_run_agent_tool_call_ceiling(tmp_path: Path, monkeypatch: pytest.M
         script=[[ToolStartEvent(id=f"over-{index}", name="Bash", input={}) for index in range(2)],
                 [TextEvent(text="recovered")]])
     assert await run_agent(retried, tmp_path, "go", phase=DaydreamPhase.FIX,
-                           budget=BudgetLedger("fix", limit=1)) == ("recovered", None, None)
+                           budget=BudgetLedger("fix", limit=1)) == Completed("recovered")
 
 async def test_run_agent_abort_records_reason_and_turn_end(tmp_path: Path) -> None:
     snapshots: list[RunWriteSnapshot] = []
@@ -159,10 +166,11 @@ async def test_run_agent_abort_records_reason_and_turn_end(tmp_path: Path) -> No
 
     backend = ScriptedBackend(responder=stream, model="mock-model")
     async with recorder:
-        _, _, reason = await run_agent(
+        outcome = await run_agent(
             backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=BudgetLedger("fix", limit=0),
             progress_callback=lambda _: None,
         )
+        reason = stop_of(outcome)
     assert reason is not None and reason.code is TOOL
     partial = next(snapshot for snapshot in snapshots if snapshot.status == "partial")
     cleanup_document = partial.documents[0].validated_payload(recorder.session_id)
@@ -200,11 +208,13 @@ async def test_expiry_cleanup_is_shielded_and_bounded_by_the_grace(
 
     backend = ScriptedBackend(model="mock-model")
     monkeypatch.setattr(backend, "execute", stream)
-    monkeypatch.setattr("daydream.agent.anyio",
-                        SimpleNamespace(move_on_after=controlled.move_on_after, sleep=anyio.sleep))
+    for module in ("daydream.agent_attempt", "daydream.agent_stream"):
+        monkeypatch.setattr(f"{module}.anyio",
+                            SimpleNamespace(move_on_after=controlled.move_on_after, sleep=anyio.sleep))
     ledger = BudgetLedger("fix", wall_s=5.0)
     with anyio.fail_after(5):
-        output, _, reason = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
+        outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
+        output, reason = outcome.output, stop_of(outcome)
     assert reason == ledger.stopped == StopRecord(WALL, "fix", bound="fix", limit=5.0, spent=10.0, attempts=1)
     assert "partial-output-sentinel" in output
     assert len(controlled.scopes) >= 2
@@ -229,11 +239,12 @@ async def test_run_agent_cancellation_closes_only_its_invocation(
             entered.set()
             await anyio.sleep_forever()
 
-        monkeypatch.setattr("daydream.agent.anyio",
-                            SimpleNamespace(move_on_after=anyio.move_on_after, sleep=hold_backoff))
+        for module in ("daydream.agent_attempt", "daydream.agent_stream"):
+            monkeypatch.setattr(f"{module}.anyio",
+                                SimpleNamespace(move_on_after=anyio.move_on_after, sleep=hold_backoff))
 
     async def stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[AgentEvent, None]:
-        async with binding.session() if binding is not None else contextlib.nullcontext():
+        async with binding.attempt(HostToolEndpoint) if binding is not None else contextlib.nullcontext():
             try:
                 if binding is not None:
                     binding.admit("read-1", "read", {"path": "assigned.py"})
@@ -277,7 +288,7 @@ async def test_run_agent_cancellation_closes_only_its_invocation(
     if binding is not None:
         assert binding.closed
         with pytest.raises(HostToolFatal, match="authority is closed"):
-            async with binding.session():
+            async with binding.attempt(HostToolEndpoint):
                 pytest.fail("cancelled authority reopened")
 
 
@@ -296,21 +307,18 @@ async def test_host_admitted_starts_stay_charged_unless_a_retry_refunds_them(
     bindings: list[HostToolBinding] = []
     residual: list[int | None] = []
 
-    async def stream(
-        *_args: Any, host_tools: HostToolBinding, **_kwargs: Any,
-    ) -> AsyncGenerator[AgentEvent, None]:
+    async def stream(_cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent, None]:
+        host_tools = request.host_tools
+        assert host_tools is not None
         host_tools.configure_schema(schema)
-        yield RequestEvent(prompt="review", output_schema=schema)
-        async with host_tools.session() as server:
+        yield RequestEvent(prompt="review", controls=RequestControls("pi"), output_schema=schema)
+        async with host_tools.attempt(lambda binding: McpHostEndpoint(binding, native_owner="Pi")) as server:
             residual.append(host_tools.remaining_tool_calls)
-            async with httpx.AsyncClient(base_url=server.url, headers={
-                "Authorization": server.packet()["authorization"],
-            }, timeout=15) as client:
-                ready = await client.post("/ready", json={"tool_name": NATIVE_SUBMIT, "schema": schema})
+            async with httpx.AsyncClient(base_url=server.url, headers={"Authorization": f"Bearer {server.token}"},
+                                         timeout=15) as client:
+                ready = await client.post("/ready", json={"schemas": server.schemas()})
                 assert ready.json()["ready"]
-                response = await client.post("/admit", json={
-                    "id": "read-1", "name": "read", "arguments": {"path": "assigned.py"},
-                })
+                response = await client.post("/admit", json={"id": "read-1", "name": "read"})
                 assert response.json()["allowed"]
             if host_tools is bindings[0]:
                 raise _RetryableBackendError("native stream ended before the admitted start")
@@ -328,13 +336,14 @@ async def test_host_admitted_starts_stay_charged_unless_a_retry_refunds_them(
                 ledger = scope.carve(f"stage:scope/{index}")
                 bindings.append(HostToolBinding(budget=ledger, accept=lambda payload: payload))
                 with pytest.raises(_RetryableBackendError) if index == 0 else contextlib.nullcontext():
-                    output, _, reason = await run_agent(
+                    outcome = await run_agent(
                         backend, tmp_path, "review", phase=DaydreamPhase.REVIEW, budget=ledger,
                         output_schema=schema, host_tools=bindings[-1], review_system_instructions="Assignment",
                     )
+                    reason = stop_of(outcome)
                     assert (reason.code if reason else None) == (TOOL if index == 2 else None)
                     if index == 1:
-                        assert isinstance(output, StructuredOutputFailure) and output.reason == "missing_output"
+                        assert isinstance(outcome, InvalidStructuredOutput) and outcome.reason == "missing_output"
     assert residual == [2, 2, 1]  # the retry regained the failed attempt's call
     assert [binding.calls for binding in bindings] == [2, 1, 0]
     assert backend.cancel_calls == 0
@@ -361,7 +370,9 @@ async def test_ledger_failures_end_the_attempt_as_budget_stops(
     ledger = BudgetLedger("review", deadline=1_060.0, limit=3)
     attempts: list[int] = []
 
-    async def stream(*_args: Any, host_tools: HostToolBinding, **_kwargs: Any) -> AsyncGenerator[AgentEvent, None]:
+    async def stream(_cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent, None]:
+        host_tools = request.host_tools
+        assert host_tools is not None
         attempts.append(1)
         yield TextEvent(text="partial")
         if failure == "deadline-read":
@@ -375,8 +386,9 @@ async def test_ledger_failures_end_the_attempt_as_budget_stops(
     monkeypatch.setattr(backend, "execute", stream)
     binding = HostToolBinding(budget=ledger, accept=lambda payload: payload)
     with anyio.fail_after(5), (contextlib.nullcontext() if returned else pytest.raises(_RetryableBackendError)):
-        output, _, stopped = await run_agent(backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
+        outcome = await run_agent(backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
                                              host_tools=binding)
+        output, stopped = outcome.output, stop_of(outcome)
         assert (output, stopped) == ("partial", ledger.stopped)
     assert len(attempts) == 1
     assert ledger.stopped is not None and (ledger.stopped.code, ledger.stopped.bound) == (code, "review")
@@ -401,10 +413,12 @@ async def test_protected_submission_denials_do_not_trip_the_stream_ceiling(
 
     attempts: list[int] = []
 
-    async def stream(*_args: Any, host_tools: HostToolBinding, **_kwargs: Any) -> AsyncGenerator[AgentEvent, None]:
+    async def stream(_cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent, None]:
+        host_tools = request.host_tools
+        assert host_tools is not None
         attempts.append(1)
         host_tools.configure_schema({"type": "object"})
-        async with host_tools.session():
+        async with host_tools.attempt(HostToolEndpoint):
             # Pi awaits /admit before writing each start, so admission precedes its event.
             for call_id in ("read-1", "read-2", "read-3", "read-lost") if len(attempts) == 1 else ():
                 try:
@@ -425,10 +439,11 @@ async def test_protected_submission_denials_do_not_trip_the_stream_ceiling(
                               retry_policy=RetryPolicy(attempts=2, base_delay_s=0.0, max_delay_s=0.0))
     monkeypatch.setattr(backend, "execute", stream)
     with anyio.fail_after(10):
-        output, _, reason = await run_agent(
+        outcome = await run_agent(
             backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
             host_tools=binding,
         )
+        output, reason = outcome.output, stop_of(outcome)
     assert (output, reason) == ("done", None) and binding.accepted and len(attempts) == 1 + retry
     # Denied starts are never charged and never shrink the allocation; a retry refunds its failed attempt.
     assert (binding.calls, binding.denied_starts) == (5, 2)
@@ -445,7 +460,7 @@ async def test_deadline_expiry_after_retryable_failure_keeps_the_failure_on_its_
     """A deadline hit during an attempt or its backoff stops without retrying, keeping the failure."""
     if during_backoff:
         patch_retry_sleep(monkeypatch, fake_clock)
-        monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", lambda cap: cap)
+        monkeypatch.setattr("daydream.retry.sample_retry_delay", lambda cap: cap)
     backend = _retryable_failing_backend(advance=fake_clock.advance, advance_s=advance_s, tool_start=during_backoff)
     if during_backoff:
         setattr(backend, "retry_policy", RetryPolicy(attempts=20, base_delay_s=200.0, max_delay_s=200.0))
@@ -453,7 +468,8 @@ async def test_deadline_expiry_after_retryable_failure_keeps_the_failure_on_its_
     ledger = BudgetLedger("fix", deadline=1_000.0 + limit_s, limit=5 if during_backoff else None)
     with anyio.fail_after(5):
         async with recorder:
-            output, _, reason = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
+            outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
+            output, reason = outcome.output, stop_of(outcome)
     assert output == "" and reason == StopRecord(WALL, "fix", bound="fix", limit=limit_s, spent=limit_s,
                                                   attempts=1, error=_RETRYABLE_FACTS)
     assert backend.call_count == 1
@@ -487,7 +503,7 @@ async def test_concurrent_invocations_share_one_run_scoped_circuit(
             all_sleeping.set()
         await all_sleeping.wait()
 
-    monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", lambda cap: cap)
+    monkeypatch.setattr("daydream.retry.sample_retry_delay", lambda cap: cap)
     run_context = RunContext(InteractionPolicy(interactive=False))
     backends = [
         _retryable_failing_backend(advance=fake_clock.advance, advance_s=1.0) for _ in range(3)
@@ -495,7 +511,7 @@ async def test_concurrent_invocations_share_one_run_scoped_circuit(
     # Children inherit the binding, so the siblings and the later turns share one circuit.
     with bind_run_context(run_context):
         with monkeypatch.context() as mp:
-            mp.setattr("daydream.agent.anyio",
+            mp.setattr("daydream.agent_attempt.anyio",
                        SimpleNamespace(move_on_after=anyio.move_on_after, sleep=barrier_sleeper))
             with anyio.fail_after(15):
                 async with anyio.create_task_group() as tg:
@@ -518,7 +534,8 @@ async def test_concurrent_invocations_share_one_run_scoped_circuit(
         flaky = ScriptedBackend(model="mock-model", retry_policy=policy, script=[
             [unsubmitted], *[[_RetryableBackendError("transient")]] * RETRY_CIRCUIT_FAILURE_THRESHOLD,
             [TextEvent(text="recovered")]])
-        output, _, _ = await run_agent(flaky, tmp_path, "go", phase=DaydreamPhase.FIX)
+        outcome = await run_agent(flaky, tmp_path, "go", phase=DaydreamPhase.FIX)
+        output = outcome.output
     assert output == "recovered" and flaky.call_count == RETRY_CIRCUIT_FAILURE_THRESHOLD + 2
 
 
@@ -530,7 +547,7 @@ async def test_a_granted_half_open_probe_is_never_counted_as_its_own_failed_prob
     A zero probe interval isolates this grant invariant from interval waiting.
     """
     patch_retry_sleep(monkeypatch, fake_clock)
-    monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", lambda cap: cap)
+    monkeypatch.setattr("daydream.retry.sample_retry_delay", lambda cap: cap)
     monkeypatch.setattr("daydream.config.RETRY_CIRCUIT_PROBE_INTERVAL_S", 0.0)
     run_context = RunContext(InteractionPolicy(interactive=False))
     # Open the circuit up front, then let the first ladder's retry be the probe.
@@ -571,11 +588,10 @@ async def test_pi_attempt_preamble_tracks_preparation_and_retry_spend(
 ) -> None:
     """The shipped Pi system prompt describes enforcement, including a healthy retry."""
     patch_retry_sleep(monkeypatch, fake_clock)
-    monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", lambda cap: cap)
+    monkeypatch.setattr("daydream.retry.sample_retry_delay", lambda cap: cap)
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "settings"))
-    backend = PiBackend(model="fixture-model")
-    backend.retry_attempts = 1
-    backend.retry_base_delay_s = backend.retry_max_delay_s = 5
+    backend = PiBackend(model="fixture-model", execution_input=replace(
+        BackendExecutionInput.from_environment(os.environ, backend="pi"), retry_policy=RetryPolicy(1, 5, 5)))
     source = tmp_path / "assigned.py"
     source.write_text("answer = 42\n")
     prepared = prepare_sanctioned_inputs(backend, tmp_path, {"assigned": source}, read_only=True)
@@ -604,11 +620,12 @@ async def test_pi_attempt_preamble_tracks_preparation_and_retry_spend(
         fake_clock.advance(100)
         return make_mock_process_from_fixture("simple_text.jsonl")
 
-    monkeypatch.setattr("daydream.backends._transport.asyncio.create_subprocess_exec", spawn)
-    result, _, reason = await run_agent(
+    monkeypatch.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", spawn)
+    outcome = await run_agent(
         backend, tmp_path, "Assigned work", phase=DaydreamPhase.DEEP, read_only=True, sanctioned_inputs=prepared,
         budget=BudgetLedger("stage", deadline=1300, limit=96, start_floor=1) if bounded else None,
     )
+    result, reason = outcome.output, stop_of(outcome)
     assert reason is None and result
     assert len(prompts) == 2
     if bounded:
@@ -644,13 +661,14 @@ async def test_sanctioned_input_preparation_expiry_never_dispatches_pi(
         prompts.append(str(args))
         return make_mock_process_from_fixture("simple_text.jsonl")
 
-    monkeypatch.setattr("daydream.backends._transport.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", spawn)
     recorder = make_recorder(tmp_path)
     ledger = BudgetLedger("deep", wall_s=5)
     async with recorder:
-        assert (await run_agent(backend, tmp_path, "Earlier work", phase=DaydreamPhase.DEEP))[2] is None
-        result, _, reason = await run_agent(backend, tmp_path, "Assigned work", phase=DaydreamPhase.DEEP,
+        assert stop_of(await run_agent(backend, tmp_path, "Earlier work", phase=DaydreamPhase.DEEP)) is None
+        outcome = await run_agent(backend, tmp_path, "Assigned work", phase=DaydreamPhase.DEEP,
             read_only=True, sanctioned_inputs=prepared, budget=ledger)
+        result, reason = outcome.output, stop_of(outcome)
     # The pre-dispatch stop still records its facts: the whole allowance was spent before dispatch.
     assert result == "" and reason == ledger.stopped == StopRecord(WALL, "deep", bound="deep", limit=5.0,
                                                                    spent=5.0, attempts=0)
@@ -680,11 +698,12 @@ async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None
     limit = 128 * 1024
     backend = ScriptedBackend(events=[TextEvent(text="x" * limit), TextEvent(text="overflow-tail"),
                                       ResultEvent(structured_output=None, continuation=None)])
-    output, _, reason = await run_agent(
+    outcome = await run_agent(
         backend, tmp_path, "review", phase=DaydreamPhase.REVIEW, output_schema={"type": "object"},
         budget=BudgetLedger("stage", deadline=clock.monotonic() + 300, limit=40, start_floor=1),
         review_system_instructions="Assignment",
     )
+    output, reason = outcome.output, stop_of(outcome)
     assert reason is None
     assert isinstance(output, str) and len(output) == limit and "overflow-tail" not in output
 
@@ -702,7 +721,7 @@ async def test_cancelling_one_codex_invocation_leaves_its_shared_backend_sibling
         FakeCliScript(lines=[json.dumps({"type": "thread.started", "thread_id": "cancelled"})], hang=True),
         FakeCliScript(lines=finished, hang=True),
     ])
-    backend = CodexBackend(model="fixture-model")
+    backend = CodexBackend("fixture-model", execution_input=BackendExecutionInput.from_environment({}, backend="codex"))
     async with asyncio.TaskGroup() as tasks:
         cancelled = tasks.create_task(run_agent(backend, tmp_path, "first", phase=DaydreamPhase.REVIEW))
         with anyio.fail_after(5):
@@ -716,5 +735,4 @@ async def test_cancelling_one_codex_invocation_leaves_its_shared_backend_sibling
         assert spawner.procs[0].reaped and spawner.procs[1].terminate_calls == 0
         spawner.procs[1].finish([])
         with anyio.fail_after(5):
-            output, _, reason = await sibling
-    assert (output, reason) == ("sibling done", None)
+            assert (await sibling).output == "sibling done"

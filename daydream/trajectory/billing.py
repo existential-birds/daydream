@@ -1,4 +1,4 @@
-"""Host-owned usage totals: one generation charge, unknown never zero, forks folded once.
+"""Host-owned usage totals: one charge per turn, unknown never zero, forks folded once.
 
 Each evidence document owns one :class:`UsageLedger`. Invocations charge the
 ledger of the document they record into, attributed to the invocation's phase; a

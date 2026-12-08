@@ -8,11 +8,15 @@ review/fix routing belongs to StubBackend."""
 from __future__ import annotations
 
 import inspect
+import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from daydream.backends import AgentEvent, InputTransport, ResultEvent
+from daydream import agent
+from daydream.backends import AgentEvent, AgentRequest, BackendCapabilities, InputTransport, ResultEvent
+from daydream.retry import RetryPolicy, retry_policy_from_environment
 
 Turn = Sequence[AgentEvent | BaseException]
 
@@ -25,6 +29,47 @@ Responder = Callable[..., "Turn | AsyncIterator[AgentEvent] | None | Awaitable[A
 # only existed to satisfy the protocol (model-line spies, minimal runner stubs)
 # yielded.
 _DEFAULT_TURN: Turn = (ResultEvent(structured_output=None, continuation=None),)
+
+
+def harness_capabilities(backend: object) -> BackendCapabilities:
+    """Capabilities a fake declares through plain attributes, so tests can toggle them per instance.
+
+    ``retry_policy`` wins; otherwise ``retry_attempts``/``retry_base_delay_s``/``retry_max_delay_s``
+    fill in the ambient policy, as the production defaults would.
+    """
+    retry = getattr(backend, "retry_policy", None)
+    if retry is None:
+        ambient = retry_policy_from_environment(os.environ, backend="default")
+        retry = RetryPolicy(getattr(backend, "retry_attempts", ambient.attempts),
+                            getattr(backend, "retry_base_delay_s", ambient.base_delay_s),
+                            getattr(backend, "retry_max_delay_s", ambient.max_delay_s))
+    return BackendCapabilities(
+        host_tools=getattr(backend, "supports_host_tools", False),
+        review_instructions=getattr(backend, "supports_review_instructions", False),
+        search_guidance=getattr(backend, "search_guidance", None),
+        captured_source_reads=getattr(backend, "captured_source_reads", False),
+        concise_fix_prompts=getattr(backend, "concise_fix_prompts", False),
+        fanout_concurrency=getattr(backend, "fanout_concurrency", 4),
+        retry=retry, audit_root=getattr(backend, "audit_root", None))
+
+
+def scripted_agent(run: Callable[..., Awaitable[tuple[Any, Any, Any]]]) -> SimpleNamespace:
+    """An ``agent`` module stand-in whose fake ``run_agent`` returns ``(output, continuation, stop)``."""
+    async def run_agent(*args: Any, **kwargs: Any) -> agent.AgentOutcome:
+        output, continuation, stop = await run(*args, **kwargs)
+        return (agent.Completed(output, continuation) if stop is None
+                else agent.Stopped(stop, output, continuation))
+
+    return SimpleNamespace(run_agent=run_agent, console=agent.console, stop_of=agent.stop_of)
+
+
+def turn_arguments(request: AgentRequest, *, host: bool = False) -> dict[str, Any]:
+    """A request as the keyword arguments the fakes record; ``host`` adds instructions and the binding."""
+    arguments: dict[str, Any] = {"output_schema": request.schema, "continuation": request.continuation,
+                                 "read_only": request.read_only, "persist_session": request.persist_session}
+    if host:
+        arguments.update(review_instructions=request.instructions, host_tools=request.host_tools)
+    return arguments
 
 
 class ScriptedBackend:
@@ -85,12 +130,16 @@ class ScriptedBackend:
 
     # --- Backend surface -----------------------------------------------------
 
-    async def execute(
-        self, cwd: Path, prompt: str, output_schema: dict[str, Any] | None = None, continuation: Any = None,
-        read_only: bool = False, persist_session: bool = True,
-    ) -> AsyncGenerator[AgentEvent, None]:
+    capabilities = property(harness_capabilities)
+
+    def bind_review_context(self, _original_source: Path) -> dict[str, object]:
+        return {"configuration_identity": "0" * 64}
+
+    async def execute(self, cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent, None]:
+        prompt, output_schema, continuation = request.prompt, request.schema, request.continuation
+        read_only, persist_session = request.read_only, request.persist_session
         self.calls.append({"cwd": cwd, "prompt": prompt, "output_schema": output_schema, "continuation": continuation,
-                "read_only": read_only, "persist_session": persist_session,
+                "read_only": read_only, "persist_session": persist_session, "request": request,
             }
         )
         index = min(len(self.calls) - 1, len(self._script) - 1)

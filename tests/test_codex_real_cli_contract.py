@@ -14,9 +14,18 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from daydream.backends import DiagnosticEvent, MetricsEvent, ResultEvent, TextEvent, ToolResultEvent, ToolStartEvent
+from daydream.backends import (
+    BackendExecutionInput,
+    DiagnosticEvent,
+    ResultEvent,
+    TextEvent,
+    ToolResultEvent,
+    ToolStartEvent,
+    UsageEvent,
+)
 from daydream.backends.codex import CodexBackend
 from tests.harness.codex_replay import FIXTURES_DIR, make_mock_process_from_fixture
+from tests.harness.process_replay import make_request
 
 REAL_GENERIC_TOOL_FAILURE = "real/generic-tool-failure.jsonl"
 REAL_GENERIC_TOOL_FAILURE_META = "real/generic-tool-failure.meta.json"
@@ -165,17 +174,19 @@ async def test_real_golden_parses_to_expected_events() -> None:
     scripts/capture-codex-golden.sh regenerates the golden; reworded model output must not break this.
     """
     events: list[Any] = []
-    with patch("daydream.backends._transport.asyncio.create_subprocess_exec",
+    execution = BackendExecutionInput.from_environment(os.environ, backend="codex")
+    backend = CodexBackend("gpt-5.5", execution_input=execution)
+    with patch("daydream.backends.driver.asyncio.create_subprocess_exec",
                return_value=make_mock_process_from_fixture("real/golden.jsonl")):
-        async for event in CodexBackend(model="gpt-5.5").execute(Path("/tmp"), "Read README.md then hello.py"):
+        async for event in backend.execute(Path("/tmp"), make_request("Read README.md then hello.py")):
             events.append(event)
     assert not any(isinstance(event, DiagnosticEvent) for event in events)
     assert any(isinstance(event, TextEvent) for event in events)
     starts = {event.id for event in events if isinstance(event, ToolStartEvent)}
     results = [event.id for event in events if isinstance(event, ToolResultEvent)]
     assert len(starts) == len(results) == 2 and set(results) == starts
-    metrics = next(event for event in events if isinstance(event, MetricsEvent))
-    for value in (metrics.prompt_tokens, metrics.completion_tokens, metrics.cached_tokens, metrics.cost_usd):
+    usage = next(event for event in events if isinstance(event, UsageEvent))
+    for value in (usage.usage.input_tokens, usage.usage.output_tokens, usage.usage.cached_tokens, usage.cost_usd):
         assert value is not None and value > 0
-    assert metrics.reasoning_tokens is not None
+    assert usage.usage.reasoning_tokens is not None
     assert any(isinstance(event, ResultEvent) for event in events)

@@ -520,13 +520,13 @@ async def _run_failure_summarizer(
     try:
         async with maybe_fork(recorder, "failure-summarizer"):
             sanctioned_inputs = _prepare_existing_phase_inputs(backend, work, readable_inputs, read_only=True)
-            result, _, _ = await agent.run_agent(
+            result = (await agent.run_agent(
                 backend, work.repo, prompt,
                 output_schema=FAILURE_SUMMARIZER_SCHEMA,
                 phase=DaydreamPhase.TEST,
                 read_only=True,
                 sanctioned_inputs=sanctioned_inputs,
-            )
+            )).output
             candidate = result.get("handoff_prompt") if isinstance(result, dict) else None
             if isinstance(candidate, str) and candidate.strip():
                 if any(path in candidate for path in private_output_paths):

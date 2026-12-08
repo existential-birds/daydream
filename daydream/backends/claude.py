@@ -1,1376 +1,418 @@
-# daydream/backends/claude.py
-"""Claude Agent SDK backend for daydream."""
+"""Claude Agent SDK backend: one declarative tool policy, the shared loopback MCP host and public SDK API only.
+
+Every turn runs under ``bypassPermissions``, where preapproval restricts nothing, so one PreToolUse hook
+evaluating the invocation's ``ToolPolicy`` is the boundary; SDK hooks fail open, so it always returns a
+decision. Host tools are the attempt's loopback endpoint as an HTTP MCP server; the hook charges native starts.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
-import platform
-import shlex
-import shutil
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from dataclasses import asdict
-from pathlib import Path, PureWindowsPath
-from subprocess import PIPE
-from typing import Any, cast
+from contextlib import AsyncExitStack, suppress
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
-from anyio.streams.text import TextReceiveStream, TextSendStream
-from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, HookJSONOutput, HookMatcher
-from claude_agent_sdk._errors import CLIConnectionError, CLINotFoundError
-from claude_agent_sdk._internal._task_compat import spawn_detached
-from claude_agent_sdk._internal.query import _RUN_END_CEILING_ENV, Query, run_end_ceiling_ms
-from claude_agent_sdk._internal.transport import subprocess_cli as _sdk_subprocess
+from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, HookJSONOutput, HookMatcher, types as sdk
 from claude_agent_sdk._version import __version__ as _sdk_version
-from claude_agent_sdk.types import (
-    AssistantMessage,
-    EffortLevel,
-    HookCallback,
-    ResultMessage,
-    TextBlock,
-    ThinkingBlock,
-    ToolResultBlock,
-    ToolUseBlock,
-    UserMessage,
-    _hooks_to_internal_format,
-)
-from mcp import types as mcp_types
-from mcp.server.lowlevel import Server as McpServer
 
-from daydream import clock, host_tools as host_policy
-from daydream.backends import (
-    AUDIT_ROOT_ISOLATION,
-    READ_ONLY_BASH_ALLOWLIST,
-    AgentEvent,
-    BackendExecutionInput,
-    ClaudeRequestConfig,
-    ContinuationToken,
-    CostEvent,
-    DiagnosticEvent,
-    InputTransport,
-    MetricsEvent,
-    ModelUsageTotals,
-    RequestEvent,
-    ResultEvent,
-    TextEvent,
-    ThinkingEvent,
-    ToolResultEvent,
-    ToolStartEvent,
-    TurnEndEvent,
-    fanout_concurrency_from_environment,
-)
-from daydream.backends._command_guards import is_dangerous_command
-from daydream.backends.lifecycle import current_backend_lifecycle
-from daydream.config import TEST_WALL_BUDGET_S
-from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected, UnsubmittedTurn
+from daydream import backends as core, clock
+from daydream.backends.driver import selection_identity
+from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint, exempt_loopback_from_proxy
+from daydream.backends.lifecycle import current_lifecycle
+from daydream.backends.policy import Deny, ToolPolicy, evaluate_tool_call, symlink_inventory
+from daydream.config import DEFAULT_CLAUDE_MODEL, TEST_WALL_BUDGET_S
+from daydream.host_tools import _MAX_RESULT_BYTES, HostToolFatal, HostToolRejected, UnsubmittedTurn
 
-# Non-posix shlex splits controls into characters, including redirection.
-# Leading parentheses are checked separately; mid-word parentheses produce
-# Bash syntax errors. Operators already reject chained subshells.
-#
-# Quoted | ; & < > are inert, but $ and backticks inside double quotes still
-# expand in Bash. For example, git log "$(rm x)" passes this token scan.
-# Do not claim this guard makes arbitrary double-quoted arguments safe.
-_SHELL_CONTROL_TOKENS: frozenset[str] = frozenset({"|", ";", "&", "`", "$", "<", ">"})
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, AsyncIterator
 
-# Git options that write the command's output to a file. Scanned only after a
-# matched ``git …`` allowlist family, so ``ls``/``cat`` never hit it.
-_GIT_WRITE_OPTIONS: tuple[str, ...] = ("--output",)
-
-# ``.*`` fires the guard for EVERY tool call so it can fail-closed (allow only
-# the safe set); a deny-list of mutating tools was fail-open.
-_READ_ONLY_HOOK_MATCHER = ".*"
-
-# Tools unconditionally permitted under the read-only profile (Bash handled
-# separately via the command allowlist).
-_READ_ONLY_ALLOWED_TOOLS: frozenset[str] = frozenset(
-    {"Read", "Grep", "Glob", "StructuredOutput"}
-)
-
-# Match the largest host wall budget so foreground test suites can exceed
-# Claude's default 600s shell timeout without needing background execution.
-_BASH_TIMEOUT_MS = int(TEST_WALL_BUDGET_S * 1000)
-
-# Disable background tasks: the host consumes final turn text, then the CLI
-# kills background work before it can report. _background_bash_guard enforces
-# this when a CLI ignores the switch. SDK merges these over inherited env.
-_CLI_ENV: dict[str, str] = {
-    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
-    "BASH_DEFAULT_TIMEOUT_MS": str(_BASH_TIMEOUT_MS),
-    "BASH_MAX_TIMEOUT_MS": str(_BASH_TIMEOUT_MS),
-}
-
-_AUDIT_TOOLS: tuple[str, ...] = ("Read", "Grep", "Glob", "StructuredOutput")
-_AUDIT_GREP_OUTPUT_MODES = frozenset({"content", "files_with_matches", "count"})
-_AUDIT_GREP_BOOL_FIELDS = frozenset({"-n", "-i", "multiline"})
-_AUDIT_GREP_INT_FIELDS = frozenset({"head_limit", "offset"})
-
-# Host-tool invocations serve one fresh in-process SDK MCP server under this
-# reserved name. The model sees exact ``mcp__daydream__<tool>`` names beside these
-# native inspection tools, which the read-only guard confines.
-_HOST_SERVER = "daydream"
-_HOST_TOOL_PREFIX = f"mcp__{_HOST_SERVER}__"
-_HOST_NATIVE_TOOLS: tuple[str, ...] = ("Read", "Grep", "Glob", "Bash")
-# The CLI correlates each SDK MCP call with its PreToolUse identity in request _meta.
-_TOOL_USE_ID_META = "claudecode/toolUseId"
-# Offer host tools directly, never deferred behind tool search, and keep every
-# bounded result inline: without the size hint the CLI saves large MCP results to
-# a file and shows the model only a preview.
-_HOST_TOOL_META: dict[str, Any] = {
-    "anthropic/alwaysLoad": True,
-    "anthropic/maxResultSizeChars": host_policy._MAX_RESULT_BYTES,
-}
-
-
-def _audit_cli_env(
-    root: Path, *, base_environment: dict[str, str] | None = None
-) -> dict[str, str]:
-    """Return SDK environment overrides bound to one standalone audit repo."""
-    git_dir = root / ".git"
-    return {
-        **(base_environment or {}),
-        **_CLI_ENV,
-        "PWD": str(root),
-        "OLDPWD": str(root),
-        "GIT_DIR": str(git_dir),
-        "GIT_WORK_TREE": str(root),
-        "GIT_INDEX_FILE": str(git_dir / "index"),
-        "GIT_OBJECT_DIRECTORY": str(git_dir / "objects"),
-        "GIT_COMMON_DIR": str(git_dir),
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES": "",
-        "GIT_CEILING_DIRECTORIES": str(root.parent),
-        "GIT_PREFIX": "",
-    }
-
-
-def _nonnegative_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-
-
-class _RunLocalSubprocessCLITransport(_sdk_subprocess.SubprocessCLITransport):
-    """SDK subprocess transport that never merges the host process environment."""
-
-    def __init__(
-        self,
-        options: ClaudeAgentOptions,
-        *,
-        environment: dict[str, str],
-    ) -> None:
-        self._run_environment = dict(environment)
-
-        async def _empty_prompt() -> AsyncGenerator[dict[str, Any], None]:
-            messages: tuple[dict[str, Any], ...] = ()
-            for message in messages:
-                yield message
-
-        prompt: AsyncIterable[dict[str, Any]] = _empty_prompt()
-        super().__init__(prompt=prompt, options=options)
-        # The SDK checks the running CLI's init message using this flag.
-        self._version_checked = bool(environment.get("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK"))
-
-    def _find_cli(self) -> str:
-        bundled_cli = self._find_bundled_cli()
-        if bundled_cli:
-            return bundled_cli
-
-        search_path = self._run_environment.get("PATH", "")
-        windows = platform.system() == "Windows"
-        if windows:
-            # Search only absolute entries for the native executable.
-            for directory in map(Path, search_path.split(os.pathsep)):
-                exe = directory / "claude.exe"
-                if directory.is_absolute() and os.path.isfile(exe):
-                    return str(exe)
-        elif search_path and (cli := shutil.which("claude", path=search_path)):
-            return cli
-
-        home_raw = self._run_environment.get("HOME") or self._run_environment.get("USERPROFILE")
-        locations = []
-        if home_raw:
-            home = Path(home_raw)
-            locations = (
-                [home / ".local/bin/claude.exe"]
-                if windows
-                else [
-                    home / ".npm-global/bin/claude",
-                    home / ".local/bin/claude",
-                    home / "node_modules/.bin/claude",
-                    home / ".yarn/bin/claude",
-                    home / ".claude/local/claude",
-                ]
-            )
-        if not windows:
-            locations.append(Path("/usr/local/bin/claude"))
-        for path in locations:
-            if os.path.isfile(path):
-                return str(path)
-        raise CLINotFoundError(
-            "Claude Code not found in the run-owned execution environment"
-        )
-
-    def _native_environment(self) -> dict[str, str]:
-        process_env = {
-            key: value
-            for key, value in self._run_environment.items()
-            if key != "CLAUDECODE"
-        }
-        process_env.setdefault("CLAUDE_CODE_ENTRYPOINT", "sdk-py")
-        process_env["CLAUDE_AGENT_SDK_VERSION"] = _sdk_version
-        session_state_env = _sdk_subprocess._SDK_READS_SESSION_STATE_ENV
-        if not any(key.upper() == session_state_env for key in process_env):
-            process_env[session_state_env] = "1"
-
-        try:
-            from opentelemetry import propagate
-
-            carrier: dict[str, str] = {}
-            propagate.inject(carrier)
-            if "traceparent" in carrier:
-                for key in ("TRACEPARENT", "TRACESTATE"):
-                    if key not in self._run_environment:
-                        process_env.pop(key, None)
-                for key, value in carrier.items():
-                    upper = key.upper()
-                    if upper not in self._run_environment:
-                        process_env[upper] = value
-        except Exception:  # noqa: BLE001 - tracing remains best effort
-            _sdk_subprocess.logger.debug(
-                "OTEL trace context injection failed", exc_info=True
-            )
-
-        if self._options.enable_file_checkpointing:
-            process_env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "true"
-        if self._cwd:
-            process_env["PWD"] = self._cwd
-        return process_env
-
-    async def connect(self) -> None:
-        """Start the SDK CLI with only the run-owned complete environment."""
-        if self._process:
-            return
-        if self._cli_path is None:
-            self._cli_path = await anyio.to_thread.run_sync(self._find_cli)
-        self._reject_windows_batch_cli(self._cli_path)
-
-        cmd = self._build_command()
-        try:
-            stderr_dest = PIPE if self._options.stderr is not None else None
-            self._process = await anyio.open_process(
-                cmd,
-                stdin=PIPE,
-                stdout=PIPE,
-                stderr=stderr_dest,
-                cwd=self._cwd,
-                env=self._native_environment(),
-                user=self._options.user,
-            )
-            _sdk_subprocess._ACTIVE_CHILDREN.add(self._process)
-            if self._process.stdout:
-                self._stdout_stream = TextReceiveStream(self._process.stdout)
-            if stderr_dest is PIPE and self._process.stderr:
-                self._stderr_stream = TextReceiveStream(self._process.stderr)
-                self._stderr_task = spawn_detached(self._handle_stderr())
-            if self._process.stdin:
-                self._stdin_stream = TextSendStream(self._process.stdin)
-            self._ready = True
-        except FileNotFoundError as exc:
-            if self._cwd and not Path(self._cwd).exists():
-                error = CLIConnectionError(
-                    f"Working directory does not exist: {self._cwd}"
-                )
-                self._exit_error = error
-                raise error from exc
-            error = CLINotFoundError(f"Claude Code not found at: {self._cli_path}")
-            self._exit_error = error
-            raise error from exc
-        except Exception as exc:
-            error = CLIConnectionError(f"Failed to start Claude Code: {exc}")
-            self._exit_error = error
-            raise error from exc
-
-
-def _sdk_mcp_servers(options: ClaudeAgentOptions) -> dict[str, Any]:
-    """In-process SDK MCP instances, extracted from options as the pinned SDK client does."""
-    servers = options.mcp_servers
-    if not isinstance(servers, dict):
-        return {}
-    return {name: config["instance"] for name, config in servers.items()  # type: ignore[typeddict-item]
-            if config.get("type") == "sdk"}
-
-
-class _RunLocalClaudeSDKClient(ClaudeSDKClient):
-    """Pinned-SDK startup using the run-owned initialization timeout.
-
-    Override Query construction because the SDK otherwise reads the ambient
-    CLAUDE_CODE_STREAM_CLOSE_TIMEOUT even with a custom transport. Serve the same
-    in-process SDK MCP servers as the SDK client. Retain the inherited error
-    unwind, message API, disconnect, and context-manager lifecycle.
-    """
-
-    def __init__(
-        self,
-        *,
-        options: ClaudeAgentOptions,
-        transport: _RunLocalSubprocessCLITransport,
-        initialize_timeout_s: float,
-    ) -> None:
-        super().__init__(options=options, transport=transport)
-        self._run_initialize_timeout_s = initialize_timeout_s
-
-    async def _connect_inner(
-        self,
-        prompt: str | AsyncIterable[dict[str, Any]] | None,
-        actual_prompt: AsyncIterable[dict[str, Any]],
-    ) -> None:
-        assert self._custom_transport is not None
-        self._transport = self._custom_transport
-        await self._transport.connect()
-
-        agents_dict = (
-            {
-                name: {
-                    key: value
-                    for key, value in asdict(agent_definition).items()
-                    if value is not None
-                }
-                for name, agent_definition in self.options.agents.items()
-            }
-            if self.options.agents
-            else None
-        )
-        exclude_dynamic_sections: bool | None = None
-        system_prompt = self.options.system_prompt
-        if isinstance(system_prompt, dict) and system_prompt.get("type") == "preset":
-            candidate = system_prompt.get("exclude_dynamic_sections")
-            if isinstance(candidate, bool):
-                exclude_dynamic_sections = candidate
-
-        self._query = Query(
-            transport=self._transport,
-            is_streaming_mode=True,
-            can_use_tool=self.options.can_use_tool,
-            hooks=(
-                _hooks_to_internal_format(self.options.hooks)
-                if self.options.hooks
-                else None
-            ),
-            sdk_mcp_servers=_sdk_mcp_servers(self.options),
-            initialize_timeout=self._run_initialize_timeout_s,
-            agents=agents_dict,
-            exclude_dynamic_sections=exclude_dynamic_sections,
-            skills=self.options.skills,
-            forward_subagent_text=self.options.forward_subagent_text,
-            # Supply a value even when absent so the SDK cannot read the host environment.
-            run_end_ceiling_ms=run_end_ceiling_ms({
-                _RUN_END_CEILING_ENV: self.options.env.get(_RUN_END_CEILING_ENV, ""),
-            }),
-        )
-        await self._query.start()
-        await self._query.initialize()
-        if isinstance(prompt, str):
-            message = {
-                "type": "user",
-                "message": {"role": "user", "content": prompt},
-                "parent_tool_use_id": None,
-                "session_id": "default",
-            }
-            await self._transport.write(json.dumps(message) + "\n")
-        elif prompt is not None and isinstance(prompt, AsyncIterable):
-            self._query.spawn_task(self._query.stream_input(actual_prompt))
-
-
-def _run_local_initialize_timeout_s(environment: dict[str, str]) -> float:
-    """Parse the SDK initialization window from one run-owned environment."""
-    raw = environment.get("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", "60000")
-    try:
-        timeout_ms = int(raw)
-    except ValueError:
-        timeout_ms = 60000
-    return max(timeout_ms / 1000.0, 60.0)
-
-
-def _valid_relative_audit_path(value: str) -> bool:
-    """Reject path spellings whose meaning differs across supported hosts."""
-    if not value or "\x00" in value or "\\" in value:
-        return False
-    windows = PureWindowsPath(value)
-    path = Path(value)
-    return not path.is_absolute() and not windows.drive and ".." not in path.parts
-
-
-def _audit_regular_file(root: Path, value: Any) -> Path | None:
-    if not isinstance(value, str) or not value or "\x00" in value or "\\" in value:
-        return None
-    if PureWindowsPath(value).drive:
-        return None
-    candidate = Path(value)
-    if ".." in candidate.parts:
-        return None
-    try:
-        resolved = (candidate if candidate.is_absolute() else root / candidate).resolve(
-            strict=True
-        )
-        if not resolved.is_relative_to(root) or not resolved.is_file():
-            return None
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return resolved
-
-
-def _audit_directory(root: Path, value: Any) -> Path | None:
-    if value is None:
-        return root
-    if not isinstance(value, str) or not _valid_relative_audit_path(value):
-        return None
-    try:
-        resolved = (root / value).resolve(strict=True)
-        if not resolved.is_relative_to(root) or not resolved.is_dir():
-            return None
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return resolved
-
-
-def _audit_path_crosses_lexical_symlink(root: Path, value: str) -> bool:
-    """Return whether any component of one validated relative path is a link."""
-    candidate = root
-    try:
-        for part in Path(value).parts:
-            candidate /= part
-            if candidate.is_symlink():
-                return True
-    except OSError:
-        return True
-    return False
-
-
-def _audit_symlink_inventory(root: Path) -> frozenset[Path]:
-    """Inventory lexical links below *root* without traversing link targets."""
-    links: set[Path] = set()
-    pending = [root]
-    try:
-        while pending:
-            directory = pending.pop()
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    path = directory / entry.name
-                    if entry.is_symlink():
-                        links.add(path)
-                    elif entry.is_dir(follow_symlinks=False):
-                        pending.append(path)
-    except OSError as exc:
-        raise ValueError("cannot inventory audit-root symlinks") from exc
-    return frozenset(links)
-
-
-def _total_input_tokens(usage: dict[str, Any]) -> int | None:
-    """Sum uncached input, cache reads, and cache writes for ATIF prompt_tokens.
-
-    Both cache buckets may be nonzero in one response. An absent input_tokens
-    keeps the total absent, preserving the no-token-count gate.
-    """
-    input_tokens = usage.get("input_tokens")
-    if input_tokens is None:
-        return None
-    return (
-        int(input_tokens)
-        + int(usage.get("cache_read_input_tokens") or 0)
-        + int(usage.get("cache_creation_input_tokens") or 0)
-    )
+_BASH_TIMEOUT_MS = str(int(TEST_WALL_BUDGET_S * 1000))
+# Background tasks are disabled: the host consumes final text and the CLI kills background work at turn end.
+_CLI_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "BASH_DEFAULT_TIMEOUT_MS": _BASH_TIMEOUT_MS,
+            "BASH_MAX_TIMEOUT_MS": _BASH_TIMEOUT_MS}
+_BASH, _ORDINARY_TOOLS = {"Bash": "command"}, ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+_AUDIT_TOOLS, _HOST_NATIVE_TOOLS = ["Read", "Grep", "Glob", "StructuredOutput"], ["Read", "Grep", "Glob", "Bash"]
+_HOST_PREFIX = f"mcp__{HOST_SERVER}__"
+# Offer host tools directly, never behind tool search, and keep every bounded result inline.
+_HOST_TOOL_META = {"anthropic/alwaysLoad": True, "anthropic/maxResultSizeChars": _MAX_RESULT_BYTES}
+_READY_TIMEOUT_S, _EFFORTS = 5.0, frozenset({"low", "medium", "high", "xhigh", "max"})
 
 
 class ClaudeAgentError(Exception):
-    """Translate an SDK is_error result into a failure instead of a clean empty review."""
+    """An SDK ``is_error`` result: a failure, never a clean empty review."""
 
 
-def _denies_git_output_option(argv: list[str], start: int) -> bool:
-    """Reject --output and --output= after the matched Git family in argv[start:].
-
-    Stop at the standalone -- path separator, where --output is a literal path.
-    """
-    for tok in argv[start:]:
-        if tok == "--":
-            return False
-        if tok in _GIT_WRITE_OPTIONS or any(
-            tok.startswith(opt + "=") for opt in _GIT_WRITE_OPTIONS
-        ):
-            return True
-    return False
+def _deny(reason: str) -> HookJSONOutput:
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
 
 
-def _shlex_tokens(cmd: str, *, posix: bool, words: bool) -> list[str] | None:
-    """Lex command tokens, returning None for malformed quoting.
+def _audit_cli_env(root: Path, base: dict[str, str]) -> dict[str, str]:  # every Git redirect to the snapshot
+    git_dir = root / ".git"
+    return {**base, **_CLI_ENV, "PWD": str(root), "OLDPWD": str(root), "GIT_DIR": str(git_dir),
+            "GIT_WORK_TREE": str(root), "GIT_INDEX_FILE": str(git_dir / "index"),
+            "GIT_OBJECT_DIRECTORY": str(git_dir / "objects"), "GIT_COMMON_DIR": str(git_dir),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": "", "GIT_CEILING_DIRECTORIES": str(root.parent), "GIT_PREFIX": ""}
 
-    Disable shlex comments in both passes: its default treats even a mid-word #
-    as a comment, hiding later redirection or chaining. words=True preserves
-    argv words; False exposes individual bare control characters.
-    """
-    lexer = shlex.shlex(cmd, posix=posix)
-    lexer.commenters = ""  # '#' is never a comment; keep every character.
-    lexer.whitespace_split = words
+
+def _usage(raw: dict[str, Any] | None, *, camel: bool = False) -> core.TokenUsage:
+    """Anthropic input excludes cache reads/writes; fold both in while keeping the cached subsets."""
+    keys = (("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens") if camel else
+            ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    values = [(raw or {}).get(key) for key in keys]
+    total = None if values[0] is None else int(values[0]) + int(values[2] or 0) + int(values[3] or 0)
+    return core.TokenUsage(input_tokens=total, output_tokens=values[1], cached_tokens=values[2],
+                           cache_creation_tokens=values[3])
+
+
+def _model_usage(raw: dict[str, Any]) -> tuple[dict[str, core.TokenUsage], str | None]:
+    """Per-model totals keyed by canonical model, and the provider when exactly one served them."""
+    providers = {usage.get("provider") for usage in raw.values()} - {None}
+    return ({usage.get("canonicalModel") or model: _usage(usage, camel=True) for model, usage in raw.items()},
+            str(next(iter(providers))) if len(providers) == 1 else None)
+
+
+def _host_status(status: object) -> tuple[object, list[str]]:
+    servers = status.get("mcpServers", []) if isinstance(status, dict) else []
+    entries = [item for item in servers if isinstance(item, dict) and item.get("name") == HOST_SERVER]
+    entry: dict[str, Any] = entries[0] if len(entries) == 1 else {}
+    return entry.get("status"), sorted(str(tool.get("name")) for tool in entry.get("tools") or [])
+
+
+async def _confirm_ready(client: ClaudeSDKClient, endpoint: McpHostEndpoint) -> None:
+    """Before any provider request, require this exact server's tools/list and connected registration."""
+    deadline = endpoint.binding.deadline
+    state: object = None
+    names: list[str] = []
     try:
-        return list(lexer)
-    except ValueError:
-        return None
-
-
-def _is_read_only_command(cmd: str) -> bool:
-    """Admit one allowlisted command with no shell controls or Git output writes.
-
-    Reject raw newlines/carriage returns before shlex discards them as whitespace.
-    Use a control-token pass followed by whole-word argv matching; malformed
-    quoting fails closed and git logfoo cannot match git log. Quoted literal
-    metacharacters remain allowed, subject to the double-quote limitation
-    documented beside _SHELL_CONTROL_TOKENS. Leading parentheses are denied;
-    mid-word parentheses are Bash syntax errors and remain allowed.
-    """
-    stripped = cmd.strip()
-    if not stripped:
-        return False
-    if "\n" in cmd or "\r" in cmd:
-        return False
-    # Control-token pass: per-char bare tokens (``whitespace_split=False``), so
-    # unquoted metacharacters (``&&`` -> ``&``) surface on their own. See
-    # _SHELL_CONTROL_TOKENS.
-    tokens = _shlex_tokens(stripped, posix=False, words=False)
-    if tokens is None:
-        return False  # Malformed quoting -- deny (fail-closed).
-    for tok in tokens:
-        if tok in _SHELL_CONTROL_TOKENS:
-            return False
-    if tokens[0] in ("(", ")"):
-        # Deny leading subshell groups; mid-command unquoted parentheses are
-        # Bash syntax errors and retain their previously allowed treatment.
-        return False
-    # Argv pass: whole argv words (``whitespace_split=True``), matching the
-    # allowlist families word-for-word (rejecting ``git logfoo``) and allowing
-    # the ``git ... --output`` file-write scan.
-    argv = _shlex_tokens(stripped, posix=True, words=True)
-    if argv is None:
-        return False  # Malformed quoting -- deny (fail-closed).
-    for family in READ_ONLY_BASH_ALLOWLIST:
-        words = shlex.split(family)
-        if argv[: len(words)] == words:
-            if family.startswith("git ") and _denies_git_output_option(argv, len(words)):
-                return False
-            return True
-    return False
-
-
-def _tool_input(input_data: Any) -> dict[str, Any]:
-    """Defensively extract ``tool_input`` from a PreToolUse payload ({} when malformed)."""
-    if isinstance(input_data, dict):
-        tool_input = input_data.get("tool_input")
-        if isinstance(tool_input, dict):
-            return tool_input
-    return {}
-
-
-def _bash_command(input_data: Any) -> str | None:
-    """Extract Bash command text; None means non-Bash/malformed payload.
-
-    A Bash call with a missing or non-string command returns "" to fail closed.
-    """
-    if not isinstance(input_data, dict) or input_data.get("tool_name") != "Bash":
-        return None
-    raw = _tool_input(input_data).get("command")
-    return raw if isinstance(raw, str) else ""
-
-
-def _read_only_deny(reason: str) -> HookJSONOutput:
-    """Build a PreToolUse deny output (``permissionDecision="deny"``)."""
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": reason,
-        }
-    }
-
-
-def _build_audit_root_guard(
-    root: Path,
-    lexical_symlinks: frozenset[Path],
-) -> HookCallback:
-    """Build a deny-by-default guard for one immutable audit snapshot root."""
-
-    async def _guard(
-        input_data: Any,
-        tool_use_id: Any,
-        context: Any,
-    ) -> HookJSONOutput:
-        del tool_use_id, context
-        if not isinstance(input_data, dict):
-            return _read_only_deny("audit isolation denied malformed tool input")
-        tool_name = input_data.get("tool_name")
-        tool_input = input_data.get("tool_input")
-        if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
-            return _read_only_deny("audit isolation denied malformed tool input")
-        if tool_name == "StructuredOutput":
-            return {}
-        if tool_name == "Read":
-            if not set(tool_input).issubset({"file_path", "offset", "limit"}):
-                return _read_only_deny("audit isolation denied unsupported Read options")
-            if any(
-                field in tool_input and not _nonnegative_int(tool_input[field])
-                for field in ("offset", "limit")
-            ):
-                return _read_only_deny("audit isolation denied malformed Read options")
-            if _audit_regular_file(root, tool_input.get("file_path")) is None:
-                return _read_only_deny("audit isolation denied Read outside its root")
-            return {}
-        if tool_name == "Grep":
-            allowed_fields = {
-                "pattern",
-                "path",
-                "output_mode",
-                *_AUDIT_GREP_BOOL_FIELDS,
-                *_AUDIT_GREP_INT_FIELDS,
-            }
-            if not set(tool_input).issubset(allowed_fields):
-                return _read_only_deny("audit isolation denied unsupported Grep options")
-            pattern = tool_input.get("pattern")
-            if not isinstance(pattern, str) or not pattern or "\x00" in pattern:
-                return _read_only_deny("audit isolation denied malformed Grep pattern")
-            output_mode = tool_input.get("output_mode")
-            if output_mode is not None and (
-                not isinstance(output_mode, str)
-                or output_mode not in _AUDIT_GREP_OUTPUT_MODES
-            ):
-                return _read_only_deny("audit isolation denied malformed Grep options")
-            if any(
-                field in tool_input and not isinstance(tool_input[field], bool)
-                for field in _AUDIT_GREP_BOOL_FIELDS
-            ) or any(
-                field in tool_input and not _nonnegative_int(tool_input[field])
-                for field in _AUDIT_GREP_INT_FIELDS
-            ):
-                return _read_only_deny("audit isolation denied malformed Grep options")
-            if _audit_regular_file(root, tool_input.get("path")) is None:
-                return _read_only_deny("audit isolation denied Grep outside its root")
-            return {}
-        if tool_name == "Glob":
-            if not set(tool_input).issubset({"pattern", "path"}):
-                return _read_only_deny("audit isolation denied unsupported Glob options")
-            pattern = tool_input.get("pattern")
-            if not isinstance(pattern, str) or not _valid_relative_audit_path(pattern):
-                return _read_only_deny("audit isolation denied malformed Glob pattern")
-            raw_base = tool_input.get("path")
-            if isinstance(raw_base, str) and _valid_relative_audit_path(raw_base):
-                if _audit_path_crosses_lexical_symlink(root, raw_base):
-                    return _read_only_deny("audit isolation denied Glob across a symlink")
-            base = _audit_directory(root, raw_base)
-            if base is None:
-                return _read_only_deny("audit isolation denied Glob outside its root")
-            if any(link == base or link.is_relative_to(base) for link in lexical_symlinks):
-                return _read_only_deny("audit isolation denied Glob across a symlink")
-            return {}
-        return _read_only_deny("audit isolation denied an unsupported tool")
-
-    return _guard
-
-
-async def _read_only_guard(input_data: Any, tool_use_id: Any, context: Any) -> HookJSONOutput:
-    """Allow only inspection tools and allowlisted Bash; malformed/unknown tools deny.
-
-    The .* matcher must run this guard for every tool under bypassPermissions.
-    """
-    command = _bash_command(input_data)
-    if command is not None:
-        if _is_read_only_command(command):
-            return {}
-        return _read_only_deny(
-            f"read-only guard: non-read-only Bash command blocked: {command!r}"
-        )
-    tool_name = input_data.get("tool_name") if isinstance(input_data, dict) else None
-    if tool_name in _READ_ONLY_ALLOWED_TOOLS:
-        return {}
-    return _read_only_deny(
-        f"read-only guard: tool {tool_name!r} is blocked (non-mutating contract)"
-    )
-
-
-async def _dangerous_command_guard(input_data: Any, tool_use_id: Any, context: Any) -> HookJSONOutput:
-    """Deny catastrophic Bash commands in every phase; allow other calls."""
-    command = _bash_command(input_data)
-    if command is None:
-        return {}
-    if is_dangerous_command(command):
-        return _read_only_deny(f"dangerous command blocked (always-on guard): {command!r}")
-    return {}
-
-
-def _is_background_bash(input_data: Any) -> bool:
-    """Return True if *input_data* is a Bash call asking to run in the background.
-
-    Only a truthy ``run_in_background`` counts; a missing key, ``False``, or a
-    non-Bash tool is a foreground call. Malformed payloads are not Bash calls.
-    """
-    if _bash_command(input_data) is None:
-        return False
-    return bool(_tool_input(input_data).get("run_in_background"))
-
-
-async def _background_bash_guard(input_data: Any, tool_use_id: Any, context: Any) -> HookJSONOutput:
-    """Deny background Bash in every phase, reinforcing the CLI environment switch.
-
-    The denial explains that the CLI kills background tasks at turn end and the
-    host consumes final text, so background results never reach it.
-    """
-    if not _is_background_bash(input_data):
-        return {}
-    return _read_only_deny(
-        "background Bash blocked (always-on guard): daydream reads this turn's final text as the "
-        "result and the CLI kills background tasks when the turn ends, so a backgrounded command "
-        f"never reports. Run it in the foreground (timeout up to {_BASH_TIMEOUT_MS} ms) and wait "
-        "for it to finish."
-    )
-
-
-def _host_read_only_guard(host_tools: frozenset[str]) -> HookCallback:
-    """Read-only guard that also allows exactly this invocation's host MCP tools, never a wildcard."""
-
-    async def _guard(input_data: Any, tool_use_id: Any, context: Any) -> HookJSONOutput:
-        if isinstance(input_data, dict) and input_data.get("tool_name") in host_tools:
-            return {}
-        return await _read_only_guard(input_data, tool_use_id, context)
-
-    return _guard
-
-
-def _host_tool_result(value: dict[str, Any]) -> mcp_types.CallToolResult:
-    return mcp_types.CallToolResult(content=[mcp_types.TextContent(type="text", text=text)
-                                             for text in HostToolEndpoint.result_blocks(value)])
-
-
-class _ClaudeHostEndpoint(HostToolEndpoint):
-    """One attempt's fresh in-process SDK MCP server and PreToolUse admission for a binding.
-
-    Every native start is charged by ``admit`` before it runs; the MCP handler then
-    serves that exact correlated identity. Both run only after ``confirm_ready``,
-    because the query follows it. Hook and handler never raise: a raising SDK hook
-    fails open, so every failure becomes an explicit deny or tool error.
-    """
-
-    def __init__(self, binding: HostToolBinding) -> None:
-        super().__init__(binding)
-        self._listed = False
-        self._sessions = 0
-        tools = [mcp_types.Tool(
-            name=name, description=self.description(name), input_schema=schema, _meta=_HOST_TOOL_META,
-        ) for name, schema in self.schemas().items()]
-
-        @asynccontextmanager
-        async def serving(_server: Any) -> AsyncIterator[dict[str, Any]]:
-            self._sessions += 1
-            try:
-                yield {}
-            finally:
-                self._sessions -= 1
-
-        async def list_tools(
-            _ctx: Any, _params: mcp_types.PaginatedRequestParams | None,
-        ) -> mcp_types.ListToolsResult:
-            # Readiness requires that this exact instance, not a same-named server, was listed.
-            self._listed = True
-            return mcp_types.ListToolsResult(tools=tools)
-
-        async def call_tool(
-            _ctx: Any, params: mcp_types.CallToolRequestParams,
-        ) -> mcp_types.CallToolResult:
-            return self._call(params)
-
-        self.server: McpServer[Any] = McpServer(
-            _HOST_SERVER,
-            lifespan=serving,
-            on_list_tools=list_tools,
-            on_call_tool=call_tool,
-        )
-        # Opt out of MCP's default global-provider OTel middleware; Daydream owns per-run tracing.
-        self.server.middleware.clear()
-
-    async def confirm_ready(self, client: ClaudeSDKClient) -> None:
-        """Before any provider request, require this server's tools/list and its connected registration."""
-        state: Any = None
-        entry: dict[str, Any] = {}
-        try:
-            async with asyncio.timeout(min(host_policy._SETUP_TIMEOUT_S,
-                                           max(0.0, self.binding.deadline - clock.monotonic()))):
-                while True:
-                    status = await client.get_mcp_status()
-                    entries = [item for item in status.get("mcpServers", []) if item.get("name") == _HOST_SERVER]
-                    entry = cast(dict[str, Any], entries[0]) if len(entries) == 1 else {}
-                    state = entry.get("status")
-                    if state not in {None, "pending"} and (state != "connected" or self._listed):
-                        break
-                    await asyncio.sleep(0.02)
-        except TimeoutError:
-            if clock.monotonic() >= self.binding.deadline:
-                raise self.fatal("Host-tool absolute deadline expired during native setup",
+        async with asyncio.timeout(min(_READY_TIMEOUT_S, max(0.0, deadline - clock.monotonic()))):
+            while True:
+                state, names = _host_status(await client.get_mcp_status())
+                if state not in {None, "pending"} and (state != "connected" or endpoint.ready):
+                    break
+                await asyncio.sleep(0.02)
+    except TimeoutError:
+        if clock.monotonic() >= deadline:
+            raise endpoint.fatal("Host-tool absolute deadline expired during native setup",
                                  code="deadline_expired") from None
-        names = sorted(str(tool.get("name")) for tool in entry.get("tools") or [] if isinstance(tool, dict))
-        if state != "connected" or not self._listed or names != sorted(self.schemas()):
-            raise self.fatal(f"Claude did not register the host tools before provider work (status {state!r})",
+    if state != "connected" or not endpoint.ready or names != sorted(endpoint.schemas()):
+        raise endpoint.fatal(f"Claude did not register the host tools before provider work (status {state!r})",
                              code="native_readiness")
-        self.ready = True
 
-    async def admit(self, input_data: Any, tool_use_id: Any, context: Any) -> HookJSONOutput:
-        """Charge every native start before it runs, as Pi's /admit does."""
+
+class _Invocation:
+    """One execute call's options, policy hook and message translation."""
+
+    def __init__(self, backend: ClaudeBackend, request: core.AgentRequest, options: ClaudeAgentOptions,
+                 policy: ToolPolicy) -> None:
+        self.request, self.options, self.policy, self.model = request, options, policy, backend.model
+        self.audited = backend.audit_root is not None
+        self.binding = request.host_tools
+        self.endpoint: McpHostEndpoint | None = None
+        self.terminal, self.failure = cast(core.ResultEvent | None, None), cast(Exception | None, None)
+        self.session_id = self.stop_reason = self.last_model = cast(str | None, None)
+        self.interrupted = False
+        self._names: dict[str, str] = {}
+        self._skipped: set[str] = set()
+        options.hooks = {"PreToolUse": [HookMatcher(matcher=".*", hooks=[self.hook])]}
+
+    def serve(self, endpoint: McpHostEndpoint) -> None:
+        self.endpoint = endpoint
+        exempt_loopback_from_proxy(self.options.env)
+        self.options.mcp_servers = {HOST_SERVER: {"type": "http", "url": endpoint.mcp_url,
+                                                  "headers": {"Authorization": "Bearer " + endpoint.token}}}
+
+    def _host_served(self, name: object) -> bool:
+        return (self.endpoint is not None and isinstance(name, str) and name.startswith(_HOST_PREFIX)
+                and name.removeprefix(_HOST_PREFIX) in self.endpoint.schemas())
+
+    def _admit(self, call_id: str | None, name: object, arguments: object) -> str | None:
+        """Charge one native start before it runs; the MCP handler admits host calls itself."""
+        endpoint = self.endpoint
+        if endpoint is None or self._host_served(name):
+            return None
+        if not endpoint.current():
+            return "This attempt's host-tool authority is closed; no further tool runs"
+        if endpoint.binding.accepted:
+            return "structured_output was accepted and this assignment has ended; make no further tool calls"
+        try:
+            endpoint.binding.admit(call_id, name, arguments if isinstance(arguments, dict) else {})
+        except (HostToolRejected, HostToolFatal) as exc:
+            return str(exc)
+        return None
+
+    async def hook(self, input_data: object, tool_use_id: str | None, context: object) -> HookJSONOutput:
+        """The one PreToolUse decision; it never raises, because a raising SDK hook fails open."""
         del context
-        binding = self.binding
         try:
-            if not self.current():
-                return _read_only_deny("This attempt's host-tool authority is closed; no further tool runs")
-            if binding.accepted:
-                # Acceptance ended the assignment: deny the start without charging or failing it.
-                return _read_only_deny("structured_output was accepted and this assignment has ended; "
-                                       "make no further tool calls")
-            # Exact native host names bind to their binding names; other starts keep their own.
-            name = input_data.get("tool_name") if isinstance(input_data, dict) else None
-            if isinstance(name, str) and name.removeprefix(_HOST_TOOL_PREFIX) in self.schemas():
-                name = name.removeprefix(_HOST_TOOL_PREFIX)
-            binding.admit(tool_use_id, name, _tool_input(input_data), terminal=name == host_policy.NATIVE_SUBMIT)
-            return {}
-        except (HostToolRejected, HostToolFatal) as exc:
-            return _read_only_deny(str(exc))
+            payload = cast(dict[str, Any], input_data) if isinstance(input_data, dict) else {}
+            name, arguments = payload.get("tool_name"), payload.get("tool_input")
+            if (denial := self._admit(tool_use_id, name, arguments)) is not None:
+                return _deny(denial)
+            decision = evaluate_tool_call(self.policy, name, arguments)
+            return _deny(decision.reason) if isinstance(decision, Deny) else {}
         except Exception as exc:  # noqa: BLE001 - a raising hook would fail open
+            if self.endpoint is None:
+                return _deny("the tool call could not be checked")
             failure = HostToolFatal("Host admission failed unexpectedly", code="callback_failed",
-                                    preacceptance=not binding.possibly_accepted)
+                                    preacceptance=not self.endpoint.binding.possibly_accepted)
             failure.__cause__ = exc
-            return _read_only_deny(str(self.fail(failure)))
+            return _deny(str(self.endpoint.fail(failure)))
 
-    def _call(self, params: mcp_types.CallToolRequestParams) -> mcp_types.CallToolResult:
-        """Serve one admitted, correlated native call; failures become native tool errors."""
+    def request_event(self, effort: str | None) -> core.RequestEvent:
+        request, options = self.request, self.options
+        native = isinstance(request.output, core.JsonOutput)
+        return core.RequestEvent(prompt=request.prompt, system_prompt=request.instructions, model_name=self.model,
+                            session_id=options.resume, reasoning_effort=effort, output_schema=request.schema,
+                            controls=core.RequestControls(
+                                backend="claude", read_only=request.read_only,
+                                persist_session="no-session-persistence" not in options.extra_args,
+                                resumed=options.resume is not None,
+                                tool_count=len(options.tools) if isinstance(options.tools, list) else None,
+                                native_schema=False if native else None, host_tools=self.binding is not None,
+                                isolation="audit_root" if self.audited else None))
+
+    def translate(self, message: object) -> list[core.AgentEvent]:
+        if isinstance(message, sdk.AssistantMessage):
+            return self._assistant(message)
+        if isinstance(message, sdk.UserMessage):
+            return self._user(message)
+        if isinstance(message, sdk.ResultMessage):
+            return self._result(message)
+        return []
+
+    def _assistant(self, message: sdk.AssistantMessage) -> list[core.AgentEvent]:
+        self.last_model = getattr(message, "model", None) or self.last_model
+        self.stop_reason = getattr(message, "stop_reason", None) or self.stop_reason
+        self.session_id = getattr(message, "session_id", None) or self.session_id
+        events = [event for event in map(self._block, message.content) if event is not None]
+        message_id = getattr(message, "message_id", "") or ""
+        usage = _usage(getattr(message, "usage", None))
+        if usage.input_tokens is not None and usage.output_tokens is not None:
+            events.append(core.UsageEvent(scope="turn", usage=usage, model_name=self.last_model, message_id=message_id))
+        return [*events, core.TurnEndEvent(message_id=message_id, model_name=self.last_model)]
+
+    def _block(self, block: object) -> core.AgentEvent | None:
+        if isinstance(block, sdk.TextBlock) and block.text:
+            return core.TextEvent(text=block.text)
+        if isinstance(block, sdk.ThinkingBlock) and block.thinking:
+            return core.ThinkingEvent(text=block.thinking)
+        if not isinstance(block, sdk.ToolUseBlock):
+            return None
+        self._names[block.id] = block.name
+        if block.name == "StructuredOutput":  # the result arrives on the ResultMessage
+            self._skipped.add(block.id)
+            return None
+        return core.ToolStartEvent(id=block.id, name=block.name, input=block.input or {})
+
+    def _user(self, message: sdk.UserMessage) -> list[core.AgentEvent]:
+        events: list[core.AgentEvent] = []
+        for block in message.content:
+            if not isinstance(block, sdk.ToolResultBlock):
+                continue
+            name = self._names.get(block.tool_use_id)
+            if self.endpoint is not None and self.endpoint.current() and not self._host_served(name):
+                # A start the CLI refused before PreToolUse still counts once; a failure is retained.
+                with suppress(HostToolFatal):
+                    self.endpoint.binding.observe_start(block.tool_use_id, name)
+            if block.tool_use_id in self._skipped:
+                continue
+            content = block.content
+            output = content if isinstance(content, str) else "" if content is None else json.dumps(
+                content, ensure_ascii=False)
+            events.append(core.ToolResultEvent(id=block.tool_use_id, output=output, is_error=bool(block.is_error)))
+        return events
+
+    def _result(self, message: sdk.ResultMessage) -> list[core.AgentEvent]:
+        self.session_id = message.session_id or self.session_id
+        models, provider = _model_usage(getattr(message, "model_usage", None) or {})
+        if self.last_model is None and len(models) == 1:
+            self.last_model = next(iter(models))
+        events: list[core.AgentEvent] = []
+        if self.binding is not None:
+            # Host acceptance is the result (result_event); native completion settles it separately.
+            self.binding.native_settled = self.binding.accepted and not message.is_error
+        cost = message.total_cost_usd
+        if cost is not None or message.usage is not None or models:
+            events.append(core.UsageEvent(scope="total", usage=_usage(message.usage), cost_usd=cost,
+                                     cost_source="reported" if cost is not None else None,
+                                     model_name=self.last_model, provider_name=provider, models=models or None))
+        self.terminal = self.result_event(message.structured_output, provider, message)
+        if not message.is_error:
+            return events
+        fatal = self.binding.fatal_error if self.binding is not None else None
+        detail = message.result or message.subtype or "unknown error"
+        self.failure = fatal or ClaudeAgentError(f"Claude agent run failed: {detail}")
+        return [*events, self.terminal]
+
+    def result_event(self, structured: object, provider: str | None,
+                     message: sdk.ResultMessage | None = None) -> core.ResultEvent:
+        if self.binding is not None:
+            structured = self.binding.accepted_result
+        persisted = "no-session-persistence" not in self.options.extra_args
+        ok = message is None or not message.is_error
+        token = (core.ContinuationToken(backend="claude", data={"session_id": self.session_id})
+                 if persisted and self.session_id and ok else None)
+        reason = getattr(message, "stop_reason", None) or self.stop_reason or (message.subtype if message else None)
+        return core.ResultEvent(
+            structured_output=structured, continuation=token, model_name=self.last_model, provider_name=provider,
+            session_id=self.session_id, finish_reason=reason, duration_ms=getattr(message, "duration_ms", None),
+            duration_api_ms=getattr(message, "duration_api_ms", None))
+
+    async def check(self, client: ClaudeSDKClient) -> None:
+        """Raise a terminal error result; a terminal host failure interrupts the conversation, not instantly."""
+        if self.failure is not None:
+            raise self.failure
+        failed = self.binding is not None and self.binding.fatal_error is not None
+        if failed and not self.interrupted and self.terminal is None:
+            self.interrupted = True
+            await client.interrupt()
+
+    async def abandon(self, client: ClaudeSDKClient, response: AsyncIterator[object], *, closing: bool) -> None:
+        """Revoke the attempt and interrupt an unfinished turn, so the CLI exits on stdin EOF at once."""
+        if self.binding is not None:
+            self.binding.close_attempt()
+        with anyio.move_on_after(_READY_TIMEOUT_S, shield=True):
+            if self.terminal is None:
+                await client.interrupt()
+            if self.terminal is None and closing:
+                _ = [message async for message in response]
+
+    def final_error(self) -> Exception | None:
         binding = self.binding
-        try:
-            call_id = params.meta.get(_TOOL_USE_ID_META) if params.meta is not None else None
-            arguments = params.arguments if params.arguments is not None else {}
-            if not self.current():
-                raise HostToolRejected("This attempt's host-tool authority is closed; the call was not served",
-                                       code="authority_closed")
-            if binding.accepted:
-                # A sibling admitted before acceptance is refused without failing the accepted assignment.
-                raise HostToolRejected("structured_output was accepted and this assignment has ended; "
-                                       "the call was not served", code="authority_closed")
-            if not host_policy._valid_call_id(call_id):
-                raise self.fatal("Native MCP call has no host-correlated tool identity", code="native_correlation")
-            if params.name != host_policy.NATIVE_SUBMIT:
-                return _host_tool_result(binding.call(call_id, params.name, arguments))
-            result = binding.submit(call_id, arguments)
-            # Acceptance closes authority at once: later or sibling starts are denied, never charged.
-            binding.close_authority()
-            return _host_tool_result(dict(result))
-        except (HostToolRejected, HostToolFatal) as exc:
-            error = str(exc)
-        except Exception as exc:  # noqa: BLE001 - the native result must stay a typed tool error
-            failure = HostToolFatal("Host tool callback failed unexpectedly", code="callback_failed",
-                                    preacceptance=not binding.possibly_accepted)
-            failure.__cause__ = exc
-            error = str(self.fail(failure))
-        return mcp_types.CallToolResult(content=[mcp_types.TextContent(type="text", text=error)], is_error=True)
-
-    async def close(self) -> None:
-        await super().close()
-        # The SDK closes its bridge when the client disconnects; a live session is unfinished cleanup.
-        self.closed = self._sessions == 0
-
-
-_CLAUDE_EFFORT_LEVELS: frozenset[str] = frozenset(("low", "medium", "high", "xhigh", "max"))
-
-
-def _claude_effort(value: str | None) -> EffortLevel | None:
-    """Narrow a resolved reasoning effort to the SDK's ``EffortLevel``.
-
-    Raises at construction rather than letting an unsupported level reach the
-    CLI as ``--effort <junk>``, which fails mid-run with an opaque message.
-    """
-    if value is None:
-        return None
-    if value not in _CLAUDE_EFFORT_LEVELS:
-        raise ValueError(
-            f"Claude backend does not support reasoning effort {value!r}; "
-            f"expected one of {sorted(_CLAUDE_EFFORT_LEVELS)}"
-        )
-    return cast(EffortLevel, value)
-
-
-def _native_capacity(raw: dict[str, Any] | None) -> DiagnosticEvent:
-    """Model limits Claude reports only in terminal usage; it offers no preflight output limit."""
-    models = [usage for usage in (raw or {}).values() if isinstance(usage, dict)]
-
-    def limit(key: str) -> int | None:
-        values = {usage.get(key) for usage in models}
-        value = values.pop() if len(values) == 1 else None
-        return value if type(value) is int and value > 0 else None
-
-    return DiagnosticEvent(code="claude_native_capacity", message="Native model limits", metadata={
-        "context_window": limit("contextWindow"), "max_tokens": limit("maxOutputTokens"),
-        "source": "terminal_model_usage", "preflight": "unavailable",
-    })
-
-
-def _model_usage_totals(raw: dict[str, Any] | None) -> dict[str, ModelUsageTotals] | None:
-    """Select public billing fields instead of exporting the SDK's raw payload."""
-    if not raw:
-        return None
-    return {
-        model: ModelUsageTotals(
-            model_name=usage.get("canonicalModel") or model,
-            provider_name=usage.get("provider"),
-            input_tokens=_total_input_tokens({
-                "input_tokens": usage.get("inputTokens"),
-                "cache_read_input_tokens": usage.get("cacheReadInputTokens"),
-                "cache_creation_input_tokens": usage.get("cacheCreationInputTokens"),
-            }),
-            output_tokens=usage.get("outputTokens"),
-            cached_tokens=usage.get("cacheReadInputTokens"),
-            cache_creation_tokens=usage.get("cacheCreationInputTokens"),
-            cost_usd=usage.get("costUSD"),
-        )
-        for model, usage in raw.items()
-    }
+        if binding is None or binding.fatal_error is not None or binding.closed:
+            return None if binding is None else binding.fatal_error
+        return UnsubmittedTurn("Claude completed its turn without an accepted structured_output submission")
 
 
 class ClaudeBackend:
     """Translate Claude SDK messages into the unified AgentEvent stream."""
 
-    supports_host_tools = True
-
-    def __init__(
-        self,
-        model: str,
-        *,
-        reasoning_effort: str | None = None,
-        audit_root: Path | None = None,
-        audit_outward_symlinks: frozenset[Path] = frozenset(),
-        execution_input: BackendExecutionInput | None = None,
-    ):
-        self.model = model
-        self.reasoning_effort = _claude_effort(reasoning_effort)
-        self._execution_input = execution_input
+    def __init__(self, model: str | None = None, *, reasoning_effort: str | None = None,
+                 execution_input: core.BackendExecutionInput | None = None, audit_root: Path | None = None,
+                 audit_outward_symlinks: frozenset[Path] = frozenset()) -> None:
+        if reasoning_effort is not None and reasoning_effort not in _EFFORTS:
+            raise ValueError(f"Claude backend does not support reasoning effort {reasoning_effort!r}; "
+                             f"expected one of {sorted(_EFFORTS)}")
+        self.model = model or DEFAULT_CLAUDE_MODEL
+        self.reasoning_effort = cast(sdk.EffortLevel | None, reasoning_effort)
+        self._execution = execution_input or core.BackendExecutionInput.from_environment(os.environ, backend="claude")
         self.audit_root = audit_root.resolve(strict=True) if audit_root is not None else None
-        self.audit_root_isolation = AUDIT_ROOT_ISOLATION if self.audit_root is not None else None
-        self.input_transport = InputTransport.EXACT_PATHS if self.audit_root is None else InputTransport.INLINE
-        lexical_links = frozenset(
-            Path(os.path.abspath(path)) for path in audit_outward_symlinks
-        )
-        if self.audit_root is None and lexical_links:
+        links = frozenset(Path(os.path.abspath(path)) for path in audit_outward_symlinks)
+        if self.audit_root is None and links:
             raise ValueError("audit_outward_symlinks requires audit_root")
-        if self.audit_root is not None and any(
-            not path.is_relative_to(self.audit_root) for path in lexical_links
-        ):
+        if self.audit_root is not None and any(not path.is_relative_to(self.audit_root) for path in links):
             raise ValueError("audit_outward_symlinks must be inside audit_root")
-        self.audit_outward_symlinks = lexical_links
-        audit_symlinks = (
-            lexical_links | _audit_symlink_inventory(self.audit_root)
-            if self.audit_root is not None
-            else frozenset()
-        )
-        self._audit_root_guard = (
-            _build_audit_root_guard(self.audit_root, audit_symlinks)
-            if self.audit_root is not None
-            else None
-        )
-        if execution_input is not None:
-            self.fanout_concurrency = execution_input.fanout_concurrency
-            self.retry_policy = execution_input.retry_policy
-        else:
-            self.fanout_concurrency = fanout_concurrency_from_environment(os.environ, 8)
+        self.audit_policy = None if self.audit_root is None else ToolPolicy(
+            allowed=frozenset(_AUDIT_TOOLS), audit_root=str(self.audit_root),
+            audit_symlinks=frozenset(map(str, links)) | symlink_inventory(self.audit_root))
+        self.input_transport = core.InputTransport.INLINE if self.audit_root else core.InputTransport.EXACT_PATHS
+        self.capabilities = core.BackendCapabilities(
+            host_tools=True, fanout_concurrency=self._execution.fanout_concurrency,
+            retry=self._execution.retry_policy, audit_root=self.audit_root)
         self._active_clients: set[ClaudeSDKClient] = set()
 
     def bind_review_context(self, original_source: Path) -> dict[str, object]:
-        """Opaque identity of this adapter's native selection, without credentials or environment.
+        del original_source  # only the selected model, effort and pinned SDK; native auth stays live
+        return selection_identity(self.model, self.reasoning_effort, _sdk_version)
 
-        Claude's native authentication and user settings stay live; only the
-        selected model, effort and pinned SDK are identified.
-        """
-        del original_source
-        selection = json.dumps([self.model, self.reasoning_effort, _sdk_version]).encode()
-        return {"configuration_identity": hashlib.sha256(selection).hexdigest()}
-
-    async def execute(
-        self,
-        cwd: Path,
-        prompt: str,
-        output_schema: dict[str, Any] | None = None,
-        continuation: ContinuationToken | None = None,
-        read_only: bool = False,
-        persist_session: bool = True,
-        review_instructions: str | None = None,
-        host_tools: HostToolBinding | None = None,
-    ) -> AsyncGenerator[AgentEvent, None]:
-        """Yield normalized SDK events; error results raise ClaudeAgentError.
-
-        Resume only Claude tokens, using the original input token on each retry;
-        foreign tokens cold-start. Preserve specialist agent names verbatim.
-
-        read_only is enforced by PreToolUse hooks: allowed_tools does not restrict
-        tools under bypassPermissions. persist_session=False suppresses the terminal continuation token.
-
-        host_tools serves the binding's tools and terminal ``structured_output``
-        from a fresh invocation-local SDK MCP server; ``review_instructions`` become
-        its system prompt. Its result is the host-accepted submission, never prose.
-        """
-        if host_tools is not None:
-            if (self.audit_root is not None or continuation is not None
-                    or not read_only or persist_session or output_schema is None):
-                raise ValueError("Claude host tools require a fresh, nonpersistent read-only invocation with a "
-                                 "terminal schema, without audit isolation or continuation")
-            host_tools.configure_schema(output_schema)
-        elif review_instructions is not None:
+    def _validate(self, cwd: Path, request: core.AgentRequest) -> None:
+        host = request.host_tools
+        if host is not None:
+            if (self.audit_root is not None or request.continuation is not None or not request.read_only
+                    or request.persist_session):
+                raise ValueError("Claude host tools require a fresh, nonpersistent read-only invocation "
+                                 "without audit isolation or continuation")
+            host.configure_schema(request.schema or {})
+        elif request.instructions is not None:
             raise ValueError("Claude review instructions are served only with host tools")
-        audit_root = self.audit_root
-        audit_guard = self._audit_root_guard
-        if audit_root is not None:
-            try:
-                resolved_cwd = cwd.resolve(strict=True)
-            except (OSError, RuntimeError, ValueError) as exc:
-                raise ClaudeAgentError(
-                    "audit isolation requires an existing canonical cwd"
-                ) from exc
-            if resolved_cwd != audit_root:
-                raise ClaudeAgentError("audit isolation requires the bound audit root cwd")
-            if not read_only:
-                raise ClaudeAgentError("audit isolation requires read_only=True")
-            if continuation is not None:
-                raise ClaudeAgentError("audit isolation does not allow continuation")
-            persist_session = False
+        if self.audit_root is None:
+            return
+        try:
+            resolved = cwd.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ClaudeAgentError("audit isolation requires an existing canonical cwd") from exc
+        if resolved != self.audit_root:
+            raise ClaudeAgentError("audit isolation requires the bound audit root cwd")
+        if not request.read_only or request.continuation is not None:
+            raise ClaudeAgentError("audit isolation requires read_only=True and allows no continuation")
 
-        effort = self.reasoning_effort
-        # The host tool is the only submission authority; native StructuredOutput stays for other contracts.
-        output_format = (
-            {"type": "json_schema", "schema": output_schema}
-            if output_schema and host_tools is None
-            else None
-        )
-
-        # Permission preapproval does not restrict tools under bypassPermissions;
-        # PreToolUse guards enforce mutation, background-task, and audit boundaries.
+    def _options(self, cwd: Path, request: core.AgentRequest) -> tuple[ClaudeAgentOptions, ToolPolicy]:
+        host, audit = request.host_tools, self.audit_root
+        schema = request.schema if host is None and isinstance(request.output, core.JsonOutput) else None
+        persist = request.persist_session and audit is None
         options = ClaudeAgentOptions(
-            cwd=str(audit_root if audit_guard is not None else cwd),
-            permission_mode="bypassPermissions",
-            model=self.model,
-            output_format=output_format,
-            max_buffer_size=10 * 1024 * 1024,
-            extra_args={"no-session-persistence": None} if not persist_session else {},
-            effort=effort,
-        )
-        pre_tool_use_hooks: list[HookCallback]
-        if audit_guard is not None:
-            assert audit_root is not None
-            options.tools = list(_AUDIT_TOOLS)
-            options.allowed_tools = list(_AUDIT_TOOLS)
-            options.mcp_servers = {}
-            options.strict_mcp_config = True
-            options.setting_sources = []
-            options.skills = []
-            options.plugins = []
-            options.agents = None
-            options.env = _audit_cli_env(
-                audit_root,
-                base_environment=(
-                    self._execution_input.child_environment()
-                    if self._execution_input is not None
-                    else None
-                ),
-            )
-            pre_tool_use_hooks = [audit_guard]
-        else:
-            options.allowed_tools = ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
-            options.setting_sources = ["user"]
-            options.env = {
-                **(self._execution_input.child_environment() if self._execution_input is not None else {}),
-                **_CLI_ENV,
-            }
-            pre_tool_use_hooks = [_dangerous_command_guard, _background_bash_guard]
-            if host_tools is not None:
-                # Exact host names beside the native inspection tools; strict MCP config
-                # excludes user servers, so no other MCP tool is offered.
-                host_names = [_HOST_TOOL_PREFIX + name for name in (*sorted(host_tools.host_tools),
-                                                                    host_policy.NATIVE_SUBMIT)]
-                options.tools = list(_HOST_NATIVE_TOOLS)
-                options.allowed_tools = [*_HOST_NATIVE_TOOLS, *host_names]
-                options.strict_mcp_config = True
-                options.system_prompt = review_instructions
-                pre_tool_use_hooks.append(_host_read_only_guard(frozenset(host_names)))
-            elif read_only:
-                pre_tool_use_hooks.append(_read_only_guard)
-        options.hooks = {
-            "PreToolUse": [HookMatcher(matcher=_READ_ONLY_HOOK_MATCHER, hooks=pre_tool_use_hooks)]
-        }
+            cwd=str(audit or cwd), permission_mode="bypassPermissions", model=self.model,
+            output_format={"type": "json_schema", "schema": schema} if schema else None,
+            max_buffer_size=10 * 1024 * 1024, effort=self.reasoning_effort,
+            extra_args={} if persist else {"no-session-persistence": None},
+            env={**self._execution.child_environment(), **_CLI_ENV})
+        token = request.continuation
+        if token is not None and token.backend == "claude" and token.data.get("session_id"):
+            options.resume = token.data["session_id"]
+        if audit is not None and self.audit_policy is not None:
+            options.tools, options.allowed_tools = list(_AUDIT_TOOLS), list(_AUDIT_TOOLS)
+            options.mcp_servers, options.strict_mcp_config, options.setting_sources = {}, True, []
+            options.skills, options.plugins, options.agents = [], [], None
+            options.env = _audit_cli_env(audit, self._execution.child_environment())
+            return options, self.audit_policy
+        options.allowed_tools, options.setting_sources = list(_ORDINARY_TOOLS), ["user"]
+        if host is not None:
+            # Exact host names beside the inspection tools; strict MCP config excludes user servers.
+            names = [_HOST_PREFIX + name for name in (*sorted(host.host_tools), "structured_output")]
+            options.tools, options.allowed_tools = list(_HOST_NATIVE_TOOLS), [*_HOST_NATIVE_TOOLS, *names]
+            options.strict_mcp_config, options.system_prompt = True, request.instructions
+            return options, ToolPolicy(allowed=frozenset(options.allowed_tools), shell_tools=_BASH,
+                                       read_only_shell=True)
+        if request.read_only:
+            return options, ToolPolicy(allowed=frozenset({"Read", "Grep", "Glob", "Bash", "StructuredOutput"}),
+                                       shell_tools=_BASH, read_only_shell=True)
+        return options, ToolPolicy(shell_tools=_BASH)
 
-        # Resume the prior conversation when the caller threaded a claude-minted
-        # token through. Options stay otherwise byte-stable so prefix caching
-        # survives.
-        if continuation is not None and continuation.backend == "claude":
-            resume_id = continuation.data.get("session_id")
-            if resume_id:
-                options.resume = resume_id
-
-        # Record exact applied options, including resume only for an accepted Claude token.
-        resume_applied = (
-            continuation is not None
-            and continuation.backend == "claude"
-            and bool(continuation.data.get("session_id"))
-        )
-        allowed_tools = options.allowed_tools
-        audit_tools = options.allowed_tools if audit_guard is not None else None
-        audit_tools_count = len(audit_tools) if audit_tools else None
-        audit_tools_present = bool(audit_tools) if audit_tools is not None else None
-
-        structured_result: Any = None
-        # SDK session id from the terminal ResultMessage; minted into the
-        # ContinuationToken so a later call can --resume this conversation.
-        session_id: str | None = None
-        # Latest AssistantMessage.model, stamped on the trailing CostEvent so the
-        # recorder can upgrade the generic ``"claude"`` label to the real SDK id.
-        last_assistant_model: str | None = None
-        last_stop_reason: str | None = None
-        # StructuredOutput ToolUseBlocks are skipped (result comes via
-        # ResultMessage.structured_output); track their IDs so the matching
-        # ToolResultBlocks aren't logged as unmatched_tool_results.
-        skipped_tool_ids: set[str] = set()
-        tool_names: dict[str, str] = {}
-        terminal_result: ResultEvent | None = None
-
-        lifecycle = current_backend_lifecycle() if host_tools is not None else None
-        if lifecycle is not None:
-            lifecycle.activate(response_idle_timeout_s=None, tool_idle_timeout_s=None, backend="claude")
-        yield RequestEvent(
-            prompt=prompt,
-            system_prompt=review_instructions,
-            model_name=self.model,
-            session_id=options.resume,
-            reasoning_effort=effort,
-            output_schema=output_schema,
-            config=ClaudeRequestConfig(
-                tools_count=len(options.tools) if isinstance(options.tools, list) else None,
-                read_only=read_only,
-                persist_session=persist_session,
-                continuation_mode="resume" if resume_applied else "fresh",
-                model_mode="single",
-                permission_mode="bypassPermissions",
-                allowed_tools_count=len(allowed_tools) if allowed_tools else None,
-                allowed_tools_present=bool(allowed_tools),
-                audit_tools_count=audit_tools_count,
-                audit_tools_present=audit_tools_present,
-                setting_sources_present=bool(options.setting_sources),
-                native_output_format=output_format is not None,
-                buffer_limit_bytes=10 * 1024 * 1024,
-                hooks_enabled=True,
-            ),
-            model_source="configured",
-            session_source="host_generated" if resume_applied else None,
-        )
-
+    async def execute(self, cwd: Path, request: core.AgentRequest) -> AsyncGenerator[core.AgentEvent]:
+        """Yield SDK events; an error raises after its terminal evidence. Only Claude tokens resume."""
+        self._validate(cwd, request)
+        invocation = _Invocation(self, request, *self._options(cwd, request))
+        if (lifecycle := current_lifecycle()) is not None:
+            lifecycle.activate("claude")
+        yield invocation.request_event(self.reasoning_effort)
         async with AsyncExitStack() as attempt:
-            endpoint: _ClaudeHostEndpoint | None = None
-            if host_tools is not None:
-                binding, collector = host_tools, lifecycle
-                if collector is not None:
-                    # Recorded after the attempt's endpoint closes, on every exit path.
-                    attempt.callback(lambda: collector.host_tools_closed(
-                        native_settled=binding.native_settled, cleanup_complete=binding.cleanup_complete,
-                        calls=binding.calls, rejections=binding.rejections))
-                endpoint = await attempt.enter_async_context(host_tools.attempt(_ClaudeHostEndpoint))
-                # A fresh server and admission hook belong to this attempt alone.
-                options.mcp_servers = {_HOST_SERVER: {"type": "sdk", "name": _HOST_SERVER,
-                                                      "instance": endpoint.server}}
-                assert options.hooks is not None
-                options.hooks["PreToolUse"].append(
-                    HookMatcher(matcher=_READ_ONLY_HOOK_MATCHER, hooks=[endpoint.admit]))
-            if self._execution_input is not None:
-                client: ClaudeSDKClient
-                client = _RunLocalClaudeSDKClient(
-                    options=options,
-                    transport=_RunLocalSubprocessCLITransport(
-                        options, environment=dict(options.env)
-                    ),
-                    initialize_timeout_s=_run_local_initialize_timeout_s(
-                        dict(options.env)
-                    ),
-                )
-            else:
-                client = ClaudeSDKClient(options=options)
-
-            await attempt.enter_async_context(client)
-            if host_tools is not None:
+            binding = invocation.binding
+            if binding is not None:
+                invocation.serve(await attempt.enter_async_context(binding.attempt(
+                    lambda bound: McpHostEndpoint(bound, native_owner="Claude", tool_meta=_HOST_TOOL_META))))
+            client = await attempt.enter_async_context(ClaudeSDKClient(options=invocation.options))
+            if binding is not None:
                 # Unwinding revokes this attempt before the client disconnects: closure first.
-                attempt.callback(host_tools.close_attempt)
+                attempt.callback(binding.close_attempt)
             self._active_clients.add(client)
-            response = client.receive_response()
-            response_terminated = False
-            interrupted = False
-            try:
-                if endpoint is not None:
-                    await endpoint.confirm_ready(client)
-                await client.query(prompt)
-                async for msg in response:
-                    if isinstance(msg, AssistantMessage):
-                        msg_model = getattr(msg, "model", None)
-                        if isinstance(msg_model, str) and msg_model:
-                            last_assistant_model = msg_model
-                        last_stop_reason = getattr(msg, "stop_reason", None) or last_stop_reason
-                        session_id = getattr(msg, "session_id", None) or session_id
-                        for block in msg.content:
-                            if isinstance(block, TextBlock) and block.text:
-                                yield TextEvent(text=block.text)
-                            elif isinstance(block, ThinkingBlock) and block.thinking:
-                                yield ThinkingEvent(text=block.thinking)
-                            elif isinstance(block, ToolUseBlock):
-                                tool_names[block.id] = block.name
-                                if block.name == "StructuredOutput":
-                                    # Drift guard: StructuredOutput must stay in the read-only
-                                    # allow-set, else this passthrough becomes a mutation hole.
-                                    assert "StructuredOutput" in _READ_ONLY_ALLOWED_TOOLS, (
-                                        "StructuredOutput must remain in _READ_ONLY_ALLOWED_TOOLS "
-                                        "to preserve the read_only non-mutation contract"
-                                    )
-                                    skipped_tool_ids.add(block.id)
-                                    continue
-                                yield ToolStartEvent(
-                                    id=block.id,
-                                    name=block.name,
-                                    input=block.input or {},
-                                )
-                        # EVNT-06: MetricsEvent per AssistantMessage keyed by message_id.
-                        # Rename SDK input/output_tokens → prompt/completion_tokens; cost_usd
-                        # is None per-message (only on ResultMessage). Skip when either token
-                        # count is missing (EVNT-02 types both as required int).
-                        msg_usage = getattr(msg, "usage", None)
-                        if (
-                            msg_usage is not None
-                            and msg_usage.get("input_tokens") is not None
-                            and msg_usage.get("output_tokens") is not None
-                        ):
-                            total_input = _total_input_tokens(msg_usage)
-                            assert total_input is not None  # guarded by input_tokens check above
-                            yield MetricsEvent(
-                                message_id=getattr(msg, "message_id", "") or "",
-                                prompt_tokens=total_input,
-                                completion_tokens=msg_usage["output_tokens"],
-                                cached_tokens=msg_usage.get("cache_read_input_tokens"),
-                                cost_usd=None,
-                                model_name=last_assistant_model,
-                                cache_creation_tokens=msg_usage.get("cache_creation_input_tokens"),
-                                measurement_source="message_end",
-                            )
-                        yield TurnEndEvent(message_id=getattr(msg, "message_id", "") or "")
+            attempt.callback(self._active_clients.discard, client)
+            stream = self._converse(client, invocation)
+            # Closing the conversation first interrupts and drains it before the client disconnects.
+            attempt.push_async_callback(stream.aclose)
+            async for event in stream:
+                yield event
 
-                    elif isinstance(msg, UserMessage):
-                        for user_block in msg.content:
-                            if isinstance(user_block, ToolResultBlock):
-                                if endpoint is not None and endpoint.current():
-                                    # A start the CLI refused before PreToolUse still counts once.
-                                    with suppress(HostToolFatal):  # retained; the conversation stops below
-                                        endpoint.binding.observe_start(
-                                            user_block.tool_use_id, tool_names.get(user_block.tool_use_id))
-                                if user_block.tool_use_id in skipped_tool_ids:
-                                    skipped_tool_ids.discard(user_block.tool_use_id)
-                                    continue
-                                content = user_block.content
-                                content_str = content if isinstance(content, str) else (
-                                    json.dumps(content, ensure_ascii=False) if content is not None else ""
-                                )
-                                yield ToolResultEvent(
-                                    id=user_block.tool_use_id,
-                                    output=content_str,
-                                    is_error=user_block.is_error or False,
-                                )
+    async def _converse(self, client: ClaudeSDKClient, invocation: _Invocation) -> AsyncGenerator[core.AgentEvent]:
+        response = client.receive_response()
+        try:
+            if invocation.endpoint is not None:
+                await _confirm_ready(client, invocation.endpoint)
+            await client.query(invocation.request.prompt)
+            async for message in response:
+                for event in invocation.translate(message):
+                    yield event
+                await invocation.check(client)
+            yield invocation.terminal or invocation.result_event(None, None)
+            if (error := invocation.final_error()) is not None:
+                raise error
+        except (GeneratorExit, asyncio.CancelledError) as stop:
+            await invocation.abandon(client, response, closing=isinstance(stop, GeneratorExit))
+            raise
 
-                    elif isinstance(msg, ResultMessage):
-                        response_terminated = True
-                        session_id = getattr(msg, "session_id", None) or session_id
-                        raw_usage = getattr(msg, "model_usage", None)
-                        model_usage = _model_usage_totals(raw_usage)
-                        if last_assistant_model is None and model_usage and len(model_usage) == 1:
-                            last_assistant_model = next(iter(model_usage.values())).model_name
-                        providers = {entry.provider_name for entry in (model_usage or {}).values()
-                                     if entry.provider_name is not None}
-                        provider = next(iter(providers)) if len(providers) == 1 else None
-                        if host_tools is not None:
-                            # Host acceptance is the result; native completion settles it separately.
-                            structured_result = host_tools.accepted_result
-                            host_tools.native_settled = host_tools.accepted and not msg.is_error
-                            yield _native_capacity(raw_usage)
-                        elif msg.structured_output is not None:
-                            structured_result = msg.structured_output
-                        # Emit cost when either cost or usage exists. Anthropic input excludes
-                        # cache reads/writes; fold both in while retaining the cached subset.
-                        result_usage = getattr(msg, "usage", None)
-                        if msg.total_cost_usd is not None or result_usage is not None or model_usage:
-                            usage = result_usage or {}
-                            yield CostEvent(
-                                cost_usd=msg.total_cost_usd,
-                                input_tokens=_total_input_tokens(usage),
-                                output_tokens=usage.get("output_tokens"),
-                                cached_tokens=usage.get("cache_read_input_tokens"),
-                                model_name=last_assistant_model,
-                                provider_name=provider,
-                                cache_creation_tokens=usage.get("cache_creation_input_tokens"),
-                                model_usage=model_usage,
-                                measurement_source="terminal",
-                                cost_source="reported" if msg.total_cost_usd is not None else None,
-                            )
-                        terminal_result = ResultEvent(
-                            structured_output=structured_result,
-                            continuation=(
-                                ContinuationToken(backend="claude", data={"session_id": session_id})
-                                if persist_session and session_id and not msg.is_error else None
-                            ),
-                            model_name=last_assistant_model,
-                            provider_name=provider,
-                            session_id=session_id,
-                            finish_reason=getattr(msg, "stop_reason", None) or last_stop_reason or msg.subtype,
-                            duration_ms=getattr(msg, "duration_ms", None),
-                            duration_api_ms=getattr(msg, "duration_api_ms", None),
-                        )
-                        if msg.is_error:
-                            yield terminal_result
-                            if host_tools is not None and host_tools.fatal_error is not None:
-                                raise host_tools.fatal_error
-                            detail = msg.result or msg.subtype or "unknown error"
-                            raise ClaudeAgentError(f"Claude agent run failed: {detail}")
-                    if (host_tools is not None and host_tools.fatal_error is not None
-                            and not interrupted and not response_terminated):
-                        # A terminal host failure stops this conversation, though not instantly.
-                        interrupted = True
-                        await client.interrupt()
-
-                yield terminal_result or ResultEvent(
-                    structured_output=structured_result,
-                    model_name=last_assistant_model,
-                    session_id=session_id,
-                    finish_reason=last_stop_reason,
-                    continuation=(
-                        ContinuationToken(
-                            backend="claude",
-                            data={"session_id": session_id},
-                        )
-                        if persist_session and session_id
-                        else None
-                    ),
-                )
-                if host_tools is not None and host_tools.fatal_error is not None:
-                    raise host_tools.fatal_error
-                if host_tools is not None and not host_tools.closed:
-                    # Neither accepted nor failed.
-                    raise UnsubmittedTurn("Claude completed its turn without an accepted structured_output submission")
-            except GeneratorExit:
-                if host_tools is not None:
-                    host_tools.close_attempt()
-                if not response_terminated:
-                    await client.interrupt()
-                    async for _ in response:
-                        pass
-                raise
-            finally:
-                self._active_clients.discard(client)
-
-    async def cancel(self) -> None:
-        """Interrupt each active client in turn; propagate any interruption error."""
+    async def cancel(self) -> None:  # interrupt each active client; an interruption error propagates
         for client in list(self._active_clients):
             await client.interrupt()

@@ -94,7 +94,7 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
     import daydream.git_ops.immutable  # noqa: F401
     import daydream.immutable_review  # noqa: F401
     import daydream.producer_provenance  # noqa: F401
-    import daydream.retry_policy  # noqa: F401
+    import daydream.retry  # noqa: F401
     from daydream.artifacts.models import ArtifactTreeSnapshot
     from daydream.dataset_capture import capture_run_record
     from daydream.pr_comment_renderer import render_run_info_block

@@ -17,10 +17,6 @@ from daydream.trajectory.context import (
     current_session_id as current_session_id,
     get_current_recorder as get_current_recorder,
 )
-from daydream.trajectory.generation import (
-    MAX_PENDING_GENERATION_DRAFTS as MAX_PENDING_GENERATION_DRAFTS,
-    MAX_RETAINED_CHOICE_BYTES as MAX_RETAINED_CHOICE_BYTES,
-)
 from daydream.trajectory.invocation import INCOMPLETE_CALL_CONTENT as INCOMPLETE_CALL_CONTENT, Invocation as Invocation
 from daydream.trajectory.layout import (
     DOCUMENT_SUFFIX as DOCUMENT_SUFFIX,

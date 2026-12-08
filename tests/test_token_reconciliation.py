@@ -12,13 +12,13 @@ import pytest
 from daydream.agent import run_agent
 from daydream.backends import (
     AgentEvent,
-    CostEvent,
-    MetricsEvent,
     ResultEvent,
     TextEvent,
+    TokenUsage,
     ToolResultEvent,
     ToolStartEvent,
     TurnEndEvent,
+    UsageEvent,
 )
 from daydream.trajectory import DaydreamPhase
 from tests.harness.backend import ScriptedBackend
@@ -30,20 +30,19 @@ from tests.harness.trajectory import (
 
 # -- Per-phase session totals (one run_agent call per phase) -----------------
 # Claude-shaped stream: near-constant single-digit completion_tokens per
-# message, with the authoritative whole-call session total on the CostEvent.
+# message, with the authoritative whole-call session total on the total UsageEvent.
 _PHASE_SESSION_TOTALS: list[int] = [66_737, 60_000, 55_000]
 PHASES = [DaydreamPhase.REVIEW, DaydreamPhase.FIX, DaydreamPhase.TEST]
 
 
 def _make_backend(turn_idx: int) -> ScriptedBackend:
     """Claude-shaped usage: single-digit per-message completion followed by
-    an authoritative per-call CostEvent, in real SDK emission order."""
+    an authoritative per-call total, in real SDK emission order."""
     return ScriptedBackend(events=[TextEvent(text=f"turn {turn_idx + 1} output"),
-            MetricsEvent(message_id=f"msg_{turn_idx:02d}", prompt_tokens=[100, 150, 200][turn_idx],
-                completion_tokens=12,   # near-constant single digit (SDK bug shape)
-                cached_tokens=None, cost_usd=None,
-            ), TurnEndEvent(message_id=f"msg_{turn_idx:02d}"), CostEvent(cost_usd=0.5, input_tokens=600,
-                      output_tokens=_PHASE_SESSION_TOTALS[turn_idx], cached_tokens=None),
+            # near-constant single-digit completion (SDK bug shape)
+            UsageEvent("turn", TokenUsage([100, 150, 200][turn_idx], 12), message_id=f"msg_{turn_idx:02d}"),
+            TurnEndEvent(message_id=f"msg_{turn_idx:02d}"),
+            UsageEvent("total", TokenUsage(600, _PHASE_SESSION_TOTALS[turn_idx]), cost_usd=0.5),
             ResultEvent(structured_output=None, continuation=None),
         ], model="mock-model",
     )
@@ -63,9 +62,9 @@ async def _run_write_agent(tmp_path: Path, *, content: str) -> dict[str, Any]:
     events: list[AgentEvent] = [TextEvent(text="turn 0"),
         ToolStartEvent(id="w1", name="Write", input={"file_path": "/tmp/f.txt", "content": content}),
         ToolResultEvent(id="w1", output="ok", is_error=False),
-        MetricsEvent(message_id="m0", prompt_tokens=100, completion_tokens=10, cached_tokens=None, cost_usd=None),
+        UsageEvent("turn", TokenUsage(100, 10), message_id="m0"),
         TurnEndEvent(message_id="m0"),
-        CostEvent(cost_usd=0.5, input_tokens=600, output_tokens=66_737, cached_tokens=None),
+        UsageEvent("total", TokenUsage(600, 66_737), cost_usd=0.5),
         ResultEvent(structured_output=None, continuation=None),
     ]
     recorder = make_recorder(tmp_path)
@@ -94,9 +93,7 @@ async def test_authoritative_usage_reconciles_onto_steps(tmp_path: Path) -> None
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
             inv.observe_user_step(prompt="go")  # non-agent user step only
             # No TextEvent/TurnEnd: self.steps non-empty but no agent step.
-            inv.observe(MetricsEvent(message_id="m0", prompt_tokens=100,
-                                     completion_tokens=25, cached_tokens=None,
-                                     cost_usd=0.01))
+            inv.observe(UsageEvent("turn", TokenUsage(100, 25), cost_usd=0.01, message_id="m0"))
             inv.observe(ResultEvent(structured_output=None, continuation=None))
     traj = read_trajectory(recorder.path)
     final = traj["final_metrics"]
@@ -109,7 +106,7 @@ async def test_authoritative_usage_reconciles_onto_steps(tmp_path: Path) -> None
 
     # Per-call values -- NOT cumulative. Read off the per-turn steps only
     # (completion == the near-constant single digit 12 distinguishes them from
-    # the residual CostEvent steps; do not index agent_steps[i], the residual
+    # the residual total-usage steps; do not index agent_steps[i], the residual
     # steps shift indices).
     turn_steps = [s for s in agent_steps
         if s.get("metrics")

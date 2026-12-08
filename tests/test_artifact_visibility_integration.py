@@ -76,10 +76,11 @@ def _install_visibility_probe(
             backend, session.work.repo, {"external evidence": sanctioned_path}, read_only=read_only)
         if oversize:
             raise AssertionError("oversize sanctioned input must not reach run_agent")
-        first, _discarded_continuation, _reason = await run_agent(
+        outcome = await run_agent(
             backend, session.work.repo, f"FIRST {prompt_kind} PROBE", phase=DaydreamPhase.REVIEW,
             sanctioned_inputs=prepared, read_only=read_only,
         )
+        first = outcome.output
         assert CURRENT_REASONING_CANARY in first
         await run_agent(
             backend, session.work.repo, f"SECOND {prompt_kind} PROBE", phase=DaydreamPhase.REVIEW,
@@ -455,7 +456,7 @@ async def test_runner_external_adapter_cancellation_reaps_process_and_freezes_on
     _assert_pid_reaped(pid)
     assert len(BACKEND_SINK) == 1
     resolved_backend = BACKEND_SINK.pop()
-    assert resolved_backend._transports == []
+    assert not resolved_backend._driver._live
     observation = fixture.read_observations()
     assert len(observation) == 1
     assert observation[0]["response_mode"] == "block"
@@ -509,6 +510,9 @@ async def test_runner_claude_sdk_cancellation_completes_disconnect_before_freeze
                 state["shutdown_interrupted"] = f"{type(exc).__name__}: {exc}"
                 raise
             state["disconnect_complete"] = True
+
+        async def interrupt(self) -> None:
+            return None
 
         async def query(self, prompt: str) -> None:
             if state["disconnect_started"]:
