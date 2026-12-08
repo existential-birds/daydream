@@ -62,11 +62,9 @@ with contextlib.redirect_stdout(io.StringIO()):
     else:
         raise AssertionError("--help returned")
 assert loaded() == set(), loaded()
-assert "daydream.system1" not in sys.modules
-assert "daydream.review_system1" not in sys.modules
+assert not {"daydream.system1", "daydream.review_system1"} & set(sys.modules)
 
-from daydream.backends import AgentRequest, ResultEvent, TextEvent
-from daydream.backends import load_adapters
+from daydream.backends import AgentRequest, ResultEvent, TextEvent, load_adapters
 from daydream.repo_config import RepoConfig
 from daydream.run_session import resolve_backend
 from daydream.run_spec import ModelChoice, ModelPolicy, RunSpec, Unattended
@@ -100,8 +98,8 @@ assert sys.modules["claude_agent_sdk"] is None and "daydream.backends.claude" no
 async def run_pi():
     events = [event async for event in backends["pi"].execute(
         target, AgentRequest("Ordinary Pi call", persist_session=False))]
-    assert any(isinstance(event, ResultEvent) for event in events)
-    assert [event.text for event in events if isinstance(event, TextEvent)] == ["CURRENT_REASONING_CANARY"]
+    assert [event.text if isinstance(event, TextEvent) else "result" for event in events
+            if isinstance(event, (ResultEvent, TextEvent))] == ["CURRENT_REASONING_CANARY", "result"]
 
 asyncio.run(run_pi())
 assert sys.modules["uvicorn"] is None
@@ -115,10 +113,9 @@ async def record():
     path = run_document_path(run_directory(target / "evidence" / DAYDREAM_DIRNAME, "run"))
     recorder = EvidenceRecorder(path=path, run_flow=DaydreamRunFlow.DEEP,
                                 target_dir=target / "evidence", agent_model_name="", session_id="run")
-    async with recorder:
-        async with recorder.invocation(phase=DaydreamPhase.REVIEW) as invocation:
-            invocation.observe(TextEvent("recorded"))
-            invocation.observe(ResultEvent(structured_output=None, continuation=None))
+    async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as invocation:
+        invocation.observe(TextEvent("recorded"))
+        invocation.observe(ResultEvent(structured_output=None, continuation=None))
     return recorder.reference().validated("run")[1]
 
 assert len(asyncio.run(record())["steps"]) == 1

@@ -1,4 +1,4 @@
-"""The Claude SDK adapter: options and guards, native event translation, and host tools through the real CLI."""
+"""The Claude SDK adapter: options and guards, native event translation and the host-tool policy hook."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 import shlex
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from claude_agent_sdk.types import ResultMessage
@@ -36,9 +36,7 @@ from daydream.backends import (
 from daydream.backends.claude import ClaudeAgentError, ClaudeBackend
 from daydream.config import TEST_WALL_BUDGET_S
 from daydream.host_tools import HostToolBinding, HostToolEndpoint
-from daydream.output_schema import strict_model_schema
 from daydream.prompts import grounding
-from daydream.repo_config import StrictModel
 from daydream.retry import RetryPolicy
 from tests.harness.claude_provider import (
     MockAssistantMessage,
@@ -51,11 +49,14 @@ from tests.harness.claude_provider import (
     patch_claude_sdk,
     scripted_client,
 )
+from tests.harness.fake_cli_process import collect
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
     from claude_agent_sdk import ClaudeAgentOptions
+    from claude_agent_sdk.types import ModelUsage
+    from pydantic import JsonValue
 
 
 type Payload = dict[str, Any]
@@ -64,7 +65,6 @@ type _Invocation = claude_backend._Invocation  # noqa: SLF001 - the SDK's hook c
 
 def _capturing_backend(monkeypatch: pytest.MonkeyPatch, *, audit_root: Path | None = None,
                        audit_outward_symlinks: frozenset[Path] = frozenset()) -> tuple[ClaudeBackend, dict[str, Any]]:
-    """Patch the SDK with a capturing client and build a backend sharing its capture."""
     captured: dict[str, Any] = {}
     patch_claude_sdk(monkeypatch, scripted_client(
         [MockAssistantMessage(content=[MockTextBlock(text="OK")]), MockResultMessage(total_cost_usd=0.01)],
@@ -105,21 +105,14 @@ async def test_execute_early_close_interrupts_and_drains_before_disconnect(monke
     assert backend._active_clients == set()  # noqa: SLF001 - the shutdown registry must not leak
 
 
-async def _collect_until_error(backend: ClaudeBackend, events: list[AgentEvent]) -> None:
-    """Keep the events received before the raise: they are the evidence."""
-    stream = backend.execute(Path("/tmp"), AgentRequest("Review this", persist_session=False))
-    while True:
-        events.append(await anext(stream))
-
-
 async def test_error_result_raises_instead_of_clean_empty_result(monkeypatch: pytest.MonkeyPatch) -> None:
     """A billed SDK error raises after its native terminal and tool evidence; per-model totals keep provider
     attribution without becoming extra billing."""
     usage = {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30}
-    model_usage = {"provider-model": {"inputTokens": 10, "outputTokens": 5, "cacheReadInputTokens": 20,
-                                      "cacheCreationInputTokens": 30, "webSearchRequests": 0, "costUSD": 0.02,
-                                      "contextWindow": 1000, "maxOutputTokens": 100, "canonicalModel": "actual-model",
-                                      "provider": "bedrock"}}
+    model_usage: dict[str, ModelUsage] = {"provider-model": {
+        "inputTokens": 10, "outputTokens": 5, "cacheReadInputTokens": 20, "cacheCreationInputTokens": 30,
+        "webSearchRequests": 0, "costUSD": 0.02, "contextWindow": 1000, "maxOutputTokens": 100,
+        "canonicalModel": "actual-model", "provider": "bedrock"}}
     patch_claude_sdk(monkeypatch, scripted_client([
         MockAssistantMessage(content=[MockTextBlock("Invalid API key · Fix external API key"),
                                       MockToolUseBlock("read", "Read", {"file": "source.py"})],
@@ -131,7 +124,7 @@ async def test_error_result_raises_instead_of_clean_empty_result(monkeypatch: py
     ]))
     events: list[AgentEvent] = []
     with pytest.raises(ClaudeAgentError, match="Invalid API key"):
-        await _collect_until_error(ClaudeBackend(model="opus"), events)
+        await collect(ClaudeBackend(model="opus").execute(Path("/tmp"), AgentRequest("Review this")), events)
     total = next(e for e in events if isinstance(e, UsageEvent) and e.scope == "total")
     assert (total.usage.input_tokens, total.usage.output_tokens, total.usage.cached_tokens,
             total.usage.cache_creation_tokens, total.cost_usd, total.cost_source) == (60, 5, 20, 30, 0.02, "reported")
@@ -439,20 +432,15 @@ async def _assert_resumed_and_foreign_continuations(monkeypatch: pytest.MonkeyPa
             request.controls.native_schema, request.controls.persist_session) == (None, None, None, None, False)
 
 
-class _Verdict(StrictModel):
-    verdict: Literal["clean", "concern"]
-
-
-_VERDICT = strict_model_schema(_Verdict)
+_VERDICT: dict[str, JsonValue] = {"type": "object", "properties": {"verdict": {"enum": ["clean", "concern"]}},
+                                  "required": ["verdict"], "additionalProperties": False}
 
 
 def _hosted(binding: HostToolBinding, prompt: str = "Inspect") -> AgentRequest:
     return AgentRequest(prompt, output=HostToolOutput(_VERDICT, binding), read_only=True, persist_session=False)
 
 
-class _Endpoint(HostToolEndpoint):
-    """The hook's view of an attempt; the shared MCP server is not under test here."""
-
+class _Endpoint(HostToolEndpoint):  # the hook's view of an attempt; the shared MCP server is not under test
     mcp_url, token = "http://127.0.0.1:9/mcp", "token"
 
 
@@ -477,7 +465,7 @@ async def test_policy_hook_charges_only_its_own_attempt_and_fails_closed(
     async with binding.attempt(_Endpoint) as one:
         first.serve(one)  # type: ignore[arg-type]  # the hook reads only HostToolEndpoint state
         assert await _decide(first.options, read) == {}
-        denied = [{"tool_name": name, "tool_input": {}} for name in (
+        denied: list[Payload] = [{"tool_name": name, "tool_input": {}} for name in (
             "mcp__daydream__other", "mcp__external__review_source", "Write", "Task")]
         assert await _misjudged(first.options, [(payload, False) for payload in (
             *denied, _bash("rm -rf /"), _bash("git status", run_in_background=True))]) == []

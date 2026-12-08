@@ -1,11 +1,8 @@
 """Claude doubles: an offline Anthropic-compatible provider for the real bundled CLI, and scripted SDK clients.
 
-``LoopbackProvider`` records every ``/v1/messages`` body and answers each from the test's
-``respond`` script with a tool use, text, or a non-retryable HTTP error (retryable statuses
-would trigger the CLI's own backoff). A failure inside ``respond`` is answered with HTTP 400
-and re-raised when serving ends. ``claude_cli_env`` replaces the ambient Claude/Anthropic
-environment with a hermetic one pointing at the provider. The ``Mock*`` names subclass the
-SDK dataclasses ClaudeBackend dispatches on, only adding defaults.
+``LoopbackProvider`` answers each ``/v1/messages`` body from the test's ``respond`` script with a tool use,
+text, or a non-retryable HTTP error (retryable statuses would trigger the CLI's own backoff). The ``Mock*``
+names subclass the SDK dataclasses ClaudeBackend dispatches on, only adding defaults.
 """
 
 from __future__ import annotations
@@ -58,7 +55,6 @@ class MockResultMessage(sdk.ResultMessage):
 
 
 def patch_claude_sdk(monkeypatch: pytest.MonkeyPatch, client_class: type) -> None:
-    """Patch the SDK client ClaudeBackend constructs, for this test only."""
     monkeypatch.setattr("daydream.backends.claude.ClaudeSDKClient", client_class)
 
 
@@ -88,8 +84,6 @@ def scripted_client(messages: Sequence[object], *, captured: dict[str, object] |
 
 @dataclass(frozen=True)
 class Turn:
-    """One scripted model generation: a tool use or text, or an HTTP error."""
-
     call: tuple[str, str, dict[str, Any]] | None = None
     text: str = ""
     error_status: int | None = None
@@ -121,7 +115,7 @@ def _events(turn: Turn, index: int) -> bytes:
 
 
 class LoopbackProvider:
-    """A threaded loopback endpoint; scripting failures are re-raised when serving ends."""
+    """A threaded loopback endpoint; a failure inside ``respond`` answers HTTP 400 and re-raises when serving ends."""
 
     def __init__(self, respond: Callable[[dict[str, Any]], Turn]) -> None:
         self.requests: list[dict[str, Any]] = []

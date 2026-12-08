@@ -1,9 +1,7 @@
 """In-process CLI doubles at the driver's spawn seam, canned JSONL replay, and real-process readiness waits.
 
-``FakeCliProcess`` models silent streams and SIGTERM-resistant children without spawning or
-racing scripted sleeps: a pending readline leaves the tested timeout as the only timer.
-terminate exits with -SIGTERM unless ignored; kill always exits with -SIGKILL; exit closes
-stdout and wait resolves only after exit. ``install_fake_cli_process`` replaces only OS
+``FakeCliProcess`` models silent streams and SIGTERM-resistant children without racing scripted sleeps: a
+pending readline leaves the tested timeout as the only timer. ``install_fake_cli_process`` replaces only OS
 spawning, so real argv, reads, idle windows and shielded teardown stay active.
 """
 
@@ -20,7 +18,7 @@ from daydream.backends import AgentEvent, AgentRequest, Backend, HostToolOutput,
 from daydream.backends.driver import CliProcess, StreamStalledError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable
 
     import pytest
     from pydantic import JsonValue
@@ -71,6 +69,12 @@ def make_request(prompt: str, *, output_schema: dict[str, JsonValue] | None = No
               else JsonOutput(output_schema) if output_schema is not None else TextOutput())
     return AgentRequest(prompt, output, continuation=continuation, read_only=read_only,
                         instructions=review_instructions)
+
+
+async def collect(stream: AsyncIterator[AgentEvent], events: list[AgentEvent]) -> None:
+    """Drain *stream* into *events*, keeping what arrived before a failure."""
+    async for event in stream:
+        events.append(event)  # noqa: PERF401 - events before the raise are the evidence
 
 
 async def replay_process(backend: Backend, process: MagicMock, cwd: Path,
@@ -191,8 +195,6 @@ class FakeCliScript:
 
 class ProcessOptions(TypedDict, total=False):
     ignore_sigterm: bool
-    stderr_lines: list[str] | None
-    stderr_held_open: bool
 
 
 def install_fake_cli_process(

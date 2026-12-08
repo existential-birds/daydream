@@ -1,10 +1,5 @@
-"""Synthetic public Codex JSONL from a real, controllable external MCP client process.
-
-Fixture observations stay outside the repository and are never lifecycle diagnostics.
-No native session or private rollout content is used. When its argv registers the
-invocation's ``daydream`` MCP server, the process is a real MCP client of that server
-and prints the public shapes the Codex CLI prints for those calls.
-"""
+"""A synthetic ``codex`` executable printing public Codex JSONL; when its argv registers the invocation's
+``daydream`` MCP server it is a real MCP client of that server. Observations stay outside the repository."""
 
 import asyncio
 import itertools
@@ -57,13 +52,10 @@ def _emit(event: dict[str, Any]) -> None:
     print(json.dumps(event), flush=True)
 
 
-def _observe(stage: str, *, mode: str, host: dict[str, Any] | None = None) -> None:
+def _observe(host: dict[str, Any] | None = None) -> None:
     path = Path(_FIXTURE_CONFIG["root"]) / "observations" / f"{os.getpid()}.json"
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"pid": os.getpid(), "ppid": os.getppid(), "stage": stage, "mode": mode,
-                                     "cwd": str(Path.cwd()), "host": host}))
-    temporary.replace(path)
-
+    path.with_suffix(".tmp").write_text(json.dumps({"pid": os.getpid(), "host": host}))
+    path.with_suffix(".tmp").replace(path)
 
 
 _FAILED_MCP: dict[str, Any] = {"result": None, "error": {"message": "user cancelled MCP tool call"}, "status": "failed"}
@@ -75,7 +67,6 @@ def _emit_pair(item: dict[str, Any], completed: dict[str, Any]) -> None:
 
 
 def _judge_answer(prompt: str) -> dict[str, Any]:
-    """A valid answer for an enrichment judge's dispatch-token-framed packet."""
     token, _, rest = prompt.partition(" ")
     label = rest.removeprefix("Review ").split(" packet", 1)[0]
     if label in {"confidence", "risk"}:
@@ -102,8 +93,6 @@ def _refused(url: str, token: str) -> list[int]:
 
 @dataclass
 class _Peer:
-    """A scripted model's MCP client, printing the public shapes Codex prints for its calls."""
-
     session: ClientSession
     prompt: str
     host: dict[str, Any]
@@ -178,15 +167,7 @@ class _Peer:
                     "arguments": lookup}, _FAILED_MCP)
 
 
-async def _host_tools(overrides: dict[str, Any], prompt: str, mode: str) -> None:
-    """Drive the invocation's host tools over MCP, as a scripted model would.
-
-    A committed-review assignment is reviewed (lookup, Codex-owned starts, a rejected submission,
-    the terminal submission on the host's retry, and two host calls after acceptance) or
-    challenged; one with no targets submits an empty batch. An enrichment judge packet gets a
-    valid answer. Otherwise the prompt is the JSON submission, followed by ``shells`` Codex-owned
-    shell starts.
-    """
+async def _host_tools(overrides: dict[str, Any], prompt: str) -> None:
     url = overrides["mcp_servers.daydream.url"]
     token = os.environ[overrides["mcp_servers.daydream.bearer_token_env_var"]]
     refused = _refused(url, token)
@@ -199,20 +180,19 @@ async def _host_tools(overrides: dict[str, Any], prompt: str, mode: str) -> None
         host = {
             "overrides": {key: value for key, value in overrides.items() if key != "developer_instructions"},
             "instructions": overrides.get("developer_instructions", ""), "prompt": prompt,
-            "output_schema": "--output-schema" in sys.argv,
             "token_exposed": any(token in text for text in (*sys.argv, prompt)),
             "no_proxy": [os.environ.get(name) for name in ("NO_PROXY", "no_proxy")], "refused": refused,
             "tools": {tool.name: tool.input_schema for tool in (await session.list_tools()).tools}, "token": token}
         peer = _Peer(session, prompt, host)
         host["calls"] = peer.calls
         # Published before any call: the host may stop this process at any later point.
-        _observe("listed", mode=mode, host=host)
+        _observe(host)
         _emit({"type": "thread.started", "thread_id": f"synthetic-{os.getpid()}"})
         _emit({"type": "turn.started"})
         await peer.respond()
     _emit({"type": "item.completed", "item": {"id": "final", "type": "agent_message", "text": "Assignment complete."}})
     _emit({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}})
-    _observe("terminal", mode=mode, host=host)
+    _observe(host)
 
 
 def _run() -> int:
@@ -228,16 +208,15 @@ def _run() -> int:
                 overrides[key] = tomllib.loads("value = " + raw)["value"]
             except tomllib.TOMLDecodeError:
                 overrides[key] = raw
-    mode = _FIXTURE_CONFIG["mode"]
     if "mcp_servers.daydream.url" in overrides:
-        asyncio.run(_host_tools(overrides, prompt, mode))
+        asyncio.run(_host_tools(overrides, prompt))
     else:
         _emit({"type": "thread.started", "thread_id": f"synthetic-{os.getpid()}"})
         _emit({"type": "item.completed", "item": {"type": "agent_message", "id": "final",
                                                   "text": json.dumps({"score": 2}), "phase": "final_answer"}})
         _emit({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}})
-        _observe("terminal", mode=mode)
-    return 7 if mode == "nonzero_exit" else 0
+        _observe()
+    return 7 if _FIXTURE_CONFIG["mode"] == "nonzero_exit" else 0
 
 
 if __name__ == "__main__":
