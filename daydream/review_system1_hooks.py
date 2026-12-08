@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from daydream.config import system1_flag_enabled
 from daydream.evidence.lifecycle import phase_scope
@@ -26,43 +26,60 @@ if TYPE_CHECKING:
     from daydream.review_budget import BudgetLedger
     from daydream.review_engine import Review
     from daydream.review_stage_inputs import StageInputs
-    from daydream.review_system1 import ReviewPrefetchHints, TargetTriage
-    from daydream.system1 import DecisionUsage, System1Client, TargetDiffs
-    from daydream.system1_triage import ChallengeTriagePlan, CoupledBatchPair, CrossAssignmentPlan, FastPath
+    from daydream.review_system1 import (
+        ChallengeTriagePlan,
+        CoupledBatchPair,
+        CrossAssignmentPlan,
+        ReviewPrefetchHints,
+        TargetTriage,
+    )
+    from daydream.system1 import DecisionUsage, FastPath, System1Client, TargetDiffs
+
+ENABLED_FLAG = "DAYDREAM_SYSTEM1_ENABLED"
+FAST_CHALLENGE_CALL_CAP = 6
 
 
-def _resolve(env: Mapping[str, str] | None, flag: str, *, standalone: bool) -> System1Client | None:
+def resolve_system1_client(env: Mapping[str, str] | None = None, *, flag: str = ENABLED_FLAG) -> System1Client | None:
+    """A ready host-owned client when *flag* is set with ``OPENROUTER_API_KEY``, else ``None``.
+
+    Any flag but ``DAYDREAM_SYSTEM1_ENABLED`` gates a standalone client that needs no other enablement.
+    """
     source = os.environ if env is None else env
     if not system1_flag_enabled(source, flag):
         return None
     from daydream.system1 import System1Client, System1Config  # noqa: PLC0415 -- load only when enabled
 
     config = System1Config.from_environment(source)
-    if standalone:
+    if flag != ENABLED_FLAG:
         config = config.model_copy(update={"client": config.client.model_copy(update={"enabled": True})})
     return System1Client(config) if config.client.enabled and config.client.api_key else None
 
 
-def resolve_system1_client(env: Mapping[str, str] | None = None) -> System1Client | None:
-    """A ready host-owned client when ``DAYDREAM_SYSTEM1_ENABLED`` is set with an API key, else ``None``."""
-    return _resolve(env, "DAYDREAM_SYSTEM1_ENABLED", standalone=False)
-
-
-def resolve_system1_standalone_client(env: Mapping[str, str] | None = None, *, flag: str) -> System1Client | None:
-    """A standalone client gated only by ``flag`` and ``OPENROUTER_API_KEY``."""
-    return _resolve(env, flag, standalone=True)
+def allocate_weighted_calls(total: int, weights: Sequence[float], *, floor: int = 2) -> list[int]:
+    """Split exactly *total* calls by *weights* (largest remainder, *floor* each); degenerate cases split evenly."""
+    count = len(weights)
+    if count <= 1:
+        return [total] * count
+    if total <= floor * count or min(weights) <= 0 or len(set(weights)) == 1:
+        base, extra = divmod(total, count)
+        return [base + (index < extra) for index in range(count)]
+    exact = [(total - floor * count) * (w / sum(weights)) for w in weights]
+    shares = [floor + int(value) for value in exact]
+    order = sorted(range(count), key=lambda idx: (-(exact[idx] - int(exact[idx])), -weights[idx], idx))
+    for idx in order[: total - sum(shares)]:
+        shares[idx] += 1
+    return shares
 
 
 async def triage_skips(inputs: StageInputs, env: Mapping[str, str] | None, run_id: str,
                        settings: dict[str, JsonValue]) -> System1Hooks:
     """Triage every non-binary target before planning; strict opt-in fast-path targets are host-decided as skipped."""
-    hooks = System1Hooks(resolve_system1_client(env))
-    client = hooks.client
+    hooks = System1Hooks(client := resolve_system1_client(env))
     diffs = {t.target_id: (t.file, inputs.diffs[t.target_id]) for t in inputs.targets if not t.binary}
     if client is None or not diffs:
         return hooks
     from daydream.review_system1 import triage_targets  # noqa: PLC0415 -- load only when enabled
-    from daydream.system1_triage import FastPath  # noqa: PLC0415
+    from daydream.system1 import FastPath  # noqa: PLC0415
 
     hooks.triages, hooks.pending_usage = await triage_targets(client=client, target_diffs=diffs, session_id=run_id)
     gates = client.config.gates
@@ -125,16 +142,13 @@ class System1Hooks:
 
     def order_batches(self, batches: Sequence[Sequence[str]], review: Review) -> list[list[str]]:
         ordered = [self.order(batch, review) for batch in batches]
-        hints = self.hints
-        if hints is None:
+        if (hints := self.hints) is None:
             return ordered
         return [batch for _, batch in sorted(enumerate(ordered), key=lambda p: hints.group_priority(p[1], p[0]))]
 
     def allocate(self, total: int, groups: Sequence[Sequence[str]], floor: int) -> list[int] | None:
         if self.hints is None:
             return None
-        from daydream.review_system1 import allocate_weighted_calls  # noqa: PLC0415
-
         return allocate_weighted_calls(total, [self.hints.group_weight(g) for g in groups], floor=floor)
 
     async def cross_gate(self, review: Review, batches: Sequence[Sequence[str]], ledger: BudgetLedger,
@@ -142,7 +156,7 @@ class System1Hooks:
         """Whether the opt-in gate verified decoupled batches, so cross-assignment is a recorded host noop."""
         if (ready := self._ready(ledger)) is None:
             return False
-        from daydream.system1_triage import prepare_cross_assignment_plan  # noqa: PLC0415
+        from daydream.review_system1 import prepare_cross_assignment_plan  # noqa: PLC0415
 
         gates = ready.config.gates
         async with phase_scope(DaydreamPhase.REVIEW, stage="system1-cross-gate"):
@@ -151,14 +165,14 @@ class System1Hooks:
                 import_graph_complete=self.graph_complete,
                 admitted_claims=[c.model_dump(mode="json") for c in review.claims.values()], session_id=review.run_id)
         meta: dict[str, JsonValue] = {"model": plan.model or ready.config.model, "p_cross_needed": plan.p_cross_needed,
-                "threshold": gates.cross_assignment_threshold}
+                                      "threshold": gates.cross_assignment_threshold}
         if plan.qualifies_for_noop(gate_enabled=gates.gate_cross_assignment, threshold=gates.cross_assignment_threshold,
                                    unfinished_targets=len(review.undecided())):
             noop: dict[str, JsonValue] = {"action": "noop", **meta}
             settings["system1_cross_assignment"] = noop
             review.record_cross_noop(noop)
             return True
-        if not plan.fallback or plan.focused_pairs:
+        if plan.p_cross_needed is not None or plan.focused_pairs:
             settings["system1_cross_assignment"] = {"action": "focused", **meta,
                                                     "cross_batch_edges": plan.cross_batch_edge_count,
                                                     "focused_pairs": len(plan.focused_pairs)}
@@ -169,16 +183,17 @@ class System1Hooks:
         """Triage pending claims: calibrated severities, duplicate clusters and opt-in fast rejection."""
         if (ready := self._ready(ledger)) is None:
             return
-        from daydream.system1_triage import FastPath, prepare_challenge_triage  # noqa: PLC0415
+        from daydream.review_system1 import prepare_challenge_triage  # noqa: PLC0415
+        from daydream.system1 import FastPath  # noqa: PLC0415
 
         pending = review.pending()
         async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"):
             plan = self.challenge = await prepare_challenge_triage(
                 client=ready, repo=review.root, pending_claims=[c.model_dump(mode="json") for c in pending],
                 diff_by_file=diff_by_file, session_id=review.run_id)
-        review.calibrated.update(plan.calibrated_severities_by_revision())
-        gates = ready.config.gates
-        rejected: list[JsonValue] = []
+        review.calibrated.update({(uid, t.revision): t.calibrated_severity for uid, t in plan.triages.items()
+                                  if t.calibrated_severity})
+        gates, rejected = ready.config.gates, list[str]()
         for claim in pending:
             triage = plan.matching(claim.uid, claim.revision)
             if triage is not None and isinstance(fast := triage.reject_decision(gates), FastPath):
@@ -186,8 +201,8 @@ class System1Hooks:
                 rejected.append(claim.uid)
         if plan.triages:
             settings["system1_challenge_triage"] = {
-                "model": ready.config.model, "triaged_claims": len(plan.triages), "fast_rejected": rejected,
-                "duplicate_clusters": cast("list[JsonValue]", [list(c) for c in plan.duplicate_clusters]),
+                "model": ready.config.model, "triaged_claims": len(plan.triages), "fast_rejected": [*rejected],
+                "duplicate_clusters": [[*c] for c in plan.duplicate_clusters],
                 "decisions": plan.evidence(gates)}
 
     def challenge_groups(self, allowances: Mapping[str, int], sizes: Mapping[str, int], *, has_fast: bool,
@@ -212,8 +227,6 @@ class System1Hooks:
 
     @staticmethod
     def fast_challenge_allocation(base: int, floor: int) -> int:
-        from daydream.system1_triage import FAST_CHALLENGE_CALL_CAP  # noqa: PLC0415
-
         return min(base, max(floor, FAST_CHALLENGE_CALL_CAP))
 
     def advisory(self, attempt: Attempt) -> tuple[dict[str, JsonValue] | None, Sequence[CoupledBatchPair]]:
@@ -222,8 +235,8 @@ class System1Hooks:
             case "challenge":
                 return (None if self.challenge is None else self.challenge.work_advisory_hints(attempt.claims)), ()
             case "cross_assignment":
-                cross = self.cross
-                return (None, ()) if cross is None else (cross.work_advisory_hints(), cross.focused_pairs)
+                pairs = () if self.cross is None else self.cross.focused_pairs
+                return ({"coupled_batch_pairs": [p.advisory_entry() for p in pairs]} if pairs else None), pairs
             case _:
                 return (None if self.hints is None else self.hints.work_advisory_hints(attempt.targets)), ()
 

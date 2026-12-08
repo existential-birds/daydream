@@ -1,7 +1,7 @@
 """Shadow calibration cases replayed from archived review runs or frozen ``LocalRecordStore`` snapshots.
 
-Each case carries the live System 1 wire state built by ``daydream.system1_triage`` /
-``daydream.system1_triage``, its ground truth, and its data-side gate eligibility.
+Each case carries the live System 1 wire state built by ``daydream.review_system1``,
+its ground truth, and its data-side gate eligibility.
 """
 
 from __future__ import annotations
@@ -13,12 +13,12 @@ from typing import TYPE_CHECKING, Any
 from daydream.diff_parser import iter_diff_blocks
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repo_config import StrictModel
-from daydream.system1 import path_is_hard_denied
-from daydream.system1_triage import (
+from daydream.review_system1 import (
     CROSS_SUMMARY_DIFF_PER_BATCH_BYTES,
     build_claim_triage_state,
     build_cross_assignment_state,
 )
+from daydream.system1 import path_is_hard_denied
 from daydream_research.store import LocalRecordStore
 
 if TYPE_CHECKING:

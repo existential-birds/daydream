@@ -3,7 +3,7 @@
 Replays :mod:`daydream_research.system1_cases` through :class:`~daydream.system1.System1Client`,
 computes calibration error (ECE, Brier score) and threshold sweeps against confirmed findings,
 and recommends safe abstain thresholds without altering live review behavior. Live triage and
-shadow calibration share the rubrics in ``daydream.review_system1`` and ``daydream.system1_triage``.
+shadow calibration share the rubrics in ``daydream.review_system1``.
 """
 
 from __future__ import annotations
@@ -14,7 +14,12 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from daydream.repo_config import StrictModel
-from daydream.review_system1 import SKIP_TIER_RISK_SCORE_MAX, TARGET_TRIAGE_QUESTIONS
+from daydream.review_system1 import (
+    CLAIM_TRIAGE_QUESTIONS,
+    CROSS_ASSIGNMENT_QUESTIONS,
+    SKIP_TIER_RISK_SCORE_MAX,
+    TARGET_TRIAGE_QUESTIONS,
+)
 from daydream.system1 import (
     Decided,
     DecisionOutcome,
@@ -23,7 +28,6 @@ from daydream.system1 import (
     System1Client,
     injection_detected,
 )
-from daydream.system1_triage import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence

@@ -1,8 +1,7 @@
 """Host-owned OpenRouter Decisions (Jev / System 1): settings, typed questions and outcomes, guards, client.
 
-Operational failures, timeouts, missing credentials and context overflows fail open to unmodified System 2
-behavior; safety checks fail closed. Settings come only from ``DAYDREAM_SYSTEM1_*`` and ``OPENROUTER_API_KEY``
-(never repository policy); an invalid variable logs a warning and keeps its default.
+Operational failures fail open to unmodified System 2 behavior; safety checks fail closed. Settings come only
+from ``DAYDREAM_SYSTEM1_*`` and ``OPENROUTER_API_KEY``; an invalid variable logs a warning and keeps its default.
 """
 
 from __future__ import annotations
@@ -97,15 +96,6 @@ _ENV_NAMES: Mapping[str, str | None] = {"api_key": "OPENROUTER_API_KEY", "max_re
                                         "max_question_tokens": None}
 
 
-def _parse_env(cls: type[StrictModel], name: str, env_var: str, raw: str) -> dict[str, object]:
-    try:
-        parsed = cls.model_validate_strings({name: raw.lower() if name == "data_collection" else raw}, strict=False)
-    except ValidationError:
-        logger.warning("daydream system1: invalid %s=%r — using its default", env_var, raw)
-        return {}
-    return {name: getattr(parsed, name)}
-
-
 def _section_from_env[M: StrictModel](cls: type[M], source: Mapping[str, str], prefix: str) -> M:
     values: dict[str, object] = {}
     for name, info in cls.model_fields.items():
@@ -113,8 +103,14 @@ def _section_from_env[M: StrictModel](cls: type[M], source: Mapping[str, str], p
             continue
         if info.annotation is bool:
             values[name] = system1_flag_enabled(source, env_var)
-        elif raw := (source.get(env_var) or "").strip():
-            values |= _parse_env(cls, name, env_var, raw)
+        elif raw := source.get(env_var, "").strip():
+            try:
+                parsed = cls.model_validate_strings({name: raw.lower() if name == "data_collection" else raw},
+                                                    strict=False)
+            except ValidationError:
+                logger.warning("daydream system1: invalid %s=%r — using its default", env_var, raw)
+                continue
+            values[name] = getattr(parsed, name)
     return cls.model_validate(values)
 
 
@@ -137,7 +133,6 @@ class System1Config(StrictModel):
                    gates=_section_from_env(GateThresholds, source, prefix),
                    fast=FastTierConfig(review=_section_from_env(FastPhase, source, f"{prefix}FAST_REVIEW_"),
                                        arbiter=_section_from_env(FastPhase, source, f"{prefix}FAST_ARBITER_")))
-
 
 
 def _payload(kind: str, criteria: object, instructions: str | None) -> dict[str, object]:
@@ -283,6 +278,32 @@ class FallbackError:
 type DecisionOutcome = Decided | FallbackError
 
 
+@dataclass(frozen=True)
+class FastPath:
+    """A gate's fast path is safe: the calibrated probability cleared its threshold."""
+
+    model: str
+    probability: float
+    secondary: float
+    threshold: float
+
+
+@dataclass(frozen=True)
+class Escalate:
+    """System 2 handles the item; ``reasons`` names every failed gate condition."""
+
+    reasons: tuple[str, ...]
+
+
+def triage_decision(failed: Mapping[str, bool], *, model: str | None, probability: float | None,
+                    secondary: float | None, threshold: float) -> FastPath | Escalate:
+    """FastPath only when no named condition failed and every probability is present."""
+    reasons = tuple(reason for reason, hit in failed.items() if hit)
+    if reasons or model is None or probability is None or secondary is None:
+        return Escalate(reasons or ("p_missing",))
+    return FastPath(model, probability, secondary, threshold)
+
+
 def fits_context_budget(state: object, questions: Mapping[str, DecisionQuestion], config: ClientConfig) -> bool:
     """Check both the total request budget and the state + single longest question budget."""
     # Conservative 3-bytes-per-token estimate, matching host_tools.
@@ -356,7 +377,6 @@ def charge_usage_to_recorder(usage: DecisionUsage, *, phase: DaydreamPhase = Day
     if (recorder := get_current_recorder()) is not None:
         recorder.usage.charge(phase.value, prompt=usage.input_tokens, completion=usage.output_tokens,
                               cached=usage.cached_tokens, cost=usage.cost_usd)
-
 
 
 class System1Client:

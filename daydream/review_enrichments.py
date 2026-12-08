@@ -49,7 +49,7 @@ from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.redaction import redact_structured_text
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.repo_config import StrictModel
-from daydream.review_system1_hooks import resolve_system1_standalone_client
+from daydream.review_system1_hooks import resolve_system1_client
 from daydream.severity import SEVERITY_RANK, Severity
 
 if TYPE_CHECKING:
@@ -172,7 +172,7 @@ class Enrichments:
 
     async def _confidence(self) -> ScoredConfidence | UnscoredConfidence | None:
         review, findings = self.review, self.review.findings()
-        client = resolve_system1_standalone_client(self.env, flag="DAYDREAM_SYSTEM1_SCORE_CONFIDENCE")
+        client = resolve_system1_client(self.env, flag="DAYDREAM_SYSTEM1_SCORE_CONFIDENCE")
         reviewer = self._reviewer
         if not findings and client is not None:
             return scored_confidence(5, [], Scorer(id="system1", model=client.config.model))
@@ -239,7 +239,7 @@ class Enrichments:
 
         ``failed`` when a scorer could run but none answered usably; ``None`` when no scorer can run.
         """
-        client = None if judge.system1 is None else resolve_system1_standalone_client(self.env,
+        client = None if judge.system1 is None else resolve_system1_client(self.env,
                                                                                       flag=judge.system1_flag)
         if client is not None and judge.system1 is not None:
             async with phase_scope(judge.phase, stage=f"system1-{judge.label}"):
