@@ -16,22 +16,21 @@ _CD_PREFIX = re.compile(r"^cd\s+\S+\s*&&\s*")
 def unwrap_shell_command(command: str) -> str:
     """Decode /bin/{zsh,bash,sh} -lc payloads without changing replayable command bytes.
 
-    A single shlex payload is returned verbatim, including leading cd. A bare multi-word
-    payload (``/bin/zsh -lc ls -la``) keeps its raw remainder so embedded quotes survive.
-    Unknown wrappers, missing payloads, malformed quoting, and quoted payloads followed
-    by extra arguments return the original input unchanged.
+    A single shlex payload is returned verbatim, including leading cd; a bare multi-word
+    payload keeps its raw remainder so embedded quotes survive. Anything else (unknown
+    wrappers, malformed quoting, quoted payloads with extra arguments) is returned unchanged.
     """
     try:
         argv = shlex.split(command)
     except ValueError:
         return command
-    if len(argv) < 2 or argv[0] not in ("/bin/zsh", "/bin/bash", "/bin/sh") or argv[1] != "-lc":
+    if len(argv) < 3 or argv[0] not in ("/bin/zsh", "/bin/bash", "/bin/sh") or argv[1] != "-lc":
         return command
     if len(argv) == 3:
         return argv[2]
     wrapper = _SHELL_LC_PREFIX.match(command)
     payload = command[wrapper.end():] if wrapper is not None else ""
-    return payload if payload and payload[0] not in ("'", '"') else command
+    return payload if payload[:1] not in ("", "'", '"') else command
 
 
 def display_shell_command(command: str) -> str:

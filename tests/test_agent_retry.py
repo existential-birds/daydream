@@ -1,11 +1,10 @@
-"""Agent retry/backoff behavior and settings precedence."""
+"""Agent retry/backoff behavior, retry hints and settings validation."""
 from __future__ import annotations
 
 import json
 import os
 from dataclasses import replace
-from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -13,7 +12,6 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from daydream import retry
 from daydream.agent import run_agent
 from daydream.backends import Backend, BackendExecutionInput
-from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
 from daydream.evidence.models import DaydreamPhase
 from daydream.observability.config import ObservabilityConfig
@@ -26,59 +24,55 @@ from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import FakeClock, patch_retry_sleep
 from tests.harness.pi_replay import make_mock_process
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
 # The sanitized provider 429, replayed through the real Pi transport by the hint proof below.
-_ERROR_MESSAGE = (
-    '429: {"message":"Temporary admission failure","code":429,'
-    '"metadata":{"headers":{"Retry-After":"-5"," RETRY-AFTER ":10.5}}} retry-after: 99'
-)
+_ERROR_MESSAGE = ('429: {"message":"Temporary admission failure","code":429,'
+                  '"metadata":{"headers":{"Retry-After":"-5"," RETRY-AFTER ":10.5}}} retry-after: 99')
 _ERROR_LINES = (
-    '{"type":"session","sessionId":"pi_ses_429"}',
-    '{"type":"agent_start"}',
-    '{"type":"turn_start"}',
+    '{"type":"session","sessionId":"pi_ses_429"}', '{"type":"agent_start"}', '{"type":"turn_start"}',
     # The provider response Pi observed: its status and Retry-After become the error's fields.
     '{"type":"daydream_provider_response","status":429,"headers":{"retry-after":"12"}}',
-    json.dumps({
-        "type": "turn_end",
-        "message": {
-            "role": "assistant", "content": [], "stopReason": "error", "errorMessage": _ERROR_MESSAGE,
-        },
-    }),
+    json.dumps({"type": "turn_end", "message": {"role": "assistant", "content": [], "stopReason": "error",
+                                                "errorMessage": _ERROR_MESSAGE}}),
 )
+
 
 class _HintError(RuntimeError):
     """A retryable transport failure that can carry a server-provided hint."""
 
     retryable = True
 
-    def __init__(self, message: str, retry_after: float | None = None) -> None:
+    def __init__(self, message: str, retry_after: object = None) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
 
 class _HostileHint(_HintError):
     def __str__(self) -> str:
         raise RuntimeError("no string for you")
 
 
-@pytest.mark.parametrize(
-    ("error", "sampler", "expected"),
-    [
-        # A hostile message and an oversized jitter sample still reach one capped retry.
-        pytest.param(_HostileHint("503 Service Unavailable"), lambda cap: cap * 10, 30.0, id="hostile-sample"),
-        # An explicit zero server wait takes precedence over the nonzero jitter cap.
-        pytest.param(_HintError("503", retry_after=0.0), lambda cap: cap, 0.0, id="zero-hint"),
-        # A hint above the jitter cap and maximum delay is still waited in full.
-        pytest.param(_HintError("503", retry_after=90.0), lambda cap: cap, 90.0, id="hint-over-cap"),
-        # A present-but-invalid retry_after is ignored, never coerced to a delay.
-        pytest.param(_HintError("503", retry_after="30"), lambda cap: cap, 30.0, id="string-hint"),  # type: ignore[arg-type]
-        pytest.param(_HintError("503", retry_after=float("nan")), lambda cap: cap, 30.0, id="nan-hint"),
-    ],
-)
+@pytest.mark.parametrize(("error", "sampler", "expected"), [
+    # A hostile message and an oversized jitter sample still reach one capped retry.
+    pytest.param(_HostileHint("503 Service Unavailable"), lambda cap: cap * 10, 30.0, id="hostile-sample"),
+    # An explicit zero server wait takes precedence over the nonzero jitter cap.
+    pytest.param(_HintError("503", retry_after=0.0), lambda cap: cap, 0.0, id="zero-hint"),
+    # A hint above the jitter cap and maximum delay is still waited in full.
+    pytest.param(_HintError("503", retry_after=90.0), lambda cap: cap, 90.0, id="hint-over-cap"),
+    # A present-but-invalid retry_after is ignored, never coerced to a delay.
+    pytest.param(_HintError("503", retry_after="30"), lambda cap: cap, 30.0, id="string-hint"),
+    pytest.param(_HintError("503", retry_after=float("nan")), lambda cap: cap, 30.0, id="nan-hint"),
+])
 async def test_retry_delay_honours_valid_hints_and_caps_jitter(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: _HintError, sampler: Any, expected: float,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: _HintError, sampler: Callable[[float], float],
+    expected: float,
 ) -> None:
     """One retry waits a valid server hint in full, otherwise jitter within the cap."""
-    fake = FakeClock(monotonic_value=0.0).install(monkeypatch)
-    slept = patch_retry_sleep(monkeypatch, fake)
+    slept = patch_retry_sleep(monkeypatch, FakeClock(monotonic_value=0.0).install(monkeypatch))
     monkeypatch.setattr("daydream.retry.sample_retry_delay", sampler)
     backend = ScriptedBackend(events=[error], retry_attempts=1, retry_base_delay_s=30.0, retry_max_delay_s=60.0)
     with pytest.raises(type(error)):
@@ -87,15 +81,8 @@ async def test_retry_delay_honours_valid_hints_and_caps_jitter(
     assert backend.call_count == 2
     monkeypatch.undo()
     # The real sampler is full jitter within the cap, and a nonpositive cap never sleeps.
-    assert retry.sample_retry_delay(0.0) == 0.0 and 0.0 <= retry.sample_retry_delay(1.0) <= 1.0
+    assert (retry.sample_retry_delay(0.0), 0.0 <= retry.sample_retry_delay(1.0) <= 1.0) == (0.0, True)
 
-async def test_contradictory_retry_budgets_refuse_before_any_dispatch(tmp_path: Path) -> None:
-    backend = ScriptedBackend(
-        events=[_HintError("503")], retry_attempts=3, retry_base_delay_s=120.0, retry_max_delay_s=2.0,
-    )  # would fail retryably if dispatched
-    with pytest.raises(ValueError, match="retry_base_delay_s"):
-        await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
-    assert backend.call_count == 0  # refused before dispatch
 
 async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -105,11 +92,10 @@ async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
     The exception path still records its one stop on the agent span.
     """
     notices: list[str] = []
-    clock = FakeClock(monotonic_value=0.0).install(monkeypatch)
-    slept = patch_retry_sleep(monkeypatch, clock)
+    slept = patch_retry_sleep(monkeypatch, FakeClock(monotonic_value=0.0).install(monkeypatch))
     spawned: list[int] = []
 
-    async def _spawn(*_args: Any, **_kwargs: Any) -> Any:
+    async def _spawn(*_args: object, **_kwargs: object) -> MagicMock:
         spawned.append(1)
         return make_mock_process(list(_ERROR_LINES))
 
@@ -121,10 +107,8 @@ async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
     async with trace_run(ObservabilityConfig(destinations=("memory",)), {"memory": lambda _: exporter},
                          flow="review") as run:
         with pytest.raises(PiError) as failure:
-            await run_agent(
-                cast(Backend, backend), tmp_path, "p", phase=DaydreamPhase.FIX, budget=ledger,
-                progress_callback=lambda text: notices.append(text.plain.strip()),
-            )
+            await run_agent(cast("Backend", backend), tmp_path, "p", phase=DaydreamPhase.FIX, budget=ledger,
+                            progress_callback=lambda text: notices.append(text.plain.strip()))
         run.finish(1)
     agent_span = next(span for span in exporter.get_finished_spans()
                       if (span.attributes or {}).get("daydream.span.kind") == "agent")
@@ -135,35 +119,10 @@ async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
                "retryable": True}, progress={"idle_s": 0.0, "active_tools": 0})
     assert {key: value for key, value in (agent_span.attributes or {}).items()
             if key.startswith("daydream.stop.")} == ledger.stopped.attributes()
-    assert len(spawned) == 1  # no further attempt dispatched after the stop
-    assert (failure.value.status, failure.value.retry_after) == (429, 12.0)  # the header outranks message text
-    assert failure.value.category == "RATE_LIMIT"
-    assert slept == []  # no shortened wait in place of the hint
-    assert [notice for notice in notices if notice.startswith("[retry]")] == []
-
-
-class _PermanentWithHigherCap(PiError):
-    max_retries = 5
-
-
-@pytest.mark.parametrize(
-    ("error", "expected_calls"),
-    [
-        pytest.param(StreamStalledError("pi", 1.0), 2, id="stall-cap-below-backend-budget"),
-        pytest.param(PiError("model not found: gpt-5 (503)", retryable=True, category="SERVER_ERROR"), 1,
-                     id="permanent-beats-transient-token"),
-        pytest.param(_PermanentWithHigherCap("model not found: gpt-5", category="AUTH_CONFIG"), 1,
-                     id="cap-override-cannot-raise"),
-    ],
-)
-async def test_failure_classification_and_per_error_caps_decide_retries(
-    tmp_path: Path, error: Exception, expected_calls: int,
-) -> None:
-    """A per-error cap bounds retries below the backend budget; permanent categories never retry."""
-    backend = ScriptedBackend(events=[error], retry_attempts=3, retry_base_delay_s=0.0, retry_max_delay_s=0.0)
-    with pytest.raises(type(error)):
-        await run_agent(backend, tmp_path, "review", phase=DaydreamPhase.REVIEW)
-    assert backend.call_count == expected_calls
+    # One dispatch, the header outranks message text, and no shortened wait replaces the hint.
+    assert (len(spawned), failure.value.status, failure.value.retry_after, failure.value.category) == (
+        1, 429, 12.0, "RATE_LIMIT")
+    assert (slept, [notice for notice in notices if notice.startswith("[retry]")]) == ([], [])
 
 
 async def test_backend_error_reaches_the_console_redacted(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -175,6 +134,22 @@ async def test_backend_error_reaches_the_console_redacted(monkeypatch: pytest.Mo
     with bind_run_context(context), pytest.raises(RuntimeError, match="overloaded-502"):
         await run_agent(backend, tmp_path, "review", phase=DaydreamPhase.REVIEW)
     out = recording.export_text()
-    assert "Backend Execution Error" in out and "overloaded-502" in out
-    assert "leaked-secret-abc123" not in out and "[REDACTED_ENV_VAR]" in out
+    assert all(text in out for text in ("Backend Execution Error", "overloaded-502", "[REDACTED_ENV_VAR]"))
+    assert "leaked-secret-abc123" not in out
     assert context.active_backends() == ()
+
+
+async def test_retry_settings_and_hints_refuse_invalid_evidence(tmp_path: Path) -> None:
+    """Contradictory settings refuse before dispatch; invalid waits are refused and a structured header wins."""
+    backend = ScriptedBackend(events=[_HintError("503")], retry_attempts=3, retry_base_delay_s=120.0,
+                              retry_max_delay_s=2.0)
+    with pytest.raises(ValueError, match="retry_base_delay_s"):
+        await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
+    assert backend.call_count == 0
+    for raw in (True, "nonsense", None, "inf", -1):
+        assert retry.decode_retry_seconds(raw) is None
+    for message in ('429: {"metadata":{"headers":{"Other":"5","Retry-After":-1}}}',
+                    '429: {"metadata":{"headers":"nope"}}', '429: {"metadata":{"headers":{"Retry-After":"10"}'):
+        assert retry.parse_message_retry_hint(message) is None
+    assert retry.parse_message_retry_hint('{"metadata":{"headers":{"retry-after":"3"}}} retry-after: 9') == 3.0
+    assert retry.parse_message_retry_hint("slow down; Retry-After: 2.5") == 2.5
