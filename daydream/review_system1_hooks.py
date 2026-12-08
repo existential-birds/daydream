@@ -26,14 +26,9 @@ if TYPE_CHECKING:
     from daydream.review_budget import BudgetLedger
     from daydream.review_engine import Review
     from daydream.review_stage_inputs import StageInputs
-    from daydream.review_system1 import (
-        ChallengeTriagePlan,
-        CoupledBatchPair,
-        CrossAssignmentPlan,
-        ReviewPrefetchHints,
-        TargetTriage,
-    )
-    from daydream.system1 import DecisionUsage, FastPath, System1Client, TargetDiffs
+    from daydream.review_system1 import ReviewPrefetchHints, TargetTriage
+    from daydream.system1 import DecisionUsage, System1Client, TargetDiffs
+    from daydream.system1_triage import ChallengeTriagePlan, CoupledBatchPair, CrossAssignmentPlan, FastPath
 
 ENABLED_FLAG = "DAYDREAM_SYSTEM1_ENABLED"
 FAST_CHALLENGE_CALL_CAP = 6
@@ -79,7 +74,7 @@ async def triage_skips(inputs: StageInputs, env: Mapping[str, str] | None, run_i
     if client is None or not diffs:
         return hooks
     from daydream.review_system1 import triage_targets  # noqa: PLC0415 -- load only when enabled
-    from daydream.system1 import FastPath  # noqa: PLC0415
+    from daydream.system1_triage import FastPath  # noqa: PLC0415
 
     hooks.triages, hooks.pending_usage = await triage_targets(client=client, target_diffs=diffs, session_id=run_id)
     gates = client.config.gates
@@ -156,7 +151,7 @@ class System1Hooks:
         """Whether the opt-in gate verified decoupled batches, so cross-assignment is a recorded host noop."""
         if (ready := self._ready(ledger)) is None:
             return False
-        from daydream.review_system1 import prepare_cross_assignment_plan  # noqa: PLC0415
+        from daydream.system1_triage import prepare_cross_assignment_plan  # noqa: PLC0415
 
         gates = ready.config.gates
         async with phase_scope(DaydreamPhase.REVIEW, stage="system1-cross-gate"):
@@ -183,8 +178,7 @@ class System1Hooks:
         """Triage pending claims: calibrated severities, duplicate clusters and opt-in fast rejection."""
         if (ready := self._ready(ledger)) is None:
             return
-        from daydream.review_system1 import prepare_challenge_triage  # noqa: PLC0415
-        from daydream.system1 import FastPath  # noqa: PLC0415
+        from daydream.system1_triage import FastPath, prepare_challenge_triage  # noqa: PLC0415
 
         pending = review.pending()
         async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"):

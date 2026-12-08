@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from daydream.review_budget import BudgetLedger, StopRecord
     from daydream.review_result import AnalyzedSubject, JsonObject
     from daydream.review_stage_inputs import StageInputs
-    from daydream.system1 import FastPath
+    from daydream.system1_triage import FastPath
 
 SCHEMAS = {kind: strict_model_schema(model) for kind, model in (("discovery", DiscoverySubmission),
                                                                  ("challenge", ChallengeSubmission))}

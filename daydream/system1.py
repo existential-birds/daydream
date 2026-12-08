@@ -278,32 +278,6 @@ class FallbackError:
 type DecisionOutcome = Decided | FallbackError
 
 
-@dataclass(frozen=True)
-class FastPath:
-    """A gate's fast path is safe: the calibrated probability cleared its threshold."""
-
-    model: str
-    probability: float
-    secondary: float
-    threshold: float
-
-
-@dataclass(frozen=True)
-class Escalate:
-    """System 2 handles the item; ``reasons`` names every failed gate condition."""
-
-    reasons: tuple[str, ...]
-
-
-def triage_decision(failed: Mapping[str, bool], *, model: str | None, probability: float | None,
-                    secondary: float | None, threshold: float) -> FastPath | Escalate:
-    """FastPath only when no named condition failed and every probability is present."""
-    reasons = tuple(reason for reason, hit in failed.items() if hit)
-    if reasons or model is None or probability is None or secondary is None:
-        return Escalate(reasons or ("p_missing",))
-    return FastPath(model, probability, secondary, threshold)
-
-
 def fits_context_budget(state: object, questions: Mapping[str, DecisionQuestion], config: ClientConfig) -> bool:
     """Check both the total request budget and the state + single longest question budget."""
     # Conservative 3-bytes-per-token estimate, matching host_tools.

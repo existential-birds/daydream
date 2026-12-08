@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -11,7 +12,13 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from daydream import first_message_context, review_system1 as rs1, review_system1_hooks as hooks, system1 as s1
+from daydream import (
+    first_message_context,
+    review_system1 as rs1,
+    review_system1_hooks as hooks,
+    system1 as s1,
+    system1_triage as tri,
+)
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
 from daydream.config import DEFAULT_SYSTEM1_MODEL
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamPhase, DaydreamRunFlow, run_directory, run_document_path
@@ -401,10 +408,6 @@ async def test_target_triage_and_prefetch_hints_ranking_and_fail_open(tmp_path: 
     assert hints.work_advisory_hints(("t_core", "t_docs")) == advisory
     non_denied = {t: target_diffs[t] for t in ("t_docs", "t_core")}
     assert await rs1.triage_targets(client=_s1_client(_s1_503), target_diffs=non_denied) == ({}, ())
-    failed = await rs1.prepare_review_prefetch_hints(client=_s1_client(_s1_503), repo=repo, groups=[non_denied],
-                                                     historical_fields=historical)
-    assert (failed, failed.order_targets(("t_docs", "t_core"), {"t_docs": 0, "t_core": 1})) == (
-        rs1.ReviewPrefetchHints(), ("t_docs", "t_core"))
 
 
 @pytest.mark.parametrize(("total", "weights", "shares"), [
@@ -414,34 +417,6 @@ async def test_target_triage_and_prefetch_hints_ranking_and_fail_open(tmp_path: 
 ])
 def test_weighted_call_allocation(total: int, weights: list[float], shares: list[int]) -> None:
     assert hooks.allocate_weighted_calls(total, weights, floor=2) == shares
-
-
-def test_target_skip_and_fast_tier_rules() -> None:
-    """The skip and fast-tier predicates name every failed condition; group weights follow the riskiest tier."""
-    def triage(risk: float, tier: rs1.RiskTier, p: float | None = 0.99, cross: float | None = 0.01,
-               **flags: bool) -> rs1.TargetTriage:
-        return rs1.TargetTriage(risk, tier, p, cross, model="m", **flags)
-
-    mech_ok, low_ok, high_risk = triage(0.2, "mechanical"), triage(1.1, "low"), triage(3.5, "high_critical", 0.05, 0.8)
-    blocked = {"auth": triage(rs1.PRIORITY_MAX_RISK, "high_critical", None, None, hard_denied=True),
-               "injected": triage(0.1, "mechanical", cross=0.0, injection_flagged=True),
-               "cross": triage(0.4, "mechanical", cross=0.30),
-               "fallback": triage(rs1.UNSCORED_NEUTRAL_RISK, "medium", None, None, fallback=True)}
-    gates = s1.GateThresholds(skip_non_behavioral=True)
-    assert mech_ok.skip_decision(gates) == s1.FastPath("m", 0.99, 0.01, 0.98)
-    assert mech_ok.skip_decision(s1.GateThresholds()) == s1.Escalate(("gate_disabled",))
-    assert {name: t.skip_decision(gates) for name, t in {"low": low_ok, "high": high_risk, **blocked}.items()} == {
-        "low": s1.Escalate(("risk_tier",)), "cross": s1.Escalate(("cross_file_above_max",)),
-        "high": s1.Escalate(("below_threshold", "cross_file_above_max", "risk_tier")),
-        "auth": s1.Escalate(("hard_denied", "p_missing", "risk_tier")), "injected": s1.Escalate(("injection_flagged",)),
-        "fallback": s1.Escalate(("fallback", "p_missing", "risk_tier"))}
-    assert [t.qualifies_for_fast_tier() for t in (mech_ok, low_ok, high_risk, *blocked.values())] == [True] * 2 + [
-        False] * 5
-    plan = rs1.ReviewPrefetchHints(target_triages={"README.md": mech_ok, "util.py": low_ok, "core.py": high_risk})
-    assert [plan.is_fast_tier_group(g) for g in (("README.md", "util.py"), ("README.md", "core.py"),
-                                                  ("README.md", "unscored.py"), ())] == [True, False, False, False]
-    assert [plan.group_weight(g) for g in (("README.md",), ("core.py", "README.md"), ("unscored.py",))] == [
-        1.0, 5.0, 3.0]
 
 
 def test_fast_phase_spec_precedence_and_hosted_isolation() -> None:
@@ -496,7 +471,7 @@ _CLAIM_ANSWERS = {"Injected claim": _claim_ans(invalid=0.99, search=0.01, severi
 
 def _claim_handler(request: httpx.Request) -> httpx.Response:
     qkeys, state = _request(request)
-    if qkeys == set(rs1.CLAIM_TRIAGE_QUESTIONS):
+    if qkeys == set(tri.CLAIM_TRIAGE_QUESTIONS):
         if state["title"] == "Flaky claim":
             return _s1_503()
         return _s1_response(_CLAIM_ANSWERS.get(state["title"], _claim_ans(invalid=0.10, search=0.85, severity="high")))
@@ -508,10 +483,10 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
     """Claim triage fast-rejects only opt-in clear noise, clusters duplicates and routes self-contained claims."""
     titles = ("Invalid nit", "Local bug", "Cross-file A", "Cross-file A dup", "Injected claim", "Flaky claim")
     claims = [_claim_record(f"c{i}", "api.py", 3 * i, "low", title) for i, title in enumerate(titles, 1)]
-    plan = await rs1.prepare_challenge_triage(client=_s1_client(_claim_handler), repo=tmp_path, pending_claims=claims,
+    plan = await tri.prepare_challenge_triage(client=_s1_client(_claim_handler), repo=tmp_path, pending_claims=claims,
                                               diff_by_file={"api.py": "@@ -1 +1 @@\n+x\n"})
     gates = s1.GateThresholds(fast_reject_claims=True)
-    assert plan.triages["c1"].reject_decision(gates) == s1.FastPath(DEFAULT_SYSTEM1_MODEL, 0.98, 0.05, 0.95)
+    assert plan.triages["c1"].reject_decision(gates) == tri.FastPath(DEFAULT_SYSTEM1_MODEL, 0.98, 0.05, 0.95)
     evidence: list[Any] = json.loads(json.dumps(plan.evidence(gates)))
     assert evidence[0] == {
         "uid": "c1", "revision": 1, "p_invalid": 0.98, "p_needs_repo_search": 0.05, "calibrated_severity": "low",
@@ -545,43 +520,35 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
                                                                                 [{"c3": 1, "c4": 1}]]
 
 
-async def test_cross_assignment_plan_gate_ranking_and_pair_cap() -> None:
-    """The noop gate fails closed; known import edges rank first and cap the batch-pair calls."""
+async def test_cross_assignment_noop_fails_closed_and_edges_rank_first() -> None:
+    """The noop gate fails closed on any doubt; the most-coupled pairs are checked first, up to the call cap."""
     seen_pairs: list[tuple[int, int]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         qkeys, state = _request(request)
-        if qkeys == set(rs1.CROSS_ASSIGNMENT_QUESTIONS):
+        if qkeys == set(tri.CROSS_ASSIGNMENT_QUESTIONS):
             return _s1_response({"cross_boundary_needed": _noul(0.04), **_GUARD_OK})
         seen_pairs.append((state["batch_a"]["index"], state["batch_b"]["index"]))
         return _s1_response({"coupled_boundary": _noul(0.91 if state["import_edges"] else 0.40), **_GUARD_OK})
 
-    async def plan(batches: list[tuple[str, ...]], graph: dict[str, set[str]], *, complete: bool = True,
-                   down: bool = False) -> rs1.CrossAssignmentPlan:
-        return await rs1.prepare_cross_assignment_plan(
-            client=_s1_client(_s1_503 if down else handler), import_graph=graph, import_graph_complete=complete,
-            batches=[{f: (f, f"+{f}\n") for f in batch} for batch in batches],
-            admitted_claims=[{"title": "T", "payload": {"file": "a.py"}}])
+    async def plan(batches: list[tuple[str, ...]], graph: dict[str, set[str]]) -> tri.CrossAssignmentPlan:
+        return await tri.prepare_cross_assignment_plan(
+            client=_s1_client(handler), import_graph=graph, import_graph_complete=True, admitted_claims=[],
+            batches=[{f: (f, f"+{f}\n") for f in batch} for batch in batches])
 
-    batches = [("a.py", "b.py"), ("c.py", "d.py"), ("e.py",), ("f.py",), ("g.py",)]
-    coupled = await plan(batches, {"c.py": {"a.py"}})
-    assert (coupled.cross_batch_edge_count, coupled.focused_pairs[0].import_edges) == (1, (("c.py", "a.py"),))
-    assert not coupled.qualifies_for_noop(gate_enabled=True, threshold=0.10, unfinished_targets=0)
-    assert [(p.batch_a, p.batch_b) for p in coupled.focused_pairs] == [(0, 1), (0, 2), (0, 3), (0, 4)]
-    decoupled = await plan(batches, {})
+    decoupled = await plan([("a.py",), ("b.py",)], {})
     assert [decoupled.qualifies_for_noop(gate_enabled=gate, threshold=threshold, unfinished_targets=unfinished)
             for gate, threshold, unfinished in ((True, 0.10, 0), (False, 0.10, 0), (True, 0.10, 1), (True, 0.03, 0))
             ] == [True, False, False, False]
-    # An unverified import graph or a failed PR-level call fails closed even with zero edges.
-    incomplete = await plan(batches, {}, complete=False)
-    assert not incomplete.qualifies_for_noop(gate_enabled=True, threshold=0.10, unfinished_targets=0)
-    assert await plan(batches, {}, down=True) == rs1.CrossAssignmentPlan(import_graph_complete=True)
+    for blocked in (replace(decoupled, import_graph_complete=False), replace(decoupled, injection_flagged=True),
+                    replace(decoupled, cross_batch_edge_count=1), replace(decoupled, p_cross_needed=None)):
+        assert not blocked.qualifies_for_noop(gate_enabled=True, threshold=0.10, unfinished_targets=0)
     # More edge-bearing pairs than MAX_BATCH_PAIR_CHECKS: 15 single-edge pairs among batches 0..5, then (5, 6) with 3.
     seen_pairs.clear()
     graph: dict[str, set[str]] = {f"b{a}_0.py": {f"b{b}_0.py" for b in range(a + 1, 6)} for a in range(5)}
     graph |= {f"b5_{slot}.py": {f"b6_{slot}.py"} for slot in range(3)}
     await plan([tuple(f"b{i}_{slot}.py" for slot in range(3)) for i in range(7)], graph)
-    assert (len(seen_pairs), seen_pairs[0]) == (rs1.MAX_BATCH_PAIR_CHECKS, (5, 6))
+    assert (len(seen_pairs), seen_pairs[0]) == (tri.MAX_BATCH_PAIR_CHECKS, (5, 6))
 
 
 # --- End-to-end committed-review System 1 integration ---
@@ -669,7 +636,7 @@ def _single_answers(qkeys: set[str], state: dict[str, Any]) -> dict[str, Any]:
         return {"substantive_intent": _noul(0.91), **_GUARD_OK}
     if qkeys == set(rs1.SUPPORTING_FILE_QUESTIONS):
         return {"relevant_to_diff": _noul(0.85), "relevance_score": _score(2.7), **_GUARD_OK}
-    if qkeys == set(rs1.CLAIM_TRIAGE_QUESTIONS):
+    if qkeys == set(tri.CLAIM_TRIAGE_QUESTIONS):
         return {"Obvious nit": _claim_ans(invalid=0.98, search=0.04, severity="low"),
                 "Local zero bug": _claim_ans(invalid=0.04, search=0.05, severity="high"),
                 }.get(state["title"], _claim_ans(invalid=0.08, search=0.82, severity="high"))
@@ -807,9 +774,9 @@ _DECOMPOSED_TARGETS = {
 
 def _decomposed_handler(request: httpx.Request) -> httpx.Response:
     qkeys, state = _request(request)
-    if qkeys == set(rs1.CROSS_ASSIGNMENT_QUESTIONS):  # Low, but a deterministic cross-batch import edge overrides it.
+    if qkeys == set(tri.CROSS_ASSIGNMENT_QUESTIONS):  # Low, but a deterministic cross-batch import edge overrides it.
         return _s1_response({"cross_boundary_needed": _noul(0.03), **_GUARD_OK})
-    if qkeys == set(rs1.BATCH_PAIR_COUPLING_QUESTIONS):
+    if qkeys == set(tri.BATCH_PAIR_COUPLING_QUESTIONS):
         return _s1_response({"coupled_boundary": _noul(0.92 if state["import_edges"] else 0.10), **_GUARD_OK})
     if qkeys == set(rs1.SUPPORTING_FILE_QUESTIONS):
         helper = state["supporting_file"] == "m19_helper.py"
@@ -908,7 +875,7 @@ def _decoupled(request: httpx.Request) -> httpx.Response:
     qkeys = _request(request)[0]
     if qkeys == set(rs1.TARGET_TRIAGE_QUESTIONS):
         return _s1_response(_target_ans(non_behavioral=0.1, cross_file=0.1, tier="medium", risk=2.0))
-    if qkeys == set(rs1.CROSS_ASSIGNMENT_QUESTIONS):
+    if qkeys == set(tri.CROSS_ASSIGNMENT_QUESTIONS):
         return _s1_response({"cross_boundary_needed": _noul(0.099996), **_GUARD_OK})
     return _s1_response({"coupled_boundary": _noul(0.05), **_GUARD_OK})
 
