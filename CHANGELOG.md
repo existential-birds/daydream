@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING — final convergence & zero-debt ratchets:** Every static ratchet now runs with an empty allowlist:
+  Ruff (`max-complexity`/`max-branches` 8, `max-statements` 40) with no legacy per-file ignores, complexipy capped at
+  12 with no snapshot (a snapshot file is never honoured), mypy `disallow_any_explicit` across `daydream.*` with the
+  Pydantic plugin's typed `__init__`, import-linter with no `ignore_imports` plus a six-band unidirectional `layers`
+  contract, and an empty `scripts/architecture_baseline.json` (narrow `ALLOWED_FRAMEWORK_OVERRIDES` for stdlib/OTel
+  override methods). `jsonschema` is gone: findings, immutable inputs, canonical items, host-tool submissions and
+  repository paths validate through Pydantic models and strict generated schemas. `pyyaml` moves to
+  `daydream-improve` with the Improve-only stack/framework detection, service discovery and schema-block modules.
+  System 1 consolidates into `system1`, `system1_triage`, `review_system1` and `review_system1_hooks` (the
+  reviewer-model fallback is unchanged; `Abstained` folds into a fail-closed `Decided`). Pi and Codex parse their
+  wire formats with Pydantic models (`backends/pi_hosted.py`, `backends/wire.py`); `fix/` merges `footprint`,
+  `isolation` and `commit_push` into `confine`, `dispatch` and `finalize`, with one `FixVerdict`, `RepairTurn`,
+  `CIObservation` and `RemoteCIOutcome` carrying a `Literal` status; `redaction` keeps its exemption rules in a
+  slimmed `redaction_filters`; the run-record shard name and `Record` move to `daydream_research.run_shards`.
+  `daydream.git.snapshot.materialize_immutable_source` and `immutable_review_diff` are removed: hosts materialize
+  the frozen head tree and compute `review_diff_key` themselves ([docs/runtime.md](docs/runtime.md#immutable-pr-inputs))
+  ([#2070](https://github.com/existential-birds/daydream/issues/2070)).
 - **BREAKING — fix loop & remote CI:** `daydream/phases/` and the deep fix, verify, repair and remote-CI step modules
   dissolve into `daydream/fix/` (`loop`, `run`, `finalize`, `dispatch`, `verify`, `heal`, `confine`, `footprint`,
   `isolation`, `testing`, `commit_push`, `models`), breaking the `deep`↔`phases` import cycle. Repair jobs and their
