@@ -30,9 +30,10 @@ from daydream.git.models import GitError, RateLimitError, RepoProvenance
 from daydream.git.repo import GitRepo, clone
 from daydream.json_utils import canonical_json
 from daydream.redaction import redact_text as _redact_text
+from daydream.run_record.store import record_name
 from daydream.ui import create_console, print_warning
 from daydream_research.observation import reply_evidence_digest, semantic_evidence_digest
-from daydream_research.store import LocalRecordStore, SnapshotRecords, record_name
+from daydream_research.store import LocalRecordStore, SnapshotRecords
 from daydream_research.training import models
 from daydream_research.training.backfill_cache import BackfillCache
 from daydream_research.training.harvest_evidence import (

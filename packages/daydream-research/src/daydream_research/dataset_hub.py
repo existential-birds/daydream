@@ -288,15 +288,15 @@ class DatasetUploader:
         except (OSError, ValueError):
             error = "upload_failed"
         # Persist a value-free failure without ever discarding a prior acknowledgement.
-        manifest, revision = empty_manifest(), None
+        acknowledged: tuple[Record, str | None, str | None] = (empty_manifest(), None, None)
         try:
             with self._locked():
-                manifest, revision, _ = self._receipt()
+                acknowledged = self._receipt()
                 self._write(self.queue / "receipt.json", json_line(
-                    {"manifest": manifest, "revision": revision, "error": error}))
+                    {"manifest": acknowledged[0], "revision": acknowledged[1], "error": error}))
         except (StoreError, OSError):
             pass
-        return self._status(index, manifest, revision, error, skipped)
+        return self._status(index, acknowledged[0], acknowledged[1], error, skipped)
 
 
 def _fetch(client: HfDatasetHub, repo_id: str, revision: str, manifest: Record) -> dict[str, list[Record]]:
