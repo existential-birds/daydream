@@ -100,20 +100,23 @@ async def test_run_agent_abort_records_reason_and_turn_end(tmp_path: Path) -> No
     recorder = make_recorder(tmp_path, on_write=lambda _recorder, snapshot: snapshots.append(snapshot))
 
     async def stream(*_args: object, **_kwargs: object) -> AsyncIterator[AgentEvent]:
-        try:
+        try:  # A native result received in the turn the budget then cuts is discarded with the turn.
+            yield RequestEvent(prompt="go", controls=RequestControls("pi", read_only=True, native_schema=True),
+                               output_schema={"type": "object"})
+            yield ResultEvent(structured_output={"submitted": "before the cut"}, continuation=None)
             yield ToolStartEvent(id="tool-0", name="Bash", input={"command": "ls"})
         finally:
             flush_active_signal_recorders()
+            raise RuntimeError("stream close exploded")  # a close fault never replaces the budget stop
 
     backend = ScriptedBackend(responder=stream, model="mock-model")
     async with recorder:
         outcome = await run_agent(
             backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=BudgetLedger("fix", limit=0),
-            progress_callback=lambda _: None,
+            progress_callback=lambda _: None, output_schema={"type": "object"},
         )
         reason = stop_of(outcome)
-    assert reason is not None
-    assert reason.code is TOOL
+    assert (reason.code if reason else None, outcome.output) == (TOOL, "")
     partial = next(snapshot for snapshot in snapshots if snapshot.status == "partial")
     cleanup_document: dict[str, Any] = partial.documents[0].validated(recorder.session_id)[1]
     final_document = read_trajectory(recorder.path)
