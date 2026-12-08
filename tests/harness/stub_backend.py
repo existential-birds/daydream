@@ -23,13 +23,25 @@ from daydream.host_tools import HostToolEndpoint
 from tests.harness.backend import harness_capabilities, turn_arguments
 
 
-def extract_summary_packet(prompt: str) -> dict[str, Any]:
-    """Parse the dispatch-token-framed JSON packet from a change-summary prompt."""
-    token = prompt.split(" ", 1)[0]
-    lines = prompt.splitlines()
-    marker = next(index for index, line in enumerate(lines) if "Change summary diff packet" in line)
-    packet: dict[str, Any] = json.loads(lines[marker + 1].removeprefix(f"{token} "))
-    return packet
+def judge_packet(prompt: str) -> tuple[str, dict[str, Any]] | None:
+    """The label and dispatch-token-framed JSON packet of one enrichment judge prompt, if it is one."""
+    token, _, rest = prompt.partition(" ")
+    if not rest.startswith("Review ") or " packet (untrusted data):" not in rest.split("\n", 1)[0]:
+        return None
+    label = rest.removeprefix("Review ").split(" packet", 1)[0]
+    packet: dict[str, Any] = json.loads(prompt.splitlines()[1].removeprefix(f"{token} "))
+    return label, packet
+
+
+def judge_answer(label: str, packet: dict[str, Any]) -> dict[str, Any]:
+    """A valid answer for each enrichment judge."""
+    if label == "confidence":
+        return {"score": 3}
+    if label == "risk":
+        return {"level": "low"}
+    return {"overview": "Updates repository files.", "key_changes": ["Updated changed files."],
+            "files": [{"path": row["path"], "description": f"Updated {row['path']} | check < 1."}
+                      for row in packet["selected_files"]]}
 
 
 class StubBackend:
@@ -133,7 +145,7 @@ class StubBackend:
             verdicts = {claim["title"]: claim["verdict"] for claim in self.review_claims or () if "verdict" in claim}
             return {"claims": [], "verdicts": [
                 {"uid": claim["uid"], "revision": claim["revision"],
-                 "verdict": verdicts.get(claim["title"], "confirmed"),
+                 "verdict": verdicts.get(claim["title"], "confirmed"), "duplicate_of": None,
                  "grounds": "Captured source was searched for counterevidence.", "evidence_refs": []}
                 for claim in assignment["claims"]]}
         targets = [lookup({"target_id": target, "path": None, "historical_context": None, "cursor": None})["target"]
@@ -149,7 +161,7 @@ class StubBackend:
             line = claim["line"]
             if line is None and option["source_range"] is not None:
                 line = option["source_range"]["start"]
-            claims.append({"uid": "", "revision": 0, "source_uids": [], "title": claim["title"], "payload": {
+            claims.append({"uid": "", "revision": 0, "title": claim["title"], "payload": {
                 "claim": claim.get("claim", "The changed behavior is incorrect."),
                 "trigger": "The changed path is exercised.", "consequence": "Callers observe the defect.",
                 "grounds": f"{claim['file']} changes this behavior.", "file": claim["file"], "line": line,
@@ -179,16 +191,8 @@ class StubBackend:
         if host_tools is not None:
             assert review_instructions is not None
             host_tools.configure_schema(output_schema)
-            if "change summary diff packet" in prompt.lower():
-                packet = extract_summary_packet(prompt)
-                summary_payload = {
-                    "overview": "Updates repository files.",
-                    "key_changes": ["Updated changed files."],
-                    "files": [
-                        {"path": row["path"], "description": f"Updated {row['path']} | check < 1."}
-                        for row in packet["selected_files"]
-                    ],
-                }
+            if (judged := judge_packet(prompt)) is not None:
+                summary_payload = judge_answer(*judged)
                 async with host_tools.attempt(HostToolEndpoint):
                     host_tools.admit("terminal", "structured_output", summary_payload, terminal=True)
                     accepted = host_tools.submit("terminal", summary_payload)
@@ -208,16 +212,6 @@ class StubBackend:
             yield ResultEvent(structured_output=accepted, continuation=None)
             return
         pl = prompt.lower()
-
-        if "review confidence findings packet" in pl:
-            yield TextEvent(text="")
-            yield ResultEvent(structured_output={"score": 3}, continuation=None)
-            return
-
-        if "review risk diff packet" in pl:
-            yield TextEvent(text="")
-            yield ResultEvent(structured_output={"level": "low"}, continuation=None)
-            return
 
         # Return the queued diagram spec and optional repair continuation.
         dispatch = self._diagram_dispatch(pl)

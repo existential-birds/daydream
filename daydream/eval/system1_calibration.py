@@ -14,31 +14,27 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_never
 
 from daydream.dataset import LocalRecordStore
 from daydream.diff_parser import iter_diff_blocks
 from daydream.prompt_budget import truncate_utf8_to_budget
-from daydream.review_system1 import (
-    CLAIM_TRIAGE_QUESTIONS,
-    CROSS_ASSIGNMENT_QUESTIONS,
-    CROSS_SUMMARY_DIFF_PER_BATCH_BYTES,
-    SKIP_TIER_RISK_SCORE_MAX,
-    TARGET_TRIAGE_QUESTIONS,
-    build_claim_triage_state,
-    build_cross_assignment_state,
-)
+from daydream.review_system1 import SKIP_TIER_RISK_SCORE_MAX
 from daydream.system1 import (
+    Abstained,
+    Decided,
     DecisionOutcome,
     DecisionQuestion,
+    FallbackError,
     System1Client,
     injection_detected,
     path_is_hard_denied,
 )
+from daydream.system1_cross import CROSS_SUMMARY_DIFF_PER_BATCH_BYTES, build_cross_assignment_state
+from daydream.system1_questions import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS, TARGET_TRIAGE_QUESTIONS
+from daydream.system1_triage import build_claim_triage_state
 
-# --- Shared review-triage question sets --------------------------------------
-# TARGET_TRIAGE_QUESTIONS, CLAIM_TRIAGE_QUESTIONS, and CROSS_ASSIGNMENT_QUESTIONS
-# live in daydream.review_system1 so live triage and shadow calibration share one rubric.
+# Live triage and shadow calibration share the rubrics in daydream.system1_questions.
 
 TARGET_SKIP_THRESHOLDS: tuple[float, ...] = (0.70, 0.80, 0.85, 0.90, 0.95, 0.98, 0.99)
 CLAIM_REJECT_THRESHOLDS: tuple[float, ...] = (0.70, 0.80, 0.85, 0.90, 0.95, 0.98, 0.99)
@@ -382,15 +378,18 @@ def _accumulate_usage(outcomes: Sequence[DecisionOutcome]) -> tuple[int, int, in
     cost_total: float | None = None
     latencies: list[float] = []
     for outcome in outcomes:
-        if not outcome.ok or outcome.response is None:
-            fallbacks += 1
-            continue
-        usage = outcome.response.usage
-        input_tokens += usage.input_tokens
-        output_tokens += usage.output_tokens
-        if usage.cost_usd is not None:
-            cost_total = (cost_total or 0.0) + usage.cost_usd
-        latencies.append(outcome.latency_s)
+        match outcome:
+            case FallbackError():
+                fallbacks += 1
+            case Decided() | Abstained():
+                usage = outcome.response.usage
+                input_tokens += usage.input_tokens
+                output_tokens += usage.output_tokens
+                if usage.cost_usd is not None:
+                    cost_total = (cost_total or 0.0) + usage.cost_usd
+                latencies.append(outcome.response.latency_s)
+            case _:
+                assert_never(outcome)
     return fallbacks, input_tokens, output_tokens, (None if cost_total is None else round(cost_total, 8)), latencies
 
 
@@ -399,7 +398,7 @@ def _calibrate_gate[T](
     name: str,
     cases: Sequence[T],
     outcomes: Sequence[DecisionOutcome],
-    extract: Callable[[T, DecisionOutcome], tuple[float, float, bool] | None],
+    extract: Callable[[T, Decided], tuple[float, float, bool] | None],
     is_positive: Callable[[T], bool],
     hard_denied_cases: int,
     thresholds: Sequence[float],
@@ -412,10 +411,7 @@ def _calibrate_gate[T](
     scored: list[tuple[float, bool, bool]] = []
     brier_samples: list[tuple[float, bool]] = []
     for case, outcome in zip(cases, outcomes, strict=True):
-        if not outcome.ok:
-            fallbacks += 1
-            continue
-        extracted = extract(case, outcome)
+        extracted = extract(case, outcome) if isinstance(outcome, Decided) else None
         if extracted is None:
             fallbacks += 1
             continue
@@ -490,7 +486,7 @@ async def _evaluate_chunked(
     """Replay *items* in bounded chunks so large corpora do not share one batch deadline."""
     if not items:
         return []
-    chunk_size = max(1, client.config.max_concurrency * 2)
+    chunk_size = max(1, client.config.client.max_concurrency * 2)
     outcomes: list[DecisionOutcome] = []
     for start in range(0, len(items), chunk_size):
         outcomes.extend(await client.evaluate_many(items[start : start + chunk_size], record_usage=False))
@@ -522,7 +518,7 @@ async def run_shadow_calibration(
         [(case.batch_summary, CROSS_ASSIGNMENT_QUESTIONS) for case in dataset.cross_assignments],
     )
 
-    def _extract_target(case: TargetShadowCase, outcome: DecisionOutcome) -> tuple[float, float, bool] | None:
+    def _extract_target(case: TargetShadowCase, outcome: Decided) -> tuple[float, float, bool] | None:
         p_no_risk = outcome.noul("non_behavioral")
         p_cross = outcome.noul("cross_file_contract")
         if p_no_risk is None or p_cross is None:
@@ -532,14 +528,14 @@ async def run_shadow_calibration(
         risk_score = risk_ans.score if risk_ans is not None else (1.0 - p_no_risk) * 4.0
         eligible = (
             (not case.hard_denied)
-            and p_cross <= client.config.cross_file_max
+            and p_cross <= client.config.gates.cross_file_max
             and tier is not None
             and tier.choice == "mechanical"
             and risk_score <= SKIP_TIER_RISK_SCORE_MAX
         )
         return (p_no_risk, 1.0 - p_no_risk, eligible)
 
-    def _extract_claim(_case: ClaimShadowCase, outcome: DecisionOutcome) -> tuple[float, float, bool] | None:
+    def _extract_claim(_case: ClaimShadowCase, outcome: Decided) -> tuple[float, float, bool] | None:
         p_invalid = outcome.noul("obviously_invalid")
         if p_invalid is None:
             return None
@@ -547,10 +543,10 @@ async def run_shadow_calibration(
         return (
             p_invalid,
             1.0 - p_invalid,
-            p_search is not None and p_search <= client.config.local_challenge_search_max,
+            p_search is not None and p_search <= client.config.gates.local_challenge_search_max,
         )
 
-    def _extract_cross(case: CrossAssignmentShadowCase, outcome: DecisionOutcome) -> tuple[float, float, bool] | None:
+    def _extract_cross(case: CrossAssignmentShadowCase, outcome: Decided) -> tuple[float, float, bool] | None:
         p_needed = outcome.noul("cross_boundary_needed")
         if p_needed is None:
             return None

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import AsyncIterator, Callable
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +45,7 @@ def _profile_with_pipeline(**overrides: object) -> "ResolvedProfile":
     """Build a test ResolvedProfile with the default strategies + pipeline overrides."""
     pipeline = "\n".join(f"{key} = {json.dumps(value)}" for key, value in overrides.items())
     parsed = parse_profile(f"[pipeline]\n{pipeline}")
-    return ResolvedProfile(profile=replace(build_default_profile(), pipeline=parsed.pipeline), source_kind="test",)
+    return ResolvedProfile(build_default_profile().model_copy(update={"pipeline": parsed.pipeline}), "test")
 
 async def _run_deep(
     target: Path, *, approve_on_clean: bool = False, review_profile: "ResolvedProfile | None" = None,

@@ -130,7 +130,7 @@ async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
                       if (span.attributes or {}).get("daydream.span.kind") == "agent")
     # The deadline that refused the hinted wait is the stop; the provider failure stays on it.
     assert ledger.stopped == StopRecord(
-        ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "fix", bound="fix", limit=5.0, spent=0.0, attempts=1,
+        code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="fix", bound="fix", limit=5.0, spent=0.0, attempts=1,
         error={"type": "PiError", "failure_class": "RATE_LIMIT", "category": "RATE_LIMIT", "status": 429,
                "retryable": True}, progress={"idle_s": 0.0, "active_tools": 0})
     assert {key: value for key, value in (agent_span.attributes or {}).items()

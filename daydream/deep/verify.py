@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from daydream import agent, config as phase_config, review_profile as _rp
 from daydream.backends import (
@@ -18,10 +18,13 @@ from daydream.phases.schemas import (
     FIX_VERIFY_VERDICTS,
     FIX_VERIFY_VERDICTS_SCHEMA,
     RECOMMENDATION_VERDICTS_SCHEMA,
+    CheckKind,
 )
 from daydream.review_budget import BudgetLedger
 from daydream.test_execution import TestRecipe
 from daydream.workspace import WorkContext
+
+_CHECK_CLAIM_FIELDS = ("check_command", "check_kind", "check_only")
 
 
 def _coerce_verdicts_payload(value: Any) -> dict[str, Any]:
@@ -133,9 +136,10 @@ async def phase_fix_verify(
     )
     prompt = append_extended_facts(prompt, recipe)
     prompt += (
-        "\nIf regressed relies on a deterministic lint/test/type/build/check failure, "
-        "set check_command to the repository-declared command (or null if unknown). "
-        "The host validates it; do not invent diagnostic failures. "
+        "\nIf regressed relies on a deterministic check failure, set check_kind to its category "
+        f"({', '.join(get_args(CheckKind))}) and check_command to the repository-declared command, "
+        "each null if unknown or not check-based. The host resolves and runs only repository-declared "
+        "checks; do not invent diagnostic failures. "
         "Set check_only true only when the entire regressed verdict relies solely on that check failure; "
         "set it false for any semantic or additional defect.\n"
     )
@@ -157,10 +161,7 @@ async def phase_fix_verify(
             "verdict": verdict,
             "reason": entry.get("reason") or "",
         }
-        if "check_command" in entry:
-            cleaned["check_command"] = entry["check_command"]
-        if "check_only" in entry:
-            cleaned["check_only"] = entry["check_only"]
+        cleaned.update({key: entry[key] for key in _CHECK_CLAIM_FIELDS if key in entry})
         path = entry.get("path")
         if verdict in FIX_VERIFY_RETARGETABLE_VERDICTS and isinstance(path, str) and path.strip():
             cleaned["path"] = path.strip()

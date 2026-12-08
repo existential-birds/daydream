@@ -1,13 +1,13 @@
 from typing import Any
 
-from daydream.committed_review_model import built_change_summary
-from daydream.committed_review_output import render_change_summary_section
+from daydream.committed_review_model import BuiltChangeSummary, Scorer, SummaryFile
 from daydream.deep.render import (
     insert_change_summary_section,
     insert_diagrams_section,
     insert_review_context,
     render_report,
 )
+from daydream.review_output import ReviewContext, render_change_summary_section
 from tests.harness.review_result import terminal_result
 
 
@@ -26,20 +26,16 @@ _BLOCKS = "<details><summary><h3>Flowchart</h3></summary>\n\n```mermaid\nflowcha
 def _items() -> list[dict[str, Any]]:
     return [_item(1, "per-stack", "a.py", 9, "medium", "bug"), _item(2, "wonder", "b.py", 2, "high", "drift")]
 
-def test_empty_report_retains_scope_attribution_and_unproduced_checks_through_replacement() -> None:
-    """Empty finding rendering previously discarded all existing scope attribution and limits."""
+def test_empty_report_retains_unproduced_checks_and_author_context_through_replacement() -> None:
     terminal = terminal_result()
-    revision = terminal['analyzed_revision']
-    context = {'scopes': [{'scope_id': 'python', 'originating_run_id': 'source-run',
-        'analyzed_revision': revision, 'review_context': None}],
+    context = ReviewContext.model_validate({
         'verification': {'status': 'unproduced', 'value': None},
         'author_reported': {'source': 'pull_request_body', 'head_sha': 'reported-head',
-                            'body': 'CI and make check pass.'}}
+                            'body': 'CI and make check pass.', 'truncated': False}})
     # Every finding is one plain issue in order: no lens groups or prefixes, and none is dropped for its lens.
     assert render_report(_items()) == "# Review\n\n## Issues\n1. [a.py:9] bug\n2. [b.py:2] drift\n"
     report = render_report([], review_context=context, terminal_result=terminal)
-    assert 'No confirmed findings' in report and 'Recorded scope completion: 1/1' in report
-    assert 'Source rationale unavailable' in report and 'source-run' in report
+    assert 'No confirmed findings' in report and 'Recorded analysis: <code>complete</code>' in report
     assert 'Executable verification unavailable' in report and 'unproduced' in report
     assert 'Author-supplied assertions' in report and 'reported-head' in report
     assert 'does not independently prove semantic coverage' in report
@@ -50,15 +46,15 @@ def test_empty_report_retains_scope_attribution_and_unproduced_checks_through_re
     diagram = insert_diagrams_section(once, _BLOCKS)
     replaced = insert_diagrams_section(diagram, '<details>replacement</details>')
     assert insert_diagrams_section(replaced, '') == once
-    rendered = render_change_summary_section(built_change_summary(
+    rendered = render_change_summary_section(BuiltChangeSummary(
         overview='## Findings',
         key_changes=['Updated pkg/__init__.py.'],
         files=[
-            {'path': 'pkg/__init__.py', 'added_lines': 3, 'removed_lines': 1, 'binary': False, 'description': 'Init.'},
-            {'path': 'we|ird.py', 'added_lines': 1, 'removed_lines': 0, 'binary': False, 'description': 'Pipe | path.'},
+            SummaryFile(path='pkg/__init__.py', added_lines=3, removed_lines=1, binary=False, description='Init.'),
+            SummaryFile(path='we|ird.py', added_lines=1, removed_lines=0, binary=False, description='Pipe | path.'),
         ],
         total_files=2,
-        model='m',
+        generator=Scorer(id='model', model='m'),
     ))
     summary_report = insert_change_summary_section('# Review\n', rendered)
     assert insert_change_summary_section(summary_report, rendered) == summary_report
@@ -83,20 +79,19 @@ def test_recorded_checks_keep_failure_identity_explicit() -> None:
     """Artifact prose cannot supply execution identity."""
     outcome = {'unexpected': 'failed'}
     terminal = terminal_result('incomplete')
-    context = {'scopes': [{'scope_id': 'python', 'originating_run_id': None,
-        'analyzed_revision': terminal['analyzed_revision'], 'review_context': None}],
+    context = ReviewContext.model_validate({
         'verification': {'status': 'available', 'value': {'test-verdict.json': {
         'status': 'executed', 'passed': False, 'attempts': [{'kind': 'host', 'command': ['pytest', '-q'],
         'passed': False, 'identity': {'head_sha': 'executed-head', 'session_id': 'executed-session',
                                     'outcome': outcome, 'kind': 'host', 'argv': ['pytest', '-q']}},
         {'kind': 'agent', 'command': ['claimed-check'], 'passed': True}]},
-        'remote-ci-verdict.json': {'status': 'failed', 'head_sha': 'remote-head'}}}}
+        'remote-ci-verdict.json': {'status': 'failed', 'head_sha': 'remote-head'}}},
+        'author_reported': None})
     report = render_report([], review_context=context, terminal_result=terminal)
     assert 'incomplete' in report and 'backend_failure' in report and 'Run:' in report
-    assert 'originating run <code>unavailable</code>' in report and 'not executable verification' in report
+    assert 'Phase <code>discovery</code>: <code>incomplete</code>' in report
     assert all(value in report for value in ('pytest', 'executed-head', 'executed-session', 'failed', 'remote-head'))
     assert 'Checks actually executed' not in report
     assert 'Other test assertions or no-execution records do not establish host execution' in report
-    assert 'does not refresh GitHub status' in report
-    assert 'Source rationale unavailable' in render_report([], review_context={})
-    assert 'Terminal completion is not yet available' in render_report([], review_context={})
+    assert 'does not refresh GitHub status' in report and 'Author-reported check context unavailable' in report
+    assert 'Terminal completion is not yet available' in render_report([], review_context=context)

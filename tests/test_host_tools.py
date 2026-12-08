@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 import pytest
+from pydantic import Field
 
 from daydream import host_tools as policy
 from daydream.backends.host_endpoint import McpHostEndpoint
+from daydream.committed_review_model import Selectors
 from daydream.host_tools import (
     NATIVE_SUBMIT,
     HostTool,
@@ -22,8 +24,9 @@ from daydream.host_tools import (
     HostToolRejected,
     NativeCapacityRequirement,
 )
+from daydream.output_schema import strict_model_schema
+from daydream.repo_config import StrictModel
 from daydream.review_budget import BudgetLedger
-from daydream.review_source_refs import SOURCE_SELECTORS_SCHEMA
 from tests.harness.fake_clock import FakeClock
 
 _SCHEMA = {"type": "object", "additionalProperties": False,
@@ -108,6 +111,15 @@ async def test_http_terminal_schema_rejection_does_not_call_acceptance() -> None
         await _http_terminal_schema_rejection_does_not_call_acceptance_case(fault=fault)
 
 
+class _Judgment(StrictModel):
+    judgment: Annotated[str, Field(min_length=1)]
+    evidence_refs: Selectors
+
+
+class _Judgments(StrictModel):
+    judgments: list[_Judgment]
+
+
 async def _http_schema_feedback_identifies_nested_fields_and_concrete_corrections_case(fault: str) -> None:
     """Nested schema failures explain the relevant judgment or selector correction.
 
@@ -115,11 +127,8 @@ async def _http_schema_feedback_identifies_nested_fields_and_concrete_correction
     constraints; a generic validator name leaves a valid model unable to correct
     those payloads and raw validator messages can disclose submitted contents.
     """
-    schema = {"type": "object", "required": ["judgments"], "properties": {"judgments": {
-        "type": "array", "items": {"type": "object", "required": ["judgment", "evidence_refs"],
-            "properties": {"judgment": {"type": "string", "minLength": 1},
-                           "evidence_refs": SOURCE_SELECTORS_SCHEMA}}}}}
-    selector: dict[str, Any] = {"source_id": "source:" + "a" * 64, "basis": "supplied_diff", "source_range": None}
+    schema = strict_model_schema(_Judgments)
+    selector: dict[str, Any] = {"source_id": "source:1", "basis": "supplied_diff", "source_range": None}
     judgment: dict[str, Any] = {"judgment": "checked", "evidence_refs": [selector.copy()]}
     if fault == "judgment":
         del judgment["judgment"]

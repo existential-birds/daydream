@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from daydream.deep import diagram_trigger
-from daydream.deep.dependency import build_import_graph
 from daydream.deep.detection import StackAssignment, detect_stacks
 from daydream.deep.diagram_trigger import (
     DiagramThresholds,
@@ -18,6 +17,7 @@ from daydream.deep.diagram_trigger import (
     decide_eligibility,
 )
 from daydream.diff_parser import parse_diff
+from daydream.import_graph import build_import_graph
 from daydream.services import Service, enumerate_services
 from tests.harness.git_helpers import commit, git, init_repo
 

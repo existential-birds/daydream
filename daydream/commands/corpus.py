@@ -7,6 +7,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import anyio
 
@@ -14,6 +15,9 @@ from daydream.commands import common, dataset
 from daydream.dataset import LocalRecordStore, SnapshotRecords, StoreError, semantic_evidence_digest
 from daydream.json_utils import canonical_json
 from daydream.ui import create_console, print_error, print_info, print_success
+
+if TYPE_CHECKING:
+    from daydream.system1 import System1Config
 
 
 def _add_record_inputs(parser: argparse.ArgumentParser) -> None:
@@ -174,9 +178,17 @@ def _build_calibrate_system1_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _calibration_config(model: str | None) -> System1Config:
+    """Host System 1 settings force-enabled for shadow calibration, with an optional validated model override."""
+    from daydream.system1 import ClientConfig, System1Config
+
+    config = System1Config.from_environment()
+    overrides = {"enabled": True, "api_key": config.client.api_key, **({} if model is None else {"model": model})}
+    return config.model_copy(update={"client": ClientConfig.model_validate(config.client.model_dump() | overrides)})
+
+
 def _handle_calibrate_system1_command(argv: list[str]) -> int:
     import json
-    from dataclasses import replace
 
     from daydream.eval.system1_calibration import (
         ShadowDataset,
@@ -185,7 +197,7 @@ def _handle_calibrate_system1_command(argv: list[str]) -> int:
         run_shadow_calibration,
     )
     from daydream.json_utils import atomic_write_json
-    from daydream.system1 import System1Client, System1Config
+    from daydream.system1 import System1Client
 
     args = _build_calibrate_system1_parser().parse_args(argv)
     console = create_console()
@@ -205,10 +217,8 @@ def _handle_calibrate_system1_command(argv: list[str]) -> int:
             return 2
 
     try:
-        config = replace(System1Config.from_environment(), enabled=True)
-        if args.model is not None:
-            config = replace(config, model=args.model)
-        if not config.api_key:
+        config = _calibration_config(args.model)
+        if not config.client.api_key:
             print_error(console, "Missing OpenRouter API key", "Set OPENROUTER_API_KEY to run shadow calibration.")
             return 1
         datasets: list[ShadowDataset] = []

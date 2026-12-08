@@ -133,7 +133,7 @@ def test_post_findings_rejects_invalid_targets_and_provenance_before_github(
 def test_immutable_publisher_uses_original_head_and_gates_approval_on_complete_coverage(
     fake_gh: FakeGh, tmp_path: Path,
 ) -> None:
-    """Synthetic source references survive export while posting targets captured original A.
+    """The synthetic analyzed revision survives export while posting targets captured original A.
 
     Partial coverage never approves and names its gap; complete empty coverage approves on clean.
     """
@@ -147,10 +147,8 @@ def test_immutable_publisher_uses_original_head_and_gates_approval_on_complete_c
     assert posts[0].payload['event'] == 'COMMENT'
     assert 'Confirmed concern' in posts[0].payload['comments'][0]['body']
     body = posts[0].payload['body']
-    assert '**Review incomplete.**' in body and 'python: backend failure' in body
+    assert '**Review incomplete.**' in body and 'discovery: backend failure' in body
     assert json.loads(path.read_text()) == artifact
-    assert artifact['terminal_result']['stack_outcomes'][0]['target_decisions'][0]['evidence_refs'][0][
-        'revision'] == '1' * 40
     write_findings_artifact(path, immutable_findings_artifact([], state='complete'))
     assert cli_main([*argv, '--approve-on-clean']) == 0
     posts = fake_gh.calls('POST', '/repos/o/r/pulls/7/reviews')

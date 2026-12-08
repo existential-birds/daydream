@@ -347,7 +347,7 @@ async def _drive_fix_cycle_failing(
     reviewer.review_claims = [{"title": _fix_item()["description"], "file": "main.py", "line": 1}]
     # The backend script observes phases; mute only terminal output.
     capture_agent_console(monkeypatch)
-    monkeypatch.setattr("daydream.runner.console", type("C", (), {"print": lambda *a, **kw: None})())
+    monkeypatch.setattr("daydream.runner.console", type("C", (), {"print": lambda *a, **_kw: None})())
     test_backend = ScriptedBackend(script=[*script, _BEYOND_SCRIPT], model="test-model-xyz")
     repair_backend = ScriptedBackend(script=[repair_turn, _BEYOND_SCRIPT], model="stub-model")
     # Route by phase above the pool's cache, which keys on the resolved backend and model alone.

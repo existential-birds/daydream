@@ -16,7 +16,7 @@ from typing import Any
 import yaml
 from tree_sitter import Node
 
-from daydream.tree_sitter_index.runtime import get_parser
+from daydream.tree_sitter_index import get_parser
 
 _MAX_SOURCE_FILES = 256
 _MAX_SOURCE_BYTES = 256 * 1024

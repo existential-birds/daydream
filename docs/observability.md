@@ -179,7 +179,7 @@ Underlying exception causes discarded inside Pi remain unavailable.
 
 Host requests/rejections retain native IDs and roles; admission creates no synthetic
 tool events or billing. Domain acceptance, native settlement and cleanup completion are
-host-tool binding state, recorded on committed-review execution entries (`accepted`,
+host-tool binding state, recorded on committed-review attempt records (`accepted`,
 `settled`, `cleanup_complete`), not attempt lifecycle evidence; authority closure is the
 binding's own transition and is not one of these fields. Domain
 acceptance retains canonical findings independently of later native failure;
@@ -195,7 +195,7 @@ result cannot prove cleanup. See
 ## Claude host-tool lifecycle evidence
 
 Claude host-tool attempts record the common attempt lifecycle with `backend: claude`;
-binding outcomes appear on the committed-review execution entries. Host calls keep their native `mcp__daydream__<tool>` names in the trajectory, and the
+binding outcomes appear on the committed-review attempt records. Host calls keep their native `mcp__daydream__<tool>` names in the trajectory, and the
 assignment instructions are recorded as supplied system instructions. A
 `claude_native_capacity` diagnostic records the context window and output limit from
 terminal model usage with `preflight: unavailable`; absent values stay absent. See
@@ -204,7 +204,7 @@ terminal model usage with `preflight: unavailable`; absent values stay absent. S
 ## Codex host-tool lifecycle evidence
 
 Codex host-tool attempts record the common attempt lifecycle; binding outcomes appear on
-the committed-review execution entries. Host calls keep
+the committed-review attempt records. Host calls keep
 their bare tool names in the trajectory, as Codex reports them; a rejected call is a
 failed tool result, and the request event carries the assignment instructions as its
 system prompt. Every Codex MCP tool result, from the loopback server or any other, is
@@ -223,13 +223,13 @@ is not installed. A call made inside another run records into its own session, n
 enclosing one; the `deep` flow's review step stays inside that flow's run.
 
 [Committed reviews](runtime.md#committed-review-requestresult) record each
-[work item](runtime.md#assignment-policy-and-work) as a separate native invocation;
-concurrent local work uses forked sibling trajectories. Challenge work records under the
+[attempt](runtime.md#assignment-policy-and-work) as a separate native invocation;
+concurrent attempts use forked sibling trajectories. Challenge work records under the
 `challenge` phase (earlier releases recorded it under `verify`) and all other work under `review`;
 `verify` belongs to the fix flow's verification. Claim UID/revision, verdict
-`work_id` and captured source identify challenge evidence. Execution entries carry
-`work_id` and `allocation`, the dispatch's tool-call allocation; superseded attempts remain
-evidence. `settings.native_contexts` holds opaque native
+`attempt_id` and captured source identify challenge evidence. Attempt records carry
+`attempt_id` and `allocation`, the dispatch's tool-call allocation; every attempt, a
+re-planned or retried one included, remains evidence. `settings.native_contexts` holds opaque native
 configuration identities and phase associations; actual generation settings remain
 separate trajectory observations. Credentials stay private and refreshable.
 

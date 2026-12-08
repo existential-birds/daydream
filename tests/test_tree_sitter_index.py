@@ -9,7 +9,6 @@ from daydream.tree_sitter_index import (
     definitions_in_file,
     is_branch_line,
     is_terminal_line,
-    statements,
 )
 
 if TYPE_CHECKING:
@@ -132,7 +131,9 @@ def test_statement_classification_without_a_grammar_uses_keywords_or_fails_close
         assert is_terminal_line(language_id, raising, 3) is False
     assert is_terminal_line(None, raising, 999) is False
 
-    monkeypatch.setattr(statements, "get_parser", lambda _language_id: None)
+    # Uncached, so the missing parser neither hits nor pollutes the shared index cache.
+    monkeypatch.setattr(tree_sitter_index.index, "file_index", tree_sitter_index.file_index.__wrapped__)
+    monkeypatch.setattr(tree_sitter_index.index, "get_parser", lambda _language_id: None)
     source = b"def resolve():\n    result = compute()\n"
 
     assert not tree_sitter_index.is_executable_statement_line("python", source, 2)

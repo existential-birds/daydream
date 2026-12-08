@@ -3,24 +3,21 @@ from collections.abc import Iterable
 from typing import Any
 
 from daydream.findings import FINDINGS_SCHEMA_VERSION
-from daydream.review_result import AnalyzedRevision, PlannedScope, ReviewCoverage
+from daydream.review_result import analyzed_subject, validate_terminal_result
 
 
-def review_coverage(
-    *, run_id: str = "run-1", head_sha: str = "h" * 40,
-    scope_ids: Iterable[str] = ("python", "structure"), phases: Iterable[str] = ("merge",),
-    files: tuple[str, ...] = ("a.py",),
-) -> ReviewCoverage:
-    return ReviewCoverage(run_id, AnalyzedRevision(head_sha, "b" * 40, "diff-1"),
-                          [PlannedScope(scope, scope, files) for scope in scope_ids], phases)
-
-
-def terminal_result(state: str = "complete", *, head_sha: str = "h" * 40) -> dict[str, Any]:
-    coverage = review_coverage(head_sha=head_sha, scope_ids=("python",))
-    coverage.record_scope("python", state, reasons=() if state == "complete" else ("backend_failure",),
-                          partial_evidence=state == "incomplete")
-    coverage.record_phase("merge", "complete", noop=True)
-    return coverage.finalize("completed")
+def terminal_result(state: str = "complete", *, head_sha: str = "h" * 40, run_id: str = "run-1",
+                    projection_valid: bool = True) -> dict[str, Any]:
+    """A sealed committed terminal result; an unfinished one names its incomplete discovery phase."""
+    complete = state == "complete"
+    reasons = [] if complete else ["backend_failure"]
+    return validate_terminal_result({
+        "run_id": run_id, "analyzed_revision": analyzed_subject("committed", head_sha, "b" * 40, "diff-1"),
+        "analysis_state": state, "pipeline_state": "completed" if complete else "failed",
+        "reason_codes": reasons, "projection_valid": projection_valid, "cause": None,
+        "phases": {"discovery": {"status": "complete" if complete else "incomplete", "reason_codes": reasons}},
+        "targets": {"reviewed": int(complete), "not_reviewed": int(not complete)},
+    }).model_dump(mode="json")
 
 
 def findings_artifact(
@@ -32,8 +29,3 @@ def findings_artifact(
     if kind == "review":
         artifact.setdefault("terminal_result", terminal_result(head_sha=artifact["head_sha"]))
     return artifact
-
-
-def merge_result(items: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """Current producer envelope with explicit nullable relationships and attribution."""
-    return {"items": [{"related_files": None, "source_uids": None, **item} for item in items]}

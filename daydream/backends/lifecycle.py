@@ -10,11 +10,16 @@ from __future__ import annotations
 
 from contextvars import ContextVar, Token
 from dataclasses import asdict, dataclass, replace
-from typing import Literal
+from typing import Literal, TypedDict
 
 from daydream import clock
 
 LifecycleStage = Literal["preterminal_stream", "terminal_drain", "process_reap", "cleanup"]
+
+
+class ProgressFacts(TypedDict):
+    idle_s: float | None
+    active_tools: int
 
 
 @dataclass(frozen=True)
@@ -32,7 +37,7 @@ class AttemptLifecycle:
     returncode: int | None = None
     expired: LifecycleStage | None = None
 
-    def progress_facts(self) -> dict[str, float | int | None]:
+    def progress_facts(self) -> ProgressFacts:
         """Whether native output was still arriving when the attempt stopped."""
         idle = None if self.last_progress_s is None else round(max(0.0, self.elapsed_s - self.last_progress_s), 3)
         return {"idle_s": idle, "active_tools": self.active_tools}

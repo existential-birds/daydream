@@ -3,62 +3,33 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
+
+from pydantic import ConfigDict, Field, WithJsonSchema, with_config
 
 from daydream import clock
-from daydream.output_schema import strict_object
+from daydream.repo_config import StrictModel
 from daydream.retry import FailureClass, classify_failure
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from daydream.backends.lifecycle import AttemptLifecycle
-
-
-_review_deadline: ContextVar[tuple[float, float] | None] = ContextVar("review_deadline", default=None)
 
 
 def review_scale_for_diff(diff: str) -> int:
     """Give large changes room to finish without slowing modest reviews."""
     lines = diff.count("\n") + bool(diff and not diff.endswith("\n"))
-    size = len(diff.encode("utf-8"))
-    if lines > 10_000 or size > 512 * 1024:
-        return 9
-    if lines > 5_000 or size > 256 * 1024:
-        return 6
-    if lines > 1_000 or size > 64 * 1024:
-        return 3
-    return 1
+    size_kib = len(diff.encode("utf-8")) / 1024
+    return next((scale for scale, max_lines, max_kib in ((9, 10_000, 512), (6, 5_000, 256), (3, 1_000, 64))
+                 if lines > max_lines or size_kib > max_kib), 1)
 
 
-@contextmanager
-def review_deadline_scope(
-    seconds: float, *, diff: str = "", scale_deadline: bool = False
-) -> Iterator[None]:
-    """A review shares one deadline, including queue and retry time.
-
-    Only review-limited calls consume this scope; fixing and publication do not.
-    Context-local state isolates concurrent runs and is restored on cancellation.
-    """
-    scale = review_scale_for_diff(diff)
-    effective_seconds = seconds * scale if scale_deadline else seconds
-    finish = clock.monotonic() + effective_seconds
-    token = _review_deadline.set(
-        (finish - min(300 * scale, effective_seconds / 5), finish)
-    )
-    try:
-        yield
-    finally:
-        _review_deadline.reset(token)
-
-
-def review_deadline(*, discovery: bool) -> float | None:
-    """Return the discovery or total deadline, with scaled synthesis reserve."""
-    deadlines = _review_deadline.get()
-    return deadlines[0 if discovery else 1] if deadlines is not None else None
+def review_deadline_at(seconds: float, *, diff: str = "", scaled: bool = False) -> float:
+    """A review's one absolute deadline, including queue and retry time; ``scaled`` grows it with the diff."""
+    return clock.monotonic() + seconds * (review_scale_for_diff(diff) if scaled else 1)
 
 
 class ReasonCode(StrEnum):
@@ -101,28 +72,28 @@ def reason_for_exception(exc: BaseException) -> ReasonCode:
 # Host-chosen identifiers only: ledger owners, exception type names and backend categories.
 _NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_.:-]{0,127}')
 _CATEGORY = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
-_NAME_SCHEMA = {'type': 'string', 'pattern': f'^{_NAME.pattern}$'}
-_SECONDS = {'type': ['number', 'null'], 'minimum': 0}
-STOP_SCHEMA = strict_object({
-    'code': {'enum': [code.value for code in ReasonCode]},
-    'owner': _NAME_SCHEMA,
-    'bound': {**_NAME_SCHEMA, 'type': ['string', 'null']},
-    'limit': _SECONDS, 'spent': _SECONDS,
-    'attempts': {'type': 'integer', 'minimum': 0},
-    'error': {'anyOf': [{'type': 'null'}, strict_object({
-        'type': _NAME_SCHEMA,
-        'failure_class': {'enum': [member.value for member in FailureClass]},
-        'category': {'type': ['string', 'null'], 'pattern': f'^{_CATEGORY.pattern}$'},
-        'status': {'type': ['integer', 'null'], 'minimum': 100, 'maximum': 599},
-        'retryable': {'type': 'boolean'},
-    })]},
-    'progress': {'anyOf': [{'type': 'null'}, strict_object({
-        'idle_s': _SECONDS, 'active_tools': {'type': 'integer', 'minimum': 0},
-    })]},
-})
+# Owners are checked where a stop is sealed, not when it is observed.
+_Name = Annotated[str, WithJsonSchema({'type': 'string', 'pattern': f'^{_NAME.pattern}$'})]
+_Count = Annotated[int, Field(ge=0)]
+_Seconds = Annotated[float, Field(ge=0)]
 
 
-def _error_facts(exc: BaseException) -> dict[str, Any]:
+@with_config(ConfigDict(extra='forbid', strict=True))
+class _ErrorFacts(TypedDict):
+    type: _Name
+    failure_class: Annotated[str, WithJsonSchema({'enum': [member.value for member in FailureClass]})]
+    category: Annotated[str, Field(pattern=f'^{_CATEGORY.pattern}$')] | None
+    status: Annotated[int, Field(ge=100, le=599)] | None
+    retryable: bool
+
+
+@with_config(ConfigDict(extra='forbid', strict=True))
+class _ProgressFacts(TypedDict):
+    idle_s: _Seconds | None
+    active_tools: _Count
+
+
+def _error_facts(exc: BaseException) -> _ErrorFacts:
     """A backend failure's content-free facts; a value that is not a bounded identifier is not recorded."""
     decision = classify_failure(exc)
     category, status = getattr(exc, 'category', None), getattr(exc, 'status', None)
@@ -135,8 +106,7 @@ def _error_facts(exc: BaseException) -> dict[str, Any]:
     }
 
 
-@dataclass(frozen=True)
-class StopRecord:
+class StopRecord(StrictModel):
     """One stop, described where it is observed and carried unchanged to the sealed result.
 
     Content-free and observed only: ``owner`` is the work that stopped and ``bound`` the ledger
@@ -146,22 +116,24 @@ class StopRecord:
     backend observes it. Reason codes, span status and every rendered text are projections of it.
     """
 
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     code: ReasonCode
-    owner: str
-    bound: str | None = None
-    limit: float | None = None
-    spent: float | None = None
-    attempts: int = 0
-    error: dict[str, Any] | None = None
-    progress: dict[str, Any] | None = None
+    owner: _Name
+    bound: _Name | None = None
+    limit: _Count | _Seconds | None = None
+    spent: _Count | _Seconds | None = None
+    attempts: _Count = 0
+    error: _ErrorFacts | None = None
+    progress: _ProgressFacts | None = None
 
     @classmethod
     def of(cls, exc: BaseException, owner: str) -> StopRecord:
         """A host failure that no invocation ledger observed."""
-        return cls(reason_for_exception(exc), owner, error=_error_facts(exc))
+        return cls(code=reason_for_exception(exc), owner=owner, error=_error_facts(exc))
 
     def to_dict(self) -> dict[str, Any]:
-        return {**asdict(self), 'code': self.code.value}
+        return self.model_dump(mode='json')
 
     def attributes(self) -> dict[str, Any]:
         """The ``daydream.stop.*`` trace attributes: nested facts flattened one level, absent facts omitted."""
@@ -248,12 +220,8 @@ class BudgetLedger:
 
     @property
     def remaining_tool_calls(self) -> int | None:
-        remaining: int | None = None
-        for ledger in self._chain():
-            if ledger.limit is not None:
-                own = max(0, ledger.limit - ledger.charged)
-                remaining = own if remaining is None else min(remaining, own)
-        return remaining
+        return min((max(0, ledger.limit - ledger.charged) for ledger in self._chain() if ledger.limit is not None),
+                   default=None)
 
     def remaining_s(self) -> float | None:
         return None if self.deadline is None else max(0.0, self.deadline - clock.monotonic())
@@ -263,11 +231,11 @@ class BudgetLedger:
 
     def charge(self) -> bool:
         """Charge one tool start, unless the allocation is spent."""
-        exhausted = self.remaining_tool_calls == 0
-        if not exhausted:
-            for ledger in self._chain():
-                ledger.charged += 1
-        return not exhausted
+        if self.remaining_tool_calls == 0:
+            return False
+        for ledger in self._chain():
+            ledger.charged += 1
+        return True
 
     def dispatch(self) -> int:
         """Count one dispatched attempt; the returned count is its refund point."""
@@ -296,9 +264,10 @@ class BudgetLedger:
                 tightest = min(capped, key=lambda ledger: max(0, (ledger.limit or 0) - ledger.charged))
                 bound = tightest._limit_owner or tightest
                 limit, spent = bound.limit, bound.charged
-        self.stopped = StopRecord(code, self.owner, bound.owner if bound is not None else None, limit, spent,
-                            self.attempts, _error_facts(error) if error is not None else None,
-                            progress.progress_facts() if progress is not None else None)
+        self.stopped = StopRecord(code=code, owner=self.owner, bound=bound.owner if bound is not None else None,
+                                  limit=limit, spent=spent, attempts=self.attempts,
+                                  error=_error_facts(error) if error is not None else None,
+                                  progress=progress.progress_facts() if progress is not None else None)
         return self.stopped
 
     def fail(self, exc: BaseException, *, progress: AttemptLifecycle | None = None) -> StopRecord:
@@ -311,23 +280,3 @@ class BudgetExhausted(Exception):
 
     retryable = False
     reason_code = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION.value
-
-
-def review_warnings(terminal: Mapping[str, Any] | None) -> tuple[str, ...]:
-    """Name each unfinished phase, then scope, of a sealed terminal result by its reason codes."""
-    if not terminal:
-        return ()
-    return tuple(f"{outcome[key]}: {', '.join(outcome['reason_codes'])}"
-                 for outcomes, key in ((terminal['phase_outcomes'], 'phase'), (terminal['stack_outcomes'], 'scope_id'))
-                 for outcome in outcomes if outcome['status'] != 'complete')
-
-
-def render_review_warnings(warnings: tuple[str, ...]) -> str:
-    """An incomplete review must never look like a clean bill of health."""
-    if not warnings:
-        return ""
-    return (
-        "⚠️ **Review incomplete.** Findings from completed reviewers are included; "
-        "additional issues may remain in the unfinished review.\n\n"
-        + "\n".join(f"- {warning}" for warning in warnings)
-    )

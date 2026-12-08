@@ -55,5 +55,6 @@ async def test_local_review_pins_remote_preferred_base_without_upstream(
     assert coverage["analyzed_revision"]["merge_base_sha"] == remote_tip
     assert "diff --git a/feature.py b/feature.py" in diff
     assert "diff --git a/upstream.py b/upstream.py" not in diff
-    assert {path for scope in coverage["planned_scopes"] for path in scope["files"]} == {"feature.py"}
+    sealed = json.loads((repo / ".daydream/deep/committed-review.json").read_text())
+    assert [target["file"] for target in sealed["targets"]] == ["feature.py"]
     assert tracked_source_state(repo) == before

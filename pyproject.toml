@@ -139,6 +139,10 @@ max-args = 6
 max-statements = 45
 max-returns = 5
 
+[tool.ruff.lint.flake8-type-checking]
+# Pydantic resolves field annotations at runtime.
+runtime-evaluated-base-classes = ["pydantic.BaseModel", "daydream.repo_config.StrictModel"]
+
 [tool.ruff.lint.isort]
 # Merge same-module imports, including aliased re-exports, into one statement.
 combine-as-imports = true
@@ -235,11 +239,6 @@ ignore_imports = [
     "daydream.hosted_review -> daydream.backends",  # #2062
     "daydream.review_budget -> daydream.backends.lifecycle",  # #2062/#2065
     # Wave 3: committed review & system1 (#2065)
-    "daydream.committed_review -> daydream.deep.dependency",  # #2065
-    "daydream.committed_review -> daydream.deep.detection",  # #2065
-    "daydream.review_stage_inputs -> daydream.deep.detection",  # #2065
-    "daydream.review_system1 -> daydream.deep.dependency",  # #2065
-    "daydream.review_system1 -> daydream.deep.diagram_trigger",  # #2065/#2067
     # Wave 3: fix/phases consolidation (#2066)
     "daydream.phases.fix_fanout -> daydream.deep.scope_issues",  # #2066
     "daydream.phases.publish -> daydream.deep.artifacts",  # #2066

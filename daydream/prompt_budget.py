@@ -10,7 +10,7 @@ import stat
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Mapping, Sequence, assert_never
+from typing import Mapping, assert_never
 
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.backends import Backend, InputTransport
@@ -279,18 +279,6 @@ def fits_inline_diff_budget(text: str) -> bool:
 
 def _sanctioned_inline_open_tag(label: str) -> str:
     return f'<sanctioned-input label="{label}">'
-
-
-def inline_section_emitted_bytes(entries: Sequence[tuple[str, int]]) -> int:
-    """Count exact UTF-8 bytes for (label, content_bytes) entries, including all wrappers."""
-    if not entries:
-        return 0
-    sizes = [len(_SANCTIONED_INLINE_HEADER.encode("utf-8"))]
-    for label, content_bytes in entries:
-        sizes.append(len(_sanctioned_inline_open_tag(label).encode("utf-8")))
-        sizes.append(content_bytes)
-        sizes.append(len(_SANCTIONED_INLINE_CLOSE_TAG.encode("utf-8")))
-    return sum(sizes) + max(len(sizes) - 1, 0)
 
 
 def truncate_utf8_to_budget(text: str, budget_bytes: int, marker: str = "") -> str:

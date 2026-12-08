@@ -71,7 +71,7 @@ async def test_phase_blocks_the_repair_when_the_checkpoint_cannot_be_persisted(
     git(tmp_path, "add", "allowed.py")
     git_commit(tmp_path, "test: seed authorized file")
 
-    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **kw: "2")
+    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **_kw: "2")
     checkpoint_path = tmp_path / ".daydream" / "deep" / "repair-checkpoint.json"
     real_replace = os.replace
     rejected_installs: list[Path] = []

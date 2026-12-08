@@ -76,10 +76,6 @@ class ImmutableReviewInput:
         validate_immutable_input(value)
         object.__setattr__(self, "json_text", canonical_json(value))
 
-    @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> ImmutableReviewInput:
-        return cls(value)
-
     def to_dict(self) -> dict[str, Any]:
         value: dict[str, Any] = json.loads(self.json_text)
         return value

@@ -59,7 +59,7 @@ if TYPE_CHECKING:
     from daydream.evidence.documents import RunWriteSnapshot
 
 WALL, TOOL = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
-_RETRYABLE_FACTS = {"type": "_RetryableBackendError", "failure_class": "SERVER_ERROR", "category": None,
+_RETRYABLE_FACTS: Any = {"type": "_RetryableBackendError", "failure_class": "SERVER_ERROR", "category": None,
                     "status": None, "retryable": True}
 
 
@@ -120,7 +120,7 @@ async def test_run_agent_tool_call_ceiling(tmp_path: Path, monkeypatch: pytest.M
             outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX,
                                                            budget=ledger)
             output, continuation, reason = outcome.output, outcome.continuation, stop_of(outcome)
-    stop = StopRecord(TOOL, "fix", bound="fix", limit=5, spent=5, attempts=1)
+    stop = StopRecord(code=TOOL, owner="fix", bound="fix", limit=5, spent=5, attempts=1)
     assert (output, continuation, reason) == ("partial output", None, stop) and ledger.stopped == stop
     assert closed and backend.cancel_calls == 0
     trajectory = read_trajectory(recorder.path)
@@ -139,7 +139,7 @@ async def test_run_agent_tool_call_ceiling(tmp_path: Path, monkeypatch: pytest.M
     cut = await run_agent(ScriptedBackend(responder=late_result, model="mock-model"), tmp_path, "go",
                           phase=DaydreamPhase.FIX, output_schema={"type": "object"},
                           budget=BudgetLedger("fix", limit=5))
-    assert cut == Stopped(StopRecord(TOOL, "fix", bound="fix", limit=5, spent=5, attempts=1))
+    assert cut == Stopped(StopRecord(code=TOOL, owner="fix", bound="fix", limit=5, spent=5, attempts=1))
     # The received over-limit start is retained as evidence even though it is not displayed or executed further.
     assert [call["tool_call_id"] for call in step["tool_calls"]] == [f"tool-{index}" for index in range(6)]
     assert trajectory["extra"]["partial"] is True
@@ -218,7 +218,8 @@ async def test_expiry_cleanup_is_shielded_and_bounded_by_the_grace(
     with anyio.fail_after(5):
         outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
         output, reason = outcome.output, stop_of(outcome)
-    assert reason == ledger.stopped == StopRecord(WALL, "fix", bound="fix", limit=5.0, spent=10.0, attempts=1)
+    assert reason == ledger.stopped == StopRecord(
+        code=WALL, owner="fix", bound="fix", limit=5.0, spent=10.0, attempts=1)
     assert "partial-output-sentinel" in output
     assert len(controlled.scopes) >= 2
     assert all(d == BUDGET_CLEANUP_GRACE_S for d in controlled.delays[1:])
@@ -396,7 +397,7 @@ async def test_ledger_failures_end_the_attempt_as_budget_stops(
     assert len(attempts) == 1
     assert ledger.stopped is not None and (ledger.stopped.code, ledger.stopped.bound) == (code, "review")
     # Only the failure that raised is a backend failure; a ledger limit that ended the stream is not.
-    assert (ledger.stopped.error or {}).get("type") == (None if returned else "HostToolFatal")
+    assert (ledger.stopped.error["type"] if ledger.stopped.error else None) == (None if returned else "HostToolFatal")
 
 
 @pytest.mark.parametrize("retry", [False, True], ids=["one-attempt", "retry-after-denial"])
@@ -473,7 +474,7 @@ async def test_deadline_expiry_after_retryable_failure_keeps_the_failure_on_its_
         async with recorder:
             outcome = await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX, budget=ledger)
             output, reason = outcome.output, stop_of(outcome)
-    assert output == "" and reason == StopRecord(WALL, "fix", bound="fix", limit=limit_s, spent=limit_s,
+    assert output == "" and reason == StopRecord(code=WALL, owner="fix", bound="fix", limit=limit_s, spent=limit_s,
                                                   attempts=1, error=_RETRYABLE_FACTS)
     assert backend.call_count == 1
     assert ledger.charged == (1 if during_backoff else 0)
@@ -673,7 +674,7 @@ async def test_sanctioned_input_preparation_expiry_never_dispatches_pi(
             read_only=True, sanctioned_inputs=prepared, budget=ledger)
         result, reason = outcome.output, stop_of(outcome)
     # The pre-dispatch stop still records its facts: the whole allowance was spent before dispatch.
-    assert result == "" and reason == ledger.stopped == StopRecord(WALL, "deep", bound="deep", limit=5.0,
+    assert result == "" and reason == ledger.stopped == StopRecord(code=WALL, owner="deep", bound="deep", limit=5.0,
                                                                    spent=5.0, attempts=0)
     assert len(prompts) == 1  # Only the completed earlier invocation launched Pi.
     trajectory, stop = _budget_stop(recorder)

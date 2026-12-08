@@ -11,13 +11,12 @@ from __future__ import annotations
 import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from daydream import clock
 from daydream.agent import console
 from daydream.artifacts.session import artifact_dir_for
 from daydream.deep.artifacts import DeepArtifact, deep_dir, diff_key
-from daydream.deep.dependency import build_import_graph_with_status
 from daydream.deep.diagram_steps import _resolved_diagram_mode, _step_diagram, _step_post_diagram
 from daydream.deep.fix_steps import (
     FIX_ROUNDS,
@@ -43,12 +42,13 @@ from daydream.evidence.models import DaydreamRunFlow
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, GitTimeoutError
 from daydream.git.repo import GitRepo
+from daydream.import_graph import build_import_graph_with_status
 from daydream.observability.spans import step_scope
 from daydream.phases.inputs import _git_branch
 from daydream.prompt_budget import SanctionedInputUnavailable
-from daydream.review_budget import StopRecord, review_deadline_scope
+from daydream.review_budget import StopRecord, review_deadline_at
 from daydream.review_publish import placement
-from daydream.review_result import AnalyzedRevision
+from daydream.review_result import AnalyzedSubject, analyzed_subject, capture_revision
 from daydream.run_artifacts import _open_recorder
 from daydream.run_session import BreakLoop, Stop
 from daydream.run_spec import FixLoopMode, PRCommentMode
@@ -79,12 +79,13 @@ class _Captured:
     tracked_edits: bool = False
     dirty_snapshot: bool = False
 
-    def revision(self) -> dict[str, object]:
+    def subject(self) -> AnalyzedSubject:
         source = self.work.captured_source
-        return AnalyzedRevision(
-            self.head, self.base, diff_key(self.diff), self.pr_base_sha,
-            source_id=None if source is None else source.source_id, tracked_worktree_edits=self.tracked_edits,
-        ).to_dict()
+        source_id = None if source is None else source.source_id
+        kind: Literal["local", "worktree", "committed"] = (
+            "local" if source_id is not None else "worktree" if self.tracked_edits else "committed")
+        return analyzed_subject(kind, self.head, self.base, diff_key(self.diff), pr_base_sha=self.pr_base_sha,
+                                source_id=source_id)
 
 
 def _git_failure(exc: GitError, title: str = "Git Error", prefix: str = "") -> int:
@@ -181,7 +182,7 @@ def _retain_task(session: RunSession, run_artifacts: _RunArtifacts, captured: _C
 
     try:
         retain_original_task(run_artifacts, session=replace(session, work=captured.work),
-                             analyzed_revision=captured.revision(), diff=captured.diff)
+                             analyzed_revision=capture_revision(captured.subject()), diff=captured.diff)
     except Exception as exc:
         print_warning(console, f"Original run evidence could not be retained ({type(exc).__name__}).")
 
@@ -197,7 +198,7 @@ def _import_graph(changed: list[str], root: Path) -> ImportGraph:
     return ImportGraph(edges=edges, complete=complete)
 
 
-def _review_input(session: RunSession, captured: _Captured, mode: DeepMode) -> tuple[ReviewInput, Path]:
+def _review_input(session: RunSession, captured: _Captured, mode: DeepMode) -> ReviewInput:
     """Write the diff, hunk index and fresh deep directory."""
     root, artifacts = captured.work.repo, session.artifacts
     daydream_dir = artifact_dir_for(root, session=artifacts, allow_standalone=artifacts is None)
@@ -205,7 +206,7 @@ def _review_input(session: RunSession, captured: _Captured, mode: DeepMode) -> t
     diff_path = daydream_dir / "diff.patch"
     diff_path.write_text(captured.diff)
     # The hunk index is the run-time changed-range authority and never predates the patch.
-    index_path = write_hunk_index(daydream_dir, captured.diff)
+    write_hunk_index(daydream_dir, captured.diff)
     dd = deep_dir(root, session=artifacts, allow_standalone=artifacts is None)
     # Diagram-only runs keep prior review artifacts and write no diff key they do not attest.
     if mode != "diagram":
@@ -218,7 +219,7 @@ def _review_input(session: RunSession, captured: _Captured, mode: DeepMode) -> t
         mode=mode, snapshot_diff=captured.diff, diff_path=diff_path,
         changed_files=tuple(changed), graph=_import_graph(changed, root), dd=dd,
         analyzed_pr=captured.pr, findings_out=session.spec.findings_out,
-    ), index_path
+    )
 
 
 def _print_preamble(session: RunSession, work: WorkContext) -> None:
@@ -306,12 +307,9 @@ def _resolve_test_recipe(run: DeepRun) -> None:
     run.fix.test_recipe = recipe
 
 
-async def _plan(run: DeepRun, captured: _Captured, index_path: Path, recorder_id: str, started: float) -> bool:
+async def _plan(run: DeepRun, captured: _Captured, recorder_id: str, started: float) -> bool:
     try:
-        await plan_committed_review(
-            run, run_id=recorder_id, revision=captured.revision(), index_path=index_path,
-            files=list(run.input.changed_files), started=started,
-        )
+        await plan_committed_review(run, run_id=recorder_id, subject=captured.subject(), started=started)
     except (ValueError, SanctionedInputUnavailable, GitError) as exc:
         print_error(console, "Review Plan", str(exc))
         return False
@@ -326,11 +324,10 @@ async def _plan(run: DeepRun, captured: _Captured, index_path: Path, recorder_id
 
 def _seal_interrupted(run: DeepRun, exc: BaseException) -> None:
     """Seal what the review admitted before a failure or cancellation escapes, or refresh a sealed report."""
-    coverage = run.review.coverage
-    if coverage is None:
+    if not run.review.planned:
         return
     try:
-        if coverage.is_finalized:
+        if run.review.sealed:
             refresh_review_report(run)
         elif isinstance(exc, Exception):
             finalize_review(run, "failed", stop=StopRecord.of(exc, "pipeline"))
@@ -343,14 +340,13 @@ def _seal_interrupted(run: DeepRun, exc: BaseException) -> None:
 
 def _finish_review(run: DeepRun, exit_code: int) -> int:
     """Seal the review with the step outcome, or refresh a fixing run's report."""
-    coverage = run.review.coverage
-    if coverage is not None and not coverage.is_finalized:
+    if run.review.planned and not run.review.sealed:
         try:
             return finalize_review(run, "completed" if exit_code == 0 else "failed") or exit_code
         except (OSError, ValueError) as exc:
             print_error(console, "Findings Artifact", f"Terminal review finalization failed: {exc}")
             return 1
-    if coverage is not None and run.input.mode == "loop":
+    if run.review.planned and run.input.mode == "loop":
         try:
             refresh_review_report(run)
         except (OSError, ValueError, TypeError, RecursionError) as exc:
@@ -371,11 +367,10 @@ def _review_mode(session: RunSession) -> DeepMode:
 
 async def _execute_review(run: DeepRun, captured: _Captured) -> int:
     pipeline = run.session.pipeline()
-    profile = run.session.profile
+    run.deadline = review_deadline_at(pipeline.review_wall_budget_s, diff=captured.diff,
+                                      scaled=run.session.profile.source_kind == "default")
     try:
-        with review_deadline_scope(pipeline.review_wall_budget_s, diff=captured.diff,
-                                   scale_deadline=profile.source_kind == "default"):
-            exit_code = await _review_steps(run)
+        exit_code = await _review_steps(run)
     except BaseException as exc:
         _seal_interrupted(run, exc)
         raise
@@ -398,12 +393,12 @@ async def run_review(session: RunSession, run_artifacts: _RunArtifacts) -> int:
     no_diff = not captured.diff.strip()
     if no_diff:
         print_warning(console, "No diff found -- nothing to review")
-    review_input, index_path = _review_input(session, captured, mode)
+    review_input = _review_input(session, captured, mode)
     flow = DaydreamRunFlow.DEEP if mode == "loop" else DaydreamRunFlow.TTT
     async with _open_recorder(session, run_artifacts, flow) as recorder:
         _print_preamble(session, captured.work)
         run = DeepRun(session=session, input=review_input)
-        if not await _plan(run, captured, index_path, recorder.session_id, started):
+        if not await _plan(run, captured, recorder.session_id, started):
             return 1
         _resolve_test_recipe(run)
         if no_diff:
@@ -420,14 +415,14 @@ async def run_diagram(session: RunSession, run_artifacts: _RunArtifacts) -> int:
     if not captured.diff.strip():
         print_warning(console, "No diff found -- nothing to diagram")
         return 0
-    review_input, _ = _review_input(session, captured, "diagram")
+    review_input = _review_input(session, captured, "diagram")
     async with _open_recorder(session, run_artifacts, DaydreamRunFlow.DIAGRAM):
         _print_preamble(session, captured.work)
         if captured.dirty_snapshot:
             print_error(console, "Findings Artifact", "Commit-bound export requires a clean analyzed checkout")
             return 1
-        run = DeepRun(session=session, input=review_input)
-        with review_deadline_scope(session.pipeline().review_wall_budget_s, diff=captured.diff,
-                                   scale_deadline=session.profile.source_kind == "default"):
-            signal = await _steps(run, [("diagram", _step_diagram), ("post-diagram", _step_post_diagram)])
+        run = DeepRun(session=session, input=review_input, deadline=review_deadline_at(
+            session.pipeline().review_wall_budget_s, diff=captured.diff,
+            scaled=session.profile.source_kind == "default"))
+        signal = await _steps(run, [("diagram", _step_diagram), ("post-diagram", _step_post_diagram)])
         return 0 if signal is None else signal.exit_code

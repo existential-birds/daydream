@@ -80,7 +80,7 @@ async def test_deep_run_reports_persistent_git_timeout_distinctly(
 
     errors: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        "daydream.deep.orchestrator.print_error", lambda console, title, msg, *a, **kw: errors.append((title, msg)),
+        "daydream.deep.orchestrator.print_error", lambda console, title, msg, *a, **_kw: errors.append((title, msg)),
     )
 
     exit_code = await _run_deep(multi_stack_target)

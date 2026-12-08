@@ -13,7 +13,7 @@ from daydream.deep.framework_detection import JS_SOURCE_SUFFIXES, FrameworkInspe
 
 # Extension -> stack-key (lowercase, matches the supported built-in stacks).
 # This table is about review routing, not syntactic parsing
-# (tree_sitter_index.LANGUAGES serves a different purpose).
+# (tree_sitter_index.LANGUAGE_BY_SUFFIX serves a different purpose).
 _EXT_TO_STACK: dict[str, str] = {
     ".py": "python",
     ".pyi": "python",

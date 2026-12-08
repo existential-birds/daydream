@@ -123,8 +123,8 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     raw = captured(spec)
     assert raw["outcome"] == "failed"
     coverage = raw["findings"]["value"]["terminal_coverage"]
-    assert [scope["status"] for scope in coverage["stack_outcomes"]] == ["incomplete"]
-    assert coverage["stack_outcomes"][0]["reason_codes"] == ["backend_failure"]
+    assert (coverage["phases"]["discovery"]["status"], coverage["phases"]["discovery"]["reason_codes"]) == (
+        "incomplete", ["backend_failure"])
     assert raw["findings"]["value"]["items"] == []
     sealed = json.loads((repo / ".daydream/deep/committed-review.json").read_text())
     assert sealed["terminal_result"]["analysis_state"] == "failed" and sealed["run_id"] == raw["run_id"]
@@ -159,18 +159,16 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     assert raw["original_task"]["value"]["analyzed_revision"]["head_sha"] == original_head
     assert all(document["session_id"] == raw["run_id"] for document in documents)
 
+    from daydream.committed_review_model import SealedReview
     from daydream.dataset_capture import build_hosted_run_record_envelope
     from daydream.evidence.documents import RunWriteSnapshot
     from daydream.workspace import WorkContext
 
     hosted_failed = build_hosted_run_record_envelope(
         run_id="run-failed-pipe",
-        payload={
-            "analyzed_revision": {"head_sha": original_head, "merge_base_sha": original_head,
-                                  "diff_key": hashlib.sha256(b"").hexdigest()},
-            "findings": [], "assignments": [], "settings": {},
-            "terminal_result": {"pipeline_state": "failed", "analysis_state": "incomplete"},
-        },
+        # A failed pipeline fails the record even when its analysis is only incomplete.
+        sealed=SealedReview.model_validate({**sealed, "terminal_result": {
+            **sealed["terminal_result"], "pipeline_state": "failed", "analysis_state": "incomplete"}}, strict=False),
         diff="", target_dir=repo,
         session=make_session(
             WorkContext(repo=repo, source=repo, base_branch="main", base_sha=original_head,

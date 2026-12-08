@@ -7,9 +7,7 @@ from typing import TYPE_CHECKING
 
 from daydream.agent import console
 from daydream.deep.review_state import DeepRun
-from daydream.review_budget import (
-    review_warnings,
-)
+from daydream.review_result import review_warnings
 from daydream.run_context import resolve_run_context
 from daydream.run_session import Stop
 from daydream.ui import print_warning
@@ -41,8 +39,7 @@ async def _step_post_review(ctx: DeepRun) -> Stop | None:
     """
     from daydream.deep.review_terminal import finalize_review
 
-    coverage = ctx.review.coverage
-    if coverage is not None and not coverage.is_finalized:
+    if ctx.review.planned and not ctx.review.sealed:
         finalize_review(ctx, "completed")
     # A review without usable evidence still publishes its truthful notice, then fails the run.
     failed = ctx.review.analysis_failed
@@ -50,6 +47,7 @@ async def _step_post_review(ctx: DeepRun) -> Stop | None:
         return Stop(1) if failed else None
 
     from daydream.deep.review_terminal import findings_from_items
+    from daydream.review_output import render_github_review_context, render_review_run_id
     from daydream.review_publish.models import (
         DEFAULT_RENDERERS,
         NoPullRequest,
@@ -58,7 +56,6 @@ async def _step_post_review(ctx: DeepRun) -> Stop | None:
         render_run_info,
     )
     from daydream.review_publish.publish import SealedReview, publish_sealed_review
-    from daydream.review_reporting import render_github_review_context, render_review_run_id
 
     run = resolve_run_context()
     terminal = ctx.review.terminal

@@ -98,6 +98,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `daydream/diff_parser.py`. The PR comment's run-details table now lists the usage ledger's phases only
   (no model/steps/duration columns)
   ([#2064](https://github.com/existential-birds/daydream/issues/2064)).
+- **BREAKING — committed review & System 1:** Rewrite committed review on Pydantic v2 discriminated unions
+  (`committed_review_model.py`: target decisions, claim submissions, `ChallengeVerdict` with a
+  `DuplicateVerdict(duplicate_of)` that replaces `source_uids`, confidence/risk/change-summary results) and split
+  the engine into `review_engine`, `review_admission`, `review_navigation`, `review_seal`, `review_scheduler`,
+  `review_planning`, `review_enrichments` (one generic judge, System 1 first with reviewer-model fallback) and
+  `review_output` (merging `committed_review_output`, `committed_review_summary` and `review_reporting`).
+  Attempts are flat: work supersession, salvage of a rejected final batch on close, fixed coverage shards and
+  their attribution allocations, continuation fragments and per-reference hashes are gone. `committed-review.json`
+  restarts at `schema_version: 1` with one `TerminalResult` (`analyzed_revision` discriminated by `kind`, typed
+  `phases` and per-status `targets` counts); earlier sealed results are not read. System 1 takes nested
+  `client`/`gates`/`fast` configuration and `FastPath | Escalate` decisions, its skipped targets carry at most
+  four references ([#2005](https://github.com/existential-birds/daydream/issues/2005)) and challenge triage records
+  per-claim decision evidence ([#2004](https://github.com/existential-birds/daydream/issues/2004)). Review
+  profiles parse as Pydantic TOML models, `StopRecord` is a Pydantic model, verify verdicts carry typed
+  `check_kind`/`check_only` fields, tree-sitter parsing is one `FileAstIndex` over data-driven `LANGUAGE_SPECS`,
+  and `deep/dependency.py` becomes `daydream/import_graph.py`
+  ([#2065](https://github.com/existential-birds/daydream/issues/2065)).
 - **BREAKING — UI & redaction:** Collapse `daydream/ui/` into `__init__.py`, `console.py` and `stream.py` (one `DisplaySink = LogSink | CallbackSink | LiveSink` renderer on Rich `Status`/`Syntax`/`Markdown`), drop the `pyfiglet` dependency and the shutdown panel, and unify secret redaction in `daydream/redaction.py` behind one `RedactOutcome` walker that also owns environment-literal scrubbing and the dataset egress gate (`credential_patterns.py` and `secret_scan.py` are removed). Pi scrubs its `auth.json` credential literals from every stdout line before parsing instead of re-parsing the stream, and the attribution diff for smart-quote normalization passes `--no-ext-diff --no-textconv --no-color` ([#2061](https://github.com/existential-birds/daydream/issues/2061)).
 - **committed review:** Surface bounded JSON-escaped previews of PR `historical_context` (`title`, `context`,
   `body`, capped at 4 KiB JSON-escaped bytes on a host-token-framed first-message line, never in system

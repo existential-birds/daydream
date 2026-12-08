@@ -238,8 +238,7 @@ def _target_blocks(repo: Path, target: Mapping[str, Any], diff: str, changed_fil
 
     blocks: list[Block] = []
     definitions = [(cast(int, d["line"]), cast(int, d["end_line"])) for d in definitions_in_source(path, source)]
-    # A continuation repeats its hunk's header over a later chunk, so its lines do not count from that header.
-    spans = [] if target["kind"] == "continuation" else _changed_spans(path, diff)
+    spans = _changed_spans(path, diff)
     innermost: dict[tuple[int, int], None] = {}  # One block per definition, however many hunks it holds.
     for low, high in spans:
         enclosing = [(start, end) for start, end in definitions if start <= low and high <= end]

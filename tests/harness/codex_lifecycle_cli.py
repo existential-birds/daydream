@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-LifecycleMode = Literal["healthy", "nonzero_exit", "unsubmitted"]
+LifecycleMode = Literal["healthy", "nonzero_exit"]
 _FIXTURE_CONFIG: dict[str, Any] = globals().get("_FIXTURE_CONFIG", {})
 
 
@@ -69,16 +69,9 @@ _FAILED_MCP: dict[str, Any] = {
 async def _submit_discovery_batch(
     call: Any,
     prompt: str,
-    mode: str,
     decisions: list[dict[str, Any]],
     claim: dict[str, Any],
 ) -> None:
-    if mode == "unsubmitted":
-        await call("structured_output", {
-            "targets": [decisions[0], {**decisions[1], "status": "not_reviewed", "reason": ""}],
-            "claims": [claim],
-        })
-        return
     await call("structured_output", {"targets": [{**decisions[0], "target_id": "unplanned"}], "claims": []})
     if "Retry dispatch-time snapshot" not in prompt:
         return
@@ -92,6 +85,17 @@ async def _submit_discovery_batch(
     _emit({"type": "item.completed", "item": {**late, **_FAILED_MCP}})
 
 
+def _judge_answer(prompt: str) -> dict[str, Any]:
+    """A valid answer for an enrichment judge's dispatch-token-framed packet."""
+    token, _, rest = prompt.partition(" ")
+    label = rest.removeprefix("Review ").split(" packet", 1)[0]
+    if label in {"confidence", "risk"}:
+        return {"score": 3} if label == "confidence" else {"level": "low"}
+    packet = json.loads(prompt.splitlines()[1].removeprefix(f"{token} "))
+    return {"overview": "Updates files.", "key_changes": ["Updated files."],
+            "files": [{"path": row["path"], "description": "Updates the file."} for row in packet["selected_files"]]}
+
+
 async def _host_tools(overrides: dict[str, Any], prompt: str, mode: str) -> None:
     """Drive the invocation's host tools over MCP, as a scripted model would.
 
@@ -99,10 +103,8 @@ async def _host_tools(overrides: dict[str, Any], prompt: str, mode: str) -> None
     Codex-owned starts, a rejected submission, the terminal submission on retry,
     and two host calls after acceptance) or challenged, every assigned claim in one turn;
     one with no targets submits an empty batch. The first review attempt ends unsubmitted
-    after one rejected submission; the host's retry corrects it and submits. Mode ``unsubmitted``
-    submits a partially valid rejected final batch (whose valid target and claim survive
-    on close), repeats it on retry without an accepted submission, and judges nothing until a
-    challenge supersedes the unsubmitted one. Otherwise the user prompt is the JSON submission,
+    after one rejected submission; the host's retry corrects it and submits. An enrichment judge
+    packet gets a valid answer. Otherwise the user prompt is the JSON submission,
     followed by as many Codex-owned shell starts as its ``shells`` asks.
     """
     import httpx2
@@ -164,16 +166,17 @@ async def _host_tools(overrides: dict[str, Any], prompt: str, mode: str) -> None
                                                           "aggregated_output": "", "exit_code": 0}})
 
             _, marker, assignment = prompt.partition(" Committed review assignment: ")
-            if not marker:
+            if not marker and " packet (untrusted data):" in prompt.split("\n", 1)[0]:
+                await call("structured_output", _judge_answer(prompt))
+            elif not marker:
                 await call("structured_output", submission := json.loads(prompt))
                 for index in range(submission.get("shells", 0)):
                     shell(f"shell_{index}")
             elif (work := json.JSONDecoder().raw_decode(assignment)[0])["kind"] == "challenge":
-                if mode != "unsubmitted" or work["work"]["parents"]:
-                    await call("structured_output", {"verdicts": [{
-                        "uid": claim["uid"], "revision": claim["revision"], "verdict": "confirmed",
-                        "grounds": "The caller divides by the changed value.", "evidence_refs": []}
-                        for claim in work["claims"]], "claims": []})
+                await call("structured_output", {"verdicts": [{
+                    "uid": claim["uid"], "revision": claim["revision"], "verdict": "confirmed", "duplicate_of": None,
+                    "grounds": "The caller divides by the changed value.", "evidence_refs": []}
+                    for claim in work["claims"]], "claims": []})
             elif not work["work"]["targets"]["ids"]:
                 # A cross-assignment that inherits nothing has nothing to decide.
                 await call("structured_output", {"targets": [], "claims": []})
@@ -196,12 +199,12 @@ async def _host_tools(overrides: dict[str, Any], prompt: str, mode: str) -> None
                 other = {"type": "mcp_tool_call", "id": "other", "server": "user", "tool": "search", "arguments": {}}
                 _emit({"type": "item.started", "item": {**other, "status": "in_progress"}})
                 _emit({"type": "item.completed", "item": {**other, **_FAILED_MCP}})
-                claim = {"uid": "", "revision": 0, "source_uids": [], "title": "Zero divides the caller", "payload": {
+                claim = {"uid": "", "revision": 0, "title": "Zero divides the caller", "payload": {
                     "claim": "VALUE becomes zero.", "trigger": "The caller divides by it.",
                     "consequence": "Requests fail.", "grounds": "The captured change sets zero.",
                     "file": option["path"], "line": 1, "severity": "high", "evidence_refs": [
                         {key: option[key] for key in ("source_id", "basis", "source_range")}]}}
-                await _submit_discovery_batch(call, prompt, mode, decisions, claim)
+                await _submit_discovery_batch(call, prompt, decisions, claim)
     _emit({"type": "item.completed", "item": {"id": "final", "type": "agent_message", "text": "Assignment complete."}})
     _emit({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}})
     _observe("terminal", mode=mode, host=host)

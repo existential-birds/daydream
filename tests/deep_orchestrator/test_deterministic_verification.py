@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -32,10 +33,10 @@ async def test_check_evidence_unavailable_fails_closed(tmp_path: Path, monkeypat
     assert seen_budgets == [12.5]
 
 async def test_verifier_does_not_execute_model_shell_commands(tmp_path: Path) -> None:
-    """Check commands need repository authorization, even if they would pass.
+    """Check commands and kinds need repository authorization, even if they would pass.
 
-    Malformed commands and escaping package directories are unavailable evidence;
-    semantic and non-regressed verdicts pass through without any check.
+    Malformed commands, undeclared kinds and escaping package directories are unavailable
+    evidence; semantic (prose-only) and non-regressed verdicts pass through without any check.
     """
     from dataclasses import replace
     verdicts = [{"issue_id": 1, "verdict": "regressed", "reason": "check fails", "check_command": "touch unauthorized"}]
@@ -49,17 +50,19 @@ async def test_verifier_does_not_execute_model_shell_commands(tmp_path: Path) ->
     escaping = replace(recipe, package=replace(recipe.package, cwd_relative="../outside"))
     with pytest.raises(CheckClaimUnavailable, match="escapes repository"):
         await substantiate_check_claims(tmp_path, [{"verdict": "regressed", "check_only": True}], recipe=escaping)
-    with pytest.raises(CheckClaimUnavailable, match="make typecheck is not repository-declared"):
-        await substantiate_check_claims(tmp_path, [{"verdict": "regressed", "reason": "make typecheck fails"}],
-                                        recipe=None)
-    with pytest.raises(CheckClaimUnavailable, match="no repository-declared command"):
-        await substantiate_check_claims(tmp_path, [{"verdict": "regressed", "reason": "mypy reports errors"}],
+    with pytest.raises(CheckClaimUnavailable, match="typecheck check unavailable: no repository-declared command"):
+        await substantiate_check_claims(tmp_path, [{"verdict": "regressed", "check_kind": "typecheck"}],
                                         recipe=recipe)
     with pytest.raises(CheckClaimUnavailable, match="no repository-declared validation command"):
         await substantiate_check_claims(tmp_path, [{
             "verdict": "regressed", "reason": "this will break", "check_only": True,
         }], recipe=None)
-    passthrough = [{"verdict": "regressed", "reason": "returns the wrong value"}, {"verdict": "resolved"}]
+    # Prose naming a check selects nothing; only the typed fields do.
+    passthrough: list[dict[str, Any]] = [
+        {"verdict": "regressed", "reason": "make typecheck fails", "check_kind": None, "check_command": None,
+         "check_only": False},
+        {"verdict": "resolved", "check_only": True},
+    ]
     assert await substantiate_check_claims(tmp_path, passthrough, recipe=None) == passthrough
 
 async def test_all_explicit_check_claims_need_evidence(tmp_path: Path) -> None:
@@ -69,7 +72,7 @@ async def test_all_explicit_check_claims_need_evidence(tmp_path: Path) -> None:
     )
     result = await substantiate_check_claims(tmp_path, [{
         "verdict": "regressed", "reason": "make lint passes but make typecheck fails", "check_only": True,
-        "check_command": "make lint",
+        "check_command": "make lint", "check_kind": "typecheck",
     }], recipe=None)
     assert result[0]["verdict"] == "regressed"
     assert result[0]["check_evidence"]["status"] == "failed"
@@ -82,7 +85,7 @@ async def test_legacy_green_check_needs_regression_classification(tmp_path: Path
     )
     with pytest.raises(CheckClaimUnavailable, match="classification is unavailable"):
         await substantiate_check_claims(tmp_path, [{
-            "verdict": "regressed", "reason": "Ruff rejects these blank lines so make lint fails",
+            "verdict": "regressed", "reason": "Ruff rejects these blank lines", "check_kind": "lint",
         }], recipe=None)
 
 async def test_check_identity_preserves_symlinks_and_detects_clean_file_chmod(tmp_path: Path) -> None:
@@ -98,7 +101,7 @@ async def test_check_identity_preserves_symlinks_and_detects_clean_file_chmod(tm
         command = shlex.join([sys.executable, "-c", code])
         recipe = resolve_test_recipe(TestPolicy(cli_command=command), repo_root=tmp_path)
         verdicts = [{"verdict": "regressed", "reason": "A deterministic repository gate is red",
-                     "check_only": True, "check_command": command}]
+                     "check_only": True, "check_kind": "test"}]
         if mutate:
             with pytest.raises(CheckClaimUnavailable, match="mutated"):
                 await substantiate_check_claims(tmp_path, verdicts, recipe=recipe)
