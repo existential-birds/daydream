@@ -10,7 +10,8 @@ from typing import Any
 import pytest
 
 from daydream import redaction as redaction_mod
-from daydream.redaction import RedactOutcome, contains_blocking_secret, environment_secrets, redact
+from daydream.observability.privacy import environment_secrets
+from daydream.redaction import RedactOutcome, contains_blocking_secret, redact
 from daydream.trajectory import now_iso, redact_structured_text, redact_value
 from daydream.trajectory.redactor import (
     RedactedRequestContext,
@@ -165,6 +166,13 @@ def test_structured_text_boundaries_are_idempotent_and_identity_on_public_text()
         ('apiKey: {"unbalanced": "opaque-canary"', 'apiKey: "[REDACTED_CREDENTIAL]"'),
     ):
         assert redact_structured_text(source) == expected
+    # Secret-bearing keys that redact alike keep every entry, without displacing an existing public key.
+    safe = 'Cookie: [REDACTED_CREDENTIAL]'
+    colliding = {'Cookie: first-key-canary': 1, 'Cookie: second-key-canary': 2, safe: 3, safe + ' (2)': 4}
+    collided = redact_structured_text(json.dumps(colliding))
+    assert '-canary' not in collided and redact_structured_text(collided) == collided
+    assert sorted(json.loads(collided).values()) == [1, 2, 3, 4]
+    assert {safe: 3, safe + ' (2)': 4}.items() <= json.loads(collided).items()
 
 
 _NATIVE_TAGGED_CASES = (
@@ -239,6 +247,14 @@ _NATIVE_AUTH_FRAGMENT_CASES = (
     *[(kind, prefix + text, 'opaque-context-canary', (prefix,)) for kind in ('api_key', 'oauth')
       for prefix in ('', '{"data":', "Here's the data: ", 'Read "data: ', "it's here\n", '"')
       for text in (_NATIVE_FRAGMENT, '{"FIELD":"opaque-context-canary","type":"KIND"')],
+    *[(kind, prefix + text, 'opaque-context-canary', ()) for kind in ('api_key', 'oauth') for prefix in ('', '{"data":')
+      for text in (r'{"ty\u0070e":"ESC_KIND","ESC_FIELD":"opaque-context-canary',
+                   r'{"ESC_FIELD":"opaque-context-canary","ty\u0070e":"ESC_KIND"')],
+    *[(kind, source, 'opaque-context-canary', ('Read ', 'data: ')) for kind in ('api_key', 'oauth')
+      for record in ['{"type":"KIND","FIELD":"opaque-context-canary"}']
+      for source in ('Read ' + json.dumps('data: ' + record) + ' trailing prose',
+                     'Read ' + json.dumps('data: ' + record[:-2]),
+                     'Read ' + json.dumps('outer prose: ' + json.dumps('data: ' + record)))],
     ('oauth', '{"type":"KIND","refresh":"opaque-context-canary', 'opaque-context-canary', ()),
     ('api_key', '{"type":"KIND","FIELD":"[REDACTED]' + chr(92) + 'u004', 'u004', ()),
     ('api_key', '{"key":"public-before-type', '', ('public-before-type',)),
@@ -254,7 +270,9 @@ def test_native_auth_fragments_respect_observed_scope() -> None:
 
 def _assert_native_auth_fragment_scope(kind: str, source: str, private: str, public: tuple[str, ...]) -> None:
     field = 'key' if kind == 'api_key' else 'access'
-    text = source.replace('KIND', kind).replace('FIELD', field)
+    text = source.replace('ESC_KIND', f'{chr(92)}u{ord(kind[0]):04x}{kind[1:]}') \
+        .replace('ESC_FIELD', f'{chr(92)}u{ord(field[0]):04x}{field[1:]}') \
+        .replace('KIND', kind).replace('FIELD', field)
     result = redact_structured_text(text)
     if private:
         assert private not in result and result != text

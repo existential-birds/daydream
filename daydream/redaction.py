@@ -1,16 +1,15 @@
 """Fail-closed redaction for logs, backend events, telemetry and records, plus the egress secret gate.
 
-One text policy (literals, auth headers, flat rules, sensitive pairs) and one container walker build
-every copy; a failing leaf becomes ``FAILED`` and sets ``RedactOutcome.failed``, never passing raw text.
-"""
+One text policy (literals, flat rules, sensitive pairs) and one container walker build every copy;
+a failing leaf becomes ``FAILED`` and sets ``RedactOutcome.failed``, never passing raw text."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import unquote, urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -67,9 +66,10 @@ _SENSITIVE_NAMES = ("api_key", "apikey", "auth", "authorization", "cookie", "cre
                     "passwd", "private_key", "secret", "token")
 _KEY_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[^A-Za-z0-9]+")
 _NATIVE_FIELDS = {"api_key": ("key",), "oauth": ("access", "refresh")}
-# A native tag anywhere in the text (even a truncated or prose-embedded record) arms its fields.
-_NATIVE_TAG = re.compile(r"""["']type["'][ \t]*:[ \t]*["'](api_key|oauth)["']""")
-_KEY_SEPARATOR = re.compile(r"(?<![\w.\-])(['\"]?)([\w.\-]+)\1([ \t]*[:=][ \t]*)")  # linear: anchored at run starts
+_NAME = r"(?:[\w.\-]|\\u[0-9a-fA-F]{4})+"  # JSON may spell any name character as \uXXXX
+_NATIVE_TAG = re.compile(rf"""(?<!\\)(\\*)["']({_NAME})\1["'][ \t]*:[ \t]*\1["']({_NAME})\1["']""")
+# Linear: anchored at run starts; keys may be JSON-escaped (\"ty\u0070e\") at any nesting depth.
+_KEY_SEPARATOR = re.compile(rf"(?<![\w.\-\\])(\\*['\"]?)({_NAME})\1([ \t]*[:=][ \t]*)")
 _VALUE = re.compile(
     r"\"((?:\\.|[^\"\\])*)(?:\"|\\?$)|'((?:\\.|[^'\\])*)(?:'|\\?$)|(Basic|Bearer|Token)[ \t]+([^\s,;\"']+)"
     rf"|((?:(?i:{_MARKER})|[^;&\s\"'\[\]{{}}():,]|[;&]++(?![ \t]*[A-Za-z_][\w.\-]*[ \t]*[:=]))++)"
@@ -78,9 +78,10 @@ _COLON_VALUE_END = re.compile(r"[ \t]*(?:[,}\]\r\n;&]|$)")
 _BRACKET_TOKEN = re.compile(r"\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|[\[\]{}]")
 _YAML_BLOCK = re.compile(r"(?:(?:\n[ \t]*(?=\n))*\n[ \t]+\S[^\n]*)+")
 _JSON_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+#: Decode a name's JSON ``\\uXXXX`` escapes.
+_unescaped: Callable[[str], str] = functools.partial(re.compile(r"\\u([0-9a-fA-F]{4})").sub,
+                                                     lambda match: chr(int(match[1], 16)))
 _PLACEHOLDER = re.compile(r"""(?:[A-Za-z]{0,2}["'`])?\$?\{[^{}]*\}["'`]?""")  # whole {cfg.DB_USER} template slots
-_SECRET_ENV_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|AUTH|HEADERS", re.IGNORECASE)
-_FLAG_VALUES = frozenset({"true", "false", "yes", "no", "on", "off", "1", "0", "enabled", "disabled", "null", "none"})
 
 
 def is_sensitive_key(key: str) -> bool:
@@ -103,22 +104,25 @@ def _sensitive_text(value: str) -> str:
     return " ".join(markers) or _CREDENTIAL
 
 
-def _block_end(text: str, start: int) -> int | None:
-    """End of a bracketed (quote-aware, else text end) or indented YAML value."""
+def _block_span(text: str, start: int) -> tuple[int, str] | None:
+    """End and replacement of a bracketed (quote-aware, else to text end), JSON-escaped string or YAML block value."""
     if text.startswith(("[", "{"), start) and not _MARKER_PATTERN.match(text, start):
         depth = 0
         for token in _BRACKET_TOKEN.finditer(text, start):
             depth += {"[": 1, "{": 1, "]": -1, "}": -1}.get(token.group(), 0)
             if depth == 0:
-                return token.end()
-        return len(text)
-    return block.end() if (block := _YAML_BLOCK.match(text, start)) else None
+                return token.end(), f'"{_CREDENTIAL}"'
+        return len(text), f'"{_CREDENTIAL}"'
+    if escaped := re.match(r'\\+"', text[start:start + 64]):  # a JSON-escaped string ends at its own quote depth
+        close = next(re.compile(rf'(?<!\\){re.escape(escaped[0])}|\Z').finditer(text, start + len(escaped[0])))
+        return close.end(), f"{escaped[0]}{_CREDENTIAL}{escaped[0]}"
+    return (block.end(), f'"{_CREDENTIAL}"') if (block := _YAML_BLOCK.match(text, start)) else None
 
 
 def _value_span(text: str, start: int, *, colon: bool) -> tuple[int, str] | None:
     """Return a sensitive value's end and replacement; bare colon values need a boundary ("token: is ready")."""
-    if (end := _block_end(text, start)) is not None:
-        return end, f'"{_CREDENTIAL}"'
+    if (span := _block_span(text, start)) is not None:
+        return span
     value = _VALUE.match(text, start)
     quoted, single, scheme, token, bare = value.groups() if value else (None,) * 5
     raw = next((group for group in (quoted, single, token, bare) if group is not None), "")
@@ -128,19 +132,21 @@ def _value_span(text: str, start: int, *, colon: bool) -> tuple[int, str] | None
         return None
     if scheme:
         return value.end(), f"{scheme} {safe}"
-    if bare is None or not _MARKER_PATTERN.search(raw):
-        quote = "'" if single is not None else '"'
-        safe = f"{quote}{safe}{quote}"
-    return value.end(), safe
+    quote = "" if bare is not None and _MARKER_PATTERN.search(raw) else "'" if single is not None else '"'
+    return value.end(), f"{quote}{safe}{quote}"
 
 
 def _redact_pairs(text: str) -> str:
     """Redact sensitive key/value pairs; scanning resumes inside every public value."""
-    out: list[str] = []
-    position = 0
-    native = {field for kind in _NATIVE_TAG.findall(text) for field in _NATIVE_FIELDS[kind]}
+    out, position = list[str](), 0
+    # A native tag anywhere (even in a truncated, quoted or prose-embedded record) arms its fields, but only at
+    # its own escape depth, so a quoted nested record cannot arm outer keys.
+    native = {(len(depth), field) for depth, name, kind in _NATIVE_TAG.findall(text) if _unescaped(name) == "type"
+              for field in _NATIVE_FIELDS.get(_unescaped(kind), ())}
     for pair in _KEY_SEPARATOR.finditer(text):
-        if pair.start() < position or not (pair.group(2) in native or is_sensitive_key(pair.group(2))):
+        key = _unescaped(pair.group(2))
+        armed = (len(pair.group(1).rstrip("'\"")), key) in native
+        if pair.start() < position or not (armed or is_sensitive_key(key)):
             continue
         span = _value_span(text, pair.end(), colon=":" in pair.group(3))
         if span is not None:
@@ -195,14 +201,25 @@ class _Walk:
             case str():
                 return self.text(value, sensitive=sensitive)
             case dict():
-                return {self.text(key, decode=False) if isinstance(key, str) else key:
-                        self.walk(item, sensitive=sensitive or is_credential_field(key, value))
-                        for key, item in value.items()}
+                return self._mapping(value, sensitive=sensitive)
             case list() | tuple():
                 items = [self.walk(item, sensitive=sensitive) for item in value]
                 return items if isinstance(value, list) else tuple(items)
             case _:
                 return value
+
+    def _mapping(self, value: dict[Any, Any], *, sensitive: bool) -> dict[Any, Any]:
+        """Redact keys too; a redacted key that collides takes the next free `` (n)`` suffix, losing no entry."""
+        keys = {key: self.text(key, decode=False) if isinstance(key, str) else key for key in value}
+        taken, out = {safe for key, safe in keys.items() if safe == key}, {}
+        for key, item in value.items():
+            safe, suffix = keys[key], 1
+            while safe != key and safe in taken:
+                suffix += 1
+                safe = f"{keys[key]} ({suffix})"
+            taken.add(safe)
+            out[safe] = self.walk(item, sensitive=sensitive or is_credential_field(key, value))
+        return out
 
 
 def redact[T](value: T, *, sensitive: bool = False, literals: Iterable[str] = ()) -> RedactOutcome[T]:
@@ -227,21 +244,6 @@ redact_structured_text: Callable[[str], str] = redact_value
 def redact_text(value: str) -> str:
     """Apply the text policy without decoding JSON; a failure replaces the whole text."""
     return _Walk(()).text(value, decode=False)
-
-
-def environment_secrets(environ: Mapping[str, str]) -> frozenset[str]:
-    """Harvest literals from secret-named variables, OTel header pairs (or fragments) and endpoint userinfo."""
-    secrets: set[str] = set()
-    for name, value in environ.items():
-        if value and value.casefold() not in _FLAG_VALUES and _SECRET_ENV_NAME.search(name):
-            credentials = [unquote(header.partition("=")[2] if "=" in header else header).strip()
-                           for header in (value.split(",") if "HEADERS" in name.upper() else ())]
-            secrets.update((value, *credentials, *(credential.partition(" ")[2] for credential in credentials)))
-        if "ENDPOINT" in name or name.endswith("_URL"):
-            with contextlib.suppress(ValueError):
-                userinfo = (urlsplit(value).username, urlsplit(value).password)
-                secrets.update(part for item in userinfo if item for part in (item, unquote(item)))
-    return frozenset(secret for secret in secrets if secret)
 
 
 def _is_blocking(pattern: re.Pattern[str], match: re.Match[str]) -> bool:
