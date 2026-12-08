@@ -8,7 +8,6 @@ flag, or a fallback. Rubric wording is calibrated: change it only with a fresh s
 
 from __future__ import annotations
 
-import logging
 from dataclasses import asdict, dataclass, field
 from itertools import combinations, islice
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -39,7 +38,31 @@ if TYPE_CHECKING:
 
     from daydream.system1 import GateThresholds
 
-logger = logging.getLogger(__name__)
+@dataclass(frozen=True)
+class FastPath:
+    """A gate's fast path is safe: the calibrated probability cleared its threshold."""
+
+    model: str
+    probability: float
+    secondary: float
+    threshold: float
+
+
+@dataclass(frozen=True)
+class Escalate:
+    """System 2 handles the item; ``reasons`` names every failed gate condition."""
+
+    reasons: tuple[str, ...]
+
+
+def triage_decision(failed: Mapping[str, bool], *, model: str | None, probability: float | None,
+                    secondary: float | None, threshold: float) -> FastPath | Escalate:
+    """FastPath only when no named condition failed and every probability is present."""
+    reasons = tuple(reason for reason, hit in failed.items() if hit)
+    if reasons or model is None or probability is None or secondary is None:
+        return Escalate(reasons or ("p_missing",))
+    return FastPath(model, probability, secondary, threshold)
+
 
 CLAIM_TRIAGE_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
     "obviously_invalid": NoulQuestion(
@@ -86,22 +109,13 @@ BATCH_PAIR_COUPLING_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guar
         "Batch A and Batch B are independent changes with no meaningful cross-batch interaction.",
     ),
 })
-SeverityLevel = Literal["high", "medium", "low"]
-_SEVERITY_LEVELS: Mapping[str, SeverityLevel] = {"high": "high", "medium": "medium", "low": "low"}
-CLAIM_DUPLICATE_THRESHOLD = 0.80
-MAX_DUPLICATE_PAIRS = 16
-FAST_CHALLENGE_CALL_CAP = 6
-MAX_BATCH_PAIR_CHECKS = 12
-MAX_FOCUSED_CROSS_PAIRS = 4
-CROSS_SUMMARY_DIFF_PER_BATCH_BYTES = 2048
-CROSS_PAIR_COUPLING_THRESHOLD = 0.25
+CLAIM_DUPLICATE_THRESHOLD, MAX_DUPLICATE_PAIRS, CROSS_SUMMARY_DIFF_PER_BATCH_BYTES = 0.80, 16, 2048
+MAX_BATCH_PAIR_CHECKS, MAX_FOCUSED_CROSS_PAIRS, CROSS_PAIR_COUPLING_THRESHOLD = 12, 4, 0.25
+type SeverityLevel = Literal["high", "medium", "low"]
+_SEVERITIES: Mapping[str, SeverityLevel] = {"high": "high", "medium": "medium", "low": "low"}
 
 
-def _text(value: object) -> object:
-    return value or ""
-
-
-type _Text = Annotated[str, BeforeValidator(_text)]
+type _Text = Annotated[str, BeforeValidator(lambda value: value or "")]
 
 
 class _View(BaseModel):
@@ -119,7 +133,7 @@ class ClaimPayloadView(_View):
 
 
 class ClaimView(_View):
-    """The JSON claim fields System 1 reads; live claims and archived sealed claims both validate."""
+    """The claim fields System 1 reads; live claims and archived sealed claims both validate."""
 
     uid: str = ""
     revision: int = 0
@@ -130,61 +144,16 @@ class ClaimView(_View):
 def build_claim_triage_state(
     claim: Mapping[str, object], *, cited_diff: str, enclosing_source: str = "",
 ) -> dict[str, JsonValue]:
-    """Build the canonical System 1 claim-triage state shared by live triage and shadow calibration."""
+    """The claim-triage state shared by live triage and shadow calibration."""
     view = ClaimView.model_validate(claim)
     return {"title": view.title, **view.payload.model_dump(),
             "cited_diff": truncate_utf8_to_budget(cited_diff, CLAIM_DIFF_EXCERPT_MAX_BYTES),
             "enclosing_source": enclosing_source}
 
 
-def build_cross_assignment_state(
-    batch_files: Sequence[Sequence[str]], batch_excerpts: Sequence[str],
-    edges_by_pair: Mapping[tuple[int, int], Sequence[tuple[str, str]]], admitted_claims: Sequence[Mapping[str, object]],
-) -> dict[str, JsonValue]:
-    """Build the canonical PR-level cross-assignment state shared by live gating and shadow calibration."""
-    claims = [ClaimView.model_validate(claim) for claim in admitted_claims[:24]]
-    return {
-        "batches": [{"batch": idx, "files": list(files), "diff_excerpt": batch_excerpts[idx]}
-                    for idx, files in enumerate(batch_files)],
-        "cross_batch_import_edges": [{"batch_a": a, "batch_b": b, "edges": [list(edge) for edge in edges]}
-                                     for (a, b), edges in sorted(edges_by_pair.items())],
-        "admitted_local_claims": [{"title": c.title, **c.payload.model_dump(include={"file", "severity"})}
-                                  for c in claims],
-    }
-
-
-@dataclass(frozen=True)
-class FastPath:
-    """A gate's fast path is safe: the calibrated probability cleared its threshold."""
-
-    model: str
-    probability: float
-    secondary: float
-    threshold: float
-
-
-@dataclass(frozen=True)
-class Escalate:
-    """System 2 handles the item; ``reasons`` names every failed gate condition."""
-
-    reasons: tuple[str, ...]
-
-
-type TriageDecision = FastPath | Escalate
-
-
-def triage_decision(failed: Mapping[str, bool], *, model: str | None, probability: float | None,
-                    secondary: float | None, threshold: float) -> TriageDecision:
-    """FastPath only when no named condition failed and every probability is present."""
-    reasons = tuple(reason for reason, hit in failed.items() if hit)
-    if reasons or model is None or probability is None or secondary is None:
-        return Escalate(reasons or ("p_missing",))
-    return FastPath(model, probability, secondary, threshold)
-
-
 @dataclass(frozen=True)
 class ClaimTriage:
-    """Calibrated System 1 pre-challenge triage for one pending claim revision."""
+    """Calibrated pre-challenge triage of one pending claim revision."""
 
     revision: int
     p_invalid: float | None = None
@@ -195,18 +164,15 @@ class ClaimTriage:
     model: str | None = None
 
     def qualifies_for_fast_challenge(self, *, search_max: float) -> bool:
-        """Whether this self-contained local claim can use the fast/low-effort arbiter tier."""
         search = self.p_needs_repo_search
         return not (self.injection_flagged or self.fallback) and search is not None and search <= search_max
 
-    def reject_decision(self, gates: GateThresholds) -> TriageDecision:
+    def reject_decision(self, gates: GateThresholds) -> FastPath | Escalate:
         """Opt-in asymmetric host fast-rejection (never confirmation) of a clearly invalid local claim."""
         invalid, search = self.p_invalid, self.p_needs_repo_search
         return triage_decision({
-            "gate_disabled": not gates.fast_reject_claims,
-            "injection_flagged": self.injection_flagged,
-            "fallback": self.fallback,
-            "p_missing": invalid is None or search is None,
+            "gate_disabled": not gates.fast_reject_claims, "injection_flagged": self.injection_flagged,
+            "fallback": self.fallback, "p_missing": invalid is None or search is None,
             "below_threshold": invalid is not None and invalid < gates.claim_reject_threshold,
             "needs_repo_search_above_max": search is not None and search > gates.local_challenge_search_max,
         }, model=self.model, probability=invalid, secondary=search, threshold=gates.claim_reject_threshold)
@@ -214,7 +180,7 @@ class ClaimTriage:
 
 @dataclass(frozen=True)
 class ChallengeTriagePlan:
-    """Host System 1 pre-challenge triage, duplicate clusters, and 2-tier routing plan."""
+    """Claim triages, duplicate clusters, and the 2-tier challenge routing they imply."""
 
     triages: Mapping[str, ClaimTriage] = field(default_factory=dict)
     duplicate_clusters: tuple[tuple[str, ...], ...] = ()
@@ -225,14 +191,10 @@ class ChallengeTriagePlan:
         triage = self.triages.get(uid)
         return triage if triage is not None and triage.revision == revision else None
 
-    def calibrated_severities_by_revision(self) -> dict[tuple[str, int], str]:
-        return {(uid, t.revision): t.calibrated_severity for uid, t in self.triages.items() if t.calibrated_severity}
-
     def is_fast_challenge_group(self, claim_revisions: Mapping[str, int]) -> bool:
         return bool(claim_revisions) and all(
             (triage := self.matching(uid, rev)) is not None
-            and triage.qualifies_for_fast_challenge(search_max=self.search_max) for uid, rev in claim_revisions.items()
-        )
+            and triage.qualifies_for_fast_challenge(search_max=self.search_max) for uid, rev in claim_revisions.items())
 
     def _units(self, available: Mapping[str, int]) -> list[tuple[str, ...]]:
         """Atomic routing units: each matching-revision duplicate cluster stays together; others are singletons."""
@@ -245,7 +207,7 @@ class ChallengeTriagePlan:
     def plan_challenge_groups(self, available: Mapping[str, int], allowance_by_uid: Mapping[str, int],
                               size_by_uid: Mapping[str, int], *, max_bytes: int,
                               has_fast_backend: bool) -> list[dict[str, int]]:
-        """Partition pending claims keeping fitting duplicate clusters together and separating fast groups."""
+        """Partition pending claims, keeping fitting duplicate clusters together and fast groups apart."""
         chunks: dict[tuple[bool, int], list[dict[str, int]]] = {}
         sizes: dict[tuple[bool, int], int] = {}
         for unit in self._units(available):
@@ -288,8 +250,7 @@ def _claim_triage(revision: int, outcome: DecisionOutcome) -> ClaimTriage:
         return ClaimTriage(revision, injection_flagged=True, model=outcome.response.model)
     severity = decided.choice("severity")
     return ClaimTriage(revision, decided.noul("obviously_invalid"), decided.noul("needs_repo_search"),
-                       None if severity is None else _SEVERITY_LEVELS.get(severity.choice),
-                       model=decided.response.model)
+                       None if severity is None else _SEVERITIES[severity.choice], model=decided.response.model)
 
 
 def _connected_clusters(pairs: Sequence[tuple[str, str]]) -> tuple[tuple[str, ...], ...]:
@@ -316,11 +277,11 @@ async def prepare_challenge_triage(
     *, client: System1Client, repo: Path, pending_claims: Sequence[Mapping[str, object]],
     diff_by_file: Mapping[str, str], session_id: str | None = None,
 ) -> ChallengeTriagePlan:
-    """Evaluate pending claims + bounded same-file duplicate pairs in one parallel System 1 pass."""
+    """Evaluate pending claims and bounded same-file duplicate pairs in one parallel pass."""
     claims = [ClaimView.model_validate(claim) for claim in pending_claims]
     contexts = await anyio.to_thread.run_sync(
         lambda: [claim_context(repo, claim.payload.model_dump(), diff_by_file) for claim in claims])
-    by_file: dict[str | None, list[ClaimView]] = {}
+    by_file: dict[str, list[ClaimView]] = {}
     for claim in claims:
         by_file.setdefault(claim.payload.file, []).append(claim)
     pairs = list(islice((pair for group in by_file.values() for pair in combinations(group, 2)), MAX_DUPLICATE_PAIRS))
@@ -336,6 +297,25 @@ async def prepare_challenge_triage(
                if (decided := usable(outcome)) is not None
                and (decided.noul("is_duplicate") or 0.0) >= CLAIM_DUPLICATE_THRESHOLD]
     return ChallengeTriagePlan(triages, _connected_clusters(matched), client.config.gates.local_challenge_search_max)
+
+
+# --- Cross-assignment gating (#1973): the host noop fails closed on any doubt ---
+
+
+def build_cross_assignment_state(
+    batch_files: Sequence[Sequence[str]], batch_excerpts: Sequence[str],
+    edges_by_pair: Mapping[tuple[int, int], Sequence[tuple[str, str]]], admitted_claims: Sequence[Mapping[str, object]],
+) -> dict[str, JsonValue]:
+    """The PR-level cross-assignment state shared by live gating and shadow calibration."""
+    claims = [ClaimView.model_validate(claim) for claim in admitted_claims[:24]]
+    return {
+        "batches": [{"batch": idx, "files": list(files), "diff_excerpt": batch_excerpts[idx]}
+                    for idx, files in enumerate(batch_files)],
+        "cross_batch_import_edges": [{"batch_a": a, "batch_b": b, "edges": [list(edge) for edge in edges]}
+                                     for (a, b), edges in sorted(edges_by_pair.items())],
+        "admitted_local_claims": [{"title": c.title, **c.payload.model_dump(include={"file", "severity"})}
+                                  for c in claims],
+    }
 
 
 @dataclass(frozen=True)
@@ -359,7 +339,7 @@ class CoupledBatchPair:
 
 @dataclass(frozen=True)
 class CrossAssignmentPlan:
-    """Host System 1 cross-assignment risk gate and focused boundary-pair ranking."""
+    """PR-level cross-batch defect risk and the focused boundary pairs."""
 
     p_cross_needed: float | None = None
     cross_batch_edge_count: int = 0
@@ -368,25 +348,16 @@ class CrossAssignmentPlan:
     injection_flagged: bool = False
     model: str | None = None
 
-    @property
-    def fallback(self) -> bool:
-        return self.p_cross_needed is None
-
     def qualifies_for_noop(self, *, gate_enabled: bool, threshold: float, unfinished_targets: int) -> bool:
-        """Whether decomposed cross_assignment may safely record host noop=True."""
         blocked = unfinished_targets > 0 or self.cross_batch_edge_count > 0 or self.injection_flagged
         return (gate_enabled and self.import_graph_complete and not blocked
                 and self.p_cross_needed is not None and self.p_cross_needed < threshold)
-
-    def work_advisory_hints(self) -> dict[str, JsonValue] | None:
-        pairs: list[JsonValue] = [pair.advisory_entry() for pair in self.focused_pairs]
-        return {"coupled_batch_pairs": pairs} if pairs else None
 
 
 def find_cross_batch_edges(
     batch_files: Sequence[Sequence[str]], import_graph: Mapping[str, set[str]],
 ) -> dict[tuple[int, int], list[tuple[str, str]]]:
-    """Return directed import edges crossing between distinct batches, keyed by ``(min_idx, max_idx)``."""
+    """Directed import edges crossing between distinct batches, keyed by ``(min_idx, max_idx)``."""
     batch_of = {path: idx for idx, files in reversed(list(enumerate(batch_files))) for path in files}
     edges_by_pair: dict[tuple[int, int], list[tuple[str, str]]] = {}
     for src, dst in sorted((src, dst) for src, dsts in import_graph.items() for dst in dsts):
@@ -396,20 +367,12 @@ def find_cross_batch_edges(
     return edges_by_pair
 
 
-def _pair_probability(outcome: DecisionOutcome, *, has_edges: bool) -> float | None:
-    decided = usable(outcome)
-    if decided is None:  # Deterministic import edges stay visible even if a pair call failed open.
-        return 1.0 if has_edges else None
-    p = decided.noul("coupled_boundary")
-    return p if p is not None and (has_edges or p >= CROSS_PAIR_COUPLING_THRESHOLD) else None
-
-
 async def prepare_cross_assignment_plan(
     *, client: System1Client, batches: Sequence[TargetDiffs], import_graph: Mapping[str, set[str]],
     import_graph_complete: bool = False, admitted_claims: Sequence[Mapping[str, object]],
     session_id: str | None = None,
 ) -> CrossAssignmentPlan:
-    """Score PR-level cross-batch defect risk and rank coupled batch pairs in one System 1 pass."""
+    """Score PR-level cross-batch risk and rank coupled batch pairs in one pass."""
     files = [tuple(dict.fromkeys(path for path, _ in batch.values())) for batch in batches]
     edges_by_pair = find_cross_batch_edges(files, import_graph)
     empty = CrossAssignmentPlan(cross_batch_edge_count=sum(map(len, edges_by_pair.values())),
@@ -434,12 +397,11 @@ async def prepare_cross_assignment_plan(
     ranked: list[CoupledBatchPair] = []
     for (a, b), outcome in zip(pairs, pair_outcomes, strict=True):
         edges = tuple(edges_by_pair.get((a, b), ()))
-        if (p := _pair_probability(outcome, has_edges=bool(edges))) is not None:
+        # Deterministic import edges stay visible even if a pair call failed open.
+        p = (1.0 if edges else None) if (decided := usable(outcome)) is None else decided.noul("coupled_boundary")
+        if p is not None and (edges or p >= CROSS_PAIR_COUPLING_THRESHOLD):
             ranked.append(CoupledBatchPair(a, b, files[a], files[b], edges, p, excerpts[a], excerpts[b]))
     ranked.sort(key=lambda pair: (not pair.import_edges, -pair.p_coupled, pair.batch_a, pair.batch_b))
-    return CrossAssignmentPlan(
-        p_cross_needed=pr_outcome.noul("cross_boundary_needed"),
-        cross_batch_edge_count=empty.cross_batch_edge_count, import_graph_complete=import_graph_complete,
-        focused_pairs=tuple(ranked[:MAX_FOCUSED_CROSS_PAIRS]), injection_flagged=injection_detected(pr_outcome),
-        model=pr_outcome.response.model,
-    )
+    return CrossAssignmentPlan(pr_outcome.noul("cross_boundary_needed"), empty.cross_batch_edge_count,
+                               import_graph_complete, tuple(ranked[:MAX_FOCUSED_CROSS_PAIRS]),
+                               injection_detected(pr_outcome), pr_outcome.response.model)
