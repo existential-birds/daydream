@@ -1,7 +1,6 @@
 """Embedder entry: review captured source on its own workspace, session, recorder and backends.
 
-Contract and limits: docs/runtime.md#committed-review-requestresult.
-"""
+Contract and limits: docs/runtime.md#committed-review-requestresult."""
 from __future__ import annotations
 
 import asyncio
@@ -327,7 +326,6 @@ class _Run:
 
     async def _stage(self, lifetime: AsyncExitStack, repo: RepoConfig, spec: RunSpec, profile: ResolvedProfile,
                      settings: Settings) -> _Staged:
-        """Capture source, open the artifact session and recorder, and plan the review inside ``lifetime``."""
         from daydream.run_artifacts import RunArtifacts, RunWriteCapture, open_recorder  # noqa: PLC0415
         from daydream.run_session import BackendPool, RunSession  # noqa: PLC0415
 
@@ -376,7 +374,6 @@ class _Run:
                 {key: provenance[key] for key in ("title", "body", "context")})
 
     def _subject(self, original: WorkContext, captured: IsolatedRepo) -> AnalyzedSubject:
-        """The analyzed subject; an immutable source must still match its materialized review diff."""
         assert original.head_sha is not None
         assert original.base_sha is not None
         immutable = self.request.immutable_input
