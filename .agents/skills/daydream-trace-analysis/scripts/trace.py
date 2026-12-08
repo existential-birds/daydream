@@ -73,6 +73,11 @@ def standalone(path):
     return {**view, "evidence_problem": problem}
 
 
+def _trace_from_standalone(path, view):
+    return {"source": str(Path(path).resolve()), "line": 1, "run_id": view["session_id"], "record": view,
+            "docs": [view], "prefix": None, "root_id": view["trajectory_id"]}
+
+
 def load(path, run_id=None, line=None):
     if line is not None and (type(line) is not int or line < 1):
         raise ValueError("--line must be a positive physical line number")
@@ -80,8 +85,7 @@ def load(path, run_id=None, line=None):
     if view is not None:
         if line not in (None, 1) or run_id not in (None, view["session_id"]):
             raise ValueError(f"{path}: an evidence document holds one run; --run-id/--line do not match")
-        return {"source": str(path.resolve()), "line": 1, "run_id": view["session_id"], "record": view,
-                "docs": [view], "prefix": None, "root_id": view["trajectory_id"]}
+        return _trace_from_standalone(path, view)
     selected = []
     for number, record in records(path, line):
         if not isinstance(record, dict):
@@ -453,30 +457,51 @@ def _trace_from_v5(record, *, source, line):
             "root_id": bundle.get("root_trajectory_id")}
 
 
+def _check_aggregate_flags(args, mode):
+    unsupported = [
+        flag for flag, val in (("--run-id", args.run_id), ("--line", args.line), ("--doc", args.doc))
+        if val is not None
+    ]
+    if unsupported:
+        raise ValueError(f"measure {mode} mode does not support {', '.join(unsupported)}")
+
+
 def measure_command(args):
     if args.slow_turn_s <= 0:
         raise ValueError("--slow-turn-s must be positive")
     if args.manifest is not None:
+        _check_aggregate_flags(args, "--manifest")
         manifest = load_manifest(args.manifest)
         traces = [_trace_from_v5(record, source=row["source"], line=row["line"])
                   for row, record in iter_runs(manifest["runs"], manifest.get("labels"))]
         return {"manifest": str(Path(args.manifest).expanduser().resolve()), "cohort_id": manifest["cohort_id"],
-                **measure_traces(traces, slow_turn_s=args.slow_turn_s, offset=args.offset, limit=args.limit,
-                                 scope_label="cohort")}
+                **measure_traces(traces, phase=args.phase, slow_turn_s=args.slow_turn_s, offset=args.offset,
+                                 limit=args.limit, scope_label="cohort")}
     target = Path(args.input).expanduser()
     if target.is_dir():
+        _check_aggregate_flags(args, "directory")
         if args.recent < 1:
             raise ValueError("--recent must be positive")
         paths = sorted(target.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:args.recent]
         traces = []
+        skipped_files = []
         for path in paths:
-            for number, record in records(path):
-                if not isinstance(record, dict):
-                    raise ValueError(f"{path}:{number}: expected an object")
-                traces.append(_trace_from_v5(record, source=path, line=number))
-        return {"directory": str(target.resolve()), "files_examined": len(paths),
-                **measure_traces(traces, slow_turn_s=args.slow_turn_s, offset=args.offset, limit=args.limit,
-                                 scope_label="directory")}
+            try:
+                view = standalone(path)
+                if view is not None:
+                    traces.append(_trace_from_standalone(path, view))
+                    continue
+                for number, record in records(path):
+                    if isinstance(record, dict) and record.get("schema_version") == "daydream.run.v5":
+                        traces.append(_trace_from_v5(record, source=path, line=number))
+            except (OSError, ValueError) as exc:
+                skipped_files.append({"source": str(path), "error": str(exc)})
+        result = {"directory": str(target.resolve()), "files_examined": len(paths),
+                  **measure_traces(traces, phase=args.phase, slow_turn_s=args.slow_turn_s, offset=args.offset,
+                                   limit=args.limit, scope_label="directory")}
+        if skipped_files:
+            result["skipped_files"] = skipped_files
+        return result
     trace = load(target, args.run_id, args.line)
     if args.doc is not None and not 0 <= args.doc < len(trace["docs"]):
         raise ValueError("--doc is outside the embedded document list")

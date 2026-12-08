@@ -11,8 +11,8 @@ import math
 
 _ASSIGNMENT_MARKER = " Committed review assignment: "
 _SUBMISSION_TOOLS = frozenset({"structured_output", "review_admit"})
-_REASONING_PART_TYPES = frozenset({"thinking", "reasoning"})
-_TOOL_PART_TYPES = frozenset({"toolCall", "tool_call", "tool_use"})
+_REASONING_PART_TYPES = frozenset({"reasoning", "thinking"})
+_TOOL_PART_TYPES = frozenset({"tool_call", "toolCall"})
 _INTERPRETATION_SUFFIX = (
     "missing telemetry stays null and invocations without generation_lifecycle timing are counted "
     "under timing_unavailable_invocations."
@@ -43,15 +43,22 @@ def _sum_complete(rows, key):
     return sum(present) if len(present) == len(rows) else None
 
 
-def _duration_s(start, end):
-    try:
-        delta = (
-            datetime.datetime.fromisoformat(end.replace("Z", "+00:00"))
-            - datetime.datetime.fromisoformat(start.replace("Z", "+00:00"))
-        ).total_seconds()
-        return round(delta, 6) if delta >= 0 else None
-    except (AttributeError, TypeError, ValueError):
+def _ts(value):
+    if not isinstance(value, str) or not value:
         return None
+    try:
+        dt = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=datetime.timezone.utc) if dt.tzinfo is None else dt
+
+
+def _duration_s(start, end):
+    t_start, t_end = _ts(start), _ts(end)
+    if t_start is None or t_end is None:
+        return None
+    delta = (t_end - t_start).total_seconds()
+    return round(delta, 6) if delta >= 0 else None
 
 
 def _failed(result):
@@ -87,6 +94,18 @@ def _authoritative_total(inv):
     return gl.get("authoritative_total") if isinstance(gl, dict) else None
 
 
+def _invocation_phase(inv, steps_by_id):
+    inv_phase = inv.get("phase")
+    if inv_phase is not None:
+        return inv_phase
+    return next(
+        (phase for sid in inv.get("step_ids") or ()
+         if (st := steps_by_id.get(sid)) is not None
+         and (phase := (st.get("extra") or {}).get("daydream_phase")) is not None),
+        None,
+    )
+
+
 def _phase_intervals(doc):
     def row(start, end=None):
         anchor = end if end is not None else start
@@ -113,6 +132,37 @@ def _phase_intervals(doc):
             rows.append(row(starts.pop(key, {}), event))
     rows.extend(row(start) for start in starts.values())
     return rows
+
+
+def _match_interval(intervals, inv, inv_phase):
+    """Match an Invocation summary to its narrowest enclosing/overlapping phase interval."""
+    inv_scope = inv.get("scope_id")
+    if inv_scope is not None:
+        by_scope = next((iv for iv in intervals if iv.get("scope_id") == inv_scope), None)
+        if by_scope is not None:
+            return by_scope
+    candidates = [
+        iv for iv in intervals
+        if inv_phase is None or iv.get("phase") is None or iv.get("phase") == inv_phase
+    ]
+    inv_start, inv_end = _ts(inv.get("started_at")), _ts(inv.get("ended_at"))
+    if inv_start is not None:
+        matched = []
+        for iv in candidates:
+            iv_start, iv_end = _ts(iv.get("started_at")), _ts(iv.get("ended_at"))
+            if iv_start is None:
+                continue
+            if iv_start <= inv_start and (iv_end is None or inv_start <= iv_end):
+                rank = 0 if (iv_end is not None and inv_end is not None and inv_end <= iv_end) else 1
+            elif (iv_end is None or inv_start <= iv_end) and (inv_end is None or iv_start <= inv_end):
+                rank = 2
+            else:
+                continue
+            dur = iv["duration_s"]
+            matched.append(((rank, dur is None, dur if dur is not None else float("inf"), iv.get("stage") is None), iv))
+        if matched:
+            return min(matched, key=lambda pair: pair[0])[1]
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _delivered_finding_ids(record):
@@ -238,7 +288,7 @@ def _doc_pointer(trace, index):
     return f"{trace['prefix']}/{index}/view" if trace["prefix"] is not None else ""
 
 
-def _cross_assignment_entries(trace, *, doc_filter=None):
+def _cross_assignment_entries(trace, *, doc_filter=None, phase_filter=None):
     docs = trace["docs"]
     root = next((d for d in docs if d.get("trajectory_id") == trace["root_id"]), None)
     root_cost = _num((root.get("final_metrics") or {}).get("total_cost_usd")) if root else None
@@ -248,7 +298,8 @@ def _cross_assignment_entries(trace, *, doc_filter=None):
     for di, doc in enumerate(docs):
         if doc_filter is not None and doc_filter != di:
             continue
-        cross_intervals = [iv for iv in _phase_intervals(doc) if iv.get("stage") == "committed-cross-assignment"]
+        intervals = _phase_intervals(doc)
+        cross_intervals = [iv for iv in intervals if iv.get("stage") == "committed-cross-assignment"]
         doc_steps = doc.get("steps") or []
         assignments = [
             (step, parsed) for step in doc_steps
@@ -268,6 +319,16 @@ def _cross_assignment_entries(trace, *, doc_filter=None):
 
         if is_dedicated_fork:
             only_inv = invocations[0][1] if len(invocations) == 1 else None
+            entry_phase = (
+                cross_intervals[0].get("phase") if cross_intervals
+                else (only_inv.get("phase") if only_inv else next(
+                    ((st.get("extra") or {}).get("daydream_phase") for st in doc_steps
+                     if (st.get("extra") or {}).get("daydream_phase") is not None),
+                    None,
+                ))
+            )
+            if phase_filter and entry_phase != phase_filter:
+                continue
             work_id = (
                 assignments[0][1].get("work", {}).get("work_id")
                 if assignments and isinstance(assignments[0][1].get("work"), dict)
@@ -291,19 +352,23 @@ def _cross_assignment_entries(trace, *, doc_filter=None):
 
         steps_by_id = {step.get("step_id"): step for step in doc_steps if step.get("step_id") is not None}
         cross_step_ids = {step.get("step_id") for step, _ in assignments}
-        cross_scopes = {iv["scope_id"] for iv in cross_intervals if iv.get("scope_id")}
         for ii, inv in invocations:
+            inv_phase = _invocation_phase(inv, steps_by_id)
+            if phase_filter and inv_phase != phase_filter:
+                continue
             inv_step_ids = set(inv.get("step_ids") or ())
+            matched_iv = _match_interval(intervals, inv, inv_phase)
+            matched_cross_iv = matched_iv if (matched_iv and matched_iv.get("stage") == "committed-cross-assignment") else None
             if not (
                 _stage_of_event(inv) == "committed-cross-assignment"
-                or inv.get("scope_id") in cross_scopes
+                or matched_cross_iv is not None
                 or (inv_step_ids & cross_step_ids)
             ):
                 continue
+            cross_iv = matched_cross_iv or _match_interval(cross_intervals, inv, inv_phase)
             scoped = [steps_by_id[sid] for sid in inv.get("step_ids") or () if sid in steps_by_id]
-            matched_iv = next((iv for iv in cross_intervals if iv.get("scope_id") == inv.get("scope_id")), None)
             dur = (
-                matched_iv["duration_s"] if matched_iv and matched_iv["duration_s"] is not None
+                cross_iv["duration_s"] if cross_iv and cross_iv["duration_s"] is not None
                 else _duration_s(inv.get("started_at"), inv.get("ended_at"))
             )
             metrics = _merge_metrics(
@@ -311,13 +376,11 @@ def _cross_assignment_entries(trace, *, doc_filter=None):
                 _metrics_from_mapping(_authoritative_total(inv)),
                 _metrics_from_steps(scoped),
             )
-            work_id = inv.get("scope_id")
-            if work_id is None:
-                work_id = next(
-                    (parsed["work"].get("work_id") for st, parsed in assignments
-                     if st.get("step_id") in inv_step_ids and isinstance(parsed.get("work"), dict)),
-                    None,
-                )
+            work_id = next(
+                (parsed["work"].get("work_id") for st, parsed in assignments
+                 if st.get("step_id") in inv_step_ids and isinstance(parsed.get("work"), dict)),
+                None,
+            ) or inv.get("scope_id") or (cross_iv.get("scope_id") if cross_iv else None)
             entries.append(_build_cross_entry(
                 di=di, doc=doc, pointer=f"{dp}/extra/subtrajectories/{ii}", work_id=work_id,
                 duration_s=dur, scoped_steps=scoped, metrics=metrics, root_cost=root_cost,
@@ -382,21 +445,12 @@ def _slow_reasoning_turns(trace, *, doc_filter=None, phase_filter=None, threshol
             continue
         dp = _doc_pointer(trace, di)
         intervals = _phase_intervals(doc)
-        stage_by_scope = {iv["scope_id"]: iv["stage"] for iv in intervals if iv.get("scope_id") and iv.get("stage")}
-        default_stage = intervals[0]["stage"] if len(intervals) == 1 else None
         steps_by_id = {step.get("step_id"): step for step in (doc.get("steps") or []) if step.get("step_id") is not None}
 
         for ii, inv in enumerate((doc.get("extra") or {}).get("subtrajectories") or []):
             if not isinstance(inv, dict) or not inv.get("invocation_id"):
                 continue
-            inv_phase = inv.get("phase")
-            if inv_phase is None:
-                inv_phase = next(
-                    (phase for sid in inv.get("step_ids") or ()
-                     if (st := steps_by_id.get(sid)) is not None
-                     and (phase := (st.get("extra") or {}).get("daydream_phase")) is not None),
-                    None,
-                )
+            inv_phase = _invocation_phase(inv, steps_by_id)
             if phase_filter and inv_phase != phase_filter:
                 continue
             gl = inv.get("generation_lifecycle")
@@ -405,7 +459,8 @@ def _slow_reasoning_turns(trace, *, doc_filter=None, phase_filter=None, threshol
                 timing_unavailable += 1
                 continue
             inv_timed = 0
-            stage = stage_by_scope.get(inv.get("scope_id")) or default_stage
+            matched_iv = _match_interval(intervals, inv, inv_phase)
+            stage = _stage_of_event(inv) or (matched_iv.get("stage") if matched_iv is not None else None)
             for gi, draft in enumerate(drafts):
                 if not isinstance(draft, dict):
                     continue
@@ -420,16 +475,23 @@ def _slow_reasoning_turns(trace, *, doc_filter=None, phase_filter=None, threshol
                     continue
                 usage = draft.get("usage") if isinstance(draft.get("usage"), dict) else {}
                 reasoning_tokens = _int(usage.get("reasoning_tokens"))
-                reasoning_chars = 0
-                tool_calls = 0
-                for part in draft.get("choice_parts") if isinstance(draft.get("choice_parts"), list) else ():
-                    if not isinstance(part, dict):
-                        continue
-                    part_type = part.get("type")
-                    if part_type in _REASONING_PART_TYPES:
-                        reasoning_chars += len(part.get("text") or "")
-                    elif part_type in _TOOL_PART_TYPES:
-                        tool_calls += 1
+                parts = draft.get("choice_parts")
+                if isinstance(parts, list) and parts:
+                    reasoning_chars = 0
+                    tool_calls = 0
+                    for part in parts:
+                        if not isinstance(part, dict):
+                            continue
+                        part_kind = part.get("kind") or part.get("type")
+                        if part_kind in _REASONING_PART_TYPES:
+                            text = part.get("text") or part.get("thinking")
+                            if isinstance(text, str):
+                                reasoning_chars += len(text)
+                        elif part_kind in _TOOL_PART_TYPES:
+                            tool_calls += 1
+                else:
+                    reasoning_chars = None
+                    tool_calls = None
                 items.append({
                     "run_id": trace["run_id"],
                     "doc": di,
@@ -445,7 +507,10 @@ def _slow_reasoning_turns(trace, *, doc_filter=None, phase_filter=None, threshol
                     "reasoning_tokens": reasoning_tokens,
                     "output_tokens": _int(usage.get("output_tokens")),
                     "reasoning_chars": reasoning_chars,
-                    "has_reasoning": (reasoning_tokens is not None and reasoning_tokens > 0) or reasoning_chars > 0,
+                    "has_reasoning": (
+                        (reasoning_tokens is not None and reasoning_tokens > 0)
+                        or (reasoning_chars is not None and reasoning_chars > 0)
+                    ),
                     "tool_calls": tool_calls,
                     "cost_usd": _r6(_num(usage.get("cost_usd"))),
                 })
@@ -473,7 +538,7 @@ def _page(items, *, offset, limit):
 
 def measure_trace(trace, *, doc=None, phase=None, slow_turn_s=30.0, offset=0, limit=12):
     """Measure cross-assignment ROI and slow reasoning turns for one loaded trace."""
-    cross = _cross_assignment_entries(trace, doc_filter=doc)
+    cross = _cross_assignment_entries(trace, doc_filter=doc, phase_filter=phase)
     slow = _slow_reasoning_turns(trace, doc_filter=doc, phase_filter=phase, threshold_s=slow_turn_s)
     slow_items = slow.pop("items")
     return {
@@ -496,7 +561,7 @@ def measure_trace(trace, *, doc=None, phase=None, slow_turn_s=30.0, offset=0, li
     }
 
 
-def measure_traces(traces, *, slow_turn_s=30.0, offset=0, limit=12, scope_label="directory"):
+def measure_traces(traces, *, phase=None, slow_turn_s=30.0, offset=0, limit=12, scope_label="directory"):
     """Aggregate cross-assignment ROI and slow reasoning turns across multiple loaded traces."""
     run_rows = []
     all_cross = []
@@ -504,8 +569,8 @@ def measure_traces(traces, *, slow_turn_s=30.0, offset=0, limit=12, scope_label=
     total_timed = 0
 
     for trace in traces:
-        cross = _cross_assignment_entries(trace)
-        slow = _slow_reasoning_turns(trace, threshold_s=slow_turn_s)
+        cross = _cross_assignment_entries(trace, phase_filter=phase)
+        slow = _slow_reasoning_turns(trace, phase_filter=phase, threshold_s=slow_turn_s)
         all_cross.extend({**row, "run_id": trace["run_id"]} for row in cross)
         all_slow.extend(slow["items"])
         total_timed += slow["total_timed_generations"]

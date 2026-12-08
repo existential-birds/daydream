@@ -53,9 +53,9 @@ challenge obligation. title is presentation only. Never claim an executed check 
 Navigation: assignment.catalog is a bounded first page (status and omitted counts show the rest). review_source
 pages the catalog (all selectors null), lists a path's targets (path), or returns a target's source_options, ranges
 and paged captured bytes (target_id). historical_context returns exact paged text for any field listed by size and
-sha256 in profile.historical_context (title, body, context). Read the first message's bounded preview of
-title/context/body before filing claims; fetch truncated fields via review_source when intent bears on the change,
-and re-request targets or fields after compaction instead of relying on summaries. Page sha256 values identify exact
+sha256 in profile.historical_context (title, body, context). When the first message includes a bounded preview of
+title/context/body, read it before filing claims and fetch any truncated field via review_source before relying on
+it; re-request targets or fields after compaction instead of relying on summaries. Page sha256 values identify exact
 frozen bytes. A claim line must fall inside a cited source_range or, for exact continuation fragments, inside that
 fragment's summarized line span.
 """
@@ -83,9 +83,9 @@ _LIMITS_COMMON = (
     "holds\n"
     "(verdicts are not counted), and target reasons another. target_id is a catalog id: a file split into\n"
     "parts is decided by its part ids, never by its path.\n"
-    "A claim names a changed file. Non-empty evidence_refs on a target, verdict or claim MUST include an assigned\n"
-    "source_id from source_options (a target's own; supporting selectors alone are rejected); a claim's are never "
-    "empty.\n"
+    "A claim names a changed file. Non-empty evidence_refs on a reviewed target, challenge verdict or claim MUST\n"
+    "include an assigned source_id from source_options (a target's own; supporting selectors alone are rejected); "
+    "a claim's are never empty.\n"
     "An assigned source_range only narrows the offered range. A supporting selector names a regular UTF-8 file of at\n"
     "most 8 MiB inside the repository at the captured revision, with source_range inside its lines. review_source\n"
     "takes at most one of target_id, path and historical_context. A schema rejection names its first fault; any\n"
