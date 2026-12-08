@@ -10,7 +10,7 @@ from rich.console import Console
 from daydream.agent import console
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.models import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, collect_trajectory_paths
-from daydream.findings import FindingsArtifact, FindingsValidationError, load_findings_artifact
+from daydream.findings import FindingsValidationError, load_findings_artifact
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, GitHubAuth, RepoId
 from daydream.pricing import effective_prices
@@ -31,12 +31,7 @@ from daydream.review_publish.publish import (
     bot_login,
     publish_review,
 )
-from daydream.reviews.diagrams import (
-    post_diagram_artifact,
-    render_diagram_blocks_from_payload,
-    validate_diagram_payload,
-)
-from daydream.ui import create_console, print_error, print_info, print_warning
+from daydream.ui import create_console, print_error, print_info
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -166,12 +161,6 @@ def _build_post_findings_parser() -> argparse.ArgumentParser:
         help="Path to the findings artifact written by --findings-out.",
     )
     parser.add_argument(
-        "--target",
-        type=Path,
-        metavar="PATH",
-        help="Checkout directory for diagram evidence and GitHub operations (default: cwd).",
-    )
-    parser.add_argument(
         "--pr",
         type=int,
         required=True,
@@ -220,22 +209,17 @@ def _build_post_findings_parser() -> argparse.ArgumentParser:
 def _handle_post_findings_command(argv: list[str]) -> int:
     """Validate the artifact before GitHub writes, then reconcile and post findings.
 
-    Rejected diagrams warn and are dropped without failing valid findings. Return
-    1 for validation, inventory, or posting failures; otherwise 0. No agent runs.
+    Return 1 for validation, inventory, or posting failures; otherwise 0. No agent runs.
     """
     parser = _build_post_findings_parser()
     args = parser.parse_args(argv)
     if "/" not in args.repo:
         parser.error(f"--repo must be an OWNER/REPO slug, got {args.repo!r}")
 
-    target_dir = (args.target if args.target is not None else Path.cwd()).resolve()
-    if not target_dir.is_dir():
-        parser.error(f"--target must be an existing directory: {target_dir}")
-
     event = ArtifactEvent(repo=args.repo, pr_number=args.pr_number, head_sha=args.head_sha, base_sha=args.base_sha,
                           comparison_sha=args.comparison_sha, bot_login=args.bot_login,
                           approve_on_clean=args.approve_on_clean)
-    return publish_findings_artifact(target_dir, args.artifact, event, auth=None, console=create_console())
+    return publish_findings_artifact(args.artifact, event, auth=None, console=create_console())
 
 
 @dataclass(frozen=True)
@@ -251,13 +235,12 @@ class ArtifactEvent:
     approve_on_clean: bool = False
 
 
-def publish_findings_artifact(target_dir: Path, artifact_path: Path, event: ArtifactEvent, *,
+def publish_findings_artifact(artifact_path: Path, event: ArtifactEvent, *,
                               auth: GitHubAuth | None, console: Console) -> int:
     """Validate an artifact against event facts, reconcile prior bot comments, then publish.
 
     No agent work or prompting occurs. Every current finding, including ones already posted,
-    takes part in the approval gate. An invalid optional diagram is dropped; a diagram-only
-    artifact fails when its only deliverable is invalid. Return 0 for success or nothing new.
+    takes part in the approval gate. Return 0 for success or nothing new.
     """
 
     login = bot_login(event.bot_login, console)
@@ -271,9 +254,6 @@ def publish_findings_artifact(target_dir: Path, artifact_path: Path, event: Arti
         return 1
     repo = RepoId.require(event.repo)
     pr = PRInfo(event.pr_number, event.head_sha, "", "", "", repo.owner, repo.name, "")
-    # A diagram artifact carries no fingerprints: reconciling it would minimize every open finding.
-    if artifact.kind == "diagram":
-        return post_diagram_artifact(artifact.diagrams, pr, target_dir, console=console, bot_login=login, auth=auth)
     client = GitHubClient(auth)
     try:
         prior = fetch_prior_findings(client, event.repo, event.pr_number, bot_login=login, console=console)
@@ -289,30 +269,15 @@ def publish_findings_artifact(target_dir: Path, artifact_path: Path, event: Arti
     run_info = (artifact.run_info if artifact.run_info is not None else render_run_info(RunUsageSummary()))
     submission = ReviewSubmission(
         pr=pr, placements=tuple(p for p in artifact.findings if p.finding.fingerprint in set(plan.new)),
-        run_info=run_info + (f"\n\n{run_id}" if run_id else ""), renderers=DEFAULT_RENDERERS,
+        run_info=f"{run_info}\n\n{run_id}", renderers=DEFAULT_RENDERERS,
         approve=event.approve_on_clean and artifact.analysis_complete and not warnings
         and not any(placement.finding.blocks_approval for placement in artifact.findings),
-        diagram_blocks=_artifact_diagrams(artifact, target_dir, pr, auth, console),
         review_warnings=artifact.review_warnings,
         review_summary=render_github_review_context(artifact.terminal_result,
                                                     review_warnings=artifact.review_warnings))
     policy = PublishPolicy(author=login, complete=artifact.analysis_complete, has_findings=bool(artifact.findings))
     result = publish_review(client, submission, policy, console=console)
     return int(isinstance(result, PublishFailed))
-
-
-def _artifact_diagrams(artifact: FindingsArtifact, target_dir: Path, pr: PRInfo, auth: GitHubAuth | None,
-                       console: Console) -> str | None:
-    """Render optional diagrams that validate; a problem drops only the diagram, never the findings."""
-
-    if not isinstance(artifact.diagrams, dict):
-        return None
-    problem = validate_diagram_payload(artifact.diagrams, target_dir=target_dir, head_sha=pr.head_sha,
-                                       repo_slug=pr.slug, auth=auth)
-    if problem is not None:
-        print_warning(console, f"Diagram dropped (the findings are still posted): {problem}")
-        return None
-    return render_diagram_blocks_from_payload(artifact.diagrams) or None
 
 
 def _build_setup_parser() -> argparse.ArgumentParser:

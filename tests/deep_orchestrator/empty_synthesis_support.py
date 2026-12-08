@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from daydream.backends import AgentEvent
-from daydream.run_spec import EvidenceOptions, LocalCheckout, ReviewOptions, RunSpec
+from daydream.run_spec import EvidenceOptions, LocalCheckout, RunSpec
 from tests.harness.specs import make_spec
 from tests.harness.stub_backend import StubBackend
 
@@ -39,7 +39,6 @@ def empty_review_spec(target: Path, trajectory: Path, **overrides: Any) -> RunSp
     """Use production review/report routing without a publishing or fix gate."""
     fields: dict[str, Any] = {
         "git": LocalCheckout(base="main"),
-        "review": ReviewOptions(diagram="off"),
         "evidence": EvidenceOptions(trajectory_path=trajectory),
     }
     fields.update(overrides)

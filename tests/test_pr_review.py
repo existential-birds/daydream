@@ -55,9 +55,8 @@ def _finding(path: str = "a.py", line: int | None = 1, title: str = "t", body: s
 
 
 def _body(pr: PRInfo, placements: tuple[SummaryOnly, ...] = (), *, renderers: ReviewRenderers,
-          run_info: str = "", diagram_blocks: str | None = None) -> str:
-    submission = ReviewSubmission(pr=pr, placements=placements, run_info=run_info, renderers=renderers,
-                                  diagram_blocks=diagram_blocks)
+          run_info: str = "") -> str:
+    submission = ReviewSubmission(pr=pr, placements=placements, run_info=run_info, renderers=renderers)
     return review_body(submission, placements)
 
 
@@ -69,7 +68,7 @@ def pr() -> PRInfo:
 def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
     caplog: pytest.LogCaptureFixture, pr: PRInfo,
 ) -> None:
-    """A working summary renderer is framed with host count, commit, markers and footer; it owns diagrams.
+    """A working summary renderer is framed with host count, commit, markers and footer.
 
     A failing finding or summary renderer falls back to the built-in output and warns.
     """
@@ -88,17 +87,6 @@ def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
     assert parse_finding_markers(body) == ["b" * 64]
     assert "forged" not in body  # only validated PR identity names the reviewed commit
     assert body.rstrip().endswith("</sub>")
-
-    blocks = "<details><summary><h3>Flowchart</h3></summary>\nX\n</details>"
-    seen: list[str | None] = []
-    for keep in (True, False):
-        def diagram_renderer(ctx: Any, keep: bool = keep) -> str:
-            seen.append(ctx.diagrams)
-            return f"**Custom**\n\n{ctx.diagrams}" if keep else "**Custom**"
-        rendered = _body(pr, diagram_blocks=blocks, renderers=ReviewRenderers(summary=diagram_renderer),
-                         run_info=_RUN_INFO)
-        assert (blocks in rendered) is keep  # the host cannot restore blocks a renderer omits
-    assert seen == [blocks, blocks]
 
     def boom_finding(finding: Any, ctx: Any) -> str:
         raise RuntimeError("boom")
@@ -262,11 +250,10 @@ def test_place_findings_against_real_changed_ranges(git_repo: Path) -> None:
 
 
 async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: FakeGh) -> None:
-    """Approval gating, unreadable findings, diagram-only reviews and the missing-PR route."""
+    """Approval gating, unreadable findings, empty reports and the missing-PR route."""
     _feature_pr(git_repo, fake_gh)
     target = LiveTarget(git=GitRepo(git_repo), publication_dir=git_repo, pr_number=7)
     low = _finding("feature.py", 1, "t", "value = 1", severity=Severity.LOW)
-    blocks = "<details><summary><h3>Flowchart</h3></summary>\nX\n</details>"
     console = Console(file=StringIO())
 
     def publish(**fields: Any) -> tuple[object, dict[str, Any] | None]:
@@ -286,17 +273,12 @@ async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: Fa
     assert isinstance(result, PostedReview) and review is not None and review["event"] == "COMMENT"
     # Unusable merged items never post findings; a failed review posts its sealed outcome findings-free.
     outcome = f"⚠️ **Review failed.**\n\n{UNREADABLE_FINDINGS_LINE}"
-    result, review = publish(findings_readable=False, complete=False, approve_on_clean=True, diagram_blocks=blocks)
+    result, review = publish(findings_readable=False, complete=False, approve_on_clean=True)
     assert isinstance(result, NothingToPost) and review is None
-    result, review = publish(findings_readable=False, complete=False, approve_on_clean=True, diagram_blocks=blocks,
-                             review_summary=outcome)
+    result, review = publish(findings_readable=False, complete=False, approve_on_clean=True, review_summary=outcome)
     assert isinstance(result, PostedReview) and review is not None
     assert (review["comments"], review["event"]) == ([], "COMMENT")
-    assert outcome in review["body"] and blocks in review["body"]
-    # An empty report posts only when it carries diagrams.
-    result, review = publish(findings=())
-    assert isinstance(result, NothingToPost) and review is None
-    assert isinstance(publish(findings=(), diagram_blocks=blocks)[0], PostedReview)
+    assert outcome in review["body"]
     printed = StringIO()
     assert isinstance(publish_sealed_review(SealedReview(findings=(low,), run_info=""), replace(target, pr_number=8),
                                             auth=None, console=Console(file=printed, width=300)), NoPullRequest)

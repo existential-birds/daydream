@@ -1,8 +1,7 @@
 """Shared path grammar, filesystem confinement, and lexical test-path detection.
 
 Model-produced paths are untrusted. Core review and improve share these rules;
-Git-observed paths, including a finding's file from the captured change and a diagram
-citation that exactly names a file Git observed, skip the grammar:
+Git-observed paths, including a finding's file from the captured change, skip the grammar:
 ``git_observed_path_is_confined`` refuses only absolute, empty, dot, dot-dot or NUL
 spellings and symlink crossings (a leaf symlink only without allow_leaf_symlink)."""
 
@@ -83,12 +82,6 @@ def canonicalize_repository_file_path(repo: Path, value: object) -> str:
     return canonical
 
 
-def valid_git_observed_path(value: object) -> bool:
-    """Return whether ``value`` is a legal relative Git name: no absolute, NUL, empty, ``.`` or ``..`` part."""
-    return (isinstance(value, str) and "\0" not in value and not value.startswith("/")
-            and all(part not in {"", ".", ".."} for part in value.split("/")))
-
-
 def valid_directory_scope_lexical(value: str) -> bool:
     """Return whether ``value`` is a safe file-or-directory scope."""
     return _valid_lexical(value, _DIRECTORY_SCOPE)
@@ -126,9 +119,9 @@ def git_observed_path_is_confined(repo: Path, value: str, *, allow_leaf_symlink:
 
     Reject absolute/NUL/empty/dot/parent components and current symlink crossings.
     allow_leaf_symlink checks only parents for callers that inspect/replace the leaf."""
-    if not valid_git_observed_path(value):
-        return False
     parts = value.split("/")
+    if "\0" in value or value.startswith("/") or any(part in {"", ".", ".."} for part in parts):
+        return False
     return _confined(repo, parts[:-1] if allow_leaf_symlink else parts)
 
 

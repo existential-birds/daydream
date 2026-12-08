@@ -16,7 +16,7 @@ defaults to Daydream's own behavior:
 | Field | Contract |
 |---|---|
 | `tool_supervisor` | `(name, tool_input, phase) -> ToolDecision`, see [tool supervision](#tool-supervision) |
-| `filter_findings` | `(items) -> items` over the canonical findings after review, before diagrams, publication and fixing; preserve [finding identity](#finding-identity) |
+| `filter_findings` | `(items) -> items` over the canonical findings after review, before publication and fixing; preserve [finding identity](#finding-identity) |
 | `comment_renderer` | `ReviewRenderers`, see [renderers](#renderers) |
 | `trace_exporters` | Named `--trace-to` destinations, see [trace exporters](#trace-exporters) |
 
@@ -38,8 +38,8 @@ always-on guards still apply. `[fix.supervisor] mode = "rules"` builds the built
 ### Renderers
 
 `finding(finding, ctx)` receives a frozen `ReviewFinding` and returns inner finding
-Markdown; `summary(ctx)` returns inner summary Markdown. Preserve summary finding `body_block` dedup markers and
-`ctx.diagrams` verbatim. The host adds comment count, incomplete warnings, reviewed
+Markdown; `summary(ctx)` returns inner summary Markdown. Preserve summary finding `body_block` dedup markers
+verbatim. The host adds comment count, incomplete warnings, reviewed
 commit, footer, and review event. Empty/invalid output or exceptions fall back to
 the built-in renderer.
 
@@ -66,24 +66,15 @@ Review state is typed in [review_state.py](../daydream/deep/review_state.py)
 
 1. `review` runs the planned [committed-review program](#committed-review-program) and
    writes the canonical items.
-2. `diagram`, unless the resolved diagram mode is `off`.
-3. A findings export stops here with its artifact; it never posts or fixes.
-4. `post-review` writes or posts the report.
-5. `FixLoopMode` only: `fix-gate`, `verify`, up to three `fix` / `fix-verify` rounds,
+2. A findings export stops here with its artifact; it never posts or fixes.
+3. `post-review` writes or posts the report.
+4. `FixLoopMode` only: `fix-gate`, `verify`, up to three `fix` / `fix-verify` rounds,
    `test`, `commit`, then `remote-ci` after a push.
 
 Review and comment runs stop before fixes: fixing runs only when
 [selected](runtime.md#validation-and-repair). Fix verification preserves retained fixes,
 stops regressions, records unresolved outcomes, and repeats after tests alter the tree.
 Models cannot authorize commits through completion prose.
-
-### Diagram
-
-`DiagramOnlyMode` runs [`run_diagram`](../daydream/deep/orchestrator.py):
-diagram → post-diagram, sharing the `diagram` step with review runs. It preserves an
-earlier run's deep artifacts/diff keys and records diagram identity, never stale review
-findings. In a review run, diagrams are generated after the review and attached before
-`post-review`. Read [grounding](runtime.md#diagrams).
 
 ### Improve
 
@@ -188,7 +179,7 @@ and sibling ownership remain with their existing owners.
 
 Callers must use `HostToolRejected` to certify a correctable preacceptance fault;
 arbitrary `ValueError` does not certify that no mutation occurred. Sanctioned inputs
-and real `diff_path` / adjacent `hunk-index.json` semantics retain their contracts.
+and real `diff_path` semantics retain their contracts.
 
 ## Working artifact paths
 

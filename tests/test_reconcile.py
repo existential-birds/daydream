@@ -9,7 +9,6 @@ from rich.console import Console
 from daydream.git.github import GitHubClient
 from daydream.git.models import RateLimitError
 from daydream.reconcile import (
-    fetch_prior_diagram_comments,
     fetch_prior_findings,
     minimize_comment,
     partition,
@@ -91,14 +90,7 @@ def test_refused_graphql_dedups_from_rest_comments_without_minimization_targets(
         fetch_prior_findings(_CLIENT, "o/r", 7, bot_login="daydream", console=printed)
 
 
-# --- Prior diagram comments (issue #1113) ------------------------------------
-
-
-def test_unresolved_bot_login_harvests_nothing_and_minimize_reports_failure(fake_gh: FakeGh) -> None:
-    """REST has no ``viewerDidAuthor``, so an unresolved login must not query at all."""
-    assert fetch_prior_diagram_comments(_CLIENT, "o/r", 7, bot_login=None) == []
-    assert fake_gh.requests() == []
-
+def test_minimize_reports_failure_unless_the_fold_is_proven(fake_gh: FakeGh) -> None:
     # Every minimize transport/shape failure is False; only a proven fold is True.
     replies: tuple[tuple[Any, bool], ...] = (
         ({"data": {"minimizeComment": {"minimizedComment": {"isMinimized": True}}}}, True),

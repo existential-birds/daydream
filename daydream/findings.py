@@ -37,8 +37,8 @@ if TYPE_CHECKING:
     from daydream.git.repo import GitRepo
     from daydream.review_result import AnalyzedSubject
 
-FINDINGS_SCHEMA_VERSION = 6
-IMMUTABLE_FINDINGS_SCHEMA_VERSION = 7
+FINDINGS_SCHEMA_VERSION = 8
+IMMUTABLE_FINDINGS_SCHEMA_VERSION = 9
 
 MAX_ARTIFACT_BYTES = 1_048_576
 MAX_RAW_ARTIFACT_BYTES = MAX_ARTIFACT_BYTES
@@ -58,26 +58,18 @@ _FINDING_PROPERTIES = {
 }
 FINDINGS_SCHEMA: dict[str, Any] = strict_object({
     'schema_version': {'const': FINDINGS_SCHEMA_VERSION}, 'repo': {'type': 'string'},
-    'pr_number': {'type': 'integer'}, 'head_sha': {'type': 'string'}, 'kind': {'enum': ['review', 'diagram']},
+    'pr_number': {'type': 'integer'}, 'head_sha': {'type': 'string'},
     'run_info': {'type': ['string', 'null']},
     'review_warnings': {'type': 'array', 'items': {'type': 'string'}},
-    'diagrams': {'type': ['object', 'null']},
     'findings': {'type': 'array', 'items': strict_object(_FINDING_PROPERTIES)},
     # Typed by validate_terminal_result and ReviewContext in _validate_artifact.
     'terminal_result': {'type': 'object'},
     'review_context': {'type': 'object'},
 })
-FINDINGS_SCHEMA['required'].remove('terminal_result')
 FINDINGS_SCHEMA['required'].remove('review_context')
-FINDINGS_SCHEMA['allOf'] = [{
-    'if': {'properties': {'kind': {'const': 'review'}}},
-    'then': {'required': ['terminal_result']},
-    'else': {'not': {'required': ['terminal_result']}, 'properties': {'findings': {'maxItems': 0}}},
-}]
 IMMUTABLE_FINDINGS_SCHEMA = copy.deepcopy(FINDINGS_SCHEMA)
 IMMUTABLE_FINDINGS_SCHEMA['properties'].update({
     'schema_version': {'const': IMMUTABLE_FINDINGS_SCHEMA_VERSION},
-    'kind': {'const': 'review'},
     'immutable_input': IMMUTABLE_REVIEW_INPUT_SCHEMA,
 })
 IMMUTABLE_FINDINGS_SCHEMA['required'].append('immutable_input')
@@ -98,27 +90,26 @@ def _validate_immutable_binding(data: dict[str, Any], revision: AnalyzedSubject)
 
 
 def _validate_artifact(data: Any) -> None:
-    """Validate the current kind-specific envelope and its coverage semantics."""
+    """Validate the current envelope and its coverage semantics."""
     version = data.get("schema_version") if isinstance(data, dict) else None
     if type(version) is not int or version not in (FINDINGS_SCHEMA_VERSION, IMMUTABLE_FINDINGS_SCHEMA_VERSION):
         raise FindingsValidationError(f"artifact failed schema validation: unsupported schema version {version!r}")
     try:
         validate_json_schema(data, IMMUTABLE_FINDINGS_SCHEMA if version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
                             else FINDINGS_SCHEMA)
-        if data["kind"] == "review":
-            immutable = version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
-            terminal = validate_terminal_result(data["terminal_result"],
-                                                expected_head_sha=None if immutable else data["head_sha"])
-            if terminal.analyzed_revision.kind in {'local', 'worktree'}:
-                raise ValueError('working-tree findings cannot be relabeled as a committed PR artifact')
-            if immutable:
-                _validate_immutable_binding(data, terminal.analyzed_revision)
-            if not terminal.projection_valid and data["findings"]:
-                raise ValueError("untrustworthy projection must not contain findings")
-            if 'review_context' in data:
-                from daydream.review_output import ReviewContext
+        immutable = version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
+        terminal = validate_terminal_result(data["terminal_result"],
+                                            expected_head_sha=None if immutable else data["head_sha"])
+        if terminal.analyzed_revision.kind in {'local', 'worktree'}:
+            raise ValueError('working-tree findings cannot be relabeled as a committed PR artifact')
+        if immutable:
+            _validate_immutable_binding(data, terminal.analyzed_revision)
+        if not terminal.projection_valid and data["findings"]:
+            raise ValueError("untrustworthy projection must not contain findings")
+        if 'review_context' in data:
+            from daydream.review_output import ReviewContext
 
-                ReviewContext.model_validate(data['review_context'], strict=False)
+            ReviewContext.model_validate(data['review_context'], strict=False)
 
     except (jsonschema.ValidationError, ValueError) as exc:
         message = exc.message if isinstance(exc, jsonschema.ValidationError) else str(exc).splitlines()[0]
@@ -131,11 +122,9 @@ class FindingsValidationError(Exception):
 
 @dataclass
 class FindingsArtifact:
-    """Event-bound findings and optional diagrams for the privileged poster.
+    """Event-bound findings for the privileged poster.
 
     review_warnings block approval/stale resolution but permit surviving findings.
-    Diagram payloads omit stored Mermaid;
-    the poster validates and renders their final specs.
     """
 
     repo: str
@@ -143,23 +132,21 @@ class FindingsArtifact:
     head_sha: str
     run_info: str | None
     findings: tuple[FindingPlacement, ...]
-    kind: str = "review"
-    diagrams: dict[str, Any] | None = None
+    terminal_result: dict[str, Any]
     review_warnings: tuple[str, ...] = ()
     schema_version: int = FINDINGS_SCHEMA_VERSION
-    terminal_result: dict[str, Any] | None = None
     review_context: dict[str, Any] | None = None
     immutable_input: dict[str, Any] | None = None
 
     @property
     def analysis_complete(self) -> bool:
         """Only explicit validated code review evidence establishes completeness."""
-        return self.terminal_result is not None and self.terminal_result["analysis_state"] == "complete"
+        return bool(self.terminal_result["analysis_state"] == "complete")
 
     @property
     def coverage_notice(self) -> tuple[str, ...]:
         """Render typed incomplete/failed coverage for review notices."""
-        if self.terminal_result is None or self.analysis_complete:
+        if self.analysis_complete:
             return ()
         state = self.terminal_result["analysis_state"]
         reasons = ", ".join(self.terminal_result["reason_codes"])
@@ -173,32 +160,26 @@ def build_findings_artifact(
     *,
     run_info: str | None,
     review_warnings: tuple[str, ...] = (),
-    kind: str = "review",
-    diagrams: dict[str, Any] | None = None,
     review_context: dict[str, Any] | None = None,
-    terminal_result: dict[str, Any] | None = None,
-    snapshot_diff: str | None = None,
+    terminal_result: dict[str, Any],
+    snapshot_diff: str,
     frozen_only: bool = False,
     immutable_input: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Place findings against the captured diff in ``git`` and produce the handoff artifact.
 
-    Inline findings retain their posted lines; file/body findings have line=None. Diagram-only
-    callers provide no findings. Immutable callers pass the prepared source's repository and the
-    validated input; placement reads its local commits while the envelope keeps the captured identity.
+    Inline findings retain their posted lines; file/body findings have line=None. Immutable
+    callers pass the prepared source's repository and the validated input; placement reads
+    its local commits while the envelope keeps the captured identity.
     """
-    if (kind == 'review') != (terminal_result is not None):
-        raise FindingsValidationError('review requires terminal_result; diagram forbids code coverage')
-    if kind == 'review' and snapshot_diff is None:
-        raise FindingsValidationError('review requires the captured snapshot diff')
-    if frozen_only and (terminal_result is None or snapshot_diff is None
-            or hashlib.sha256(snapshot_diff.encode()).hexdigest() != terminal_result['analyzed_revision']['diff_key']):
+    if frozen_only and (
+            hashlib.sha256(snapshot_diff.encode()).hexdigest() != terminal_result['analyzed_revision']['diff_key']):
         raise FindingsValidationError('frozen findings placement requires the bound snapshot diff')
     artifact: dict[str, Any] = {
         "schema_version": IMMUTABLE_FINDINGS_SCHEMA_VERSION if immutable_input is not None else FINDINGS_SCHEMA_VERSION,
-        "repo": pr.slug, "pr_number": pr.number, "head_sha": pr.head_sha, "run_info": run_info, "kind": kind,
-        "diagrams": diagrams, "findings": [], "review_warnings": list(review_warnings),
-        **({"terminal_result": copy.deepcopy(terminal_result)} if terminal_result is not None else {}),
+        "repo": pr.slug, "pr_number": pr.number, "head_sha": pr.head_sha, "run_info": run_info,
+        "findings": [], "review_warnings": list(review_warnings),
+        "terminal_result": copy.deepcopy(terminal_result),
         **({"review_context": copy.deepcopy(review_context)} if review_context is not None else {}),
         **({"immutable_input": copy.deepcopy(immutable_input)} if immutable_input is not None else {}),
     }
@@ -206,7 +187,7 @@ def build_findings_artifact(
     if immutable_input is not None:
         _validate_artifact(artifact)
         head_sha = immutable_input['materialization']['head_sha']
-    placements = place_findings(git, head_sha, findings, diff=snapshot_diff or "", frozen_only=frozen_only)
+    placements = place_findings(git, head_sha, findings, diff=snapshot_diff, frozen_only=frozen_only)
     artifact['findings'] = [placement_entry(placement) for placement in _ordered(placements)]
     return artifact
 
@@ -269,8 +250,8 @@ def classify_committed_findings(git: GitRepo, sealed: SealedReview, *, snapshot_
 def write_findings_artifact(path: Path, artifact: dict[str, Any]) -> None:
     """Write UTF-8 JSON with parent creation, enforcing the cap on exact output bytes.
 
-    Over the cap, a review drops optional parts in a fixed order, each only while still over: its
-    review context (trimmed, then whole), diagrams, then warnings. Findings and coverage always stay.
+    Over the cap, the writer drops optional parts in a fixed order, each only while still over: its
+    review context (trimmed, then whole), then warnings. Findings and coverage always stay.
     """
     try:
         _validate_artifact(artifact)
@@ -278,10 +259,9 @@ def write_findings_artifact(path: Path, artifact: dict[str, Any]) -> None:
         if len(payload) > MAX_ARTIFACT_BYTES:
             core = {key: value for key, value in artifact.items() if key != 'review_context'}
             dropped = ['review context'] if 'review_context' in artifact else []
-            for key, empty in (('diagrams', None), ('review_warnings', [])) if artifact['kind'] == 'review' else ():
-                if core[key] and len(_artifact_payload(core)) > MAX_ARTIFACT_BYTES:
-                    core[key] = empty
-                    dropped.append(key.replace('_', ' '))
+            if core['review_warnings'] and len(_artifact_payload(core)) > MAX_ARTIFACT_BYTES:
+                core['review_warnings'] = []
+                dropped.append('review warnings')
             core_payload = _artifact_payload(core)
             _enforce_max_artifact_bytes(len(core_payload))
             if dropped != ['review context']:
@@ -388,7 +368,7 @@ def load_findings_artifact(
                 )
 
     if expected_run_id is not None:
-        declared = data.get("terminal_result", {}).get("run_id")
+        declared = data["terminal_result"].get("run_id")
         if declared != expected_run_id:
             raise FindingsValidationError(
                 f"artifact run_id {declared!r} does not match expected run_id {expected_run_id!r}"

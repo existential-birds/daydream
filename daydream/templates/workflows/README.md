@@ -3,14 +3,12 @@
 Three GitHub Actions workflows that turn daydream into a self-hosted PR review
 bot: a trusted maintainer requests a review with `@<bot> review`, and the
 findings are posted as inline comments by your own GitHub App identity — no
-maintainer server, no third-party service. The same trusted-comment path also
-serves `@<bot> add sequence diagram` and `@<bot> add flowchart`, which post a
-single grounded diagram comment instead of a review.
+maintainer server, no third-party service.
 
 | File | Workflow | Role |
 |---|---|---|
 | `daydream-review.yml` | Daydream Review | Phase A — runs the reviewer over the PR head (unprivileged), uploads a `daydream-findings` artifact |
-| `daydream-command.yml` | Daydream Command | Gatekeeper — listens for `@<bot> review`, `@<bot> add sequence diagram`, and `@<bot> add flowchart` PR comments and dispatches Daydream Review with the matched command |
+| `daydream-command.yml` | Daydream Command | Gatekeeper — listens for `@<bot> review` PR comments and dispatches Daydream Review |
 | `daydream-post.yml` | Daydream Post | Phase B — fires when Daydream Review completes, validates the artifact, posts findings as your App bot |
 
 All jobs use standard GitHub-hosted `ubuntu-24.04` runners, with no third-party
@@ -59,9 +57,7 @@ install, replace each placeholder with the commit on the `^{}` line of
 | Trigger | Path | Notes |
 |---|---|---|
 | `@<bot> review` PR comment | Command → Review → Post | Comment author must be OWNER / MEMBER / COLLABORATOR; bot comments are ignored; the PR head current at comment time is bound as the approved target |
-| `@<bot> add sequence diagram` PR comment (alias `@<bot> add sequence`) | Command → Review → Post | Same trust gate and head binding; runs a diagram-only pass that posts one standalone sequence-diagram comment bound to the approved head, and no findings |
-| `@<bot> add flowchart` PR comment | Command → Review → Post | Same trust gate and head binding; runs a diagram-only pass that posts one standalone flowchart comment bound to the approved head, and no findings |
-| New commit after approval | Review rejects head drift | Comment the same command again to approve the new head |
+| New commit after approval | Review rejects head drift | Comment `@<bot> review` again to approve the new head |
 | Fork PRs | Same trusted-comment path | The review remains approval-gated and checks out only the approved head |
 
 There is no automatic PR-open trigger. A credential-bearing review runs only
@@ -126,4 +122,4 @@ fingerprint markers in each comment body:
 Comment format is unchanged from `daydream --comment` — these workflows add
 triggers and posting identity, not a new output format.
 
-Review artifacts require current findings schema version 6 with typed terminal coverage. Producer and poster install the same release commit; older schemas are rejected. For states, invocation freshness and output absence, see the [terminal findings contract](../../../docs/runtime.md#terminal-review-findings-contract).
+Review artifacts require current findings schema version 8 with typed terminal coverage. Producer and poster install the same release commit; older schemas are rejected. For states, invocation freshness and output absence, see the [terminal findings contract](../../../docs/runtime.md#terminal-review-findings-contract).

@@ -123,10 +123,6 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
         (["--comment", "--yes", "/tmp/repo"], "it does not apply to --comment"),
         (["--fix", "--non-interactive", "/tmp/repo"], "cannot confirm the fix gate; add --yes"),
         (["--fix", "--yes", "--findings-out", "f.json", "/tmp/repo"], "--findings-out exports"),
-        (["--diagram", "both", "--diagram-only", "sequence", "/tmp/repo"], "--diagram-only"),
-        (["--diagram-only", "sequence", "--yes", "/tmp/repo"], "it does not apply to --diagram-only"),
-        (["--summary", "--diagram-only", "sequence", "/tmp/repo"], "--summary cannot be combined with --diagram-only"),
-        (["--risk", "--diagram-only", "sequence", "/tmp/repo"], "--risk cannot be combined with --diagram-only"),
         # Per-phase flags of earlier releases are ordinary unknown options, and no current option extends one.
         *(([f"{flag}=x", str(tmp_path)], f"unrecognized arguments: {flag}=x") for flag in (
             "--review-backend", "--fix-backend", "--test-backend", "--exploration-model", "--review-model",

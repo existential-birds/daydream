@@ -70,7 +70,6 @@ def refresh_review_report(ctx: DeepRun, *, no_diff: bool = False) -> ReviewConte
     from daydream.artifacts.session import review_output_path_for
     from daydream.deep.render import (
         insert_change_summary_section,
-        insert_diagrams_section,
         insert_review_context,
         render_report,
     )
@@ -95,10 +94,6 @@ def refresh_review_report(ctx: DeepRun, *, no_diff: bool = False) -> ReviewConte
         _, anchor, body = existing.partition('# Review\n')
         if anchor:
             existing = anchor + body
-    # Diagrams are generated before the report exists, so the report takes them here.
-    blocks = (ctx.review.diagrams or {}).get('blocks')
-    if blocks:
-        existing = insert_diagrams_section(existing, blocks)
     if (change_summary := terminal.change_summary) is not None:
         existing = insert_change_summary_section(existing, render_change_summary_section(change_summary))
     warning = render_review_warnings(review_warnings(result))
@@ -300,7 +295,7 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
     write_findings = partial(
         write_findings_for, review_git(ctx.session.work), out, findings_from_items(items),
         run_info=render_run_info(live_usage()),
-        review_warnings=review_warnings(result), diagrams=(ctx.review.diagrams or {}).get("payload"),
+        review_warnings=review_warnings(result),
         captured_pr=pr, terminal_result=result, snapshot_diff=ctx.input.snapshot_diff,
         review_context=None if context is None else context.model_dump(mode="json"),
     )

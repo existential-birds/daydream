@@ -1,9 +1,9 @@
-"""Typed review, fix-loop and diagram orchestrators over one captured diff.
+"""Typed review and fix-loop orchestrator over one captured diff.
 
-``run_review`` covers report, PR comment, findings export and fixing; ``run_diagram``
-draws grounded diagrams only. Both freeze the diff once, open the run recorder and
-then call their steps in order. A step returns ``Stop`` to end the run, and the fix
-round loop also ends on ``BreakLoop``. Step exceptions propagate unchanged.
+``run_review`` covers report, PR comment, findings export and fixing. It freezes the
+diff once, opens the run recorder and then calls its steps in order. A step returns
+``Stop`` to end the run, and the fix round loop also ends on ``BreakLoop``. Step
+exceptions propagate unchanged.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from daydream import clock
 from daydream.agent import console
 from daydream.artifacts.session import artifact_dir_for
 from daydream.deep.artifacts import DeepArtifact, deep_dir, diff_key
-from daydream.deep.diagram_steps import _resolved_diagram_mode, _step_diagram, _step_post_diagram
 from daydream.deep.fix_steps import (
     FIX_ROUNDS,
     _perform_cleanup,
@@ -37,7 +36,7 @@ from daydream.deep.review_terminal import (
     plan_committed_review,
     refresh_review_report,
 )
-from daydream.diff_parser import changed_files, write_hunk_index
+from daydream.diff_parser import changed_files
 from daydream.evidence.models import DaydreamRunFlow
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, GitTimeoutError
@@ -46,7 +45,7 @@ from daydream.import_graph import build_import_graph_with_status
 from daydream.observability.spans import step_scope
 from daydream.phases.inputs import _git_branch
 from daydream.prompt_budget import SanctionedInputUnavailable
-from daydream.review_budget import StopRecord, review_deadline_at
+from daydream.review_budget import StopRecord
 from daydream.review_publish import placement
 from daydream.review_result import AnalyzedSubject, analyzed_subject, capture_revision
 from daydream.run_artifacts import _open_recorder
@@ -77,7 +76,6 @@ class _Captured:
     pr: PRInfo | None
     pr_base_sha: str | None
     tracked_edits: bool = False
-    dirty_snapshot: bool = False
 
     def subject(self) -> AnalyzedSubject:
         source = self.work.captured_source
@@ -96,8 +94,8 @@ def _git_failure(exc: GitError, title: str = "Git Error", prefix: str = "") -> i
     return 1
 
 
-def _findings_target(session: RunSession, head: str, base: str) -> tuple[PRInfo, None] | None:
-    """Resolve the PR that owns a diagram findings export, rejecting a head that moved."""
+def _findings_target(session: RunSession, head: str, base: str) -> PRInfo | None:
+    """Resolve the PR that owns a findings export, rejecting a head that moved."""
     work, client = session.work, GitHubClient(session.github.auth)
     pr_number = session.target.pr_number
     pr = (placement.find_pr_by_number(work.repo, pr_number, client=client) if pr_number is not None
@@ -109,10 +107,10 @@ def _findings_target(session: RunSession, head: str, base: str) -> tuple[PRInfo,
                     f"Target PR does not match the analyzed checkout ({detail}); "
                     "re-run against the new head, or check out and review the superseded commit deliberately.")
         return None
-    return replace(pr, base_sha=base), None
+    return replace(pr, base_sha=base)
 
 
-def _live_diff(session: RunSession, base: str, head: str, *, diagram: bool) -> tuple[WorkContext, str, bool]:
+def _live_diff(session: RunSession, base: str, head: str) -> tuple[WorkContext, str, bool]:
     """Diff the checkout; findings export reviews the committed head, other runs freeze tracked edits.
 
     Raises ``_FreezeError`` when tracked edits cannot be frozen, so ranges never measure moving lines.
@@ -120,10 +118,10 @@ def _live_diff(session: RunSession, base: str, head: str, *, diagram: bool) -> t
     work, git = session.work, GitRepo(session.work.repo)
     ignore = list(session.spec.review.ignore_paths)
     paths = [".", *(f":(exclude){p.rstrip('/')}" for p in ignore)]
-    if session.spec.findings_out is not None and not diagram:
+    if session.spec.findings_out is not None:
         return work, git.diff(f"{base}..{head}", paths=paths), False
     tracked = git.has_worktree_edits()
-    if tracked and not diagram:
+    if tracked:
         try:
             work = replace(work, reviewed_worktree=git.stash_create())
         except GitError as exc:
@@ -137,7 +135,7 @@ class _FreezeError(Exception):
     """Tracked working edits could not be frozen for review."""
 
 
-def _capture(session: RunSession, *, diagram: bool) -> _Captured | int:
+def _capture(session: RunSession) -> _Captured | int:
     """Freeze the endpoints and diff once, before any model work."""
     work = session.work
     source = work.captured_source
@@ -152,17 +150,16 @@ def _capture(session: RunSession, *, diagram: bool) -> _Captured | int:
         base = git.resolve_diff_merge_base(work.base_branch, head)
     except GitError as exc:
         return _git_failure(exc)
-    pr, dirty = work.review_pr, False
+    pr = work.review_pr
     if session.spec.findings_out is not None:
         try:
-            target = _findings_target(session, head, base)
+            pr = _findings_target(session, head, base)
         except GitError as exc:
             return _git_failure(exc, prefix="Unable to resolve pull request for findings export: ")
-        if target is None:
+        if pr is None:
             return 1
-        pr, dirty = target[0], GitRepo(work.repo).has_worktree_edits(untracked=True)
     try:
-        work, diff, tracked = _live_diff(session, base, head, diagram=diagram)
+        work, diff, tracked = _live_diff(session, base, head)
     except _FreezeError as exc:
         print_error(console, "Git Error", f"Reviewed working edits could not be frozen: {exc}")
         return 1
@@ -172,7 +169,7 @@ def _capture(session: RunSession, *, diagram: bool) -> _Captured | int:
         print_error(console, "Git Error", "Unable to determine base branch for diff")
         return 1
     return _Captured(work=work, diff=diff, head=head, base=base, pr=pr, pr_base_sha=None,
-                     tracked_edits=tracked, dirty_snapshot=dirty)
+                     tracked_edits=tracked)
 
 
 def _retain_task(session: RunSession, run_artifacts: _RunArtifacts, captured: _Captured) -> None:
@@ -188,7 +185,7 @@ def _retain_task(session: RunSession, run_artifacts: _RunArtifacts, captured: _C
 
 
 def _import_graph(changed: list[str], root: Path) -> ImportGraph:
-    """One changed-file import graph for review batching and diagram eligibility; never fails the run."""
+    """One changed-file import graph for review batching; never fails the run."""
     if not changed:
         return ImportGraph(complete=True)
     try:
@@ -199,20 +196,16 @@ def _import_graph(changed: list[str], root: Path) -> ImportGraph:
 
 
 def _review_input(session: RunSession, captured: _Captured, mode: DeepMode) -> ReviewInput:
-    """Write the diff, hunk index and fresh deep directory."""
+    """Write the diff and a fresh deep directory."""
     root, artifacts = captured.work.repo, session.artifacts
     daydream_dir = artifact_dir_for(root, session=artifacts, allow_standalone=artifacts is None)
     daydream_dir.mkdir(exist_ok=True)
     diff_path = daydream_dir / "diff.patch"
     diff_path.write_text(captured.diff)
-    # The hunk index is the run-time changed-range authority and never predates the patch.
-    write_hunk_index(daydream_dir, captured.diff)
     dd = deep_dir(root, session=artifacts, allow_standalone=artifacts is None)
-    # Diagram-only runs keep prior review artifacts and write no diff key they do not attest.
-    if mode != "diagram":
-        shutil.rmtree(dd, ignore_errors=True)
-        dd.mkdir(parents=True, exist_ok=True)
-        DeepArtifact.DIFF_KEY.at(dd).write_text(diff_key(captured.diff), encoding="utf-8")
+    shutil.rmtree(dd, ignore_errors=True)
+    dd.mkdir(parents=True, exist_ok=True)
+    DeepArtifact.DIFF_KEY.at(dd).write_text(diff_key(captured.diff), encoding="utf-8")
     source = captured.work.captured_source
     changed = list(source.files) if source is not None else changed_files(captured.diff)
     return ReviewInput(
@@ -280,8 +273,6 @@ async def run_fix_loop(run: DeepRun) -> int:
 
 async def _review_steps(run: DeepRun) -> int:
     signal = await _once(run, "review", _step_committed_review)
-    if signal is None and _resolved_diagram_mode(run) != "off":
-        signal = await _once(run, "diagram", _step_diagram)
     if signal is not None:
         return signal.exit_code
     if run.input.findings_out is not None:
@@ -365,10 +356,7 @@ def _review_mode(session: RunSession) -> DeepMode:
             return "review"
 
 
-async def _execute_review(run: DeepRun, captured: _Captured) -> int:
-    pipeline = run.session.pipeline()
-    run.deadline = review_deadline_at(pipeline.review_wall_budget_s, diff=captured.diff,
-                                      scaled=run.session.profile.source_kind == "default")
+async def _execute_review(run: DeepRun) -> int:
     try:
         exit_code = await _review_steps(run)
     except BaseException as exc:
@@ -385,7 +373,7 @@ async def run_review(session: RunSession, run_artifacts: _RunArtifacts) -> int:
     """Review the frozen diff, then post, export or fix as the run mode selects; return the exit code."""
     started = clock.monotonic()
     mode = _review_mode(session)
-    captured = _capture(session, diagram=False)
+    captured = _capture(session)
     if isinstance(captured, int):
         return captured
     _retain_task(session, run_artifacts, captured)
@@ -403,26 +391,5 @@ async def run_review(session: RunSession, run_artifacts: _RunArtifacts) -> int:
         _resolve_test_recipe(run)
         if no_diff:
             return finalize_review(run, "completed")
-        return await _execute_review(run, captured)
+        return await _execute_review(run)
 
-
-async def run_diagram(session: RunSession, run_artifacts: _RunArtifacts) -> int:
-    """Draw grounded diagrams for the frozen diff, then post or export them."""
-    captured = _capture(session, diagram=True)
-    if isinstance(captured, int):
-        return captured
-    _retain_task(session, run_artifacts, captured)
-    if not captured.diff.strip():
-        print_warning(console, "No diff found -- nothing to diagram")
-        return 0
-    review_input = _review_input(session, captured, "diagram")
-    async with _open_recorder(session, run_artifacts, DaydreamRunFlow.DIAGRAM):
-        _print_preamble(session, captured.work)
-        if captured.dirty_snapshot:
-            print_error(console, "Findings Artifact", "Commit-bound export requires a clean analyzed checkout")
-            return 1
-        run = DeepRun(session=session, input=review_input, deadline=review_deadline_at(
-            session.pipeline().review_wall_budget_s, diff=captured.diff,
-            scaled=session.profile.source_kind == "default"))
-        signal = await _steps(run, [("diagram", _step_diagram), ("post-diagram", _step_post_diagram)])
-        return 0 if signal is None else signal.exit_code

@@ -15,10 +15,8 @@ from typing import Mapping, assert_never
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.backends import Backend, InputTransport
 
-# Upper bound for inlined diff text. Above this bound, prompts retain an
-# on-disk diff pointer rather than embedding the diff.
-INLINE_DIFF_BUDGET_BYTES = 12_288
-SANCTIONED_INLINE_INPUT_AGGREGATE_MAX_BYTES = INLINE_DIFF_BUDGET_BYTES
+# Upper bound for the aggregate bytes of sanctioned inputs inlined into one prompt.
+SANCTIONED_INLINE_INPUT_AGGREGATE_MAX_BYTES = 12_288
 STAGED_REVIEW_INLINE_MAX_BYTES = 64 * 1024
 SANCTIONED_EXACT_INPUT_MAX_FILES = 512
 SANCTIONED_EXACT_INPUT_FILE_MAX_BYTES = 1_048_576
@@ -270,11 +268,6 @@ def prepare_sanctioned_inputs(
         prepared.append(_capture_prompt_input(label, path, transport, aggregate))
         aggregate += prepared[-1].size
     return PreparedSanctionedInputs(transport, tuple(prepared), backend, canonical_cwd, read_only)
-
-
-def fits_inline_diff_budget(text: str) -> bool:
-    """Whether ``text`` fits the UTF-8 byte budget for an inlined diff."""
-    return len(text.encode("utf-8")) <= INLINE_DIFF_BUDGET_BYTES
 
 
 def _sanctioned_inline_open_tag(label: str) -> str:

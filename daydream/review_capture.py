@@ -1,8 +1,8 @@
 """Freeze the bytes a review reads before any model work.
 
 A local review captures the working tree; a PR comment or findings export captures
-the committed PR head against its pinned merge base. Fixing and diagram runs read
-the live checkout. The capture is held through artifact finalization.
+the committed PR head against its pinned merge base. Fixing runs read the live
+checkout. The capture is held through artifact finalization.
 """
 
 from __future__ import annotations

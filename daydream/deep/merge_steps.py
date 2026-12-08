@@ -69,10 +69,10 @@ async def _step_post_review(ctx: DeepRun) -> Stop | None:
     run_id = render_review_run_id(result)
     review = SealedReview(
         findings=tuple(findings_from_items(terminal.items)),
-        run_info=render_run_info(live_usage()) + ("\n\n" + run_id if run_id else ""),
+        run_info=render_run_info(live_usage()) + "\n\n" + run_id,
         renderers=run.hooks.comment_renderer or DEFAULT_RENDERERS, complete=result["analysis_state"] == "complete",
         findings_readable=result["projection_valid"], approve_on_clean=ctx.session.spec.review.approve_on_clean,
-        diagram_blocks=(ctx.review.diagrams or {}).get("blocks"), review_warnings=warnings,
+        review_warnings=warnings,
         review_summary=render_github_review_context(result, review_warnings=warnings))
     outcome = publish_sealed_review(review, _live_target(ctx, comment=comment), auth=ctx.session.github.auth,
                                     console=console)

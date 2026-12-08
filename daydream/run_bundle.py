@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from daydream.artifacts.models import ArtifactVisibilityError, OutputLabel
 from daydream.config import REVIEW_OUTPUT_FILE
-from daydream.evidence.models import DOCUMENT_SUFFIX, DaydreamRunFlow, run_document_path, sibling_document_path
+from daydream.evidence.models import DOCUMENT_SUFFIX, run_document_path, sibling_document_path
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -15,12 +15,12 @@ if TYPE_CHECKING:
     from daydream.artifacts.models import ArtifactTreeSnapshot
     from daydream.evidence.documents import RunWriteSnapshot
 
-# DeepArtifact.DIAGRAM and DIAGRAM_MARKDOWN; deep imports this module's caller, so name them here.
-_DIAGRAM_FILES = ("diagram.json", "diagram.md")
-
 
 def write_run_bundle(
-    run_dir: Path, *, artifacts: ArtifactTreeSnapshot, trajectories: RunWriteSnapshot, run_flow: DaydreamRunFlow,
+    run_dir: Path,
+    *,
+    artifacts: ArtifactTreeSnapshot,
+    trajectories: RunWriteSnapshot,
 ) -> None:
     """Copy checked evidence documents and frozen run outputs into ``run_dir``.
 
@@ -37,8 +37,7 @@ def write_run_bundle(
         if len(findings) != 1 or not findings[0].write_path.is_relative_to(artifacts.root):
             raise ArtifactVisibilityError("frozen artifact destination is malformed")
         findings_src = findings[0].write_path
-    _copy_run_artifacts(artifacts.root, run_dir, diagram_only=run_flow is DaydreamRunFlow.DIAGRAM,
-                        findings_src=findings_src)
+    _copy_run_artifacts(artifacts.root, run_dir, findings_src=findings_src)
 
 
 def project_documents(write_snapshot: RunWriteSnapshot, run_dir: Path, *, session_id: str) -> None:
@@ -64,23 +63,17 @@ def project_documents(write_snapshot: RunWriteSnapshot, run_dir: Path, *, sessio
         destination.write_bytes(raw)
 
 
-def _copy_run_artifacts(target_dir: Path, run_dir: Path, *, diagram_only: bool, findings_src: Path | None) -> None:
-    """Copy one run's non-trajectory outputs; missing files are skipped.
-
-    Diagram-only runs retain prior deep-review state in the tree, so they bundle
-    only the diagram files from it, and neither the review output nor the
-    recommended patch.
-    """
+def _copy_run_artifacts(target_dir: Path, run_dir: Path, *, findings_src: Path | None) -> None:
+    """Copy one run's non-trajectory outputs; missing files are skipped."""
     daydream_dir = target_dir / ".daydream"
     deep_dir = daydream_dir / "deep"
     copies = [(daydream_dir / "diff.patch", run_dir / "diff.patch")]
-    if diagram_only:
-        copies += [(deep_dir / name, run_dir / "deep" / name) for name in _DIAGRAM_FILES]
-    else:
-        if deep_dir.is_dir():
-            shutil.copytree(deep_dir, run_dir / "deep", dirs_exist_ok=True)
-        copies += [(target_dir / REVIEW_OUTPUT_FILE, run_dir / "review-output.md"),
-                   (daydream_dir / "recommended.patch", run_dir / "recommended.patch")]
+    if deep_dir.is_dir():
+        shutil.copytree(deep_dir, run_dir / "deep", dirs_exist_ok=True)
+    copies += [
+        (target_dir / REVIEW_OUTPUT_FILE, run_dir / "review-output.md"),
+        (daydream_dir / "recommended.patch", run_dir / "recommended.patch"),
+    ]
     # Corpus harvest needs these fingerprints to join per-finding supervision.
     if findings_src is not None:
         copies.append((findings_src, run_dir / "findings.json"))

@@ -8,7 +8,6 @@ from typing import Any
 from daydream.commands import common
 from daydream.run_spec import (
     BranchTarget,
-    DiagramOnlyMode,
     FindingsExportMode,
     FixLoopMode,
     GitTarget,
@@ -82,20 +81,6 @@ def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="Review and write a report to terminal/markdown, then exit (the default).",
     )
-    # Require the diagram kind so an optional value cannot consume the positional target path.
-    output_group.add_argument(
-        "--diagram-only",
-        choices=["auto", "sequence", "flowchart", "both"],
-        help="Run only the grounded-diagram flow and post a standalone PR comment, "
-             "then exit (auto = whatever is eligible).",
-    )
-    parser.add_argument(
-        "--diagram",
-        choices=["auto", "sequence", "flowchart", "both", "off"],
-        help="Control grounded diagrams in the review paths (default: off). "
-             "Use auto to render every eligible kind, or --diagram-only for the diagram-only mode."
-        if full_help else argparse.SUPPRESS,
-    )
 
     # Selection
     parser.add_argument(
@@ -107,7 +92,7 @@ def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
         "--base",
         metavar="BASE",
         help="Base ref to compare against (default: the target PR's base with --comment, or "
-             "with --findings-out unless --diagram-only; else the base of --branch's open PR, "
+             "with --findings-out; else the base of --branch's open PR, "
              "if any; otherwise origin/HEAD, else main, else master).",
     )
 
@@ -246,10 +231,7 @@ def _review_mode(args: argparse.Namespace) -> RunMode:
         return FixLoopMode(test_command=args.test_command, copy=tuple(args.extra_copy))
     if args.comment:
         return PRCommentMode()
-    findings_out = Path(args.findings_out) if args.findings_out is not None else None
-    if args.diagram_only is not None:
-        return DiagramOnlyMode(kind=args.diagram_only, findings_out=findings_out)
-    return LocalReviewMode() if findings_out is None else FindingsExportMode(findings_out)
+    return LocalReviewMode() if args.findings_out is None else FindingsExportMode(Path(args.findings_out))
 
 
 def _git_target(args: argparse.Namespace) -> GitTarget:
@@ -263,17 +245,12 @@ def _git_target(args: argparse.Namespace) -> GitTarget:
 def _review_only_flag(args: argparse.Namespace) -> str | None:
     """The review-only flag a stray ``--yes`` would be paired with, if any."""
     flags = (("--comment", args.comment), ("--review", args.review),
-             ("--diagram-only", args.diagram_only is not None), ("--findings-out", args.findings_out is not None))
+             ("--findings-out", args.findings_out is not None))
     return next((flag for flag, selected in flags if selected), None)
 
 
 def _refuse_conflicts(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Reject the flag combinations argparse groups cannot express; each message names accepted flags."""
-    if args.diagram_only is not None:
-        for flag, value in (("--diagram", args.diagram is not None), ("--summary", args.change_summary),
-                            ("--risk", args.risk)):
-            if value:
-                parser.error(f"{flag} cannot be combined with --diagram-only")
     # ``--yes`` answers the gates of a fixing run; it never selects fixing.
     if args.assume == "yes" and not args.fix:
         review_only = _review_only_flag(args)
@@ -283,7 +260,7 @@ def _refuse_conflicts(parser: argparse.ArgumentParser, args: argparse.Namespace)
     if args.fix and args.non_interactive and args.assume != "yes":
         parser.error("--fix --non-interactive cannot confirm the fix gate; add --yes")
     if args.findings_out is not None and (args.fix or args.comment):
-        parser.error("--findings-out exports review or --diagram-only findings; it cannot follow --comment or --fix")
+        parser.error("--findings-out exports review findings; it cannot follow --comment or --fix")
 
 
 def _parse_args(argv: list[str] | None = None) -> RunSpec:
@@ -296,7 +273,7 @@ def _parse_args(argv: list[str] | None = None) -> RunSpec:
     args = parser.parse_args(raw_argv)
     _refuse_conflicts(parser, args)
     review = ReviewOptions(
-        ignore_paths=tuple(args.ignore_paths), approved_head_sha=args.approved_head_sha, diagram=args.diagram,
+        ignore_paths=tuple(args.ignore_paths), approved_head_sha=args.approved_head_sha,
         change_summary=args.change_summary, risk=args.risk, approve_on_clean=args.approve_on_clean,
         file_scope_issues=True if args.file_scope_issues else None,
     )

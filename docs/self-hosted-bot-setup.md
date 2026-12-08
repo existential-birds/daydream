@@ -27,8 +27,7 @@ and follow their pinning and approval contract. The manual
 [single-workflow variant](../daydream/templates/workflows/single/README.md)
 does not need Actions write; setup always emits the three-file variant.
 
-A trusted OWNER/MEMBER/COLLABORATOR comments `@<bot> review`,
-`@<bot> add sequence diagram`, or `@<bot> add flowchart`. Approval binds the exact
+A trusted OWNER/MEMBER/COLLABORATOR comments `@<bot> review`. Approval binds the exact
 head SHA; a moved head needs a new approval. Parse only fixed case-sensitive tokens;
 comment text must never enter a shell or model prompt. Out-of-scope issue filing
 requires explicit repository opt-in (`[fix] scope_issue_filing`); preserve its default-off

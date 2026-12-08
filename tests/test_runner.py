@@ -50,6 +50,7 @@ from daydream.workspace import WorkContext
 from tests.conftest import capture_agent_console
 from tests.harness.backend import ScriptedBackend, Turn
 from tests.harness.git_helpers import commit as _commit, git as _git, init_repo as _init_repo
+from tests.harness.review_result import terminal_result
 from tests.harness.specs import make_session
 from tests.harness.stub_backend import StubBackend
 from tests.harness.trajectory import make_recorder, read_trajectory
@@ -131,7 +132,7 @@ def test_run_write_capture_retains_valid_final_without_io_and_records_invalid(
         capture.retain(capture_recorder, prepared)
     assert (capture.partial, capture.final, capture.validation_error) == (None, None, None)
 
-def test_diagram_artifact_uses_the_captured_pr_without_github(
+def test_findings_artifact_uses_the_captured_pr_without_github(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A captured identity replaces target resolution and the writer reaches no GitHub endpoint.
@@ -149,16 +150,12 @@ def test_diagram_artifact_uses_the_captured_pr_without_github(
     destination = tmp_path / "private" / "runtime" / "secret" / "findings.json"
 
     assert write_findings_for(
-        GitRepo(repo), destination, [], kind="diagram", run_info="Fixture run info",
-        captured_pr=replace(_ARTIFACT_PR, head_sha=head, base_sha=head),
+        GitRepo(repo), destination, [], run_info="Fixture run info", terminal_result=terminal_result(head_sha=head),
+        snapshot_diff="", captured_pr=replace(_ARTIFACT_PR, head_sha=head, base_sha=head),
     ) == 0
     assert json.loads(destination.read_text())["head_sha"] == head
     output = capsys.readouterr().out
     assert "Findings artifact prepared." in output and str(destination) not in output
-
-    # The captured identity is required: the writer has no live-lookup fallback left.
-    with pytest.raises(TypeError):
-        write_findings_for(GitRepo(repo), destination, [], kind="diagram", run_info="Fixture run info")  # type: ignore[call-arg]
 
 def _feature_repo(tmp_path: Path) -> Path:
     """Real git repo with one committed change on ``feature`` over ``main``."""
@@ -265,7 +262,7 @@ async def test_run_rejects_head_mismatch_on_real_worktree(
     async def _forbidden(*_args: Any, **_kwargs: Any) -> int:
         pytest.fail("a head mismatch must stop before flow dispatch")
 
-    for name in ("run_review", "run_diagram", "run_improve"):
+    for name in ("run_review", "run_improve"):
         monkeypatch.setattr(f"daydream.runner.{name}", _forbidden)
     spec = make_spec(deep_target, FixLoopMode(), review=ReviewOptions(approved_head_sha="DEADBEEF"))
     assert await runner.run(spec) == 1

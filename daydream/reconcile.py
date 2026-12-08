@@ -15,10 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from daydream.bot_identity import bot_login_matches
 from daydream.git.models import GitError, GitHubHTTPError, RateLimitError
-from daydream.review_publish.models import (
-    parse_diagram_markers,
-    parse_finding_markers,
-)
+from daydream.review_publish.models import parse_finding_markers
 from daydream.ui import print_warning
 
 if TYPE_CHECKING:
@@ -27,16 +24,6 @@ if TYPE_CHECKING:
     from rich.console import Console
 
     from daydream.git.github import GitHubClient
-
-
-@dataclass(frozen=True)
-class PriorDiagramComment:
-    """Bot-authored diagram comment with ordered unique marker kinds. REST omits minimized
-    state; repeated minimizeComment calls are server-idempotent.
-    """
-
-    node_id: str
-    kinds: tuple[str, ...]
 
 
 @dataclass
@@ -156,26 +143,6 @@ def minimize_comment(client: GitHubClient, node_id: str) -> bool:
         return bool(response["data"]["minimizeComment"]["minimizedComment"]["isMinimized"])
     except (GitError, KeyError, TypeError):
         return False
-
-
-def fetch_prior_diagram_comments(
-    client: GitHubClient, repo_slug: str, pr_number: int, *, bot_login: str | None,
-) -> list[PriorDiagramComment]:
-    """Read paginated issue comments and retain marked comments with proven bot authorship.
-    Unresolved bot identity returns nothing without querying. Preserve API order and
-    unique marker-kind order; API failures propagate.
-    """
-    if bot_login is None:
-        return []
-    prior: list[PriorDiagramComment] = []
-    for comment in client.paginate(f"/repos/{repo_slug}/issues/{pr_number}/comments"):
-        if not isinstance(comment, dict) or not bot_login_matches((comment.get("user") or {}).get("login"), bot_login):
-            continue
-        kinds = tuple(dict.fromkeys(kind for kind, _sha in parse_diagram_markers(comment.get("body") or "")))
-        node_id = comment.get("node_id")
-        if kinds and isinstance(node_id, str) and node_id:
-            prior.append(PriorDiagramComment(node_id=node_id, kinds=kinds))
-    return prior
 
 
 def resolve_threads(client: GitHubClient, stale: dict[str, str], *, console: Console) -> tuple[int, int]:

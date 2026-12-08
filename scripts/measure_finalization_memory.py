@@ -159,7 +159,7 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
         artifacts = ArtifactTreeSnapshot(SESSION, frozen, ())
         bundle = tmp / "bundle"
         with Stage(result, "bundle"):
-            write_run_bundle(bundle, artifacts=artifacts, trajectories=final, run_flow=DaydreamRunFlow.DEEP)
+            write_run_bundle(bundle, artifacts=artifacts, trajectories=final)
         assert (bundle / RUN_DOCUMENT_NAME).is_file()
         # identity=None skips review sidecars; a captured source supplies the final head without Git.
         work = SimpleNamespace(source=tmp / "source", repo=tmp / "source", head_sha="0" * 40, head_branch="main",

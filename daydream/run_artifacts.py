@@ -43,7 +43,6 @@ class _RunWriteCapture:
     """Synchronous, non-raising retention boundary for P07 write snapshots."""
 
     session_id: str
-    run_flow: DaydreamRunFlow | None = None
     partial: RunWriteSnapshot | None = None
     final: RunWriteSnapshot | None = None
     validation_error: _RunSnapshotCaptureError | None = None
@@ -54,10 +53,7 @@ class _RunWriteCapture:
         try:
             if recorder.session_id != self.session_id:
                 raise _RunSnapshotCaptureError("recorder session identity mismatch")
-            if self.run_flow is not None and recorder.run_flow is not self.run_flow:
-                raise _RunSnapshotCaptureError("recorder run flow identity mismatch")
             snapshot.validate(self.session_id)
-            self.run_flow = recorder.run_flow
             if snapshot.status == "complete":
                 self.final = snapshot
                 self.validation_error = None
@@ -155,7 +151,6 @@ _FLOW_PHASES: dict[DaydreamRunFlow, tuple[str, RunPhaseCapabilities]] = {
     DaydreamRunFlow.TTT: ("review", replace(_NO_EDITS, merge=True)),
     DaydreamRunFlow.PR: ("review", replace(_NO_EDITS, fix=True)),
     DaydreamRunFlow.IMPROVE: ("recon", _NO_EDITS),
-    DaydreamRunFlow.DIAGRAM: ("diagram", _NO_EDITS),
     DaydreamRunFlow.COMMITTED_REVIEW: ("review", _NO_EDITS),
     DaydreamRunFlow.CUSTOM: ("review", _NO_EDITS),
 }
@@ -220,7 +215,7 @@ def capture_manifest_run_identity(
     phases = _FLOW_PHASES[flow_kind][1]
     review_backend: str | None = None
     review_model: str | None = None
-    if flow_kind not in (DaydreamRunFlow.DIAGRAM, DaydreamRunFlow.IMPROVE):
+    if flow_kind is not DaydreamRunFlow.IMPROVE:
         review_backend, review_model = models.backend("review"), models.model("review")
         if review_model is None and review_backend == "pi":
             from daydream.backends.pi import configured_pi_model
@@ -276,9 +271,6 @@ def _finalize_run_artifacts(
             raise
         capture(successful=successful)
         return outcomes
-    run_flow = run_artifacts.capture.run_flow
-    if run_flow is None:
-        raise ArtifactVisibilityError("run flow provenance was not retained")
     if run_artifacts.capture.manifest_identity is None:
         raise ArtifactVisibilityError("manifest run identity was not captured")
     snapshot = run_artifacts.session.freeze(selected)
@@ -290,7 +282,7 @@ def _finalize_run_artifacts(
                       interrupted=interrupted, progress=progress, dropped_children=dropped_children)
     try:
         if isinstance(run_artifacts.session.bundle, DumpBundle):
-            _bundle_dump(run_artifacts, snapshot, selected, run_flow, progress)
+            _bundle_dump(run_artifacts, snapshot, selected, progress)
         progress("Publishing run outputs")
         outcomes.publication = "failed"
         run_artifacts.session.finalize(snapshot, action="publish")
@@ -304,7 +296,7 @@ def _finalize_run_artifacts(
 
 def _bundle_dump(
     run_artifacts: _RunArtifacts, snapshot: ArtifactTreeSnapshot,
-    selected: RunWriteSnapshot, run_flow: DaydreamRunFlow, progress: Callable[[str], None],
+    selected: RunWriteSnapshot, progress: Callable[[str], None],
 ) -> None:
     """Assemble the dump into its private stage, which publication merges into the destination.
 
@@ -314,7 +306,7 @@ def _bundle_dump(
     run_artifacts.outcomes.bundle = "failed"
     progress("Assembling run bundle")
     try:
-        write_run_bundle(stage, artifacts=snapshot, trajectories=selected, run_flow=run_flow)
+        write_run_bundle(stage, artifacts=snapshot, trajectories=selected)
     except ArtifactVisibilityError:
         raise
     except Exception as exc:

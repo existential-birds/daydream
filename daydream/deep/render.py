@@ -1,4 +1,4 @@
-"""Pure Markdown rendering of canonical merged findings and grounded diagram sections."""
+"""Pure Markdown rendering of canonical merged findings and report sections."""
 
 from __future__ import annotations
 
@@ -8,9 +8,8 @@ if TYPE_CHECKING:
     from daydream.committed_review_model import ConfidenceResult, RiskResult
     from daydream.review_output import ReviewContext
 
-# Merge, summary and diagram steps share these headings for idempotent replacement.
+# Section headings, replaced idempotently.
 _CHANGE_SUMMARY_HEADING = "## Change summary"
-_DIAGRAMS_HEADING = "## Diagrams"
 _REVIEW_HEADING = "# Review"
 
 
@@ -21,7 +20,7 @@ def _finding_line(item: dict[str, Any]) -> str:
 
 
 def _is_heading(line: str) -> bool:
-    """Recognize section terminators: rendered diagram blocks cannot emit top-level #/## headings."""
+    """Recognize section terminators: top-level #/## headings."""
     return line.startswith("# ") or line.startswith("## ")
 
 
@@ -62,17 +61,6 @@ def _replace_section_after_review(report_text: str, heading: str, section_lines:
     return f"{text}\n" if report_text.endswith("\n") else text
 
 
-def insert_diagrams_section(report_text: str, blocks: str) -> str:
-    """Replace diagrams after # Review, or prepend when that heading is absent.
-
-    Pure and byte-idempotent. Empty/whitespace blocks remove the section; retain
-    other sections and the report's trailing-newline convention.
-    """
-    body = blocks.strip("\n")
-    section = [_DIAGRAMS_HEADING, *body.split("\n")] if body.strip() else []
-    return _replace_section_after_review(report_text, _DIAGRAMS_HEADING, section)
-
-
 def insert_change_summary_section(report_text: str, section_text: str) -> str:
     """Replace the change summary section after # Review; empty text removes any prior section."""
     body = section_text.strip("\n")
@@ -84,7 +72,7 @@ def insert_review_context(
     report_text: str, context: ReviewContext, terminal_result: dict[str, Any] | None = None, *,
     findings_count: int = 0, confidence: ConfidenceResult | None = None, risk: RiskResult | None = None,
 ) -> str:
-    """Replace the host summary while retaining warnings, diagrams and finding sections."""
+    """Replace the host summary while retaining warnings and finding sections."""
     from daydream.deep.report_context import render_review_context
 
     section = render_review_context(

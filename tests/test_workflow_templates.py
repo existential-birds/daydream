@@ -124,21 +124,13 @@ def test_split_bundle_binds_approval_review_artifacts_and_posting() -> None:
     assert "gh api" in dispatch["run"] and ".head.sha" in dispatch["run"]
     assert '-f approved_head_sha="$HEAD_SHA"' in dispatch["run"]
     assert '-f approved_at="$COMMENT_CREATED_AT"' in dispatch["run"]
-    assert '-f command="$COMMAND"' in dispatch["run"]
     assert {"PR_NUMBER", "COMMENT_CREATED_AT"} <= dispatch["env"].keys()
-    assert dispatch["env"]["COMMAND"] == "${{ steps.match.outputs.command }}"
     ack = next(step for step in dispatch_steps if step.get("name") == "Acknowledge with eyes reaction")
     assert dispatch_steps.index(dispatch) < dispatch_steps.index(ack)
     assert not any(fn in ack.get("if", "") for fn in ("always()", "failure()", "cancelled()"))
     assert "continue-on-error" not in dispatch
     inputs = workflow_triggers(review)["workflow_dispatch"]["inputs"]
     assert {"approved_head_sha", "approved_at"} <= inputs.keys()
-    assert {key: inputs["command"][key] for key in ("type", "options", "default", "required")} == {
-        "type": "choice",
-        "options": ["review", "sequence", "flowchart"],
-        "default": "review",
-        "required": False,
-    }
 
     steps = job_steps(review, "analyze")
     by_name = {step.get("name"): step for step in steps}
@@ -153,8 +145,6 @@ def test_split_bundle_binds_approval_review_artifacts_and_posting() -> None:
     run_step = next(step for step in steps if "daydream --review" in step.get("run", ""))
     run = run_step["run"]
     assert run_step["env"]["APPROVED_HEAD_SHA"] == "${{ inputs.approved_head_sha }}"
-    assert run_step["env"]["COMMAND"] == "${{ inputs.command }}"
-    assert 'case "$COMMAND" in' in run and 'daydream --diagram-only "$COMMAND"' in run
     assert all(
         flag in run
         for flag in (
@@ -165,7 +155,6 @@ def test_split_bundle_binds_approval_review_artifacts_and_posting() -> None:
             '--base "origin/$BASE_REF"',
         )
     )
-    assert "exit 1" in run and "esac" in run
     assert not any("auth.json" in step.get("run", "") for step in steps)
 
     # Success and failure artifacts join their actual downstream consumers, even after a late failure.
@@ -225,7 +214,6 @@ def test_single_bundle_joins_gate_analyze_and_privileged_publication() -> None:
     assert f"vars.{config.BOT_HANDLE_VAR}" in text
     gate, analyze = wf["jobs"]["gate"], wf["jobs"]["analyze"]
     assert {"approved_head_sha", "approved_at"} <= gate["outputs"].keys()
-    assert gate["outputs"]["command"] == "${{ steps.match.outputs.command }}"
     decide = next(step for step in gate["steps"] if step.get("name") == "Decide and resolve PR")
     assert "approved_head_sha" in decide.get("outputs", {}) or "head.sha" in decide.get("run", "")
     assert "approved_at" in decide.get("outputs", {}) or "approved_at=" in decide.get("run", "")
@@ -233,7 +221,6 @@ def test_single_bundle_joins_gate_analyze_and_privileged_publication() -> None:
     assert gate["steps"].index(decide) < gate["steps"].index(ack)
     assert analyze["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert "DAYDREAM_APP" not in yaml.safe_dump(analyze)
-    assert analyze["env"]["COMMAND"] == "${{ needs.gate.outputs.command }}"
     assert analyze["env"]["APPROVED_AT"] == "${{ needs.gate.outputs.approved_at }}"
     steps = job_steps(wf, "analyze")
     verify = next(step for step in steps if "approved_head_sha" in step.get("run", "") and "exit 1" in step["run"])
@@ -243,8 +230,6 @@ def test_single_bundle_joins_gate_analyze_and_privileged_publication() -> None:
     assert steps.index(verify) < steps.index(checkout) and checkout["with"]["persist-credentials"] is False
     review = next(step for step in steps if "daydream --non-interactive" in step.get("run", ""))
     assert "APPROVED_HEAD_SHA" in review["env"]
-    assert 'case "$COMMAND" in' in review["run"] and 'daydream --diagram-only "$COMMAND"' in review["run"]
-    assert "daydream --review" not in review["run"] and "exit 1" in review["run"] and "esac" in review["run"]
     upload = next(step for step in steps if step.get("name") == "Upload findings artifact")
     assert steps.index(review) < steps.index(upload) and upload.get("if") == "always()"
     assert upload["uses"].startswith("actions/upload-artifact@")
@@ -263,40 +248,23 @@ _MATCH_STEP_SOURCES = [
     (TEMPLATES_DIR / "single" / "daydream.yml", "gate"),
 ]
 
-# Empty expected command means no run. Plurals, spacing, handle boundaries and casing matter.
-_MATCH_CASES: list[tuple[str, str, str]] = [
-    ("@bot review", "bot", "review"),
-    ("@bot add sequence diagram", "bot", "sequence"),
-    ("@bot add sequence", "bot", "sequence"),
-    ("@bot add flowchart", "bot", "flowchart"),
-    ("@bot add  flowchart", "bot", "flowchart"),
-    ("@bot add sequence\tdiagram", "bot", "sequence"),
-    ("@bot add sequence diagram please", "bot", "sequence"),
-    ("@bot review please", "bot", "review"),
-    ("please @bot review", "bot", "review"),
-    ("some context\n@bot add flowchart\n" + "🌐" * 30_000, "bot", "flowchart"),
-    ("@bot add flowchart\r\n", "bot", "flowchart"),
-    # grep is line-oriented, so a mention split across lines falls back to the
-    # `add sequence` alias rather than matching nothing.
-    ("@bot add sequence\ndiagram", "bot", "sequence"),
-    # Branch precedence is review > sequence > flowchart.
-    ("@bot review\n@bot add flowchart", "bot", "review"),
+# Plurals, handle boundaries and casing matter.
+_MATCH_CASES: list[tuple[str, str, bool]] = [
+    ("@bot review", "bot", True),
+    ("@bot review please", "bot", True),
+    ("please @bot review", "bot", True),
+    ("some context\n@bot review\n" + "🌐" * 30_000, "bot", True),
+    ("@bot review\r\n", "bot", True),
     # Regex metacharacters in handles must match literally.
-    ("@my.bot+1 review", "my.bot+1", "review"),
-    ("@zzz add flowchart", ".*", ""),
-    ("@bot reviews", "bot", ""),
-    ("@bot add flowcharts", "bot", ""),
-    ("@bot add sequence diagrams", "bot", ""),
-    ("@bot add sequence diagrams please", "bot", ""),
-    ("@bot addflowchart", "bot", ""),
-    ("x@bot add flowchart", "bot", ""),
-    ("@bot ADD FLOWCHART", "bot", ""),
-    # The sequence veto covers the whole body: a malformed mention vetoes a valid one too.
-    ("@bot add sequence\n@bot add sequence diagrams", "bot", ""),
+    ("@my.bot+1 review", "my.bot+1", True),
+    ("@zzz review", ".*", False),
+    ("@bot reviews", "bot", False),
+    ("x@bot review", "bot", False),
+    ("@bot REVIEW", "bot", False),
 ]
 
 
-def test_match_step_recognizes_exactly_the_three_bot_commands(tmp_path: Path) -> None:
+def test_match_step_recognizes_exactly_the_review_command(tmp_path: Path) -> None:
     """Byte and shell parity make every behavioral assertion cover all shipped copies."""
     scripts = []
     for path, job in _MATCH_STEP_SOURCES:
@@ -320,5 +288,4 @@ def test_match_step_recognizes_exactly_the_three_bot_commands(tmp_path: Path) ->
             check=True, capture_output=True, text=True,
         )
         parsed = dict(line.partition("=")[::2] for line in out.read_text(encoding="utf-8").splitlines() if line)
-        # Command is always written for the single-file job output; matched remains the downstream gate.
-        assert (parsed["command"], parsed["matched"]) == (expected, "true" if expected else "false"), body[:60]
+        assert parsed == {"matched": "true" if expected else "false"}, body[:60]

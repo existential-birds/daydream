@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -20,11 +19,6 @@ from daydream.backends import BackendCapabilities, BackendExecutionInput
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
 from daydream.config import DEFAULT_SYSTEM1_MODEL, EFFORT_TIERS
 from daydream.dataset import LocalRecordStore
-from daydream.deep import diagram_steps
-from daydream.deep.artifacts import DeepArtifact
-from daydream.deep.diagram_system1 import apply_system1_diagram_gate
-from daydream.deep.diagram_trigger import CandidateRoot, DiagramThresholds, Eligibility, KindDecision
-from daydream.deep.review_state import ImportGraph
 from daydream.eval.system1_calibration import (
     CalibrationReport,
     CrossAssignmentShadowCase,
@@ -122,7 +116,6 @@ from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.record_projection import projection_run
 from tests.harness.review_agent import Hook, Reviewer, install, lookup
 from tests.harness.scripts import cli_main
-from tests.harness.specs import make_deep_run, make_session, make_spec
 from tests.harness.trajectory import read_trajectory
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
@@ -275,7 +268,6 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
             "DAYDREAM_SYSTEM1_DATA_COLLECTION": "invalid-policy",
             "DAYDREAM_SYSTEM1_SKIP_THRESHOLD": "0.5",
             "DAYDREAM_SYSTEM1_CROSS_FILE_MAX": "0.9",
-            "DAYDREAM_SYSTEM1_DIAGRAM_THRESHOLD": "1.0",
             "DAYDREAM_SYSTEM1_MAX_REQUEST_TOKENS": "5",
         })
     assert degraded.enabled is True and degraded.client.api_key == "sk-or-secret-token-value"
@@ -283,7 +275,7 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
     assert degraded.client == ClientConfig(enabled=True, api_key="sk-or-secret-token-value")
     assert degraded.gates == GateThresholds()
     for env_var in ("TIMEOUT_S", "BATCH_TIMEOUT_S", "MAX_CONCURRENCY", "DATA_COLLECTION", "SKIP_THRESHOLD",
-                    "CROSS_FILE_MAX", "DIAGRAM_THRESHOLD"):
+                    "CROSS_FILE_MAX"):
         assert f"invalid DAYDREAM_SYSTEM1_{env_var}" in caplog.text
     assert "MAX_REQUEST_TOKENS" not in caplog.text and "sk-or-secret" not in caplog.text
 
@@ -306,7 +298,6 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
         "DAYDREAM_SYSTEM1_LOCAL_CHALLENGE_SEARCH_MAX": "0.12",
         "DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT": "on",
         "DAYDREAM_SYSTEM1_CROSS_ASSIGNMENT_THRESHOLD": "0.12",
-        "DAYDREAM_SYSTEM1_DIAGRAM_THRESHOLD": "0.9999995",
         "DAYDREAM_SYSTEM1_IMPROVE_PREFILTER": "1",
         "DAYDREAM_SYSTEM1_IMPROVE_REJECT_THRESHOLD": "0.93",
     })
@@ -318,7 +309,7 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
     assert parsed.gates == GateThresholds(
         skip_non_behavioral=True, skip_threshold=0.97, cross_file_max=0.0, fast_reject_claims=True,
         claim_reject_threshold=0.96, local_challenge_search_max=0.12, gate_cross_assignment=True,
-        cross_assignment_threshold=0.12, diagram_min_probability=0.9999995, improve_prefilter=True,
+        cross_assignment_threshold=0.12, improve_prefilter=True,
         improve_reject_threshold=0.93,
     )
 
@@ -336,7 +327,6 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
         (GateThresholds, {"cross_file_max": 0.6}),
         (GateThresholds, {"local_challenge_search_max": -0.1}),
         (GateThresholds, {"cross_assignment_threshold": 0.0}),
-        (GateThresholds, {"diagram_min_probability": 1.0}),
         (GateThresholds, {"improve_reject_threshold": 1.1}),
     )
     for section, kwargs in invalid:
@@ -1856,93 +1846,7 @@ async def test_committed_review_system1_zero_work_fast_paths(tmp_path: Path, mon
         assert sealed["terminal_result"]["phases"]["cross_assignment"]["noop"] is noop
 
 
-# --- Diagram auto semantic gate and Improve vet pre-triage (#1974) ---
-
-
-async def test_diagram_system1_semantic_gate_and_forced_bypass(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Diagram System 1 gate skips low-value auto diagrams, bypasses forced modes, and fails open on errors."""
-    def _eligibility(force: str) -> Eligibility:
-        return Eligibility(
-            code_files=["a/mod1.py", "b/mod2.py", "b/mod3.py"],
-            modules={"a/mod1.py": "a", "b/mod2.py": "b", "b/mod3.py": "b"},
-            services={},
-            cross_module_edges=1,
-            function_branch_counts=[CandidateRoot("a/mod1.py", "handle", 1, 20, 4)],
-            candidate_roots=[CandidateRoot("a/mod1.py", "handle", 1, 20, 4)],
-            sequence=KindDecision(eligible=True, rule="cross-module", reason="Syntactically eligible."),
-            flowchart=KindDecision(eligible=True, rule="branch-points", reason="Syntactically eligible."),
-            thresholds=DiagramThresholds(min_code_files=3, min_modules=2, min_branch_points=3),
-            force=force,
-        )
-
-    calls = 0
-
-    def low_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        body = json.loads(request.content.decode("utf-8"))
-        return _s1_response({
-            key: _noul(0.01 if key == "prompt_injection_attempt" else 0.12)
-            for key in body["questions"]
-        })
-
-    client = _s1_client(low_handler)
-    for mode in ("sequence", "flowchart", "both"):
-        el = _eligibility(mode)
-        assert (await apply_system1_diagram_gate(el, client=client, diff_text="+x\n", import_graph={})) is el
-    assert calls == 0
-
-    # Selective gate keeps sequence (0.85 >= 0.40) while skipping flowchart (0.10 < 0.40).
-    mixed = await apply_system1_diagram_gate(
-        _eligibility("auto"),
-        client=_s1_client(lambda _r: _s1_response({
-            "sequence_clarifies": _noul(0.85),
-            "flowchart_clarifies": _noul(0.10),
-            "prompt_injection_attempt": _noul(0.01),
-        })),
-        diff_text="+x\n",
-        import_graph={},
-    )
-    assert mixed.eligible_kinds() == ["sequence"] and mixed.flowchart.rule == "system1-gate"
-
-    # HTTP 503 and injection signal both fail open to unmodified syntactic eligibility.
-    el_auto = _eligibility("auto")
-    assert (await apply_system1_diagram_gate(el_auto, client=_s1_client(_s1_503), diff_text="+x\n",
-                                             import_graph={})) is el_auto
-    inj_client = _s1_client(lambda _r: _s1_response({
-        "sequence_clarifies": _noul(0.01),
-        "flowchart_clarifies": _noul(0.01),
-        "prompt_injection_attempt": _noul(0.95),
-    }))
-    assert (await apply_system1_diagram_gate(el_auto, client=inj_client, diff_text="+x\n",
-                                             import_graph={})) is el_auto
-
-    # End-to-end diagram step with System 1 gating skips backend authoring and persists skip reasons.
-    repo, dd = tmp_path / "repo", tmp_path / "dd"
-    repo.mkdir()
-    spec = make_spec(repo, models=ModelChoice(backend="pi"), review=ReviewOptions(diagram="auto"))
-    ctx = make_deep_run(make_session(_work_ctx(repo, "diag-s1"), spec=spec), dd=dd, mode="review",
-                        diff="--- a/a/mod1.py\n+++ a/a/mod1.py\n@@ -1 +1 @@\n-x=1\n+x=2\n",
-                        changed_files=("a/mod1.py", "b/mod2.py", "b/mod3.py"))
-    ctx.input = replace(ctx.input, graph=ImportGraph(edges={"a/mod1.py": {"b/mod2.py"}}, complete=True))
-    monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_kw: pytest.fail(
-        "System 2 diagram backend must not be constructed when gated"))
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_ENABLED", "1")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
-    _patch_s1(monkeypatch, low_handler)
-    monkeypatch.setattr(diagram_steps, "_prepare_diagram_inputs",
-                        lambda _ctx: (_eligibility("auto"), {"a/mod1.py": [(1, 1)]}))
-    assert await diagram_steps._step_diagram(ctx) is None
-    persisted = json.loads(DeepArtifact.DIAGRAM.at(dd).read_text(encoding="utf-8"))
-    assert persisted["results"]["sequence"]["status"] == "skipped"
-    assert persisted["results"]["flowchart"]["status"] == "skipped"
-    assert persisted["eligibility"]["sequence"]["rule"] == "system1-gate"
-    assert persisted["eligibility"]["flowchart"]["rule"] == "system1-gate"
-    assert "skipped sequence diagram" in persisted["eligibility"]["sequence"]["reason"]
-    assert "skipped flowchart diagram" in persisted["eligibility"]["flowchart"]["reason"]
+# --- Improve vet pre-triage (#1974) ---
 
 
 async def test_improve_vet_system1_triage_ordering_prefilter_and_isolation(

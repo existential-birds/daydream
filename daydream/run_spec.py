@@ -9,7 +9,7 @@ backend/model/effort precedence: CLI global > ``[phases.<name>]`` > file global
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, assert_never
+from typing import TYPE_CHECKING, Literal
 
 from daydream.config import PHASE_DEFAULT_EFFORT, PHASE_DEFAULT_MODELS
 from daydream.producer_provenance import RunTelemetryIdentity
@@ -23,7 +23,6 @@ if TYPE_CHECKING:
     from daydream.review_profile import ResolvedProfile
 
 type Assume = Literal["yes", "no"]
-type DiagramKind = Literal["auto", "sequence", "flowchart", "both"]
 type ImproveEffort = Literal["quick", "standard", "deep"]
 type ImproveFocus = Literal["security", "performance", "tests", "branch"]
 
@@ -134,14 +133,6 @@ class FixLoopMode:
     copy: tuple[Path, ...] = ()
 
 
-@dataclass(frozen=True)
-class DiagramOnlyMode:
-    """Generate grounded diagrams only; post them, or export them to ``findings_out``."""
-
-    kind: DiagramKind = "auto"
-    findings_out: Path | None = None
-
-
 @dataclass(frozen=True, kw_only=True)
 class ImproveAuditMode:
     """Audit the repository and write improvement plans."""
@@ -162,7 +153,7 @@ class ImprovePlanMode:
 
 type ReviewMode = LocalReviewMode | PRCommentMode | FindingsExportMode | FixLoopMode
 type ImproveMode = ImproveAuditMode | ImprovePlanMode
-type RunMode = ReviewMode | DiagramOnlyMode | ImproveMode
+type RunMode = ReviewMode | ImproveMode
 
 
 @dataclass(frozen=True)
@@ -197,7 +188,6 @@ class ReviewOptions:
     author: FrozenAuthorDescription | None = None
     profile_path: Path | None = None
     profile: ResolvedProfile | None = None
-    diagram: DiagramKind | Literal["off"] | None = None
     change_summary: bool | None = None
     risk: bool | None = None
     approve_on_clean: bool = False
@@ -247,13 +237,7 @@ class RunSpec:
     @property
     def findings_out(self) -> Path | None:
         """The commit-bound findings artifact this run writes, if any."""
-        match self.mode:
-            case FindingsExportMode(path=path) | DiagramOnlyMode(findings_out=path):
-                return path
-            case LocalReviewMode() | PRCommentMode() | FixLoopMode() | ImproveAuditMode() | ImprovePlanMode():
-                return None
-            case unreachable:
-                assert_never(unreachable)
+        return self.mode.path if isinstance(self.mode, FindingsExportMode) else None
 
     @property
     def pinned_pr(self) -> int | None:
@@ -311,7 +295,5 @@ class ModelPolicy:
 
 
 def flow_label(mode: RunMode) -> str:
-    """The recorded flow name for ``mode``: ``deep``, ``diagram`` or ``improve``."""
-    if isinstance(mode, DiagramOnlyMode):
-        return "diagram"
+    """The recorded flow name for ``mode``: ``deep`` or ``improve``."""
     return "improve" if is_improve(mode) else "deep"

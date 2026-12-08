@@ -8,14 +8,12 @@ provenance resolves locally: explicit slug, ``GH_REPO``, then Git's ``gh-resolve
 
 from __future__ import annotations
 
-import base64
 import os
 import re
 import subprocess
 import time
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, assert_never
-from urllib.parse import quote
 
 import httpx
 import jwt as pyjwt
@@ -23,7 +21,6 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError
 
 from daydream.clock import parse_iso_timestamp
 from daydream.git.models import (
-    FULL_SHA_RE,
     AppInstallationAuth,
     EnvTokenAuth,
     GhCliTokenAuth,
@@ -33,13 +30,11 @@ from daydream.git.models import (
     GitHubPageLimits,
     GitHubRequestBudget,
     GitTimeoutError,
-    PathAbsentError,
     RateLimitError,
     RepoId,
 )
 from daydream.git.repo import GitRepo
 from daydream.redaction import redact_text
-from daydream.repository_paths import valid_git_observed_path
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -361,36 +356,6 @@ def list_issues(client: GitHubClient, repo: RepoId, *, state: Literal["open", "c
 def create_issue(client: GitHubClient, repo: RepoId, *, title: str, body: str) -> GHIssue:
     created = client.post(f"/repos/{repo.slug}/issues", {"title": title, "body": body})
     return _models(GHIssue, [created], "issue")[0]
-
-
-def file_at_ref(client: GitHubClient, repo: RepoId, sha: str, path: str) -> bytes:
-    """Immutable file bytes at a commit; only HTTP 404 or a non-file answer proves absence."""
-    if FULL_SHA_RE.fullmatch(sha) is None:
-        raise GitError(f"invalid commit sha: {sha}")
-    if not valid_git_observed_path(path):
-        raise GitError("invalid repository file path")
-    where = f"{repo.slug}@{sha}:{path}"
-    try:
-        payload = client.get(f"/repos/{repo.slug}/contents/{quote(path)}", ref=sha)
-    except GitHubHTTPError as exc:
-        if exc.status == 404:
-            raise PathAbsentError(f"{where} does not exist") from exc
-        raise
-    if not isinstance(payload, dict) or payload.get("type") != "file":
-        raise PathAbsentError(f"{where} does not name a file")
-    if payload.get("encoding") != "base64":
-        # Past the contents endpoint's 1 MiB inline ceiling GitHub omits content; the blob API serves it.
-        blob = payload.get("sha")
-        if not isinstance(blob, str) or FULL_SHA_RE.fullmatch(blob) is None:
-            raise GitError(f"{where} carries no readable content")
-        payload = client.get(f"/repos/{repo.slug}/git/blobs/{blob}")
-    content = payload.get("content") if isinstance(payload, dict) else None
-    if not isinstance(content, str) or payload.get("encoding") != "base64":
-        raise GitError(f"{where} carries no readable content")
-    try:
-        return base64.b64decode(content)
-    except ValueError as exc:
-        raise GitError(f"{where} returned undecodable base64 content") from exc
 
 
 def set_secret(target_dir: Path, name: str, value: str, *, scope: str) -> None:

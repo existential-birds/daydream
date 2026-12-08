@@ -10,7 +10,6 @@ import pytest
 from daydream import runner
 from daydream.committed_review_model import AssignedRef, AssignedSelector, SupportingRef, SupportingSelector
 from daydream.deep import orchestrator
-from daydream.diff_parser import write_hunk_index
 from daydream.git.models import CapturedFile, GitError
 from daydream.git.repo import GitRepo
 from daydream.git.snapshot import capture_source, read_blob
@@ -63,7 +62,6 @@ def _inputs(repo: Path, root: Path, base: str, head: str) -> tuple[StageInputs, 
     root.mkdir()
     diff_path = root / 'diff.patch'
     diff_path.write_text(patch)
-    write_hunk_index(root, patch)
     files = [line.split(' b/', 1)[1] for line in patch.splitlines() if line.startswith('diff --git ')]
     return StageInputs.capture(diff_path, files, None), diff_path
 

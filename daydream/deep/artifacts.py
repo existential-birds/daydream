@@ -16,9 +16,6 @@ from daydream.artifacts.session import ArtifactSession, artifact_dir_for
 class DeepArtifact(StrEnum):
     """Fixed session-private files."""
 
-    # Diagram decisions are auditable even when no kind renders.
-    DIAGRAM = "diagram.json"
-    DIAGRAM_MARKDOWN = "diagram.md"
     # Canonical merged JSON drives fixes and posting; markdown is a derived view.
     MERGED_REPORT = "review-output.md"
     MERGED_ITEMS = "merged-items.json"

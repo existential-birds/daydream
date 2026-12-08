@@ -1,6 +1,4 @@
-"""Shared service discovery and path ownership for Improve audits and diagrams.
-
-Lives outside either flow to keep their dependencies independent."""
+"""Service discovery and path ownership for Improve audits."""
 
 from __future__ import annotations
 

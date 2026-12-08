@@ -53,7 +53,6 @@ class GateThresholds(StrictModel):
     local_challenge_search_max: _SmallFraction = 0.15
     gate_cross_assignment: bool = False
     cross_assignment_threshold: Annotated[float, Field(gt=0.0, le=0.5)] = 0.10
-    diagram_min_probability: Annotated[float, Field(gt=0.0, lt=1.0)] = 0.40
     improve_prefilter: bool = False
     improve_reject_threshold: _Threshold = 0.95
 
@@ -74,7 +73,6 @@ class FastTierConfig(StrictModel):
 # Environment names that do not follow ``<prefix><FIELD>``; ``None`` means not environment-settable.
 _ENV_NAMES: Mapping[str, str | None] = {
     "api_key": "OPENROUTER_API_KEY",
-    "diagram_min_probability": "DAYDREAM_SYSTEM1_DIAGRAM_THRESHOLD",
     "max_request_tokens": None,
     "max_question_tokens": None,
 }

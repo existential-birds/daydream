@@ -2,7 +2,7 @@
 
 ``run`` loads repository policy once, binds the interaction policy and hooks, opens
 tracing, the private owner, the GitHub session, the workspace and the artifact
-session, then calls ``run_review``, ``run_diagram`` or ``run_improve``. Finalization
+session, then calls ``run_review`` or ``run_improve``. Finalization
 freezes and publishes the run's evidence whatever the orchestrator returned.
 """
 
@@ -34,7 +34,7 @@ from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
 from daydream.backends import Backend, BackendExecutionInput, load_adapters
 from daydream.committed_review import bounded_author_description
 from daydream.config import BUDGET_CLEANUP_GRACE_S
-from daydream.deep.orchestrator import run_diagram, run_review
+from daydream.deep.orchestrator import run_review
 from daydream.evidence.documents import RunWriteSnapshot
 from daydream.git.models import GitError, WrongBranchError
 from daydream.hooks import Hooks, RuleBasedToolSupervisor
@@ -57,7 +57,6 @@ from daydream.run_session import (
     resolve_github_target,
 )
 from daydream.run_spec import (
-    DiagramOnlyMode,
     DumpBundle,
     FindingsExportMode,
     FixLoopMode,
@@ -303,12 +302,8 @@ def _route_outputs(
     trajectory = artifacts.register_trajectory_output(_absolute(spec.evidence.trajectory_path))
     requested = _absolute(spec.findings_out)
     findings = None if requested is None else artifacts.register_destination(requested)
-    if findings is not None:
-        mode = spec.mode
-        if isinstance(mode, FindingsExportMode):
-            spec = replace(spec, mode=replace(mode, path=findings.write_path))
-        elif isinstance(mode, DiagramOnlyMode):
-            spec = replace(spec, mode=replace(mode, findings_out=findings.write_path))
+    if findings is not None and isinstance(spec.mode, FindingsExportMode):
+        spec = replace(spec, mode=replace(spec.mode, path=findings.write_path))
     capture = _RunWriteCapture(session_id=artifacts.session_id)
     return _RunArtifacts(artifacts, owner, trajectory, capture, execution_input=review_input), spec
 
@@ -330,8 +325,6 @@ async def _dispatch(session: RunSession, run_artifacts: _RunArtifacts) -> int:
             return await run_review(session, run_artifacts)
         case LocalReviewMode() | PRCommentMode() | FindingsExportMode():
             return await run_review(session, run_artifacts)
-        case DiagramOnlyMode():
-            return await run_diagram(session, run_artifacts)
         case ImproveAuditMode() | ImprovePlanMode() as mode:
             return await run_improve(session, mode, run_artifacts)
         case unreachable:

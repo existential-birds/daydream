@@ -17,10 +17,9 @@ checkout's frozen tracked edits, see [captured local source](#captured-local-sou
 empty change; each is a `PhaseOutcome` (`status` `complete` or `incomplete`, its
 `reason_codes`, and `noop` for a phase the host completed without dispatching work).
 `targets` counts sealed target decisions by status. There is no per-scope coverage.
-Ordinary `--findings-out` uses findings schema 6 and immutable PR exports schema 7; both
+Ordinary `--findings-out` uses findings schema 8 and immutable PR exports schema 9; both
 carry this terminal result, and a findings envelope refuses a `local` or `worktree`
-revision instead of relabeling it as a committed PR. Diagram artifacts carry no review
-coverage; unsupported schemas are rejected.
+revision instead of relabeling it as a committed PR. Unsupported schemas are rejected.
 
 Completion requires positive evidence for every required phase: every planned target
 holds a covered decision (`reviewed`, or a host binary or System 1 decision), a
@@ -61,10 +60,9 @@ an all-matched review may post nothing. Complete-empty reviews remain eligible f
 approval when coverage and warning checks permit it.
 
 A findings export is at most 1 MiB ([`findings.py`](../daydream/findings.py)). The `deep`
-flow's `--findings-out` artifact also carries run information, warnings, the review
-context and diagrams; to fit, its writer trims then drops the review context, then the
-diagrams, then the warnings, each only while the artifact is still over, and logs what it
-dropped. Findings, coverage and run information always stay, so a review whose warnings
+flow's `--findings-out` artifact also carries run information, warnings and the review
+context; to fit, its writer trims then drops the review context, then the warnings, each
+only while the artifact is still over, and logs what it dropped. Findings, coverage and run information always stay, so a review whose warnings
 were dropped still reports its unfinished coverage and withholds approval; an artifact
 still over 1 MiB is refused, and the sealed result and the report keep every finding.
 
@@ -341,7 +339,7 @@ Every sealed result carries a `risk` union: `{"kind": "rated", "level", "rationa
 operational and security risk of what the changed code does, or `{"kind": "unrated",
 "reason"}`. Rating is opt-in: `CommittedReviewRequest.risk` defaults to `False`, and CLI runs
 resolve `--risk` / `--no-risk` over `[tool.daydream] risk` in `pyproject.toml` or
-`.daydream.toml` (default off; `--risk` cannot be combined with `--diagram-only`). One
+`.daydream.toml` (default off). One
 `REVIEW_RISK_CRITERIA` definition supplies the rubric for the System 1 question, the
 reviewer-model prompt and the rationale.
 
@@ -365,7 +363,7 @@ Every sealed result carries a `change_summary` union: `{"kind": "built", "overvi
 "key_changes", "files", "total_files", "generator"}` or `{"kind": "unavailable", "reason"}`.
 Generation is opt-in: `CommittedReviewRequest.change_summary` defaults to `False`, and CLI
 runs resolve `--summary` / `--no-summary` over `[tool.daydream] change_summary` (default
-off; `--summary` cannot be combined with `--diagram-only`).
+off).
 
 When requested on a non-empty diff, the host computes per-file changed-line counts and
 binary flags from the frozen diff (`diff_file_stats`, keeping pure deletions and binary or
@@ -518,11 +516,8 @@ batches under the default profile (120 calls, 2,400 s, wall 4,500 s) in the high
 have scale 34: 4,080 tool calls, 134 local attempts of 11 or 12 calls, 510 for
 cross-assignment, 2,040 for challenge and a 40,380 s window.
 
-In the `deep` flow, diagrams generated after the review share the flow's outer deadline,
-`review_wall_budget_s` (times the tier in the default profile) from when the flow starts
-its steps; in the default profile the diagram step runs until the later of that deadline
-and `WALL - INV - 120` seconds after it starts, what an unscaled review leaves it. The `deep` flow applies no output refusal at the window's
-end: diagrams, sealing and the fix cycle are not bounded by the review window.
+The `deep` flow applies no output refusal at the window's end: sealing and the fix cycle
+are not bounded by the review window.
 
 System 1 is advisory and off by default ([`review_system1_hooks.py`](../daydream/review_system1_hooks.py)).
 With `DAYDREAM_SYSTEM1_ENABLED` and `OPENROUTER_API_KEY` it orders targets and batches by
@@ -875,7 +870,7 @@ invalidate captured analysis. Trusted repository/PR/provenance stays on result a
 evidence control surfaces; model assignments name only the approved bounded historical
 context, which `review_source` serves. Model-facing profile serialization never carries trusted provenance.
 
-Strict immutable findings schema 7 binds the outer original repository/PR/head to
+Strict immutable findings schema 9 binds the outer original repository/PR/head to
 the envelope and the terminal result's analyzed revision to its local
 head/comparison/diff key. Export does not grant publication authority. Its publisher
 must independently supply and validate repository, PR, original head, requested base and
@@ -885,7 +880,7 @@ Valid partial findings, unresolved challenges and diagnostics survive failures;
 complete-empty still requires positive complete coverage or host no-diff evidence.
 An output that cannot be installed leaves `output_installed` false and the private
 sealed evidence in place. It cannot authorize a successful candidate or delivery.
-Immutable input schema 1, sealed result schema 1 and findings schema 7 are consumed
+Immutable input schema 1, sealed result schema 1 and findings schema 9 are consumed
 together. The bounded Harbor adapter consumes this API; broader Harbor/native migration
 (#1639) remains separately owned. This contract does not claim other-backend or
 large-plan parity.
@@ -1307,8 +1302,7 @@ build never reads. Dataset stores, findings artifacts and repair checkpoints kee
 Findings carry head-side lines only. A finding whose location exists only on the old
 side of the diff is published without a line and, like any finding without one, may be
 anchored by the placement search. An author description longer than the bound is
-cut to the longest prefix that fits, with an in-text marker. Diagrams requested with a
-review are generated after it.
+cut to the longest prefix that fits, with an in-text marker.
 
 ## Validation and repair
 
@@ -1359,7 +1353,7 @@ and `.review-output.md` belong to the source checkout even when work runs in an
 operational worktree. The publication target is one of `PublicCheckoutTarget`,
 `HostedOutputDir` (an initially absent directory the session creates; nothing touches the
 checkout) or `PrivateOnly`. Only an in-place run whose models work in the checkout (in-place
-`--fix`, `--diagram-only`) hides the public roots: opening renames them into
+`--fix`) hides the public roots: opening renames them into
 the private root's `parked-roots/`, or into the checkout's Git common directory
 (`daydream-parked/`) when only that is on the checkout's filesystem, after recording the
 location in `parked`; with neither, the run is refused. The next open returns a tree a crashed run left parked. A tree that appears in the
@@ -1444,16 +1438,3 @@ assembly leaves nothing partial in DIR; integrity failures and a dump stage that
 be emptied stop publication, and other failures are reported without stopping it.
 Dumps preserve assembled bytes, including sensitive/binary content; publication
 scanning is independent.
-
-## Diagrams
-
-Models supply evidence-bearing JSON; the host grounds it against immutable head
-source and renders Mermaid. Forcing a kind changes eligibility, never grounding.
-Flowchart grounding proves statements/calls exist, not arrow execution order.
-A citation's `file` follows the model-path grammar unless it exactly names a Git-observed
-path of the captured change or the checked-out tree, such as `src/routes/[slug]/+page.ts`
-or `app/routes/users.$userId.tsx`. Posting reads every cited file from the head tree by
-that exact name (percent-encoded on GitHub's contents API); no path is expanded.
-Review diagram failures warn and retain findings; diagram-only failures exit 1.
-Read [diagram flow](extensions.md#diagram) and [grounding](../daydream/deep/diagram_grounding/)
-before changing this boundary.
