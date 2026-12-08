@@ -41,6 +41,12 @@ def claim_on(target: dict[str, Any], title: str | None = None) -> dict[str, Any]
         "evidence_refs": [{key: option[key] for key in ("source_id", "basis", "source_range")}]}}
 
 
+def confirmations(claims: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A challenge's verdicts confirming every claim it judges."""
+    return [{"uid": c["uid"], "revision": c["revision"], "verdict": "confirmed", "duplicate_of": None,
+             "grounds": "The caller divides by it.", "evidence_refs": []} for c in claims]
+
+
 type Hook = Callable[[HostToolBinding, dict[str, Any], int], dict[str, Any]]
 
 
@@ -73,9 +79,7 @@ class Reviewer:
         if judged is not None:
             value = judge_answer(*judged)
         elif kind == "challenge":
-            value = {"claims": [], "verdicts": [
-                {"uid": c["uid"], "revision": c["revision"], "verdict": "confirmed", "duplicate_of": None,
-                 "grounds": "The caller divides by it.", "evidence_refs": []} for c in work["claims"]]}  # type: ignore[index]
+            value = {"claims": [], "verdicts": confirmations(work["claims"])}  # type: ignore[index]
         else:
             targets = [lookup(binding, t) for t in work["work"]["targets"]["ids"]]  # type: ignore[index]
             value = {"targets": [{"target_id": t["target_id"], "status": "reviewed", "reason": "Inspected.",
