@@ -1,7 +1,9 @@
-"""Backend-failure classification and the bounded retry ladder's delay policy.
+"""Backend-failure classification, the bounded retry ladder's delay policy and the run's outage circuit.
 
-Explicit permanent conditions take precedence over transient message hints;
-exception text goes through the shared safe conversion.
+Explicit permanent conditions take precedence over transient message hints; exception
+text goes through the shared safe conversion. Only retries consult the circuit, so
+stale state never blocks a healthy first attempt; it opens at its threshold and later
+admits one half-open probe, under an RLock shared by concurrent invocations.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import random
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+from threading import RLock
 from typing import TYPE_CHECKING
 
 from daydream.diagnostics import exception_text
@@ -170,3 +173,64 @@ def plan_retry_delay(policy: RetryPolicy, *, attempt: int, deadline_remaining_s:
         return None if hint > remaining else hint
     cap = max(min(policy.base_delay_s * (2 ** attempt), policy.max_delay_s, remaining), 0.0)
     return float(min(sample_retry_delay(cap), cap))
+
+
+@dataclass(frozen=True)
+class Closed:
+    """Retries are admitted; ``failures`` counts consecutive retryable failures."""
+
+    failures: int = 0
+
+
+@dataclass(frozen=True)
+class Open:
+    """Retries wait until the probe interval after ``opened_at`` has elapsed."""
+
+    opened_at: float
+
+
+@dataclass(frozen=True)
+class HalfOpen:
+    """One probe retry is in flight; others are refused until it resolves."""
+
+
+type CircuitState = Closed | Open | HalfOpen
+
+
+class OutageCircuit:
+    """The run's shared retry circuit; callers supply the clock."""
+
+    def __init__(self, *, failure_threshold: int, probe_interval_s: float) -> None:
+        self._failure_threshold, self._probe_interval_s = failure_threshold, probe_interval_s
+        self._lock = RLock()
+        self._state: CircuitState = Closed()
+
+    def record_failure(self, now: float) -> bool:
+        """Count a retryable failure; True when it opens or reopens the circuit (that caller's retry proceeds)."""
+        with self._lock:
+            match self._state:
+                case Closed(failures) if failures + 1 < self._failure_threshold:
+                    self._state = Closed(failures + 1)
+                case Open():
+                    pass
+                case _:  # a threshold failure, or a failed probe, opens the circuit for a full interval
+                    self._state = Open(now)
+                    return True
+            return False
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._state = Closed()
+
+    def admit_retry(self, now: float) -> tuple[bool, CircuitState]:
+        """Whether a retry may dispatch, and the state the decision was made in."""
+        with self._lock:
+            state = self._state
+            if isinstance(state, Open) and now >= state.opened_at + self._probe_interval_s:
+                self._state = state = HalfOpen()
+                return True, state
+            return isinstance(state, Closed), state
+
+    def state(self) -> CircuitState:
+        with self._lock:
+            return self._state

@@ -28,17 +28,25 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, process_exit_message
+from daydream.backends.driver import (
+    ExitStatus,
+    Soft,
+    SpawnSpec,
+    StreamStalledError,
+    Wire,
+    current_lifecycle,
+    process_exit_message,
+)
 from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint
-from daydream.backends.lifecycle import LifecycleStage, current_lifecycle
-from daydream.backends.wire import Soft, Wire
+from daydream.backends.policy import unwrap_shell_command
 from daydream.host_tools import UnsubmittedTurn
 from daydream.pricing import compute_cost_from_totals, effective_prices
 from daydream.redaction import redact_structured_text
-from daydream.shell_display import unwrap_shell_command
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
+
+    from daydream.review_budget import LifecycleStage
 
 # External contract: this literal identifies the Codex CLI release and wire mode.
 _TRANSPORT_COVERAGE_CONTRACT = "codex-cli-0.171.0-json-code-mode"

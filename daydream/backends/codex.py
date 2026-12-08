@@ -27,10 +27,14 @@ from daydream.backends import (
     RequestEvent,
 )
 from daydream.backends.codex_stream import CodexCodec, CodexError, CodexLifecycleError
-from daydream.backends.driver import SpawnSpec, SubprocessJsonlDriver, selection_identity
+from daydream.backends.driver import (
+    SpawnSpec,
+    SubprocessJsonlDriver,
+    current_lifecycle,
+    private_file,
+    selection_identity,
+)
 from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint, exempt_loopback_from_proxy
-from daydream.backends.lifecycle import current_lifecycle
-from daydream.backends.wire import private_file
 from daydream.config import DEFAULT_CODEX_MODEL
 from daydream.disposable_checkout import DisposableCheckouts, isolated_child_environment, rebind_source_paths
 from daydream.git.models import GitError

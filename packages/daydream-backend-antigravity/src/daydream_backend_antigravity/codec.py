@@ -27,15 +27,16 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, process_exit_message
+from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, current_lifecycle, process_exit_message
 from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint
-from daydream.backends.lifecycle import LifecycleStage, current_lifecycle
 from daydream.host_tools import UnsubmittedTurn
 from daydream.redaction import redact_structured_text
 from daydream_backend_antigravity.run_directory import MCP_TOOL
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from daydream.review_budget import LifecycleStage
 
 _STDERR_ERROR_PREFIX = "AGY_ERROR:"
 _COMPLETED_TOOL_STATES = frozenset({"DONE", "ERROR"})

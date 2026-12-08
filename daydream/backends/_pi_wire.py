@@ -24,7 +24,7 @@ from pydantic import (
 )
 
 from daydream.backends import TokenUsage
-from daydream.backends.wire import Soft, Wire
+from daydream.backends.driver import Soft, Wire
 from daydream.diagnostics import has_unicode_controls
 from daydream.redaction import redact_structured_text
 

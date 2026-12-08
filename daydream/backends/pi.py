@@ -38,16 +38,21 @@ from daydream.backends import (
     RequestEvent,
 )
 from daydream.backends._pi_codec import PiError, PiPlan, PiStream
-from daydream.backends.driver import SubprocessJsonlDriver, selection_identity
+from daydream.backends.driver import (
+    Soft,
+    SubprocessJsonlDriver,
+    Wire,
+    current_lifecycle,
+    private_file,
+    selection_identity,
+)
 from daydream.backends.host_endpoint import McpHostEndpoint
-from daydream.backends.lifecycle import current_lifecycle
 from daydream.backends.pi_hosted import (
     UnsupportedHostedPolicy,
     check_hosted_request,
     check_hosted_resources,
     hosted_agent_dir,
 )
-from daydream.backends.wire import Soft, Wire, private_file
 from daydream.config import DEFAULT_PI_MODEL
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
 from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE

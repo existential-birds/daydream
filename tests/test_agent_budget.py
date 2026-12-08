@@ -43,9 +43,8 @@ from daydream.host_tools import (
     HostToolRejected,
     UnsubmittedTurn,
 )
-from daydream.outage_circuit import Closed, HalfOpen, Open
 from daydream.prompt_budget import prepare_sanctioned_inputs
-from daydream.retry import RetryPolicy
+from daydream.retry import Closed, HalfOpen, Open, RetryPolicy
 from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.ui.stream import AgentDisplay

@@ -1,39 +1,34 @@
 """Backend protocol, typed requests, normalized events, settings and construction.
 
-Events carry host UTC timestamps at yield time. ``UsageEvent`` carries either one
-turn's usage or the invocation's authoritative total; ``TurnEndEvent`` closes a
-recorder step. A terminal ``ResultEvent`` may precede an exception, so its presence
-does not imply success.
+Events carry host UTC timestamps at yield time. ``UsageEvent`` carries one turn's usage
+or the invocation's authoritative total; ``TurnEndEvent`` closes a recorder step. A
+terminal ``ResultEvent`` may precede an exception, so it does not imply success.
 
-This package imports no native adapter. Runs load the adapters they can select at
-start through ``load_adapters``, so a broken SDK fails before any work;
-``create_backend`` loads only the selected adapter. Claude, Codex and Pi are built in;
-other adapters register a ``daydream.backends`` entry point naming their class.
-tests/test_backend_lifecycle.py proves the module graph in a fresh interpreter.
+This package imports no native adapter. Runs load the adapters they can select through
+``load_adapters``, so a broken SDK fails before any work; ``create_backend`` loads only
+the selected adapter. Claude, Codex and Pi are built in; other adapters register a
+``daydream.backends`` entry point. tests/test_backend_lifecycle.py proves the module graph.
 """
 
 from __future__ import annotations
 
 import importlib
+import logging
+import math
 import os
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from importlib.metadata import entry_points
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, Unpack
 
-from daydream.backends.settings import (
-    STREAM_IDLE_TIMEOUT_ENV as STREAM_IDLE_TIMEOUT_ENV,
-    BackendExecutionInput as BackendExecutionInput,
-    CodexSettings as CodexSettings,
-    PiSettings as PiSettings,
-)
 from daydream.clock import now_iso
-from daydream.retry import RetryPolicy
+from daydream.retry import RetryPolicy, retry_policy_from_environment
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Mapping
 
     from pydantic import JsonValue
 
@@ -46,6 +41,10 @@ _BUILTIN_ADAPTERS = MappingProxyType({
     "pi": "daydream.backends.pi:PiBackend",
 })
 ENTRY_POINT_GROUP = "daydream.backends"
+_logger = logging.getLogger(__name__)
+# Idle windows reset on each complete stdout line; zero disables detection.
+STREAM_IDLE_TIMEOUT_ENV = "DAYDREAM_STREAM_IDLE_TIMEOUT_S"
+_PI_RESPONSE_IDLE_S = 600.0
 
 
 class InputTransport(StrEnum):
@@ -65,9 +64,107 @@ class AuditIsolationError(RuntimeError):
 
     def __init__(self, backend_name: str, reason: AuditIsolationReason, *, phase: str | None = None) -> None:
         super().__init__(f"{backend_name}: {reason}")
-        self.backend_name = backend_name
-        self.reason = reason
-        self.phase = phase
+        self.backend_name, self.reason, self.phase = backend_name, reason, phase
+
+
+def _env_float(environment: Mapping[str, str], name: str, default: float) -> float:
+    """A finite nonnegative value, or *default* with a warning; blank means absent."""
+    raw = environment.get(name)
+    try:
+        value = float(raw or default)
+    except ValueError:
+        value = -1.0
+    if not math.isfinite(value) or value < 0:
+        _logger.warning("%s=%r is not a finite nonnegative number; using default %g", name, raw, default)
+        return default
+    return value
+
+
+def _fanout(environment: Mapping[str, str], default: int) -> int:
+    """The positive endpoint concurrency hint; a malformed value warns and uses *default*."""
+    raw = environment.get("DAYDREAM_FANOUT_CONCURRENCY", "").strip()
+    if raw and (not raw.isdigit() or int(raw) == 0):
+        _logger.warning("DAYDREAM_FANOUT_CONCURRENCY must be positive; using default %d", default)
+        return default
+    return int(raw) if raw else default
+
+
+@dataclass(frozen=True)
+class CommonSettings:
+    """Claude and plugin adapters take no adapter-specific settings."""
+
+
+@dataclass(frozen=True)
+class CodexSettings:
+    """Codex lifecycle allowances after public completion; a policy, not a native bound.
+
+    Codex 0.162.1 can await two sequential 45s native shutdown fallbacks after public
+    completion, so the drain keeps 5s of host headroom (docs/observability.md).
+    """
+
+    terminal_drain_timeout_s: float = 95.0
+    process_reap_timeout_s: float = 5.0
+    cleanup_timeout_s: float = 10.0
+
+    def __post_init__(self) -> None:
+        for allowance in (self.terminal_drain_timeout_s, self.process_reap_timeout_s, self.cleanup_timeout_s):
+            if type(allowance) not in {int, float} or not math.isfinite(allowance) or allowance <= 0:
+                raise ValueError("Codex lifecycle allowances must be finite and positive")
+
+
+@dataclass(frozen=True)
+class PiSettings:
+    """Pi's native provider selection, response idle window and hosted read-only policy."""
+
+    provider: str | None = None
+    thinking: str | None = None
+    agent_dir: Path | None = None
+    response_idle_timeout_s: float | None = _PI_RESPONSE_IDLE_S
+    hosted_read_only: bool = False
+
+
+type BackendSettings = CommonSettings | CodexSettings | PiSettings
+
+
+def _pi_settings(environment: Mapping[str, str]) -> PiSettings:
+    home, agent_dir = environment.get("HOME"), environment.get("PI_CODING_AGENT_DIR")
+    idle = _env_float(environment, STREAM_IDLE_TIMEOUT_ENV, _PI_RESPONSE_IDLE_S)
+    return PiSettings(provider=environment.get("PI_PROVIDER") or None, thinking=environment.get("PI_THINKING") or None,
+                      agent_dir=Path(agent_dir) if agent_dir else Path(home) / ".pi" / "agent" if home else None,
+                      response_idle_timeout_s=idle or None)
+
+
+@dataclass(frozen=True)
+class BackendExecutionInput:
+    """Run-owned native process settings for one backend kind, parsed once from one complete environment.
+
+    The environment is copied into an immutable private mapping; each native transport
+    receives a fresh mutable copy.
+    """
+
+    _environment: Mapping[str, str] = field(repr=False, compare=False)
+    retry_policy: RetryPolicy
+    fanout_concurrency: int
+    stream_idle_timeout_s: float | None
+    settings: BackendSettings = CommonSettings()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_environment", MappingProxyType(dict(self._environment)))
+
+    @classmethod
+    def from_environment(cls, environment: Mapping[str, str], *, backend: str) -> BackendExecutionInput:
+        """Parse one complete environment without consulting process globals."""
+        copied = dict(environment)
+        # 2700s is Pi's active-tool window and the generic CLI default.
+        idle = _env_float(copied, STREAM_IDLE_TIMEOUT_ENV, 600.0 if backend == "codex" else 2700.0)
+        settings: BackendSettings = (CodexSettings() if backend == "codex" else _pi_settings(copied)
+                                     if backend == "pi" else CommonSettings())
+        # Subscription-quota adapters register their own lower hint through the same variable.
+        fanout = _fanout(copied, {"pi": 10, "antigravity": 2}.get(backend, 8))
+        return cls(copied, retry_policy_from_environment(copied, backend=backend), fanout, idle or None, settings)
+
+    def child_environment(self) -> dict[str, str]:
+        return dict(self._environment)
 
 
 _DEFAULT_RETRY = RetryPolicy(attempts=20, base_delay_s=2.0, max_delay_s=120.0)
@@ -78,10 +175,9 @@ class BackendCapabilities:
     """What one constructed backend accepts beyond the common request.
 
     ``review_instructions``: system instructions without host tools. ``search_guidance``:
-    the read-only search guidance for a profile without a shell (None uses the shared
-    shell guidance). ``captured_source_reads``: bind a captured review's original source
-    so stock tools read the capture. ``audit_root``: tool-layer confinement to one exact
-    Improve snapshot, not an OS sandbox.
+    read-only guidance for a profile without a shell (None uses the shared shell guidance).
+    ``captured_source_reads``: stock tools read a captured review's original source.
+    ``audit_root``: tool-layer confinement to one exact Improve snapshot, not an OS sandbox.
     """
 
     host_tools: bool = False
@@ -186,16 +282,12 @@ class RequestEvent:
 
 @dataclass
 class TextEvent:
-    """Agent text, timestamped at backend yield."""
-
     text: str
     timestamp: str = field(default_factory=now_iso)
 
 
 @dataclass
 class ThinkingEvent:
-    """Reasoning text, timestamped at backend yield."""
-
     text: str
     timestamp: str = field(default_factory=now_iso)
 
@@ -268,10 +360,7 @@ class UsageEvent:
 
 @dataclass
 class TurnEndEvent:
-    """Close one assistant step; message_id is empty when the backend exposes none.
-
-    ``duration_ms`` is the host-observed generation interval when the backend exposes one.
-    """
+    """Close one assistant step; ``duration_ms`` is the host-observed generation interval when exposed."""
 
     message_id: str = ""
     timestamp: str = field(default_factory=now_iso)
@@ -309,7 +398,6 @@ class AgentEventStream(AsyncIterator[AgentEvent], Protocol):
     """Closable event stream owned by one invocation; closing releases only its own resources."""
 
     async def aclose(self) -> None:
-        """Close this invocation and release its resources."""
         ...
 
 
@@ -325,7 +413,6 @@ class Backend(Protocol):
     capabilities: BackendCapabilities
 
     def execute(self, cwd: Path, request: AgentRequest) -> AgentEventStream:
-        """Yield events while owning this invocation's stream resources."""
         ...
 
     def bind_review_context(self, original_source: Path) -> dict[str, object]:
@@ -372,11 +459,10 @@ class AdapterOptions(TypedDict, total=False):
 
 
 def create_backend(name: str, model: str | None = None, **options: Unpack[AdapterOptions]) -> Backend:
-    """Construct the named adapter with explicit model, effort and execution settings.
+    """Construct the named adapter; each applies its own default model. Unknown names raise ValueError.
 
-    Each adapter applies its own default model. Only Claude supports an exact
-    ``audit_root`` with lexical outward-symlink restrictions; Pi resolves its configured
-    model from ``cwd``. Unknown names raise ValueError.
+    Only Claude supports an exact ``audit_root`` with lexical outward-symlink restrictions;
+    Pi resolves its configured model from ``cwd``.
     """
     module, _, attribute = _adapter_target(name).partition(":")
     audit_root = options.get("audit_root")

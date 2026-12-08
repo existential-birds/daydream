@@ -15,7 +15,7 @@ import pytest
 
 from daydream import clock
 from daydream.agent import run_agent
-from daydream.agent_output import Completed, InvalidStructuredOutput, Stopped
+from daydream.agent_stream import Completed, InvalidStructuredOutput, Stopped
 from daydream.backends import (
     AgentEvent,
     AgentRequest,

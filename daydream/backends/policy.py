@@ -4,6 +4,8 @@ Claude evaluates it in a PreToolUse hook; plugin adapters serialize its fields f
 out-of-process hook. Evaluation never raises: a malformed call or
 policy is a denial. The shell rules are a backstop for runaway turns, not a sandbox;
 quoted ``$``/backticks still expand in Bash, so read-only commands are an allowlist.
+Codex's ``/bin/<shell> -lc`` wrappers are decoded here too, so the UI and tool
+supervisors read commands without loading the adapter.
 """
 
 from __future__ import annotations
@@ -50,6 +52,8 @@ _DANGEROUS = re.compile(rf"(?s){_PREFIX}(?:find\s+/(\s|$)|grep\b.*\s/\s*$"
 _BACKGROUND = re.compile(r"""^(?:[^&'"\\|<>]|\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|&&|&>|[|<>]&?+)*+&""")
 _CONTROL_TOKENS = frozenset({"|", ";", "&", "`", "$", "<", ">"})
 _SINGLE_QUOTED = re.compile(r"'[^']*'")
+_SHELL_LC_PREFIX = re.compile(r"^/bin/(?:zsh|bash|sh)\s+-lc\s+")
+_CD_PREFIX = re.compile(r"^cd\s+\S+\s*&&\s*")
 _AUDIT_FIELDS: Mapping[str, frozenset[str]] = {
     "Read": frozenset({"file_path", "offset", "limit"}),
     "Grep": frozenset({"pattern", "path", "output_mode", "-n", "-i", "multiline", "head_limit", "offset"}),
@@ -92,6 +96,28 @@ class ToolPolicy:
     audit_root: str | None = None
     audit_symlinks: frozenset[str] = frozenset()
     mcp_server: tuple[str, str] | None = None  # (tool name, server name)
+
+
+def unwrap_shell_command(command: str) -> str:
+    """Decode /bin/{zsh,bash,sh} -lc payloads without changing replayable command bytes.
+
+    A single shlex payload is returned verbatim, including leading cd; a bare multi-word
+    payload keeps its raw remainder so embedded quotes survive. Anything else (unknown
+    wrappers, malformed quoting, quoted payloads with extra arguments) is returned unchanged.
+    """
+    argv = _tokens(command, posix=True) or []
+    if len(argv) < 3 or argv[0] not in ("/bin/zsh", "/bin/bash", "/bin/sh") or argv[1] != "-lc":
+        return command
+    if len(argv) == 3:
+        return argv[2]
+    wrapper = _SHELL_LC_PREFIX.match(command)
+    payload = command[wrapper.end():] if wrapper is not None else ""
+    return payload if payload[:1] not in ("", "'", '"') else command
+
+
+def display_shell_command(command: str) -> str:
+    """Decode a shell wrapper and strip one leading ``cd <dir> &&`` for display."""
+    return _CD_PREFIX.sub("", unwrap_shell_command(command), count=1)
 
 
 def split_chained_commands(command: str) -> list[str]:

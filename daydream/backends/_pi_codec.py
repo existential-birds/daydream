@@ -56,8 +56,7 @@ from daydream.backends._pi_wire import (
     tool_exit_code,
     tool_output,
 )
-from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, process_exit_message
-from daydream.backends.lifecycle import current_lifecycle
+from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, current_lifecycle, process_exit_message
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.clock import now_iso
 from daydream.redaction import redact_structured_text, scrub_literals

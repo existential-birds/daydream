@@ -27,7 +27,6 @@ from daydream.backends import (
     ToolStartEvent,
     UsageEvent,
 )
-from daydream.backends.lifecycle import AttemptLifecycle
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import accumulate
 from daydream.observability.config import (
@@ -38,6 +37,7 @@ from daydream.observability.config import (
 from daydream.observability.privacy import PrivacyPolicy, diagnostic_scope
 from daydream.observability.runtime import current_run_trace_id, current_session
 from daydream.observability.spans import agent_scope, attempt_scope, step_scope, trace_run
+from daydream.review_budget import AttemptLifecycle
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import ControlledCancelScopes
 

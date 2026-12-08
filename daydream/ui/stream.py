@@ -15,8 +15,8 @@ from rich.status import Status
 from rich.text import Text
 
 from daydream.backends import AgentEvent, TextEvent, ThinkingEvent, ToolResultEvent, ToolStartEvent, UsageEvent
+from daydream.backends.policy import display_shell_command
 from daydream.redaction import redact_structured_text, redact_value
-from daydream.shell_display import display_shell_command
 from daydream.ui.console import print_warning
 
 if TYPE_CHECKING:

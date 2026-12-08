@@ -19,9 +19,8 @@ from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, HookJSONOutput
 from claude_agent_sdk._version import __version__ as _sdk_version
 
 from daydream import backends as core, clock
-from daydream.backends.driver import selection_identity
+from daydream.backends.driver import current_lifecycle, selection_identity
 from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint, exempt_loopback_from_proxy
-from daydream.backends.lifecycle import current_lifecycle
 from daydream.backends.policy import Deny, ToolPolicy, evaluate_tool_call, symlink_inventory
 from daydream.config import DEFAULT_CLAUDE_MODEL, TEST_WALL_BUDGET_S
 from daydream.host_tools import MAX_RESULT_BYTES, HostToolFatal, HostToolRejected, UnsubmittedTurn
