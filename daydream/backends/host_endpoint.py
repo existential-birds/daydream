@@ -139,8 +139,8 @@ class McpHostEndpoint(HostToolEndpoint):
         from mcp.server.lowlevel import Server  # noqa: PLC0415
         from mcp.server.streamable_http_manager import StreamableHTTPSessionManager  # noqa: PLC0415
 
-        tools = [types.Tool(name=name, description=self.description(name), input_schema=schema, _meta=self._tool_meta)
-                 for name, schema in self.schemas().items()]
+        tools = [types.Tool.model_validate({"name": name, "description": self.description(name), "inputSchema": schema,
+                                            "_meta": self._tool_meta}) for name, schema in self.schemas().items()]
 
         async def list_tools(_ctx: object, _params: object) -> types.ListToolsResult:
             self.ready = True

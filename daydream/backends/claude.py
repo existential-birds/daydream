@@ -82,6 +82,15 @@ def _model_usage(raw: Mapping[str, sdk.ModelUsage]) -> tuple[dict[str, core.Toke
             next(iter(providers)) if len(providers) == 1 else None)
 
 
+def _total_usage(message: sdk.ResultMessage, models: dict[str, core.TokenUsage], model: str | None,
+                 provider: str | None) -> list[core.AgentEvent]:
+    cost = message.total_cost_usd
+    if cost is None and message.usage is None and not models:
+        return []
+    return [core.UsageEvent(scope="total", usage=_usage(message.usage), cost_usd=cost, models=models or None,
+                            cost_source=None if cost is None else "reported", model_name=model, provider_name=provider)]
+
+
 def _host_status(status: sdk.McpStatusResponse) -> tuple[str | None, list[str]]:
     entries = [server for server in status.get("mcpServers", []) if server.get("name") == HOST_SERVER]
     if len(entries) != 1:
@@ -244,11 +253,7 @@ class _Invocation:
         if self.binding is not None:
             # Host acceptance is the result (result_event); native completion settles it separately.
             self.binding.native_settled = self.binding.accepted and not message.is_error
-        cost = message.total_cost_usd
-        events: list[core.AgentEvent] = [core.UsageEvent(
-            scope="total", usage=_usage(message.usage), cost_usd=cost, cost_source=None if cost is None else "reported",
-            models=models or None, model_name=self.last_model, provider_name=provider,
-        )] if cost is not None or message.usage is not None or models else []
+        events = _total_usage(message, models, self.last_model, provider)
         self.terminal = self.result_event(message.structured_output, provider, message)
         if message.is_error:
             self.failure = (None if self.binding is None else self.binding.fatal_error) or ClaudeAgentError(

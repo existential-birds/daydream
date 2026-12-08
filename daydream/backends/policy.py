@@ -124,15 +124,7 @@ def _expands(tokens: list[str]) -> bool:
     return any(("$" in token or "`" in token) and not _SINGLE_QUOTED.fullmatch(token) for token in tokens)
 
 
-def is_read_only_command(command: str) -> bool:
-    """One allowlisted command without shell controls, leading subshells or Git output writes."""
-    stripped = command.strip()
-    controls = _tokens(stripped, posix=False) if stripped and not {"\n", "\r"} & set(command) else None
-    argv = _tokens(stripped, posix=True) if controls else None
-    if not controls or not argv or controls[0] in {"(", ")"} or _CONTROL_TOKENS & set(controls):
-        return False
-    if _expands(controls):
-        return False
+def _allowlisted(argv: list[str]) -> bool:
     for family in READ_ONLY_BASH_ALLOWLIST:
         words = shlex.split(family)
         if argv[:len(words)] == words:
@@ -140,6 +132,16 @@ def is_read_only_command(command: str) -> bool:
             rest = rest[:rest.index("--")] if "--" in rest else rest
             return not (family.startswith("git ") and any(t == "--output" or t.startswith("--output=") for t in rest))
     return False
+
+
+def is_read_only_command(command: str) -> bool:
+    """One allowlisted command without shell controls, leading subshells or Git output writes."""
+    stripped = command.strip()
+    controls = _tokens(stripped, posix=False) if stripped and not {"\n", "\r"} & set(command) else None
+    argv = _tokens(stripped, posix=True) if controls else None
+    if not controls or not argv or controls[0] in {"(", ")"} or _CONTROL_TOKENS & set(controls):
+        return False
+    return not _expands(controls) and _allowlisted(argv)
 
 
 def _strings(value: object) -> Iterator[str]:
