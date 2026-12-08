@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from daydream.json_utils import canonical_json
 from daydream.operator_instructions import OPERATOR_GUIDANCE_LINE
+from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 
 if TYPE_CHECKING:
     from daydream.operator_instructions import OperatorInstructions
@@ -268,7 +269,7 @@ def build_dispatch_instructions(
         + "\nReview strategy:\n"
         + strategy_text
         + operator_block
-        + f"\nThis dispatch's host token: {token}\n"
+        + f"\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"
     )
 
 

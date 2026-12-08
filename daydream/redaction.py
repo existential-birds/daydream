@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+from daydream.redaction_filters import LineQuoteScanner, is_exempt_block, is_exempt_pair, redact_env_var
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
@@ -53,7 +55,7 @@ _REDACTION_RULES: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], s
     (_QUERY_CREDENTIAL, r"\1\2=[REDACTED_CREDENTIAL]"),
     (_PEM_KEY, _PEM_KEY_REDACTED_MARKER),
     (_PEM_TAIL, _PEM_KEY_REDACTED_MARKER),
-    (_ENV_VAR, r"\1=[REDACTED_ENV_VAR]"),
+    (_ENV_VAR, redact_env_var),
     (_API_KEY, "[REDACTED_API_KEY]"),
     (_JWT, "[REDACTED_JWT]"),
     (_HOME_PATH, r"\1[REDACTED_USER]"),
@@ -104,31 +106,40 @@ def _sensitive_text(value: str) -> str:
     return " ".join(markers) or _CREDENTIAL
 
 
-def _block_span(text: str, start: int) -> tuple[int, str] | None:
+def _block_span(text: str, pair: re.Match[str], *, armed: bool) -> tuple[int, str] | None:
     """End and replacement of a bracketed (quote-aware, else to text end), JSON-escaped string or YAML block value."""
+    start = pair.end()
     if text.startswith(("[", "{"), start) and not _MARKER_PATTERN.match(text, start):
-        depth = 0
+        end, depth = len(text), 0
         for token in _BRACKET_TOKEN.finditer(text, start):
             depth += {"[": 1, "{": 1, "]": -1, "}": -1}.get(token.group(), 0)
             if depth == 0:
-                return token.end(), f'"{_CREDENTIAL}"'
-        return len(text), f'"{_CREDENTIAL}"'
+                end = token.end()
+                break
+        return None if not armed and is_exempt_block(text, pair, start, end) else (end, f'"{_CREDENTIAL}"')
     if escaped := re.match(r'\\+"', text[start:start + 64]):  # a JSON-escaped string ends at its own quote depth
         close = next(re.compile(rf'(?<!\\){re.escape(escaped[0])}|\Z').finditer(text, start + len(escaped[0])))
         return close.end(), f"{escaped[0]}{_CREDENTIAL}{escaped[0]}"
-    return (block.end(), f'"{_CREDENTIAL}"') if (block := _YAML_BLOCK.match(text, start)) else None
+    block = _YAML_BLOCK.match(text, start)
+    if block is None or (not armed and is_exempt_block(text, pair, start, block.end())):
+        return None
+    return block.end(), f'"{_CREDENTIAL}"'
 
 
-def _value_span(text: str, start: int, *, colon: bool) -> tuple[int, str] | None:
+def _value_span(
+    text: str, pair: re.Match[str], quotes: LineQuoteScanner, *, armed: bool
+) -> tuple[int, str] | None:
     """Return a sensitive value's end and replacement; bare colon values need a boundary ("token: is ready")."""
-    if (span := _block_span(text, start)) is not None:
+    if (span := _block_span(text, pair, armed=armed)) is not None:
         return span
-    value = _VALUE.match(text, start)
-    quoted, single, scheme, token, bare = value.groups() if value else (None,) * 5
+    value = _VALUE.match(text, pair.end())
+    if value is None or (not armed and is_exempt_pair(text, pair, value, quotes)):
+        return None
+    quoted, single, scheme, token, bare = value.groups()
     raw = next((group for group in (quoted, single, token, bare) if group is not None), "")
     safe = _sensitive_text(raw)
-    if value is None or not raw or safe == raw or (
-            bare is not None and colon and not _COLON_VALUE_END.match(text, value.end())):
+    if not raw or safe == raw or (
+            bare is not None and ":" in pair.group(3) and not _COLON_VALUE_END.match(text, value.end())):
         return None
     if scheme:
         return value.end(), f"{scheme} {safe}"
@@ -138,7 +149,7 @@ def _value_span(text: str, start: int, *, colon: bool) -> tuple[int, str] | None
 
 def _redact_pairs(text: str) -> str:
     """Redact sensitive key/value pairs; scanning resumes inside every public value."""
-    out, position = list[str](), 0
+    out, position, quotes = list[str](), 0, LineQuoteScanner(text)
     # A native tag anywhere (even in a truncated, quoted or prose-embedded record) arms its fields, but only at
     # its own escape depth, so a quoted nested record cannot arm outer keys.
     native = {(len(depth), field) for depth, name, kind in _NATIVE_TAG.findall(text) if _unescaped(name) == "type"
@@ -148,7 +159,7 @@ def _redact_pairs(text: str) -> str:
         armed = (len(pair.group(1).rstrip("'\"")), key) in native
         if pair.start() < position or not (armed or is_sensitive_key(key)):
             continue
-        span = _value_span(text, pair.end(), colon=":" in pair.group(3))
+        span = _value_span(text, pair, quotes, armed=armed)
         if span is not None:
             out += [text[position:pair.end()], span[1]]
             position = span[0]
