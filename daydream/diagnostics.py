@@ -87,7 +87,6 @@ def _bounded(value: str) -> str:
 
 
 def _scrub(text: str, environ: Mapping[str, str] | None) -> str:
-    """Redact structured secrets and the operator's literal credentials."""
     return redact(text, literals=environment_secrets(os.environ if environ is None else environ)).value
 
 

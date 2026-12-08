@@ -121,7 +121,7 @@ def test_cli_main_pre_config_failure_diagnoses_only_with_a_real_verbose_token(
 ) -> None:
     """Only an actual ``--verbose`` argv token (not ``--verbose=``, ``--log`` or after ``--``) diagnoses."""
     silence(monkeypatch)
-    monkeypatch.setattr("daydream.commands.common._resolve_cli_observability", _denied_observability)
+    monkeypatch.setattr("daydream.commands.review._resolve_cli_observability", _denied_observability)
     target = str(git_repo)
     for argv, verbose in ((["--verbose", target], True), (["review", "--verbose", target], True), ([target], False),
                           ([target, "--", "--verbose"], False)):

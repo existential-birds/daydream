@@ -44,7 +44,6 @@ if TYPE_CHECKING:
 
 
 def _summary_paths(path: Path) -> list[Path] | str:
-    """The evidence documents under *path*, or why it names none."""
     if path.is_file():
         return [path] if path.name.endswith(DOCUMENT_SUFFIX) else (
             f"file must be a {DOCUMENT_SUFFIX} evidence document: {path}")

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, ClassVar
 from daydream.agent import console
 from daydream.artifacts.session import artifact_dir_for
 from daydream.backends import AuditIsolationError
-from daydream.commands import common
+from daydream.commands import review
 from daydream.config import DEFAULT_CLAUDE_MODEL, DEFAULT_CODEX_MODEL
 from daydream.evidence.models import DaydreamRunFlow
 from daydream.evidence.recorder import current_session_id
@@ -201,7 +201,7 @@ def _parser(*, plan: bool) -> argparse.ArgumentParser:
     parser.add_argument("--scope", metavar="SERVICE_OR_GLOB", help=(
         "Restrict the audit to one service, a glob over service roots, or a named group from "
         "[tool.daydream.improve.service_groups]"))
-    common.add_shared_arguments(parser)
+    review.add_shared_arguments(parser)
     return parser
 
 
@@ -212,4 +212,4 @@ def command(argv: list[str]) -> RunSpec:
     args = parser.parse_args(argv[1:] if plan else argv)
     mode = ImprovePlanMode(description=args.description, effort=args.effort, scope=args.scope) if plan \
         else ImproveAuditMode(effort=args.effort, focus=args.focus, scope=args.scope)
-    return common.spec_from_args(parser, args, mode)
+    return review.spec_from_args(parser, args, mode)

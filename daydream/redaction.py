@@ -198,7 +198,6 @@ def scrub_literals(text: str, literals: Iterable[str]) -> str:
 
 
 def _redact_plain(text: str, literals: Iterable[str] = ()) -> str:
-    """Apply the full text policy without decoding JSON."""
     text = scrub_literals(text, literals)
     for pattern, replacement in _REDACTION_RULES:
         text = pattern.sub(replacement, text)

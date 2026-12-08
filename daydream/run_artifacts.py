@@ -241,7 +241,6 @@ def _publish(run_artifacts: RunArtifacts, snapshot: ArtifactTreeSnapshot, select
 
 def _freeze(run_artifacts: RunArtifacts, selected: RunWriteSnapshot | None,
             ) -> tuple[ArtifactTreeSnapshot, RunWriteSnapshot | None, bool]:
-    """Freeze the tree and retained evidence; report whether the freeze dropped a completed child."""
     if selected is None:
         return run_artifacts.session.freeze_unproduced(), None, False
     if run_artifacts.capture.manifest_identity is None:

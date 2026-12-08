@@ -69,8 +69,6 @@ class RunnerExecutionInput:
 
 @dataclass(frozen=True)
 class _Resolved:
-    """Policy resolved before any workspace or GitHub work."""
-
     spec: RunSpec
     repo: RepoConfig
     profile: ResolvedProfile
@@ -239,7 +237,6 @@ async def _owned(resolved: _Resolved, private_base: Path | None) -> int:
 
 
 async def _dispatch(session: RunSession, run_artifacts: RunArtifacts) -> int:
-    """Verify the approved head and call the run mode's orchestrator."""
     spec, work = session.spec, session.work
     approved = spec.review.approved_head_sha
     # Only a flow mode admits an unborn checkout; it has no commit to approve.

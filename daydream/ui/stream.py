@@ -137,8 +137,6 @@ class _CallbackSink(_Sink):
 
 
 class _LiveSink(_Sink):
-    """Rich console output with a status line for in-flight tools."""
-
     def __init__(self, console: Console, *, quiet: bool, structured: bool) -> None:
         super().__init__()
         self.console, self.quiet, self.buffers_text = console, quiet, not structured
