@@ -13,10 +13,7 @@ from daydream.agent import (
     is_environmental_failure,
     resolve_gate,
 )
-from daydream.artifact_visibility import (
-    ArtifactSession,
-    artifact_dir_for,
-)
+from daydream.artifacts.session import ArtifactSession, artifact_dir_for
 from daydream.backends import (
     Backend,
     ContinuationToken,

@@ -232,7 +232,6 @@ ignore_imports = [
     "daydream.extensions.builtins -> daydream.improve.prompts",  # #2059/#2068
     "daydream.extensions.builtins -> daydream.phases.testing",  # #2059
     "daydream.extensions.builtins -> daydream.pr_review",  # #2059
-    "daydream.flows.engine -> daydream.artifact_visibility",  # #2059
     "daydream.flows.engine -> daydream.runner",  # #2059
     "daydream.observability.runtime -> daydream.extensions.registry",  # #2059/#2063
     "daydream.run_config -> daydream.observability.config",  # #2059
@@ -245,13 +244,6 @@ ignore_imports = [
     "daydream.runner -> daydream.phases.inputs",  # #2059
     "daydream.supervision -> daydream.extensions",  # #2059
     "daydream.supervision -> daydream.trajectory",  # #2059
-    # Wave 1: artifact visibility collapse (#2060)
-    "daydream.artifact_visibility -> daydream.agent",  # #2060
-    "daydream.committed_review_output -> daydream.artifact_visibility",  # #2060/#2065
-    "daydream.pr_run_info -> daydream.artifact_visibility",  # #2060/#2064
-    "daydream.prompt_budget -> daydream.artifact_visibility",  # #2060/#2062
-    "daydream.workspace -> daydream.artifact_visibility",  # #2060/#2064
-    "daydream.workspace -> daydream.artifacts.ownership",  # #2060/#2064
     # Wave 1: UI simplification (#2061)
     "daydream.ui.stream -> daydream.backends",  # #2061/#2062
     "daydream.ui.stream -> daydream.backends.codex",  # #2061/#2062

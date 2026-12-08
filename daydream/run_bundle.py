@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 from typing import TYPE_CHECKING
 
-from daydream.artifact_visibility import ArtifactVisibilityError, OutputLabel, manifest_tree
+from daydream.artifacts.models import ArtifactVisibilityError, OutputLabel
 from daydream.config import REVIEW_OUTPUT_FILE
 from daydream.trajectory import (
     DOCUMENT_SUFFIX,
@@ -17,31 +17,20 @@ from daydream.trajectory import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.artifact_visibility import ArtifactEvidenceProvenance, ArtifactTreeSnapshot
+    from daydream.artifacts.models import ArtifactTreeSnapshot
     from daydream.trajectory import RunWriteSnapshot
 
 # DeepArtifact.DIAGRAM and DIAGRAM_MARKDOWN; deep imports this module's caller, so name them here.
 _DIAGRAM_FILES = ("diagram.json", "diagram.md")
 
 
-def validate_frozen_artifacts(artifacts: ArtifactTreeSnapshot) -> None:
-    """Reject a frozen tree that changed before a strict host consumer."""
-    try:
-        actual = manifest_tree(artifacts.root)
-    except (ArtifactVisibilityError, OSError) as exc:
-        raise ArtifactVisibilityError("frozen artifact tree could not be validated") from exc
-    if actual != artifacts.manifest:
-        raise ArtifactVisibilityError("frozen artifact tree changed before finalization")
-
-
 def write_run_bundle(
-    run_dir: Path, *, artifacts: ArtifactTreeSnapshot, provenance: ArtifactEvidenceProvenance,
-    trajectories: RunWriteSnapshot, run_flow: DaydreamRunFlow,
+    run_dir: Path, *, artifacts: ArtifactTreeSnapshot, trajectories: RunWriteSnapshot, run_flow: DaydreamRunFlow,
 ) -> None:
     """Copy checked evidence documents and frozen run outputs into ``run_dir``.
 
-    The registered findings destination is relocated from its live write path
-    into the frozen tree; public output paths are never reconstructed.
+    The registered findings destination is read from its private write path;
+    public output paths are never reconstructed.
     """
     try:
         project_documents(trajectories, run_dir, session_id=artifacts.session_id)
@@ -50,12 +39,9 @@ def write_run_bundle(
     findings = [route for route in artifacts.destinations if route.label is OutputLabel.FINDINGS_OUTPUT]
     findings_src: Path | None = None
     if findings:
-        if len(findings) != 1 or findings[0].frozen_path is None:
+        if len(findings) != 1 or not findings[0].write_path.is_relative_to(artifacts.root):
             raise ArtifactVisibilityError("frozen artifact destination is malformed")
-        try:
-            findings_src = artifacts.root / findings[0].frozen_path.relative_to(provenance.live_root)
-        except ValueError as exc:
-            raise ArtifactVisibilityError("frozen artifact destination escaped its run") from exc
+        findings_src = findings[0].write_path
     _copy_run_artifacts(artifacts.root, run_dir, diagram_only=run_flow is DaydreamRunFlow.DIAGRAM,
                         findings_src=findings_src)
 

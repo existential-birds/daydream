@@ -11,7 +11,6 @@ from typing import Any
 import pytest
 
 from daydream import git_ops, runner
-from daydream.artifact_visibility import private_root_locations
 from daydream.backends import BackendExecutionInput, create_backend as real_create_backend
 from daydream.config import PHASE_DEFAULT_MODELS
 from daydream.config_file import DaydreamFileConfig
@@ -82,7 +81,7 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
     config = config_for(target, diagram="auto", file_config=DaydreamFileConfig(
         backend="codex", phases=phases,
     ), frozen_author_description=FrozenAuthorDescription(git(target, "rev-parse", "HEAD"), "EMBEDDER_STATED_INTENT"))
-    roots = private_root_locations(base=tmp_path / "private")
+    private_base = tmp_path / "private"
     delivered: list[FinalizedReview] = []
     if phase == "arbiter":
         # Embedder-supplied author text over its bound, or frozen for another head than the approved one,
@@ -92,12 +91,12 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
         for description, refusal in ((FrozenAuthorDescription(head, "!" * 65_537), "exceeds its encoded UTF-8 bound"),
                                      (FrozenAuthorDescription("0" * 40, "intent"), "does not match analyzed HEAD")):
             assert await runner.run(replace(supported, frozen_author_description=description), execution=execution,
-                                    private_roots=roots, review_result_handler=delivered.append) == 1
+                                    private_base=private_base, review_result_handler=delivered.append) == 1
             assert refusal in " ".join(capsys.readouterr().out.split())
         assert created == [] and delivered == [] and backend.calls == []
         assert not (target / ".daydream").exists() and not (tmp_path / "private").exists()
     else:
-        assert await runner.run(config, execution=execution, private_roots=roots,
+        assert await runner.run(config, execution=execution, private_base=private_base,
                                 review_result_handler=delivered.append) == 0
         assert set(created) == {"codex"}
         printed = " ".join(capsys.readouterr().out.replace("│", " ").split())
@@ -140,7 +139,7 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
         # refused when the review is planned: the run fails and no model is asked.
         calls = len(backend.calls)
         stale = replace(config, frozen_author_description=FrozenAuthorDescription("0" * 40, "intent"))
-        assert await runner.run(stale, execution=execution, private_roots=roots) == 1
+        assert await runner.run(stale, execution=execution, private_base=private_base) == 1
         assert "does not match analyzed HEAD" in " ".join(capsys.readouterr().out.replace("│", " ").split())
         assert len(backend.calls) == calls
         # The recorded reviewer model is read with the execution input of the backend that reviews.
@@ -152,6 +151,6 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
         on_pi = replace(config, dataset_capture=True, dataset_store_path=store.root, file_config=DaydreamFileConfig(
             backend="codex", phases={"review": {"backend": "pi"}}))
         assert await runner.run(on_pi, execution=replace(execution, backends={"pi": inputs["pi"]}),
-                                private_roots=roots) == 0
+                                private_base=private_base) == 0
         (record,) = read_records(store).runs
         assert record["provenance"]["effective_configuration"]["review_model"] == "embedded-pi-default"

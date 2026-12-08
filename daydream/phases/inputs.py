@@ -4,11 +4,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from daydream import git_ops
-from daydream.artifact_visibility import (
-    ArtifactVisibilityError,
-    artifact_dir_for,
-    artifact_session_active,
-)
+from daydream.artifacts.models import ArtifactVisibilityError
+from daydream.artifacts.session import artifact_dir_for, artifact_session_active
 from daydream.backends import READ_ONLY_BASH_ALLOWLIST, Backend
 from daydream.git_ops import BranchNotFoundError, GitError
 from daydream.prompt_budget import (

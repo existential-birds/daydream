@@ -10,13 +10,9 @@ from typing import Any, cast
 import pytest
 
 from daydream import git_ops
-from daydream.artifact_visibility import (
-    ArtifactVisibilityError,
-    operational_worktree_root,
-    private_root_locations,
-    resolve_private_workspace_owner,
-)
-from daydream.artifacts import ownership as artifact_ownership
+from daydream.artifacts import workspace_owner as artifact_ownership
+from daydream.artifacts.models import ArtifactVisibilityError
+from daydream.artifacts.workspace_owner import operational_worktree_root, resolve_private_workspace_owner
 from daydream.cli import main as cli_main
 from daydream.improve.assemble import (
     AssemblyIssue,
@@ -95,18 +91,18 @@ def head_sha(repo: Path) -> str:
 
 
 @pytest.fixture
-def private_locations(tmp_path: Path) -> Any:
-    """Private artifact/operational roots isolated to this test's tmp path."""
-    return private_root_locations(base=tmp_path / "private")
+def private_base(tmp_path: Path) -> Path:
+    """Private workspace storage isolated to this test's tmp path."""
+    return tmp_path / "private"
 
 
 @pytest.fixture
-def owner(repo: Path, private_locations: Any) -> Any:
-    return resolve_private_workspace_owner(repo, locations=private_locations)
+def owner(repo: Path, private_base: Path) -> Any:
+    return resolve_private_workspace_owner(repo, base=private_base)
 
 
 def _operational_root(repo: Path) -> Path:
-    return operational_worktree_root(resolve_private_workspace_owner(repo, locations=private_root_locations()))
+    return operational_worktree_root(resolve_private_workspace_owner(repo))
 
 
 def _forbid_default_private_base(monkeypatch: pytest.MonkeyPatch, reason: str = "unexpected default lookup") -> None:
@@ -660,7 +656,7 @@ def test_plan_anchor_git_timeout_blocks_plan(
 def test_plan_write_session_rejects_wrong_owner_before_mutation(tmp_path: Path,) -> None:
     repo, head_sha = _repo(tmp_path / "target")
     other, _ = _repo(tmp_path / "other")
-    owner = resolve_private_workspace_owner(other, locations=private_root_locations(base=tmp_path / "private"),)
+    owner = resolve_private_workspace_owner(other, base=tmp_path / "private")
     plans_dir = repo / "daydream_plans"
     with pytest.raises(ArtifactVisibilityError, match="Git identity"):
         PlanWriteSession(plans_dir, planned_at=head_sha, private_workspace_owner=owner)
@@ -668,7 +664,7 @@ def test_plan_write_session_rejects_wrong_owner_before_mutation(tmp_path: Path,)
 
 
 def test_concurrent_runs_prune_does_not_destroy_live_reanchored_plan(
-    repo: Path, head_sha: str, owner: Any, private_locations: Any,
+    repo: Path, head_sha: str, owner: Any, private_base: Path,
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(sys, "argv", ["daydream", "improve", "list-reanchored", str(repo)])
@@ -689,8 +685,8 @@ def test_concurrent_runs_prune_does_not_destroy_live_reanchored_plan(
     assert first.status == second.status == "written"
     assert Path(first.path or "") == worktree / "daydream_plans/001-batch-catalog-queries.md"
     assert Path(second.path or "") == worktree / "daydream_plans/002-catalog-observability.md"
-    assert not worktree.is_relative_to(repo) and not worktree.is_relative_to(owner.artifact_state_root)
-    assert {path.name for path in private_locations.operational_workspaces.iterdir()} == {owner.workspace_key}
+    assert not worktree.is_relative_to(repo) and not worktree.is_relative_to(owner.runs)
+    assert {path.name for path in (private_base / "workspaces").iterdir()} == {owner.workspace_key}
     assert git_ops.worktree_lock_mtime(worktree) is not None
     plans_dir = repo / "daydream_plans"
     main_bytes = {path.name: path.read_bytes() for path in plans_dir.glob("[0-9][0-9][0-9]-*.md")}
@@ -824,7 +820,7 @@ def test_reanchor_scans_reject_linked_legacy_namespace_before_mutation(repo: Pat
     assert canary.read_bytes() == b"outside operator bytes\x00"
     assert namespace.read_bytes() == b"operator namespace bytes\x00"
     assert git(repo, "worktree", "list", "--porcelain") == before
-    assert not (owner.operational_state_root / "operational" / external.name).exists()
+    assert not (owner.worktrees / external.name).exists()
 
 
 def test_planner_credentials_are_redacted_in_plan_prose_and_the_plan_index(repo: Path, head_sha: str) -> None:

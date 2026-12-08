@@ -11,7 +11,6 @@ from typing import Any
 import pytest
 
 from daydream import git_ops, runner
-from daydream.artifact_visibility import private_root_locations
 from daydream.backends import BackendExecutionInput
 from daydream.config_file import DaydreamFileConfig
 from daydream.github_app import GitHubExecutionInput
@@ -90,7 +89,7 @@ async def test_runner_injected_execution_reaches_a_real_custom_flow_with_one_bac
         trajectory_path=tmp_path / RUN_DOCUMENT_NAME,
     )
     result = await runner.run(
-        config, execution=execution, private_roots=private_root_locations(base=tmp_path / "private"),
+        config, execution=execution, private_base=tmp_path / "private",
     )
     assert result == 0
     assert config.pr_repo is None

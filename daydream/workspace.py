@@ -17,15 +17,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, AsyncIterator, Iterable
 
 from daydream import git_ops
-from daydream.artifact_visibility import (
-    ArtifactVisibilityError,
-    PrivateWorkspaceOwner,
+from daydream.artifacts.models import ArtifactVisibilityError, PrivateWorkspaceOwner
+from daydream.artifacts.workspace_owner import (
+    CodeWorkspace,
     operational_worktree_root,
-    private_root_locations,
     resolve_private_workspace_owner,
     validate_private_workspace_owner,
 )
-from daydream.artifacts.ownership import WorkspaceOwnership
 from daydream.config_file import load_toml_or_empty
 from daydream.git_ops import BranchNotFoundError, GitError
 
@@ -92,7 +90,6 @@ class WorkContext:
     head_sha: str | None
     is_ephemeral: bool
     run_id: str
-    ownership: WorkspaceOwnership | None = field(default=None, kw_only=True, repr=False, compare=False)
     captured_source: CapturedSource | None = field(default=None, kw_only=True, repr=False, compare=False)
     review_pr: PRInfo | None = field(default=None, kw_only=True, repr=False, compare=False)
     reviewed_worktree: str | None = field(default=None, kw_only=True, repr=False, compare=False)
@@ -105,6 +102,11 @@ class WorkContext:
     def is_unborn(self) -> bool:
         """True only for an explicitly admitted improve-only unborn checkout."""
         return self.head_sha is None
+
+    @property
+    def checkout(self) -> Path | CapturedSource:
+        """What the run's models read: the captured source when there is one, else ``repo``."""
+        return self.repo if self.captured_source is None else self.captured_source
 
 
 
@@ -135,95 +137,91 @@ async def open_workspace(
     """
     git_ops.assert_is_worktree(source)
     if private_owner is None:
-        private_owner = resolve_private_workspace_owner(
-            source,
-            locations=private_root_locations(),
-        )
+        private_owner = resolve_private_workspace_owner(source)
     else:
         validate_private_workspace_owner(private_owner, source=source)
     source = private_owner.source
-    with WorkspaceOwnership(private_owner) as ownership:
-        reject_public_operational_storage(source)
+    source_code = CodeWorkspace(source)
+    reject_public_operational_storage(source)
 
-        if allow_unborn and ownership.source_code.run(lambda: git_ops.is_unborn_head(source)):
-            if branch is not None or base is not None or force_ephemeral:
-                raise UnbornWorkspaceError("unborn improve requires an in-place checkout without branch/base overrides")
-            symbolic = ownership.source_code.run(lambda: git_ops.symbolic_head(source, strict=True))
-            if symbolic is None:
-                raise UnbornWorkspaceError("unborn improve requires a symbolic HEAD")
-            yield WorkContext(
-                repo=source, source=source, base_branch=symbolic, base_sha=None,
-                head_branch=symbolic, head_sha=None, is_ephemeral=False, run_id=_make_run_id(), ownership=ownership,
-            )
-            return
+    if allow_unborn and source_code.run(lambda: git_ops.is_unborn_head(source)):
+        if branch is not None or base is not None or force_ephemeral:
+            raise UnbornWorkspaceError("unborn improve requires an in-place checkout without branch/base overrides")
+        symbolic = source_code.run(lambda: git_ops.symbolic_head(source, strict=True))
+        if symbolic is None:
+            raise UnbornWorkspaceError("unborn improve requires a symbolic HEAD")
+        yield WorkContext(
+            repo=source, source=source, base_branch=symbolic, base_sha=None,
+            head_branch=symbolic, head_sha=None, is_ephemeral=False, run_id=_make_run_id(),
+        )
+        return
 
-        is_ephemeral = force_ephemeral or branch is not None
-        operational_root = (
-            operational_worktree_root(private_owner) if is_ephemeral else None
+    is_ephemeral = force_ephemeral or branch is not None
+    operational_root = (
+        operational_worktree_root(private_owner) if is_ephemeral else None
+    )
+
+    if is_ephemeral:
+        # Fetch from the source -- the ephemeral worktree does not exist yet.
+        source_code.run(lambda: git_ops.fetch(source))
+
+    resolved_ref = source_code.run(lambda: _resolve_ref(source, branch)) if is_ephemeral else None
+    base_branch = source_code.run(lambda: _resolve_base(source, branch, base, auth=auth))
+
+    run_id = _make_run_id()
+    worktree_path: Path | None = None
+
+    try:
+        if is_ephemeral:
+            assert resolved_ref is not None  # narrows for the type-checker
+            assert operational_root is not None
+            worktree_path = operational_root / run_id
+            source_code.run(lambda: git_ops.worktree_add(source, worktree_path, resolved_ref, detach=True))
+            repo = worktree_path
+        else:
+            repo = source
+
+        # Validate the resolved base exists relative to the working repo.
+        # --base accepts any commit-ish (SHA, tag, relative expr), so use
+        # ref_exists rather than the named-ref-only branch_exists.
+        code = CodeWorkspace(repo)
+        if is_ephemeral:
+            source_code.run(lambda: code.run(lambda: copy_files_into_ephemeral(
+                source, repo, extra=extra_copy, skip=skip_tests,
+            )))
+        if not code.run(lambda: git_ops.ref_exists(repo, base_branch)):
+            raise BranchNotFoundError(f"base ref '{base_branch}' not found in {repo}")
+
+        base_sha = code.run(lambda: git_ops.merge_base(repo, base_branch))
+        if base_sha is None:
+            raise BranchNotFoundError(f"could not resolve merge-base for '{base_branch}' in {repo}")
+
+        head_sha = code.run(lambda: git_ops.head_sha(repo))
+        head_branch = code.run(lambda: git_ops.current_branch(repo))
+
+        ctx = WorkContext(
+            repo=repo,
+            source=source,
+            base_branch=base_branch,
+            base_sha=base_sha,
+            head_branch=head_branch,
+            head_sha=head_sha,
+            is_ephemeral=is_ephemeral,
+            run_id=run_id,
         )
 
-        if is_ephemeral:
-            # Fetch from the source -- the ephemeral worktree does not exist yet.
-            ownership.source_code.run(lambda: git_ops.fetch(source))
+        yield ctx
+    finally:
+        if worktree_path is not None:
+            from daydream.agent import console
+            from daydream.ui import print_warning
 
-        resolved_ref = ownership.source_code.run(lambda: _resolve_ref(source, branch)) if is_ephemeral else None
-        base_branch = ownership.source_code.run(lambda: _resolve_base(source, branch, base, auth=auth))
-
-        run_id = _make_run_id()
-        worktree_path: Path | None = None
-
-        try:
-            if is_ephemeral:
-                assert resolved_ref is not None  # narrows for the type-checker
-                assert operational_root is not None
-                worktree_path = operational_root / run_id
-                ownership.add_worktree(worktree_path, resolved_ref)
-                repo = worktree_path
-            else:
-                repo = source
-
-            # Validate the resolved base exists relative to the working repo.
-            # --base accepts any commit-ish (SHA, tag, relative expr), so use
-            # ref_exists rather than the named-ref-only branch_exists.
-            code = ownership.bind_code(repo)
-            if is_ephemeral:
-                ownership.source_code.run(lambda: code.run(lambda: copy_files_into_ephemeral(
-                    source, repo, extra=extra_copy, skip=skip_tests,
-                )))
-            if not code.run(lambda: git_ops.ref_exists(repo, base_branch)):
-                raise BranchNotFoundError(f"base ref '{base_branch}' not found in {repo}")
-
-            base_sha = code.run(lambda: git_ops.merge_base(repo, base_branch))
-            if base_sha is None:
-                raise BranchNotFoundError(f"could not resolve merge-base for '{base_branch}' in {repo}")
-
-            head_sha = code.run(lambda: git_ops.head_sha(repo))
-            head_branch = code.run(lambda: git_ops.current_branch(repo))
-
-            ctx = WorkContext(
-                repo=repo,
-                source=source,
-                base_branch=base_branch,
-                base_sha=base_sha,
-                head_branch=head_branch,
-                head_sha=head_sha,
-                is_ephemeral=is_ephemeral,
-                run_id=run_id,
-                ownership=ownership,
-            )
-
-            yield ctx
-        finally:
-            if worktree_path is not None:
-                from daydream.agent import console
-                from daydream.ui import print_warning
-
-                try:
-                    ownership.remove_worktree(worktree_path)
-                except ArtifactVisibilityError:
-                    print_warning(console, "Worktree cleanup skipped: original source is unavailable or changed.")
-                except GitError:
-                    print_warning(console, "Worktree cleanup failed; the operational worktree was retained.")
+            try:
+                source_code.run(lambda: git_ops.worktree_remove(source, worktree_path, force=True))
+            except ArtifactVisibilityError:
+                print_warning(console, "Worktree cleanup skipped: original source is unavailable or changed.")
+            except GitError:
+                print_warning(console, "Worktree cleanup failed; the operational worktree was retained.")
 
 
 @dataclass(frozen=True)

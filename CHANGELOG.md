@@ -40,6 +40,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING — diagram prompts:** `diagram_sequence` and `diagram_flowchart` prompt overrides no longer
   receive `exploration_dir`, `inline_exploration` or `inline_dependencies`; the diagram-only flow is
   `diagram → post-diagram` ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
+- **BREAKING — artifacts:** `daydream.artifact_visibility` and its `daydream.artifacts` helpers collapse into
+  `daydream.artifacts.{models,workspace_owner,session,fs,retention}`. Private state moves from
+  `~/.daydream/runtime/<workspace>/` to `~/.daydream/workspaces/<sha256(source, git common dir)>/`
+  (runs, worktrees, parked public roots and `.artifact.lock`); earlier private state is not migrated.
+  A run starts with an empty private `.daydream/`; only an in-place run whose models work in the checkout
+  parks the public roots, and a crashed run's parked roots return at the next open. Explicit outputs stay
+  untouched until publication, which replaces each produced file atomically (preserving files the run did not
+  produce) and installs the run's evidence with one directory rename; rollback only unparks. A competing tree
+  that appears while one is parked is refused, keeping both. `open_artifact_session` takes the run's checkout
+  and a `PublicationTarget` (`PublicCheckoutTarget`, `HostedOutputDir` or `PrivateOnly`), and
+  `runner.run(..., private_base=)` replaces `private_roots=`
+  ([#2060](https://github.com/existential-birds/daydream/issues/2060)).
 
 ### Removed
 

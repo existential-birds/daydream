@@ -24,15 +24,12 @@ import anyio
 import jsonschema
 
 from daydream import agent, clock, git_ops
-from daydream.artifact_visibility import (
-    ArtifactDisposition,
-    ArtifactVisibilityError,
-    OutputLabel,
-    open_artifact_session,
-    private_root_locations,
+from daydream.artifacts.models import ArtifactVisibilityError, HostedOutputDir, PublicCheckoutTarget
+from daydream.artifacts.session import open_artifact_session
+from daydream.artifacts.workspace_owner import (
+    operational_worktree_root,
     resolve_private_workspace_owner,
 )
-from daydream.artifacts.ownership import WorkspaceOwnership, operational_worktree_root
 from daydream.backends import Backend, BackendExecutionInput, effective_fanout_concurrency
 from daydream.committed_review_model import (
     ADMIT_TOOL,
@@ -1740,9 +1737,7 @@ async def _run_committed_review(
     )
     if prepared_source is not None:
         source = prepared_source
-    owner = resolve_private_workspace_owner(
-        source, locations=private_root_locations(base=None if hosted is None else hosted.private_base),
-    )
+    owner = resolve_private_workspace_owner(source, base=None if hosted is None else hosted.private_base)
     context = RunContext(InteractionPolicy(interactive=False, quiet=config.quiet))
     async with AsyncExitStack() as lifetime:
         run_id = str(uuid.uuid4())
@@ -1764,66 +1759,40 @@ async def _run_committed_review(
             assert request.immutable_input is not None
             local = request.immutable_input.to_dict()["materialization"]
             captured_root = source
-            # Publish and restore stages stay in private state, never beside the prepared tree.
             original = work = WorkContext(
                 repo=source, source=source, base_branch=local["requested_base_sha"],
                 base_sha=local["comparison_base_sha"], head_branch=None, head_sha=local["head_sha"],
                 is_ephemeral=True, run_id=run_id,
-                ownership=lifetime.enter_context(WorkspaceOwnership(owner, private_stages=True)),
             )
         assert original.head_sha is not None and original.base_sha is not None
         if work.captured_source is None:
             git_ops.validate_committed_worktree(captured_root, original.head_sha)
         lifetime.enter_context(bind_run_context(context))
         session = await lifetime.enter_async_context(open_artifact_session(
-            work, session_id=run_id, owner=owner, retained_runs=retained_runs(config),
+            work.checkout, session_id=run_id, owner=owner, retained_runs=retained_runs(config),
+            # A captured review's model works in its private capture, never in the checkout.
+            publication=PublicCheckoutTarget(hide_during_run=False) if hosted is None
+            else HostedOutputDir(hosted.output_dir),
         ))
-        record_local_trace(session.layout.otel_trace)
+        record_local_trace(session.otel_trace)
         report_path, result_path = session.review_output, session.daydream_dir / "committed-review.json"
         summary_path = session.daydream_dir / "review-summary.json"
         findings_path: Path | None = None
         run_record_path: Path | None = None
         run_record_partial_path: Path | None = None
-        if hosted is None:
-            session.register_destination(source / ".daydream", label=OutputLabel.PUBLIC_DAYDREAM)
-            session.register_destination(source / ".review-output.md", label=OutputLabel.PUBLIC_REVIEW_OUTPUT)
-        else:
-            # All paired/deferred routes share one host-created parent. Register
-            # it before the live trajectory can create it during recording.
-            hosted.output_dir.mkdir(mode=0o700)
-            report_route = session.register_destination(
-                hosted.output_dir / "review-output.md", label=OutputLabel.FINDINGS_OUTPUT,
-            )
-            result_route = session.register_destination(
-                hosted.output_dir / "committed-review.json", label=OutputLabel.FINDINGS_OUTPUT,
-            )
-            summary_route = session.register_destination(
-                hosted.output_dir / "review-summary.json", label=OutputLabel.FINDINGS_OUTPUT,
-            )
-            run_record_route = session.register_destination(
-                hosted.output_dir / "run-record.jsonl", label=OutputLabel.FINDINGS_OUTPUT,
-            )
-            run_record_partial_route = session.register_destination(
-                partial_document_path(hosted.output_dir / "run-record.jsonl"), label=OutputLabel.FINDINGS_OUTPUT,
-            )
-            assert report_route.write_path is not None and result_route.write_path is not None
-            assert summary_route.write_path is not None
-            assert run_record_route.write_path is not None and run_record_partial_route.write_path is not None
-            report_path, result_path, summary_path = (
-                report_route.write_path, result_route.write_path, summary_route.write_path)
-            run_record_path, run_record_partial_path = (
-                run_record_route.write_path, run_record_partial_route.write_path)
+        if hosted is not None:
+            # The session created the hosted directory; every output there is published at finalization.
+            report_path, result_path, summary_path, run_record_path, run_record_partial_path = (
+                session.register_destination(hosted.output_dir / name).write_path for name in (
+                    "review-output.md", "committed-review.json", "review-summary.json", "run-record.jsonl",
+                    partial_document_path(Path("run-record.jsonl")).name))
             if request.immutable_input is not None:
-                findings_route = session.register_destination(
-                    hosted.output_dir / "findings.json", label=OutputLabel.FINDINGS_OUTPUT,
-                )
-                assert findings_route.write_path is not None
-                findings_path = findings_route.write_path
+                findings_path = session.register_destination(hosted.output_dir / "findings.json").write_path
         trajectory = session.register_trajectory_output(
             None if hosted is None else hosted.output_dir / RUN_DOCUMENT_NAME,
         )
         capture = _RunWriteCapture(session_id=run_id)
-        artifacts = _RunArtifacts(session, owner, trajectory, capture, None,
+        artifacts = _RunArtifacts(session, owner, trajectory, capture,
                                   execution_input=inputs_by_kind["discovery"])
         if request.immutable_input is None:
             assert work.captured_source is not None
@@ -1943,7 +1912,7 @@ async def _run_committed_review(
                             try:
                                 frozen = session.freeze(selected)
                             except ArtifactVisibilityError:
-                                if not is_partial or session.layout.frozen_root.exists():
+                                if not is_partial:
                                     raise
                                 frozen = session.freeze_unproduced()
                         else:
@@ -1952,9 +1921,7 @@ async def _run_committed_review(
                         frozen = session.freeze(selected) if selected is not None else session.freeze_unproduced()
                     if clock.monotonic() >= finish:
                         raise TimeoutError("finalization allowance exhausted before installation")
-                    session.finalize_frozen(
-                        frozen, disposition=ArtifactDisposition.PARTIAL_EVIDENCE, publish_public=hosted is None,
-                    )
+                    session.finalize(frozen, action="publish")
                     installed = True
             except Exception as exc:
                 output_error = type(exc).__name__

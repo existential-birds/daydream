@@ -8,7 +8,7 @@ from typing import IO, TYPE_CHECKING, Any, cast
 
 import pytest
 
-from daydream.artifact_visibility import ArtifactVisibilityError
+from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.eval import quality as quality_mod
 from daydream.eval.quality import analyze_quality
 from daydream.git_ops import search_files

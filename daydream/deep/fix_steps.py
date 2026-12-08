@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from daydream import git_ops
 from daydream.agent import console
-from daydream.artifact_visibility import artifact_dir_for, review_output_path_for
+from daydream.artifacts.session import artifact_dir_for, review_output_path_for
 from daydream.config import (
     DEFAULT_GROUP_MAX_SERIAL_ITEMS,
     DEFAULT_GROUP_MAX_WALL_S,

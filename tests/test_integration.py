@@ -55,14 +55,14 @@ async def _wait_for_remote_ci_pids(path: Path, *, runner_task: asyncio.Task[int]
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
 
-def _live_deep_dir(artifact_runtime_root: Path) -> Path:
+def _live_deep_dir(workspaces_root: Path) -> Path:
     """Locate the sole active session: remote CI evidence lives in its private tree."""
-    matches = sorted(artifact_runtime_root.glob("*/runs/*/live/.daydream/deep"))
+    matches = sorted(workspaces_root.glob("*/runs/*/.daydream/deep"))
     assert len(matches) == 1, f"expected exactly one live deep dir, got {matches}"
     return matches[0]
 
 async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
-    tmp_path: Path, artifact_runtime_root: Path, install_backend: Callable[[object], object],
+    tmp_path: Path, workspaces_root: Path, install_backend: Callable[[object], object],
     make_config: Callable[..., "RunConfig"], fake_gh: FakeGh,
 ) -> None:
     """Cancellation reaps the real gh process before durable operator state; a stale handoff never survives."""
@@ -106,7 +106,7 @@ async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
             hook_marker.with_name(hook_marker.name + " pids"), runner_task=task,
         )
         # Mid-run artifacts stay private; the public tree is republished at run end.
-        live_deep = _live_deep_dir(artifact_runtime_root)
+        live_deep = _live_deep_dir(workspaces_root)
         pending = json.loads((live_deep / "remote-ci-verdict.json").read_text())
         assert pending["status"] == "pending"
         assert pending["session_id"] != "old-session"

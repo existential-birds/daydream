@@ -11,7 +11,7 @@ from daydream.pricing import load_user_prices, resolve_prices
 from daydream.trajectory import TrajectoryDocumentIntegrityError
 
 if TYPE_CHECKING:
-    from daydream.artifact_visibility import ArtifactSession
+    from daydream.artifacts.session import ArtifactSession
     from daydream.trajectory import EvidenceRecorder
 
 

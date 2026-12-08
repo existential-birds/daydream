@@ -82,7 +82,7 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
   exporting Harbor-compatible ATIF for benchmarks.
 
 `local` writes `otel-trace.jsonl` (mode 0600) in the run's private directory,
-`~/.daydream/runtime/<workspace>/runs/<session_id>/`, once the artifact session opens.
+`~/.daydream/workspaces/<workspace>/runs/<session_id>/`, once the artifact session opens.
 Each line is one OTLP/JSON `ExportTraceServiceRequest` written as its span ends; the run
 span ends last, so a complete file ends with the root span. The first open, encoding or
 write failure logs one warning naming only the exception type and stops local recording,

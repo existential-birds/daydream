@@ -11,22 +11,20 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 
 from daydream.agent import console
-from daydream.artifact_visibility import (
-    ArtifactDisposition,
-    ArtifactSession,
+from daydream.artifacts.models import (
     ArtifactTreeSnapshot,
     ArtifactVisibilityError,
+    DumpBundle,
     PrivateWorkspaceOwner,
-    RoutedDestination,
     TrajectoryOutputRoute,
-    artifact_session_active,
 )
+from daydream.artifacts.session import ArtifactSession, artifact_session_active
 from daydream.backends import BackendExecutionInput
 from daydream.config import DEFAULT_PI_MODEL
 from daydream.extensions import Registry, UnresolvedExtensionError, get_registry
 from daydream.observability.runtime import associate_run_trajectory
 from daydream.review_profile import resolve_from_runconfig
-from daydream.run_bundle import validate_frozen_artifacts, write_run_bundle
+from daydream.run_bundle import write_run_bundle
 from daydream.run_config import (
     DEEP_FLOW_ALIASES,
     RunConfig,
@@ -39,7 +37,6 @@ from daydream.trajectory import (
     DaydreamRunFlow,
     EvidenceRecorder,
     RunWriteSnapshot,
-    TrajectoryDocumentReference,
     TrajectoryDocumentSnapshot,
     default_trajectory_path,
     get_current_recorder,
@@ -93,16 +90,15 @@ class _RunArtifacts:
     owner: PrivateWorkspaceOwner
     trajectory: TrajectoryOutputRoute
     capture: _RunWriteCapture
-    dump: RoutedDestination | None
     execution_input: BackendExecutionInput | None = field(default=None, kw_only=True, repr=False, compare=False)
     outcomes: _FinalizationOutcomes = field(default_factory=lambda: _FinalizationOutcomes(), init=False)
 
     def write_trajectory_document(
         self, document: TrajectoryDocumentSnapshot, status: Literal["complete", "partial"]
-    ) -> TrajectoryDocumentReference:
-        """Write through the host sink, return its file reference, and retain a closed failure disposition."""
+    ) -> None:
+        """Write through the host sink and retain a closed failure disposition."""
         try:
-            return self.session.write_trajectory_document(self.trajectory, document, status)
+            self.session.write_trajectory_document(self.trajectory, document, status)
         except Exception as exc:
             self.capture.validation_error = _RunSnapshotCaptureError(
                 f"trajectory {status} output failed ({type(exc).__name__})"
@@ -153,19 +149,16 @@ def _open_recorder(
         session_id = str(uuid.uuid4())
         trajectory_path = config.trajectory_path or default_trajectory_path(target_dir, session_id)
     else:
-        session_id = run_artifacts.session.layout.session_id
+        session_id = run_artifacts.session.session_id
         if (
             work is None
             or work.source != run_artifacts.owner.source
-            or work.source != run_artifacts.session.provenance.public_source
+            or work.source != run_artifacts.session.source
             or session_id != run_artifacts.capture.session_id
-            or session_id != run_artifacts.session.provenance.session_id
         ):
             raise ArtifactVisibilityError("recorder artifact identity mismatch")
         # The recorder's target is the public source once a session owns the run.
         target_dir = work.source
-        if run_artifacts.trajectory.full.write_path is None:
-            raise ArtifactVisibilityError("trajectory route has no writable destination")
         # The root evidence document stays private; an explicit output receives a copy.
         trajectory_path = run_document_path(run_artifacts.trajectory.run_dir)
         if run_artifacts.capture.manifest_identity is not None:
@@ -361,7 +354,7 @@ def _finalize_run_artifacts(
         try:
             progress("Restoring run outputs")
             outcomes.publication = "failed"
-            run_artifacts.session.finalize_frozen(snapshot, disposition=ArtifactDisposition.ROLLBACK)
+            run_artifacts.session.finalize(snapshot, action="rollback")
             outcomes.publication = "restored prior outputs"
         except Exception:
             capture(successful=False)
@@ -381,12 +374,11 @@ def _finalize_run_artifacts(
     capture = partial(_capture_dataset, run_artifacts, snapshot=snapshot, selected=selected, config=config,
                       work=work, interrupted=interrupted, progress=progress, dropped_children=dropped_children)
     try:
-        if run_artifacts.dump is not None:
-            _bundle_dump(run_artifacts, run_artifacts.dump, snapshot, selected, run_flow, progress)
-        disposition = ArtifactDisposition.COMPLETE if successful else ArtifactDisposition.PARTIAL_EVIDENCE
+        if isinstance(run_artifacts.session.bundle, DumpBundle):
+            _bundle_dump(run_artifacts, snapshot, selected, run_flow, progress)
         progress("Publishing run outputs")
         outcomes.publication = "failed"
-        run_artifacts.session.finalize_frozen(snapshot, disposition=disposition)
+        run_artifacts.session.finalize(snapshot, action="publish")
         outcomes.publication = "installed"
     except Exception:
         capture(successful=False)
@@ -396,20 +388,18 @@ def _finalize_run_artifacts(
 
 
 def _bundle_dump(
-    run_artifacts: _RunArtifacts, dump: RoutedDestination, snapshot: ArtifactTreeSnapshot,
+    run_artifacts: _RunArtifacts, snapshot: ArtifactTreeSnapshot,
     selected: RunWriteSnapshot, run_flow: DaydreamRunFlow, progress: Callable[[str], None],
 ) -> None:
     """Assemble the dump into its private stage, which publication merges into the destination.
 
     Integrity failures stop publication; any other failure discards the stage, never publishing it partially.
     """
-    stage = run_artifacts.session.finalization_merge_path(dump, snapshot=snapshot)
+    stage = run_artifacts.session.bundle_stage(snapshot)
     run_artifacts.outcomes.bundle = "failed"
     progress("Assembling run bundle")
     try:
-        # finalize_frozen re-checks the frozen tree before it merges this stage.
-        write_run_bundle(stage, artifacts=snapshot, provenance=run_artifacts.session.provenance,
-                         trajectories=selected, run_flow=run_flow)
+        write_run_bundle(stage, artifacts=snapshot, trajectories=selected, run_flow=run_flow)
     except ArtifactVisibilityError:
         raise
     except Exception as exc:
@@ -439,15 +429,13 @@ def _capture_dataset(
     if dropped_children:
         print_error(console, "Data Collection", "Run evidence lost a completed child trajectory; nothing was captured.")
         return
-    validate_frozen_artifacts(snapshot)
     try:
         capture_run_record(
             artifacts=snapshot, artifact_session=run_artifacts.session, selected=selected,
             original_task=run_artifacts.capture.original_task,
             identity=run_artifacts.capture.manifest_identity, config=config, work=work,
             outcome="interrupted" if interrupted else "success" if successful else "failed",
-            forbidden_store_roots=(run_artifacts.owner.artifact_state_root.parent,
-                                   run_artifacts.owner.operational_state_root.parent),
+            forbidden_store_roots=(run_artifacts.owner.root,),
         )
     except Exception as exc:
         print_error(console, "Data Collection", f"Run evidence could not be persisted ({type(exc).__name__}).")
@@ -469,5 +457,4 @@ def _capture_dataset(
                     outcomes.upload = "uploaded"
             except Exception as exc:
                 print_error(console, "Data Collection", f"Run evidence upload failed ({type(exc).__name__}).")
-    validate_frozen_artifacts(snapshot)
 

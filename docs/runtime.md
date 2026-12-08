@@ -261,7 +261,7 @@ Investigation work takes the profile's `strategies."discovery.generic_fallback"`
 
 The run's artifact session stages the report then atomically writes the
 [versioned](#captured-local-source) `committed-review.json`: claims/challenge evidence, work records, typed coverage,
-[review confidence](#review-confidence), [review risk](#review-risk), [change summary](#change-summary), run/source and complete planned-work identity. Prior/competing bytes survive publication failure.
+[review confidence](#review-confidence), [review risk](#review-risk), [change summary](#change-summary), run/source and complete planned-work identity. Prior outputs survive publication failure.
 `CommittedReviewResult.to_dict()` copies the sealed payload; `output_installed`
 and `capture_state` report installation and trajectory independently. Admission,
 native settlement/cleanup, completeness, output, capture and delivery are separate.
@@ -1117,10 +1117,9 @@ The immutable Git owner creates independent storage and materializes raw blobs
 without executing target/ambient hooks, filters, configuration or checkout
 resources. Subsequent source, classification and artifact queries use that inert
 storage; a materialized tree is reached only through `GIT_DIR` and `GIT_WORK_TREE`,
-never through a `.git` inside it, so the tree may belong to another user. Publish and
-restore stages for a prepared tree sit under the artifact owner's state root in
-`private_base/runtime/`, where recovery also looks; teardown removes only the private
-Git storage. This boundary is separate from contribution Git: commit, push and
+never through a `.git` inside it, so the tree may belong to another user. A prepared tree's run
+outputs sit under the artifact owner's root in `private_base/workspaces/`; teardown
+removes only the private Git storage. This boundary is separate from contribution Git: commit, push and
 verification hooks remain mandatory. Host infrastructure isolation still applies.
 
 Immutable analysis and export use only captured/local evidence. They perform no
@@ -1138,9 +1137,8 @@ validate repository, PR, original head, requested base and comparison SHA;
 openness, grants and publication eligibility belong to the external publisher.
 Valid partial findings, unresolved challenges and diagnostics survive failures;
 complete-empty still requires positive complete coverage or host no-diff evidence.
-An irreconcilable competing output raises the artifact owner's explicit recovery
-error while preserving the competing bytes and private sealed evidence. It cannot
-authorize a successful candidate or delivery.
+An output that cannot be installed leaves `output_installed` false and the private
+sealed evidence in place. It cannot authorize a successful candidate or delivery.
 
 This is an additive minor feature under the current `0.y.z` policy. Immutable
 request 1, committed result 2 and findings 3 must be consumed together; ordinary
@@ -1605,79 +1603,56 @@ See [repair jobs](extensions.md#repair-jobs-test-step).
 
 ## Artifacts and recovery
 
-Use the run's single artifact owner/session. Live artifacts are private; finalized
-`.daydream/` and `.review-output.md` belong to the source checkout even when work
-runs in an operational worktree. The private run directory may also hold the
-[`local` trace](observability.md#ownership-and-evidence), written until the run span
-ends after finalization. Join writers before freezing evidence. Tracked
-artifact paths cause refusal; competing bytes survive conflicts. When the source
-identity remains valid, output-publication failure restores prior checkout artifacts.
-Optional run bundle or upload failure preserves completed review outputs and emits
-safe diagnostics.
-An unavailable expected checkout is distinct from a foreign path, symlink,
-wrong filesystem type, or replacement directory. Publication and restoration
-require the original source directory identity, independently of any surviving
-operational worktree. When restoration is unsafe, retain the parked tree,
-frozen bytes, transaction journals and conflict bytes; never recreate the source
-or install into its replacement. Recovery requires the transaction's captured
-source identity; pending older journals without that proof are preserved and
-refused rather than adopted or migrated.
+[`daydream/artifacts/`](../daydream/artifacts/) owns run artifacts: `models.py` (vocabulary
+and session states), `workspace_owner.py` (private root, lock, parking, checkout guards),
+`session.py` (routing, freeze, finalization), `fs.py` (no-follow checks and atomic
+publication) and `retention.py`.
 
-A run publishes only its own `.daydream/runs/<session id>/`. Every other public
-entry, with `.review-output.md`, is the shared set. Opening a session hashes the
-shared set and copies only it into the live tree. `.daydream/` is hidden only while a
-model works in the checkout: an in-place run whose models work there (in-place `--fix`,
-`--diagram-only`, custom flows) renames `.daydream/` and `.review-output.md` into the
-workspace's private state at open (beside the checkout when no rename reaches it); any
-other run, Improve included, leaves them in place until publication parks them the same
-way, so a failed run of that kind restores nothing. Publication checks the parked shared set
-against that baseline, renames the parked `runs/` and this run's evidence into a
-stage on the same filesystem, installs it by rename and deletes the replaced shared
-set; rollback and recovery rename everything back. Publication never copies, hashes or
-deletes earlier evidence; only retention, below, prunes it. A tree that appears in the checkout while one is parked keeps
-both and refuses, naming both paths. Pending transactions of the earlier
-canonical-copy format are preserved and refused with recovery steps; once none is
-pending, the stale `canonical/` copy is deleted.
-`WorkspaceOwnership` holds checkout and Git descriptors from workspace setup
-through cleanup. Its source capability owns strict journal proof and anchored
-publication/restoration operations; its code capability guards live reads and
-Git routing around each operation. Consumers request these operations and retain
-their own refusal, frozen-evidence fallback, or warning response. An artifact
-session borrows this authority; closing that session does not end workspace
-ownership. Standalone analysis holds a temporary code capability with the same
-directory checks, admitting plain directories without requiring Git.
-Ephemeral cleanup verifies the original source and holds its Git common directory
-through subprocess dispatch; inherited Git routing cannot select replacement
-metadata. Unsafe cleanup retains the operational worktree and warns without
-replacing a primary failure.
+Each checkout owns one private root, `~/.daydream/workspaces/<sha256(source, git common
+dir)>/`, holding `runs/`, operational `worktrees/`, any parked public roots and
+`.artifact.lock`. One checkout runs one session at a time: opening takes a non-blocking
+`fcntl.flock` on that lock (opened with `O_NOFOLLOW`, mode `0o600`, never `O_TRUNC`) and
+records the holder's `pid`, `session_id` and `started_at`, cleared before release. A
+contender names the active `PID` and `run` when it can read them and directs the caller to
+wait or run against a separate checkout (`git worktree add <path> <ref>`). A checkout that
+tracks `.daydream/` or `.review-output.md`, or whose public roots are symlinked, is refused.
 
-Each run's private directory, `~/.daydream/runtime/<workspace>/runs/<run id>/`, holds
-the `live/` tree, the `frozen/` copy with `frozen-manifest.json`, and the local trace.
-One checkout runs one active session at a time: session open acquires an exclusive
-non-blocking `fcntl.flock` on `~/.daydream/runtime/<workspace>/.artifact.lock` (opened
-with `O_NOFOLLOW`, mode `0o600`, and never `O_TRUNC`), records holder `pid`, `session_id`,
-and `started_at` JSON metadata, and clears that metadata before `LOCK_UN` on release. A
-concurrent contender reads the holder metadata (tolerating empty or malformed contents),
-names the active `PID` and `run` when available, and directs the caller to wait for the
-active review to finish or run against a separate checkout (`git worktree add <path> <ref>`).
-Run directories are created and finalized only under the exclusive workspace lock, and
-recovery reads transactions, never run directories. So the
-closing session, once it has reconciled and before it releases that lock, bounds the
-workspace's finished runs, both these private directories and the checkout's
-`.daydream/runs/<run id>/` evidence, with one rule: it keeps the newest `retained_runs` of
-them, itself included (default `DEFAULT_RETAINED_RUNS` in [config.py](../daydream/config.py),
-a positive count set in `[tool.daydream]` or `.daydream.toml`; hosted review uses the
-default), and deletes the rest. Private runs are ordered by freeze time or, for an unfrozen
-run, their directory's time; public runs by their directory's time. Each kept private run
-that has a frozen copy loses its `live/` tree, which no consumer reads after freeze;
-capture, bundling and publication have already finished by then. A run named by a
-transaction under `transactions/` or `unreconciled/` keeps every byte and does not count
-toward the bound. A session whose reconciliation failed applies no retention, and a
-checkout without public run evidence, such as a hosted review's, is left alone. Removal
-never follows links and refuses an unsafe tree whole, leaving it in place with a warning;
-retention never fails a run. A pruned public run has another copy only in its
-[run bundle](#run-bundle-destination), if one was retained. Retention touches nothing
-outside the two `runs/` directories: not the dataset store, run bundles or other workspaces.
+A run writes into an empty private `runs/<run id>/`: its `.daydream/`, `.review-output.md`
+and the [`local` trace](observability.md#ownership-and-evidence). Finalized `.daydream/`
+and `.review-output.md` belong to the source checkout even when work runs in an
+operational worktree. The publication target is one of `PublicCheckoutTarget`,
+`HostedOutputDir` (an initially absent directory the session creates; nothing touches the
+checkout) or `PrivateOnly`. Only an in-place run whose models work in the checkout (in-place
+`--fix`, `--diagram-only`, custom flows) hides the public roots: opening renames them into
+the private root (beside the checkout when no rename reaches it) after recording where in
+`parked`. The next open returns a tree a crashed run left parked. A tree that appears in the
+checkout while one is parked keeps both and refuses, naming both paths.
+
+Explicit outputs (`--findings-out`, a `--trajectory` inside the checkout) are written
+privately and stay untouched until publication; an external `--trajectory` pair receives
+live atomic updates. Finalization requires the source directory to be the one the session
+opened (an unavailable checkout is `ArtifactSourceUnavailableError`, a replaced one a
+refusal) and never installs into a replacement. It returns any parked tree, then either
+rolls back, which is only that unparking, or publishes: each produced file replaces its
+destination atomically (`mkstemp`, `fsync`, `os.replace`), preserving files the run did not
+produce, and the run's `.daydream/runs/<run id>/` evidence is installed with one directory
+rename. Symlinked destinations are refused. A run whose publication fails leaves earlier
+outputs in place and records the failure.
+
+`CodeWorkspace` checks a checkout's directory identity and its `.git` link before and
+after each guarded Git operation, so a lost or redirected checkout is reported rather than
+followed. Standalone analysis uses the same guard and admits plain directories. Ephemeral
+cleanup that cannot prove the original source retains the operational worktree and warns
+without replacing a primary failure.
+
+The closing session, still holding the lock, bounds the workspace's finished runs, both
+private `runs/` and the checkout's `.daydream/runs/`: it keeps the newest `retained_runs`,
+itself included (default `DEFAULT_RETAINED_RUNS` in [config.py](../daydream/config.py),
+set in `[tool.daydream]` or `.daydream.toml`; hosted review uses the default), and deletes
+the rest by directory time. Removal never follows links; a run it cannot remove stays with
+a warning, and retention never fails a run. A pruned public run has another copy only in
+its [run bundle](#run-bundle-destination), if one was retained. Retention touches nothing
+outside the two `runs/` directories.
 
 Evidence documents are written to disk as the run proceeds, never held whole in RAM.
 Every run snapshot names each document by reference: its document id, logical path,
@@ -1688,15 +1663,15 @@ read: the referenced prefix is re-read without following links, must match its d
 and is reduced to the document view, and identity-checked reads also verify
 document/session identity. Retaining a snapshot, which also happens from the signal
 handler, checks only reference metadata and performs no I/O. Freeze checks each
-reference in place and against the frozen copy's manifest. A missing or changed child
+reference once, in place, without copying. A missing or changed child
 is dropped from that snapshot with a warning, and its file is left in place; live run
 info drops it from its view the same way. Realistic causes are an older retained
 partial snapshot whose child file a later fork with the same legacy descriptor
 replaced, or an edit in private state. A changed root, or intact bytes with the wrong
 identity, remain fatal freeze errors. A run that lost a child still installs its
 outputs and bundle, but optional dataset capture skips it rather than record
-incomplete evidence. Consumers after freeze read references from the frozen copy,
-where a mismatch is an integrity failure.
+incomplete evidence. Consumers after freeze read the same references, where a
+mismatch is an integrity failure.
 
 Finalization holds one evidence document at a time. The run bundle copies each
 selected document's checked bytes once through its identity-checked read. Dataset capture

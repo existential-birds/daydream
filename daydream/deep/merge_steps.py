@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from daydream.agent import console
-from daydream.artifact_visibility import review_output_path_for
+from daydream.artifacts.session import review_output_path_for
 from daydream.deep.artifacts import (
     DeepArtifact,
 )

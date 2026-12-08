@@ -8,7 +8,7 @@ from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Iterator
 
-from daydream.artifacts.ownership import CodeWorkspace
+from daydream.artifacts.workspace_owner import CodeWorkspace
 from daydream.generated_files import is_generated_file
 from daydream.git_ops import search_files
 from daydream.repository_paths import git_observed_path_is_confined
@@ -638,10 +638,10 @@ def analyze_quality(
             git_workspace=code_workspace.is_git_workspace,
         ))
     workspace = Path(daydream_dir).parent if code_workspace is None else code_workspace
-    with CodeWorkspace.standalone(workspace) as authority:
-        return authority.run(partial(
-            _analyze_workspace_quality, authority.path, candidate_paths, git_workspace=authority.is_git_workspace,
-        ))
+    authority = CodeWorkspace.standalone(workspace)
+    return authority.run(partial(
+        _analyze_workspace_quality, authority.path, candidate_paths, git_workspace=authority.is_git_workspace,
+    ))
 
 
 def _analyze_workspace_quality(

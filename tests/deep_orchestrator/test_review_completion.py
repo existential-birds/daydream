@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -18,7 +17,8 @@ import pytest
 from rich.console import Console
 
 from daydream import git_ops, json_utils, review_reporting, runner
-from daydream.artifact_visibility import ArtifactSession, ArtifactVisibilityError
+from daydream.artifacts.models import ArtifactVisibilityError
+from daydream.artifacts.session import ArtifactSession
 from daydream.dataset import LocalRecordStore
 from daydream.deep import review_terminal
 from daydream.findings import FindingsValidationError, load_findings_artifact
@@ -31,7 +31,7 @@ from tests.harness.dataset import read_records
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import bare_remote, git, init_repo
 from tests.harness.trajectory import read_trajectory
-from tests.test_artifact_visibility import _Entry, _walk_entry
+from tests.harness.tree_manifest import tree_entries
 from tests.test_deep_orchestrator import _pin_findings_pr
 from tests.test_pr_review import _recording_fake_submit
 
@@ -323,7 +323,7 @@ async def test_snapshot_boundaries(
 @pytest.mark.parametrize('fault', ['absent-install', 'prior-install', 'staging', 'later-run-moved-checkout',
                                    'later-run-private-store-lost', 'later-run-sealed-result-touched'])
 async def test_atomic_public_failure(
-    review: ReviewRun, fault: str, artifact_runtime_root: Path, capsys: pytest.CaptureFixture[str],
+    review: ReviewRun, fault: str, workspaces_root: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A failed public install or staging leaves the destination absent or byte-identical to the prior export.
 
@@ -340,7 +340,7 @@ async def test_atomic_public_failure(
             review.repo.rename(repo)
             review.backend._target = repo
         elif fault.endswith('private-store-lost'):
-            shutil.rmtree(artifact_runtime_root.parent)
+            shutil.rmtree(workspaces_root.parent)
         else:
             sealed.write_text(sealed.read_text() + '\n')
         calls = len(review.backend.calls)
@@ -357,20 +357,14 @@ async def test_atomic_public_failure(
     if fault == 'prior-install':
         assert await review.run() == 0
     prior = review.output.read_bytes() if review.output.exists() else None
-    output_parent = review.output.parent.stat()
-    link, stage, allocate = os.link, json_utils._stage_bytes, tempfile.mkstemp
+    replace, stage, allocate = Path.replace, json_utils._stage_bytes, tempfile.mkstemp
     injected: list[bool] = []
     staging_findings = False
-    def fail_link(source: Any, destination: Any, **kwargs: Any) -> None:
-        parent_fd = kwargs.get('dst_dir_fd')
-        anchored_output = False
-        if parent_fd is not None and Path(destination) == Path(review.output.name):
-            parent = os.fstat(parent_fd)
-            anchored_output = (parent.st_dev, parent.st_ino) == (output_parent.st_dev, output_parent.st_ino)
-        if (Path(destination) == review.output or anchored_output) and not injected:
+    def fail_install(staged: Path, destination: Any) -> Path:
+        if Path(destination) == review.output and not injected:
             injected.append(True)
             raise OSError('public install failed')
-        link(source, destination, **kwargs)
+        return replace(staged, destination)
     def observe_stage(path: Path, content: bytes, **kwargs: Any) -> Path:
         nonlocal staging_findings
         staging_findings = b'"terminal_result"' in content
@@ -383,7 +377,7 @@ async def test_atomic_public_failure(
             injected.append(True)
             raise OSError('findings staging failed')
         return allocate(*args, **kwargs)
-    review.patch.setattr(os, 'link', fail_link)
+    review.patch.setattr(Path, 'replace', fail_install)
     if fault == 'staging':
         review.patch.setattr(json_utils, '_stage_bytes', observe_stage)
         review.patch.setattr(tempfile, 'mkstemp', fail_allocation)
@@ -412,8 +406,7 @@ async def test_finalization_boundary(review: ReviewRun, capsys: pytest.CaptureFi
             review.repo.rename(review.tmp / 'removed-source')
             init_repo(review.repo)
             (review.repo / 'replacement.bin').write_bytes(b'replacement\x00\xff')
-            state['replacement_git'] = []
-            _walk_entry(review.repo, review.repo / '.git', state['replacement_git'])
+            state['replacement_git'] = tree_entries(review.repo, review.repo / '.git')
         return real_run(args, **kwargs)
     def observe_stage(path: Path, content: bytes, **kwargs: Any) -> Path:
         nonlocal staging_coverage
@@ -528,7 +521,7 @@ async def test_finalization_boundary(review: ReviewRun, capsys: pytest.CaptureFi
         def fail_publication(*_a: Any, **_k: Any) -> None:
             state['records_before_publication'] = store.record_index()['runs']
             raise ArtifactVisibilityError('public installation failed')
-        review.patch.setattr(ArtifactSession, 'finalize_frozen', fail_publication)
+        review.patch.setattr(ArtifactSession, 'finalize', fail_publication)
     # A retired lens is rewritten in comment mode, where the failed outcome is also posted.
     plans: dict[str, Any] = {}
     comment = {'output_mode': 'comment', 'findings_out': None} if fault == 'retired-lens' else {}
@@ -600,7 +593,7 @@ async def test_finalization_boundary(review: ReviewRun, capsys: pytest.CaptureFi
         ('Grounded defect', 'inline', 2)]
     assert 'Terminal review finalization failed' not in panel
     if fault == 'source-loss':
-        assert not review.repo.exists() and 'artifact source is unavailable' in panel
+        assert not review.repo.exists() and 'is unavailable' in panel
         raw = read_records(store).runs
         # The run exits 1 because its source is gone, so its record cannot say it succeeded.
         assert len(raw) == 1 and raw[0]['outcome'] == 'failed'
@@ -615,8 +608,6 @@ async def test_finalization_boundary(review: ReviewRun, capsys: pytest.CaptureFi
         assert coverage['analyzed_revision']['head_sha'] == review.pr.head_sha
         assert coverage['stack_outcomes'] == result['stack_outcomes']
         return
-    assert 'artifact source directory identity changed' in panel
-    after: list[_Entry] = []
-    _walk_entry(review.repo, review.repo / '.git', after)
-    assert after == state['replacement_git']
+    assert 'was replaced' in panel
+    assert tree_entries(review.repo, review.repo / '.git') == state['replacement_git']
     assert (review.repo / 'replacement.bin').read_bytes() == b'replacement\x00\xff'

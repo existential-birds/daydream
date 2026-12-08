@@ -18,12 +18,9 @@ from typing import Any, cast
 import pytest
 
 from daydream.agent import run_agent
-from daydream.artifact_visibility import (
-    artifact_dir_for,
-    open_artifact_session,
-    private_root_locations,
-    resolve_private_workspace_owner,
-)
+from daydream.artifacts.models import PublicCheckoutTarget
+from daydream.artifacts.session import artifact_dir_for, open_artifact_session
+from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
 from daydream.deep import diagram_steps as deep
 from daydream.deep.diagram_grounding import RepoSymbols
 from daydream.deep.diagram_prompts import _candidate_roots_block, _files_by_module_block
@@ -329,9 +326,11 @@ async def diagram_ctx(tmp_path: Path) -> AsyncIterator[FlowContext]:
     work = WorkContext(repo=repo, source=repo, base_branch="main", base_sha="",
                       head_branch=None, head_sha="", is_ephemeral=False, run_id="session-test")
     owner = resolve_private_workspace_owner(
-        repo, locations=private_root_locations(base=(tmp_path / "private").resolve())
+        repo, base=(tmp_path / "private").resolve()
     )
-    async with open_artifact_session(work, session_id="diagram-advisory", owner=owner) as session:
+    async with open_artifact_session(
+        repo, session_id="diagram-advisory", owner=owner, publication=PublicCheckoutTarget(hide_during_run=True),
+    ) as session:
         dd = artifact_dir_for(repo, session=session, allow_standalone=True)
         deep_dir = dd / "deep"
         deep_dir.mkdir(parents=True, exist_ok=True)
