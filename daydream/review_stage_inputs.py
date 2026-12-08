@@ -1,58 +1,61 @@
-"""The frozen canonical change, its complete review targets and their bounded dispatch batches."""
+"""The frozen canonical change, its complete review targets, their bounded dispatch batches, and the one
+resolver of model evidence selectors against the planned sources and captured revision.
+
+References correspond to frozen review inputs; they are never read receipts or proof of understanding.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from itertools import count
 from typing import TYPE_CHECKING, Literal
 
 from daydream import prompt_budget as inputs
-from daydream.committed_review_model import AssignedRef, FileTarget, HunkTarget, LineRange, ReviewTarget
+from daydream.committed_review_model import (
+    AssignedRef,
+    AssignedSelector,
+    FileTarget,
+    HunkTarget,
+    LineRange,
+    ReviewTarget,
+    SourceRef,
+    SupportingRef,
+    SupportingSelector,
+)
 from daydream.diff_parser import HUNK_HEADER, MINUS_HEADER, PLUS_HEADER, iter_diff_blocks, unquote_git_path
-from daydream.git.models import GitError
+from daydream.git.models import FrozenSourceRejected, GitError, PathAbsentError, blob_bytes
+from daydream.git.repo import GitRepo
+from daydream.git.snapshot import read_blob
+from daydream.host_tools import HostToolFatal, HostToolRejected
+from daydream.redaction import redact_text
+from daydream.repository_paths import git_observed_path_is_confined
+from daydream.review_result import LocalSubject, WorktreeSubject, source_revision
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Iterator, Mapping
     from pathlib import Path
 
     from daydream.git.snapshot import IsolatedRepo
+    from daydream.review_result import AnalyzedSubject
 
 # A file whose diff exceeds this is reviewed hunk by hunk; a larger hunk is paged by review_source.
 TARGET_MAX_BYTES = 24 * 1024
 BATCH_MAX_BYTES = inputs.STAGED_REVIEW_INLINE_MAX_BYTES
 BATCH_MAX_FILES = 4
+MAX_REFS_BYTES = 8192
 _RENAME_FROM = re.compile(r"^rename from (.+)$", re.MULTILINE)
+_SUPPORTING_HINT = "choose a confined UTF-8 regular file and a range inside its lines, or remove this selector"
 type Hunk = tuple[int, int, int, int]
-
-
-def _side_paths(file: str, blocks: list[str]) -> tuple[str, str]:
-    """The old side from a path's first block, the new side from its last."""
-    paths = []
-    for pattern, prefix, block in ((MINUS_HEADER, "a/", blocks[0]), (PLUS_HEADER, "b/", blocks[-1])):
-        header = pattern.search(block)
-        paths.append(unquote_git_path(header[1].rstrip("\t")).removeprefix(prefix) if header else file)
-    renamed = _RENAME_FROM.search(blocks[0])
-    return (unquote_git_path(renamed[1]) if renamed else paths[0]), paths[1]
-
-
-def _hunks(block: str) -> tuple[str, list[tuple[Hunk, str]]]:
-    """A block's header and each hunk's bounds with its exact header-and-body text."""
-    pieces = re.split(r"(?m)^(?=@@ )", block)
-    found = []
-    for piece in pieces[1:]:
-        match = HUNK_HEADER.match(piece)
-        if match is not None:
-            found.append(((int(match[1]), int(match[2] or 1), int(match[3]), int(match[4] or 1)), piece))
-    return pieces[0], found
 
 
 @dataclass(frozen=True)
 class StageInputs:
     """One validated canonical patch, its complete target population and each target's exact diff."""
 
-    canonical: inputs.DiffPointerInput
+    canonical: inputs.CapturedInput
     text: str
     targets: tuple[ReviewTarget, ...]
     diffs: Mapping[str, str]
@@ -72,14 +75,10 @@ class StageInputs:
         for path, block in iter_diff_blocks(text):
             if path in wanted:
                 blocks.setdefault(path, []).append(block)
-        planned: list[ReviewTarget] = []
-        diffs: dict[str, str] = {}
         ids, parts = count(1), count(1)
-        for path in sorted(blocks):
-            for target, diff in _plan_file(path, blocks[path], ids, parts, wanted):
-                planned.append(target)
-                diffs[target.target_id] = diff
-        return cls(canonical, text, tuple(planned), diffs, captured)
+        planned = [pair for path in sorted(blocks) for pair in _plan_file(path, blocks[path], ids, parts, wanted)]
+        return cls(canonical, text, tuple(target for target, _ in planned),
+                   {target.target_id: diff for target, diff in planned}, captured)
 
     def revalidate(self) -> None:
         """Refuse a captured source or canonical input that changed after capture."""
@@ -100,20 +99,31 @@ class StageInputs:
         batches: list[list[str]] = []
         for unit in _components([by_id[target_id] for target_id in target_ids], graph):
             for target_id in unit:
-                current = batches[-1] if batches else None
-                if current is None or not self._fits([*current, target_id], by_id):
+                candidate = [*batches[-1], target_id] if batches else []
+                files = {by_id[member].file for member in candidate}
+                size = sum(len(self.diffs[member].encode()) for member in candidate)
+                if not candidate or len(files) > BATCH_MAX_FILES or size > BATCH_MAX_BYTES:
                     batches.append([])
                 batches[-1].append(target_id)
         return [tuple(batch) for batch in batches]
 
-    def _fits(self, target_ids: list[str], by_id: Mapping[str, ReviewTarget]) -> bool:
-        files = {by_id[target_id].file for target_id in target_ids}
-        size = sum(len(self.diffs[target_id].encode()) for target_id in target_ids)
-        return len(target_ids) == 1 or (len(files) <= BATCH_MAX_FILES and size <= BATCH_MAX_BYTES)
+
+def _side_paths(file: str, blocks: list[str]) -> tuple[str, str]:
+    """The old side from a path's first block, the new side from its last."""
+    paths = []
+    for pattern, prefix, block in ((MINUS_HEADER, "a/", blocks[0]), (PLUS_HEADER, "b/", blocks[-1])):
+        header = pattern.search(block)
+        paths.append(unquote_git_path(header[1].rstrip("\t")).removeprefix(prefix) if header else file)
+    renamed = _RENAME_FROM.search(blocks[0])
+    return (unquote_git_path(renamed[1]) if renamed else paths[0]), paths[1]
 
 
-def _sides(old: str, new: str, hunk: Hunk) -> tuple[tuple[Literal["old", "new"], str, int, int], ...]:
-    return (("old", old, hunk[0], hunk[1]), ("new", new, hunk[2], hunk[3]))
+def _hunks(blocks: list[str]) -> Iterator[tuple[str, Hunk, str]]:
+    for block in blocks:
+        header, *pieces = re.split(r"(?m)^(?=@@ )", block)
+        for piece in pieces:
+            if (match := HUNK_HEADER.match(piece)) is not None:
+                yield header, (int(match[1]), int(match[2] or 1), int(match[3]), int(match[4] or 1)), piece
 
 
 def _plan_file(path: str, blocks: list[str], ids: Iterable[int], parts: Iterable[int],
@@ -121,16 +131,17 @@ def _plan_file(path: str, blocks: list[str], ids: Iterable[int], parts: Iterable
     """A whole-file target when its diff fits one target, else one target per hunk."""
     old_path, new_path = _side_paths(path, blocks)
     whole = "".join(blocks)
-    split = [(header, hunk, body) for header, hunks in map(_hunks, blocks) for hunk, body in hunks]
+    split = list(_hunks(blocks))
     binary = not split and any(line.startswith("Binary files ") for line in whole.split("\n"))
     source_ids = iter(f"source:{n}" for n in ids)
 
     def refs(target_id: str, hunks: list[Hunk]) -> list[AssignedRef]:
+        sides: list[tuple[Literal["old", "new"], str, int, int]] = [
+            side for old_start, old_count, new_start, new_count in hunks
+            for side in (("old", old_path, old_start, old_count), ("new", new_path, new_start, new_count))]
         found = [AssignedRef(source_id=next(source_ids), target_id=target_id, path=side_path, side=side,
                              source_range=LineRange(start=start, end=start + length - 1))
-                 for hunk in hunks
-                 for side, side_path, start, length in _sides(old_path, new_path, hunk)
-                 if length and side_path != "/dev/null"]
+                 for side, side_path, start, length in sides if length and side_path != "/dev/null"]
         return found or [AssignedRef(source_id=next(source_ids), target_id=target_id, path=path, side="diff",
                                      source_range=None)]
 
@@ -168,3 +179,89 @@ def _components(targets: list[ReviewTarget], graph: Mapping[str, set[str]]) -> l
             component.extend(fresh)
         units.append([target_id for path in component for target_id in by_file[path]])
     return units
+
+
+class _UnfrozenWorktree(Exception):
+    """A worktree subject's new side was never frozen, so only its old side is readable."""
+
+
+class SourceResolver:
+    """One submission's source facts: planned assigned sources, plus supporting line counts read once per file."""
+
+    def __init__(self, subject: AnalyzedSubject, root: Path, options: Mapping[str, AssignedRef], *,
+                 captured: IsolatedRepo | None, worktree_snapshot: str | None = None) -> None:
+        self.subject, self.root, self.options, self.captured = subject, root, options, captured
+        self.worktree_snapshot = worktree_snapshot
+        self._lines: dict[tuple[str, str], int] = {}
+
+    def resolve(self, selectors: list[AssignedSelector | SupportingSelector], *, own: frozenset[str] | None = None,
+                require_assigned: bool = True) -> list[SourceRef]:
+        """Canonical references, in selector order; *own* limits assigned selectors to one target's sources."""
+        size = len(json.dumps([s.model_dump(mode="json", exclude_none=True) for s in selectors],
+                              ensure_ascii=False, separators=(",", ":")).encode())
+        if size > MAX_REFS_BYTES:
+            raise HostToolRejected(f"evidence_refs: {size} bytes exceeds {MAX_REFS_BYTES}; cite fewer or shorter "
+                                   "supporting paths")
+        refs = [self._assigned(selector, own) if isinstance(selector, AssignedSelector) else self._supporting(selector)
+                for selector in selectors]
+        if require_assigned and not any(isinstance(ref, AssignedRef) for ref in refs):
+            raise HostToolRejected("evidence_refs: include at least one assigned source_id from source_options; "
+                                   "supporting paths alone cannot identify assigned work")
+        return refs
+
+    def _assigned(self, selector: AssignedSelector, own: frozenset[str] | None) -> AssignedRef:
+        option = self.options.get(selector.source_id)
+        if option is None or (own is not None and selector.source_id not in own):
+            raise HostToolRejected(f"evidence_refs source_id {selector.source_id}: outside this target's assigned "
+                                   "sources; choose a source_id from its source_options")
+        bounds, offered = selector.source_range, option.source_range
+        if bounds is not None and (offered is None or not offered.contains(bounds)):
+            allowed = f"{offered.start}..{offered.end}" if offered is not None else "no line range"
+            raise HostToolRejected(f"evidence_refs source_range for {selector.source_id}: allowed {allowed}; use null "
+                                   "to keep the offered range or choose a contained range with start <= end")
+        return option.model_copy(update={"basis": selector.basis, "source_range": bounds or offered})
+
+    def _supporting(self, selector: SupportingSelector) -> SupportingRef:
+        label = f"evidence_refs supporting path {redact_text(selector.path)[:160]!r} ({selector.side})"
+        if not git_observed_path_is_confined(self.root, selector.path):
+            raise HostToolRejected(f"{label}: path must stay inside the repository; {_SUPPORTING_HINT}")
+        lines = self.line_count(selector.side, selector.path, label)
+        if not lines or not LineRange(start=1, end=lines).contains(selector.source_range):
+            raise HostToolRejected(f"{label}: source_range allowed 1..{lines}; {_SUPPORTING_HINT}")
+        return SupportingRef(path=selector.path, side=selector.side, source_range=selector.source_range,
+                             basis=selector.basis)
+
+    def line_count(self, side: str, path: str, label: str) -> int:
+        """Lines of the UTF-8 blob at the side's pinned revision; storage failure ends the invocation."""
+        key = side, path
+        if key not in self._lines:
+            try:
+                contents = self._contents(side, path)
+                contents.decode("utf-8")
+            except _UnfrozenWorktree as exc:
+                raise HostToolRejected(f"{label}: new-side source is unavailable because the reviewed working edits "
+                                       "were not frozen; choose side old") from exc
+            except (FrozenSourceRejected, PathAbsentError, UnicodeDecodeError) as exc:
+                raise HostToolRejected(f"{label}: no UTF-8 regular blob at the pinned revision; "
+                                       f"{_SUPPORTING_HINT}") from exc
+            except (GitError, OSError) as exc:
+                raise HostToolFatal(f"{label}: pinned source storage is unavailable; this review invocation must "
+                                    "stop", code="input_unavailable") from exc
+            self._lines[key] = contents.count(b"\n") + int(bool(contents) and not contents.endswith(b"\n"))
+        return self._lines[key]
+
+    def _contents(self, side: str, path: str) -> bytes:
+        subject = self.subject
+        if self.captured is not None:
+            if self.captured.revision_for(side) != source_revision(subject, side):
+                raise GitError("captured source differs from analyzed revision")
+            return blob_bytes(self.captured.read(side, path))[1]
+        if isinstance(subject, LocalSubject):
+            raise GitError("captured working source is unavailable; restart review")
+        revision = source_revision(subject, side)
+        if side == "new" and isinstance(subject, WorktreeSubject):
+            # The reviewed new side is the tracked worktree as the diff froze it, never HEAD's blob.
+            if self.worktree_snapshot is None:
+                raise _UnfrozenWorktree
+            revision = self.worktree_snapshot
+        return blob_bytes(read_blob(GitRepo(self.root), revision, path))[1]

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from daydream import clock, review_engine, review_navigation
+from daydream import clock, first_message_context, review_engine
 from daydream.committed_review_model import (
     BuiltChangeSummary,
     RatedRisk,
@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.committed_review_model import Claim, Settings
-    from daydream.review_navigation import Navigator
+    from daydream.first_message_context import Navigator
 
 BASE: dict[str, str | bytes] = {"api.py": "VALUE = 1\nOTHER = 1\n", "caller.py": "TOTAL = 10 / 1\n",
                                 "logo.bin": b"\x00\xff\x02"}
@@ -345,8 +345,8 @@ async def test_navigation_pages_exact_bytes_and_never_mutates_review(
     review = _make_review(tmp_path, {**files, "wide.py": "X = 1\n"},
                           {**dict.fromkeys(files, "VALUE = 0\n"), "wide.py": f"X = '{body}'\n"},
                           historical={"title": "Fix ☃", "body": "", "context": "Captured intent."})
-    monkeypatch.setattr(review_navigation, "CATALOG_PAGE_MAX_BYTES", 300)
-    monkeypatch.setattr(review_navigation, "LOOKUP_PAGE_MAX_BYTES", 64)
+    monkeypatch.setattr(first_message_context, "CATALOG_PAGE_MAX_BYTES", 300)
+    monkeypatch.setattr(first_message_context, "LOOKUP_PAGE_MAX_BYTES", 64)
     nav = review.navigator
     assert nav.descriptor == {"delivery": "review_source", "fields": {
         key: {"bytes": len(text.encode()), "sha256": hashlib.sha256(text.encode()).hexdigest()}

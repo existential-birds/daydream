@@ -8,9 +8,8 @@ import hashlib
 import os
 import stat
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, assert_never
+from typing import TYPE_CHECKING
 
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.backends import Backend, InputTransport
@@ -27,29 +26,19 @@ SANCTIONED_EXACT_INPUT_AGGREGATE_MAX_BYTES = 8_388_608
 # Durable references cost streaming I/O, not model context. Bound that resource
 # independently of captured prompt inputs (one required diff per input set).
 SANCTIONED_DIFF_REFERENCE_MAX_BYTES = 128 * 1024 * 1024
-
-_SANCTIONED_EXACT_HEADER = "Sanctioned phase inputs (read only these exact files):"
-_SANCTIONED_INLINE_HEADER = "Sanctioned phase inputs (captured verbatim):"
-_SANCTIONED_INLINE_CLOSE_TAG = "</sanctioned-input>"
 _OPEN_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-
-type _Identity = tuple[str, Path, str, int, int, int, int]
 
 
 class SanctionedInputUnavailable(ArtifactVisibilityError):
     """A declared model input could not be captured without widening access."""
 
 
-class SanctionedInputTransport(StrEnum):
-    """How one immutable sanctioned-input set reaches a backend on one call."""
-
-    EXACT_PATHS = "exact_paths"
-    INLINE = "inline"
-
-
 @dataclass(frozen=True)
-class _CapturedFile:
-    """One stable UTF-8 regular file bound to the inode revision it was captured from."""
+class CapturedInput:
+    """One stable UTF-8 regular file bound to the inode revision it was captured from.
+
+    ``text`` holds the verbatim bytes of an inline input; ``None`` means the model reads the exact path.
+    """
 
     label: str
     path: Path
@@ -58,6 +47,7 @@ class _CapturedFile:
     inode: int
     size: int
     mtime_ns: int
+    text: str | None = None
 
     def unchanged(self) -> bool:
         """Whether the path still names the captured revision; host-written files are not re-read."""
@@ -68,33 +58,18 @@ class _CapturedFile:
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) == (
             self.device, self.inode, self.size, self.mtime_ns)
 
-
-@dataclass(frozen=True)
-class ExactPathInput(_CapturedFile):
-    """An input the model reads at its exact host path."""
-
-
-@dataclass(frozen=True)
-class DiffPointerInput(_CapturedFile):
-    """A durable diff named by path, bounded as streaming I/O rather than prompt bytes."""
-
-
-@dataclass(frozen=True)
-class InlineInput(_CapturedFile):
-    """An input whose captured text is embedded verbatim in the prompt."""
-
-    text: str
-
-
-type PreparedInput = ExactPathInput | InlineInput | DiffPointerInput
+    def render(self) -> str:
+        if self.text is None:
+            return f"- {self.label}: {self.path}"
+        return f'<sanctioned-input label="{self.label}">\n{self.text}\n</sanctioned-input>'
 
 
 @dataclass(frozen=True)
 class PreparedSanctionedInputs:
     """Closed inputs bound to one backend, cwd, and access mode."""
 
-    transport: SanctionedInputTransport
-    inputs: tuple[PreparedInput, ...]
+    inline: bool
+    inputs: tuple[CapturedInput, ...]
     backend_identity: Backend
     cwd: Path
     read_only: bool
@@ -103,9 +78,8 @@ class PreparedSanctionedInputs:
         """Render deterministic path pointers or captured inline bytes."""
         if not self.inputs:
             return ""
-        inline = self.transport is SanctionedInputTransport.INLINE
-        header = _SANCTIONED_INLINE_HEADER if inline else _SANCTIONED_EXACT_HEADER
-        return "\n".join([header, *map(_render_input, self.inputs)])
+        header = "captured verbatim" if self.inline else "read only these exact files"
+        return "\n".join([f"Sanctioned phase inputs ({header}):", *(item.render() for item in self.inputs)])
 
     def render_prompt(self, prompt: str) -> str:
         """Append sanctioned inputs once, scrubbing inline private paths before comparison.
@@ -113,15 +87,11 @@ class PreparedSanctionedInputs:
         Scrub both prompt and captured content, including their common parent: builders
         may mention unsanctioned sibling artifacts under that same private root."""
         rendered = self.render()
-        if self.transport is SanctionedInputTransport.INLINE and self.inputs:
-            prompt = self._scrub_private_paths(prompt)
-            rendered = self._scrub_private_paths(rendered)
-        if not rendered or prompt.endswith(rendered):
-            return prompt
-        return f"{prompt}\n\n{rendered}"
+        if self.inline and self.inputs:
+            prompt, rendered = self._scrub_private_paths(prompt), self._scrub_private_paths(rendered)
+        return prompt if not rendered or prompt.endswith(rendered) else f"{prompt}\n\n{rendered}"
 
     def _scrub_private_paths(self, text: str) -> str:
-        """Replace input paths with labels, then their common parent with a storage marker."""
         for item in self.inputs:
             text = text.replace(str(item.path), f"sanctioned input '{item.label}'")
         common_parent = os.path.commonpath([str(item.path.parent) for item in self.inputs])
@@ -138,22 +108,12 @@ class PreparedSanctionedInputs:
             raise SanctionedInputUnavailable("sanctioned input backend changed")
         if _canonical_cwd(cwd) != self.cwd or read_only is not self.read_only:
             raise SanctionedInputUnavailable("sanctioned input call mode changed")
-        if sanctioned_transport_for(backend, read_only=read_only) is not self.transport:
+        if sanctioned_inline(backend, read_only=read_only) is not self.inline:
             raise SanctionedInputUnavailable("sanctioned input transport mode changed before model execution")
         for item in self.inputs:
             if not item.unchanged():
                 raise SanctionedInputUnavailable(
                     f"sanctioned input {item.label!r} changed or became unavailable before model execution")
-
-
-def _render_input(item: PreparedInput) -> str:
-    match item:
-        case InlineInput():
-            return "\n".join([_sanctioned_inline_open_tag(item.label), item.text, _SANCTIONED_INLINE_CLOSE_TAG])
-        case ExactPathInput() | DiffPointerInput():
-            return f"- {item.label}: {item.path}"
-        case _:
-            assert_never(item)
 
 
 def _canonical_cwd(cwd: Path) -> Path:
@@ -163,17 +123,7 @@ def _canonical_cwd(cwd: Path) -> Path:
         raise SanctionedInputUnavailable("sanctioned input cwd is unavailable") from exc
 
 
-def _transport_allowance(transport: SanctionedInputTransport, aggregate: int) -> tuple[int, bool, str]:
-    """Remaining per-item byte allowance under *transport* after *aggregate* bytes."""
-    if transport is SanctionedInputTransport.INLINE:
-        return max(SANCTIONED_INLINE_INPUT_AGGREGATE_MAX_BYTES - aggregate, 0), False, "byte budget"
-    remaining = SANCTIONED_EXACT_INPUT_AGGREGATE_MAX_BYTES - aggregate
-    aggregate_limit = remaining < SANCTIONED_EXACT_INPUT_FILE_MAX_BYTES
-    return max(min(SANCTIONED_EXACT_INPUT_FILE_MAX_BYTES, remaining), 0), aggregate_limit, "file byte limit"
-
-
-def _stream(fd: int, label: str, max_bytes: int, over_limit: str, *, keep_text: bool) -> tuple[str, str]:
-    """Hash and strictly decode at most *max_bytes*; return the digest and, if kept, the text."""
+def _stream(fd: int, label: str, max_bytes: int, over_limit: str, *, keep_text: bool) -> tuple[str, str | None]:
     digest = hashlib.sha256()
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     parts: list[str] = []
@@ -190,10 +140,10 @@ def _stream(fd: int, label: str, max_bytes: int, over_limit: str, *, keep_text: 
         decoder.decode(b"", final=True)
     except UnicodeDecodeError as exc:
         raise SanctionedInputUnavailable(f"sanctioned input {label!r} is not valid UTF-8") from exc
-    return digest.hexdigest(), "".join(parts)
+    return digest.hexdigest(), "".join(parts) if keep_text else None
 
 
-def _capture(label: str, path: Path, max_bytes: int, over_limit: str, *, keep_text: bool) -> tuple[_Identity, str]:
+def _capture(label: str, path: Path, max_bytes: int, over_limit: str, *, keep_text: bool) -> CapturedInput:
     """Capture one no-follow regular file; fstat before/after the read binds one immutable revision."""
     lexical = Path(os.path.abspath(path))  # noqa: PTH100 -- lexical: Path.resolve() would follow symlinks
     try:
@@ -214,53 +164,41 @@ def _capture(label: str, path: Path, max_bytes: int, over_limit: str, *, keep_te
     # One fd cannot change device or inode, so size and mtime are the whole check.
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise SanctionedInputUnavailable(f"sanctioned input {label!r} changed while being captured")
-    return (label, lexical, sha256, before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns), text
+    return CapturedInput(label, lexical, sha256, before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, text)
 
 
-def capture_diff_reference(label: str, path: Path) -> DiffPointerInput:
+def capture_diff_reference(label: str, path: Path) -> CapturedInput:
     """Capture a durable host-written diff the model reaches only by its exact path."""
     limit = f"sanctioned input {label!r} exceeds the durable diff resource limit"
-    identity, _ = _capture(label, path, SANCTIONED_DIFF_REFERENCE_MAX_BYTES, limit, keep_text=False)
-    return DiffPointerInput(*identity)
+    return _capture(label, path, SANCTIONED_DIFF_REFERENCE_MAX_BYTES, limit, keep_text=False)
 
 
-def _capture_prompt_input(label: str, path: Path, transport: SanctionedInputTransport, aggregate: int) -> PreparedInput:
-    """Capture one input within the transport allowance remaining after *aggregate* bytes."""
-    max_bytes, aggregate_limit, limit_name = _transport_allowance(transport, aggregate)
-    over_limit = ("sanctioned input aggregate byte limit exceeded" if aggregate_limit
-                  else f"sanctioned input {label!r} exceeds the {limit_name}")
-    inline = transport is SanctionedInputTransport.INLINE
-    identity, text = _capture(label, path, max_bytes, over_limit, keep_text=inline)
-    return InlineInput(*identity, text) if inline else ExactPathInput(*identity)
+def _allowance(label: str, aggregate: int, *, inline: bool) -> tuple[int, str]:
+    """The byte allowance left for one input after *aggregate* bytes, and its over-limit reason."""
+    if inline:
+        limit = SANCTIONED_INLINE_INPUT_AGGREGATE_MAX_BYTES - aggregate
+        return max(limit, 0), f"sanctioned input {label!r} exceeds the byte budget"
+    remaining = SANCTIONED_EXACT_INPUT_AGGREGATE_MAX_BYTES - aggregate
+    if remaining < SANCTIONED_EXACT_INPUT_FILE_MAX_BYTES:
+        return max(remaining, 0), "sanctioned input aggregate byte limit exceeded"
+    return SANCTIONED_EXACT_INPUT_FILE_MAX_BYTES, f"sanctioned input {label!r} exceeds the file byte limit"
 
 
-def sanctioned_transport_for(backend: Backend, *, read_only: bool) -> SanctionedInputTransport:
-    """Resolve the backend's declared input transport for one call's access mode."""
-    match backend.input_transport:
-        case InputTransport.INLINE:
-            return SanctionedInputTransport.INLINE
-        case InputTransport.INLINE_WHEN_READ_ONLY:
-            return SanctionedInputTransport.INLINE if read_only else SanctionedInputTransport.EXACT_PATHS
-        case InputTransport.EXACT_PATHS | InputTransport.DIFF_REFERENCE:
-            return SanctionedInputTransport.EXACT_PATHS
-        case unknown:
-            assert_never(unknown)
+def sanctioned_inline(backend: Backend, *, read_only: bool) -> bool:
+    """Whether the backend's declared input transport inlines inputs for one call's access mode."""
+    transport = backend.input_transport
+    return transport is InputTransport.INLINE or (transport is InputTransport.INLINE_WHEN_READ_ONLY and read_only)
 
 
-def prepare_sanctioned_inputs(
-    backend: Backend,
-    cwd: Path,
-    inputs: Mapping[str, Path],
-    *,
-    read_only: bool,
-) -> PreparedSanctionedInputs:
+def prepare_sanctioned_inputs(backend: Backend, cwd: Path, inputs: Mapping[str, Path], *,
+                              read_only: bool) -> PreparedSanctionedInputs:
     """Capture a closed logical-label mapping for one backend call."""
     canonical_cwd = _canonical_cwd(cwd)
-    transport = sanctioned_transport_for(backend, read_only=read_only)
-    if transport is SanctionedInputTransport.EXACT_PATHS and len(inputs) > SANCTIONED_EXACT_INPUT_MAX_FILES:
+    inline = sanctioned_inline(backend, read_only=read_only)
+    if not inline and len(inputs) > SANCTIONED_EXACT_INPUT_MAX_FILES:
         raise SanctionedInputUnavailable("sanctioned input file count limit exceeded")
     diff_reference = backend.input_transport is InputTransport.DIFF_REFERENCE
-    prepared: list[PreparedInput] = []
+    prepared: list[CapturedInput] = []
     aggregate = 0
     for label, path in sorted(inputs.items()):
         if not label or len(label) > 128 or any(ord(c) < 32 or ord(c) == 127 or c in '<>"' for c in label):
@@ -268,13 +206,9 @@ def prepare_sanctioned_inputs(
         if label == "diff" and diff_reference:
             prepared.append(capture_diff_reference(label, path))
             continue
-        prepared.append(_capture_prompt_input(label, path, transport, aggregate))
+        prepared.append(_capture(label, path, *_allowance(label, aggregate, inline=inline), keep_text=inline))
         aggregate += prepared[-1].size
-    return PreparedSanctionedInputs(transport, tuple(prepared), backend, canonical_cwd, read_only)
-
-
-def _sanctioned_inline_open_tag(label: str) -> str:
-    return f'<sanctioned-input label="{label}">'
+    return PreparedSanctionedInputs(inline, tuple(prepared), backend, canonical_cwd, read_only)
 
 
 def truncate_utf8_to_budget(text: str, budget_bytes: int, marker: str = "") -> str:
@@ -288,5 +222,4 @@ def truncate_utf8_to_budget(text: str, budget_bytes: int, marker: str = "") -> s
         return text
     if len(marker_bytes) >= budget_bytes:
         return marker_bytes[:budget_bytes].decode("utf-8", errors="ignore")
-    keep = budget_bytes - len(marker_bytes)
-    return encoded[:keep].decode("utf-8", errors="ignore") + marker
+    return encoded[:budget_bytes - len(marker_bytes)].decode("utf-8", errors="ignore") + marker

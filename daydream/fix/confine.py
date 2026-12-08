@@ -13,11 +13,10 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from daydream.config import REVIEW_OUTPUT_FILE
-from daydream.generated_files import is_generated_file, related_manifest_paths
+from daydream.generated_files import is_generated_file, related_manifest_paths, scrub_smart_quotes_changed_files
 from daydream.git import worktree_state as ws
 from daydream.git.models import GitError, GitPathState, PathAbsentError
 from daydream.git.repo import GitRepo
-from daydream.quote_scrub import scrub_smart_quotes_changed_files
 from daydream.repository_paths import (
     InvalidRepositoryFilePath,
     canonicalize_repository_file_path,

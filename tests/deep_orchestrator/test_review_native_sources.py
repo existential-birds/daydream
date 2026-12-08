@@ -15,8 +15,7 @@ from daydream.git.snapshot import capture_source, read_blob
 from daydream.host_tools import HostToolFatal, HostToolRejected
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.review_result import analyzed_subject
-from daydream.review_source_refs import SourceResolver
-from daydream.review_stage_inputs import StageInputs
+from daydream.review_stage_inputs import SourceResolver, StageInputs
 from daydream.run_spec import LocalReviewMode
 from tests.deep_orchestrator.test_review_completion import ReviewRun
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, tracked_source_state
@@ -131,7 +130,7 @@ def test_supporting_selectors_resolve_against_the_pinned_git_blob(
         (repo / '.git').rename(unavailable)
         return real_read(source_repo, ref, path)
 
-    monkeypatch.setattr('daydream.review_source_refs.read_blob', lose_storage)
+    monkeypatch.setattr('daydream.review_stage_inputs.read_blob', lose_storage)
     try:
         with pytest.raises(HostToolFatal) as fatal:
             SourceResolver(subject, repo, inputs.options(), captured=None).resolve([contained, _supporting()])

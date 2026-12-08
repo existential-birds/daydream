@@ -8,7 +8,7 @@ from __future__ import annotations
 import html
 import re
 from collections import Counter
-from typing import TYPE_CHECKING, Annotated, Literal, assert_never
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import ConfigDict, Field
 
@@ -82,8 +82,6 @@ def confidence_sentence(confidence: ConfidenceResult, *, detail: bool = True) ->
         case ScoredConfidence(score=score, rationale=rationale, scorer=scorer):
             suffix = f" {rationale} Scorer: {scorer.id} v{scorer.version}." if detail else ""
             return f"Confidence: {score}/5.{suffix}"
-        case _:
-            assert_never(confidence)
 
 
 def risk_sentence(risk: RiskResult, *, detail: bool = True) -> str:
@@ -95,8 +93,6 @@ def risk_sentence(risk: RiskResult, *, detail: bool = True) -> str:
             return f"Risk: unrated ({reason})."
         case RatedRisk(level=level, rationale=rationale, scorer=scorer):
             return f"Risk: {level}." + (f" {rationale} Scorer: {scorer.id} v{scorer.version}." if detail else "")
-        case _:
-            assert_never(risk)
 
 
 def render_change_summary_section(summary: ChangeSummaryResult) -> str:
@@ -113,8 +109,6 @@ def render_change_summary_section(summary: ChangeSummaryResult) -> str:
                 *(f"<li>{html.escape(bullet)}</li>" for bullet in summary.key_changes), "</ul>", "<table>",
                 "<tr><th>File</th><th>Changes</th><th>Description</th></tr>", *rows, "</table>",
                 *([f"<p><em>And {more} more file{'' if more == 1 else 's'} changed.</em></p>"] if more else [])])
-        case _:
-            assert_never(summary)
 
 
 def _claim_lines(claim: Claim) -> list[str]:
@@ -209,8 +203,6 @@ class ReviewSummary(StrictModel):
 
 
 class _PhaseEvent(StrictModel):
-    """The fields of one recorded phase event that pair it into an interval; anything else is ignored."""
-
     model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
     phase: str
     event: Literal["phase_start", "phase_end"]

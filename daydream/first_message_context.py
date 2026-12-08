@@ -1,28 +1,39 @@
-"""Bounded captured context the host hands committed-review work in its first message.
+"""Bounded captured context committed-review work sees: first-message excerpts and paged ``review_source``.
 
 Challenge dispatches and System 1's pre-challenge triage receive each claim's cited diff and enclosing
 captured source, so both see the same bytes. Discovery and follow-up work receive, beside each supplied
 target, the enclosing definition of each changed hunk, the file's import block and the path of its
 conventionally named test file. Every excerpt is untrusted repository content read from the captured
 head tree alone (no model or network call), confined to the captured root and bounded per item and
-per message; a message keeps the longest prefix of its items that fits.
+per message; a message keeps the longest prefix of its items that fits. ``Navigator`` serves exact
+frozen target diffs and captured author text in read-only pages and never mutates review state.
 """
 
 from __future__ import annotations
 
 import codecs
-from collections.abc import Collection, Iterable, Mapping, Sequence
+import hashlib
+import json
+import re
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
+from daydream.committed_review_model import LOOKUP_TOOL, LookupRequest
 from daydream.committed_review_prompts import instruction_json
 from daydream.diff_parser import parse_diff
+from daydream.host_tools import HostToolRejected
+from daydream.json_utils import canonical_json
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repository_paths import git_observed_path_is_confined
-from daydream.tree_sitter_index import definitions_in_source, import_line_ranges, language_for_path
+from daydream.tree_sitter_index import LANGUAGE_BY_SUFFIX, index_for_path
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable, Mapping, Sequence
+
+    from pydantic import JsonValue
+
     from daydream.committed_review_model import ReviewTarget
+    from daydream.review_admission import ReviewTables
     from daydream.review_result import JsonObject
 
 CLAIM_ENCLOSING_RADIUS_LINES = 30
@@ -36,22 +47,13 @@ SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES = 32 * 1024
 # Bounded JSON-escaped UTF-8 preview of captured author context in the first message.
 HISTORICAL_PREVIEW_MAX_BYTES = 4096
 HISTORICAL_PREVIEW_FIELDS = {"title": 512, "context": 2048, "body": 2048}
+CATALOG_PAGE_MAX_BYTES = 16 * 1024
+LOOKUP_PAGE_MAX_BYTES = 32 * 1024
+_CURSOR = re.compile(r"c1\.([0-9a-f]{12})\.([0-9]{1,12})")
+_CATALOG: JsonObject = {"target_id": None, "path": None, "historical_context": None}
 
 type Block = tuple[JsonObject, str]
 type Span = tuple[int, int]
-
-
-def _escaped_prefix(text: str, max_bytes: int) -> tuple[str, int]:
-    """Longest code-point prefix of *text* whose ``instruction_json`` encoding fits, and that encoding's size."""
-    low, high, used = 0, min(len(text), max(0, max_bytes - 2)), 2
-    while low < high:
-        mid = (low + high + 1) // 2
-        candidate = len(instruction_json(text[:mid]).encode())
-        if candidate <= max_bytes:
-            low, used = mid, candidate
-        else:
-            high = mid - 1
-    return text[:low], used
 
 
 def historical_context_preview(historical_fields: Mapping[str, bytes]) -> JsonObject | None:
@@ -67,22 +69,27 @@ def historical_context_preview(historical_fields: Mapping[str, bytes]) -> JsonOb
         if not raw or remaining <= 2:
             continue
         text = raw.decode("utf-8", errors="replace")
-        excerpt, used = _escaped_prefix(text, min(cap, remaining))
+        # Binary-search the longest code-point prefix whose escaped encoding fits.
+        low, high, used, limit = 0, min(len(text), max(0, min(cap, remaining) - 2)), 2, min(cap, remaining)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if (candidate := len(instruction_json(text[:mid]).encode())) <= limit:
+                low, used = mid, candidate
+            else:
+                high = mid - 1
         remaining -= used
-        preview[name] = {"text": excerpt, "preview_bytes": len(excerpt.encode()), "total_bytes": len(raw),
-                         "truncated": excerpt != text}
+        preview[name] = {"text": text[:low], "preview_bytes": len(text[:low].encode()), "total_bytes": len(raw),
+                         "truncated": low < len(text)}
     return preview or None
 
 
 def _confined_file(repo: Path, rel_path: str) -> Path | None:
-    """The regular file at a confined captured path, never through a symlink."""
-    if not git_observed_path_is_confined(repo, rel_path):
-        return None
     full = repo / rel_path
     try:
-        return None if full.is_symlink() or not full.is_file() else full
+        confined = git_observed_path_is_confined(repo, rel_path) and not full.is_symlink() and full.is_file()
     except OSError:
         return None
+    return full if confined else None
 
 
 def read_confined_utf8(repo: Path, rel_path: str, *, max_bytes: int | None = None) -> str | None:
@@ -94,8 +101,8 @@ def read_confined_utf8(repo: Path, rel_path: str, *, max_bytes: int | None = Non
         with full.open("rb") as handle:
             raw = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
         truncated = max_bytes is not None and len(raw) > max_bytes
-        chunk = raw[:max_bytes] if truncated else raw
-        return None if b"\x00" in raw else codecs.getincrementaldecoder("utf-8")().decode(chunk, final=not truncated)
+        return None if b"\x00" in raw else codecs.getincrementaldecoder("utf-8")().decode(
+            raw[:max_bytes] if truncated else raw, final=not truncated)
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -119,7 +126,7 @@ def claim_context(repo: Path, payload: Mapping[str, object], diff_by_file: Mappi
     return cited_diff, extract_claim_enclosing_source(repo, file_path, line if isinstance(line, int) else None)
 
 
-def budget_prefix(blocks: Iterable[Block], max_bytes: int) -> list[Block]:
+def _budget_prefix(blocks: Iterable[Block], max_bytes: int) -> list[Block]:
     """The longest prefix of ``(meta, body)`` blocks whose bodies fit *max_bytes* of UTF-8; stops consuming there."""
     kept: list[Block] = []
     for meta, body in blocks:
@@ -136,14 +143,14 @@ def preinlined_claim_blocks(repo: Path, claims: Sequence[Mapping[str, object]],
     def blocks() -> Iterable[Block]:
         for claim in claims:
             payload, uid, revision = claim["payload"], claim["uid"], claim["revision"]
-            assert isinstance(payload, Mapping)
+            assert isinstance(payload, dict)
             assert isinstance(uid, str)
             assert isinstance(revision, int)
             cited_diff, enclosing = claim_context(repo, payload, diff_by_file)
             if cited_diff or enclosing:
                 yield {"uid": uid, "revision": revision}, f"{cited_diff}\n{enclosing}"
 
-    return budget_prefix(blocks(), PREINLINED_CHALLENGE_MAX_BYTES)
+    return _budget_prefix(blocks(), PREINLINED_CHALLENGE_MAX_BYTES)
 
 
 def conventional_test_paths(file_path: str) -> tuple[str, ...]:
@@ -180,8 +187,7 @@ def _innermost(definitions: list[Span], spans: list[Span]) -> list[Span]:
     """One innermost enclosing definition (a method, not its class) per hunk, each listed once."""
     innermost: dict[Span, None] = {}
     for low, high in spans:
-        enclosing = [(start, end) for start, end in definitions if start <= low and high <= end]
-        if enclosing:
+        if enclosing := [(start, end) for start, end in definitions if start <= low and high <= end]:
             innermost[min(enclosing, key=lambda span: span[1] - span[0])] = None
     return list(innermost)
 
@@ -200,17 +206,18 @@ def _import_blocks(ranges: list[Span], lines: list[str]) -> list[Span]:
 def _target_blocks(repo: Path, target: ReviewTarget, diff: str, changed_files: Collection[str]) -> list[Block]:
     """Every context block of one target in order: enclosing definitions, import blocks, matching test path."""
     path = target.file
-    text = read_confined_utf8(repo, path) if language_for_path(path) is not None else None
-    if text is None:
+    text = read_confined_utf8(repo, path) if Path(path).suffix in LANGUAGE_BY_SUFFIX else None
+    index = None if text is None else index_for_path(path, text.encode())
+    if text is None or index is None:
         return []
-    source, lines = text.encode(), text.split("\n")
-    definitions = [(cast("int", d["line"]), cast("int", d["end_line"])) for d in definitions_in_source(path, source)]
+    lines = text.split("\n")
+    definitions = [(definition.line, definition.end_line) for definition in index.definitions]
     # A supporting selector of this path, side and range cites exactly these captured lines.
     blocks: list[Block] = [
         ({"target_id": target.target_id, "context": kind, "path": path, "side": "new",
           "source_range": {"start": start, "end": end}}, "\n".join(lines[start - 1:end]))
         for kind, spans in (("enclosing_definition", _innermost(definitions, _changed_spans(path, diff))),
-                            ("imports", _import_blocks(import_line_ranges(path, source), lines)))
+                            ("imports", _import_blocks(index.import_ranges, lines)))
         for start, end in spans]
     test = next((candidate for candidate in conventional_test_paths(path)
                  if candidate not in changed_files and _confined_file(repo, candidate) is not None), None)
@@ -226,17 +233,115 @@ def supplied_target_context(repo: Path, targets: Sequence[tuple[ReviewTarget, st
     A file in *changed_files*, the review's changed files, is never listed as a matching test. Bounds and
     deduplication follow docs/runtime.md's supplied-target contract; target bytes are never budgeted.
     """
+    def key(file: str, meta: JsonObject) -> tuple[str, str]:
+        return file, instruction_json([meta["context"], meta.get("source_range")])
+
     def blocks() -> Iterable[Block]:
-        held: set[tuple[str, str]] = set()  # (file, canonical meta) of kept blocks
+        held: set[tuple[str, str]] = set()
         for target, diff in targets:
             fresh = [(meta, body) for meta, body in _target_blocks(repo, target, diff, changed_files)
-                     if (target.file, _held_key(meta)) not in held]
-            kept = budget_prefix(fresh, SUPPLIED_TARGET_CONTEXT_MAX_BYTES)
-            held.update((target.file, _held_key(meta)) for meta, _ in kept)
+                     if key(target.file, meta) not in held]
+            kept = _budget_prefix(fresh, SUPPLIED_TARGET_CONTEXT_MAX_BYTES)
+            held.update(key(target.file, meta) for meta, _ in kept)
             yield from kept
 
-    return budget_prefix(blocks(), SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES)
+    return _budget_prefix(blocks(), SUPPLIED_CONTEXT_MESSAGE_MAX_BYTES)
 
 
-def _held_key(meta: JsonObject) -> str:
-    return instruction_json([meta["context"], meta.get("source_range")])
+def _digest(query: JsonObject) -> str:
+    return hashlib.sha256(canonical_json(query).encode()).hexdigest()[:12]
+
+
+def _page(query: JsonObject, offset: int, end: int, total: int) -> JsonObject:
+    return {"status": "complete" if offset == 0 and end == total else "partial", "query": query,
+            "next_cursor": f"c1.{_digest(query)}.{end}" if end < total else None}
+
+
+def _unavailable(query: JsonObject, reason: str) -> JsonObject:
+    return {"status": "unavailable", "query": query, "reason": reason}
+
+
+class Navigator:
+    """Serves exact frozen bytes or catalog pages; never mutates review state."""
+
+    def __init__(self, review: ReviewTables, historical: Mapping[str, str]) -> None:
+        self.review = review
+        self.historical = {key: text.encode() for key, text in historical.items() if text}
+        fields: JsonObject = {key: {"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+                              for key, body in self.historical.items()}
+        self.descriptor: JsonObject | None = {"delivery": LOOKUP_TOOL, "fields": fields} if fields else None
+
+    def entry(self, target_id: str) -> JsonObject:
+        target, decision = self.review.targets[target_id], self.review.decisions.get(target_id)
+        return {"target_id": target_id, "file": target.file, "kind": target.kind,
+                "decided": None if decision is None else decision.status, "owner": self.review.owners.get(target_id)}
+
+    def _entries(self, query: JsonObject, ids: list[str], offset: int) -> JsonObject:
+        if offset > len(ids):
+            raise HostToolRejected("review_source.cursor: offset is outside this query's results")
+        entries: list[JsonValue] = []
+        size = 2
+        for target_id in ids[offset:]:
+            entry = self.entry(target_id)
+            size += len(canonical_json(entry).encode()) + 1
+            if entries and size > CATALOG_PAGE_MAX_BYTES:
+                break
+            entries.append(entry)
+        end = offset + len(entries)
+        return {**_page(query, offset, end, len(ids)), "total_targets": len(ids),
+                "decided_targets": sum(t in self.review.decisions for t in ids), "entries": entries,
+                "omitted_before": offset, "omitted_after": len(ids) - end}
+
+    def catalog(self) -> JsonObject:
+        """The first bounded page of the complete target population."""
+        return {**self._entries(_CATALOG, list(self.review.targets), 0), "total_files": len(self.review.files)}
+
+    def lookup(self, arguments: JsonObject) -> JsonObject:
+        request = LookupRequest.model_validate(arguments, strict=False)
+        if sum(bool(value) for value in (request.target_id, request.path, request.historical_context)) > 1:
+            raise HostToolRejected("review_source: select at most one of target_id, path and historical_context")
+        query: JsonObject = request.model_dump(exclude={"cursor"})
+        match = None if request.cursor is None else _CURSOR.fullmatch(request.cursor)
+        if request.cursor is not None and (match is None or match[1] != _digest(query)):
+            raise HostToolRejected("review_source.cursor: pass a next_cursor returned for this same query, "
+                                   "or null for its first page")
+        offset = 0 if match is None else int(match[2])
+        if request.historical_context is not None:
+            body = self.historical.get(request.historical_context)
+            if body is None:
+                return _unavailable(query, "no captured historical context of this name; profile.historical_context "
+                                           "lists the fields this review has")
+            return self.content(query, body, offset)
+        if request.target_id is None:
+            return self._listing(query, request.path, offset)
+        target = self.review.targets.get(request.target_id)
+        if target is None:
+            return _unavailable(query, "unknown target_id; select one from the catalog (target_id=null, path=null)")
+        page = self.content(query, self.review.inputs.diffs[target.target_id].encode(), offset)
+        return {**page, "target": {**target.model_dump(mode="json"), **self.entry(target.target_id)}}
+
+    def _listing(self, query: JsonObject, path: str | None, offset: int) -> JsonObject:
+        ids = [t for t, target in self.review.targets.items() if path in {None, target.file}]
+        return self._entries(query, ids, offset) if ids else _unavailable(
+            query, "not a changed path in this captured review; list changed targets with all selectors null, "
+                   "and use read/grep for supporting files")
+
+    @staticmethod
+    def content(query: JsonObject, body: bytes, offset: int) -> JsonObject:
+        """One page of exact bytes ending on a UTF-8 boundary, within twice its bound once JSON-escaped."""
+        if offset > len(body) or (offset < len(body) and body[offset] & 0xC0 == 0x80):
+            raise HostToolRejected("review_source.cursor: offset is outside the selected content")
+        end = min(len(body), offset + LOOKUP_PAGE_MAX_BYTES)
+        while True:
+            while end < len(body) and body[end] & 0xC0 == 0x80:
+                end -= 1
+            escaped = len(json.dumps(body[offset:end].decode(), ensure_ascii=False).encode())
+            if escaped <= 2 * LOOKUP_PAGE_MAX_BYTES:
+                break
+            end = offset + (end - offset) * 2 * LOOKUP_PAGE_MAX_BYTES // escaped
+        chunk = body[offset:end]
+        return {**_page(query, offset, end, len(body)),
+                "page": {"offset": offset, "bytes": len(chunk), "total_bytes": len(body),
+                         "sha256": hashlib.sha256(chunk).hexdigest(),
+                         "content_sha256": hashlib.sha256(body).hexdigest()},
+                "content": chunk.decode("utf-8")}

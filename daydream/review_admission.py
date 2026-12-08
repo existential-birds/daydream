@@ -36,8 +36,7 @@ if TYPE_CHECKING:
     from daydream.committed_review_model import AttemptKind, ReviewTarget
     from daydream.committed_review_telemetry import EvidenceContext
     from daydream.host_tools import HostToolBinding
-    from daydream.review_source_refs import SourceResolver
-    from daydream.review_stage_inputs import StageInputs
+    from daydream.review_stage_inputs import SourceResolver, StageInputs
 
 
 _VERDICT: TypeAdapter[ChallengeVerdict] = TypeAdapter(ChallengeVerdict)

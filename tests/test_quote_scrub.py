@@ -7,26 +7,23 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from daydream.generated_files import scrub_smart_quotes_changed_files
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
-from daydream.quote_scrub import scrub_smart_quotes_changed_files
 from tests.harness.git_helpers import git, init_repo
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 LQ, RQ, LS, RS = "\u201c", "\u201d", "\u2018", "\u2019"
 
 
 def _baseline_repo(tmp_path: Path, files: dict[str, str | bytes], *, symlinks: dict[str, str] | None = None) -> Path:
-    """Real git repo with *files* (and optional *symlinks*) committed as baseline."""
     repo = tmp_path / "repo"
     init_repo(repo)
     for name, content in files.items():
-        if isinstance(content, bytes):
-            (repo / name).write_bytes(content)
-        else:
-            (repo / name).write_text(content, encoding="utf-8")
+        (repo / name).write_bytes(content if isinstance(content, bytes) else content.encode())
     for name, target in (symlinks or {}).items():
         (repo / name).symlink_to(target)
     git(repo, "add", ".")
@@ -60,15 +57,14 @@ def test_scrub_driver_never_rewrites_baseline_smart_quotes_in_literals(tmp_path:
     assert source.read_text(encoding="utf-8") == (
         f"package main\nconst s = 'it{RS}s'\n// \"added\" 'single'\n" + padding
         + "+ b/not-a-header\n// \"tail\"\n// end\n")
-    assert (repo / "new.go").read_text() == "// \"new\" 'single'\n"
-    assert (repo / "keep.py").read_text() == "x = 1\nprint('ascii')\n"
-    assert (repo / "models_generated.go").read_text() == f"// generated {RQ}\n"
+    assert {name: (repo / name).read_text() for name in ("new.go", "keep.py", "models_generated.go", "outside.go",
+                                                           "real.go")} == {
+        "new.go": "// \"new\" 'single'\n", "keep.py": "x = 1\nprint('ascii')\n",
+        "models_generated.go": f"// generated {RQ}\n", "outside.go": f"// {LQ}operator{RQ}\n",
+        "real.go": '// baseline\n// added "quote"\n'}
     assert (repo / "blob.bin").read_bytes() == b"\x00\x02"
-    assert (repo / "outside.go").read_text() == f"// {LQ}operator{RQ}\n"
     assert not (repo / "gone.go").exists()
-    # A rewrite through a symlink keeps the link.
-    assert (repo / "link.go").is_symlink()
-    assert (repo / "real.go").read_text(encoding="utf-8") == '// baseline\n// added "quote"\n'
+    assert (repo / "link.go").is_symlink()  # A rewrite through a symlink keeps the link.
 
 
 def test_scrub_driver_fails_safe_on_write_and_attribution_errors(
@@ -79,19 +75,17 @@ def test_scrub_driver_fails_safe_on_write_and_attribution_errors(
     repo = _baseline_repo(tmp_path / "write", {"README": "x\n"})
     (repo / "main.go").write_text(f"// not {RQ}\n", encoding="utf-8")
 
-    def refuse(*_args: object) -> None:
-        raise OSError("No space left on device")
+    def fail(error: Exception) -> Callable[..., None]:
+        def raise_(*_args: object, **_kwargs: object) -> None:
+            raise error
+        return raise_
 
     with monkeypatch.context() as failing:
-        failing.setattr(os, "replace", refuse)
+        failing.setattr(os, "replace", fail(OSError("No space left on device")))
         assert scrub_smart_quotes_changed_files(repo, ["main.go"], pre_fix_ref="HEAD") == []
     assert (repo / "main.go").read_text(encoding="utf-8") == f"// not {RQ}\n"
-
-    def fail_diff(*_args: object, **_kwargs: object) -> None:
-        raise GitError("git diff failed")
-
     with monkeypatch.context() as failing:
-        failing.setattr(GitRepo, "diff", fail_diff)
+        failing.setattr(GitRepo, "diff", fail(GitError("git diff failed")))
         with pytest.raises(GitError):
             scrub_smart_quotes_changed_files(repo, ["main.go"], pre_fix_ref="HEAD")
     repo = _baseline_repo(tmp_path / "latin", {"latin.go": b"// caf\xe9\n"})

@@ -53,7 +53,7 @@ from daydream.review_system1_hooks import resolve_system1_standalone_client
 from daydream.severity import SEVERITY_RANK, Severity
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from pydantic import JsonValue
 
@@ -106,7 +106,6 @@ class _Stat(StrictModel):
 
 
 def scored_confidence(score: int, findings: Sequence[Claim], scorer: Scorer) -> ScoredConfidence:
-    """A score with its host-composed rationale."""
     if score == 5:
         return ScoredConfidence(score=5, rationale="Complete review with no findings.", scorer=scorer)
     counts = Counter[str](finding.payload.severity for finding in findings)
@@ -117,7 +116,6 @@ def scored_confidence(score: int, findings: Sequence[Claim], scorer: Scorer) -> 
 
 
 def rated_risk(level: RiskLevel, stats: tuple[int, int, int], scorer: Scorer) -> RatedRisk:
-    """A risk level with its host-composed rationale from ``(files, added, removed)``."""
     files, added, removed = stats
     summary = REVIEW_RISK_CRITERIA[level].split(" (", 1)[0]
     return RatedRisk(level=level, scorer=scorer,
@@ -135,14 +133,11 @@ class _Judge[A: StrictModel, T]:
     build: Callable[[A, Scorer], T]
     backend: Backend | None
     phase: DaydreamPhase = DaydreamPhase.CHALLENGE
-    system1: Callable[[System1Client], Awaitable[tuple[A, JsonObject] | None]] | None = None
-    system1_flag: str = ""
+    system1_field: str = ""  # The answer field a standalone System 1 scorer fills; empty when it has none.
 
 
 @dataclass
 class Enrichments:
-    """The enrichment judges of one review, after its required work."""
-
     review: Review
     backends: Mapping[str, Backend]
     settings: Settings
@@ -185,38 +180,21 @@ class Enrichments:
                                  for f in ordered[:_FINDINGS_MAX]]
         packet: JsonObject = {"change": {"changed_files": len(review.files), "planned_targets": len(review.targets)},
                               "findings": rows, "omitted_findings": max(0, len(ordered) - _FINDINGS_MAX)}
-
-        async def system1(client: System1Client) -> tuple[_ScoreAnswer, JsonObject] | None:
-            from daydream.review_system1 import score_review_confidence  # noqa: PLC0415 -- load only when enabled
-
-            scored = await score_review_confidence(client=client, packet=packet, session_id=review.run_id,
-                                                   remaining_s=self.ledger.remaining_s())
-            return None if scored is None else (_ScoreAnswer(score=scored[0]), scored[1])
-
         levels = "\n".join(f"{level}. {criterion}" for level, criterion in enumerate(REVIEW_CONFIDENCE_CRITERIA))
         return await self._judge(_Judge(
             "confidence", _ScoreAnswer, f"Rate how ready this reviewed change is to merge, given the review's "
             f"confirmed findings, as an integer score 0 to 4:\n{levels}", packet,
             lambda answer, scorer: scored_confidence(answer.score, findings, scorer), reviewer,
-            system1=system1, system1_flag="DAYDREAM_SYSTEM1_SCORE_CONFIDENCE"), UnscoredConfidence(
-            reason="scorer_failed"))
+            system1_field="score"), UnscoredConfidence(reason="scorer_failed"))
 
     def _risk_judge(self) -> _Judge[_RiskAnswer, RatedRisk]:
         stats = self._stats()
         packet = _diff_packet([row for row in stats if not row.binary][:_RISK_MAX_FILES], stats, self.diff_by_file)
         totals = (len(stats), sum(row.added_lines for row in stats), sum(row.removed_lines for row in stats))
-
-        async def system1(client: System1Client) -> tuple[_RiskAnswer, JsonObject] | None:
-            from daydream.review_system1 import score_review_risk  # noqa: PLC0415 -- load only when enabled
-
-            rated = await score_review_risk(client=client, packet=packet, session_id=self.review.run_id,
-                                            remaining_s=self.ledger.remaining_s())
-            return None if rated is None else (_RiskAnswer.model_validate({"level": rated[0]}), rated[1])
-
         levels = "\n".join(f"- {level}: {criterion}" for level, criterion in REVIEW_RISK_CRITERIA.items())
         return _Judge("risk", _RiskAnswer, f"{REVIEW_RISK_INSTRUCTION}\nLevels:\n{levels}", packet,
                       lambda answer, scorer: rated_risk(answer.level, totals, scorer), self._reviewer,
-                      system1=system1, system1_flag="DAYDREAM_SYSTEM1_SCORE_RISK")
+                      system1_field="level")
 
     def _summary_judge(self) -> _Judge[_SummaryAnswer, BuiltChangeSummary]:
         stats = self._stats()
@@ -239,19 +217,29 @@ class Enrichments:
 
         ``failed`` when a scorer could run but none answered usably; ``None`` when no scorer can run.
         """
-        client = None if judge.system1 is None else resolve_system1_standalone_client(self.env,
-                                                                                      flag=judge.system1_flag)
-        if client is not None and judge.system1 is not None:
-            async with phase_scope(judge.phase, stage=f"system1-{judge.label}"):
-                scored = await judge.system1(client)
-            if scored is not None:
-                self.settings[f"system1_{judge.label}"] = scored[1]
-                return judge.build(scored[0], Scorer(id="system1", model=client.config.model))
+        flag = f"DAYDREAM_SYSTEM1_SCORE_{judge.label.upper()}"
+        client = resolve_system1_standalone_client(self.env, flag=flag) if judge.system1_field else None
+        if client is not None and (scored := await self._system1(judge, client)) is not None:
+            return scored
         if judge.backend is None:
             return None if client is None else failed
         if self.ledger.expired() or (self.ledger.remaining_tool_calls or 0) < 1:
             return failed
         return await self._ask(judge, judge.backend) or failed
+
+    async def _system1[A: StrictModel, T](self, judge: _Judge[A, T], client: System1Client) -> T | None:
+        from daydream import review_system1  # noqa: PLC0415 -- load only when enabled
+
+        score = (review_system1.score_review_confidence if judge.label == "confidence"
+                 else review_system1.score_review_risk)
+        async with phase_scope(judge.phase, stage=f"system1-{judge.label}"):
+            scored = await score(client=client, packet=judge.packet, session_id=self.review.run_id,
+                                 remaining_s=self.ledger.remaining_s())
+        if scored is None:
+            return None
+        self.settings[f"system1_{judge.label}"] = scored[1]
+        answer = judge.answer.model_validate({judge.system1_field: scored[0]})
+        return judge.build(answer, Scorer(id="system1", model=client.config.model))
 
     async def _ask[A: StrictModel, T](self, judge: _Judge[A, T], backend: Backend) -> T | None:
         accepted: list[T] = []
@@ -297,22 +285,15 @@ def _cut(text: str) -> str:
 
 def _plain(field: str, raw: str, limit: int) -> str:
     """Redacted single-line plain text within *limit* characters, or a correctable rejection."""
-    cleaned = redact_structured_text(raw.strip())
-    if error := _text_error(cleaned, limit):
-        raise HostToolRejected(f"{field}: {error}")
-    return cleaned
-
-
-def _text_error(value: str, limit: int) -> str | None:
-    if not value.strip():
-        return "must not be blank"
-    if len(value) > limit:
-        return f"exceeds {limit} characters"
-    if has_unicode_controls(value):
-        return "must be single-line plain text without control or bidi characters"
-    if _SUMMARY_MARKUP.search(value):
-        return "must be plain text without HTML tags/comments, code fences, or Markdown links/images"
-    return None
+    value = redact_structured_text(raw.strip())
+    for failed, error in ((not value.strip(), "must not be blank"), (len(value) > limit, f"exceeds {limit} characters"),
+                          (has_unicode_controls(value), "must be single-line plain text without control or bidi "
+                                                        "characters"),
+                          (_SUMMARY_MARKUP.search(value) is not None, "must be plain text without HTML tags/comments, "
+                                                                      "code fences, or Markdown links/images")):
+        if failed:
+            raise HostToolRejected(f"{field}: {error}")
+    return value
 
 
 def _diff_packet(selected: Sequence[_Stat], stats: Sequence[_Stat], diff_by_file: Mapping[str, str]) -> JsonObject:
