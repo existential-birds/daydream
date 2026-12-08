@@ -213,7 +213,7 @@ async def test_seal_failure_is_optional_and_reads_back_as_partial(
     assert len(warnings) == 1 and 'Evidence write failed (PermissionError)' in warnings[0]
     snapshot, = snapshots
     assert snapshot.status == 'partial'
-    view = snapshot.documents[0].validated_payload(recorder.session_id)
+    view = snapshot.documents[0].validated(recorder.session_id)[1]
     assert view['extra']['partial'] is True and 'run_ended_at' not in view['extra']
     assert [step['message'] for step in _agent_steps(view)] == ['retained response']
 
@@ -250,15 +250,15 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
         async with dispatch_scope(root, phase=DaydreamPhase.DEEP,
             descriptors=[label, second_label, queued]) as dispatch:
             async with fork_scope(root, label, dispatch) as parent:
-                root.write_partial()
+                flush_active_signal_recorders()
                 assert len(snapshots[-1].documents) == 2  # Entered forks exist before their first invocation.
                 async with parent.invocation(phase=DaydreamPhase.REVIEW) as invocation:
-                    root.write_partial()
+                    flush_active_signal_recorders()
                     first = snapshots[-1]
                     frozen = tuple(document.read_bytes() for document in first.documents)
                     assert len(first.documents) == 2
                     for document in first.documents:
-                        payload = document.validated_payload(root.session_id)
+                        payload = document.validated(root.session_id)[1]
                         assert payload['steps'] == []  # Evidence never invents a step for an empty snapshot.
                         assert payload['extra']['snapshot_at'] == first.cutoff_at
                         assert 'total_prompt_tokens' not in payload['final_metrics']
@@ -267,7 +267,7 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
                     secret = '{"type":"oauth","access":"opaque-event-canary"}'
                     split = secret.index('opaque-event-canary') + len('opaque-event-canary')
                     invocation.observe(TextEvent(secret[:split]))
-                    root.write_partial()
+                    flush_active_signal_recorders()
                     interrupted = snapshots[-1]
                     interrupted_bytes = tuple(document.read_bytes() for document in interrupted.documents)
                     assert b'opaque-event-canary' not in b''.join(interrupted_bytes)
@@ -286,12 +286,12 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
                     completed_bytes = leaf.path.read_bytes()
                     async with fork_scope(root, second_label, dispatch) as second:
                         async with second.invocation(phase=DaydreamPhase.REVIEW):
-                            root.write_partial()
+                            flush_active_signal_recorders()
                             previous = snapshots[-1]
-                            root.write_partial()
+                            flush_active_signal_recorders()
                             assert snapshots[-1].cutoff_at == previous.cutoff_at
                             invocation.observe_user_step(prompt=UNICODE_TEXT)  # Later context, same membership.
-                            root.write_partial()
+                            flush_active_signal_recorders()
                             snapshot = snapshots[-1]
                             assert snapshot.cutoff_at != previous.cutoff_at
                             documents = {document.trajectory_id: document for document in snapshot.documents}
@@ -302,7 +302,7 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
                             assert (second.descriptor != second_label) == private
                             for document in snapshot.documents:
                                 raw = document.read_bytes()
-                                payload = document.validated_payload(root.session_id)
+                                payload = document.validated(root.session_id)[1]
                                 assert raw.isascii() and '-canary' not in raw.decode()
                                 if document.trajectory_id != leaf.trajectory_id:
                                     assert (payload['extra']['snapshot_at'], payload['extra']['partial']) == (
@@ -397,7 +397,7 @@ async def test_fork_write_failure_degrades_to_truthful_incomplete_capture(
     assert any("Sibling evidence write failed" in m for m in warnings_emitted)
     final = snapshots[-1]
     assert final.status == "partial"
-    root = final.documents[0].validated_payload(recorder.session_id)
+    root = final.documents[0].validated(recorder.session_id)[1]
     assert root["extra"]["partial"] is True and root["extra"]["snapshot_at"] == root["extra"]["run_ended_at"]
     seal = read_journal(recorder.path.read_bytes()).seal
     assert seal is not None and seal.failed_documents == [child.trajectory_id]
@@ -414,13 +414,13 @@ async def test_partial_writes_preserve_live_state_and_joined_steps(tmp_path: Pat
         async with root.invocation(phase=DaydreamPhase.REVIEW) as invocation:
             invocation.observe_user_step(prompt='retained prompt')
             invocation.observe(ToolStartEvent(id='pending', name='Read', input={'file_path': 'a.py'}))
-            root.write_partial()
-            first = snapshots[-1].documents[0].validated_payload(root.session_id)
-        root.write_partial()
+            flush_active_signal_recorders()
+            first = snapshots[-1].documents[0].validated(root.session_id)[1]
+        flush_active_signal_recorders()
         joined_snapshot = snapshots[-1]
-        root.write_partial()
+        flush_active_signal_recorders()
         assert snapshots[-1] == joined_snapshot  # No new evidence republishes the same snapshot.
-        joined = joined_snapshot.documents[0].validated_payload(root.session_id)
+        joined = joined_snapshot.documents[0].validated(root.session_id)[1]
     final = read_trajectory(root.path)
     assert len(joined['steps']) == len(final['steps'])
     for document in (first, joined, final):
@@ -493,7 +493,7 @@ async def test_signal_flush_prepare_failure_never_publishes_disconnected_snapsho
                 assert {document.trajectory_id for document in current.documents} == {
                     root.trajectory_id, child.trajectory_id}
                 for document in current.documents:
-                    payload = document.validated_payload(root.session_id)
+                    payload = document.validated(root.session_id)[1]
                     assert payload['extra']['snapshot_at'] == current.cutoff_at
                 assert all(document.path.read_bytes() == document.read_bytes() for document in current.documents)
                 assert {document.trajectory_id: document.read_bytes() for document in previous.documents} == saved
@@ -507,7 +507,7 @@ async def test_signal_flush_prepare_failure_never_publishes_disconnected_snapsho
                     async with fork_scope(child, "unwritable") as unwritable:
                         flush_active_signal_recorders()
                 assert unwritable.trajectory_id not in {document.trajectory_id for document in snapshots[-1].documents}
-                assert all(document.validated_payload(root.session_id) for document in snapshots[-1].documents)
+                assert all(document.validated(root.session_id)[1] for document in snapshots[-1].documents)
 
 
 @pytest.mark.parametrize("exit_on", ["body", "final-write"])
@@ -570,7 +570,7 @@ async def test_signal_handler_flushes_siblings_despite_a_writer_failure(
                 snapshot, = snapshots
                 assert snapshot.status == 'partial' and len(snapshot.documents) == 3
                 for document in snapshot.documents:
-                    view = document.validated_payload(recorder.session_id)
+                    view = document.validated(recorder.session_id)[1]
                     taken = view['extra'].get('snapshot_at') == snapshot.cutoff_at
                     assert taken == (document.trajectory_id != children['signal-a'].trajectory_id)
                 assert failed.failure == 'PermissionError' and len(warnings) == 1

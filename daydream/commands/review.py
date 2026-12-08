@@ -123,14 +123,6 @@ def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
         if full_help else argparse.SUPPRESS,
     )
     parser.add_argument(
-        "--file-scope-issues",
-        action="store_true",
-        help="Opt in to filing out-of-scope findings and reverted edits as GitHub "
-             "issues (issue #1056; default off). Also settable via [fix] "
-             "scope_issue_filing in a config file."
-        if full_help else argparse.SUPPRESS,
-    )
-    parser.add_argument(
         "--copy",
         action="append",
         default=[],
@@ -275,6 +267,5 @@ def _parse_args(argv: list[str] | None = None) -> RunSpec:
     review = ReviewOptions(
         ignore_paths=tuple(args.ignore_paths), approved_head_sha=args.approved_head_sha,
         change_summary=args.change_summary, risk=args.risk, approve_on_clean=args.approve_on_clean,
-        file_scope_issues=True if args.file_scope_issues else None,
     )
     return common.spec_from_args(parser, args, _review_mode(args), git=_git_target(args), review=review)

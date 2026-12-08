@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from daydream.fix_footprint import AuthorizedFixFootprint
-from daydream.fix_isolation import FixIsolationRound
+from daydream.fix.footprint import AuthorizedFixFootprint
+from daydream.fix.isolation import FixIsolationRound
 from daydream.git import worktree_state
 from daydream.workspace import WorkContext
 from tests.harness.git_helpers import git
@@ -49,7 +49,7 @@ def test_round_recovers_parent_types_modes_ignored_owner_files_and_exact_index(
     )
     isolation = FixIsolationRound(work, footprint)
     try:
-        sibling, baseline = isolation.create_group()
+        sibling, baseline = isolation.create_group(frozenset({"App.tsx"}))
         (sibling.repo / "App.tsx").write_text("// retained assigned fix\n")
         isolation.retain_group(sibling.repo, frozenset({"App.tsx"}), baseline)
         (target / "README.md").unlink()

@@ -35,8 +35,8 @@ def test_report_collection_bounds_existing_artifacts_and_prioritizes_test_identi
     """Bound aggregate handoff size while explicitly accounting for omitted existing evidence."""
     from daydream.findings import MAX_ARTIFACT_BYTES
 
-    names = ('test-verdict.json', 'remote-ci-verdict.json', 'fix-outcomes.json', 'fix-failures.json',
-             'fix-quality-gate.json', 'recommended-capture.json')
+    names = ('test-verdict.json', 'remote-ci-verdict.json', 'fix-outcomes.json', 'fix-footprint.json',
+             'push-verdict.json')
     for name in names:
         payload = {'existing_evidence': name, 'padding': 'x' * 60_000}
         (tmp_path / name).write_text(json.dumps(payload, separators=(',', ':')))

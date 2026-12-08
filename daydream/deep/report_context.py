@@ -98,25 +98,20 @@ def _payload(value: object, limit: int = 4096) -> str:
 
 
 def _host_attempt(attempt: object) -> dict[str, Any] | None:
-    """A recorded host-runner execution whose identity, argv and outcome agree, else ``None``."""
-    if not isinstance(attempt, dict) or attempt.get("kind") != "host":
+    """A recorded host-runner execution with its exact identity, else ``None`` (blocked runs never executed)."""
+    if not isinstance(attempt, dict) or attempt.get("kind") not in {"passed", "failed"}:
         return None
-    identity, command = attempt.get("identity"), attempt.get("command")
-    if (not isinstance(identity, dict) or identity.get("kind") != "host" or not isinstance(command, list)
-            or not command or command != identity.get("argv")):
+    key = attempt.get("key")
+    if (not isinstance(key, dict) or not isinstance(key.get("argv"), list) or not key["argv"]
+            or not all(isinstance(key.get(name), str) and key[name] for name in ("session_id", "head_sha"))):
         return None
-    outcome, passed = identity.get("outcome"), attempt.get("passed")
-    ids = all(isinstance(identity.get(key), str) and identity[key] for key in ("session_id", "head_sha"))
-    agrees = type(passed) is bool and (outcome == "truncated" or passed == (outcome == "passed"))
-    known = isinstance(outcome, str) and outcome in {"passed", "failed", "timed-out", "truncated"}
-    if not ids or not agrees or not known:
-        return None
-    return {key: attempt.get(key) for key in ("command", "passed", "identity")}
+    outcome = "passed" if attempt["kind"] == "passed" else attempt.get("outcome")
+    return {"command": key["argv"], "outcome": outcome, "key": key}
 
 
 def _host_attempts(artifact: object) -> tuple[list[dict[str, Any]], int]:
     """Host-runner executions recorded by a test verdict, and how many attempts it records."""
-    attempts = artifact.get("attempts") if isinstance(artifact, dict) else None
+    attempts = artifact.get("runs") if isinstance(artifact, dict) else None
     attempts = attempts if isinstance(attempts, list) else []
     return [host for attempt in attempts if (host := _host_attempt(attempt)) is not None], len(attempts)
 

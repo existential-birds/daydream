@@ -227,26 +227,6 @@ class ArtifactSession:
         fs.write_private_bytes(path, text.encode("utf-8"))
         return path
 
-    def _project(self, path: Path, repo: Path, *, durable: bool) -> Path:
-        self._route_repo(repo)
-        declared = fs.projection_path(path)
-        pairs = [(route.write_path, route.requested) for route in self._destinations if not route.live]
-        if isinstance(self.publication, PublicCheckoutTarget):
-            pairs += [(self.daydream_dir, self.source / DAYDREAM), (self.review_output, self.source / REVIEW_OUTPUT)]
-        for live, published in pairs:
-            origin, target = (live, published) if durable else (published, live)
-            if declared == origin or origin in declared.parents:
-                return target / declared.relative_to(origin)
-        raise ArtifactVisibilityError("path is not owned by a registered artifact destination")
-
-    def durable_path_for(self, path: Path, *, repo: Path) -> Path:
-        """Project one registered live write path to its durable destination."""
-        return self._project(path, repo, durable=True)
-
-    def live_path_for(self, path: Path, *, repo: Path) -> Path:
-        """Project one registered durable destination to its live write path."""
-        return self._project(path, repo, durable=False)
-
     def _intact(self, document: TrajectoryDocumentReference) -> bool:
         if not document.private_path.is_relative_to(self.run_root):
             raise ArtifactVisibilityError("run snapshot document path is outside its private run")

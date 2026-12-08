@@ -109,7 +109,7 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
 
     def with_malformed_evidence(ctx: Any, *args: Any, **kwargs: Any) -> int:
         dd = ctx.input.dd
-        (dd / "fix-failures.json").write_text(too_deep)
+        (dd / "test-verdict.json").write_text(too_deep)
         (dd / "fix-outcomes.json").write_text("{malformed")
         status = finalize(ctx, *args, **kwargs)
         # A later writer then leaves a finding without a file; capture names the shape failure.
@@ -139,9 +139,9 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     assert raw["original_task"]["status"] == "available"
     assert {
         k: raw["provenance"]["collection_diagnostics"][k]
-        for k in ("fix-failures.json", "fix-outcomes.json", "merged-items.json")
+        for k in ("test-verdict.json", "fix-outcomes.json", "merged-items.json")
     } == {
-        "fix-failures.json": {"status": "failed", "reason": "malformed_json", "raw_text": too_deep},
+        "test-verdict.json": {"status": "failed", "reason": "malformed_json", "raw_text": too_deep},
         "fix-outcomes.json": {"status": "failed", "reason": "malformed_json", "raw_text": "{malformed"},
         "merged-items.json": {"status": "failed", "reason": "malformed_shape", "raw_json": {"items": [fileless]}},
     }

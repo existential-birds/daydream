@@ -100,7 +100,7 @@ async def test_deep_run_bundles_records_and_separates_recommended_from_reviewed_
         )
     assert not any("Run the project's test suite" in step.get("message", "") for step in trajectory["steps"])
     verdict = json.loads((multi_stack_target / ".daydream/deep/test-verdict.json").read_text())
-    assert verdict["passed"] and all(attempt["kind"] == "host" for attempt in verdict["attempts"])
+    assert verdict["passed"] and [run["kind"] for run in verdict["runs"]] == ["passed"]
 
     # Stored records name the reviewer that ran: discovery on the review phase's backend, not on a phase
     # table this build ignores.
@@ -137,9 +137,10 @@ async def test_deep_run_bundles_records_and_separates_recommended_from_reviewed_
     assert item["item_uid"] and item["source_uids"] == [item["uid"]]
     assert (item["description"], item["severity"]) == ("Sample issue", "medium")
     verification = captured["verification"]["value"]
-    verdicts = verification["recommendation-verdicts.json"]
-    assert verdicts["verdicts"][0]["issue_id"] == item["id"]
-    assert verification["fix-outcomes.json"]["outcomes"][item["item_uid"]]["verdict"] == "resolved"
+    outcomes = verification["fix-outcomes.json"]
+    assert outcomes["recommendations"][0]["issue_id"] == item["id"]
+    assert outcomes["outcomes"][item["item_uid"]]["verdict"] == "resolved"
+    assert captured["recommended_patch"]["value"]["capture"]["capture_point"] == "post_test"
 
 
 def test_local_commit_applied_signal_uses_recommended_patch(tmp_path: Path,

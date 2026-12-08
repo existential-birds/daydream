@@ -1,4 +1,4 @@
-"""Typed state for one review run: frozen diff input, review outcome and fix-loop progress."""
+"""Typed state for one review run: frozen diff input and review outcome."""
 
 from __future__ import annotations
 
@@ -11,13 +11,10 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.committed_review_model import ChangeSummaryResult, ConfidenceResult, RiskResult
-    from daydream.deep.fix_state import FixCycleState, RetainedTreeSnapshot
-    from daydream.phases import PushReceipt
     from daydream.review_output import ReviewContext
     from daydream.review_planning import ReviewProgram
     from daydream.review_publish.models import PRInfo
     from daydream.run_session import RunSession
-    from daydream.test_execution import TestRecipe
 
 type DeepMode = Literal["review", "comment", "loop"]
 
@@ -88,30 +85,9 @@ class ReviewState:
 
 
 @dataclass
-class FixLoopState:
-    """Fix-loop progress, initialized at the accepted fix gate."""
-
-    items: list[dict[str, Any]] = field(default_factory=list)
-    cycle_state: FixCycleState | None = None
-    iteration: int | None = None
-    outcomes: dict[str, dict[str, Any]] = field(default_factory=dict)
-    round_snapshot: RetainedTreeSnapshot | None = None
-    push_receipt: PushReceipt | None = None
-    test_recipe: TestRecipe | None = None
-    quality_rounds: list[dict[str, Any]] = field(default_factory=list)
-
-    @property
-    def cycle(self) -> FixCycleState:
-        if self.cycle_state is None:
-            raise RuntimeError("fix cycle was not initialized at the accepted gate")
-        return self.cycle_state
-
-
-@dataclass
 class DeepRun:
-    """One review run: the session plus its typed review and fix state."""
+    """One review run: the session plus its typed review state."""
 
     session: RunSession
     input: ReviewInput
     review: ReviewState = field(default_factory=ReviewState)
-    fix: FixLoopState = field(default_factory=FixLoopState)

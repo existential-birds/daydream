@@ -36,11 +36,12 @@ from daydream.backends.codex import (
 )
 from daydream.disposable_checkout import isolated_child_environment
 from daydream.evidence.models import DaydreamPhase
+from daydream.fix.verify import Claim
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.hooks import Hooks, ToolDecision
 from daydream.host_tools import HostToolBinding
-from daydream.phases.schemas import FIX_VERIFY_VERDICTS_SCHEMA
+from daydream.output_schema import strict_model_schema
 from daydream.retry import FailureClass, classify_failure
 from daydream.review_budget import BudgetLedger, ReasonCode
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
@@ -284,7 +285,7 @@ async def _continuation_token_case(tmp_path: Path, read_only: bool, persist_sess
     backend = _codex()
     mock_proc = make_mock_process_from_fixture("simple_text.jsonl")
     token = ContinuationToken(backend="codex", data={"thread_id": "th_prev"})
-    schema = FIX_VERIFY_VERDICTS_SCHEMA
+    schema = strict_model_schema(Claim)
     persisted: dict[str, Any] = {}
 
     async def spawn(*args: str, **kwargs: Any) -> Any:

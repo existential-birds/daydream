@@ -182,24 +182,11 @@ def unpark_public_roots(owner: PrivateWorkspaceOwner) -> None:
         location.rmdir()
 
 
-def _is_git_workspace(path: Path) -> bool:
-    """Whether the path is inside a worktree; only confirmed standalone storage answers False."""
-    proc = GitRepo(path, {**os.environ, "LC_ALL": "C"}).run("rev-parse", "--is-inside-work-tree", timeout=5)
-    if proc.returncode == 0 and proc.stdout.strip() == b"true":
-        return True
-    if proc.returncode == 128 and b"not a git repository" in proc.stderr:
-        resolved = path.resolve(strict=True)
-        if not any(os.path.lexists(parent / ".git") for parent in (resolved, *resolved.parents)):
-            return False
-    raise GitError("cannot inspect Git workspace")
-
-
 class CodeWorkspace:
     """A checkout whose loss or replacement during an operation is reported, never silently followed."""
 
-    def __init__(self, path: Path, *, is_git_workspace: bool = True) -> None:
+    def __init__(self, path: Path) -> None:
         self.path = path
-        self.is_git_workspace = is_git_workspace
         self._identity = self._stat()
         # Holding the directory open keeps its inode from being reused by a recreated checkout.
         try:
@@ -209,13 +196,6 @@ class CodeWorkspace:
         weakref.finalize(self, os.close, held)
         if (os.fstat(held).st_dev, os.fstat(held).st_ino) != self._identity[:2]:
             raise ArtifactVisibilityError(f"artifact checkout {path} was replaced")
-
-    @classmethod
-    def standalone(cls, path: Path) -> CodeWorkspace:
-        """Guard standalone Git or plain-directory analysis."""
-        workspace = cls(path, is_git_workspace=False)
-        workspace.is_git_workspace = workspace.run(lambda: _is_git_workspace(path))
-        return workspace
 
     def _stat(self) -> tuple[int, int, tuple[int, int, int] | None, bytes]:
         """The checkout's identity and its Git link's, including a ``.git`` file's redirect."""

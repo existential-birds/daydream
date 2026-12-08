@@ -84,9 +84,6 @@ class TrajectoryDocumentReference:
             raise ValueError("identity is malformed")
         return raw, payload
 
-    def validated_payload(self, session_id: str) -> dict[str, Any]:
-        return self.validated(session_id)[1]
-
 
 @dataclass(frozen=True)
 class RunWriteSnapshot:

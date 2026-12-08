@@ -384,11 +384,6 @@ class GitRepo:
             "checkout", "-b", name, f"origin/{name}")
         self.run(*args, check=f"git checkout {name} failed in {self.root}")
 
-    def restore_paths_from_ref(self, ref: str, paths: Sequence[str]) -> None:
-        """Replace and stage exactly the named paths from a ref."""
-        if paths:
-            self.run("checkout", ref, "--", *map(literal, paths), check=f"git checkout {ref} -- paths failed")
-
     def stage_paths(self, paths: Sequence[Path]) -> None:
         if not paths:
             raise GitError("stage_paths requires at least one path")

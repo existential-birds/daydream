@@ -218,18 +218,13 @@ class StubBackend:
         if pl.startswith("fix this issue") or pl.startswith("fix these"):
             # Single-finding prompts carry "File: <path>"; batched prompts name the
             # one target file in their "Fix these N issues in <path>:" header.
-            m = re.search(r"^File: (.+)$", prompt, re.M)
-            batched_hdr = re.search(r"^Fix these \d+ issues in (.+):$", prompt, re.M)
-            if m is None:
-                m = batched_hdr
-            fixed_file = m.group(1).strip() if m else "unknown"
+            # Every finding names its "File: <path>"; a prompt naming several is one batched group turn.
+            files = re.findall(r"^\s*File: (.+)$", prompt, re.M)
+            fixed_file = files[0].strip() if files else "unknown"
             # phase_fix emits an absolute path when the file exists on disk; the stub keys fixes by basename.
             fixed_name = Path(fixed_file).name
             # Fail this file's batch so its per-finding fallback runs.
-            if (self.fail_batched_fix_file is not None
-                and batched_hdr is not None
-                and fixed_name == self.fail_batched_fix_file
-            ):
+            if self.fail_batched_fix_file is not None and len(files) > 1 and fixed_name == self.fail_batched_fix_file:
                 raise RuntimeError(f"stub: batched fix failure for {fixed_name}")
             (cwd / ".daydream-fix-applied").write_text("applied\n")  # legacy sentinel
             (cwd / f".fixed-{fixed_name.replace('.', '_')}").write_text("applied\n")
@@ -258,10 +253,11 @@ class StubBackend:
             return
 
         # Post-fix verification must be read-only and covers every dispatched ID.
-        if "post-fix fix-verifier agent" in pl:
+        if "you are the post-fix verifier" in pl:
             if not read_only:
                 raise AssertionError("fix-verify turn must arrive read_only=True")
-            verdicts = [{"issue_id": int(i), "verdict": "resolved", "reason": "stub"}
+            verdicts = [{"issue_id": int(i), "verdict": "resolved", "reason": "stub", "path": None,
+                         "check_command": None, "check_kind": None, "check_only": False}
                         for i in re.findall(r"(?m)^(\d+)\. \[", prompt)]
             yield TextEvent(text="")
             yield ResultEvent(structured_output={"verdicts": verdicts}, continuation=None,)

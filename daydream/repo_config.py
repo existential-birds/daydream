@@ -18,14 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from daydream.config import (
     DEFAULT_GROUP_MAX_SERIAL_ITEMS,
     DEFAULT_GROUP_MAX_WALL_S,
-    DEFAULT_QUALITY_GATE_ENABLED,
-    DEFAULT_QUALITY_GATE_EROSION_ABSOLUTE,
-    DEFAULT_QUALITY_GATE_EROSION_DELTA,
-    DEFAULT_QUALITY_GATE_VERBOSITY_ABSOLUTE,
-    DEFAULT_QUALITY_GATE_VERBOSITY_DELTA,
     DEFAULT_REPAIR_EXECUTION_WALL_S,
-    DEFAULT_REPAIR_JOB_WALL_S,
-    DEFAULT_REPAIR_MAX_EXECUTIONS,
     DEFAULT_RETAINED_RUNS,
     TEST_WALL_BUDGET_S,
 )
@@ -55,16 +48,6 @@ class PhaseSettings(StrictModel):
     reasoning_effort: str | None = None
 
 
-class QualityGateConfig(StrictModel):
-    """Post-fix quality gate thresholds (``[fix.quality_gate]``)."""
-
-    enabled: bool = DEFAULT_QUALITY_GATE_ENABLED
-    erosion_delta: Budget = DEFAULT_QUALITY_GATE_EROSION_DELTA
-    verbosity_delta: Budget = DEFAULT_QUALITY_GATE_VERBOSITY_DELTA
-    erosion_absolute: Budget = DEFAULT_QUALITY_GATE_EROSION_ABSOLUTE
-    verbosity_absolute: Budget = DEFAULT_QUALITY_GATE_VERBOSITY_ABSOLUTE
-
-
 class SupervisorConfig(StrictModel):
     """The built-in rule supervisor (``[fix.supervisor]``); ``rules`` vetoes matching tool calls."""
 
@@ -76,15 +59,9 @@ class SupervisorConfig(StrictModel):
 class FixConfig(StrictModel):
     """Fix-loop policy (``[fix]``). Zero budgets are honored: a zero group budget skips fixes."""
 
-    scope_issue_filing: bool = False
     group_max_wall_s: Budget = DEFAULT_GROUP_MAX_WALL_S
     group_max_serial_items: Count = DEFAULT_GROUP_MAX_SERIAL_ITEMS
     repair_execution_wall_s: Budget = DEFAULT_REPAIR_EXECUTION_WALL_S
-    repair_job_wall_s: Budget = DEFAULT_REPAIR_JOB_WALL_S
-    repair_max_executions: Count = DEFAULT_REPAIR_MAX_EXECUTIONS
-    # An operator's additional allowance for a job that ran out of time; zero grants nothing.
-    repair_grant_job_wall_s: Budget = 0.0
-    quality_gate: QualityGateConfig = QualityGateConfig()
     supervisor: SupervisorConfig = SupervisorConfig()
 
 

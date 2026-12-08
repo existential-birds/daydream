@@ -147,14 +147,6 @@ def atomic_write_json(
     atomic_write_bytes(path, text.encode("utf-8"), fsync=fsync, dir_fsync=dir_fsync, mode=mode)
 
 
-def dataclass_payload(value: Any) -> dict[str, Any]:
-    """Project a dataclass tree to dictionaries, converting tuple fields to JSON arrays."""
-    return asdict(value, dict_factory=lambda fields: {
-        name: list(item) if isinstance(item, tuple) else item
-        for name, item in fields
-    })
-
-
 def canonical_json(payload: Any) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 

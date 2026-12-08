@@ -14,34 +14,13 @@ from daydream.artifacts.session import ArtifactSession, artifact_dir_for
 
 
 class DeepArtifact(StrEnum):
-    """Fixed session-private files."""
+    """Fixed session-private review files; the fix loop's own live in ``daydream.fix.models.FixArtifact``."""
 
     # Canonical merged JSON drives fixes and posting; markdown is a derived view.
     MERGED_REPORT = "review-output.md"
     MERGED_ITEMS = "merged-items.json"
     # Coverage binds positive scope evidence to the analyzed revision.
     REVIEW_COVERAGE = "review-coverage.json"
-    FIX_FAILURES = "fix-failures.json"
-    # Fix outcomes and authorization audit are session/evidence bound.
-    FIX_OUTCOMES = "fix-outcomes.json"
-    FIX_FOOTPRINT = "fix-footprint.json"
-    STABILIZATION_FAILED = "stabilization-failed.json"
-    # Recommended capture identifies the post-test or pre-test patch tree.
-    RECOMMENDED_CAPTURE = "recommended-capture.json"
-    FIX_QUALITY_GATE = "fix-quality-gate.json"
-    GENERATED_FILE_VIOLATIONS = "generated-file-violations.json"
-    FIX_LEFTOVER_UNTRACKED = "fix-leftover-untracked.json"
-    VERDICTS = "recommendation-verdicts.json"
-    # Agent-inferred test verdicts are separate from pushed-SHA-bound remote CI.
-    TEST_VERDICT = "test-verdict.json"
-    EVIDENCE_REUSE = "evidence-reuse.json"
-    PUSH_VERDICT = "push-verdict.json"
-    REMOTE_CI_VERDICT = "remote-ci-verdict.json"
-    REMOTE_CI_HANDOFF = "remote-ci-handoff.json"
-    # Repair-job state and its per-turn checkpoint survive the process; the
-    # checkpoint carries captured work, the record carries the job's own state.
-    REPAIR_CHECKPOINT = "repair-checkpoint.json"
-    REPAIR_JOB = "repair-job.json"
     DIFF_KEY = "diff-key"
 
     def at(self, root: Path) -> Path:

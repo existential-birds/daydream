@@ -1,526 +1,231 @@
+"""Exact pushed-SHA remote CI: strict rows, pure verdict evaluation, and the policy-once polling waiter."""
+
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Callable
-from pathlib import Path
+from typing import Any
 
+import anyio
 import pytest
 
-from daydream.git.models import GitError, GitHubRequestBudget
+from daydream.fix.finalize import _report
 from daydream.remote_ci import (
+    CheckRunObs,
     CIObservation,
-    GitHubRemoteCIFetcher,
-    PRCIBinding,
-    RemoteCILimits,
-    RemoteCISnapshot,
+    LegacyStatusObs,
+    Policy,
+    Poll,
+    PullRow,
+    RemoteCIOutcome,
     RemoteCITarget,
-    RemoteCIVerdict,
     RequiredContext,
-    RequiredPolicy,
-    evaluate_remote_ci,
-    parse_active_workflows,
-    parse_observations,
-    parse_pr_ci_binding,
-    parse_required_policy,
-    pending_remote_ci_verdict,
-    remote_ci_handoff_payload,
-    remote_ci_verdict_payload,
-    unavailable_remote_ci_verdict,
-    wait_for_remote_ci,
+    Timing,
+    evaluate,
+    observations,
 )
+from daydream.remote_ci.wait import Limits, _policy, wait
 from tests.harness.fake_gh import FakeGh
 
-PUSHED_SHA = "1" * 40
-MERGE_SHA = "2" * 40
+PUSHED = "1" * 40
+MERGE = "2" * 40
+BASE = "repos/example/project"
+TARGET = RemoteCITarget(base_repository="example/project", base_ref="main", head_repository="contributor/fork",
+                        head_ref="feature/ci", pr_number=42, pr_url="https://github.com/example/project/pull/42",
+                        remote="origin", pushed_sha=PUSHED)
+SECRET = "sk-12345678901234567890"
 
 
-def _target(tmp_path: Path) -> RemoteCITarget:
-    return RemoteCITarget(
-        target_dir=tmp_path, base_repository="Example/Project", base_ref="main", head_repository="Contributor/Fork",
-        head_ref="feature/ci", pr_number=42, pr_url="https://github.com/example/project/pull/42", remote="fork",
-        pushed_sha=PUSHED_SHA,
-    )
+def _pull(head: str = PUSHED, /, **overrides: object) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "number": 42, "html_url": TARGET.pr_url, "state": "open", "merge_commit_sha": None,
+        "base": {"ref": "main", "repo": {"full_name": "Example/Project"}},
+        "head": {"ref": "feature/ci", "sha": head, "repo": {"full_name": "Contributor/Fork"}}}
+    return {**row, **overrides}
 
 
-@pytest.fixture
-def target(tmp_path: Path) -> RemoteCITarget:
-    """A RemoteCITarget rooted at tmp_path."""
-    return _target(tmp_path)
+def _check(row_id: int, name: str, conclusion: str | None = "success", *, sha: str = PUSHED, app_id: int = 10,
+           status: str = "completed", url: str | None = None, summary: str | None = None) -> dict[str, Any]:
+    return {"id": row_id, "name": name, "head_sha": sha, "app": {"id": app_id}, "status": status,
+            "conclusion": conclusion, "details_url": url, "output": {"title": None, "summary": summary}}
 
 
-def _binding(target: RemoteCITarget, **overrides: object) -> PRCIBinding:
-    values: dict[str, object] = {
-        "pr_number": target.pr_number, "pr_url": target.pr_url, "base_repository": target.base_repository,
-        "base_ref": target.base_ref, "head_repository": target.head_repository, "head_ref": target.head_ref,
-        "head_sha": target.pushed_sha, "merge_sha": None, "state": "open",
-    }
-    values.update(overrides)
-    return PRCIBinding(**values)  # type: ignore[arg-type]
+def _status(row_id: int, context: str, state: str = "success") -> dict[str, Any]:
+    return {"id": row_id, "context": context, "state": state, "target_url": None, "description": None}
 
 
-def _pr_row(target: RemoteCITarget, **overrides: object) -> dict[str, object]:
-    row: dict[str, object] = {"number": target.pr_number, "html_url": target.pr_url, "state": "open",
-        "base": {"ref": target.base_ref, "repo": {"full_name": "EXAMPLE/PROJECT"}},
-        "head": {"ref": target.head_ref, "sha": target.pushed_sha, "repo": {"full_name": "CONTRIBUTOR/FORK"}},
-        "merge_commit_sha": MERGE_SHA,
-    }
-    row.update(overrides)
-    return row
+def _run(context: str, state: str = "pass", app_id: int = 10) -> CheckRunObs:
+    return CheckRunObs(context=context, app_id=app_id, state=state, raw_state=state)  # type: ignore[arg-type]
 
 
-def _check(row_id: int, name: str, *, sha: str = PUSHED_SHA, app_id: int = 10, status: str = "completed",
-    conclusion: str | None = "success", url: str | None = "https://github.com/example/project/actions/runs/7",
-    summary: str | None = None,
-) -> dict[str, object]:
-    return {
-        "id": row_id, "name": name, "head_sha": sha, "app": {"id": app_id}, "status": status, "conclusion": conclusion,
-        "details_url": url, "output": {"title": None, "summary": summary, "text": "must not persist"},
-    }
+def _timing(elapsed: float, stable: int = 2) -> Timing:
+    return Timing(discovery_s=60, completion_s=120, stable_required=2, elapsed_s=elapsed, stable_polls=stable)
 
 
-def _status(row_id: int, context: str, *, sha: str = PUSHED_SHA, state: str = "success",
-    url: str | None = "https://ci.example.test/run/7", description: str | None = None,
-) -> dict[str, object]:
-    return {"id": row_id, "context": context, "sha": sha, "state": state, "target_url": url, "description": description,
-    }
+def _poll(*observed: CIObservation, merge: tuple[CIObservation, ...] = (), head: str = PUSHED,
+          **pull: object) -> Poll:
+    return Poll(pull=PullRow.model_validate(_pull(head, **pull)), head=observed, merge=merge)
 
 
-def _observation(context: str, state: str, *, source: str = "check_run", app_id: int | None = 10,) -> CIObservation:
-    return CIObservation(
-        source=source,  # type: ignore[arg-type]
-        context=context, app_id=app_id,
-        state=state,  # type: ignore[arg-type]
-        raw_state=state, url=None, diagnostic=None,
-    )
+def test_observations_keep_the_latest_row_per_identity_and_fail_closed_on_foreign_or_unknown_rows() -> None:
+    """The newest check per (name, app) and status per context count; URLs and prose are redacted and bounded."""
+    found = observations(
+        [_check(2, "Build", "failure"), _check(1, "Build"), _check(3, "Build", None, app_id=11, status="queued"),
+         _check(4, "Lint", url=f"https://ci.test/run?token={SECRET}", summary=f"Bearer {SECRET} " + "x" * 3000),
+         _check(5, "Unsafe", url="https://user:pw@ci.test/run")],
+        [_status(9, "lint", "pending"), _status(8, "LINT", "failure")], sha=PUSHED)
+    assert [(o.source, o.context, o.state, getattr(o, "app_id", None)) for o in found] == [
+        ("check_run", "Build", "fail", 10), ("check_run", "Build", "pending", 11), ("check_run", "Lint", "pass", 10),
+        ("check_run", "Unsafe", "pass", 10), ("status", "lint", "pending", None)]
+    lint, unsafe = found[2], found[3]
+    assert SECRET not in (lint.url or "") + (lint.diagnostic or "") and len(lint.diagnostic or "") <= 2000
+    assert unsafe.url is None, "credentialed URLs never become evidence"
+    rejected: list[tuple[list[dict[str, object]], list[dict[str, object]]]] = [
+        ([_check(1, "Build", sha=MERGE)], []), ([_check(1, "Build", "mystery")], []),
+        ([], [_status(1, "ci", "exploded")]), ([{"id": 1}], [])]
+    for checks, statuses in rejected:
+        with pytest.raises(ValueError, match=r"different SHA|strict validation"):
+            observations(checks, statuses, sha=PUSHED)
 
 
-def _snapshot(target: RemoteCITarget, *, policy: RequiredPolicy = RequiredPolicy((), False),
-    workflows: tuple[dict[str, str | int], ...] = (), head: tuple[CIObservation, ...] = (),
-    merge: tuple[CIObservation, ...] = (), binding: PRCIBinding | None = None,
-) -> RemoteCISnapshot:
-    return RemoteCISnapshot(
-        target=target, binding=binding or _binding(target), policy=policy, active_workflows=workflows,
-        head_observations=head, merge_observations=merge,
-    )
+@pytest.mark.parametrize(("policy", "poll", "elapsed", "stable", "expected"), [
+    pytest.param(Policy(contexts=(RequiredContext(context="Build"),)), _poll(_run("Build", "fail")), 1, 1,
+                 "failed", id="required-failure"),
+    pytest.param(Policy(contexts=(RequiredContext(context="Build"),)), _poll(_run("Build", "pending")), 119, 9,
+                 "pending", id="required-pending"),
+    pytest.param(Policy(contexts=(RequiredContext(context="Build"),)), _poll(_run("Build", "pending")), 120, 9,
+                 "timed_out", id="pending-at-completion"),
+    pytest.param(Policy(contexts=(RequiredContext(context="Build"),)), _poll(), 59, 9, "pending",
+                 id="required-not-yet-discovered"),
+    pytest.param(Policy(contexts=(RequiredContext(context="Build"),)), _poll(), 60, 9, "missing",
+                 id="required-missing-after-discovery"),
+    pytest.param(Policy(), _poll(_run("Advisory", "pending")), 1, 9, "pending", id="policyless-reported-pending"),
+    pytest.param(Policy(), _poll(_run("Advisory")), 1, 1, "pending", id="green-but-unstable"),
+    pytest.param(Policy(), _poll(_run("Advisory")), 1, 2, "passed", id="green-and-stable"),
+    pytest.param(Policy(), _poll(), 59, 9, "pending", id="nothing-before-discovery"),
+    pytest.param(Policy(), _poll(), 60, 1, "pending", id="nothing-unstable"),
+    pytest.param(Policy(), _poll(), 60, 2, "no_ci", id="observably-no-ci"),
+    pytest.param(Policy(active_workflows=1), _poll(), 60, 9, "missing", id="active-workflow-never-reported"),
+    pytest.param(Policy(), _poll(head="3" * 40), 59, 9, "pending", id="push-not-yet-head"),
+    pytest.param(Policy(), _poll(head="3" * 40), 60, 9, "missing", id="push-never-became-head"),
+    pytest.param(Policy(), _poll(_run("Advisory"), state="closed"), 1, 9, "superseded", id="closed"),
+    pytest.param(Policy(), _poll(_run("Advisory"), base={"ref": "release", "repo": {"full_name": "example/project"}}),
+                 1, 9, "superseded", id="identity-changed"),
+])
+def test_evaluate_classifies_every_terminal_and_waiting_state(
+    policy: Policy, poll: Poll, elapsed: float, stable: int, expected: str,
+) -> None:
+    assert evaluate(TARGET, policy, poll, _timing(elapsed, stable)).status == expected
 
 
-def test_parsers_reject_identity_schema_and_stale_row_mismatches(target: RemoteCITarget) -> None:
-    """Each malformed or foreign row fails closed instead of becoming CI evidence."""
-    for replacement in ({"number": 43}, {"number": True}, {"html_url": "https://github.com/example/project/pull/43"},
-            {"state": "merged"}, {"merge_commit_sha": "ABC"},
-            {"head": {"ref": "feature/ci", "sha": PUSHED_SHA, "repo": None}},
-            {"head": {"ref": "other", "sha": PUSHED_SHA, "repo": {"full_name": "contributor/fork"}}},
-            {"base": {"ref": "other", "repo": {"full_name": "example/project"}}}):
-        with pytest.raises(ValueError):
-            parse_pr_ci_binding(_pr_row(target, **replacement), target)
-    with pytest.raises(ValueError, match="app id"):
-        parse_required_policy([{"type": "required_status_checks",
-            "parameters": {"strict_required_status_checks_policy": False,
-                "required_status_checks": [{"context": "Build", "integration_id": -1}]}}], None)
-    policies: list[tuple[object, object]] = [
-        ({}, None), ([{"type": "required_status_checks", "parameters": None}], None),
-        ([{"type": "required_status_checks",
-           "parameters": {"strict_required_status_checks_policy": 1, "required_status_checks": []}}], None),
-        ([], {"strict": False, "contexts": [""], "checks": []}),
-        ([], {"strict": False, "contexts": [], "checks": [{"context": "x", "app_id": 0}]})]
-    for active, classic in policies:
-        with pytest.raises(ValueError):
-            parse_required_policy(active, classic)
-    observations: list[tuple[list[dict[str, object]], list[dict[str, object]]]] = [
-        ([_check(1, "Build"), _check(1, "Other")], []),
-        ([_check(1, "Build", sha="3" * 40)], []), ([_check(1, "Build", app_id=True)], []),
-        ([_check(1, "Build", url="ftp://example.test/run")], []),
-        ([_check(1, "Build", status="completed", conclusion=None)], []), ([], [_status(1, "Build", state="unknown")]),
-        ([], [_status(1, "Build", sha="3" * 40)])]
-    for checks, statuses in observations:
-        with pytest.raises(ValueError):
-            parse_observations(checks, statuses, expected_sha=PUSHED_SHA, limit=2_000)
-    workflow_rows: list[object] = [{}, [{"id": 1, "name": "CI", "path": "ci.yml", "state": "mystery"}],
-        [{"id": 1, "name": "CI", "path": "ci.yml", "state": "active"},
-         {"id": 1, "name": "Other", "path": "other.yml", "state": "active"}]]
-    for rows in workflow_rows:
-        with pytest.raises(ValueError):
-            parse_active_workflows(rows)
-    result = parse_observations([], [_status(1, "Build", state="error")], expected_sha=PUSHED_SHA, limit=2_000)
-    assert result[0].state == "fail"
-    with pytest.raises(ValueError):
-        parse_observations([_check(1, "Build", conclusion="error")], [], expected_sha=PUSHED_SHA, limit=2_000)
+def test_app_pinned_contexts_and_merge_fallback_bind_the_right_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pinned context accepts only its app's check run; merge evidence counts only when the head has none."""
+    pinned = Policy(contexts=(RequiredContext(context="Build", app_id=10),))
+    foreign = (_run("Build", app_id=11), LegacyStatusObs(context="build", state="pass", raw_state="success"))
+    outcome = evaluate(TARGET, pinned, _poll(*foreign), _timing(60))
+    assert outcome.status == "missing" and outcome.evidence is not None
+    assert (outcome.evidence.missing, outcome.evidence.advisory) == (("Build (app 10)",), foreign)
+    unpinned = Policy(contexts=(RequiredContext(context="BUILD"),))
+    assert evaluate(TARGET, unpinned, _poll(*foreign), _timing(1)).status == "passed", "statuses match casefolded"
+
+    merged = evaluate(TARGET, pinned, _poll(merge=(_run("Build"),), merge_commit_sha=MERGE), _timing(1))
+    head_wins = evaluate(TARGET, pinned, _poll(_run("Build", "fail"), merge=(_run("Build"),),
+                                               merge_commit_sha=MERGE), _timing(1))
+    assert (merged.status, merged.evidence and merged.evidence.evidence_sha) == ("passed", MERGE)
+    assert (head_wins.status, head_wins.evidence and head_wins.evidence.evidence_sha) == ("failed", PUSHED)
+
+    printed: list[str] = []
+    for name in ("print_info", "print_warning", "print_success"):
+        monkeypatch.setattr(f"daydream.fix.finalize.ui.{name}", lambda _c, message: printed.append(message))
+    _report(outcome)
+    assert printed == ["Remote CI result: missing — required CI was not reported", "Missing CI: Build (app 10)"]
 
 
-def test_evaluate_classifies_discovery_policyless_and_superseded_states(target: RemoteCITarget) -> None:
-    required = _snapshot(target, policy=RequiredPolicy((RequiredContext("Build", None),), False),)
-    workflow = _snapshot(target, workflows=({"id": 1, "name": "CI", "path": "ci.yml", "state": "active"},),)
-
-    assert evaluate_remote_ci(required, elapsed=119.999, stable_polls=2, limits=RemoteCILimits()).status == "pending"
-    assert evaluate_remote_ci(required, elapsed=120, stable_polls=2, limits=RemoteCILimits()).status == "missing"
-    assert evaluate_remote_ci(workflow, elapsed=120, stable_polls=2, limits=RemoteCILimits()).status == "missing"
-    pending = _snapshot(target, head=(_observation("Advisory", "pending"),))
-    terminal = _snapshot(target, head=(_observation("Advisory green", "pass"), _observation("Advisory red", "fail"),),)
-
-    assert evaluate_remote_ci(pending, elapsed=100, stable_polls=2, limits=RemoteCILimits()).status == "pending"
-    assert evaluate_remote_ci(pending, elapsed=1_800, stable_polls=2, limits=RemoteCILimits()).status == "timed_out"
-    assert evaluate_remote_ci(terminal, elapsed=10, stable_polls=2, limits=RemoteCILimits()).status == "passed"
-    snapshot = _snapshot(target, binding=_binding(target, state="closed"))
-
-    assert evaluate_remote_ci(snapshot, elapsed=1, stable_polls=1, limits=RemoteCILimits()).status == "superseded"
-    masked = _snapshot(target, policy=RequiredPolicy((RequiredContext("Build", 10),), False),
-        binding=_binding(target, merge_sha=MERGE_SHA), head=(_observation("Build", "fail"),),
-        merge=(_observation("Build", "pass"),))
-    assert evaluate_remote_ci(masked, elapsed=10, stable_polls=2, limits=RemoteCILimits()).status == "failed"
-
-
-def test_handoff_payload_is_only_for_non_success_and_preserves_identity(target: RemoteCITarget) -> None:
-    failed = evaluate_remote_ci(_snapshot(target, policy=RequiredPolicy((RequiredContext("Build", 10),), False),
-            head=(_observation("Build", "fail"),),
-        ), elapsed=12, stable_polls=1, limits=RemoteCILimits(),
-    )
-    handoff = remote_ci_handoff_payload(failed, session_id="session-3")
-
-    assert handoff["outcome"] == "failed"
-    assert handoff["session_id"] == "session-3"
-    assert handoff["target"] == {
-        "base_repository": "example/project", "base_ref": "main", "head_repository": "contributor/fork",
-        "head_ref": "feature/ci", "pr_number": 42, "pr_url": "https://github.com/example/project/pull/42",
-        "remote": "fork", "pushed_sha": PUSHED_SHA,
-    }
-    assert handoff["binding"] == {
-        "pr_number": 42, "pr_url": "https://github.com/example/project/pull/42",
-        "base_repository": "example/project", "base_ref": "main", "head_repository": "contributor/fork",
-        "head_ref": "feature/ci", "head_sha": PUSHED_SHA, "merge_sha": None, "state": "open",
-    }
-    assert "ordinary push" in str(handoff["next_action"])
-
-    passed = evaluate_remote_ci(
-        _snapshot(target, head=(_observation("Build", "pass"),)), elapsed=12, stable_polls=2, limits=RemoteCILimits(),
-    )
-    with pytest.raises(ValueError):
-        remote_ci_handoff_payload(passed, session_id="session-3")
-
-
-def test_pending_factory_preserves_target_without_claiming_observed_ci(target: RemoteCITarget,) -> None:
-    verdict = pending_remote_ci_verdict(target)
-    payload = remote_ci_verdict_payload(
-        verdict, session_id="session-pending", poll_count=0, started_at="2026-09-06T12:00:00Z",
-        updated_at="2026-09-06T12:00:00Z", discovery_deadline=120, completion_deadline=1_800,
-    )
-    handoff = remote_ci_handoff_payload(verdict, session_id="session-pending")
-
-    assert verdict.archive_state == "partial"
-    assert payload["status"] == "pending"
-    assert payload["reason"] == "discovering remote CI"
-    assert payload["target"] is not None
-    assert payload["binding"] is None
-    assert payload["policy"] is None
-    assert payload["active_workflow_count"] is None
-    assert payload["evidence_sha"] is None
-    assert payload["required_observations"] == []
-    assert payload["advisory_observations"] == []
-    assert payload["archive_state"] == "partial"
-    polling = payload["polling"]
-    assert isinstance(polling, dict)
-    assert polling["poll_count"] == 0
-    assert handoff["outcome"] == "incomplete"
-    assert handoff["target"] == payload["target"]
-    assert handoff["binding"] is None
-
-    unavailable_payload = remote_ci_verdict_payload(
-        unavailable_remote_ci_verdict(reason="unavailable"), session_id="session-unavailable", poll_count=0,
-        started_at="2026-09-06T12:00:00Z", updated_at="2026-09-06T12:00:00Z", discovery_deadline=120,
-        completion_deadline=1_800,
-    )
-    unavailable_polling = unavailable_payload["polling"]
-    assert isinstance(unavailable_polling, dict)
-    assert unavailable_polling["poll_count"] == 0
-
-    passed = evaluate_remote_ci(
-        _snapshot(target, head=(_observation("Build", "pass"),)), elapsed=1, stable_polls=2, limits=RemoteCILimits(),
-    )
-    with pytest.raises(ValueError, match="poll count"):
-        remote_ci_verdict_payload(
-            passed, session_id="session-complete", poll_count=0, started_at="2026-09-06T12:00:00Z",
-            updated_at="2026-09-06T12:00:00Z", discovery_deadline=120, completion_deadline=1_800,
-        )
+def test_policy_unions_rulesets_and_classic_protection_with_pinned_apps_winning() -> None:
+    rules: list[dict[str, object]] = [{"type": "pull_request", "parameters": {"required_approving_review_count": 1}},
+             {"type": "required_status_checks", "parameters": {"required_status_checks": [
+                 {"context": "Build", "integration_id": 10}, {"context": "Docs"}]}}]
+    classic = {"strict": True, "contexts": ["Build", "Lint"], "checks": [{"context": "Lint", "app_id": None}]}
+    workflows: list[dict[str, object]] = [{"id": 1, "state": "active"}, {"id": 2, "state": "disabled_manually"}]
+    assert _policy(rules, classic, workflows) == Policy(contexts=(
+        RequiredContext(context="Build", app_id=10), RequiredContext(context="Docs"), RequiredContext(context="Lint")),
+        active_workflows=1)
+    assert _policy([], None, []) == Policy()
 
 
 class _Clock:
-    def __init__(self, start: float = 0.0) -> None:
-        self.value = start
-        self.sleeps: list[float] = []
+    """A virtual monotonic clock that only ``sleep`` advances."""
 
-    def __call__(self) -> float:
-        return self.value
+    def __init__(self) -> None:
+        self.now = 0.0
 
     async def sleep(self, delay: float) -> None:
-        self.sleeps.append(delay)
-        self.value += delay
+        self.now += delay
+        await anyio.lowlevel.checkpoint()
 
 
-class _ScriptedFetcher:
-    def __init__(
-        self, actions: list[RemoteCISnapshot | BaseException | Callable[[GitHubRequestBudget], RemoteCISnapshot]],
-    ) -> None:
-        self.actions = actions
-        self.deadlines: list[float] = []
-        self.calls = 0
-
-    async def fetch(self, target: RemoteCITarget, *, budget: GitHubRequestBudget) -> RemoteCISnapshot:
-        del target
-        self.calls += 1
-        self.deadlines.append(budget.deadline)
-        budget.next_timeout()
-        action = self.actions.pop(0)
-        if isinstance(action, BaseException):
-            raise action
-        if callable(action):
-            return action(budget)
-        return action
+def _serve(fake_gh: FakeGh, pulls: list[dict[str, Any]], checks: list[dict[str, Any]]) -> None:
+    """Serve an unprotected branch, successive PR rows (the last repeats), and fixed head check runs."""
+    fake_gh.set_response("GET", f"{BASE}/rules/branches/main?per_page=100&page=1", [])
+    fake_gh.set_response("GET", f"{BASE}/branches/main/protection/required_status_checks", None)
+    fake_gh.set_response("GET", f"{BASE}/actions/workflows?per_page=100&page=1", {"total_count": 0, "workflows": []})
+    fake_gh.set_response("GET", f"{BASE}/pulls/42", pulls[0] if len(pulls) == 1 else
+                         lambda _payload: pulls.pop(0) if len(pulls) > 1 else pulls[0])
+    fake_gh.set_response("GET", f"{BASE}/commits/{PUSHED}/check-runs?filter=latest&per_page=100&page=1",
+                         {"total_count": len(checks), "check_runs": checks})
+    fake_gh.set_response("GET", f"{BASE}/commits/{PUSHED}/statuses?per_page=100&page=1", [])
 
 
-async def _run_scripted_waiter(target: RemoteCITarget,
-    actions: list[RemoteCISnapshot | BaseException | Callable[[GitHubRequestBudget], RemoteCISnapshot]], *,
-    limits: RemoteCILimits = RemoteCILimits(), start: float = 0.0,
-) -> tuple[RemoteCIVerdict, _Clock, _ScriptedFetcher, list[RemoteCIVerdict]]:
-    clock = _Clock(start)
-    fetcher = _ScriptedFetcher(actions)
-    emitted: list[RemoteCIVerdict] = []
-    verdict = await wait_for_remote_ci(
-        target, fetcher=fetcher, limits=limits, monotonic=clock, sleep=clock.sleep, on_snapshot=emitted.append,
-    )
-    return verdict, clock, fetcher, emitted
+async def _wait(clock: _Clock, published: list[RemoteCIOutcome]) -> RemoteCIOutcome:
+    return await wait(TARGET, auth=None, publish=published.append, limits=Limits(poll_s=10, discovery_s=60,
+                      completion_s=120), clock=lambda: clock.now, sleep=clock.sleep)
 
 
-async def test_waiter_rejects_nonfinite_or_future_explicit_start(target: RemoteCITarget) -> None:
-    clock = _Clock()
-    clock.value = 10.0
-    with pytest.raises(ValueError, match="monotonic start"):
-        await wait_for_remote_ci(
-            target, fetcher=_ScriptedFetcher([]), monotonic=clock, monotonic_started_at=float("inf"),
-            sleep=clock.sleep, on_snapshot=lambda _verdict: None,
-        )
+async def test_wait_reads_policy_once_publishes_every_poll_and_supersedes_a_moved_head(fake_gh: FakeGh) -> None:
+    clock, published = _Clock(), list[RemoteCIOutcome]()
+    _serve(fake_gh, [_pull()], [_check(1, "Build")])
+    assert (await _wait(clock, published)).status == "passed"
+    assert [outcome.status for outcome in published] == ["pending", "passed"]
+    assert [len(fake_gh.calls("GET", f"{BASE}/{path}")) for path in (
+        "rules/branches/main", "branches/main/protection/required_status_checks", "actions/workflows",
+        "pulls/42")] == [1, 1, 1, 2]
+
+    clock, published = _Clock(), list[RemoteCIOutcome]()
+    _serve(fake_gh, [_pull("3" * 40), _pull(), _pull("4" * 40)], [_check(1, "Build", None, status="queued")])
+    outcome = await _wait(clock, published)
+    assert [o.status for o in published] == ["pending", "pending", "superseded"]
+    assert outcome.reason == "the pull request head changed after binding to the pushed commit"
 
 
-async def test_waiter_policy_and_merge_changes_reset_two_poll_stability(target: RemoteCITarget) -> None:
-    policy_a = RequiredPolicy((RequiredContext("Build", 10),), False)
-    policy_b = RequiredPolicy((RequiredContext("Build", 10), RequiredContext("Lint", 11)), False)
-    green_a = _snapshot(target, policy=policy_a, head=(_observation("Build", "pass"),))
-    green_b = _snapshot(
-        target, policy=policy_b, head=(_observation("Build", "pass"), _observation("Lint", "pass", app_id=11)),
-    )
-    merge_a = _snapshot(
-        target, policy=policy_a, binding=_binding(target, merge_sha=MERGE_SHA), merge=(_observation("Build", "pass"),),
-    )
-    replacement_sha = "3" * 40
-    merge_b = _snapshot(target, policy=policy_a, binding=_binding(target, merge_sha=replacement_sha),
-        merge=(_observation("Build", "pass"),),
-    )
-    for actions in ([green_a, green_b, green_b], [merge_a, merge_b, merge_b]):
-        verdict, _, _, emitted = await _run_scripted_waiter(
-            target, list(actions), limits=RemoteCILimits(poll_seconds=1),
-        )
-        assert verdict.status == "passed"
-        assert [item.status for item in emitted] == ["pending", "pending", "passed"]
+async def test_wait_fails_closed_on_unavailable_or_expired_evidence(fake_gh: FakeGh) -> None:
+    """API errors and malformed rows are unavailable with a redacted diagnostic; an expired budget is timed out."""
+    for pull in ({"__error__": f"HTTP 500 token={SECRET}"}, _pull(state="merged", title=SECRET)):
+        clock, published = _Clock(), list[RemoteCIOutcome]()
+        _serve(fake_gh, [pull], [])
+        outcome = await _wait(clock, published)
+        assert (outcome.status, published) == ("unavailable", [outcome])
+        assert outcome.diagnostic and SECRET not in outcome.diagnostic and len(outcome.diagnostic) <= 2000
+
+    times = iter([0.0, 10_000.0])
+    published = list[RemoteCIOutcome]()
+    outcome = await wait(TARGET, auth=None, publish=published.append, clock=lambda: next(times, 10_000.0))
+    assert (outcome.status, outcome.evidence, published) == ("timed_out", None, [outcome])
 
 
-async def test_waiter_allows_initial_stale_head_then_supersedes_after_binding(target: RemoteCITarget) -> None:
-    stale = _snapshot(target, binding=_binding(target, head_sha="4" * 40))
-    green = _snapshot(target, head=(_observation("Build", "pass"),))
-    verdict, _, _, _ = await _run_scripted_waiter(target, [stale, green, green], limits=RemoteCILimits(poll_seconds=1),
-    )
-    assert verdict.status == "passed"
+@pytest.mark.parametrize("interrupt", ["cancelled", "keyboard"])
+async def test_wait_interruption_publishes_cancelled_then_propagates(fake_gh: FakeGh, interrupt: str) -> None:
+    _serve(fake_gh, [_pull()], [_check(1, "Build", None, status="in_progress")])
+    published: list[RemoteCIOutcome] = []
+    with anyio.CancelScope() as scope:
+        async def stop(_delay: float) -> None:
+            if interrupt == "keyboard":
+                raise KeyboardInterrupt
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
 
-    verdict, _, _, emitted = await _run_scripted_waiter(target, [green, stale], limits=RemoteCILimits(poll_seconds=1),)
-    assert verdict.status == "superseded"
-    assert verdict.binding is not None
-    assert verdict.binding.head_sha == "4" * 40
-    assert [item.status for item in emitted] == ["pending", "superseded"]
-
-
-async def test_waiter_classifies_exact_deadlines_from_last_complete_snapshot(target: RemoteCITarget,) -> None:
-    cases = [(_snapshot(target), 120.0, "no_ci"),
-        (_snapshot(target, policy=RequiredPolicy((RequiredContext("Build", 10),), False),), 120.0, "missing",),
-        (_snapshot(target, policy=RequiredPolicy((RequiredContext("Build", 10),), False),
-                head=(_observation("Build", "pending"),),
-            ), 1800.0, "timed_out",
-        ),
-    ]
-    limits = RemoteCILimits(poll_seconds=60, discovery_seconds=120, completion_seconds=1800)
-    for snapshot, expected_deadline, expected_status in cases:
-        verdict, clock, fetcher, _ = await _run_scripted_waiter(target, [snapshot] * 100, limits=limits)
-        assert verdict.status == expected_status
-        assert clock.value == expected_deadline
-        assert fetcher.deadlines[-1] == expected_deadline
-        assert all(deadline <= expected_deadline for deadline in fetcher.deadlines)
-    # At this monotonic start, (start + 60) + 60 reaches start + 120 while subtracting start leaves it under 120.
-    start = 8388507.736718
-    verdict, clock, _, _ = await _run_scripted_waiter(target, [_snapshot(target)] * 100, limits=limits, start=start)
-    assert clock.value >= start + 120 and clock.value - start < 120
-    assert verdict.status == "no_ci"
-
-
-async def test_waiter_incomplete_first_poll_is_unavailable_and_later_uses_last_complete(
-    target: RemoteCITarget,
-) -> None:
-    def expire(budget: GitHubRequestBudget) -> RemoteCISnapshot:
-        clock.value = budget.deadline
-        budget.next_timeout()
-        raise AssertionError("unreachable")
-    clock = _Clock()
-    emitted: list[RemoteCIVerdict] = []
-    verdict = await wait_for_remote_ci(
-        target, fetcher=_ScriptedFetcher([expire]), limits=RemoteCILimits(poll_seconds=60), monotonic=clock,
-        sleep=clock.sleep, on_snapshot=emitted.append,
-    )
-    assert verdict.status == "unavailable"
-    assert [item.status for item in emitted] == ["unavailable"]
-
-    clock = _Clock()
-    fetcher = _ScriptedFetcher([_snapshot(target), expire])
-    verdict = await wait_for_remote_ci(
-        target, fetcher=fetcher, limits=RemoteCILimits(poll_seconds=60), monotonic=clock, sleep=clock.sleep,
-        on_snapshot=lambda _verdict: None,
-    )
-    assert verdict.status == "missing"
-    assert fetcher.calls == 2
-
-
-async def test_waiter_api_error_is_bounded_unavailable(target: RemoteCITarget) -> None:
-    emitted: list[RemoteCIVerdict] = []
-    verdict = await wait_for_remote_ci(
-        target, fetcher=_ScriptedFetcher([GitError("secret=top-secret")]), monotonic=lambda: 0.0,
-        sleep=lambda _delay: asyncio.sleep(0), on_snapshot=emitted.append,
-    )
-    assert verdict.status == "unavailable"
-    assert "top-secret" not in (verdict.diagnostic or "")
-    assert emitted == [verdict]
-
-
-async def test_waiter_preserves_cancellation_when_cancelled_snapshot_callback_fails(target: RemoteCITarget) -> None:
-    started = asyncio.Event()
-    blocker = asyncio.Event()
-    emitted: list[RemoteCIVerdict] = []
-    class BlockingFetcher:
-        async def fetch(self, target: RemoteCITarget, *, budget: GitHubRequestBudget) -> RemoteCISnapshot:
-            del target, budget
-            started.set()
-            await blocker.wait()
-            raise AssertionError("unreachable")
-    def failing_persist(verdict: RemoteCIVerdict) -> None:
-        emitted.append(verdict)
-        raise OSError("artifact write failed")
-    task = asyncio.create_task(wait_for_remote_ci(target, fetcher=BlockingFetcher(), on_snapshot=failing_persist))
-    await started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert [item.status for item in emitted] == ["cancelled"]
-
-
-async def test_waiter_preserves_keyboard_interrupt_when_cancelled_snapshot_callback_fails(
-    target: RemoteCITarget,
-) -> None:
-    emitted: list[RemoteCIVerdict] = []
-    def failing_persist(verdict: RemoteCIVerdict) -> None:
-        emitted.append(verdict)
-        raise OSError("artifact write failed")
-    with pytest.raises(KeyboardInterrupt):
-        await wait_for_remote_ci(
-            target, fetcher=_ScriptedFetcher([KeyboardInterrupt()]), on_snapshot=failing_persist,
-        )
-    assert [item.status for item in emitted] == ["cancelled"]
-
-
-async def test_waiter_does_not_swallow_terminal_snapshot_callback_failure(target: RemoteCITarget) -> None:
-    def failing_persist(_verdict: RemoteCIVerdict) -> None:
-        raise OSError("artifact write failed")
-    with pytest.raises(OSError, match="artifact write failed"):
-        await wait_for_remote_ci(target,
-            fetcher=_ScriptedFetcher([_snapshot(
-                        target, policy=RequiredPolicy((RequiredContext("Build", 10),), False),
-                        head=(_observation("Build", "fail"),),
-                    )
-                ]
-            ), monotonic=lambda: 0.0, sleep=lambda _delay: asyncio.sleep(0), on_snapshot=failing_persist,
-        )
-
-
-def _page(endpoint: str, *, page: int = 1) -> str:
-    separator = "&" if "?" in endpoint else "?"
-    return f"{endpoint}{separator}per_page=100&page={page}"
-
-
-async def test_github_fetcher_uses_frozen_boundary_and_returns_only_normalized_rows(
-    fake_gh: FakeGh,
-    git_repo: Path,
-) -> None:
-    """The complete collector binds identities while bounded list/envelope pages share one native API boundary."""
-    from dataclasses import replace
-
-    target = replace(_target(git_repo), base_ref="feature/space ship")
-    rules = "repos/example/project/rules/branches/feature%2Fspace%20ship"
-    classic = "repos/example/project/branches/feature%2Fspace%20ship/protection/required_status_checks"
-    workflows = "repos/example/project/actions/workflows"
-    checks = f"repos/example/project/commits/{PUSHED_SHA}/check-runs?filter=latest"
-    statuses = f"repos/example/project/commits/{PUSHED_SHA}/statuses"
-    fake_gh.set_response("GET", "repos/example/project/pulls/42", _pr_row(target, merge_commit_sha=None))
-    fake_gh.set_response("GET", _page(rules), [{"type": "required_status_checks", "parameters": {
-        "strict_required_status_checks_policy": False,
-        "required_status_checks": [{"context": "Ruleset"}, {"context": "Ruleset null", "integration_id": None}],
-    }}])
-    fake_gh.set_response("GET", classic, {"strict": False, "contexts": ["Build"], "checks": []})
-    workflow = {"id": 7, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active"}
-    fake_gh.set_response("GET", _page(workflows), {"total_count": 1, "workflows": [workflow]})
-    secret = "sk-12345678901234567890"
-    check_rows = [_check(1, "Build", conclusion="failure"), _check(2, "Build",
-        url=f"https://ci.example.test/run?token={secret}&X-Amz-Signature={secret}&opaque={secret}&page=1",
-        summary=f"Authorization: Bearer {secret} " + "x" * 500),
-        _check(3, "build", conclusion="failure", app_id=11), _check(4, "Build", app_id=7, url=None),
-        _check(5, "Ruleset"), _check(6, "Ruleset null")]
-    fake_gh.set_response("GET", _page(checks), {"total_count": 6, "check_runs": check_rows})
-    rows = [_status(index + 1, f"Status-{index:03}") for index in range(101)]
-    rows += [_status(103, "lInT"), _status(102, "Lint", state="failure"),
-        _status(104, "bUiLd", state="failure", url=None)]
-    fake_gh.set_response("GET", _page(statuses), rows[:100])
-    fake_gh.set_response("GET", _page(statuses, page=2), rows[100:])
-    budget = GitHubRequestBudget(deadline=300.0, per_request_seconds=60.0, monotonic=lambda: 0.0)
-
-    snapshot = await GitHubRemoteCIFetcher(RemoteCILimits(diagnostic_chars=120)).fetch(target, budget=budget)
-
-    assert snapshot.binding == _binding(target)
-    assert snapshot.target == target and snapshot.merge_observations == ()
-    assert snapshot.policy == RequiredPolicy((RequiredContext("Build", None), RequiredContext("Ruleset", None),
-        RequiredContext("Ruleset null", None)), False)
-    assert snapshot.active_workflows == (workflow,)
-    assert [
-        (row.context, row.state, row.app_id) for row in snapshot.head_observations if row.source == "check_run"
-    ] == [("Build", "pass", 7), ("Build", "pass", 10), ("Ruleset", "pass", 10),
-        ("Ruleset null", "pass", 10), ("build", "fail", 11)]
-    build = next(row for row in snapshot.head_observations if (row.context, row.app_id) == ("Build", 10))
-    assert secret not in (build.url or "") and secret not in (build.diagnostic or "")
-    assert "REDACTED" in (build.url or "") and len(build.diagnostic or "") <= 120
-    observed_statuses = [row for row in snapshot.head_observations if row.source == "status"]
-    assert [(row.context, row.state, row.app_id) for row in observed_statuses] == [
-        ("bUiLd", "fail", None), ("lInT", "pass", None),
-        *((f"Status-{index:03}", "pass", None) for index in range(101))]
-    verdict = evaluate_remote_ci(snapshot, elapsed=1, stable_polls=1, limits=RemoteCILimits())
-    assert verdict.status == "failed" and verdict.failing_contexts == ("Build",)
-    assert [(row.source, row.context, row.state, row.app_id) for row in verdict.required_observations] == [
-        ("check_run", "Build", "pass", 7), ("check_run", "Build", "pass", 10), ("status", "bUiLd", "fail", None),
-        ("check_run", "Ruleset", "pass", 10), ("check_run", "Ruleset null", "pass", 10)]
-    assert [(row.context, row.state, row.app_id) for row in verdict.advisory_observations] == [
-        ("build", "fail", 11), ("lInT", "pass", None),
-        *((f"Status-{index:03}", "pass", None) for index in range(101))]
-    assert "must not persist" not in repr(snapshot)
-    calls = fake_gh.requests()
-    assert [f"{call['endpoint']}?{call['query']}".removesuffix("?") for call in calls] == [
-        "repos/example/project/pulls/42",
-        _page(rules),
-        classic,
-        _page(workflows),
-        _page(checks),
-        _page(statuses),
-        _page(statuses, page=2),
-    ]
-    assert {(call["method"], call["accept"]) for call in calls} == {("GET", "application/vnd.github+json")}
-    from tests.harness.git_helpers import git
-
-    assert git(git_repo, "status", "--porcelain") == ""
+        if interrupt == "keyboard":
+            with pytest.raises(KeyboardInterrupt):
+                await wait(TARGET, auth=None, publish=published.append, sleep=stop)
+        else:
+            await wait(TARGET, auth=None, publish=published.append, sleep=stop)
+    assert scope.cancelled_caught is (interrupt == "cancelled")
+    assert [o.status for o in published] == ["pending", "cancelled"]
+    assert published[-1].evidence == published[0].evidence and published[-1].target == TARGET

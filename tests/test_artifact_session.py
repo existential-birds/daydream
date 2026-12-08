@@ -82,10 +82,6 @@ async def test_hidden_run_starts_empty_and_publishes_over_the_parked_tree(repo: 
         live.parent.mkdir()
         live.write_bytes(b"new deep\n")
         session.review_output.write_bytes(b"new review\n")
-        assert session.durable_path_for(live, repo=repo) == repo / ".daydream/deep/new.txt"
-        assert session.live_path_for(repo / ".review-output.md", repo=repo) == session.review_output
-        with pytest.raises(ArtifactVisibilityError, match="not owned"):
-            session.durable_path_for(repo / "elsewhere", repo=repo)
         frozen = _freeze(session)
         with pytest.raises(ArtifactVisibilityError, match="no longer writable"):
             session.register_destination(repo.parent / "late.json")

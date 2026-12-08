@@ -29,6 +29,5 @@ does not need Actions write; setup always emits the three-file variant.
 
 A trusted OWNER/MEMBER/COLLABORATOR comments `@<bot> review`. Approval binds the exact
 head SHA; a moved head needs a new approval. Parse only fixed case-sensitive tokens;
-comment text must never enter a shell or model prompt. Out-of-scope issue filing
-requires explicit repository opt-in (`[fix] scope_issue_filing`); preserve its default-off
-policy and the existing fix-scope checks.
+comment text must never enter a shell or model prompt. Preserve the existing fix-scope
+checks.

@@ -8,9 +8,9 @@ from typing import Any
 import anyio
 import pytest
 
-from daydream import remote_ci
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase, LifecycleReasonCode, LifecycleStatus
+from daydream.remote_ci.wait import Limits
 from daydream.review_output import phase_wall_seconds
 from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo
 from daydream.runner import run
@@ -83,6 +83,11 @@ async def test_phase_scope_id_rejects_second_or_post_close_decision(tmp_path: Pa
 # --- Real-path: deep run via runner.run ------------------------------------
 
 
+def _fix_files(prompt: str) -> list[str]:
+    """The basenames of the findings a fix prompt names, in order."""
+    return [Path(line.split("File: ", 1)[1]).name for line in prompt.splitlines() if line.strip().startswith("File: ")]
+
+
 async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
     multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Any,
     no_ci_remote: NoCIRemote,
@@ -101,7 +106,7 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
     suite_dir = tmp_path / "suite"
 
     # Allow discovery/operation time beyond the independently bounded CI wait.
-    with anyio.fail_after(30 + remote_ci.DEFAULT_LIMITS.completion_seconds):
+    with anyio.fail_after(30 + Limits().completion_s):
         exit_code = await run(make_spec(
             target, FixLoopMode(test_command=host_test_command(suite_dir)),
             git=PinnedPRTarget(number=no_ci_remote.pr_number), github=PinnedRepo(no_ci_remote.base_repository),
@@ -114,15 +119,12 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
     fix_calls = [call for call in backend.calls if call["prompt"].lower().startswith(("fix this issue", "fix these"))]
     api_batch = [call
         for call in fix_calls
-        if call["prompt"].startswith("Fix these 3 issues in ")
-        and "api.py:" in call["prompt"].splitlines()[0]
+        if call["prompt"].startswith("Fix these 3 issue(s):")
+        and _fix_files(call["prompt"])[0] == "api.py"
     ]
     api_serial = [call
         for call in fix_calls
-        if call["prompt"].startswith("Fix this issue:")
-        and any(line.startswith("File: ") and Path(line.removeprefix("File: ")).name == "api.py"
-            for line in call["prompt"].splitlines()
-        )
+        if call["prompt"].startswith("Fix these 1 issue(s):") and _fix_files(call["prompt"]) == ["api.py"]
     ]
     assert len(api_batch) == 1
     assert len(api_serial) == 3
