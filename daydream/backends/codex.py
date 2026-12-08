@@ -19,7 +19,6 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from daydream import git_ops
 from daydream.backends import (
     AgentEvent,
     AgentRequest,
@@ -38,6 +37,8 @@ from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint, exempt
 from daydream.backends.lifecycle import current_lifecycle
 from daydream.config import DEFAULT_CODEX_MODEL
 from daydream.disposable_checkout import DisposableCheckouts, isolated_child_environment, rebind_source_paths
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 
 __all__ = ["CodexBackend", "CodexError", "CodexLifecycleError"]
 # The child reads this attempt's callback secret from its environment, never from argv or a prompt.
@@ -105,14 +106,14 @@ class CodexBackend:
         if not request.read_only:
             return None
         try:
-            if not await asyncio.to_thread(git_ops.is_inside_worktree, cwd):
+            if not await asyncio.to_thread(GitRepo(cwd).is_worktree_root):
                 return None
             if _resumed(request) is not None:
                 # The thread retains its deleted checkout cwd; refuse rather than silently changing cwd.
                 raise CodexError("read-only Codex sessions cannot be resumed: the thread's stored cwd is a per-call "
                                  "disposable clone deleted when the turn ends")
             return await stack.enter_async_context(self._checkouts.hold(cwd))
-        except (git_ops.GitError, OSError) as exc:
+        except (GitError, OSError) as exc:
             raise CodexError("failed to create disposable read-only checkout") from exc
 
     async def _prepare(self, cwd: Path, checkout: Path | None, request: AgentRequest,
