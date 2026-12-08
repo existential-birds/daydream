@@ -115,10 +115,9 @@ checks every document's seal, count and digest. Locate the artifact root
 from the actual run configuration or archive, not redacted captured paths.
 
 Failure archives can contain richer `deep/` evidence: `review-coverage.json`,
-`fix-failures.json`, `stabilization-failed.json`, `repair-job.json`,
-`repair-checkpoint.json`, `remote-ci-handoff.json`; also input diff, review output,
-recommended patch and findings. Inspect only the phase relevant to the failure.
-`verification.value` may retain fix/test/quality-gate/push/remote-CI verdicts even
+`fix-outcomes.json` (failures and stabilization), `fix-footprint.json`, `test-verdict.json`,
+`handoff.md`; also input diff, review output, recommended patch and findings. Inspect only the
+phase relevant to the failure. `verification.value` may retain fix/test/push/remote-CI verdicts even
 when a generic final message is unhelpful.
 
 For finding provenance, follow [finding identity](../../../../docs/extensions.md#finding-identity).

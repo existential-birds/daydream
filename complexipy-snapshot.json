@@ -15,7 +15,7 @@
     "functions": [
       {
         "name": "main",
-        "complexity": 20
+        "complexity": 19
       }
     ]
   },
@@ -114,34 +114,6 @@
     ]
   },
   {
-    "path": "daydream/deep/fix_state.py",
-    "file_name": "fix_state.py",
-    "functions": [
-      {
-        "name": "_strict_scope_and_scrub",
-        "complexity": 19
-      }
-    ]
-  },
-  {
-    "path": "daydream/deep/fix_steps.py",
-    "file_name": "fix_steps.py",
-    "functions": [
-      {
-        "name": "_step_fix",
-        "complexity": 18
-      },
-      {
-        "name": "_step_test",
-        "complexity": 19
-      },
-      {
-        "name": "finalize_retained_tree_after_test",
-        "complexity": 41
-      }
-    ]
-  },
-  {
     "path": "daydream/deep/framework_detection.py",
     "file_name": "framework_detection.py",
     "functions": [
@@ -160,40 +132,6 @@
       {
         "name": "FrameworkInspection::_source_evidence",
         "complexity": 47
-      }
-    ]
-  },
-  {
-    "path": "daydream/deep/quality_gate.py",
-    "file_name": "quality_gate.py",
-    "functions": [
-      {
-        "name": "_evaluate_quality_gate",
-        "complexity": 35
-      }
-    ]
-  },
-  {
-    "path": "daydream/deep/remote_ci_steps.py",
-    "file_name": "remote_ci_steps.py",
-    "functions": [
-      {
-        "name": "_step_remote_ci",
-        "complexity": 25
-      }
-    ]
-  },
-  {
-    "path": "daydream/deep/repair_coordinator.py",
-    "file_name": "repair_coordinator.py",
-    "functions": [
-      {
-        "name": "_charge_failure",
-        "complexity": 18
-      },
-      {
-        "name": "_continue_locked",
-        "complexity": 33
       }
     ]
   },
@@ -218,42 +156,6 @@
       {
         "name": "_author_description",
         "complexity": 26
-      }
-    ]
-  },
-  {
-    "path": "daydream/deep/scope_issues.py",
-    "file_name": "scope_issues.py",
-    "functions": [
-      {
-        "name": "enforce_authorized_fix_footprint",
-        "complexity": 42
-      }
-    ]
-  },
-  {
-    "path": "daydream/eval/quality.py",
-    "file_name": "quality.py",
-    "functions": [
-      {
-        "name": "_statement_mutates",
-        "complexity": 18
-      },
-      {
-        "name": "_scoped_python_files",
-        "complexity": 19
-      },
-      {
-        "name": "_repeated_block_rows",
-        "complexity": 21
-      },
-      {
-        "name": "_single_use_variable_lines",
-        "complexity": 23
-      },
-      {
-        "name": "_empty_list_guard_lines",
-        "complexity": 28
       }
     ]
   },
@@ -286,16 +188,6 @@
       {
         "name": "write_findings_artifact",
         "complexity": 31
-      }
-    ]
-  },
-  {
-    "path": "daydream/fix_footprint.py",
-    "file_name": "fix_footprint.py",
-    "functions": [
-      {
-        "name": "AuthorizedFixFootprint::build",
-        "complexity": 21
       }
     ]
   },
@@ -544,110 +436,12 @@
     ]
   },
   {
-    "path": "daydream/phases/fix.py",
-    "file_name": "fix.py",
-    "functions": [
-      {
-        "name": "phase_fix",
-        "complexity": 16
-      }
-    ]
-  },
-  {
-    "path": "daydream/phases/fix_fanout.py",
-    "file_name": "fix_fanout.py",
-    "functions": [
-      {
-        "name": "phase_fix_parallel",
-        "complexity": 48
-      }
-    ]
-  },
-  {
-    "path": "daydream/phases/handoff.py",
-    "file_name": "handoff.py",
-    "functions": [
-      {
-        "name": "_run_failure_summarizer",
-        "complexity": 18
-      }
-    ]
-  },
-  {
-    "path": "daydream/phases/publish.py",
-    "file_name": "publish.py",
-    "functions": [
-      {
-        "name": "_do_commit",
-        "complexity": 24
-      }
-    ]
-  },
-  {
-    "path": "daydream/phases/repair_outcome.py",
-    "file_name": "repair_outcome.py",
-    "functions": [
-      {
-        "name": "repair_scope_request",
-        "complexity": 16
-      }
-    ]
-  },
-  {
-    "path": "daydream/phases/testing.py",
-    "file_name": "testing.py",
-    "functions": [
-      {
-        "name": "_reject_test_healing_generated_file_edits",
-        "complexity": 40
-      },
-      {
-        "name": "phase_test_and_heal",
-        "complexity": 113
-      }
-    ]
-  },
-  {
     "path": "daydream/reconcile.py",
     "file_name": "reconcile.py",
     "functions": [
       {
         "name": "fetch_prior_findings",
         "complexity": 22
-      }
-    ]
-  },
-  {
-    "path": "daydream/remote_ci/evaluation.py",
-    "file_name": "evaluation.py",
-    "functions": [
-      {
-        "name": "evaluate_remote_ci",
-        "complexity": 32
-      }
-    ]
-  },
-  {
-    "path": "daydream/remote_ci/parsing.py",
-    "file_name": "parsing.py",
-    "functions": [
-      {
-        "name": "parse_required_policy",
-        "complexity": 16
-      },
-      {
-        "name": "parse_observations",
-        "complexity": 26
-      }
-    ]
-  },
-  {
-    "path": "daydream/remote_ci/polling.py",
-    "file_name": "polling.py",
-    "functions": [
-      {
-        "name": "wait_for_remote_ci",
-        "complexity": 56
       }
     ]
   },
@@ -668,16 +462,6 @@
       {
         "name": "_capture_dataset",
         "complexity": 18
-      }
-    ]
-  },
-  {
-    "path": "daydream/test_execution.py",
-    "file_name": "test_execution.py",
-    "functions": [
-      {
-        "name": "run_test_command",
-        "complexity": 24
       }
     ]
   },

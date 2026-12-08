@@ -78,11 +78,16 @@ def collect_verification(deep: Path, read_json: Callable[[Path], Any]) -> dict[s
     This never executes checks or refreshes remote CI. Model verdicts remain raw
     claims, distinct from the host execution attempts and their bound identities.
     """
-    verification_names = {"recommendation-verdicts.json", "fix-outcomes.json", "fix-failures.json",
-                          "fix-quality-gate.json", "test-verdict.json", "recommended-capture.json",
-                          "fix-footprint.json", "push-verdict.json", "remote-ci-verdict.json"}
+    verification_names = {"fix-outcomes.json", "test-verdict.json", "fix-footprint.json", "push-verdict.json",
+                          "remote-ci-verdict.json"}
     return {path.name: payload for path in sorted(deep.glob("*.json"))
             if path.name in verification_names and (payload := read_json(path)) is not None}
+
+
+def _recommended_capture(verification: dict[str, Any]) -> object:
+    """The post-test capture identity the fix outcomes record for ``recommended.patch``."""
+    outcomes = verification.get("fix-outcomes.json")
+    return outcomes.get("recommended_capture") if isinstance(outcomes, dict) else None
 
 
 def capture_run_record(
@@ -177,14 +182,14 @@ def capture_run_record(
             if work.captured_source is not None and work.captured_source.source_id is not None else {})}),
         "recommended_patch": evidence({
             "patch": patch, "sha256": hashlib.sha256(patch.encode()).hexdigest(),
-            "capture": verification.get("recommended-capture.json"),
+            "capture": _recommended_capture(verification),
         } if patch is not None else None),
         "trajectories": evidence({"root_trajectory_id": selected.root_trajectory_id,
             "status": selected.status, "cutoff_at": selected.cutoff_at} if selected is not None else None),
         "findings": evidence({"items": canonical_items, "terminal_coverage": coverage}
             if merged is not None or coverage is not None else None,
             failed="merged-items.json" in acquisition_failures),
-        "verification": evidence(verification or None, failed="recommendation-verdicts.json" in acquisition_failures),
+        "verification": evidence(verification or None, failed="fix-outcomes.json" in acquisition_failures),
         "provenance": provenance,
         "completeness": {"artifact_acquisition": "failed" if acquisition_failures else "complete",
             "trajectory": "unproduced" if selected is None else selected.status,

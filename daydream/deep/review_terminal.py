@@ -28,8 +28,12 @@ from daydream.git.github import GitHubClient, pull_request
 from daydream.git.models import GitError, RepoId
 from daydream.git.repo import GitRepo
 from daydream.json_utils import atomic_write_bytes, atomic_write_json, validate_json_schema
-from daydream.phases.schemas import MERGED_ITEMS_SCHEMA
-from daydream.repository_paths import git_observed_path_is_confined
+from daydream.output_schema import result_array_schema, severity_enum_schema
+from daydream.repository_paths import (
+    REPOSITORY_FILE_PATH_MAX_LENGTH,
+    REPOSITORY_FILE_PATH_SCHEMA,
+    git_observed_path_is_confined,
+)
 from daydream.review_budget import ReasonCode, StopRecord
 from daydream.review_publish.models import PRInfo, ReviewFinding, live_usage, render_run_info
 from daydream.review_result import FinalizedReview, render_review_warnings, review_warnings, validate_terminal_result
@@ -41,13 +45,20 @@ if TYPE_CHECKING:
     from daydream.review_result import AnalyzedSubject
     from daydream.workspace import WorkContext
 
-# MERGED_ITEMS_SCHEMA relaxed for canonical records that a filter_findings hook may rewrite.
-_CANONICAL_ITEMS_SCHEMA = copy.deepcopy(MERGED_ITEMS_SCHEMA)
+# Canonical merged records, relaxed for what a filter_findings hook may rewrite. A file is a
+# path of the captured change: finalize_review confines it as Git-observed, never by grammar.
+_CANONICAL_ITEMS_SCHEMA = result_array_schema("items", {
+    "id": {"type": "integer"}, "description": {"type": "string"}, "rationale": {"type": "string"},
+    "file": {"type": "string", "minLength": 1, "maxLength": REPOSITORY_FILE_PATH_MAX_LENGTH},
+    "line": {"type": ["integer", "null"]}, "confidence": {"enum": ["HIGH", "MEDIUM", "LOW"]},
+    "evidence": {"type": "string"}, "lens": {"type": "string", "enum": ["per-stack"]},
+    "severity": severity_enum_schema(),
+    "related_files": {"type": ["array", "null"], "items": REPOSITORY_FILE_PATH_SCHEMA},
+    "source_uids": {"type": ["array", "null"], "items": {"type": "string"}},
+})
 _CANONICAL_ITEMS_SCHEMA["additionalProperties"] = True
 _CANONICAL_ITEMS_SCHEMA["properties"]["items"]["items"].update(
     additionalProperties=True, required=["id", "description", "file", "line", "rationale"])
-_CANONICAL_ITEMS_SCHEMA["properties"]["items"]["items"]["properties"].update(
-    line={"type": ["integer", "null"]}, confidence={"enum": ["HIGH", "MEDIUM", "LOW"]})
 
 
 def _load_canonical_items(repo: Path, path: Path) -> list[dict[str, Any]]:

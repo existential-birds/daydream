@@ -191,7 +191,6 @@ class ReviewOptions:
     change_summary: bool | None = None
     risk: bool | None = None
     approve_on_clean: bool = False
-    file_scope_issues: bool | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

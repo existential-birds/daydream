@@ -14,7 +14,7 @@ import re
 import select
 import shlex
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -22,6 +22,8 @@ import anyio
 import pytest
 
 from daydream import remote_ci
+from daydream.git.models import GitHubAuth
+from daydream.remote_ci import wait as remote_wait
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import git
 
@@ -79,6 +81,14 @@ def seed_pr_identity(fake_gh: FakeGh, *, head_sha: str, branch: str = "feature")
     fake_gh.serve_pull(BASE_REPOSITORY, PR_NUMBER, head=(branch, head_sha), head_repo=HEAD_REPOSITORY)
 
 
+def serve_no_ci_policy(fake_gh: FakeGh) -> None:
+    """Publish an unprotected ``main`` with no rulesets and no workflows: the policy read once per wait."""
+    fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/rules/branches/main?per_page=100&page=1", [])
+    fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/branches/main/protection/required_status_checks", None)
+    fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/actions/workflows?per_page=100&page=1",
+                         {"total_count": 0, "workflows": []})
+
+
 def serve_no_ci_evidence(fake_gh: FakeGh, *, branch: str, head_sha: str) -> None:
     """Publish the exact-SHA REST catalog proving PR 7 has no configured CI."""
     fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/pulls/{PR_NUMBER}", {
@@ -88,14 +98,7 @@ def serve_no_ci_evidence(fake_gh: FakeGh, *, branch: str, head_sha: str) -> None
             "merge_commit_sha": None,
         }
     )
-    fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/rules/branches/main?per_page=100&page=1", [])
-    fake_gh.set_response(
-        "GET", f"repos/{BASE_REPOSITORY}/branches/main/protection/required_status_checks",
-        {"strict": False, "contexts": [], "checks": []},
-    )
-    fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/actions/workflows?per_page=100&page=1",
-        {"total_count": 0, "workflows": []},
-    )
+    serve_no_ci_policy(fake_gh)
     fake_gh.set_response(
         "GET", f"repos/{BASE_REPOSITORY}/commits/{head_sha}/check-runs?filter=latest&per_page=100&page=1",
         {"total_count": 0, "check_runs": []},
@@ -163,33 +166,23 @@ def finish_remote_ci_fake(seeder: RemoteCISeeder) -> None:
 
 
 def _virtual_remote_ci_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Advance ``wait_for_remote_ci`` on a virtual monotonic clock with zero wall-clock sleeps."""
-    real_wait = remote_ci.wait_for_remote_ci
+    """Drive ``remote_ci.wait.wait`` on a virtual monotonic clock with zero wall-clock sleeps and short spans."""
+    real_wait = remote_wait.wait
+    limits = remote_wait.Limits(poll_s=30, discovery_s=60, completion_s=120, request_s=60)
 
-    async def wait(
-        target: remote_ci.RemoteCITarget,
-        *,
-        fetcher: remote_ci.RemoteCIFetcher,
-        limits: remote_ci.RemoteCILimits = remote_ci.DEFAULT_LIMITS,
-        monotonic: Callable[[], float] = anyio.current_time,
-        monotonic_started_at: float | None = None,
-        sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
-        on_snapshot: Callable[[remote_ci.RemoteCIVerdict], None],
-    ) -> remote_ci.RemoteCIVerdict:
-        del monotonic, sleep
-        now = 0.0 if monotonic_started_at is None else monotonic_started_at
+    async def wait(target: remote_ci.RemoteCITarget, *, auth: GitHubAuth | None,
+                   publish: Callable[[remote_ci.RemoteCIOutcome], None], **_: object) -> remote_ci.RemoteCIOutcome:
+        now = 0.0
 
         async def advance(delay: float) -> None:
             nonlocal now
             now += delay
             await anyio.sleep(0)
 
-        return await real_wait(
-            target, fetcher=fetcher, limits=limits, monotonic=lambda: now,
-            monotonic_started_at=now, sleep=advance, on_snapshot=on_snapshot,
-        )
+        return await real_wait(target, auth=auth, publish=publish, limits=limits,
+                               clock=lambda: now, sleep=advance)
 
-    monkeypatch.setattr(remote_ci, "wait_for_remote_ci", wait)
+    monkeypatch.setattr(remote_wait, "wait", wait)
 
 
 class NoCIRemote:
@@ -203,18 +196,14 @@ class NoCIRemote:
         self._fake_gh = fake_gh
         self._tmp_path = tmp_path
         self._seeders: list[RemoteCISeeder] = []
-        monkeypatch.setattr(remote_ci, "DEFAULT_LIMITS",
-            remote_ci.RemoteCILimits(poll_seconds=30, discovery_seconds=60, completion_seconds=120,
-                                     request_seconds=60),
-        )
         _virtual_remote_ci_clock(monkeypatch)
 
-    def connect(self, repo: Path, bare: Path, *, remote: str = "origin") -> None:
-        """Connect *remote* through a GitHub URL and seed exact-SHA no-CI state."""
+    def connect(self, repo: Path, bare: Path, *, remote: str = "origin", pr_branch: str | None = None) -> None:
+        """Connect *remote* through a GitHub URL and seed exact-SHA no-CI state for a PR naming *pr_branch*."""
         raw_remote = f"https://github.com/{self.head_repository}.git"
         git(repo, "config", f"url.{bare.resolve().as_uri()}.insteadOf", raw_remote)
         git(repo, "remote", "set-url" if remote in git(repo, "remote").splitlines() else "add", remote, raw_remote)
-        branch = git(repo, "branch", "--show-current")
+        branch = pr_branch or git(repo, "branch", "--show-current")
         seed_pr_identity(self._fake_gh, branch=branch, head_sha=git(repo, "rev-parse", "HEAD"))
 
         def seed_pushed(head_sha: str) -> None:

@@ -49,18 +49,25 @@ async def test_cleanup_removes_the_review_report_only_when_enabled(
     """Explicit cleanup flags win; otherwise the run policy decides, and unattended runs keep the report."""
     from dataclasses import replace
 
-    from daydream.deep.fix_steps import _perform_cleanup
+    from daydream.deep.orchestrator import perform_cleanup
     from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-    from daydream.run_spec import Presentation
-    from tests.deep_orchestrator.support import _base_repo, _direct_fix_context
+    from daydream.run_spec import FixLoopMode, Presentation
+    from tests.harness.git_helpers import commit, git, init_repo, work_context
+    from tests.harness.specs import make_deep_run, make_session, make_spec
 
-    ctx = _direct_fix_context(_base_repo(tmp_path, "cleanup"), [], changed_files=set())
+    repo = tmp_path / "cleanup"
+    init_repo(repo)
+    (repo / "a.py").write_text("A = 1\n")
+    git(repo, "add", "a.py")
+    commit(repo, "base")
+    ctx = make_deep_run(make_session(work_context(repo, run_id="session-current"),
+                                     spec=make_spec(repo, FixLoopMode())))
     report = ctx.session.work.repo / REVIEW_OUTPUT_FILE
     for cleanup, assume, kept in ((False, "yes", True), (None, None, True), (None, "yes", False), (True, None, False)):
         report.write_text("review\n")
         ctx.session = replace(ctx.session, spec=replace(ctx.session.spec, presentation=Presentation(cleanup=cleanup)))
         with bind_run_context(RunContext(InteractionPolicy(assume=assume, interactive=False))):
-            await _perform_cleanup(ctx)
+            await perform_cleanup(ctx)
         assert report.exists() is kept, (cleanup, assume)
 
 

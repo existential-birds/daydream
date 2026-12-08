@@ -350,34 +350,28 @@ def mute_side_effects(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
     """Stub publication, healing, and commit phases for flow tests.
 
     All stubs default on. Set post=False, heal=False, or commit=False when that
-    action is under test and install its recording fake explicitly. module owns
-    the heal/commit bindings; publication is patched on daydream.review_publish.publish."""
+    action is under test and install its recording fake explicitly. A muted suite
+    passes on the exact current tree; publication is patched on daydream.review_publish.publish."""
 
-    def _mute(module: str = "daydream.deep.fix_steps", *, post: bool = True, heal: bool = True, commit: bool = True,
-    ) -> None:
+    def _mute(*, post: bool = True, heal: bool = True, commit: bool = True) -> None:
         async def _no_post(*_args: object, **_kwargs: object) -> None:
             return None
 
-        async def _ok(*_args: object, **kwargs: object) -> object:
-            from daydream.phases import TestAndHealResult, TestAttemptEvidence
+        async def _passed(repo: Path, recipe: Any, *, session_id: str, tree_key: Callable[[], str]) -> object:
+            from daydream.fix.models import ExecutionKey, TestPassed
+            from daydream.fix.testing import head_sha
 
-            capture = kwargs["capture_tree_key"]
-            session_id = str(kwargs["session_id"])
-            key = capture()  # type: ignore[operator]
-            return TestAndHealResult(passed=True, retries=0, proceed=True, ignored=False,
-                attempts=(TestAttemptEvidence(
-                        session_id=session_id, kind="agent", command=None, passed=True, input_tree_key=key,
-                        output_tree_key=key,
-                    ),
-                ),
-            )
+            key = tree_key()
+            return TestPassed(key=ExecutionKey(session_id=session_id, argv=recipe.command.argv,
+                                               package=recipe.package, tree_key=key, head_sha=head_sha(repo)),
+                              output_tree_key=key)
 
         if post:
             monkeypatch.setattr("daydream.review_publish.publish.publish_sealed_review", lambda *_a, **_k: None)
         if heal:
-            monkeypatch.setattr(f"{module}.phase_test_and_heal", _ok)
+            monkeypatch.setattr("daydream.fix.heal.run_suite", _passed)
         if commit:
-            monkeypatch.setattr(f"{module}.phase_commit_push", _no_post)
+            monkeypatch.setattr("daydream.fix.finalize.commit_push", _no_post)
 
     return _mute
 

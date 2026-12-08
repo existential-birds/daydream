@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from daydream.artifacts.workspace_owner import CodeWorkspace
 from daydream.git.models import GitError, SnapshotPreparationError
 from daydream.git.repo import GitRepo, clone
 from daydream.git.worktree_state import snapshot_index, writable_copy
@@ -193,27 +192,6 @@ def test_linked_worktree_lock_and_pre_push_hook_discovery(tmp_path: Path, git_re
     custom.mkdir()
     git(git_repo, "config", "core.hooksPath", str(custom))
     assert not repo.has_executable_pre_push_hook()
-
-
-def test_git_workspace_classification_and_refusal(tmp_path: Path) -> None:
-    """Nested and linked directories are workspaces, standalone ones are not, and bare storage refuses."""
-    repo = _make_repo_with_main(tmp_path / "real")
-    (repo / "src").mkdir()
-    linked = tmp_path / "linked"
-    git(repo, "worktree", "add", "--detach", str(linked), "HEAD")
-    for directory in (repo, repo / "src", linked):
-        assert CodeWorkspace.standalone(directory).is_git_workspace, directory
-    standalone = tmp_path / "standalone"
-    standalone.mkdir()
-    assert not CodeWorkspace.standalone(standalone).is_git_workspace
-    (standalone / ".git").write_text("gitdir: missing\n")
-    bare = tmp_path / "bare"
-    bare.mkdir()
-    git(bare, "init", "--bare")
-    (bare / "src").mkdir()
-    for refused in (bare / "src", standalone):
-        with pytest.raises(GitError):
-            CodeWorkspace.standalone(refused)
 
 
 def test_clone_keeps_tokens_out_of_argv_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

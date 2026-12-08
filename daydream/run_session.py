@@ -33,7 +33,6 @@ from daydream.run_spec import (
     RunSpec,
     is_improve,
 )
-from daydream.test_execution import TestPolicy
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -219,19 +218,6 @@ class RunSession:
         cli = self.spec.review.risk
         return self.repo.risk if cli is None else cli
 
-    @property
-    def file_scope_issues(self) -> bool:
-        """Either the CLI or the repository opts in to filing out-of-scope findings."""
-        return bool(self.spec.review.file_scope_issues) or self.repo.fix.scope_issue_filing
-
-    @property
-    def test_policy(self) -> TestPolicy:
-        """The CLI test command over ``[test]`` policy, with the repair execution ceiling."""
-        mode = self.spec.mode
-        return TestPolicy(
-            cli_command=mode.test_command if isinstance(mode, FixLoopMode) else None,
-            config=self.repo.test, repair_execution_wall_s=self.repo.fix.repair_execution_wall_s,
-        )
 
 
 @dataclass(frozen=True)
@@ -240,7 +226,3 @@ class Stop:
 
     exit_code: int
 
-
-@dataclass(frozen=True)
-class BreakLoop:
-    """End the enclosing fix-round loop; the run continues after it."""

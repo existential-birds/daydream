@@ -13,7 +13,6 @@ from daydream.commands import admin, corpus, improve, review, search
 from daydream.diagnostics import format_verbose_exception, sanitize_verbose_message
 from daydream.evidence.documents import flush_active_signal_recorders
 from daydream.git.models import WrongBranchError
-from daydream.phases import UnconfinedFindingError
 from daydream.run_context import active_backends
 from daydream.runner import run
 from daydream.ui import print_error, print_warning
@@ -175,15 +174,6 @@ def main(argv: list[str] | None = None) -> None:
             console.print()
             print_error(console, "Wrong Branch", str(exc))
             sys.exit(1)
-        except UnconfinedFindingError as e:
-            # Render escaped confinement failures by type; ordinary ValueErrors use the
-            # fatal handler. Do not cite fix_failures: only the normal recovery path
-            # writes that artifact, so it may not exist here.
-            _shutdown_and_exit(
-                console,
-                "Unconfined Finding",
-                f"{e}. Check the finding's file ref.",
-            )
         except Exception as e:
             # format_verbose_exception fails closed to its unavailable marker itself.
             diagnostic = format_verbose_exception(e) if verbose_mode else None

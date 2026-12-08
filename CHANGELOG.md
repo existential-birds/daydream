@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING — fix loop & remote CI:** `daydream/phases/` and the deep fix, verify, repair and remote-CI step modules
+  dissolve into `daydream/fix/` (`loop`, `run`, `finalize`, `dispatch`, `verify`, `heal`, `confine`, `footprint`,
+  `isolation`, `testing`, `commit_push`, `models`), breaking the `deep`↔`phases` import cycle. Repair jobs and their
+  durable checkpoints become one in-memory `RepairTurnResult = RepairTurnDone | RepairBudgetCut | RepairAborted`: a
+  budget-cut turn still gets exactly one bounded rerun, and only a validated passing suite on the confined retained
+  tree authorizes commit. Test evidence is `TestRun = TestPassed | TestFailed | TestBlocked` keyed by one
+  `ExecutionKey`, post-fix verdicts are `FixVerdict = FixResolved | FixUnresolved | FixRetargeted`, and commit/push
+  verifies the staged tree through one `TreeGuard`. The failed-test handoff is deterministic Markdown
+  (`deep/handoff.md`) instead of a model summary. `remote_ci/` is two modules: Pydantic GitHub REST rows,
+  `CIObservation = CheckRunObs | LegacyStatusObs`, `RemoteCIOutcome` variants, and branch policy fetched once
+  before polling. `test-verdict.json` now records `runs` (typed test runs) and `repairs`; `fix-outcomes.json`
+  absorbs recommendation verdicts, group failures, the recommended capture and stabilization failures
+  ([#2066](https://github.com/existential-birds/daydream/issues/2066)).
 - **BREAKING — committed review & System 1:** Rewrite committed review on Pydantic v2 discriminated unions
   (`committed_review_model.py`: target decisions, claim submissions, `ChallengeVerdict` with a
   `DuplicateVerdict(duplicate_of)` that replaces `source_uids`, confidence/risk/change-summary results) and split
@@ -29,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **BREAKING — fix loop:** Remove out-of-scope GitHub issue filing (`--file-scope-issues`, `[fix]
+  scope_issue_filing`), the post-fix quality gate (`[fix.quality_gate]`, `fix-quality-gate.json`,
+  `daydream.eval.quality`), the setup investigator and LLM failure summarizer, repair-job budgets (`[fix]
+  repair_job_wall_s`, `repair_max_executions`, `repair_grant_job_wall_s`), and the `recommendation-verdicts.json`,
+  `fix-failures.json`, `stabilization-failed.json`, `recommended-capture.json`, `generated-file-violations.json`,
+  `fix-leftover-untracked.json`, `evidence-reuse.json`, `repair-job.json`, `repair-checkpoint.json`,
+  `test-recipe.json` and `remote-ci-handoff.json` artifacts. Those configuration keys are now unknown-key errors
+  ([#2066](https://github.com/existential-birds/daydream/issues/2066)).
 - **BREAKING — diagrams:** Remove the default-off grounded Mermaid diagram compiler from core `daydream`
   (`deep/diagram_*`, `deep/diagram_grounding/`, `reviews/diagrams.py` and its System 1 gate). The `--diagram` and
   `--diagram-only` flags, `DiagramOnlyMode`, `ReviewOptions.diagram`, the `[diagram]` repository table,

@@ -11,11 +11,12 @@ from typing import Any
 
 import daydream.improve.prompts as improve_prompts
 import daydream.improve.recon as improve_recon
-import daydream.phases as phases
+from daydream.fix import verify
 from daydream.improve.audit import _schema_with_provenance
+from daydream.output_schema import strict_model_schema
 
 # Modules whose public ``*_SCHEMA`` constants are all backend output schemas.
-_SCHEMA_MODULES = [phases, improve_prompts, improve_recon]
+_SCHEMA_MODULES = [improve_prompts, improve_recon]
 
 # OpenAI Structured Outputs accepts only this documented JSON Schema subset.
 # Keep this positive list beside the cross-provider schema inventory so every
@@ -49,6 +50,9 @@ def _collect_output_schemas() -> list[tuple[str, dict[str, Any]]]:
             if isinstance(value, dict) and id(value) not in seen:
                 seen.add(id(value))
                 found.append((f"{module.__name__}.{name}", value))
+    # The fix verifiers' wire entries are model-generated schemas.
+    found.extend((f"daydream.fix.verify.{wire.__name__}", strict_model_schema(wire))
+                 for wire in (verify.Recommendation, verify.Claim))
     # Branch-focus audits and vets send a provenance-extended variant, so the
     # transformed shape is checked alongside the base it was derived from.
     found.extend((f"_schema_with_provenance({name})", _schema_with_provenance(schema),)

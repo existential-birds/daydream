@@ -15,7 +15,7 @@ from daydream.findings import (
     load_findings_artifact,
     write_findings_artifact,
 )
-from tests.harness.execution import test_execution_identity as execution_identity
+from daydream.fix.models import ExecutionKey, PackageFacts, TestPassed
 from tests.harness.review_result import findings_artifact, terminal_result
 
 
@@ -215,9 +215,9 @@ def test_optional_context_fits_remaining_budget_without_changing_findings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Optional context and warnings cannot block a valid canonical handoff or weaken its byte cap."""
-    identity = execution_identity(head_sha=valid_artifact['head_sha'])
-    verdict = {'attempts': [{'kind': 'host', 'command': list(identity.argv), 'passed': True,
-                             'identity': identity.payload()}]}
+    key = ExecutionKey(session_id='s', argv=('uv', 'run', 'pytest'), tree_key='t', head_sha=valid_artifact['head_sha'],
+                       package=PackageFacts(runner='uv', interpreter=None, config_digest='d' * 64))
+    verdict = {'runs': [TestPassed(key=key, output_tree_key='t').model_dump(mode='json')]}
     # Trim: dropping the author's prose alone fits, and verification survives.
     small = copy.deepcopy(valid_artifact) | {'review_context': _review_context(verdict)}
     trimmed = copy.deepcopy(small)

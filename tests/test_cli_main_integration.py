@@ -17,7 +17,6 @@ import pytest
 
 from daydream import cli
 from daydream.artifacts.workspace_owner import operational_worktree_root, resolve_private_workspace_owner
-from daydream.phases import UnconfinedFindingError
 from tests.harness.git_helpers import git
 from tests.harness.stub_backend import force_interactive, install_stub_backend, silence
 
@@ -103,25 +102,6 @@ def test_cli_main_only_fix_selects_fixing(
     assert (
         _cli_main_exit(monkeypatch, *empty, "--fix", "--yes"), "No diff found" in capsys.readouterr().out,
     ) == (0, True)
-
-def test_cli_main_confinement_valueerror_is_actionable_not_fatal(
-    git_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Render escaped UnconfinedFindingError with actionable finding details.
-
-    The normal fix path handles it earlier; this fallback must dispatch by type."""
-    _silence_all(monkeypatch)
-
-    async def _raising_run(*a: Any, **k: Any) -> int:
-        raise UnconfinedFindingError("Finding file must be a confined repository-relative path")
-
-    monkeypatch.setattr("daydream.cli.run", _raising_run)
-
-    assert _cli_main_exit(monkeypatch, str(git_repo)) == 1
-    captured = capsys.readouterr()
-    out = captured.out + captured.err
-    assert "Finding file must be a confined repository-relative path" in out
-    assert "Fatal Error" not in out  # actionable, not the bare generic string
 
 @pytest.mark.usefixtures("fake_gh")
 def test_cli_main_rejects_workspace_copy_traversal(repo_with_origin: Path, monkeypatch: pytest.MonkeyPatch) -> None:

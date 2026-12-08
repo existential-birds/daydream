@@ -55,11 +55,12 @@ A hook entry with a built-in name replaces that exporter.
 ## Built-in flows and steps
 
 Each `RunMode` names one CLI verb and selects one orchestrator, which calls its steps in
-order. A step returns `None`, `Stop(exit_code)` to end the run, or, inside the fix rounds,
-`BreakLoop()` to end them; step exceptions propagate unchanged. Every step runs in its own
-observability span after the runner has resolved the workspace, identity, diff and recorder.
-Review state is typed in [review_state.py](../daydream/deep/review_state.py)
-(`ReviewInput`, `ReviewState`, `FixLoopState`, `DeepRun`).
+order. A step returns `None`, or `Stop(exit_code)` (an exit code inside the fix loop) to end
+the run; step exceptions propagate unchanged. Every step runs in its own observability span
+after the runner has resolved the workspace, identity, diff and recorder. Review state is
+typed in [review_state.py](../daydream/deep/review_state.py) (`ReviewInput`, `ReviewState`,
+`DeepRun`); the fix loop's state is [`FixRun`](../daydream/fix/run.py), which `deep` builds
+from the sealed items and hands to [`daydream.fix`](../daydream/fix/), which never imports `deep`.
 
 [`run_review`](../daydream/deep/orchestrator.py) serves `LocalReviewMode`,
 `PRCommentMode`, `FindingsExportMode` and `FixLoopMode`:
@@ -68,8 +69,9 @@ Review state is typed in [review_state.py](../daydream/deep/review_state.py)
    writes the canonical items.
 2. A findings export stops here with its artifact; it never posts or fixes.
 3. `post-review` writes or posts the report.
-4. `FixLoopMode` only: `fix-gate`, `verify`, up to three `fix` / `fix-verify` rounds,
-   `test`, `commit`, then `remote-ci` after a push.
+4. `FixLoopMode` only ([loop](../daydream/fix/loop.py), [finalize](../daydream/fix/finalize.py)):
+   `fix-gate`, `verify`, up to three `fix` / `fix-verify` rounds, `test`, `commit`, then
+   `remote-ci` after a push.
 
 Review and comment runs stop before fixes: fixing runs only when
 [selected](runtime.md#validation-and-repair). Fix verification preserves retained fixes,
@@ -89,19 +91,20 @@ unavailable coverage. Host assembly owns deterministic plan repair and pointered
 legacy Markdown-only plan output blocks publication. Issue publication requires
 `[improve.github] publish_issues = true` and reconciles existing issues before creation.
 
-### Repair jobs (`test` step)
+### Repair turns (`test` step)
 
-Consume all three `run_agent` return values; a host [stop](runtime.md#budget-ledger) outranks model claims.
-Only budget-interrupted turns may continue, and only completed jobs authorize
-green results/commits. Preserve consumed bounds, prior execution evidence,
-authorized-tree checkpoints captured before restoration, and exclusive job
-ownership. Corrupt checkpoints block recovery; evidence stores continuation-token
-digests rather than tokens. Scope widening requires the turn's canonical path
-request/evidence and coordinator approval, never test-output paths alone.
-Read [coordinator](../daydream/deep/repair_coordinator.py),
-[job](../daydream/deep/repair_job.py), [outcomes](../daydream/phases/repair_outcome.py),
-[checkpoints](../daydream/phases/repair_checkpoint.py), and
-[test evidence](../daydream/phases/test_evidence.py) before changing this step.
+[`Healer`](../daydream/fix/heal.py) runs the canonical suite and, after a failure, at most
+the repair turns the operator allows (`--yes` allows one). Every turn is classified in memory
+as `RepairTurnResult = RepairTurnDone | RepairBudgetCut | RepairAborted`; a host
+[stop](runtime.md#budget-ledger) outranks model claims. Every outcome is confined before
+anything reruns. A completed turn reruns the suite; a budget cut earns exactly one bounded rerun
+of its confined partial work; an aborted turn, a second cut, or a red suite with no repair left
+writes a deterministic `handoff.md` of verified facts (printed instead if it cannot be written).
+Only a passing suite proceeds, except an operator's explicit ignore when no repair touched the
+tree, including a final no-heal rerun. Scope
+widening requires the turn's own structured path request and evidence, applied after
+confinement and never from test output alone. Read [models](../daydream/fix/models.py) and
+[testing](../daydream/fix/testing.py) before changing this step.
 
 ### Committed-review program
 

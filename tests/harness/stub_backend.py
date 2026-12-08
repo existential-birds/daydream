@@ -57,7 +57,6 @@ class StubBackend:
         # side unless ``"side": "old"``, plus optional ``"supporting"`` source selectors appended after
         # the assigned one; None proposes one "Sample issue" on the first changed target.
         self.review_claims: list[dict[str, Any]] | None = None
-        self.review_undecided: int = 0
         # Raised by every review assignment after one observed tool start, before any submission.
         self.review_failure: BaseException | None = None
         # Called with the assignment kind after the host accepted its submission and before native
@@ -70,8 +69,6 @@ class StubBackend:
         self.test_suite_calls: int = 0
         # Fail this file's batched turn; its per-finding fallback turns succeed.
         self.fail_batched_fix_file: str | None = None
-        # Repo-relative generated path created by a successful fix turn.
-        self.fix_new_generated: str | None = None
         # Repo-relative historical generated path modified by a test-healing
         # fix turn, plus an optional new generated path created by that turn.
         self.heal_fix_generated: str | None = None
@@ -80,11 +77,6 @@ class StubBackend:
         # finishes: the real run_agent wall budget ends the turn, so the host
         # records an interrupted repair rather than a completed one.
         self.heal_fix_partial: str | None = None
-        # Authorized tracked path the healing turn edits, with the line it
-        # appends. Lands before any interruption check, so an interrupted turn
-        # leaves the work it was mid-way through on disk.
-        self.heal_fix_authorized: str | None = None
-        self.heal_fix_authorized_line: str = "\n# healing edit\n"
         # Partial-repair runaway hook; invoked on each emitted ToolStartEvent so tests can
         # advance a FakeClock past the wall limit deterministically without sleeping.
         self.runaway_fix_tick: Callable[[], None] | None = None
@@ -127,7 +119,6 @@ class StubBackend:
                 for claim in assignment["claims"]]}
         targets = [lookup({"target_id": target, "path": None, "historical_context": None, "cursor": None})["target"]
                    for target in assignment["work"]["targets"]["ids"]]
-        decided = targets[:len(targets) - self.review_undecided] if self.review_undecided else targets
         wanted = self.review_claims
         if wanted is None:
             wanted = [{"title": "Sample issue", "file": targets[0]["file"], "line": None}] if targets else []
@@ -147,7 +138,7 @@ class StubBackend:
                                   *claim.get("supporting", ())]}})
         return {"claims": claims, "targets": [
             {"target_id": target["target_id"], "status": "reviewed", "reason": "Captured change inspected.",
-             "evidence_refs": []} for target in decided]}
+             "evidence_refs": []} for target in targets]}
 
     capabilities = property(harness_capabilities)
 
@@ -216,27 +207,16 @@ class StubBackend:
 
         # Fix sentinels make gate authorization observable in real-path tests.
         if pl.startswith("fix this issue") or pl.startswith("fix these"):
-            # Single-finding prompts carry "File: <path>"; batched prompts name the
-            # one target file in their "Fix these N issues in <path>:" header.
-            m = re.search(r"^File: (.+)$", prompt, re.M)
-            batched_hdr = re.search(r"^Fix these \d+ issues in (.+):$", prompt, re.M)
-            if m is None:
-                m = batched_hdr
-            fixed_file = m.group(1).strip() if m else "unknown"
+            # Every finding names its "File: <path>"; a prompt naming several is one batched group turn.
+            files = re.findall(r"^\s*File: (.+)$", prompt, re.M)
+            fixed_file = files[0].strip() if files else "unknown"
             # phase_fix emits an absolute path when the file exists on disk; the stub keys fixes by basename.
             fixed_name = Path(fixed_file).name
             # Fail this file's batch so its per-finding fallback runs.
-            if (self.fail_batched_fix_file is not None
-                and batched_hdr is not None
-                and fixed_name == self.fail_batched_fix_file
-            ):
+            if self.fail_batched_fix_file is not None and len(files) > 1 and fixed_name == self.fail_batched_fix_file:
                 raise RuntimeError(f"stub: batched fix failure for {fixed_name}")
             (cwd / ".daydream-fix-applied").write_text("applied\n")  # legacy sentinel
             (cwd / f".fixed-{fixed_name.replace('.', '_')}").write_text("applied\n")
-            if self.fix_new_generated is not None:
-                generated = cwd / self.fix_new_generated
-                generated.parent.mkdir(parents=True, exist_ok=True)
-                generated.write_text("-- new migration\n")
             if self.fix_edit_line is not None:
                 edit_target = Path(fixed_file) if Path(fixed_file).is_absolute() else (cwd / fixed_file)
                 if edit_target.exists():
@@ -258,10 +238,11 @@ class StubBackend:
             return
 
         # Post-fix verification must be read-only and covers every dispatched ID.
-        if "post-fix fix-verifier agent" in pl:
+        if "you are the post-fix verifier" in pl:
             if not read_only:
                 raise AssertionError("fix-verify turn must arrive read_only=True")
-            verdicts = [{"issue_id": int(i), "verdict": "resolved", "reason": "stub"}
+            verdicts = [{"issue_id": int(i), "verdict": "resolved", "reason": "stub", "path": None,
+                         "check_command": None, "check_kind": None, "check_only": False}
                         for i in re.findall(r"(?m)^(\d+)\. \[", prompt)]
             yield TextEvent(text="")
             yield ResultEvent(structured_output={"verdicts": verdicts}, continuation=None,)
@@ -270,10 +251,6 @@ class StubBackend:
         # The healing sentinel proves re-entry; environmental failures must leave
         # it absent.
         if pl.startswith("the tests failed"):
-            if self.heal_fix_authorized is not None:
-                edited = cwd / self.heal_fix_authorized
-                if edited.exists():
-                    edited.write_text(edited.read_text() + self.heal_fix_authorized_line)
             if self.heal_fix_partial is not None:
                 # Diagnosis, then no result: only the host budget can end this
                 # turn, which is exactly the interrupted repair under test.

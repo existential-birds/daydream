@@ -106,7 +106,7 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "numbered issue in the finding list below against the actual codebase "
         "and decide whether its recommendation is consistent with trait/interface "
         "specs and sibling implementations.",
-        "copied: daydream.deep.verification_prompts.build_verification_prompt",
+        "copied: daydream.fix.verify.verify_recommendations",
     ),
     # Improve audit playbooks: pure dict values, copied verbatim (R7).
     **{

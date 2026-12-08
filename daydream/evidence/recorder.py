@@ -373,11 +373,6 @@ class EvidenceRecorder:
         if not sealed:
             raise _EvidenceIncompleteError(f"evidence document is incomplete ({self.journal.failure or 'not sealed'})")
 
-    def write_partial(self) -> None:
-        """Flush each active recorder owned by the run once; never raise."""
-        if self.registry is not None:
-            self.registry.flush_active()
-
 
 @asynccontextmanager
 async def accumulate(recorder: EvidenceRecorder | None, phase: DaydreamPhase,

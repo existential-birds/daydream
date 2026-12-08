@@ -119,7 +119,7 @@ asyncio.run(run_pi())
 assert sys.modules["uvicorn"] is None
 
 import daydream.committed_review, daydream.dataset_capture, daydream.run_bundle  # noqa: E401
-import daydream.eval.quality, daydream.review_publish.publish, daydream.commands.admin  # noqa: E401
+import daydream.review_publish.publish, daydream.commands.admin  # noqa: E401
 from daydream.evidence.models import DAYDREAM_DIRNAME, DaydreamPhase, DaydreamRunFlow, run_directory, run_document_path
 from daydream.evidence.recorder import EvidenceRecorder
 
@@ -131,7 +131,7 @@ async def record():
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as invocation:
             invocation.observe(TextEvent("recorded"))
             invocation.observe(ResultEvent(structured_output=None, continuation=None))
-    return recorder.reference().validated_payload("run")
+    return recorder.reference().validated("run")[1]
 
 assert len(asyncio.run(record())["steps"]) == 1
 

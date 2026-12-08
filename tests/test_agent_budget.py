@@ -32,6 +32,7 @@ from daydream.backends.codex import CodexBackend
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.backends.pi import PiBackend
 from daydream.config import BUDGET_CLEANUP_GRACE_S, RETRY_CIRCUIT_FAILURE_THRESHOLD
+from daydream.evidence.documents import flush_active_signal_recorders
 from daydream.evidence.models import DaydreamPhase
 from daydream.hooks import RuleBasedToolSupervisor
 from daydream.host_tools import (
@@ -165,7 +166,7 @@ async def test_run_agent_abort_records_reason_and_turn_end(tmp_path: Path) -> No
         try:
             yield ToolStartEvent(id="tool-0", name="Bash", input={"command": "ls"})
         finally:
-            recorder.write_partial()
+            flush_active_signal_recorders()
 
     backend = ScriptedBackend(responder=stream, model="mock-model")
     async with recorder:
@@ -176,7 +177,7 @@ async def test_run_agent_abort_records_reason_and_turn_end(tmp_path: Path) -> No
         reason = stop_of(outcome)
     assert reason is not None and reason.code is TOOL
     partial = next(snapshot for snapshot in snapshots if snapshot.status == "partial")
-    cleanup_document = partial.documents[0].validated_payload(recorder.session_id)
+    cleanup_document = partial.documents[0].validated(recorder.session_id)[1]
     final_document = read_trajectory(recorder.path)
     for document in (cleanup_document, final_document):
         step = _agent_step_with_stop_reason(document)

@@ -21,6 +21,7 @@ from daydream.backends import (
 from daydream.deep.review_terminal import write_findings_for
 from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamRunFlow
+from daydream.fix.models import FixResolved
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
@@ -83,10 +84,6 @@ async def test_unborn_improve_approved_head_rejected_before_backend(
 _FIX_TURN: tuple[AgentEvent, ...] = (TextEvent(text="Applied fix attempt"), _RESULT)
 # Raised if the heal loop calls the backend past its script -- the bounded-loop guard.
 _BEYOND_SCRIPT: Turn = (AssertionError("backend invoked beyond scripted call count"),)
-
-def _handoff_turn(body: str) -> Turn:
-    """The read-only failure-summarizer's structured handoff response."""
-    return (ResultEvent(structured_output={"handoff_prompt": body}, continuation=None),)
 
 @pytest.fixture
 def capture_recorder(tmp_path: Path) -> EvidenceRecorder:
@@ -315,120 +312,61 @@ def _fix_item(item_id: int = 1, *, severity: str = "medium") -> dict[str, Any]:
         "evidence": "main.py:1", "source_uids": [f"python:{item_id}"], "related_files": None,
     }
 
-async def _stub_verify(*_a: Any, **_kw: Any) -> dict[str, Any]:
-    return {"verdicts": []}
-
-async def _stub_fix_verify(
-    _backend: Any, _work: Any, items: list[dict[str, Any]], *_args: Any, **_kwargs: Any,
-) -> list[dict[str, Any]]:
-    """Resolve every canonical item for fix-cycle harnesses."""
-    return [
-        {"issue_id": item["id"], "verdict": "resolved", "reason": "harness"}
-        for item in items
-    ]
-
-async def _noop_fix(*_a: Any, **_k: Any) -> dict[str, str]:
-    return {}
-
-async def _drive_fix_cycle_failing(
-    monkeypatch: pytest.MonkeyPatch, target: Path, spec: RunSpec, *, script: list[Turn], repair_turn: Turn,
-) -> tuple[int, ScriptedBackend, ScriptedBackend, list[bool]]:
-    """Drive real test-and-heal after a scripted review. Stub verify/fix, spy on commits, forbid stdin,
-    and reject excess healing via _BEYOND_SCRIPT. Return exit code, backends, and commit calls.
-
-    Test execution runs as a real host process; the read-only summarizer runs on the
-    TEST phase's backend. The heal turn runs on the FIX phase's backend (issue #1210) and
-    is scripted through ``repair_turn`` rather than through ``script``.
-    """
-    reviewer = StubBackend(target)
-    reviewer.review_claims = [{"title": _fix_item()["description"], "file": "main.py", "line": 1}]
-    # The backend script observes phases; mute only terminal output.
-    capture_agent_console(monkeypatch)
-    monkeypatch.setattr("daydream.runner.console", type("C", (), {"print": lambda *a, **_kw: None})())
-    test_backend = ScriptedBackend(script=[*script, _BEYOND_SCRIPT], model="test-model-xyz")
-    repair_backend = ScriptedBackend(script=[repair_turn, _BEYOND_SCRIPT], model="stub-model")
-    # Route by phase above the pool's cache, which keys on the resolved backend and model alone.
-    monkeypatch.setattr(
-        BackendPool, "get",
-        lambda _pool, phase, **_kwargs: (
-            reviewer if phase in ("review", "arbiter") else test_backend if phase == "test" else repair_backend
-        ),
-    )
-    monkeypatch.setattr("daydream.deep.fix_steps.phase_verify_recommendations", _stub_verify)
-    monkeypatch.setattr("daydream.deep.fix_steps.phase_fix_verify", _stub_fix_verify)
-    commit_calls: list[bool] = []
-    async def _spy_commit(*_a: Any, **_k: Any) -> None:
-        commit_calls.append(True)
-    monkeypatch.setattr("daydream.deep.fix_steps.phase_fix_parallel", _noop_fix)
-    monkeypatch.setattr("daydream.deep.fix_steps.phase_commit_push", _spy_commit)
-    monkeypatch.setattr("daydream.phases.handoff.clipboard_available", lambda: False)
-    def _forbidden_input(*_a: Any, **_k: Any) -> str:
-        raise AssertionError("input() must not be called under --yes")
-    monkeypatch.setattr("builtins.input", _forbidden_input)
-    exit_code = await runner.run(spec)
-    return exit_code, test_backend, repair_backend, commit_calls
-
-def _assert_single_handoff(repo: Path, body: str) -> None:
-    """Assert exactly one handoff, whose authored text is ``body``.
-
-    The host appends its own sections after the turn's text (the repair-attempt
-    record names a run-scoped execution id, so it can never be part of a
-    fixed expected body), so the authored text is matched as a prefix.
-    """
-    handoffs = list(repo.glob(".daydream/runs/*/handoff.md"))
-    assert len(handoffs) == 1, f"expected exactly one handoff.md, got {handoffs!r}"
-    assert handoffs[0].read_text(encoding="utf-8").startswith(body)
-
 @pytest.mark.usefixtures("fake_gh")
 async def test_fix_cycle_failing_tests_bounded_fix_then_handoff(
     monkeypatch: pytest.MonkeyPatch, feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
 ) -> None:
-    """Unattended failure runs one heal attempt, then writes a handoff and exits 1.
+    """Unattended failure runs one repair turn on the FIX backend, then writes a deterministic handoff and exits 1.
 
-    The real cycle follows fail/fix/fail/summary, never reads stdin, and emits one fix prompt.
-    The fix prompt is served by the FIX backend; only the summary stays on TEST.
+    The real host suite runs twice, stdin is never read, and nothing is committed.
     """
-    calls: list[tuple[str, str]] = []  # (kind, payload)
-    def _hero_spy(_console: Any, title: Any, _description: Any) -> None:
-        calls.append(("hero", title))
-    def _dim_spy(_console: Any, message: Any) -> None:
-        calls.append(("dim", message))
-    monkeypatch.setattr("daydream.ui.print_phase_hero", _hero_spy)
-    monkeypatch.setattr("daydream.ui.print_dim", _dim_spy)
-    exit_code, test_backend, repair_backend, commit_calls = await _drive_fix_cycle_failing(
-        monkeypatch, feature_branch_repo,
-        make_spec(feature_branch_repo, FixLoopMode(test_command="false")),
-        # Suite executions are host processes; reject a second TEST backend turn after the handoff.
-        script=[_handoff_turn("# Handoff\n\n--yes bounded fix failure")],
-        repair_turn=_FIX_TURN,
-    )
+    reviewer = StubBackend(feature_branch_repo)
+    reviewer.review_claims = [{"title": _fix_item()["description"], "file": "main.py", "line": 1}]
+    capture_agent_console(monkeypatch)
+    monkeypatch.setattr("daydream.runner.console", type("C", (), {"print": lambda *a, **_kw: None})())
+    repair_backend = ScriptedBackend(script=[_FIX_TURN, _BEYOND_SCRIPT], model="stub-model")
+    monkeypatch.setattr(BackendPool, "get", lambda _pool, phase, **_kwargs: (
+        reviewer if phase in ("review", "arbiter") else repair_backend))
+
+    async def _no_recommendations(*_a: Any, **_k: Any) -> list[Any]:
+        return []
+
+    async def _resolved(_backend: Any, _repo: Any, items: list[dict[str, Any]], **_k: Any) -> list[Any]:
+        return [FixResolved(issue_id=item["id"]) for item in items]
+
+    async def _no_fix(*_a: Any, **_k: Any) -> dict[str, str]:
+        return {}
+
+    commit_calls: list[bool] = []
+
+    async def _spy_commit(*_a: Any, **_k: Any) -> None:
+        commit_calls.append(True)
+
+    monkeypatch.setattr("daydream.fix.loop.verify_recommendations", _no_recommendations)
+    monkeypatch.setattr("daydream.fix.run.verify_fixes", _resolved)
+    monkeypatch.setattr("daydream.fix.loop.fix_round", _no_fix)
+    monkeypatch.setattr("daydream.fix.finalize.commit_push", _spy_commit)
+
+    def _forbidden_input(*_a: Any, **_k: Any) -> str:
+        raise AssertionError("input() must not be called under --yes")
+    monkeypatch.setattr("builtins.input", _forbidden_input)
+    exit_code = await runner.run(make_spec(feature_branch_repo, FixLoopMode(test_command="false")))
+
     assert exit_code == 1
-    _assert_single_handoff(feature_branch_repo, "# Handoff\n\n--yes bounded fix failure")
     assert commit_calls == [], "a commit ran despite tests failing"
-    assert len(test_backend.prompts) == 1, test_backend.prompts
-    assert "read-only failure-summarizer" in test_backend.prompts[0]
-    assert test_backend.read_only_calls == [True]
-    verdict = json.loads((feature_branch_repo / ".daydream" / "deep" / "test-verdict.json").read_text())
-    assert len(verdict["attempts"]) == 2
-    assert all(attempt["kind"] == "host" and not attempt["passed"] for attempt in verdict["attempts"])
-    assert len(verdict["repairs"]) == 1
-    # The single bounded repair turn ran on the FIX-configured backend, never on TEST.
+    deep = feature_branch_repo / ".daydream" / "deep"
+    handoff = (deep / "handoff.md").read_text(encoding="utf-8")
+    assert "`false` did not pass" in handoff and "1. done: stop" in handoff, handoff
+    verdict = json.loads((deep / "test-verdict.json").read_text())
+    assert verdict["outcome"] == "failed"
+    assert [run["kind"] for run in verdict["runs"]] == ["failed", "failed"]
+    assert [repair["kind"] for repair in verdict["repairs"]] == ["done"]
+    # The single bounded repair turn ran on the FIX-configured backend, not read-only.
     repair = repair_backend.prompts[0]
     assert "Analyze the failures and fix them" in repair and "CONCISE MODE" not in repair
     assert all(value in repair.lower() for value in ("generated", "migration", "package manifests", "lockfile update"))
     assert repair_backend.read_only_calls == [False]
-    assert all("Analyze the failures and fix them" not in p for p in test_backend.prompts), test_backend.prompts
 
-    awaken_idx = next(( i for i, (kind, payload) in enumerate(calls) if kind == "hero" and payload == "AWAKEN" ), None)
-    assert awaken_idx is not None, f"AWAKEN hero never rendered; calls={calls!r}"
-    assert awaken_idx + 1 < len(calls), "AWAKEN hero has no following call"
-    next_kind, next_payload = calls[awaken_idx + 1]
-    assert next_kind == "dim", (
-        f"Call after AWAKEN hero was not a dim line; got {(next_kind, next_payload)!r}"
-    )
-    assert next_payload == "Model: test-model-xyz", (
-        f"Dim line after AWAKEN hero did not echo the test backend's model; got {next_payload!r}"
-    )
 
 @pytest.mark.parametrize(
     'flow', [DaydreamRunFlow.PR, ]

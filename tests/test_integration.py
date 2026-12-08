@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from daydream.evidence.models import RUN_DOCUMENT_NAME
-from daydream.remote_ci import RemoteCITarget, pending_remote_ci_verdict, write_remote_ci_handoff
 from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo, PRCommentMode, RunSpec
 from daydream.runner import run
 from tests.harness.git_helpers import bare_remote, git as _git, seed_feature_branch
 from tests.harness.remote_ci import (
     finish_remote_ci_fake,
     seed_pr_identity,
+    serve_no_ci_policy,
     start_remote_ci_fake,
 )
 from tests.harness.stub_backend import StubBackend, install_stub_backend, silence
@@ -61,11 +61,11 @@ def _live_deep_dir(workspaces_root: Path) -> Path:
     assert len(matches) == 1, f"expected exactly one live deep dir, got {matches}"
     return matches[0]
 
-async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
+async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
     tmp_path: Path, workspaces_root: Path, install_backend: Callable[[object], object],
     make_spec: Callable[..., RunSpec], fake_gh: FakeGh,
 ) -> None:
-    """Cancellation releases the in-flight GitHub request before durable operator state; a stale handoff never
+    """Cancellation releases the in-flight GitHub request before durable operator state; a stale verdict never
     survives."""
     project = tmp_path / "remote ci project"
     old_sha = seed_feature_branch(
@@ -81,17 +81,8 @@ async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
     deep = project / ".daydream" / "deep"
     deep.mkdir(parents=True)
     verdict_path = deep / "remote-ci-verdict.json"
-    handoff_path = deep / "remote-ci-handoff.json"
-    write_remote_ci_handoff(
-        handoff_path,
-        pending_remote_ci_verdict(
-            RemoteCITarget(
-                target_dir=project, base_repository="base-user/project", base_ref="main",
-                head_repository="fork-user/project", head_ref="feature", pr_number=7,
-                pr_url="https://github.com/base-user/project/pull/7", remote="origin", pushed_sha=old_sha,
-            )
-        ), session_id="old-session",
-    )
+    verdict_path.write_text(json.dumps({"session_id": "old-session", "status": "failed"}))
+    serve_no_ci_policy(fake_gh)
     seed_pr_identity(fake_gh, head_sha=old_sha)
     seeder = start_remote_ci_fake(project, fake_gh, hook_marker)
     backend = StubBackend(project)
@@ -103,15 +94,8 @@ async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
         github=PinnedRepo("base-user/project"))))
     try:
         await _wait_for_blocked_remote_ci(fake_gh, runner_task=task)
-        # Mid-run artifacts stay private; the public tree is republished at run end.
-        live_deep = _live_deep_dir(workspaces_root)
-        pending = json.loads((live_deep / "remote-ci-verdict.json").read_text())
-        assert pending["status"] == "pending"
-        assert pending["session_id"] != "old-session"
-        assert pending["target"]["pushed_sha"] != old_sha
-        assert not (live_deep / "remote-ci-handoff.json").exists(), (
-            "the new attempt retained old-SHA guidance"
-        )
+        # Mid-run artifacts stay private, and the accepted fix gate already retired the stale verdict.
+        assert not (_live_deep_dir(workspaces_root) / "remote-ci-verdict.json").exists()
     finally:
         task.cancel()
         try:
@@ -121,9 +105,8 @@ async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
             finish_remote_ci_fake(seeder)
     assert fake_gh.released.is_set()
     verdict = json.loads(verdict_path.read_text())
-    assert verdict["status"] == "cancelled"
+    assert (verdict["status"], verdict["session_id"] != "old-session") == ("cancelled", True)
     assert verdict["target"]["pushed_sha"] == _git(project, "rev-parse", "HEAD")
-    assert json.loads(handoff_path.read_text())["status"] == "cancelled"
     verdict_bytes = verdict_path.read_bytes()
     calls = len(fake_gh.requests())
     await asyncio.sleep(0)
@@ -155,40 +138,3 @@ async def test_run_comment_pr_lookup_failure_and_absence_exit_nonzero(
         assert outcome == "absence" or all("No target PR found" not in message for message in errors), outcome
     assert not backend.calls
     assert fake_gh.calls("POST", "repos/acme/widgets/pulls/7/reviews") == []
-
-def test_remote_ci_evidence_parsing_and_rendering_name_every_non_green_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Required policy unions pinned app ids, check states fail closed, and every non-green context is named.
-
-    The runner journeys only reach the passing and cancelled shapes; a failed verdict
-    must still render its failing, pending, missing, and advisory contexts.
-    """
-    from types import SimpleNamespace
-
-    from daydream.deep.remote_ci_steps import _print_remote_ci_result
-    from daydream.remote_ci.evidence import RequiredContext
-    from daydream.remote_ci.parsing import _parse_check_state, parse_required_policy
-
-    checks = [{"context": "test", "app_id": 7}, {"context": "lint", "app_id": None}]
-    policy = parse_required_policy([], {"strict": True, "contexts": ["lint", "test"], "checks": checks})
-    assert policy.strict is True
-    assert policy.contexts == (RequiredContext("lint", None), RequiredContext("test", 7))
-    assert _parse_check_state("queued", None) == ("pending", "queued")
-    for status, conclusion in (("queued", "success"), ("unknown", None), ("completed", "unknown")):
-        with pytest.raises(ValueError):
-            _parse_check_state(status, conclusion)
-    printed: list[str] = []
-    monkeypatch.setattr("daydream.deep.remote_ci_steps.print_info", lambda _c, message: printed.append(str(message)))
-    monkeypatch.setattr("daydream.deep.remote_ci_steps.print_warning", lambda _c, message: printed.append(message))
-    verdict: Any = SimpleNamespace(
-        target=None, status="failed", reason="required check failed", evidence_sha="a" * 40,
-        failing_contexts=("test",), pending_contexts=("lint",), missing_contexts=("docs",),
-        advisory_observations=(SimpleNamespace(context="coverage", state="fail"),
-                               SimpleNamespace(context="bench", state="pass")),
-        urls=("https://github.test/run/1",),
-    )
-    _print_remote_ci_result(verdict)
-    assert printed == ["Remote CI result: failed — required check failed", f"Remote CI evidence SHA: {'a' * 40}",
-                       "Failing CI: test", "Pending CI: lint", "Missing CI: docs", "Advisory CI not green: coverage",
-                       "CI details: https://github.test/run/1"]

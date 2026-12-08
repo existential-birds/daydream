@@ -1,13 +1,14 @@
-"""Typed review and fix-loop orchestrator over one captured diff.
+"""Typed review orchestrator over one captured diff.
 
 ``run_review`` covers report, PR comment, findings export and fixing. It freezes the
 diff once, opens the run recorder and then calls its steps in order. A step returns
-``Stop`` to end the run, and the fix round loop also ends on ``BreakLoop``. Step
-exceptions propagate unchanged.
+``Stop`` to end the run; fixing hands off to ``daydream.fix``. Step exceptions
+propagate unchanged.
 """
 
 from __future__ import annotations
 
+import copy
 import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -15,20 +16,11 @@ from typing import TYPE_CHECKING, Literal
 
 from daydream import clock
 from daydream.agent import console
-from daydream.artifacts.session import artifact_dir_for
+from daydream.artifacts.session import artifact_dir_for, review_output_path_for
+from daydream.config import REVIEW_OUTPUT_FILE
 from daydream.deep.artifacts import DeepArtifact, deep_dir, diff_key
-from daydream.deep.fix_steps import (
-    FIX_ROUNDS,
-    _perform_cleanup,
-    _step_commit,
-    _step_fix,
-    _step_fix_gate,
-    _step_fix_verify,
-    _step_test,
-    _step_verify,
-)
 from daydream.deep.merge_steps import _step_post_review
-from daydream.deep.remote_ci_steps import _step_remote_ci
+from daydream.deep.records import stamp_item_uids
 from daydream.deep.review_state import DeepMode, DeepRun, ImportGraph, ReviewInput
 from daydream.deep.review_terminal import (
     _step_committed_review,
@@ -38,21 +30,23 @@ from daydream.deep.review_terminal import (
 )
 from daydream.diff_parser import changed_files
 from daydream.evidence.models import DaydreamRunFlow
+from daydream.fix.loop import run_fix_loop
+from daydream.fix.run import FixRun
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, GitTimeoutError
 from daydream.git.repo import GitRepo
 from daydream.import_graph import build_import_graph_with_status
 from daydream.observability.spans import step_scope
-from daydream.phases.inputs import _git_branch
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.review_budget import StopRecord
 from daydream.review_publish import placement
 from daydream.review_result import AnalyzedSubject, analyzed_subject, capture_revision
 from daydream.run_artifacts import _open_recorder
-from daydream.run_session import BreakLoop, Stop
+from daydream.run_context import resolve_run_context
+from daydream.run_session import Stop
 from daydream.run_spec import FixLoopMode, PRCommentMode
-from daydream.test_execution import RecipeConfinementError, persist_test_recipe, resolve_test_recipe
-from daydream.ui import print_error, print_info, print_warning
+from daydream.severity import severity_sorted
+from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -62,7 +56,7 @@ if TYPE_CHECKING:
     from daydream.run_session import RunSession
     from daydream.workspace import WorkContext
 
-type _Step = Callable[[DeepRun], Awaitable[Stop | BreakLoop | None]]
+type _Step = Callable[[DeepRun], Awaitable[Stop | None]]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -215,6 +209,14 @@ def _review_input(session: RunSession, captured: _Captured, mode: DeepMode) -> R
     )
 
 
+def _git_branch(cwd: Path) -> str:
+    """The current branch name, or empty text when detection fails."""
+    try:
+        return GitRepo(cwd).current_branch() or ""
+    except GitError:
+        return ""
+
+
 def _print_preamble(session: RunSession, work: WorkContext) -> None:
     console.print()
     print_info(console, f"Target directory: {work.repo}")
@@ -224,51 +226,21 @@ def _print_preamble(session: RunSession, work: WorkContext) -> None:
     console.print()
 
 
-async def _step(run: DeepRun, name: str, step: _Step, phase: str | None = None) -> Stop | BreakLoop | None:
-    """Run one step inside its observability span."""
-    with step_scope(name, phase=phase or name, iteration=run.fix.iteration) as observed:
-        result = await step(run)
-        observed.finish(result.exit_code if isinstance(result, Stop) else 0)
-        return result
+async def _once(run: DeepRun, name: str, step: _Step) -> Stop | None:
+    """Run one step inside its observability span; ``Stop`` ends the run."""
+    with step_scope(name, phase=name) as observed:
+        signal = await step(run)
+        observed.finish(signal.exit_code if signal is not None else 0)
+        return signal
 
 
-async def _once(run: DeepRun, name: str, step: _Step, phase: str | None = None) -> Stop | None:
-    """Run a step outside the fix rounds, where only ``Stop`` has meaning."""
-    signal = await _step(run, name, step, phase)
-    return signal if isinstance(signal, Stop) else None
-
-
-async def _steps(run: DeepRun, steps: list[tuple[str, _Step]]) -> Stop | None:
-    for name, step in steps:
-        signal = await _once(run, name, step)
-        if signal is not None:
-            return signal
-    return None
-
-
-async def run_fix_loop(run: DeepRun) -> int:
-    """Fix gate, verify, up to three fix/fix-verify rounds, test, commit, then remote CI after a push."""
-    signal = await _steps(run, [("fix-gate", _step_fix_gate), ("verify", _step_verify)])
-    if signal is not None:
-        return signal.exit_code
-    for iteration in range(1, FIX_ROUNDS + 1):
-        run.fix.iteration = iteration
-        for name, step in (("fix", _step_fix), ("fix-verify", _step_fix_verify)):
-            round_signal = await _step(run, name, step)
-            if isinstance(round_signal, Stop):
-                return round_signal.exit_code
-            if isinstance(round_signal, BreakLoop):
-                break
-        else:
-            continue
-        break
-    signal = await _once(run, "test", _step_test)
-    if signal is None:
-        # The commit uses the fix backend.
-        signal = await _once(run, "commit", _step_commit, phase="fix")
-    if signal is None and run.fix.push_receipt is not None:
-        signal = await _once(run, "remote-ci", _step_remote_ci)
-    return 0 if signal is None else signal.exit_code
+async def _fix(run: DeepRun) -> int:
+    """Hand the sealed review's canonical items, uid-stamped and severity-ordered, to the fix loop."""
+    assert run.review.terminal is not None, "the fix gate follows the sealed review"
+    items = copy.deepcopy(run.review.terminal.items)
+    stamp_item_uids(items)
+    return await run_fix_loop(FixRun(session=run.session, dd=run.input.dd, reviewed=frozenset(run.input.changed_files),
+                                     items=severity_sorted(items)))
 
 
 async def _review_steps(run: DeepRun) -> int:
@@ -281,21 +253,7 @@ async def _review_steps(run: DeepRun) -> int:
     signal = await _once(run, "post-review", _step_post_review)
     if signal is not None:
         return signal.exit_code
-    return await run_fix_loop(run) if run.input.mode == "loop" else 0
-
-
-def _resolve_test_recipe(run: DeepRun) -> None:
-    """Resolve and persist one test recipe; an unresolved command never dispatches a test agent."""
-    try:
-        recipe = resolve_test_recipe(run.session.test_policy, repo_root=run.session.work.repo)
-    except (RecipeConfinementError, OSError) as exc:
-        print_warning(console, f"Could not resolve the test recipe: {exc}")
-        return
-    try:
-        persist_test_recipe(run.input.dd, recipe)
-    except OSError as exc:
-        print_warning(console, f"Could not persist the resolved test recipe: {exc}")
-    run.fix.test_recipe = recipe
+    return await _fix(run) if run.input.mode == "loop" else 0
 
 
 async def _plan(run: DeepRun, captured: _Captured, recorder_id: str, started: float) -> bool:
@@ -365,8 +323,26 @@ async def _execute_review(run: DeepRun) -> int:
     exit_code = _finish_review(run, exit_code)
     # Cleanup follows every success, including a declined gate; failures and findings exports keep evidence.
     if exit_code == 0 and run.input.findings_out is None:
-        await _perform_cleanup(run)
+        await perform_cleanup(run)
     return exit_code
+
+
+async def perform_cleanup(run: DeepRun) -> None:
+    """Remove review output on successful exits when cleanup is enabled.
+
+    Explicit flags win; otherwise --yes accepts, unattended runs retain it, and interactive runs prompt.
+    """
+    session = run.session
+    cleanup = session.spec.presentation.cleanup
+    enabled = cleanup if cleanup is not None else resolve_run_context().confirm(
+        safe_default=False, question="Cleanup review output after completion? [y/N]", default="n", console=console)
+    if not enabled:
+        return
+    path = review_output_path_for(session.work.repo, session=session.artifacts,
+                                  allow_standalone=session.allow_standalone_artifacts)
+    if path.exists():
+        path.unlink()
+        print_success(console, f"Cleaned up {REVIEW_OUTPUT_FILE}")
 
 
 async def run_review(session: RunSession, run_artifacts: _RunArtifacts) -> int:
@@ -388,7 +364,6 @@ async def run_review(session: RunSession, run_artifacts: _RunArtifacts) -> int:
         run = DeepRun(session=session, input=review_input)
         if not await _plan(run, captured, recorder.session_id, started):
             return 1
-        _resolve_test_recipe(run)
         if no_diff:
             return finalize_review(run, "completed")
         return await _execute_review(run)
