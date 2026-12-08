@@ -6,7 +6,7 @@ import stat
 from typing import TYPE_CHECKING
 
 from daydream.fix.confine import AuthorizedFixFootprint
-from daydream.fix.isolation import FixIsolationRound
+from daydream.fix.dispatch import FixIsolationRound
 from daydream.fix.models import FixItem
 from daydream.git import worktree_state
 from tests.harness.git_helpers import git, work_context

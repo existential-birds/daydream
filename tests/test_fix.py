@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from daydream.fix import commit_push as cp
+from daydream.fix import finalize as cp
 from daydream.fix.confine import FixCycle, FixFootprintEvent, enforce_footprint, restore_generated
 from daydream.fix.dispatch import group_items
 from daydream.fix.heal import Healer, classify_repair
