@@ -4,7 +4,9 @@ Messages are plain text: helpers wrap caller text in ``Text``, so callers neithe
 write nor escape Rich markup. Interactive input is owned by ``RunContext.choice``.
 """
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 from rich import box
 from rich.console import Console
@@ -12,6 +14,9 @@ from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 _RED = "#FF5555"
 _YELLOW = "#F1FA8C"
@@ -36,8 +41,16 @@ def print_phase_hero(console: Console, title: str, description: str) -> None:
 
 def print_error(console: Console, title: str, message: str) -> None:
     """Print an error in a red panel."""
-    console.print(Panel(Text(message, style=_RED), title=Text(title), title_align="left",
-                        box=box.DOUBLE_EDGE, border_style=_RED, padding=(0, 1)))
+    console.print(
+        Panel(
+            Text(message, style=_RED),
+            title=Text(title),
+            title_align="left",
+            box=box.DOUBLE_EDGE,
+            border_style=_RED,
+            padding=(0, 1),
+        )
+    )
 
 
 def print_warning(console: Console, message: str) -> None:
@@ -72,8 +85,9 @@ def print_menu(console: Console, title: str, options: list[tuple[str, str]]) -> 
     for key, description in options:
         menu.append(f"  [{key}] ", style=f"bold {_CYAN}")
         menu.append(f"{description}\n")
-    console.print(Panel(menu, title=Text(title), title_align="left", box=box.ROUNDED,
-                        border_style=_PINK, padding=(0, 1)))
+    console.print(
+        Panel(menu, title=Text(title), title_align="left", box=box.ROUNDED, border_style=_PINK, padding=(0, 1))
+    )
 
 
 def print_fix_progress(console: Console, item_num: int, total: int, description: str) -> None:
@@ -96,17 +110,23 @@ def print_fix_complete(console: Console, item_num: int, total: int, outcome: str
     console.print(line)
 
 
-def format_verdict_join(items: list[dict[str, Any]]) -> Table:
+def format_verdict_join(items: Sequence[Mapping[str, object]]) -> Table:
     """Show matched/unmatched item ids, flagged verdicts and the total; omit an empty Unmatched row."""
     verdicts = [item.get("verifier_verdict") for item in items]
-    matched = [str(item["id"]) for item, verdict in zip(items, verdicts, strict=True) if verdict is not None]
+    matched = ", ".join(str(item["id"]) for item, verdict in zip(items, verdicts, strict=True) if verdict is not None)
     unmatched = [str(item["id"]) for item, verdict in zip(items, verdicts, strict=True) if verdict is None]
     contradicts, uncertain = verdicts.count("contradicts"), verdicts.count("uncertain")
-    table = Table(title="Verdict Join", title_style=f"bold {_GREEN}", box=box.ROUNDED,
-                  border_style=_PURPLE, show_header=False, padding=(0, 1))
+    table = Table(
+        title="Verdict Join",
+        title_style=f"bold {_GREEN}",
+        box=box.ROUNDED,
+        border_style=_PURPLE,
+        show_header=False,
+        padding=(0, 1),
+    )
     for column in ("Category", "Count", "IDs"):
         table.add_column(column)
-    table.add_row("Matched", str(len(matched)), ", ".join(matched))
+    table.add_row("Matched", str(len(items) - len(unmatched)), matched)
     if unmatched:
         table.add_row("Unmatched", str(len(unmatched)), ", ".join(unmatched))
     if contradicts or uncertain:
