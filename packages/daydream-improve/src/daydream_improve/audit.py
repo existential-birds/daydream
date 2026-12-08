@@ -31,9 +31,9 @@ from daydream.output_schema import strict_model_schema
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.redaction import redact_value
 from daydream.repository_paths import git_observed_path_is_confined, strip_dot_slash
+from daydream.review_system1_hooks import resolve_system1_client
 from daydream.run_session import Stop
 from daydream.system1 import NoulQuestion, ScoreQuestion, usable, with_injection_guard
-from daydream.system1_clients import resolve_system1_client
 from daydream.ui import print_error
 from daydream_improve.models import (
     AUDIT_CATEGORIES,

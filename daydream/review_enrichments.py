@@ -40,8 +40,8 @@ from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.redaction import redact_structured_text
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.repo_config import StrictModel
+from daydream.review_system1_hooks import resolve_system1_standalone_client
 from daydream.severity import SEVERITY_RANK
-from daydream.system1_clients import resolve_system1_standalone_client
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence

@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from daydream.diff_parser import iter_diff_blocks
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repo_config import StrictModel
-from daydream.review_system1 import SKIP_TIER_RISK_SCORE_MAX
+from daydream.review_system1 import SKIP_TIER_RISK_SCORE_MAX, TARGET_TRIAGE_QUESTIONS
 from daydream.system1 import (
     Decided,
     DecisionOutcome,
@@ -31,15 +31,19 @@ from daydream.system1 import (
     injection_detected,
     path_is_hard_denied,
 )
-from daydream.system1_cross import CROSS_SUMMARY_DIFF_PER_BATCH_BYTES, build_cross_assignment_state
-from daydream.system1_questions import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS, TARGET_TRIAGE_QUESTIONS
-from daydream.system1_triage import build_claim_triage_state
+from daydream.system1_triage import (
+    CLAIM_TRIAGE_QUESTIONS,
+    CROSS_ASSIGNMENT_QUESTIONS,
+    CROSS_SUMMARY_DIFF_PER_BATCH_BYTES,
+    build_claim_triage_state,
+    build_cross_assignment_state,
+)
 from daydream_research.store import LocalRecordStore
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.system1_config import GateThresholds
+    from daydream.system1 import GateThresholds
 
 TARGET_SKIP_THRESHOLDS: tuple[float, ...] = (0.70, 0.80, 0.85, 0.90, 0.95, 0.98, 0.99)
 CLAIM_REJECT_THRESHOLDS: tuple[float, ...] = (0.70, 0.80, 0.85, 0.90, 0.95, 0.98, 0.99)
