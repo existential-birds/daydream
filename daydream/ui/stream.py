@@ -17,7 +17,7 @@ from rich.text import Text
 from daydream.backends import AgentEvent, TextEvent, ThinkingEvent, ToolResultEvent, ToolStartEvent, UsageEvent
 from daydream.backends.policy import display_shell_command
 from daydream.redaction import redact_structured_text, redact_value
-from daydream.ui.console import print_warning
+from daydream.ui import print_warning
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -30,24 +30,11 @@ _THINKING_MAX_CHARS = 300
 
 # Preferred argument per tool; unknown tools fall back to their first nonblank string.
 _PRIMARY_TOOL_ARG: dict[str, tuple[str, ...]] = {
-    "Read": ("file_path",),
-    "Write": ("file_path",),
-    "Edit": ("file_path",),
-    "NotebookEdit": ("notebook_path", "file_path"),
-    "Glob": ("pattern",),
-    "Grep": ("pattern",),
-    "Bash": ("command", "description"),
-    "shell": ("command", "description"),
-    "Skill": ("skill",),
-    "Task": ("description", "subagent_type"),
-    "Agent": ("description", "subagent_type"),
-    "TaskCreate": ("subject",),
-    "TaskOutput": ("task_id",),
-    "TaskStop": ("task_id",),
-    "TaskGet": ("taskId",),
-    "TaskUpdate": ("taskId",),
-    "WebFetch": ("url",),
-    "WebSearch": ("query",),
+    **dict.fromkeys(("Read", "Write", "Edit"), ("file_path",)), "NotebookEdit": ("notebook_path", "file_path"),
+    **dict.fromkeys(("Glob", "Grep"), ("pattern",)), **dict.fromkeys(("Bash", "shell"), ("command", "description")),
+    "Skill": ("skill",), **dict.fromkeys(("Task", "Agent"), ("description", "subagent_type")),
+    "TaskCreate": ("subject",), **dict.fromkeys(("TaskOutput", "TaskStop"), ("task_id",)),
+    **dict.fromkeys(("TaskGet", "TaskUpdate"), ("taskId",)), "WebFetch": ("url",), "WebSearch": ("query",),
 }
 # Plumbing arguments never lead a summary.
 _MECHANICAL_TOOL_ARGS = frozenset({"block", "timeout"})
@@ -67,7 +54,6 @@ def tool_summary(name: str, args: Mapping[str, object]) -> str:
 
 
 def _print_log(value: str) -> None:
-    """Redact a complete verbose payload before printing it."""
     print(redact_structured_text(value), flush=True)
 
 
@@ -86,21 +72,21 @@ class _Sink:
     async def text(self, text: str) -> None:
         self.drain(text)
 
-    def drain(self, text: str) -> None:
-        """Print buffered narration synchronously, including during cancellation."""
+    def drain(self, text: str) -> None:  # synchronous: also runs during cancellation
+        pass
 
     async def event(self, event: AgentEvent) -> None:
-        """Render one non-text event."""
+        pass
 
     async def notice(self, kind: Literal["aborted", "retry"], message: str) -> None:
-        """Report an abort or retry in this sink's own wording."""
+        pass
 
     def stop(self) -> None:
         self.tools.clear()
 
 
 class _LogSink(_Sink):
-    """Plain redacted lines on stdout (``--log``)."""
+    """Plain redacted lines on stdout (``--verbose``)."""
 
     def drain(self, text: str) -> None:
         if text:
@@ -151,8 +137,6 @@ class _CallbackSink(_Sink):
 
 
 class _LiveSink(_Sink):
-    """Rich console output with a status line for in-flight tools."""
-
     def __init__(self, console: Console, *, quiet: bool, structured: bool) -> None:
         super().__init__()
         self.console, self.quiet, self.buffers_text = console, quiet, not structured
@@ -206,8 +190,6 @@ class _LiveSink(_Sink):
 
 
 class Presentation(Protocol):
-    """The terminal choices a display reads; run policies and run-spec presentation both provide them."""
-
     @property
     def quiet(self) -> bool: ...
 
@@ -218,21 +200,10 @@ class Presentation(Protocol):
 class AgentDisplay:
     """Own streamed text and in-flight tools for one attempt; retries get fresh state."""
 
-    def __init__(
-        self,
-        console: Console,
-        policy: Presentation,
-        callback: Callable[[Text], object] | None,
-        *,
-        structured: bool,
-    ) -> None:
-        self.sink: _Sink = (
-            _LogSink()
-            if policy.log_mode
-            else _CallbackSink(callback)
-            if callback is not None
-            else _LiveSink(console, quiet=policy.quiet, structured=structured)
-        )
+    def __init__(self, console: Console, policy: Presentation, callback: Callable[[Text], object] | None, *,
+                 structured: bool) -> None:
+        self.sink: _Sink = (_LogSink() if policy.log_mode else _CallbackSink(callback) if callback is not None
+                            else _LiveSink(console, quiet=policy.quiet, structured=structured))
         self.text_parts: list[str] = []
 
     def _take_text(self) -> str:
@@ -241,7 +212,6 @@ class AgentDisplay:
         return text
 
     async def flush(self) -> None:
-        """Emit buffered text."""
         await self.sink.text(self._take_text())
 
     async def observe(self, event: AgentEvent) -> None:
@@ -253,7 +223,6 @@ class AgentDisplay:
         await self.sink.event(event)
 
     def discard(self) -> None:
-        """Stop the status line and forget in-flight tools without printing them."""
         self.sink.stop()
 
     async def aborted(self, reason: str) -> None:
@@ -265,7 +234,6 @@ class AgentDisplay:
         await self.sink.notice("retry", message)
 
     def finish(self) -> None:
-        """Drain buffered text and stop any running-tool status line."""
         self.sink.drain(self._take_text())
         self.sink.stop()
 

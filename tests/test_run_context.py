@@ -27,32 +27,23 @@ class _EqualBackend(ScriptedBackend):  # noqa: PLW1641 - deliberately unhashable
         return True
 
 
+def _ids(backends: tuple[object, ...]) -> list[int]:
+    return [id(backend) for backend in backends]
+
+
 def test_backend_registration_is_identity_aware_and_reference_counted(monkeypatch: pytest.MonkeyPatch) -> None:
-    backend = _EqualBackend()
-    sibling = _EqualBackend()
-    first = resolve_run_context()
-    second = resolve_run_context()
+    backend, sibling = _EqualBackend(), _EqualBackend()
+    first, second = resolve_run_context(), resolve_run_context()
     assert first is not second
-    assert first.policy == InteractionPolicy()
-    assert second.policy == InteractionPolicy()
+    assert first.policy == second.policy == InteractionPolicy()
     with first.backend_registration(backend):
         with first.backend_registration(backend):
             with second.backend_registration(backend), second.backend_registration(sibling):
-                assert first.active_backends() == (backend,)
-                assert first.active_backends()[0] is backend
-                local = second.active_backends()
-                process = active_backends()
-                assert len(local) == len(process) == 2
-                assert local[0] is process[0] is backend
-                assert local[1] is process[1] is sibling
-            assert first.active_backends() == (backend,)
-            assert first.active_backends()[0] is backend
-            assert active_backends() == (backend,)
-            assert active_backends()[0] is backend
-        assert active_backends() == (backend,)
-        assert active_backends()[0] is backend
-    assert first.active_backends() == ()
-    assert active_backends() == ()
+                assert _ids(first.active_backends()) == [id(backend)]
+                assert _ids(second.active_backends()) == _ids(active_backends()) == [id(backend), id(sibling)]
+            assert _ids(first.active_backends()) == _ids(active_backends()) == [id(backend)]
+        assert _ids(active_backends()) == [id(backend)]
+    assert first.active_backends() == active_backends() == ()
     # A same-thread signal snapshot must neither deadlock nor leak membership.
     interrupted = ScriptedBackend()
 

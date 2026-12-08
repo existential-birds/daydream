@@ -57,20 +57,8 @@ _USERINFO_RULES = (_URL_CREDENTIAL, _TOKEN_USERINFO, _SCP_USERINFO)
 _BLOCKING_RULES = (*_USERINFO_RULES, _QUERY_CREDENTIAL, _PEM_KEY, _API_KEY, _JWT)
 _MARKER = r"\[REDACTED(?:_[A-Z0-9]+)*\]|<redacted>"  # Improve's markers too; complete markers survive later passes
 _MARKER_PATTERN = re.compile(_MARKER, re.IGNORECASE)
-_SENSITIVE_NAMES = (
-    "api_key",
-    "apikey",
-    "auth",
-    "authorization",
-    "cookie",
-    "credential",
-    "credentials",
-    "password",
-    "passwd",
-    "private_key",
-    "secret",
-    "token",
-)
+_SENSITIVE_NAMES = ("api_key", "apikey", "auth", "authorization", "cookie", "credential", "credentials", "password",
+                    "passwd", "private_key", "secret", "token")
 _KEY_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[^A-Za-z0-9]+")
 _NATIVE_FIELDS = {"api_key": ("key",), "oauth": ("access", "refresh")}
 _NAME = r"(?:[\w.\-]|\\u[0-9a-fA-F]{4})+"  # JSON may spell any name character as \uXXXX
@@ -84,13 +72,11 @@ _VALUE = re.compile(
 _BRACKET_TOKEN = re.compile(r"\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|[\[\]{}]")
 _YAML_BLOCK = re.compile(r"(?:(?:\n[ \t]*(?=\n))*\n[ \t]+\S[^\n]*)+")
 _JSON_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
-_unescaped: Callable[[str], str] = functools.partial(
-    re.compile(r"\\u([0-9a-fA-F]{4})").sub, lambda match: chr(int(match[1], 16))
-)
+_unescaped: Callable[[str], str] = functools.partial(re.compile(r"\\u([0-9a-fA-F]{4})").sub,
+                                                     lambda match: chr(int(match[1], 16)))
 _PLACEHOLDER = re.compile(r"""(?:[A-Za-z]{0,2}["'`])?\$?\{[^{}]*\}["'`]?""")  # whole {cfg.DB_USER} template slots
 
 _COLON_VALUE_END = re.compile(r"[ \t]*+(?:[,}\]\r\n;&]|\Z)")
-
 # URL and env rules precede API keys to keep names; PEM (and a stream's unterminated tail) precedes env.
 _REDACTION_RULES: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = (
     (_URL_CREDENTIAL, r"\1[REDACTED_USER]:[REDACTED_API_KEY]@"),
@@ -191,12 +177,8 @@ def _redact_pairs(text: str) -> str:
     out, position, quotes = list[str](), 0, QuoteScanner(text)
     # A native tag anywhere (even in a truncated, quoted or prose-embedded record) arms its fields, but only at
     # its own escape depth, so a quoted nested record cannot arm outer keys.
-    native = {
-        (len(depth), field)
-        for depth, name, kind in _NATIVE_TAG.findall(text)
-        if _unescaped(name) == "type"
-        for field in _NATIVE_FIELDS.get(_unescaped(kind), ())
-    }
+    native = {(len(depth), field) for depth, name, kind in _NATIVE_TAG.findall(text) if _unescaped(name) == "type"
+              for field in _NATIVE_FIELDS.get(_unescaped(kind), ())}
     for pair in _KEY_SEPARATOR.finditer(text):
         key = _unescaped(pair[2])
         armed = (len(pair[1].rstrip("'\"")), key) in native
@@ -216,7 +198,6 @@ def scrub_literals(text: str, literals: Iterable[str]) -> str:
 
 
 def _redact_plain(text: str, literals: Iterable[str] = ()) -> str:
-    """Apply the full text policy without decoding JSON."""
     text = scrub_literals(text, literals)
     for pattern, replacement in _REDACTION_RULES:
         text = pattern.sub(replacement, text)
@@ -286,12 +267,11 @@ def redact[T](value: T, *, sensitive: bool = False, literals: Iterable[str] = ()
 
 
 def redact_value[T](value: T) -> T:
-    """Return a recursively redacted copy; sensitive ancestors mask every string leaf."""
+    """A recursively redacted copy; sensitive ancestors mask every string leaf; JSON text keeps its structure."""
     return redact(value).value
 
 
 def redact_structured_text(value: str) -> str:
-    """Redact text, decoding JSON documents so their structure survives."""
     return redact(value).value
 
 
@@ -303,9 +283,8 @@ def redact_text(value: str) -> str:
 def _is_blocking(pattern: re.Pattern[str], match: re.Match[str]) -> bool:
     """Markers are safe output; userinfo made entirely of interpolation slots is a template."""
     userinfo = (match[0].partition("://")[2] or match[0]).partition("@")[0]
-    return "[REDACTED_" not in match[0] and not (
-        pattern in _USERINFO_RULES and all(_PLACEHOLDER.fullmatch(part) for part in userinfo.split(":"))
-    )
+    return "[REDACTED_" not in match[0] and not (pattern in _USERINFO_RULES and all(
+        _PLACEHOLDER.fullmatch(part) for part in userinfo.split(":")))
 
 
 def contains_blocking_secret(serialized_json: str) -> bool:
@@ -345,12 +324,8 @@ def _endpoint_userinfo(name: str, value: str) -> tuple[str, ...]:
 
 def environment_secrets(environ: Mapping[str, str]) -> frozenset[str]:
     """Harvest literals from secret-named variables, OTel header pairs (or fragments) and endpoint userinfo."""
-    found = (
-        secret
-        for name, value in environ.items()
-        for secret in (*_secret_variable(name, value), *_endpoint_userinfo(name, value))
-    )
-    return frozenset(secret for secret in found if secret)
+    return frozenset(secret for name, value in environ.items()
+                     for secret in (*_secret_variable(name, value), *_endpoint_userinfo(name, value)) if secret)
 
 
 _URL_SECRET = re.compile(
@@ -367,11 +342,7 @@ def redact_url(value: str, *, limit: int) -> str | None:
         return None
     if parsed is None or parsed.scheme not in ("http", "https") or not parsed.hostname or "@" in parsed.netloc:
         return None
-    query = urlencode(
-        [
-            (key, _CREDENTIAL if _URL_SECRET.search(key.casefold().replace("-", "_")) else item)
-            for key, item in parse_qsl(parsed.query, keep_blank_values=True)
-        ]
-    )
+    query = urlencode([(key, _CREDENTIAL if _URL_SECRET.search(key.casefold().replace("-", "_")) else item)
+                       for key, item in parse_qsl(parsed.query, keep_blank_values=True)])
     redacted = redact_structured_text(urlunsplit(parsed._replace(query=query)))
     return None if redacted == FAILED or len(redacted) > limit else redacted

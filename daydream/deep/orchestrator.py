@@ -48,7 +48,7 @@ from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:
     from daydream.review_publish.models import PRInfo
-    from daydream.run_artifacts import _RunArtifacts
+    from daydream.run_artifacts import RunArtifacts
     from daydream.run_session import RunSession
     from daydream.workspace import WorkContext
 
@@ -151,7 +151,7 @@ def _freeze_live(session: RunSession, head: str, base: str, pr: PRInfo | None) -
     return _Captured(work=work, diff=diff, head=head, base=base, pr=pr, tracked_edits=tracked)
 
 
-def _retain_task(session: RunSession, run_artifacts: _RunArtifacts, captured: _Captured) -> None:
+def _retain_task(session: RunSession, run_artifacts: RunArtifacts, captured: _Captured) -> None:
     if not session.spec.evidence.capture:
         return
     try:
@@ -306,7 +306,7 @@ async def perform_cleanup(run: DeepRun) -> None:
         print_success(console, f"Cleaned up {REVIEW_OUTPUT_FILE}")
 
 
-async def run_review(session: RunSession, run_artifacts: _RunArtifacts) -> int:
+async def run_review(session: RunSession, run_artifacts: RunArtifacts) -> int:
     """Review the frozen diff, then post, export or fix as the run mode selects; return the exit code."""
     started = clock.monotonic()
     mode: DeepMode = ("loop" if isinstance(session.spec.mode, FixLoopMode)

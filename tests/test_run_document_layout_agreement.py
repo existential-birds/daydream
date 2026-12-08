@@ -18,7 +18,7 @@ from daydream.evidence.models import (
     run_directory,
     run_document_path,
 )
-from daydream.run_bundle import project_documents
+from daydream.run_artifacts import project_documents
 from tests.harness.trajectory import evidence_document, written_reference
 
 if TYPE_CHECKING:

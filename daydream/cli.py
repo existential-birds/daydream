@@ -32,24 +32,11 @@ COMMAND_ENTRY_POINTS = "daydream.commands"
 _SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 
-def _command_handlers() -> dict[str, Callable[[list[str]], int]]:
-    """Resolve synchronous commands at call time so overrides remain visible."""
-    return {
-        "search": search.handle_search_command,
-        "summarize": admin.handle_summarize_command,
-        "evidence": admin.handle_evidence_command,
-        "post-findings": admin.handle_post_findings_command,
-        "setup": admin.handle_setup_command,
-    }
-
-
 def _signal_handler(signum: int, _frame: object) -> None:
     """Flush every active sibling trajectory as partial, then request shutdown.
 
-    Further shutdown signals are ignored once teardown begins: a second SIGINT/SIGTERM (uv
-    forwarding a process-group interrupt, a repeated Ctrl-C) would abort the event loop's close
-    before the root task finishes. Only dispositions this handler owns are disarmed. The recorder
-    registry flushes independently of task-local routing, isolates write failures and never awaits.
+    Later signals are ignored (only dispositions this handler owns): a second SIGINT/SIGTERM, such as
+    uv forwarding a group interrupt, would abort the event loop's close before the root task finishes.
     """
     for sig in _SHUTDOWN_SIGNALS:
         if signal.getsignal(sig) is _signal_handler:
@@ -63,7 +50,6 @@ def _signal_handler(signum: int, _frame: object) -> None:
 
 @contextmanager
 def _signal_handlers() -> Iterator[None]:
-    """Install one-shot shutdown signal handlers; restore them when exiting unfired."""
     previous = {sig: signal.signal(sig, _signal_handler) for sig in _SHUTDOWN_SIGNALS}
     try:
         yield
@@ -76,7 +62,12 @@ def _signal_handlers() -> Iterator[None]:
 def _request(argv: list[str]) -> int | RunSpec:
     """Dispatch a synchronous verb or plugin; bare targets and leading flags select review."""
     verb = argv[0] if argv else "review"
-    if handler := _command_handlers().get(verb):
+    handlers: dict[str, Callable[[list[str]], int]] = {
+        "search": search.handle_search_command, "summarize": admin.handle_summarize_command,
+        "evidence": admin.handle_evidence_command, "post-findings": admin.handle_post_findings_command,
+        "setup": admin.handle_setup_command,
+    }
+    if handler := handlers.get(verb):
         return handler(argv[1:])
     plugins = () if verb == "review" else entry_points(group=COMMAND_ENTRY_POINTS, name=verb)
     for entry in plugins:  # loading only the selected verb keeps other plugins unimported
@@ -98,11 +89,9 @@ def _run(spec: RunSpec) -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Run the verb-first CLI, using ``sys.argv[1:]`` when *argv* is absent.
+    """Run the verb-first CLI: each verb owns its exit code; 130 on interrupt, 1 on a fatal error.
 
-    Each verb owns its parser and exit code. Exit 0 on success, 130 on keyboard interrupt, 1 on fatal errors.
-    Only an exact bare ``--verbose`` before any ``--`` adds redacted diagnostics, resolved before
-    configuration so startup failures still include them.
+    Only an exact bare ``--verbose`` before any ``--`` adds redacted diagnostics, read before configuration.
     """
     argv = list(argv) if argv is not None else sys.argv[1:]
     verbose = "--verbose" in argv[:argv.index("--")] if "--" in argv else "--verbose" in argv
@@ -123,8 +112,7 @@ def main(argv: list[str] | None = None) -> None:
             print_error(console, "Wrong Branch", str(exc))
             sys.exit(1)
         except Exception as exc:  # noqa: BLE001 - every unexpected failure renders one fatal panel
-            # The panel is redacted and control-neutralized like the verbose diagnostic, so a
-            # hostile exception message can never paint the operator's terminal.
+            # Redacted and control-neutralized: a hostile exception message cannot paint the terminal.
             console.print()
             print_error(console, "Fatal Error", sanitize_verbose_message(exc))
             if verbose:

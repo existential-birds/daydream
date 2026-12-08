@@ -76,7 +76,7 @@ if TYPE_CHECKING:
     from daydream.git.snapshot import IsolatedRepo
     from daydream.review_planning import ReviewProgram
     from daydream.review_result import AnalyzedSubject
-    from daydream.run_artifacts import _RunWriteCapture
+    from daydream.run_artifacts import RunWriteCapture
     from daydream.run_session import RunSession
 
 __all__ = ["CommittedReviewRequest", "HostedReviewPolicy", "run_committed_review"]
@@ -216,7 +216,7 @@ class _Staged:
     program: ReviewProgram
     session: ArtifactSession
     outputs: _Outputs
-    capture: _RunWriteCapture
+    capture: RunWriteCapture
     run_session: RunSession
     recorder: EvidenceRecorder
     captured: IsolatedRepo
@@ -327,7 +327,8 @@ class _Run:
 
     async def _stage(self, lifetime: AsyncExitStack, repo: RepoConfig, spec: RunSpec, profile: ResolvedProfile,
                      settings: Settings) -> _Staged:
-        from daydream.run_artifacts import _RunArtifacts, _RunWriteCapture, open_recorder  # noqa: PLC0415
+        """Capture source, open the artifact session and recorder, and plan the review inside ``lifetime``."""
+        from daydream.run_artifacts import RunArtifacts, RunWriteCapture, open_recorder  # noqa: PLC0415
         from daydream.run_session import BackendPool, RunSession  # noqa: PLC0415
 
         request, hosted = self.request, self.hosted
@@ -346,8 +347,8 @@ class _Run:
             else HostedOutputDir(hosted.output_dir)))
         trajectory = session.register_trajectory_output(
             None if hosted is None else hosted.output_dir / RUN_DOCUMENT_NAME)
-        capture = _RunWriteCapture(session_id=run_id)
-        artifacts = _RunArtifacts(session, owner, trajectory, capture, execution_input=self.inputs["discovery"])
+        capture = RunWriteCapture(session_id=run_id)
+        artifacts = RunArtifacts(session, owner, trajectory, capture, execution_input=self.inputs["discovery"])
         captured = work.captured_source
         assert captured is not None
         diff_path = session.write_review_input(work.repo, Path("committed/diff.patch"), captured.diff)

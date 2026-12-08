@@ -1,7 +1,7 @@
 """Integration tests for the full review-fix-test flow."""
 import asyncio
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -25,18 +25,6 @@ if TYPE_CHECKING:
     from tests.harness.fake_gh import FakeGitHubClient
 
 
-def _load_trajectory(project: Path, session_id: str) -> dict[str, Any]:
-    """Reduce the root evidence document for ``session_id`` from ``project``'s run dir."""
-    return read_trajectory(project / ".daydream" / "runs" / session_id / RUN_DOCUMENT_NAME)
-
-def _remote_ci_phase_end(trajectory: dict[str, Any]) -> dict[str, Any]:
-    """Return the single ``remote-ci`` ``phase_end`` event, asserting uniqueness."""
-    ends: list[dict[str, Any]] = [event for event in trajectory["extra"]["phase_events"]
-                                  if event["phase"] == "remote-ci" and event["event"] == "phase_end"]
-    (end,) = ends
-    return end
-
-
 async def _wait_for_blocked_remote_ci(fake_gh: FakeGitHubClient, *, runner_task: asyncio.Task[int]) -> None:
     """Return once the remote-CI request blocks; fail if the runner ends first."""
     waiter = asyncio.ensure_future(asyncio.to_thread(fake_gh.blocked.wait, 30))
@@ -47,11 +35,6 @@ async def _wait_for_blocked_remote_ci(fake_gh: FakeGitHubClient, *, runner_task:
         raise AssertionError(f"runner ended before the blocking remote-CI request started: {runner_task!r}")
     assert waiter.result()
 
-def _live_deep_dir(workspaces_root: Path) -> Path:
-    """Locate the sole active session: remote CI evidence lives in its private tree."""
-    matches = sorted(workspaces_root.glob("*/runs/*/.daydream/deep"))
-    assert len(matches) == 1, f"expected exactly one live deep dir, got {matches}"
-    return matches[0]
 
 def _seed_stale_verdict_project(tmp_path: Path, fake_gh: FakeGitHubClient) -> tuple[Path, Path]:
     """Seed a fork-pushed feature branch, its PR identity and a stale remote-CI verdict."""
@@ -92,7 +75,8 @@ async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
     try:
         await _wait_for_blocked_remote_ci(fake_gh, runner_task=task)
         # Mid-run artifacts stay private, and the accepted fix gate already retired the stale verdict.
-        assert not (_live_deep_dir(workspaces_root) / "remote-ci-verdict.json").exists()
+        (live,) = workspaces_root.glob("*/runs/*/.daydream/deep")
+        assert not (live / "remote-ci-verdict.json").exists()
     finally:
         task.cancel()
         try:
@@ -109,10 +93,12 @@ async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
     await asyncio.sleep(0)
     assert verdict_path.read_bytes() == verdict_bytes
     assert len(fake_gh.records) == calls
-    trajectory = _load_trajectory(project, verdict["session_id"])
+    trajectory = read_trajectory(project / ".daydream" / "runs" / verdict["session_id"] / RUN_DOCUMENT_NAME)
     assert trajectory["session_id"] == verdict["session_id"]
-    end = _remote_ci_phase_end(trajectory)
+    (end,) = (event for event in trajectory["extra"]["phase_events"]
+              if event["phase"] == "remote-ci" and event["event"] == "phase_end")
     assert (end["status"], end["reason_code"], end["metadata"]["stop_reason"]) == ("cancelled",) * 3
+
 
 async def test_run_comment_pr_lookup_failure_and_absence_exit_nonzero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec], fake_gh: FakeGitHubClient,

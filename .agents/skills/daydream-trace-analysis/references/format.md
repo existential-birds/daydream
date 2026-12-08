@@ -134,7 +134,7 @@ the helper is a navigation tool, not a replacement for runtime contracts.
 | `daydream/evidence/journal.py`, `documents.py` | Evidence encoding, seal verification, document view |
 | `daydream/evidence/accumulator.py`, `lifecycle.py`, `recorder.py` | Tool correlation, interrupted outcomes, forks, metric ownership |
 | `daydream/committed_review_summary.py` | Authoritative phase interval/latency reduction |
-| `daydream/deep/review_state.py`, `daydream/run_bundle.py` | Failure artifacts and archived evidence |
+| `daydream/deep/review_state.py`, `daydream/run_artifacts.py` | Failure artifacts and archived evidence |
 | `docs/observability.md`, `daydream/observability/spans.py` | Lifecycle, billing and timing interpretation |
 
 Prefer the bundled CLI for navigation, then use the owning reducer when a precise

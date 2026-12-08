@@ -43,7 +43,6 @@ if TYPE_CHECKING:
 
 
 def _summary_paths(path: Path) -> list[Path] | str:
-    """Return the evidence documents under *path*, or why it names none."""
     if path.is_file():
         return [path] if path.name.endswith(DOCUMENT_SUFFIX) else (
             f"file must be a {DOCUMENT_SUFFIX} evidence document: {path}")
@@ -55,10 +54,9 @@ def _summary_paths(path: Path) -> list[Path] | str:
 
 
 def summarize(path: Path) -> int:
-    """Print an evidence document or run directory as the PR-comment run-info block.
+    """Print an evidence document or run directory (root and siblings) as the PR-comment run-info block.
 
-    A directory includes the root and sibling evidence documents. Return 1 for unresolved input
-    and 2 when the renderer fell back: no document parsed into phase-tagged steps.
+    Return 1 for unresolved input and 2 when no document parsed into phase-tagged steps.
     """
     paths = _summary_paths(path)
     if isinstance(paths, str):
@@ -74,7 +72,7 @@ def summarize(path: Path) -> int:
 
 
 def _documents(paths: list[Path]) -> Iterator[dict[str, JsonValue]]:
-    """Read each evidence document independently, skipping unreadable ones so the rest still count."""
+    """Each readable evidence document; an unreadable one is skipped so the rest still count."""
     for path in paths:
         try:
             yield read_document_view(path.read_bytes())
@@ -83,7 +81,6 @@ def _documents(paths: list[Path]) -> Iterator[dict[str, JsonValue]]:
 
 
 def handle_summarize_command(argv: list[str]) -> int:
-    """Dispatch ``daydream summarize``."""
     parser = argparse.ArgumentParser(
         prog="daydream summarize",
         description="Print run-info markdown (rollup + per-phase breakdown table) for an evidence document "
@@ -95,7 +92,6 @@ def handle_summarize_command(argv: list[str]) -> int:
 
 
 def handle_evidence_command(argv: list[str]) -> int:
-    """Handle ``daydream evidence verify`` and ``daydream evidence unpack``."""
     parser = argparse.ArgumentParser(
         prog="daydream evidence",
         description="Verify or unpack a run's local OpenTelemetry evidence: every document's seal, "
@@ -139,10 +135,6 @@ class ArtifactEvent:
 
 
 def handle_post_findings_command(argv: list[str]) -> int:
-    """Validate the artifact before GitHub writes, then reconcile and post findings.
-
-    Return 1 for validation, inventory, or posting failures; otherwise 0. No agent runs.
-    """
     parser = argparse.ArgumentParser(
         prog="daydream post-findings",
         description="Validate a Phase A findings artifact against event-derived facts and post new findings "
@@ -175,10 +167,10 @@ def handle_post_findings_command(argv: list[str]) -> int:
 
 def publish_findings_artifact(artifact_path: Path, event: ArtifactEvent, *,
                               auth: GitHubAuth | None, console: Console) -> int:
-    """Validate an artifact against event facts, reconcile prior bot comments, then publish.
+    """Validate an artifact against event facts before any GitHub write, reconcile prior bot comments, then publish.
 
-    No agent work or prompting occurs. Every current finding, including ones already posted,
-    takes part in the approval gate. Return 0 for success or nothing new.
+    No agent runs. Every current finding, even one already posted, takes part in the approval gate.
+    Return 1 for validation, inventory or posting failures.
     """
     login = bot_login(event.bot_login, console)
     try:
@@ -216,10 +208,6 @@ def publish_findings_artifact(artifact_path: Path, event: ArtifactEvent, *,
 
 
 def handle_setup_command(argv: list[str]) -> int:
-    """Run setup (register the App, deposit secrets, propose workflows) or the read-only --verify doctor.
-
-    No agent trajectory runs; GitHub errors render as panels and return 1.
-    """
     parser = argparse.ArgumentParser(
         prog="daydream setup",
         description="Set up a self-hosted Daydream review bot: register the GitHub App, deposit credentials "
