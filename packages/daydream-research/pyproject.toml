@@ -6,7 +6,7 @@ requires-python = ">=3.14"
 dependencies = ["daydream"]
 
 [project.optional-dependencies]
-hub = ["huggingface_hub>=2.5.0"]
+hub = ["huggingface_hub>=2.6.0"]
 
 [project.scripts]
 daydream-research = "daydream_research.cli:main"
