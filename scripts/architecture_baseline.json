@@ -41,9 +41,9 @@
     "daydream/test_execution.py": 557,
     "daydream/training/harvest.py": 945,
     "daydream/training/labeler_signals.py": 590,
-    "daydream/trajectory/invocation.py": 701,
+    "daydream/trajectory/invocation.py": 696,
     "daydream/trajectory/lifecycle.py": 460,
-    "daydream/trajectory/recorder.py": 696,
+    "daydream/trajectory/recorder.py": 690,
     "daydream/workspace.py": 472
   },
   "function_loc": {
