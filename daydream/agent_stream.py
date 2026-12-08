@@ -207,18 +207,21 @@ class AttemptOutput:
             native = event.controls.native_schema is True and event.output_schema is not None
             self.native_output = host_tools or native
         elif isinstance(event, TextEvent) and not self.native_output:
-            # A committed turn keeps at most 128 KiB of final text; an overflow is never salvaged.
-            size = len(event.text.encode()) if self.committed else 0
-            if self.turn_bytes + size > _COMMITTED_TURN_BYTES:
-                self.overflow = True
-            elif event.text or not self.committed:
-                self.parts.append(event.text)
-                self.turn_bytes += size
+            self._text(event.text)
         elif isinstance(event, TurnEndEvent) and self.structured:
             self.completed = "".join(self.parts), self.overflow
             self.parts, self.turn_bytes, self.overflow = [], 0, False
         elif isinstance(event, ResultEvent):
             self.result, self.continuation = event.structured_output, event.continuation
+
+    def _text(self, text: str) -> None:
+        """A committed turn keeps at most 128 KiB of final text; an overflow is never salvaged."""
+        size = len(text.encode()) if self.committed else 0
+        if self.turn_bytes + size > _COMMITTED_TURN_BYTES:
+            self.overflow = True
+        elif text or not self.committed:
+            self.parts.append(text)
+            self.turn_bytes += size
 
     def raw(self) -> tuple[str, bool]:
         """The final text and whether it overflowed: the open turn, else the last completed one."""

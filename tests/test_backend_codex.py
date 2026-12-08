@@ -450,7 +450,9 @@ _CAPACITY = "Selected model is at capacity. Please try a different model."
       for code in ("unauthorized", "schema_validation", "tool_policy", "unknown_error")],
     ({"message": "The model has capacity planning advice."}, None),
     ({"message": "Try again later", "code": {"server_overloaded": True}}, None),
-    ({"message": "authentication required. Run `codex login` to authenticate."}, FailureClass.AUTH_CONFIG),
+    # An authentication diagnostic outranks a transient overload hint.
+    ({"message": "authentication required. Run `codex login` to authenticate.",
+      "codex_error_info": "server_overloaded"}, FailureClass.AUTH_CONFIG),
 ])
 async def test_public_turn_failure_preserves_metadata_and_normalizes_only_overload(
     error: dict[str, Any], expected: FailureClass | None,
@@ -469,13 +471,6 @@ async def test_public_overload_after_completion_cannot_replay_completed_work() -
         await _run(_lines({"type": "turn.completed", "usage": {}},
                           {"type": "turn.failed", "error": {"message": "busy", "code": "server_overloaded"}}))
     assert classify_failure(failure.value).retries_allowed is False
-
-
-def test_codex_authentication_diagnostic_precedes_transient_retry_hints() -> None:
-    decision = classify_failure(CodexError(
-        "authentication required. Run codex login to authenticate", retryable=True,
-        category="SERVER_ERROR", error_metadata={"codex_error_info": "server_overloaded"}))
-    assert (decision.failure_class, decision.retries_allowed) == (FailureClass.AUTH_CONFIG, False)
 
 
 @pytest.mark.parametrize("error_code", [None, "model_error"])

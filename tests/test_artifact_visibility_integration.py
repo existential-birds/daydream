@@ -23,11 +23,10 @@ from daydream.artifacts.session import ArtifactSession
 from daydream.evidence.models import RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, DaydreamPhase
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.run_spec import EvidenceOptions, FixLoopMode, ModelChoice, RunMode, RunSpec
-from tests.harness.blocked_mode import wait_for_entered
 from tests.harness.claude_provider import MockResultMessage, patch_claude_sdk
 from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import commit, git
-from tests.harness.protocol_cli import install_protocol_cli
+from tests.harness.protocol_cli import install_protocol_cli, wait_for_entered
 from tests.harness.specs import install_review_probe, make_spec
 from tests.harness.trajectory import read_trajectory
 

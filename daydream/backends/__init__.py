@@ -97,9 +97,8 @@ class CommonSettings:
 class CodexSettings:
     """Codex lifecycle allowances after public completion; a policy, not a native bound.
 
-    Codex 0.162.1 can await two sequential 45s native shutdown fallbacks after public
-    completion, so the drain keeps 5s of host headroom (docs/observability.md).
-    """
+    Codex 0.162.1 can await two sequential 45s native shutdown fallbacks after public completion,
+    so the drain keeps 5s of host headroom (docs/observability.md)."""
     terminal_drain_timeout_s: float = 95.0
     process_reap_timeout_s: float = 5.0
     cleanup_timeout_s: float = 10.0
@@ -135,9 +134,7 @@ def _pi_settings(environment: Mapping[str, str]) -> PiSettings:
 class BackendExecutionInput:
     """Run-owned native process settings for one backend kind, parsed once from one complete environment.
 
-    The environment is copied into an immutable private mapping; each native transport
-    receives a fresh mutable copy.
-    """
+    The environment is copied into an immutable private mapping; each transport gets a fresh copy."""
     _environment: Mapping[str, str] = field(repr=False, compare=False)
     retry_policy: RetryPolicy
     fanout_concurrency: int
@@ -173,8 +170,7 @@ class BackendCapabilities:
     ``review_instructions``: system instructions without host tools. ``search_guidance``:
     read-only guidance for a profile without a shell (None uses the shared shell guidance).
     ``captured_source_reads``: stock tools read a captured review's original source.
-    ``audit_root``: tool-layer confinement to one exact Improve snapshot, not an OS sandbox.
-    """
+    ``audit_root``: tool-layer confinement to one exact Improve snapshot, not an OS sandbox."""
     host_tools: bool = False
     review_instructions: bool = False
     search_guidance: str | None = None
@@ -218,11 +214,10 @@ type OutputMode = TextOutput | JsonOutput | HostToolOutput
 class AgentRequest:
     """One backend invocation.
 
-    ``read_only`` selects a non-mutating tool profile; ``persist_session=False`` requests
-    no resumable session. ``instructions`` are system instructions, served only with host
-    tools or by backends declaring ``review_instructions``. ``deadline`` (absolute
-    monotonic) and ``tool_call_budget`` state allowances the host enforces anyway.
-    """
+    ``read_only`` selects a non-mutating tool profile; ``persist_session=False`` requests no
+    resumable session. ``instructions`` are system instructions, served only with host tools or
+    by backends declaring ``review_instructions``. ``deadline`` (absolute monotonic) and
+    ``tool_call_budget`` state allowances the host enforces anyway."""
     prompt: str
     output: OutputMode = TextOutput()
     continuation: ContinuationToken | None = None
@@ -329,8 +324,7 @@ class UsageEvent:
     """One turn's usage or the invocation's authoritative total; None means unavailable.
 
     ``cost_source`` distinguishes provider totals from host price-table estimates.
-    ``models`` attributes a total per native model; it is never extra billing.
-    """
+    ``models`` attributes a total per native model; it is never extra billing."""
     scope: Literal["turn", "total"]
     usage: TokenUsage
     cost_usd: float | None = None
@@ -358,9 +352,8 @@ class TurnEndEvent:
 class ResultEvent:
     """Terminal metadata; a failed backend may emit it before raising.
 
-    structured_output carries only transport/native payloads, never JSON selected from
-    assistant prose; the host resolves final text and validates output.
-    """
+    structured_output carries only transport/native payloads, never JSON selected from assistant
+    prose; the host resolves final text and validates output."""
     structured_output: JsonValue
     continuation: ContinuationToken | None
     timestamp: str = field(default_factory=now_iso)
@@ -386,9 +379,8 @@ class AgentEventStream(AsyncIterator[AgentEvent], Protocol):
 class Backend(Protocol):
     """Yield normalized events from execute; keep invocation resources independent.
 
-    Instances are cached by kind, model, effort and audit root, so invocation state
-    such as a host-tool binding never belongs to an instance.
-    """
+    Instances are cached by kind, model, effort and audit root, so invocation state such as a
+    host-tool binding never belongs to an instance."""
     model: str
     input_transport: InputTransport
     capabilities: BackendCapabilities
@@ -398,11 +390,9 @@ class Backend(Protocol):
 
     def bind_review_context(self, original_source: Path) -> dict[str, object]:
         """Opaque identity of the native selection, without credentials or environment."""
-        ...
 
     async def cancel(self) -> None:
         """Cancel every active invocation; reserved for process shutdown."""
-        ...
 
 
 def effective_fanout_concurrency(workflow_ceiling: int, backend: Backend) -> int:
@@ -441,9 +431,8 @@ class AdapterOptions(TypedDict, total=False):
 def create_backend(name: str, model: str | None = None, **options: Unpack[AdapterOptions]) -> Backend:
     """Construct the named adapter; each applies its own default model. Unknown names raise ValueError.
 
-    Only Claude supports an exact ``audit_root`` with lexical outward-symlink restrictions;
-    Pi resolves its configured model from ``cwd``.
-    """
+    Only Claude supports an exact ``audit_root`` with lexical outward-symlink restrictions; Pi
+    resolves its configured model from ``cwd``."""
     module, _, attribute = _adapter_target(name).partition(":")
     audit_root = options.get("audit_root")
     if audit_root is not None and name != "claude":
