@@ -275,8 +275,8 @@ relative_files = true
 source = ["daydream", "daydream_backend_antigravity", "daydream_improve", "daydream_research"]
 
 [tool.coverage.report]
-# measured 90.59% at 060e463f on 2026-10-12; ratchet via docs/coverage.md
-fail_under = 90
+# measured 93.40% at db9512a5 on 2026-12-08 (linux, CPython 3.14.10, make test); ratchet via docs/coverage.md
+fail_under = 93
 
 [tool.coverage.xml]
 output = "coverage.xml"
