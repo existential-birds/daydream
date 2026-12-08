@@ -1,8 +1,7 @@
 """Resolve operator GitHub App credentials into a repository-scoped, refreshable run credential.
 
-App JWTs authenticate installation lookup, manifest conversion and metadata reads; the run itself
-uses an installation token scoped to the one repository it posts to. Display identity stays
-separate from the credential, which never mutates process-global state.
+App JWTs authenticate installation lookup, manifest conversion and metadata reads; a posting run
+uses an installation token scoped to its one repository and never mutates process-global state.
 """
 
 from __future__ import annotations
@@ -21,8 +20,16 @@ import jwt as pyjwt
 from pydantic import Field, ValidationError
 
 from daydream import config
-from daydream.git.github import GHModel, GHUser, GitHubClient, bearer_token, mint_jwt, resolve_repository
-from daydream.git.models import AppInstallationAuth, EnvTokenAuth, GhCliTokenAuth, GitError, GitHubAuth
+from daydream.git.github import (
+    GHModel,
+    GHUser,
+    GitHubClient,
+    bearer_token,
+    default_auth,
+    mint_jwt,
+    resolve_repository,
+)
+from daydream.git.models import AppInstallationAuth, GitError, GitHubAuth
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -40,8 +47,6 @@ class GitHubAppError(Exception):
 
 @dataclass(frozen=True)
 class AppCredentials:
-    """Numeric App id and secret PEM-encoded RSA signing key."""
-
     app_id: int
     private_key: str = field(repr=False)
 
@@ -52,8 +57,6 @@ class AppCredentials:
 
 @dataclass(frozen=True)
 class GitHubIdentity:
-    """The non-secret GitHub login displayed for a run."""
-
     login: str
 
 
@@ -66,8 +69,6 @@ class GitHubExecutionInput:
 
 @dataclass(frozen=True)
 class ResolvedGitHubSession:
-    """One resolved display identity and its separate execution input."""
-
     identity: GitHubIdentity
     execution: GitHubExecutionInput = field(repr=False, compare=False)
 
@@ -158,14 +159,6 @@ def resolve_user_identity(auth: GitHubAuth | None = None) -> str:
         return "unknown"
 
 
-def _inherited_auth(environment: Mapping[str, str] | None) -> GitHubAuth | None:
-    """The supplied environment's token (or the ``gh`` login); ``None`` follows the live environment."""
-    if environment is None:
-        return None
-    token = environment.get("GH_TOKEN") or environment.get("GITHUB_TOKEN")
-    return EnvTokenAuth(token=token) if token else GhCliTokenAuth()
-
-
 def resolve_run_identity(
     target_dir: Path,
     pr_repo: str | None,
@@ -184,7 +177,7 @@ def resolve_run_identity(
     except ValueError as exc:
         raise GitHubAppError(str(exc)) from exc
     if credentials is None or not is_posting:
-        inherited = _inherited_auth(base_environment)
+        inherited = None if base_environment is None else default_auth(base_environment)
         return ResolvedGitHubSession(GitHubIdentity(resolve_user_identity(inherited)), GitHubExecutionInput(inherited))
     repository = resolve_repository(target_dir, pr_repo, environment=environment)
     if repository is None:

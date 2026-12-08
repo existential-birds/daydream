@@ -135,9 +135,9 @@ def test_verify_reports_missing_elements_then_passes_when_repaired(
     monkeypatch.setenv(APP_ID_ENV, "7")
     monkeypatch.setenv(APP_PRIVATE_KEY_ENV, generate_rsa_pem())
     checks = bot_setup.run_verify(repo_with_origin, scope=bot_setup.RepoScope("o/r"))
-    assert all(isinstance(check, bot_setup.CheckPassed) for check in checks)
-    assert checks[-1] == bot_setup.CheckPassed(
-        "workflows", "All workflow files match the packaged templates on 'main'."
+    assert all(check.status == "passed" for check in checks)
+    assert checks[-1] == bot_setup.Check(
+        "workflows", "passed", "All workflow files match the packaged templates on 'main'."
     )
     assert fake_gh.calls("GET", "/app/installations")
     assert fake_gh.calls("GET", _RELEASE_TAG) == []
@@ -162,7 +162,7 @@ def test_verify_fails_any_workflow_differing_from_its_template(
     checks = bot_setup.run_verify(repo_with_origin, scope=bot_setup.OrgScope("o"))
     assert not bot_setup.print_verify_result(checks)
     workflows = checks[-1]
-    assert isinstance(workflows, bot_setup.CheckFailed)
+    assert workflows.status == "failed"
     assert workflows.detail.startswith(
         f"Workflow check failed on 'main': Out of date workflow file(s): .github/workflows/{target} — run"
     )
