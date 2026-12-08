@@ -57,8 +57,8 @@ def reject_public_operational_storage(source: Path) -> None:
 
 _logger = logging.getLogger(__name__)
 
-# Default copy list for ephemeral worktrees when ``pyproject.toml`` does not
-# specify ``[tool.daydream.workspace] copy``.  Files are only copied when
+# Default copy list for ephemeral worktrees when the caller passes no configured
+# list (``RepoConfig.workspace.copy_paths`` from ``[workspace] copy``).  Files are only copied when
 # they are gitignored in the source -- tracked files come along with the
 # worktree checkout itself.
 _DEFAULT_COPY_PATHS: tuple[str, ...] = (".env", ".env.local")

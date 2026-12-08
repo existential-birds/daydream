@@ -167,6 +167,7 @@ def resolve_github_target(target_dir: Path, spec: RunSpec, session: github_app.R
         pr_number = _branch_pr_number(target_dir, auth)
     return GitHubTarget(repo=slug, pr_number=pr_number, identity=session.identity.login)
 
+
 @dataclass(kw_only=True)
 class RunSession:
     """Run-owned dependencies shared by every orchestrator step."""

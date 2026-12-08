@@ -1636,7 +1636,7 @@ and `.review-output.md` belong to the source checkout even when work runs in an
 operational worktree. The publication target is one of `PublicCheckoutTarget`,
 `HostedOutputDir` (an initially absent directory the session creates; nothing touches the
 checkout) or `PrivateOnly`. Only an in-place run whose models work in the checkout (in-place
-`--fix`, `--diagram-only`, custom flows) hides the public roots: opening renames them into
+`--fix`, `--diagram-only`) hides the public roots: opening renames them into
 the private root's `parked-roots/`, or into the checkout's Git common directory
 (`daydream-parked/`) when only that is on the checkout's filesystem, after recording the
 location in `parked`; with neither, the run is refused. The next open returns a tree a crashed run left parked. A tree that appears in the

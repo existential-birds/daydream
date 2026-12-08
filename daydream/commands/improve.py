@@ -103,7 +103,9 @@ def _parse_improve_args(argv: list[str]) -> RunSpec:
 
 def handle_sync_subverb(argv: list[str]) -> int:
     """Run ``improve prune-reanchor`` or ``improve list-reanchor``, which do no agent work."""
-    _parser, args, subverb = _parse_improve_namespace(argv)
+    parser, args, subverb = _parse_improve_namespace(argv)
+    if subverb not in IMPROVE_SYNC_SUB_VERBS:
+        parser.error(f"improve {subverb} is not a sync subcommand")
     repo = Path(args.target) if args.target else Path.cwd()
     if subverb == "prune-reanchor":
         return _handle_prune_reanchor(repo, args.improve_prune_name)

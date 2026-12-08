@@ -116,7 +116,7 @@ async def phase_fix_verify(
     Return resolved, unresolved, wrong_target, or regressed outcomes keyed by the
     supplied item IDs, in order. Missing verdicts become unresolved; path-bearing
     outcomes are cleaned/defaulted here because the schema cannot require paths
-    conditionally. Use the registered fix-verify prompt.
+    conditionally. The prompt comes from ``build_fix_verify_prompt``.
 
     This phase never reverts changes. Orchestration may continue exhausted unresolved
     or wrong-target findings through tests, but blocks regressions and new actionable

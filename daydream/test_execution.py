@@ -42,8 +42,8 @@ _MIN_REDACTED_ENV_VALUE_LENGTH = 8
 # cap hit is recorded explicitly as ``output_truncated`` -- never a silent drop.
 _MERGED_OUTPUT_LIMIT_CHARS = 512 * 1024
 
-#: Diagnostic metadata extends this format compatibly; legacy unresolved facts
-#: load as named misses with unknown provenance, never as an execution fallback.
+#: The persisted recipe is a write-only audit record; diagnostic metadata extends
+#: this format compatibly and nothing reloads it as an execution fallback.
 RECIPE_FORMAT: int = 2
 
 #: The persisted recipe's filename inside the run's deep directory.

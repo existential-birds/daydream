@@ -35,7 +35,6 @@ from typing import (
     Literal,
     Protocol,
     TypeGuard,
-    Union,
     get_args,
     get_origin,
     get_type_hints,
@@ -262,7 +261,7 @@ MeasurementSource = Literal["message_end", "turn_end", "terminal", "session", "s
 CostSource = Literal["reported", "estimated"]
 
 #: Closed recursive JSON value type for tool-call arguments (plan Task 1).
-JsonValue = Union[None, bool, int, float, str, list["JsonValue"], dict[str, "JsonValue"]]
+JsonValue = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 _MAX_MODEL_NAME_CHARS = 256
 _MAX_PROVIDER_NAME_CHARS = 128
@@ -1028,6 +1027,7 @@ __all__ = [
     "DiagnosticEvent",
     "GenerationEndEvent",
     "GenerationStartEvent",
+    "InputTransport",
     "JsonValue",
     "MetricsEvent",
     "ModelUsageTotals",

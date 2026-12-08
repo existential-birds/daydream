@@ -256,7 +256,7 @@ def _repair_turn_wall_budget_s(
 
 
 def _compose_repair_prompt(prompt_body: str, *, edit_scope: frozenset[str], wall_budget_s: float) -> str:
-    """Add edit authority and the real budget to the registry's ``fix`` prompt.
+    """Add edit authority and the real budget to the ``_build_fix_prompt`` body.
 
     One composer, so the enforcement contract (authorized edit scope) and the
     debugging workflow cannot drift into a prompt that contradicts itself. The

@@ -661,7 +661,7 @@ async def test_sanctioned_input_preparation_expiry_never_dispatches_pi(
 
 
 def test_rule_based_tool_supervision_vetoes_denied_writes_and_commands() -> None:
-    """Denied writes and Bash commands are vetoed with their reason; reads and other paths pass."""
+    """Denied writes and shell commands are vetoed under Claude and Codex names; reads and other paths pass."""
     supervisor = RuleBasedToolSupervisor(deny_globs=["*.lock"], bash_deny=[r"\brm\b"])
     review = DaydreamPhase.REVIEW
     assert supervisor("Edit", {"file_path": "deps/uv.lock"}, review).veto
@@ -670,6 +670,9 @@ def test_rule_based_tool_supervision_vetoes_denied_writes_and_commands() -> None
     assert denied.veto and denied.reason == "Bash command denied by regex '\\brm\\b'"
     assert not supervisor("Bash", {"command": "git status"}, review).veto
     assert not supervisor("Read", {"file_path": "deps/uv.lock"}, review).veto
+    patch = {"changes": [{"path": "src/app.py", "kind": "update"}, {"path": "deps/uv.lock", "kind": "update"}]}
+    assert supervisor("patch", patch, review).veto
+    assert supervisor("shell", {"command": "rm -rf build"}, review).veto
 
 
 async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None:

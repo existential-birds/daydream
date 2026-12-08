@@ -1,4 +1,4 @@
-"""Per-file-group budget precedence and config override parsing.
+"""Per-file-group budget precedence; `[fix]` key parsing lives with RepoConfig in tests/test_repo_config.py.
 
 Real-path enforcement lives in deep_orchestrator/test_precision_budgets_and_tiers.py."""
 

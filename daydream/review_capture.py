@@ -64,7 +64,7 @@ async def capture_review_workspace(
         try:
             captured.remove()
         except (OSError, GitError) as exc:
-            print_warning(console, f"Captured source retained after integrity failure ({type(exc).__name__}).")
+            print_warning(console, f"Captured source retained: cleanup or integrity failure ({type(exc).__name__}).")
 
 
 def pinned_pr(

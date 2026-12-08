@@ -50,8 +50,23 @@ class Hooks:
     trace_exporters: Mapping[str, TraceExporterFactory] = field(default_factory=dict)
 
 
+_WRITE_TOOLS = frozenset({"Write", "Edit", "patch"})
+_SHELL_TOOLS = frozenset({"Bash", "shell"})
+
+
+def _written_paths(tool_input: Mapping[str, Any]) -> list[str]:
+    """Claude's ``file_path``/``path`` and every path in a Codex ``patch`` change list."""
+    changes = tool_input.get("changes")
+    paths = [change.get("path") for change in changes if isinstance(change, Mapping)] if isinstance(
+        changes, list) else [tool_input.get("file_path") or tool_input.get("path")]
+    return [path for path in paths if isinstance(path, str)]
+
+
 class RuleBasedToolSupervisor:
-    """Veto writes/edits to denied globs and Bash commands matching a denied regex."""
+    """Veto writes/edits/patches to denied globs and shell commands matching a denied regex.
+
+    Claude's ``Write``/``Edit``/``Bash`` and Codex's ``patch``/``shell`` names are both covered.
+    """
 
     def __init__(self, *, deny_globs: list[str], bash_deny: list[str]) -> None:
         self._deny_globs = tuple(deny_globs)
@@ -59,12 +74,11 @@ class RuleBasedToolSupervisor:
 
     def __call__(self, tool_name: str, tool_input: Mapping[str, Any], phase: DaydreamPhase) -> ToolDecision:
         del phase
-        if tool_name in {"Write", "Edit"}:
-            path = tool_input.get("file_path") or tool_input.get("path")
-            matched = match_suffix_glob(path, self._deny_globs) if isinstance(path, str) else None
+        for path in _written_paths(tool_input) if tool_name in _WRITE_TOOLS else ():
+            matched = match_suffix_glob(path, self._deny_globs)
             if matched is not None:
                 return ToolDecision(veto=True, reason=f"denied by glob '{matched}'")
-        command = tool_input.get("command") if tool_name == "Bash" else None
+        command = tool_input.get("command") if tool_name in _SHELL_TOOLS else None
         if isinstance(command, str):
             for pattern in self._bash_deny:
                 if pattern.search(command):

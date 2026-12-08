@@ -50,7 +50,8 @@ def summarize(path: Path) -> int:
     """Print an evidence document or run directory as the PR-comment run-info block.
 
     A directory includes the root and sibling evidence documents. Return 1 for
-    unresolved input and 2 when every document failed to parse (renderer fallback).
+    unresolved input and 2 when the renderer fell back: no document parsed into
+    phase-tagged steps (unparseable, or parsed without any Daydream phase).
     """
     paths = _summary_paths(path)
     if isinstance(paths, str):
