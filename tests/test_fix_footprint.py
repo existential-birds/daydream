@@ -74,8 +74,8 @@ def _install_scope_boundary_shims(
     git_script.write_text(
         "#!/bin/sh\n"
         + (
-            f'if [ "$1" = "diff" ] && [ "$2" = "HEAD" ] && [ "$3" = "--" ] '
-            f'&& [ "$4" = ":(literal){fail_diff_path}" ]; then\n'
+            f'if [ "$1" = "diff" ] && [ "$2" = "--no-ext-diff" ] && [ "$5" = "HEAD" ] && [ "$6" = "--" ] '
+            f'&& [ "$7" = ":(literal){fail_diff_path}" ]; then\n'
             '  echo "SECRET_TOKEN optional evidence failure" >&2\n'
             "  exit 2\n"
             "fi\n"

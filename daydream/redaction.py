@@ -1,833 +1,260 @@
-"""Shared fail-closed redaction for logs, backend events, and stored artifacts.
+"""Fail-closed redaction for logs, backend events, telemetry and records, plus the egress secret gate.
 
-Flat credential patterns, structured text, and native containers share this
-implementation. This module does not depend on the trajectory recorder.
-"""
+One text policy (literals, flat rules, sensitive pairs) and one container walker build every copy;
+a failing leaf becomes ``FAILED`` and sets ``RedactOutcome.failed``, never passing raw text."""
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
 import re
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
-from typing import Any, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, cast
 
-from daydream.credential_patterns import (
-    _QUERY_CREDENTIAL_PATTERN,
-    _SCP_USERINFO_PATTERN,
-    _TOKEN_ONLY_USERINFO_PATTERN,
-    _URL_CREDENTIAL_PATTERN,
-)
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping
 
-# Stages: auth headers/schemes, flat rules, then structured key/value pairs.
-# Headers consume shaped credentials whole; URL and env rules precede API keys
-# to avoid double marking and preserve names. PEM precedes env rules so no key
-# body survives. Structured rules leave existing redaction markers intact.
-_API_KEY_PATTERN = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_\-]{6,}|ghp_[A-Za-z0-9]{6,}|ghs_[A-Za-z0-9]{6,}|xoxb-[A-Za-z0-9\-]{6,}|AKIA[A-Z0-9]{16})\b"
-)
-
-
-_JWT_PATTERN = re.compile(r"\beyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\b")
-
-
-_USERNAME_PATH_PATTERN = re.compile(r"(/Users/|/home/|[A-Z]:\\Users\\)([^/\\\s]+)")
-
-
-# Private PEM blocks collapse before flat API-key matching; public certificates
-# stay untouched. Unmatched tails are sensitive during an interrupted stream.
-# Benchmark buffering imports this shared header pattern.
+FAILED = "[REDACTION_FAILED]"
+_CREDENTIAL = "[REDACTED_CREDENTIAL]"
 _PEM_HEADER = r"(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY"
-
-
-_PEM_KEY_PATTERN = re.compile(
-    rf"-----BEGIN {_PEM_HEADER}-----" rf".*?-----END {_PEM_HEADER}-----",
-    re.DOTALL,
-)
-
-
-# Keep the complete-block publication rule precise. A separate live-redaction
-# rule consumes only genuinely unmatched tails, including a snapshot taken
-# before a streamed footer arrives; it never matches a complete key by itself.
-_PEM_KEY_TAIL_PATTERN = re.compile(
-    rf"-----BEGIN {_PEM_HEADER}-----(?!.*-----END {_PEM_HEADER}-----).*\Z",
-    re.DOTALL,
-)
-
-
-#: Shared PEM marker used by benchmark buffering anchors.
 _PEM_KEY_REDACTED_MARKER = "[REDACTED_PEM_KEY]"
 
 
-#: Distinguish sensitive-key redaction from flat credential-pattern matches.
-_REDACTED_CREDENTIAL = "[REDACTED_CREDENTIAL]"
+@dataclass(frozen=True, slots=True)
+class RedactOutcome[T]:
+    """A redacted copy, whether redaction changed it, and whether any part failed closed."""
+
+    value: T
+    changed: bool
+    failed: bool
 
 
-#: Complete markers retain their identities on later passes; adjacent sensitive
-#: content is still removed. Both spellings count — this module's bracketed form
-#: and the angle-bracket form Improve's plan renderer emits.
-_COMPLETE_REDACTION_MARKER = re.compile(r"\[REDACTED(?:_[A-Z0-9]+)*\]|<redacted>", re.IGNORECASE)
+_URL_CREDENTIAL = re.compile(r'''(https?://)([^:@/\s"`]+):([^@/\s"`]+)@''', re.IGNORECASE)
+_TOKEN_USERINFO = re.compile(r'''(https?://)[^@/\s"`]+@''', re.IGNORECASE)
+_SCP_USERINFO = re.compile(r'''(?<![^\s@/:"'`])([^\s@/:"'`][^\s@/:"`]*:[^\s@/:"`]+@)([^/\s@:"`]+:)(?=\S)''')
+_QUERY_CREDENTIAL = re.compile(r'''([?&])(access_token|credential|key|password|secret|token)=[^&\s"`#]+''', re.I)
+_PEM_KEY = re.compile(rf"-----BEGIN {_PEM_HEADER}-----.*?-----END {_PEM_HEADER}-----", re.DOTALL)
+_PEM_TAIL = re.compile(rf"-----BEGIN {_PEM_HEADER}-----(?!.*-----END {_PEM_HEADER}-----).*\Z", re.DOTALL)
+# Whole secret-name segments only: MONKEY_PATCH, KEYBOARD_LAYOUT and AUTHOR stay public.
+_ENV_VAR = re.compile(r"\b((?:[A-Z][A-Z0-9]*_)*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS?|API_?KEY|AUTH)"
+                      r"(?:_[A-Z0-9]+)*)[ \t]*=[ \t]*([^\s;]+)")
+_API_KEY = re.compile(r"\b(?:sk-[\w\-]{6,}|ghp_[A-Za-z0-9]{6,}|ghs_[A-Za-z0-9]{6,}|xoxb-[A-Za-z0-9\-]{6,}"
+                      r"|AKIA[A-Z0-9]{16})\b")
+_JWT = re.compile(r"\beyJ[\w\-]{4,}\.[\w\-]{4,}\.[\w\-]{4,}\b")
+_HOME_PATH = re.compile(r"(/Users/|/home/|[A-Z]:\\Users\\)([^/\\\s]+)")
 
 
-# Match complete secret-name segments, preserving MONKEY_PATCH, KEYBOARD_LAYOUT,
-# AUTHOR and TOKENIZED. Horizontal-only whitespace keeps an empty assignment
-# from consuming the following line as its value.
-_ENV_VAR_PATTERN = re.compile(
-    r"\b((?:[A-Z][A-Z0-9]*_)*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|API_?KEY|APIKEY|AUTH)(?:_[A-Z0-9]+)*)[^\S\n\r]*=[^\S\n\r]*([^\s\n\r;]+)"  # noqa: E501 - secret-segment alternation
+# URL and env rules precede API keys to keep names; PEM (and a stream's unterminated tail) precedes env.
+_REDACTION_RULES: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = (
+    (_URL_CREDENTIAL, r"\1[REDACTED_USER]:[REDACTED_API_KEY]@"),
+    (_TOKEN_USERINFO, lambda match: f"{match.group(1)}[REDACTED_USER]"
+     f"{':[REDACTED_API_KEY]' if ':' in match.group(0)[len(match.group(1)):] else ''}@"),
+    (_SCP_USERINFO, r"[REDACTED_USER]:[REDACTED_API_KEY]@\2"),  # user:pw@host; git@host:path has no password
+    (_QUERY_CREDENTIAL, r"\1\2=[REDACTED_CREDENTIAL]"),
+    (_PEM_KEY, _PEM_KEY_REDACTED_MARKER),
+    (_PEM_TAIL, _PEM_KEY_REDACTED_MARKER),
+    (_ENV_VAR, r"\1=[REDACTED_ENV_VAR]"),
+    (_API_KEY, "[REDACTED_API_KEY]"),
+    (_JWT, "[REDACTED_JWT]"),
+    (_HOME_PATH, r"\1[REDACTED_USER]"),
 )
-
-
-def _redact_url_userinfo(match: re.Match[str]) -> str:
-    """Preserve user/password marker shape when the wider token rule overlaps."""
-    userinfo = match.group(0)[len(match.group(1)) : -1]
-    masked = "[REDACTED_USER]:[REDACTED_API_KEY]" if ":" in userinfo else "[REDACTED_USER]"
-    return f"{match.group(1)}{masked}@"
-
-
-_REDACTION_RULES: tuple[tuple[Any, str | Callable[[re.Match[str]], str]], ...] = (
-    (_URL_CREDENTIAL_PATTERN, r"\1[REDACTED_USER]:[REDACTED_API_KEY]@"),
-    (_TOKEN_ONLY_USERINFO_PATTERN, _redact_url_userinfo),
-    (_SCP_USERINFO_PATTERN, r"[REDACTED_USER]:[REDACTED_API_KEY]@\2"),
-    (_QUERY_CREDENTIAL_PATTERN, r"\1\2=[REDACTED_CREDENTIAL]"),
-    (_PEM_KEY_PATTERN, _PEM_KEY_REDACTED_MARKER),
-    (_PEM_KEY_TAIL_PATTERN, _PEM_KEY_REDACTED_MARKER),
-    (_ENV_VAR_PATTERN, r"\1=[REDACTED_ENV_VAR]"),
-    (_API_KEY_PATTERN, "[REDACTED_API_KEY]"),
-    (_JWT_PATTERN, "[REDACTED_JWT]"),
-    (_USERNAME_PATH_PATTERN, r"\1[REDACTED_USER]"),
+_USERINFO_RULES = (_URL_CREDENTIAL, _TOKEN_USERINFO, _SCP_USERINFO)
+_BLOCKING_RULES = (*_USERINFO_RULES, _QUERY_CREDENTIAL, _PEM_KEY, _API_KEY, _JWT)
+_MARKER = r"\[REDACTED(?:_[A-Z0-9]+)*\]|<redacted>"  # Improve's markers too; complete markers survive later passes
+_MARKER_PATTERN = re.compile(_MARKER, re.IGNORECASE)
+_SENSITIVE_NAMES = ("api_key", "apikey", "auth", "authorization", "cookie", "credential", "credentials", "password",
+                    "passwd", "private_key", "secret", "token")
+_KEY_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[^A-Za-z0-9]+")
+_NATIVE_FIELDS = {"api_key": ("key",), "oauth": ("access", "refresh")}
+_NAME = r"(?:[\w.\-]|\\u[0-9a-fA-F]{4})+"  # JSON may spell any name character as \uXXXX
+_NATIVE_TAG = re.compile(rf"""(?<!\\)(\\*)["']({_NAME})\1["'][ \t]*:[ \t]*\1["']({_NAME})\1["']""")
+# Linear: anchored at run starts; keys may be JSON-escaped (\"ty\u0070e\") at any nesting depth.
+_KEY_SEPARATOR = re.compile(rf"(?<![\w.\-\\])(\\*['\"]?)({_NAME})\1([ \t]*[:=][ \t]*)")
+_VALUE = re.compile(
+    r"\"((?:\\.|[^\"\\])*)(?:\"|\\?$)|'((?:\\.|[^'\\])*)(?:'|\\?$)|(Basic|Bearer|Token)[ \t]+([^\s,;\"']+)"
+    rf"|((?:(?i:{_MARKER})|[^;&\s\"'\[\]{{}}():,]|[;&]++(?![ \t]*[A-Za-z_][\w.\-]*[ \t]*[:=]))++)"
 )
+_COLON_VALUE_END = re.compile(r"[ \t]*(?:[,}\]\r\n;&]|$)")
+_BRACKET_TOKEN = re.compile(r"\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|[\[\]{}]")
+_YAML_BLOCK = re.compile(r"(?:(?:\n[ \t]*(?=\n))*\n[ \t]+\S[^\n]*)+")
+_JSON_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+#: Decode a name's JSON ``\\uXXXX`` escapes.
+_unescaped: Callable[[str], str] = functools.partial(re.compile(r"\\u([0-9a-fA-F]{4})").sub,
+                                                     lambda match: chr(int(match[1], 16)))
+_PLACEHOLDER = re.compile(r"""(?:[A-Za-z]{0,2}["'`])?\$?\{[^{}]*\}["'`]?""")  # whole {cfg.DB_USER} template slots
+
+
+def is_sensitive_key(key: str) -> bool:
+    """Match names ending in or segmented by a credential name: apiKey, client-secret, not tokenizer or a marker."""
+    normalized = _KEY_BOUNDARY.sub("_", _MARKER_PATTERN.sub("", key)).lower().strip("_")
+    return normalized.endswith(_SENSITIVE_NAMES) or not set(_SENSITIVE_NAMES).isdisjoint(normalized.split("_"))
+
+
+def is_credential_field(key: object, container: Mapping[Any, Any]) -> bool:
+    """Sensitive names, plus native ``{"type": "api_key"|"oauth"}`` credential fields."""
+    native = _NATIVE_FIELDS.get(str(container.get("type")), ())
+    return isinstance(key, str) and (key in native or is_sensitive_key(key))
+
+
+def _sensitive_text(value: str) -> str:
+    """Keep complete markers; every other part of a sensitive value is removed."""
+    markers = _MARKER_PATTERN.findall(value)
+    if markers and not _MARKER_PATTERN.sub("", value).strip():
+        return value
+    return " ".join(markers) or _CREDENTIAL
+
+
+def _block_span(text: str, start: int) -> tuple[int, str] | None:
+    """End and replacement of a bracketed (quote-aware, else to text end), JSON-escaped string or YAML block value."""
+    if text.startswith(("[", "{"), start) and not _MARKER_PATTERN.match(text, start):
+        depth = 0
+        for token in _BRACKET_TOKEN.finditer(text, start):
+            depth += {"[": 1, "{": 1, "]": -1, "}": -1}.get(token.group(), 0)
+            if depth == 0:
+                return token.end(), f'"{_CREDENTIAL}"'
+        return len(text), f'"{_CREDENTIAL}"'
+    if escaped := re.match(r'\\+"', text[start:start + 64]):  # a JSON-escaped string ends at its own quote depth
+        close = next(re.compile(rf'(?<!\\){re.escape(escaped[0])}|\Z').finditer(text, start + len(escaped[0])))
+        return close.end(), f"{escaped[0]}{_CREDENTIAL}{escaped[0]}"
+    return (block.end(), f'"{_CREDENTIAL}"') if (block := _YAML_BLOCK.match(text, start)) else None
+
+
+def _value_span(text: str, start: int, *, colon: bool) -> tuple[int, str] | None:
+    """Return a sensitive value's end and replacement; bare colon values need a boundary ("token: is ready")."""
+    if (span := _block_span(text, start)) is not None:
+        return span
+    value = _VALUE.match(text, start)
+    quoted, single, scheme, token, bare = value.groups() if value else (None,) * 5
+    raw = next((group for group in (quoted, single, token, bare) if group is not None), "")
+    safe = _sensitive_text(raw)
+    if value is None or not raw or safe == raw or (
+            bare is not None and colon and not _COLON_VALUE_END.match(text, value.end())):
+        return None
+    if scheme:
+        return value.end(), f"{scheme} {safe}"
+    quote = "" if bare is not None and _MARKER_PATTERN.search(raw) else "'" if single is not None else '"'
+    return value.end(), f"{quote}{safe}{quote}"
+
+
+def _redact_pairs(text: str) -> str:
+    """Redact sensitive key/value pairs; scanning resumes inside every public value."""
+    out, position = list[str](), 0
+    # A native tag anywhere (even in a truncated, quoted or prose-embedded record) arms its fields, but only at
+    # its own escape depth, so a quoted nested record cannot arm outer keys.
+    native = {(len(depth), field) for depth, name, kind in _NATIVE_TAG.findall(text) if _unescaped(name) == "type"
+              for field in _NATIVE_FIELDS.get(_unescaped(kind), ())}
+    for pair in _KEY_SEPARATOR.finditer(text):
+        key = _unescaped(pair.group(2))
+        armed = (len(pair.group(1).rstrip("'\"")), key) in native
+        if pair.start() < position or not (armed or is_sensitive_key(key)):
+            continue
+        span = _value_span(text, pair.end(), colon=":" in pair.group(3))
+        if span is not None:
+            out += [text[position:pair.end()], span[1]]
+            position = span[0]
+    return "".join(out) + text[position:]
+
+
+def scrub_literals(text: str, literals: Iterable[str]) -> str:
+    """Replace known literal credentials, longest first so no fragment of a longer one survives."""
+    for secret in sorted(literals, key=len, reverse=True):
+        text = text.replace(secret, _CREDENTIAL)
+    return text
+
+
+def _redact_plain(text: str, literals: Iterable[str] = ()) -> str:
+    """Apply the full text policy without decoding JSON."""
+    text = scrub_literals(text, literals)
+    for pattern, replacement in _REDACTION_RULES:
+        text = pattern.sub(replacement, text)
+    return _redact_pairs(text)
+
+
+class _Walk:
+    """One redaction pass; ``failed`` records any leaf that failed closed."""
+
+    def __init__(self, literals: Iterable[str]) -> None:
+        self.literals = frozenset(literals)
+        self.failed = False
+
+    def text(self, value: str, *, sensitive: bool = False, decode: bool = True) -> str:
+        try:
+            if sensitive:
+                return _sensitive_text(value)
+            safe = (self._decoded(value) if decode else None) or _redact_plain(value, self.literals)
+            return safe.encode("utf-8", errors="backslashreplace").decode("utf-8")
+        except Exception:  # noqa: BLE001 - fail closed at every host boundary
+            self.failed = True
+            return FAILED
+
+    def _decoded(self, value: str) -> str | None:
+        """Redact a JSON document leaf by leaf so an unfinished secret cannot consume its envelope."""
+        with contextlib.suppress(ValueError):
+            decoded = json.loads(value) if value.lstrip().startswith(("{", "[", '"')) else None
+            if isinstance(decoded, (dict, list, str)):
+                safe = self.walk(decoded)
+                return value if safe == decoded else json.dumps(safe, ensure_ascii=False)
+        return None
+
+    def walk(self, value: object, *, sensitive: bool = False) -> object:
+        match value:
+            case str():
+                return self.text(value, sensitive=sensitive)
+            case dict():
+                return self._mapping(value, sensitive=sensitive)
+            case list() | tuple():
+                items = [self.walk(item, sensitive=sensitive) for item in value]
+                return items if isinstance(value, list) else tuple(items)
+            case _:
+                return value
+
+    def _mapping(self, value: dict[Any, Any], *, sensitive: bool) -> dict[Any, Any]:
+        """Redact keys too; a redacted key that collides takes the next free `` (n)`` suffix, losing no entry."""
+        keys = {key: self.text(key, decode=False) if isinstance(key, str) else key for key in value}
+        taken, out = {safe for key, safe in keys.items() if safe == key}, {}
+        for key, item in value.items():
+            safe, suffix = keys[key], 1
+            while safe != key and safe in taken:
+                suffix += 1
+                safe = f"{keys[key]} ({suffix})"
+            taken.add(safe)
+            out[safe] = self.walk(item, sensitive=sensitive or is_credential_field(key, value))
+        return out
+
+
+def redact[T](value: T, *, sensitive: bool = False, literals: Iterable[str] = ()) -> RedactOutcome[T]:
+    """Return a fresh redacted copy of text or JSON-like containers; never mutate or raise."""
+    walk = _Walk(literals)
+    try:
+        safe = walk.walk(value, sensitive=sensitive)
+    except Exception:  # noqa: BLE001 - an unexpected container fails closed whole
+        return RedactOutcome(cast("T", FAILED), changed=True, failed=True)
+    return RedactOutcome(cast("T", safe), changed=walk.failed or safe != value, failed=walk.failed)
+
+
+def redact_value(value: Any) -> Any:  # noqa: ANN401 - JSON-like values keep their caller's type
+    """Return a recursively redacted copy; sensitive ancestors mask every string leaf."""
+    return redact(value).value
+
+
+#: Redact text, decoding JSON documents so their structure survives.
+redact_structured_text: Callable[[str], str] = redact_value
 
 
 def redact_text(value: str) -> str:
-    """Return redacted text, replacing the whole field if redaction fails."""
-    try:
-        for pattern, replacement in _REDACTION_RULES:
-            value = pattern.sub(replacement, value)
-    except Exception:  # noqa: BLE001 - fail closed at every host boundary
-        return "[REDACTION_FAILED]"
-    return value
+    """Apply the text policy without decoding JSON; a failure replaces the whole text."""
+    return _Walk(()).text(value, decode=False)
 
 
-def redact_value(value: Any, sensitive: bool = False) -> Any:
-    """Return a fresh recursively redacted value; never mutate the input.
+def _is_blocking(pattern: re.Pattern[str], match: re.Match[str]) -> bool:
+    """Markers are safe output; userinfo made entirely of interpolation slots is a template."""
+    userinfo = (match.group(0).partition("://")[2] or match.group(0)).partition("@")[0]
+    return "[REDACTED_" not in match.group(0) and not (pattern in _USERINFO_RULES and all(
+        _PLACEHOLDER.fullmatch(part) for part in userinfo.split(":")))
 
-    String leaves under sensitive ancestor keys become credential markers; other
-    strings use structured redaction. String keys use flat redaction. Other leaf
-    types pass through. Failures produce a fixed redaction-failed marker."""
-    if isinstance(value, str):
-        return _REDACTED_CREDENTIAL if sensitive else redact_structured_text(value)
-    if isinstance(value, dict):
-        return {
-            (redact_text(k) if isinstance(k, str) else k): redact_value(
-                v, sensitive or (_is_sensitive_key(k) if isinstance(k, str) else False)
-            ) if sensitive or not isinstance(k, str) or not _is_native_credential_field(k, value)
-            else _redact_sensitive_text(v)
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [redact_value(item, sensitive) for item in value]
-    if isinstance(value, tuple):
-        return tuple(redact_value(item, sensitive) for item in value)
-    return value
 
-
-# Sensitive keys match normalized full keys, compound suffixes, or segments.
-# Bare "key" and substring matches are excluded so keyStore, tokenizer and
-# passwordless remain untouched.
-_SENSITIVE_KEY_SUFFIXES: frozenset[str] = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "auth",
-        "authorization",
-        "client_secret",
-        "cookie",
-        "credential",
-        "credentials",
-        "password",
-        "passwd",
-        "private_key",
-        "secret",
-        "secret_access_key",
-        "set_cookie",
-        "token",
-    }
-)
-
-
-#: Chars matching the camelCase lookbehind ``[a-z0-9]`` (lowercase + digits).
-_LOWER_OR_DIGIT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
-
-
-#: Bound the strict suffix walk: longer normalized keys cannot equal a member.
-_MAX_SENSITIVE_KEY_LEN = max(len(member) for member in _SENSITIVE_KEY_SUFFIXES)
-
-
-# Normalize lowercase/digit-to-uppercase boundaries: apiKey → api_Key.
-_CAMEL_CASE_BOUNDARY_PATTERN = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
-
-
-# Normalize separator runs: client-secret → client_secret.
-_NON_ALPHANUMERIC_KEY_PATTERN = re.compile(r"[^A-Za-z0-9]+")
-
-
-def _normalize_sensitive_key(key: str) -> str:
-    """Normalize camelCase and separator-delimited keys to lowercase snake_case."""
-    return _NON_ALPHANUMERIC_KEY_PATTERN.sub("_", _CAMEL_CASE_BOUNDARY_PATTERN.sub("_", key)).lower().strip("_")
-
-
-def _is_sensitive_key(key: str) -> bool:
-    """Match sensitive normalized keys, suffixes, or complete segments.
-
-    Substrings do not count: tokenizer, passwordless, monkeyPatch, keyStore, and
-    max_tokens remain nonsensitive."""
-    normalized = _normalize_sensitive_key(key)
-    if normalized in _SENSITIVE_KEY_SUFFIXES:
-        return True
-    if any(normalized.endswith(f"_{member}") for member in _SENSITIVE_KEY_SUFFIXES):
-        return True
-    return any(segment in _SENSITIVE_KEY_SUFFIXES for segment in normalized.split("_"))
-
-
-_NATIVE_CREDENTIAL_FIELDS = {'api_key': frozenset({'key'}), 'oauth': frozenset({'access', 'refresh'})}
-
-
-def _is_native_credential_field(key: str, container: Mapping[str, Any]) -> bool:
-    """Admitted native credentials use generic string fields under an explicit tag."""
-    kind = container.get('type')
-    item = container.get(key)
-    return (isinstance(kind, str) and key in _NATIVE_CREDENTIAL_FIELDS.get(kind, frozenset())
-            and isinstance(item, str) and bool(item.strip()))
-
-
-def _redact_native_auth_value(value: Any, *, presentation: bool = False) -> Any:
-    """Copy native-context data; encode only final presentation string leaves."""
-    if isinstance(value, dict):
-        return {key: (_redact_sensitive_text(item) if isinstance(key, str)
-                      and _is_native_credential_field(key, value)
-                      else _redact_native_auth_value(item, presentation=presentation))
-                for key, item in value.items()}
-    if isinstance(value, list):
-        return [_redact_native_auth_value(item, presentation=presentation) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_native_auth_value(item, presentation=presentation) for item in value)
-    if isinstance(value, str):
-        redacted = _redact_native_credential_objects(value)
-        return redacted.encode('utf-8', errors='backslashreplace').decode('utf-8') if presentation else redacted
-    return value
-
-
-def redact_native_auth_value(value: Any) -> Any:
-    """Copy native auth for presentation, preserving ordinary keys/search/path policy and value types.
-    Compose nested JSON before UTF-8 encoding; full recorder/Bash redaction stays separate."""
-    return _redact_native_auth_value(value, presentation=True)
-
-
-# Match headers case-insensitively at line start or embedded in output.
-# Exclude word interiors and quoted keys; consume one token plus an optional
-# auth scheme without crossing a line. The trailing boundary excludes prose
-# such as "The authorization: feature is enabled now". Run before flat rules
-# so shaped credentials are consumed whole without double marking.
-_AUTHORIZATION_HEADER_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_\"'])(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|Cookie|Set-Cookie):"
-    r"[^\S\n\r]*(?:(Basic|Bearer|Token)[^\S\n\r]+)?([^\s,;\"']+)"
-    r"(?=[^\S\n\r]*[,}\]\r\n]|$)",
-    re.IGNORECASE,
-)
-
-
-# JSON, Python-repr, YAML and assignment pairs accept quoted keys and values,
-# escaped quotes, auth-scheme pairs, or bare tokens. Bare values exclude comma,
-# colon and equals separators so replacement preserves surrounding structure.
-# Skip opening braces to reach nested keys; handle blocks in the later block
-# pass. Sensitive values preserve complete redaction markers after matching.
-_BARE_STRUCTURED_VALUE = (
-    # A statement/query delimiter followed by another assignment ends this
-    # value. Leave the next key in the scan for its own policy; other delimiter
-    # tails stay inside the sensitive token without backtracking.
-    rf"(?:(?i:{_COMPLETE_REDACTION_MARKER.pattern})|"
-    r"[^;&\s\"'\[\]{}():,=]|[;&]++(?![^\S\n\r]*[A-Za-z_][A-Za-z0-9_.\-]*[^\S\n\r]*[:=]))++"
-)
-_STRUCTURED_KEY_VALUE_PATTERN = re.compile(
-    r"(['\"]?)([A-Za-z_][A-Za-z0-9_.\-]*)\1([^\S\n\r]*[:=][^\S\n\r]*)"
-    r"(?:\"((?:\\.|[^\"\\])*)(?:\"|\\?$)|'((?:\\.|[^'\\])*)(?:'|\\?$)"
-    r"|(Basic|Bearer|Token)[^\S\n\r]+([^\s,;\"']+)"
-    r"|(" + _BARE_STRUCTURED_VALUE + r"))"
-)
-
-
-def _redact_sensitive_text(value: str) -> str:
-    """Preserve complete markers and remove every other part of a sensitive value."""
-    markers = list(_COMPLETE_REDACTION_MARKER.finditer(value))
-    if not markers:
-        return _REDACTED_CREDENTIAL
-    if not _COMPLETE_REDACTION_MARKER.sub('', value).strip():
-        return value
-    return ' '.join(marker.group(0) for marker in markers)
-
-
-def _redact_structured_key_value(match: re.Match[str], text: str) -> str:
-    """Replace a sensitive pair’s value while preserving its key and quote wrapper.
-
-    Bare colon values require a structural boundary; bare assignments always redact.
-    Empty values and existing redaction markers remain unchanged."""
-    key = match.group(2)
-    if not _is_sensitive_key(key):
-        return match.group(0)
-    wrapped_key = f"{match.group(1)}{key}{match.group(1)}"
-    sep = match.group(3)
-    if match.group(6) is not None:
-        # Bearer|Basic|Token <opaque>: keep the scheme, replace the token.
-        token = match.group(7)
-        if token is None or token == "":
-            return match.group(0)
-        safe = _redact_sensitive_text(token)
-        if safe == token:
-            return match.group(0)
-        return f"{wrapped_key}{sep}{match.group(6)} {safe}"
-    value = match.group(4) or match.group(5) or match.group(8)
-    if value is None or value == "":
-        return match.group(0)
-    if match.group(8) is not None:
-        if not _bare_value_redactable(sep, text, match.end()):
-            return match.group(0)
-        # Flat credential rules leave statement delimiters outside the secret.
-        # Preserve only complete marker values followed by those delimiters;
-        # an opaque semicolon tail must remain subject to the existing masking.
-        marker_value = value.rstrip(';')
-        if marker_value != value and marker_value and _redact_sensitive_text(marker_value) == marker_value:
-            return match.group(0)
-    safe = _redact_sensitive_text(value)
-    if safe == value:
-        return match.group(0)
-    if match.group(8) is not None and _COMPLETE_REDACTION_MARKER.search(value):
-        # A marked bare value stays bare after residual removal. Adding quotes
-        # here would let the next flat ENV pass remove them again.
-        return f"{wrapped_key}{sep}{safe}"
-    quote = '"' if (match.group(4) is not None or match.group(8) is not None) else "'"
-    return f"{wrapped_key}{sep}{quote}{safe}{quote}"
-
-
-def _bare_value_redactable(sep: str, text: str, end: int) -> bool:
-    """Redact bare assignments; colon text needs a boundary or next sensitive pair.
-
-    This preserves prose such as "the token: is now available"."""
-    if "=" in sep:
-        return True
-    if not text[end:] or re.match(r"[^\S\n\r]*[,}\]\r\n]", text[end:]) is not None:
-        return True
-    # A later explicit sensitive pair establishes a statement boundary; an
-    # arbitrary prose clause after a delimiter does not make colon text a secret.
-    next_pair = re.match(
-        r"[^\S\n\r]*[;&]+[^\S\n\r]*(['\"]?)([A-Za-z_][A-Za-z0-9_.\-]*)\1[^\S\n\r]*[:=]",
-        text[end:],
-    )
-    return next_pair is not None and _is_sensitive_key(next_pair.group(2))
-
-
-def _redact_structured_key_values(text: str) -> str:
-    """Redact sensitive free-text pairs, then consume multiline/structured blocks.
-
-    Empty values and existing markers are skipped. Any failure returns a fixed
-    redaction-failed marker, never the original text."""
-    try:
-        return _redact_structured_blocks(_redact_structured_pairs(text))
-    except Exception:  # noqa: BLE001 - fail closed at every host boundary
-        return "[REDACTION_FAILED]"
-
-
-#: Maximal key run before a separator, matching [A-Za-z0-9_.\-].
-_STRUCTURED_KEY_CHARS = frozenset(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
-)
-
-
-#: Valid key starts exclude digits: 1apiKey starts at "a".
-_STRUCTURED_KEY_START_CHARS = frozenset(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_"
-)
-
-
-#: Key-quote wrapper characters (``['\"]?``).
-_QUOTE_CHARS = frozenset("'\"")
-
-
-def _match_start_before_separator(text: str, sep: int) -> int:
-    """Find one leftmost key start by walking backward from the separator.
-
-    Quoted keys anchor at their opening quote. For unquoted runs, skip leading
-    characters that cannot start a key (e.g. digits in 123secret). Anchoring once
-    per separator avoids quadratic retries across long key-shaped runs."""
-    i = sep
-    while i and text[i - 1].isspace() and text[i - 1] not in "\n\r":
-        i -= 1
-    if i and text[i - 1] in _QUOTE_CHARS:
-        quote = text[i - 1]
-        j = i - 1
-        while j and text[j - 1] in _STRUCTURED_KEY_CHARS:
-            j -= 1
-        if j and text[j - 1] == quote:
-            return j - 1
-        # Impossible quote pairing: the char before the key run becomes a
-        # boundary and the unquoted form starts at the run's first key char.
-        return j
-    run_end = i
-    while i and text[i - 1] in _STRUCTURED_KEY_CHARS:
-        i -= 1
-    while i < run_end and text[i] not in _STRUCTURED_KEY_START_CHARS:
-        i += 1
-    return i
-
-
-# One search avoids rescanning the remaining text for an absent delimiter.
-_STRUCTURED_SEPARATOR_PATTERN = re.compile(r"[:=]")
-
-
-def _value_start(match: re.Match[str]) -> int:
-    """Resume at a non-sensitive pair’s value, preserving the key/separator prefix.
-
-    For quoted values, resume at the opening quote. This permits nested sensitive
-    pairs and quoted-key reanchoring without rescanning a long value per character."""
-    for group in (4, 5, 7, 8):
-        index = match.start(group)
-        if index >= 0:
-            return index - 1 if group in (4, 5) else index
-    return match.end()
-
-
-def _strict_suffix_is_sensitive(text: str, s2: int, key_end: int) -> bool:
-    """Test a strict suffix of a nonsensitive key in O(max sensitive-member length).
-
-    A sensitive normalized suffix or later segment would already make the whole
-    key sensitive. Only exact-match and first-segment rules remain. Inspect a
-    bounded prefix using the same camelCase/separator normalization, keeping the
-    scan linear across a long key’s candidates."""
-    norm: list[str] = []
-    first_seg: str | None = None
-    pending_sep = False
-    i = s2
-    while i < key_end:
-        c = text[i]
-        if "A" <= c <= "Z" or c in _LOWER_OR_DIGIT_CHARS:
-            # A camelCase boundary or a collapsed non-alphanumeric run closes
-            # the current segment. The leading separator is stripped by the
-            # normalization's edge rule (never emitted); the first separator
-            # to survive records the FIRST segment, on which the segment rule
-            # can fire. Later separators only shape the whole-suffix string.
-            camel_boundary = (
-                "A" <= c <= "Z"
-                and i > s2
-                and text[i - 1] in _LOWER_OR_DIGIT_CHARS
-            )
-            if camel_boundary or pending_sep:
-                if norm and first_seg is None:
-                    first_seg = "".join(norm)
-                    if first_seg in _SENSITIVE_KEY_SUFFIXES:
-                        return True
-                if norm:
-                    norm.append("_")
-                pending_sep = False
-            norm.append(c.lower() if "A" <= c <= "Z" else c)
-            if len(norm) > _MAX_SENSITIVE_KEY_LEN:
-                # The whole normalized suffix is now longer than every member,
-                # so the exact-match rule is dead; the first segment was
-                # either never closed (it is at least this long) or already
-                # checked above.
-                return False
-        else:
-            # A run of non-alphanumeric key chars (``_``, ``.``, ``-``)
-            # collapses to a single ``_`` separator — emitted as pending so a
-            # trailing run is dropped like the normalization's edge strip.
-            pending_sep = True
-        i += 1
-    return "".join(norm) in _SENSITIVE_KEY_SUFFIXES
-
-
-def _sensitive_suffix_matches(
-    text: str,
-    match: re.Match[str],
-    pattern: re.Pattern[str],
-) -> Iterator[re.Match[str]]:
-    """Yield sensitive suffixes of a nonsensitive anchored key, leftmost first.
-
-    Examples include defauthorization and fooapi_key. Test each candidate in
-    bounded time and rematch only sensitive candidates, preserving linear scanning."""
-    s2 = match.start(2) + 1
-    key_end = match.end(2)
-    while s2 < key_end:
-        if text[s2] in _STRUCTURED_KEY_START_CHARS:
-            if _strict_suffix_is_sensitive(text, s2, key_end):
-                m2 = pattern.match(text, s2)
-                if m2 is not None:
-                    yield m2
-            if text[s2] not in _LOWER_OR_DIGIT_CHARS and not (
-                "A" <= text[s2] <= "Z"
-            ):
-                # Separator-run candidate: every position inside one
-                # contiguous run of non-alphanumeric key chars normalizes to
-                # the SAME suffix (leading separators collapse and the edge is
-                # stripped), so the run needs at most one evaluation — jump
-                # over the rest instead of walking it per position, which
-                # re-enabled the O(n^2) hang on separator-heavy key runs
-                # (issue #1236).
-                while s2 + 1 < key_end and not (
-                    "A" <= text[s2 + 1] <= "Z"
-                    or text[s2 + 1] in _LOWER_OR_DIGIT_CHARS
-                ):
-                    s2 += 1
-        s2 += 1
-
-
-def _redact_structured_pairs(text: str) -> str:
-    """Redact line-scoped pairs and resume inside each nonsensitive value.
-
-    This catches nested pairs such as "config: token=opaque", which re.sub would
-    skip. Separator anchoring avoids per-character retries on long keys or values."""
-    out: list[str] = []
-    pos = 0
-    while True:
-        separator = _STRUCTURED_SEPARATOR_PATTERN.search(text, pos)
-        if separator is None:
-            break
-        sep = separator.start()
-        start = _match_start_before_separator(text, sep)
-        # Anchors behind the emission frontier cannot start a new match.
-        match = _STRUCTURED_KEY_VALUE_PATTERN.match(text, start) if start >= pos else None
-        if match is None:
-            # Skip rejected anchors or failed pairs and re-anchor after this separator.
-            out.append(text[pos : sep + 1])
-            pos = sep + 1
-            continue
-        if not _is_sensitive_key(match.group(2)):
-            # Preserve the old engine's leftmost sensitive suffix at this
-            # separator. Without one, resume inside the nonsensitive value.
-            suffix = next(
-                _sensitive_suffix_matches(text, match, _STRUCTURED_KEY_VALUE_PATTERN),
-                None,
-            )
-            if suffix is None:
-                value_start = _value_start(match)
-                out.append(text[pos:value_start])
-                pos = value_start
-                continue
-            match = suffix
-        out.append(text[pos : match.start()])
-        out.append(_redact_structured_key_value(match, text))
-        pos = match.end()
-    out.append(text[pos:])
-    return "".join(out)
-
-
-_BLOCK_VALUE_PATTERN = re.compile(
-    r"(['\"]?)([A-Za-z_][A-Za-z0-9_.\-]*)\1([^\S\n\r]*[:=][^\S\n\r]*)"
-    r"(?=(?!(?i:" + _COMPLETE_REDACTION_MARKER.pattern + r"))[\[{]|\n)"
-)
-
-
-def _redact_structured_blocks(text: str) -> str:
-    """Replace sensitive YAML/JSON blocks wholesale with a quoted credential marker.
-
-    The separator-anchored scan resumes after nonsensitive or empty matches because
-    the block value follows them. Exceptions fail closed."""
-    try:
-        out: list[str] = []
-        pos = 0
-        while True:
-            separator = _STRUCTURED_SEPARATOR_PATTERN.search(text, pos)
-            if separator is None:
-                break
-            sep = separator.start()
-            start = _match_start_before_separator(text, sep)
-            # An anchor behind the frontier cannot start a new block match.
-            match = _BLOCK_VALUE_PATTERN.match(text, start) if start >= pos else None
-            if match is None:
-                out.append(text[pos : sep + 1])
-                pos = sep + 1
-                continue
-            # Empty block candidates consume no value; keep trying suffixes.
-            candidates = ((match,) if _is_sensitive_key(match.group(2)) else
-                          _sensitive_suffix_matches(text, match, _BLOCK_VALUE_PATTERN))
-            for candidate in candidates:
-                block_end = _block_value_end(text, candidate.end())
-                if block_end == candidate.end():
-                    continue
-                out.append(text[pos : candidate.start()])
-                quote = candidate.group(1) or ""
-                out.append(f'{quote}{candidate.group(2)}{quote}{candidate.group(3)}"{_REDACTED_CREDENTIAL}"')
-                pos = block_end
-                break
-            else:
-                # No value is consumed; keep the key/separator and re-anchor.
-                out.append(text[pos : match.end()])
-                pos = match.end()
-        out.append(text[pos:])
-        return "".join(out)
-    except Exception:  # noqa: BLE001 - fail closed at every host boundary
-        return "[REDACTION_FAILED]"
-
-
-def _block_value_end(text: str, start: int) -> int:
-    """Find the matching quote-aware brace/bracket close, or text end if unbalanced.
-
-    YAML blocks consume following indented lines until the key’s indentation;
-    return start unchanged when no line is indented."""
-    if start >= len(text):
-        return start
-    if text[start] in "[{":
-        opener = text[start]
-        closer = "}" if opener == "{" else "]"
-        depth = 0
-        quote: str | None = None
-        i = start
-        while i < len(text):
-            ch = text[i]
-            if quote is not None:
-                if ch == "\\":
-                    i += 2
-                    continue
-                if ch == quote:
-                    quote = None
-            elif ch in "\"'":
-                quote = ch
-            elif ch == opener:
-                depth += 1
-            elif ch == closer:
-                depth -= 1
-                if depth == 0:
-                    return i + 1
-            i += 1
-        return len(text)
-    # text[start] is the newline ending the key's line.
-    prev = start
-    i = start
-    while i <= len(text):
-        line_end = text.find("\n", i)
-        if line_end == -1:
-            line_end = len(text)
-        line = text[i:line_end]
-        if line and not line[0].isspace():
-            break
-        prev = line_end
-        i = line_end + 1
-    return prev
-
-
-def _redact_header_value(match: re.Match[str]) -> str:
-    """Preserve the header, scheme and complete markers; remove credential content."""
-    token = match.group(3)
-    end = match.end(3)
-    if match.string[end:end + 1] == ']':
-        # The structural ']' lookahead can backtrack into a complete marker.
-        # Preserve that safe token only at its real boundary, never when an
-        # opaque residual follows the marker outside this regex match.
-        completed = token + ']'
-        tail = match.string[end + 1:end + 2]
-        if (not tail or re.match(r"[\s,;\"']", tail)) and _redact_sensitive_text(completed) == completed:
-            return match.group(0)
-    safe = _redact_sensitive_text(token)
-    if safe == token:
-        return match.group(0)
-    name = match.group(1)
-    if match.group(2) is not None:
-        return f"{name}: {match.group(2)} {safe}"
-    return f"{name}: {safe}"
-
-
-def _redact_json_container(value: Any) -> Any:
-    """Sanitize decoded leaves so an unfinished secret cannot consume JSON wrappers."""
-    if isinstance(value, dict):
-        result = {}
-        occupied = set(value)
-        next_suffix: dict[str, int] = {}
-        for key, item in value.items():
-            # Keys are text too. Avoid JSON decoding here: a JSON-looking key
-            # remains a label, and ordinary formatting must remain unchanged.
-            sensitive_key = _is_sensitive_key(key) or _is_native_credential_field(key, value)
-            safe_key = _redact_unstructured_text(key)
-            if safe_key != key:
-                if not sensitive_key and _is_sensitive_key(safe_key):
-                    # Sanitation can expose a compound-key suffix or insert a
-                    # marker containing sensitive words. A nonsensitive host
-                    # label keeps the original public-value classification.
-                    safe_key = "[REDACTED_LABEL]"
-                base = safe_key
-                suffix = next_suffix.get(base, 2)
-                while safe_key in occupied:
-                    safe_key = f"{base} ({suffix})"
-                    suffix += 1
-                next_suffix[base] = suffix
-                occupied.add(safe_key)
-            if sensitive_key:
-                result[safe_key] = (item if item == '' else
-                    _redact_sensitive_text(item) if isinstance(item, str) else _REDACTED_CREDENTIAL)
-            else:
-                result[safe_key] = _redact_json_container(item)
-        return result
-    if isinstance(value, list):
-        return [_redact_json_container(item) for item in value]
-    if isinstance(value, str):
-        return _redact_structured_text(value)
-    return value
-
-
-@dataclass
-class _CredentialTextObject:
-    start: int
-    end: int
-    replacement: str | None = None
-    kinds: set[str] = field(default_factory=set)
-    unsafe_fields: set[str] = field(default_factory=set)
-    pending_key: str | None = None
-    pending_end: int = 0
-
-
-def _quoted_credential_token(token: str) -> str | None:
-    """Decode a complete quoted token; incomplete tokens establish no type tag."""
-    if token.startswith("'"):
-        if len(token) < 2 or not token.endswith("'"):
-            return None
-        token = '"' + token[1:-1].replace("\\'", "'").replace('"', '\\"') + '"'
-    try:
-        value = json.loads(token)
-    except ValueError:
-        return None
-    return value if isinstance(value, str) else None
-
-
-def _credential_string_prefix(token: str) -> tuple[str, int] | None:
-    """Inspect a bounded incomplete escape tail without inventing a discriminator."""
-    for removed in range(min(6, len(token) - 1) + 1):
-        prefix = token[:len(token) - removed] if removed else token
-        decoded = _quoted_credential_token(prefix + token[0])
-        if decoded is not None:
-            return decoded, removed
-    return None
-
-
-_CREDENTIAL_TOKEN = re.compile(r'''[{}\[\]]|"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|'(?:\\[\s\S]|[^'\\])*(?:'|\\?$)''')
-
-
-def _redact_native_credential_objects(
-    text: str, *, discarded_tail: bool = False, defer_keys: bool = False,
-) -> str:
-    """Redact tagged auth within complete or interrupted object/string scopes."""
-    stack: list[_CredentialTextObject | None] = []
-    objects: list[_CredentialTextObject] = []
-    offset = 0
-    while token := _CREDENTIAL_TOKEN.search(text, offset):
-        start, end = token.span()
-        spelling = token.group()
-        character = spelling[0]
-        offset = end
-        if character in '{[':
-            if stack and stack[-1] is not None:
-                stack[-1].pending_key = None
-            scope = _CredentialTextObject(start, len(text)) if character == '{' else None
-            stack.append(scope)
-            if scope is not None:
-                objects.append(scope)
-            continue
-        if character in '}]':
-            if stack and ((stack[-1] is None) == (character == ']')):
-                scope = stack.pop()
-                if scope is not None:
-                    scope.end = end
-            continue
-        previous = start - 1
-        while previous >= 0 and text[previous].isspace():
-            previous -= 1
-        if character == "'" and start > 0 and (text[start - 1].isalnum() or text[start - 1] == '_'):
-            offset = start + 1
-            continue
-        decoded = _quoted_credential_token(spelling)
-        recovered = _credential_string_prefix(spelling) if decoded is None else None
-        content = decoded if decoded is not None else recovered[0] if recovered is not None else None
-        incomplete_tail = bool(recovered and recovered[1]) or (discarded_tail and decoded is None and end == len(text))
-        scope = stack[-1] if stack else None
-        member_key = scope is not None and previous >= 0 and text[previous] in '{,'
-        replaced_string = False
-        if content is not None and '{' in content and not (defer_keys and member_key):
-            safe = _redact_native_credential_objects(content, discarded_tail=incomplete_tail, defer_keys=defer_keys)
-            if safe != content:
-                objects.append(_CredentialTextObject(start, end, replacement=json.dumps(safe, ensure_ascii=False)))
-                replaced_string = True
-        encoded_object = character == '"' and spelling[1:].lstrip().startswith(('{', '['))
-        if not ((stack and previous >= 0 and text[previous] in '{[,:') or encoded_object
-                or (character == '"' and previous < 0)):
-            if not replaced_string:
-                offset = start + 1
-            continue
-        if (not stack and end < len(text) and text[end:].strip()
-                and (not encoded_object or (isinstance(decoded, str) and decoded.strip() in ('{', '[')))):
-            if not replaced_string:
-                offset = start + 1
-            continue
-        if scope is None:
-            continue
-        if scope.pending_key is not None and text[scope.pending_end:start].strip() == ':':
-            if scope.pending_key == 'type' and isinstance(decoded, str) and decoded in _NATIVE_CREDENTIAL_FIELDS:
-                scope.kinds.add(decoded)
-            elif scope.pending_key in ('key', 'access', 'refresh'):
-                value = content if content is not None else spelling[1:]
-                if incomplete_tail or (value.strip() and _redact_sensitive_text(value) != value):
-                    scope.unsafe_fields.add(scope.pending_key)
-            scope.pending_key = None
-        else:
-            scope.pending_key = decoded if member_key else None
-            scope.pending_end = end
-    out: list[str] = []
-    cutoff = 0
-    for scope in objects:
-        if scope.start < cutoff:
-            continue
-        replacement = scope.replacement
-        if replacement is None:
-            unsafe = scope.unsafe_fields & {field for kind in scope.kinds for field in _NATIVE_CREDENTIAL_FIELDS[kind]}
-            if not unsafe:
-                continue
-            try:
-                container = json.loads(text[scope.start:scope.end])
-                kind = container.get('type') if isinstance(container, dict) else None
-                fields = _NATIVE_CREDENTIAL_FIELDS.get(kind, ()) if isinstance(kind, str) else ()
-                sanitized = (_redact_json_container(container) if defer_keys else _redact_native_auth_value(container))
-                replacement = json.dumps(sanitized if unsafe.issubset(fields) else _REDACTED_CREDENTIAL,
-                                         ensure_ascii=False, allow_nan=False)
-            except (ValueError, TypeError, RecursionError):
-                replacement = json.dumps(_REDACTED_CREDENTIAL)
-        out.extend((text[cutoff:scope.start], replacement))
-        cutoff = scope.end
-    return ''.join([*out, text[cutoff:]])
-
-def _redact_unstructured_text(s: str) -> str:
-    """Apply the shared text policy without normalizing JSON-looking host labels."""
-    try:
-        s = _redact_native_credential_objects(s)
-        s = _AUTHORIZATION_HEADER_PATTERN.sub(_redact_header_value, s)
-        return _redact_structured_key_values(redact_text(s))
-    except Exception:  # noqa: BLE001 - a host label must never fail open
-        return "[REDACTION_FAILED]"
-
-
-def _redact_structured_text(s: str) -> str:
-    """Apply auth-header/scheme rules, flat patterns, then structured-pair/block rules.
-
-    Earlier markers are preserved, preventing partial or double redaction. Any
-    stage failure replaces the whole field; raw text never passes through."""
-    try:
-        s = _redact_native_credential_objects(s, defer_keys=True)
-        # JSON envelopes require leaf redaction: a fail-closed unmatched PEM or
-        # quoted credential tail must not consume the enclosing quote/braces.
-        if s.lstrip().startswith(('{', '[', '"')):
-            try:
-                container = json.loads(s)
-            except (ValueError, TypeError):
-                container = None
-            if isinstance(container, (dict, list, str)):
-                return json.dumps(_redact_json_container(container), ensure_ascii=False, allow_nan=False)
-        return _redact_unstructured_text(s)
-    except Exception:  # noqa: BLE001 - fail closed at every host boundary
-        return "[REDACTION_FAILED]"
-
-
-def redact_structured_text(s: str) -> str:
-    """Redact text; compose decoded JSON leaves before escaping lone surrogates for valid UTF-8."""
-    return _redact_structured_text(s).encode('utf-8', errors='backslashreplace').decode('utf-8')
+def contains_blocking_secret(serialized_json: str) -> bool:
+    """Refuse egress of value-shaped credentials in the serialized text or any decoded string."""
+    json.loads(serialized_json)
+    texts = [serialized_json, *(json.loads(token) for token in _JSON_STRING.findall(serialized_json))]
+    return any(_is_blocking(rule, match) for text in texts for rule in _BLOCKING_RULES for match in rule.finditer(text))

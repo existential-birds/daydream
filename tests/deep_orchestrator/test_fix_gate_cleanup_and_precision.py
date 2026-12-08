@@ -23,7 +23,7 @@ def test_closed_stdin_resolves_a_gate_prompt_to_its_safe_default(monkeypatch: py
 
     from rich.console import Console
 
-    from daydream.ui.messages import _read_user_input
+    from daydream.run_context import resolve_run_context
 
     answers: list[Any] = [EOFError("simulated closed stdin"), "", "y"]
 
@@ -36,7 +36,9 @@ def test_closed_stdin_resolves_a_gate_prompt_to_its_safe_default(monkeypatch: py
     monkeypatch.setattr("builtins.input", scripted_input)
     output = StringIO()
     console = Console(file=output, width=200)
-    assert [_read_user_input(console, "Apply fixes?", "n") for _ in range(3)] == ["n", "n", "y"]
+    context = resolve_run_context()
+    choices = [context.choice("Apply fixes?", default="n", safe_default="n", console=console) for _ in range(3)]
+    assert choices == ["n", "n", "y"]
     assert "stdin closed (EOF)" in output.getvalue()
 
 

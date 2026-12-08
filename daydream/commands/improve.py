@@ -162,7 +162,7 @@ def _handle_list_reanchored_command(argv: list[str]) -> int:
     # a newline inside the path at the console width), so rows use soft_wrap.
     for entry in rows:
         console.print(
-            f"[neon.cyan]ℹ[/] [neon.fg]{entry.number:03d} "
+            f"[#8BE9FD]ℹ[/] [#F8F8F2]{entry.number:03d} "
             f"{escape(entry.title)} | {escape(entry.status)} | "
             f"{escape(entry.landing_path) if entry.landing_path else '(unavailable)'}[/]",
             soft_wrap=True,

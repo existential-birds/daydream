@@ -39,7 +39,6 @@ from daydream.reviews.rendering import (
 from daydream.run_config import RunConfig
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.runner import _write_findings_for_parsed
-from daydream.ui import NEON_THEME
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import git as _git
 from tests.harness.review_payload import payload_for
@@ -457,7 +456,7 @@ async def test_pinned_publication_revalidates_and_places_the_captured_comparison
             git_repo,
             issues,
             **_post_kwargs(post=True, captured_pr=pinned, snapshot_diff=snapshot, publication_dir=git_repo,
-                           console=Console(file=printed, theme=NEON_THEME, width=300, color_system=None)),
+                           console=Console(file=printed, width=300, color_system=None)),
         )
         assert lookups == []
         if movement:

@@ -206,7 +206,7 @@ class TraceSession:
     """One owned OTel provider; never installs globals or automatic instrumentors."""
 
     def __init__(self, config: ObservabilityConfig, *, cleanup_timeout_s: float = 10) -> None:
-        self.policy = PrivacyPolicy(config.capture_content)
+        self.policy = PrivacyPolicy(capture_content=config.capture_content)
         self.run_id = str(uuid.uuid4())
         self.root_scope: SpanScope | None = None
         self.cleanup_timeout_s = cleanup_timeout_s

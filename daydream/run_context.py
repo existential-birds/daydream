@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import TYPE_CHECKING
 
+from rich.text import Text
+
 if TYPE_CHECKING:
     from rich.console import Console
 
@@ -210,11 +212,19 @@ def resolve_gate(*, assume: str | None, interactive: bool, safe_default: bool) -
 
 
 def _prompt_user(console: Console | None, message: str, default: str) -> str:
-    """Call the sole raw prompt reader, resolving the shared console lazily."""
+    """Read stdin without policy lookup; use the default for empty input or EOF."""
     if console is None:
         from daydream.agent import console as agent_console
 
         console = agent_console
-    from daydream.ui.messages import _read_user_input
-
-    return _read_user_input(console, message, default)
+    prompt = Text(f"▶ {message}", style="cyan")
+    if default:
+        prompt.append(f" [{default}]", style="dim")
+    prompt.append(": ", style="cyan")
+    console.print(prompt, end="")
+    try:
+        user_input = input()
+    except EOFError:
+        console.print(Text(f"[prompt] stdin closed (EOF) — using default: {default!r}", style="yellow"))
+        return default
+    return user_input or default

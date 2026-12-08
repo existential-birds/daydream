@@ -41,7 +41,7 @@ from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, St
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.supervision import RuleBasedToolSupervisor
 from daydream.trajectory import DaydreamPhase, RunWriteSnapshot
-from daydream.ui.agent_stream import AgentDisplay
+from daydream.ui.stream import AgentDisplay
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_cli_process import FakeCliScript, install_fake_cli_process
 from tests.harness.fake_clock import ControlledCancelScopes, FakeClock, patch_retry_sleep

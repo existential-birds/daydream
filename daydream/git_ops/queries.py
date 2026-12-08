@@ -428,7 +428,7 @@ def diff_worktree_against(repo: Path, ref: str, paths: list[str], *, strict: boo
     """
     if not paths:
         return ""
-    args = ["diff", ref, "--", *(_literal_pathspec(path) for path in paths)]
+    args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", ref, "--", *map(_literal_pathspec, paths)]
     proc = process._run_git(
         repo, args, capture_bytes=True, timeout=30, retries=0,
         error_context=f"git diff {ref} -- {paths} failed in {repo}",

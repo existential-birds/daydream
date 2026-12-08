@@ -96,8 +96,6 @@ from daydream.run_config import (
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_gate, resolve_run_context
 from daydream.trajectory import DaydreamRunFlow
 from daydream.ui import (
-    NEON_THEME,
-    phase_subtitle,
     print_dim,
     print_error,
     print_info,
@@ -397,7 +395,7 @@ async def _run_with_context(
     github_execution: github_app.GitHubExecutionInput | None = None,
 ) -> int:
     """Execute with the runner's immutable policy bound before any output."""
-    print_phase_hero(console, "DAYDREAM", phase_subtitle("DAYDREAM"))
+    print_phase_hero(console, "DAYDREAM", "the mind wanders, the code improves")
 
 
     # Build the per-run registry (builtins + optional daydream_ext) and set it
@@ -609,7 +607,7 @@ async def _run_workspace(
                     successful = primary is None and result == 0 and finalization_error is None
                     # Durable stderr lines survive pipes/noninteractive runs and keep
                     # presentation separate from the already frozen trajectory.
-                    progress_console = Console(stderr=True, theme=NEON_THEME)
+                    progress_console = Console(stderr=True)
                     started = time.monotonic()
                     print_info(progress_console, "Finalization started.")
                     def progress(stage: str) -> None:

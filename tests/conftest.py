@@ -63,7 +63,7 @@ os.fsync = _fsync_without_durability
 def pytest_sessionstart(session: pytest.Session) -> Iterator[None]:
     """Drop package attributes naming submodules that coverage imported and then unloaded.
 
-    A dotted ``--cov`` source (``daydream.ui.summary``) makes coverage import its parent
+    A dotted ``--cov`` source (``daydream.ui.console``) makes coverage import its parent
     package and then remove it from ``sys.modules``. In an xdist worker coverage starts
     here, after this conftest imported ``daydream``, so ``daydream.ui`` survives as a
     stale attribute: ``from daydream import ui`` would bind it while ``patch()`` targets

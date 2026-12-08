@@ -13,7 +13,6 @@ from daydream.trajectory import (
     DaydreamPhase,
     dispatch_scope,
     read_document_view,
-    redactor as redactor_mod,
     run_document_path,
     siblings_directory,
 )
@@ -21,6 +20,10 @@ from tests.harness.dataset import run_record
 from tests.harness.trajectory import make_recorder, observe_text_and_result
 from tools.harbor_export.atif import TrajectoryValidator
 from tools.harbor_export.harbor import AtifExportError, main
+
+
+def _fail_text_policy(_text: str, _literals: object = ()) -> str:
+    raise RuntimeError("boom")
 
 
 async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
@@ -43,11 +46,7 @@ async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
                                                     cost_usd=None, message_id="m", model_name="model-a"))
                     observe_text_and_result(invocation, "child review OPENAI_API_KEY=sk-harbor-step-secret")
                     with monkeypatch.context() as patcher:
-                        patcher.setattr(
-                            redactor_mod,
-                            "redact_structured_text",
-                            lambda _v: (_ for _ in ()).throw(RuntimeError("boom")),
-                        )
+                        patcher.setattr("daydream.redaction._redact_plain", _fail_text_policy)
                         observe_text_and_result(invocation, "failed step sk-harbor-fail-secret")
                 async with child.fork("nested"):
                     pass  # A fork that records no step keeps no document.

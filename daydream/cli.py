@@ -16,7 +16,7 @@ from daydream.phases import UnconfinedFindingError
 from daydream.run_context import active_backends
 from daydream.runner import run
 from daydream.trajectory import flush_active_signal_recorders
-from daydream.ui import ShutdownPanel, get_shutdown_panel, print_error, set_shutdown_panel
+from daydream.ui import print_error, print_warning
 
 
 def _command_handlers() -> dict[str, Callable[[list[str]], int]]:
@@ -69,7 +69,7 @@ def _signal_handler(signum: int, _frame: object) -> None:
     # (e.g. uv forwarding SIGINT after a process-group interrupt, or a repeated
     # Ctrl-C) would abort asyncio.Runner.close() before the root task finishes,
     # leaving AnyIO's non-daemon worker threads stuck in threading._shutdown() and
-    # orphaning the active ShutdownPanel. Only disarm signals owned by this handler
+    # interrupting shutdown output. Only disarm signals owned by this handler
     # so direct unit-test calls leave the caller's dispositions intact.
     for sig in _SHUTDOWN_SIGNALS:
         if signal.getsignal(sig) is _signal_handler:
@@ -81,12 +81,9 @@ def _signal_handler(signum: int, _frame: object) -> None:
     # isolates ordinary write failures per recorder and never awaits.
     flush_active_signal_recorders()
 
-    panel = ShutdownPanel(console)
-    set_shutdown_panel(panel)
-    panel.start(f"Received {signal_name}, shutting down")
-
+    print_warning(console, f"Received {signal_name}, shutting down")
     if active_backends():
-        panel.add_step("Terminating running agent(s)...")
+        print_warning(console, "Terminating running agent(s)...")
 
     raise KeyboardInterrupt
 
@@ -110,14 +107,10 @@ def _shutdown_and_exit(
     *,
     verbose_diagnostic: str | None = None,
 ) -> None:
-    """Finish/clear the shutdown panel, render the error, and exit 1.
+    """Render the error and exit 1.
 
     Generic fatal errors may add verbose stderr diagnostics after the panel.
     """
-    panel = get_shutdown_panel()
-    if panel is not None:
-        panel.finish()
-        set_shutdown_panel(None)
     console.print()
     print_error(console, title, message)
     if verbose_diagnostic is not None:
@@ -185,12 +178,6 @@ def main(argv: list[str] | None = None) -> None:
                 raise
             sys.exit(exit_code)
         except KeyboardInterrupt:
-            panel = get_shutdown_panel()
-            if panel is not None:
-                panel.complete_last_step()
-                panel.add_step("Aborted by user", status="completed")
-                panel.finish()
-                set_shutdown_panel(None)
             sys.exit(130)
         except git_ops.WrongBranchError as exc:
             # ``runner.run`` re-raises so cli.main owns the user-facing rendering for

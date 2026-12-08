@@ -12,7 +12,6 @@ from daydream.config_file import load_file_config
 from daydream.observability.config import ObservabilityConfig, ObservabilityError, resolve_observability_config
 from daydream.run_config import RunConfig
 from daydream.trajectory import RUN_DOCUMENT_NAME, RUNS_DIRNAME
-from daydream.ui import NEON_THEME
 
 
 def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = True) -> None:
@@ -155,7 +154,7 @@ def _print_namespace_help(usage: str, *, error: bool = False) -> None:
     """Print usage to stderr for errors, otherwise stdout."""
 
 
-    Console(stderr=error, theme=NEON_THEME).print(usage)
+    Console(stderr=error).print(usage)
 
 
 def _dispatch_namespace(argv: list[str], subverbs: dict[str, Callable[[list[str]], int]], usage: str) -> int:

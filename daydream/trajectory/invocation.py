@@ -43,13 +43,12 @@ from daydream.backends.lifecycle import (
     current_backend_lifecycle,
 )
 from daydream.json_utils import canonical_json
-from daydream.redaction import redact_value as redact_value
+from daydream.redaction import redact, redact_value as redact_value
 from daydream.trajectory.billing import GENERIC_MODEL_LABELS, UsageLedger
 from daydream.trajectory.generation import _GenerationLedger
 from daydream.trajectory.redactor import (
     merge_step_redaction_extra,
     redact_request_context,
-    redact_result_content_tracked,
     redact_step,
 )
 from daydream.trajectory.types import DaydreamPhase as DaydreamPhase
@@ -457,13 +456,13 @@ class Invocation:
             host["open_dict"]["_observation_results"].append(result)
         else:
             index = host["closed_index"]
-            redacted_result, changed, failed = redact_result_content_tracked(result)
-            updated_step = _with_observation_result(self.steps[index], redacted_result)
-            if changed or failed:
+            redacted = redact(result)
+            updated_step = _with_observation_result(self.steps[index], redacted.value)
+            if redacted.changed:
                 updated_step = {
                     **updated_step,
                     "extra": merge_step_redaction_extra(
-                        updated_step.get("extra"), surfaces={"observation"}, failed=failed
+                        updated_step.get("extra"), surfaces={"observation"}, failed=redacted.failed
                     ),
                 }
             self.steps[index] = updated_step

@@ -546,7 +546,7 @@ async def phase_test_and_heal(
         return TestAndHealResult(
             False, 0, False, False, (evidence,), diagnostic=readiness.diagnostic,
         )
-    ui.print_phase_hero(agent.console, "AWAKEN", ui.phase_subtitle("AWAKEN"))
+    ui.print_phase_hero(agent.console, "AWAKEN", "testing the vision")
     # A repair turn is a fix turn, so it runs on the FIX-configured instance; the
     # repair record names whichever instance actually served it.
     repair_instance = repair_backend if repair_backend is not None else backend

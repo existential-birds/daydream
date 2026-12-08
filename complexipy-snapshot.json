@@ -273,7 +273,7 @@
     "functions": [
       {
         "name": "PiBackend::bind_review_context",
-        "complexity": 20
+        "complexity": 18
       },
       {
         "name": "PiBackend::_require_native_version",
@@ -323,7 +323,7 @@
     "functions": [
       {
         "name": "main",
-        "complexity": 24
+        "complexity": 22
       }
     ]
   },
@@ -1250,20 +1250,6 @@
     ]
   },
   {
-    "path": "daydream/observability/privacy.py",
-    "file_name": "privacy.py",
-    "functions": [
-      {
-        "name": "_install_diagnostic_boundary",
-        "complexity": 20
-      },
-      {
-        "name": "PrivacyPolicy::__init__",
-        "complexity": 44
-      }
-    ]
-  },
-  {
     "path": "daydream/observability/runtime.py",
     "file_name": "runtime.py",
     "functions": [
@@ -1456,60 +1442,12 @@
     ]
   },
   {
-    "path": "daydream/quote_scrub.py",
-    "file_name": "quote_scrub.py",
-    "functions": [
-      {
-        "name": "scrub_smart_quotes_changed_files",
-        "complexity": 22
-      }
-    ]
-  },
-  {
     "path": "daydream/reconcile.py",
     "file_name": "reconcile.py",
     "functions": [
       {
         "name": "fetch_prior_findings",
         "complexity": 37
-      }
-    ]
-  },
-  {
-    "path": "daydream/redaction.py",
-    "file_name": "redaction.py",
-    "functions": [
-      {
-        "name": "redact_value",
-        "complexity": 16
-      },
-      {
-        "name": "_redact_structured_blocks",
-        "complexity": 17
-      },
-      {
-        "name": "_sensitive_suffix_matches",
-        "complexity": 20
-      },
-      {
-        "name": "_redact_structured_key_value",
-        "complexity": 21
-      },
-      {
-        "name": "_block_value_end",
-        "complexity": 30
-      },
-      {
-        "name": "_strict_suffix_is_sensitive",
-        "complexity": 30
-      },
-      {
-        "name": "_redact_json_container",
-        "complexity": 32
-      },
-      {
-        "name": "_redact_native_credential_objects",
-        "complexity": 115
       }
     ]
   },
@@ -1938,24 +1876,6 @@
     ]
   },
   {
-    "path": "daydream/trajectory/redactor.py",
-    "file_name": "redactor.py",
-    "functions": [
-      {
-        "name": "_introduced_failed",
-        "complexity": 25
-      },
-      {
-        "name": "redact_request_context",
-        "complexity": 29
-      },
-      {
-        "name": "redact_step",
-        "complexity": 49
-      }
-    ]
-  },
-  {
     "path": "daydream/trajectory/scopes.py",
     "file_name": "scopes.py",
     "functions": [
@@ -1986,36 +1906,6 @@
       {
         "name": "is_terminal_line",
         "complexity": 25
-      }
-    ]
-  },
-  {
-    "path": "daydream/ui/console.py",
-    "file_name": "console.py",
-    "functions": [
-      {
-        "name": "print_phase_hero",
-        "complexity": 17
-      }
-    ]
-  },
-  {
-    "path": "daydream/ui/panels.py",
-    "file_name": "panels.py",
-    "functions": [
-      {
-        "name": "LiveToolPanel::_render_panel",
-        "complexity": 18
-      }
-    ]
-  },
-  {
-    "path": "daydream/ui/tools.py",
-    "file_name": "tools.py",
-    "functions": [
-      {
-        "name": "_build_tool_header",
-        "complexity": 83
       }
     ]
   },
