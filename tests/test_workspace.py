@@ -36,9 +36,8 @@ async def test_worktree_base_prefers_the_open_pr_base_and_warns_on_the_checked_o
 ) -> None:
     repo = repo_with_origin
     git(repo, "branch", "develop")
-    git(repo, "push", "origin", "develop")
     git(repo, "checkout", "-b", "feature")
-    git(repo, "push", "-u", "origin", "feature")
+    git(repo, "push", "-u", "origin", "feature", "develop")
     warnings: list[str] = []
     monkeypatch.setattr("daydream.workspace.print_warning", lambda _console, message: warnings.append(message))
     monkeypatch.setattr(GitRepo, "upstream_ahead_count", lambda _self, branch: 2 if branch == "feature" else 0)
@@ -49,7 +48,6 @@ async def test_worktree_base_prefers_the_open_pr_base_and_warns_on_the_checked_o
             assert work.repo != repo
             assert work.head_sha == git(repo, "rev-parse", "origin/feature")
             return work.base_branch
-
     fake_gh.set_response("GET", "repos/acme/widgets/pulls", {"__error__": "HTTP 401: Bad credentials"})
     assert await base("acme/widgets") == "main"
     fake_gh.serve_pull("acme/widgets", 3, head=("feature", "0" * 40), base=("develop", "0" * 40))
@@ -59,6 +57,11 @@ async def test_worktree_base_prefers_the_open_pr_base_and_warns_on_the_checked_o
     assert len(fake_gh.records) == 2
     assert warnings == ["feature is checked out in cwd and is 2 commits behind origin/feature — "
                         "reviewing origin/feature."] * 3
+    for unknown, error in ((WorkspaceRequest(branch="nope", base="main"), "branch 'nope' not found"),
+                           (WorkspaceRequest(base="deadbeef"), "base ref 'deadbeef' not found")):
+        with pytest.raises(BranchNotFoundError, match=error):
+            async with open_workspace(repo, unknown, private_owner=owner):
+                pass
 
 
 async def test_unsafe_operational_storage_rejects_before_any_mutation(tmp_path: Path, repo_with_origin: Path) -> None:
@@ -86,25 +89,11 @@ async def test_unsafe_operational_storage_rejects_before_any_mutation(tmp_path: 
     assert git(repo, "worktree", "list", "--porcelain") == worktrees
 
 
-@pytest.mark.parametrize(("request_", "error"), [
-    (WorkspaceRequest(branch="nope-not-here", base="main"), "branch 'nope-not-here' not found"),
-    (WorkspaceRequest(base="deadbeef"), "base ref 'deadbeef' not found"),
-])
-async def test_unknown_branch_or_base_ref_raises_named_error(
-    repo_with_origin: Path, request_: WorkspaceRequest, error: str,
-) -> None:
-    with pytest.raises(BranchNotFoundError, match=error):
-        async with open_workspace(repo_with_origin, request_):
-            pass
-
-
 async def test_unborn_checkout_needs_opt_in_and_rejects_commit_anchored_options(tmp_path: Path) -> None:
     repo = tmp_path / "unborn"
     init_repo(repo)
     async with open_workspace(repo, WorkspaceRequest(allow_unborn=True)) as work:
-        assert work.is_unborn
-        assert work.base_branch == "main"
-        assert work.base_sha is None
+        assert (work.is_unborn, work.base_branch, work.base_sha) == (True, "main", None)
     with pytest.raises(GitError, match="unborn improve"):
         async with open_workspace(repo, WorkspaceRequest(branch="trunk", allow_unborn=True)):
             pytest.fail("commit-anchored mode admitted unborn repository")
@@ -132,23 +121,19 @@ async def test_ephemeral_copy_configuration_overrides_then_falls_back_to_default
     (repo / ".gitignore").write_text(".env\n.env.local\nlocal/\n")
     git(repo, "add", ".gitignore")
     commit(repo, "ignore env")
-    (repo / ".env").write_text("DEFAULT=1\n")
-    (repo / "custom.cfg").write_text("k=v\n")
-    (repo / "local").mkdir()
-    (repo / "local/secrets.toml").write_text("token = 'x'\n")
+    for name, content in ((".env", "DEFAULT=1\n"), ("custom.cfg", "k=v\n"), ("local/secrets.toml", "token = 'x'\n")):
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_text(content)
     owner = _owner(repo, tmp_path)
-    configured = WorkspaceRequest(
-        base="main", ephemeral=True, copy=True, copy_paths=["custom.cfg", "local/secrets.toml"])
+    configured = WorkspaceRequest(base="main", ephemeral=True, copy=True,
+                                  copy_paths=["custom.cfg", "local/secrets.toml"])
     async with open_workspace(repo, configured, private_owner=owner) as work:
-        assert (work.repo / "custom.cfg").read_text() == "k=v\n"
-        assert (work.repo / "local/secrets.toml").read_text() == "token = 'x'\n"
+        assert ((work.repo / "custom.cfg").read_text(), (work.repo / "local/secrets.toml").read_text()) == (
+            "k=v\n", "token = 'x'\n")
         assert not (work.repo / ".env").exists()
     async with open_workspace(repo, WorkspaceRequest(base="main", ephemeral=True, copy=True),
                               private_owner=owner) as fallback:
         assert (fallback.repo / ".env").read_text() == "DEFAULT=1\n"
-        assert not (fallback.repo / "custom.cfg").exists()
-        assert not (fallback.repo / ".env.local").exists()
-    assert not work.repo.exists()
-    assert not fallback.repo.exists()
-    assert (repo / "custom.cfg").read_text() == "k=v\n"
-    assert (repo / ".env").read_text() == "DEFAULT=1\n"
+        assert not any((fallback.repo / name).exists() for name in ("custom.cfg", ".env.local"))
+    assert not any(path.exists() for path in (work.repo, fallback.repo))
+    assert ((repo / "custom.cfg").read_text(), (repo / ".env").read_text()) == ("k=v\n", "DEFAULT=1\n")

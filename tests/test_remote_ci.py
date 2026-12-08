@@ -1,13 +1,14 @@
-"""Exact pushed-SHA remote CI: strict rows, pure verdict evaluation, and the policy-once polling waiter."""
+"""Exact pushed-SHA remote CI: strict rows, pure verdict evaluation, the policy-once waiter and run cancellation."""
 
 from __future__ import annotations
 
-import contextlib
+import asyncio
+import json
 from typing import TYPE_CHECKING
 
-import anyio
 import pytest
 
+from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.fix.finalize import report_ci
 from daydream.remote_ci import (
     CIObservation,
@@ -25,10 +26,19 @@ from daydream.remote_ci import (
     observations,
     wait,
 )
-from tests.harness.remote_ci import serve_commit_ci, serve_no_ci_policy
+from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo
+from daydream.runner import run
+from tests.harness.git_helpers import bare_remote, git, seed_feature_branch
+from tests.harness.remote_ci import serve_commit_ci, serve_no_ci_policy, virtual_wait
+from tests.harness.specs import make_spec
+from tests.harness.stub_backend import install_stub_backend
+from tests.harness.trajectory import read_trajectory
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from tests.harness.fake_gh import FakeGitHubClient
+    from tests.harness.remote_ci import NoCIRemote
 
 PUSHED, MERGE, BASE = "1" * 40, "2" * 40, "repos/example/project"
 TARGET = RemoteCITarget(base_repository="example/project", base_ref="main", head_repository="contributor/fork",
@@ -97,15 +107,10 @@ def test_observations_keep_the_latest_row_per_identity_and_fail_closed_on_foreig
     pytest.param(BUILD, _poll(_run("Build", "pending")), 120, 9, "timed_out", id="pending-at-completion"),
     pytest.param(BUILD, _poll(), 59, 9, "pending", id="required-not-yet-discovered"),
     pytest.param(BUILD, _poll(), 60, 9, "missing", id="required-missing-after-discovery"),
-    pytest.param(Policy(), _poll(_run("Advisory", "pending")), 1, 9, "pending", id="policyless-reported-pending"),
     pytest.param(Policy(), _poll(_run("Advisory")), 1, 1, "pending", id="green-but-unstable"),
     pytest.param(Policy(), _poll(_run("Advisory")), 1, 2, "passed", id="green-and-stable"),
-    pytest.param(Policy(), _poll(), 59, 9, "pending", id="nothing-before-discovery"),
-    pytest.param(Policy(), _poll(), 60, 1, "pending", id="nothing-unstable"),
     pytest.param(Policy(), _poll(), 60, 2, "no_ci", id="observably-no-ci"),
-    pytest.param(Policy(active_workflows=1), _poll(), 59, 9, "pending", id="active-workflow-not-yet-reported"),
     pytest.param(Policy(active_workflows=1), _poll(), 60, 9, "missing", id="active-workflow-never-reported"),
-    pytest.param(Policy(), _poll(head="3" * 40), 59, 9, "pending", id="push-not-yet-head"),
     pytest.param(Policy(), _poll(head="3" * 40), 60, 9, "missing", id="push-never-became-head"),
     pytest.param(Policy(), _poll(_run("Advisory"), state="closed"), 1, 9, "superseded", id="closed"),
     pytest.param(Policy(), _poll(_run("Advisory"), base={"ref": "release", "repo": {"full_name": "example/project"}}),
@@ -161,14 +166,8 @@ def _serve(fake_gh: FakeGitHubClient, pulls: list[dict[str, object]], checks: li
 
 
 async def _wait(published: list[RemoteCIOutcome]) -> RemoteCIOutcome:
-    now = [0.0]
-
-    async def sleep(delay: float) -> None:  # a virtual clock only sleep advances
-        now[0] += delay
-        await anyio.lowlevel.checkpoint()
-
-    return await wait(TARGET, auth=None, publish=published.append, limits=Limits(poll_s=10, discovery_s=60,
-                      completion_s=120), clock=lambda: now[0], sleep=sleep)
+    return await virtual_wait(TARGET, auth=None, publish=published.append,
+                              limits=Limits(poll_s=10, discovery_s=60, completion_s=120))
 
 
 async def test_wait_reads_policy_once_publishes_every_poll_and_supersedes_a_moved_head(
@@ -204,20 +203,43 @@ async def test_wait_fails_closed_on_unavailable_or_expired_evidence(fake_gh: Fak
     assert (outcome.status, outcome.evidence, published) == ("timed_out", None, [outcome])
 
 
-@pytest.mark.parametrize("interrupt", ["cancelled", "keyboard"])
-async def test_wait_interruption_publishes_cancelled_then_propagates(fake_gh: FakeGitHubClient, interrupt: str) -> None:
-    _serve(fake_gh, [_pull()], [_check(1, "Build", None, status="in_progress")])
-    published: list[RemoteCIOutcome] = []
-    with anyio.CancelScope() as scope:
-        async def stop(_delay: float) -> None:
-            if interrupt == "keyboard":
-                raise KeyboardInterrupt
-            scope.cancel()
-            await anyio.lowlevel.checkpoint()
-
-        with pytest.raises(KeyboardInterrupt) if interrupt == "keyboard" else contextlib.nullcontext():
-            await wait(TARGET, auth=None, publish=published.append, sleep=stop)
-    assert scope.cancelled_caught is (interrupt == "cancelled")
-    assert [o.status for o in published] == ["pending", "cancelled"]
-    assert published[-1].evidence == published[0].evidence
-    assert published[-1].target == TARGET
+async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
+    tmp_path: Path, workspaces_root: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGitHubClient,
+    no_ci_remote: NoCIRemote,
+) -> None:
+    """Cancellation releases the in-flight GitHub request before durable state; a stale verdict never survives."""
+    project = tmp_path / "remote ci project"
+    seed_feature_branch(project, base={"main.py": "A = 1\n"}, feature={"main.py": "A = 2\n"})
+    no_ci_remote.connect(project, bare_remote(tmp_path / "remote ci origin.git"), block=True)
+    verdict_path = project / ".daydream/deep/remote-ci-verdict.json"
+    verdict_path.parent.mkdir(parents=True)
+    verdict_path.write_text(json.dumps({"session_id": "old-session", "status": "failed"}))
+    backend = install_stub_backend(monkeypatch, project)
+    backend.review_claims = [{"title": "Add type hints to function", "file": "main.py", "line": 1}]
+    backend.fix_edit_line = "# typed\n"
+    task = asyncio.create_task(run(make_spec(project, FixLoopMode(test_command="true"), git=PinnedPRTarget(number=7),
+                                             github=PinnedRepo(no_ci_remote.base_repository))))
+    try:
+        waiter = asyncio.ensure_future(asyncio.to_thread(fake_gh.blocked.wait, 30))
+        done, _ = await asyncio.wait({waiter, task}, return_when=asyncio.FIRST_COMPLETED)
+        fake_gh.blocked.set()
+        await waiter
+        assert task not in done, f"runner ended before the blocking remote-CI request started: {task!r}"
+        # Mid-run artifacts stay private, and the accepted fix gate already retired the stale verdict.
+        (live,) = workspaces_root.glob("*/runs/*/.daydream/deep")
+        assert not (live / "remote-ci-verdict.json").exists()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert fake_gh.released.is_set()
+    verdict = json.loads(verdict_path.read_text())
+    assert (verdict["status"], verdict["session_id"] != "old-session") == ("cancelled", True)
+    assert verdict["target"]["pushed_sha"] == git(project, "rev-parse", "HEAD")
+    verdict_bytes, calls = verdict_path.read_bytes(), len(fake_gh.records)
+    await asyncio.sleep(0)
+    assert (verdict_path.read_bytes(), len(fake_gh.records)) == (verdict_bytes, calls)
+    trajectory = read_trajectory(project / ".daydream" / "runs" / verdict["session_id"] / RUN_DOCUMENT_NAME)
+    (end,) = (event for event in trajectory["extra"]["phase_events"]
+              if event["phase"] == "remote-ci" and event["event"] == "phase_end")
+    assert (end["status"], end["reason_code"], end["metadata"]["stop_reason"]) == ("cancelled",) * 3

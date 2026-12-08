@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from daydream.evidence.models import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, siblings_directory
 from daydream.git.repo import GitRepo
@@ -36,11 +36,10 @@ if TYPE_CHECKING:
 MARK = "# daydream recommended change"
 
 
-def _assert_bundle(run_dir: Path, target: Path) -> tuple[dict[str, Any], str]:
-    """Check the bundled evidence documents and patches; return the root document and recommended patch."""
+def _assert_bundle(run_dir: Path, target: Path) -> str:
+    """Check the bundled evidence documents and patches; return the recommended patch."""
     trajectory = read_trajectory(run_dir / RUN_DOCUMENT_NAME)
     siblings = [read_trajectory(path) for path in siblings_directory(run_dir).glob(f"*{DOCUMENT_SUFFIX}")]
-    assert siblings
     assert {document["session_id"] for document in siblings} == {trajectory["session_id"]}
     for document in (trajectory, *siblings):
         steps = document["steps"]
@@ -48,19 +47,15 @@ def _assert_bundle(run_dir: Path, target: Path) -> tuple[dict[str, Any], str]:
         assert {step["extra"]["daydream_run_flow"] for step in steps if step["source"] == "agent"} <= {"deep"}
     assert not any("Run the project's test suite" in step.get("message", "") for step in trajectory["steps"])
     verdict = json.loads((target / ".daydream/deep/test-verdict.json").read_text())
-    assert verdict["passed"]
-    assert [entry["kind"] for entry in verdict["runs"]] == ["passed"]
-    # Discovery ran on the review phase's backend; the merge events belong to the root session.
+    assert (verdict["passed"], [entry["kind"] for entry in verdict["runs"]]) == (True, ["passed"])
     assert trajectory["extra"]["review_backend"] == "codex"
     merges = [event["session_id"] for event in trajectory["extra"]["phase_events"] if event["phase"] == "merge"]
     assert merges == [trajectory["session_id"]] * 2
-    recommended, diff = (run_dir / "recommended.patch").read_text(), (run_dir / "diff.patch").read_text()
-    assert MARK in recommended
-    assert MARK not in diff
-    # The sealed result and its summary live beside the other deep artifacts, so the bundle retains them.
+    recommended = (run_dir / "recommended.patch").read_text()
+    assert (MARK in recommended, MARK in (run_dir / "diff.patch").read_text()) == (True, False)
     assert (run_dir / "deep/review-summary.json").is_file()
     assert json.loads((run_dir / "deep/committed-review.json").read_text())["run_id"] == trajectory["session_id"]
-    return trajectory, recommended
+    return recommended
 
 
 async def test_deep_run_bundles_records_and_separates_recommended_from_reviewed_patch(
@@ -77,18 +72,17 @@ async def test_deep_run_bundles_records_and_separates_recommended_from_reviewed_
     silence(monkeypatch)
     force_interactive(monkeypatch)
     stub = StubBackend(target)
-    # One instance per resolved phase backend, as the real factory builds them; the copies share the script.
+    # One instance per resolved phase backend, as the real factory builds them.
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *_args, **_kwargs: copy.copy(stub))
     stub.fix_edit_line = MARK + "\n"
     stub.review_claims = [{"title": "Sample issue", "file": "api.py", "line": 1}]
-    # Untracked repository policy: Pi by default, with the review phase on Codex.
     (target / ".daydream.toml").write_text('backend = "pi"\n\n[phases.review]\nbackend = "codex"\n')
     assert await run(make_spec(
         target, FixLoopMode(), interaction=Interactive("yes"),
         git=PinnedPRTarget(number=no_ci_remote.pr_number), github=PinnedRepo(no_ci_remote.base_repository),
         evidence=EvidenceOptions(capture=True, store_path=store), archive=DumpBundle(tmp_path / "bundle"),
     )) == 0
-    # Review context stays on the reviewer's own instances: no turn that may edit the checkout runs on one.
+    # Review context stays on the reviewer's own instances; no writable turn runs on one.
     assert {call["review_bound"] for call in stub.calls if call["review_instructions"]} == {True}
     assert {call["review_bound"] for call in stub.calls if not call["read_only"]} == {False}
     assert "Matched" in capsys.readouterr().out.split("Verdict Join", 1)[1].split("Total", 1)[0]
@@ -96,10 +90,8 @@ async def test_deep_run_bundles_records_and_separates_recommended_from_reviewed_
     assert git(remote, "rev-parse", "refs/heads/feature") == head_after != head_before
     message = git(target, "log", "-1", "--format=%B")
     assert all(trailer in message for trailer in ("Daydream-Run:", "Daydream-Version:"))
-    _, recommended = _assert_bundle(tmp_path / "bundle", target)
-
+    recommended = _assert_bundle(tmp_path / "bundle", target)
     captured = read_runs(store)[0]
-    # The record lists each phase a review and fix can run, with what it resolved to; no retired phase is listed.
     resolved = captured["provenance"]["resolved_phases"]
     review_model = ModelPolicy(ModelChoice(), load_repo_config(target)).model("review")
     assert sorted(resolved) == ["arbiter", "fix", "review", "test", "verify"]

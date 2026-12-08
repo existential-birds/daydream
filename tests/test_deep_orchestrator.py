@@ -1,136 +1,34 @@
-"""Shared fixtures for the deep-orchestrator tests: feature-branch repositories, stub fix turns and pinned PRs."""
+"""Shared deep-orchestrator helpers: profiles with pipeline overrides and a pinned findings PR."""
 
 from __future__ import annotations
 
 import json
-import subprocess
-from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING
 
-from daydream.git.repo import GitRepo
 from daydream.review_profile import ResolvedProfile, build_default_profile, parse_profile
 from daydream.review_publish.models import PRInfo
-from daydream.run_spec import FixLoopMode, Interactive, ReviewOptions
-from daydream.runner import run
-from tests.harness.git_helpers import seed_feature_branch
-from tests.harness.specs import PASSING_TEST_COMMAND, make_spec
-from tests.harness.stub_backend import StubBackend, force_interactive, install_stub_backend, silence
+from tests.harness.git_helpers import git
+from tests.harness.stub_backend import install_stub_backend, silence
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     import pytest
 
-    from daydream.backends import AgentEvent, AgentRequest
-
 _silence = silence
-
-_force_interactive = force_interactive
-
 _install_stub_backend = install_stub_backend
-
-Mute = Callable[..., None]
-
-
-def _add_bare_remote(repo: Path) -> Path:
-    """Create a sibling bare origin for real push and remote-HEAD verification."""
-    bare = repo.parent / (repo.name + "-remote.git")
-    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(bare)], check=True, capture_output=True,)
-    return bare
+PR_SENTINEL = "DELIBERATE_RATIO_PASS_THROUGH_IS_INTENTIONAL"
 
 
 def _profile_with_pipeline(**overrides: object) -> ResolvedProfile:
-    """Build a test ResolvedProfile with the default strategies + pipeline overrides."""
     pipeline = "\n".join(f"{key} = {json.dumps(value)}" for key, value in overrides.items())
     parsed = parse_profile(f"[pipeline]\n{pipeline}")
     return ResolvedProfile(build_default_profile().model_copy(update={"pipeline": parsed.pipeline}), "test")
 
 
-async def _run_deep(
-    target: Path, *, approve_on_clean: bool = False, review_profile: ResolvedProfile | None = None,
-    test_command: str | None = None,
-) -> int:
-    # make_spec disables cleanup; callers force a terminal to answer the fix gate.
-    spec = make_spec(target, FixLoopMode(test_command=test_command or PASSING_TEST_COMMAND),
-                     review=ReviewOptions(approve_on_clean=approve_on_clean, profile=review_profile),
-                     interaction=Interactive())
-    return await run(spec)
-
-
-def _feature_branch_repo(tmp_path: Path, name: str, *, initial: dict[str, str], changed: dict[str, str]) -> Path:
-    """Commit ``initial`` on the default branch, branch, then commit ``changed``."""
-    seed_feature_branch(tmp_path / name, base=initial, feature=changed, base_message="init", feature_message="change")
-    return tmp_path / name
-
-
-def _migration_project(tmp_path: Path, name: str) -> tuple[Path, Path]:
-    """Build a feature-branch fixture with one historical migration."""
-    migration_rel = "migrations/0001_init.sql"
-    project = _feature_branch_repo(tmp_path, name,
-        initial={
-            "api.py": "def hello():\n    return 'world'\n",
-            "App.tsx": 'import React from "react"; export const App = () => <div>hello</div>;\n',
-            "README.md": "# Project\n",
-            migration_rel: "SELECT 1;\n",
-        },
-        changed={
-            "api.py": "def hello():\n    return 'universe'\n",
-            "App.tsx": 'import React from "react"; export const App = () => <div>universe</div>;\n',
-            "README.md": "# Project\n\nUpdated.\n",
-            migration_rel: "SELECT 1;\nSELECT 2;\n",
-        },
-    )
-    return project, project / migration_rel
-
-
 def _pin_findings_pr(monkeypatch: pytest.MonkeyPatch, target: Path) -> PRInfo:
-    """Provide the PR metadata required by the findings-out artifact."""
-    head = GitRepo(target).head_sha()
-    base = subprocess.run(
-        ["git", "rev-parse", "main"],
-        cwd=target, capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    pr = PRInfo(number=7, head_sha=head, base_sha=base, base_ref="main", head_ref="feature", owner="o", repo="r",
-        url="https://example.invalid/pr/7", pr_base_sha=base,
-    )
+    base = git(target, "rev-parse", "main")
+    pr = PRInfo(number=7, head_sha=git(target, "rev-parse", "HEAD"), base_sha=base, base_ref="main",
+                head_ref="feature", owner="o", repo="r", url="https://example.invalid/pr/7", pr_base_sha=base)
     monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", lambda _target_dir, _n, **_kwargs: pr)
     return pr
-
-
-def _build_scope_creep_target(tmp_path: Path, name: str) -> Path:
-    """Change only api.py while leaving unrelated.py tracked outside the reviewed diff."""
-    return _feature_branch_repo(tmp_path, name,
-        initial={
-            "api.py": "def hello():\n    return 'universe'\n",
-            "unrelated.py": "def util():\n    return 'untouched'\n",
-        },
-        changed={"api.py": "def hello():\n    return 'galaxy'\n"},
-    )
-
-
-class _ExtraEditBackend(StubBackend):
-    """Make a fix turn also edit a second file, optionally creating it."""
-
-    def __init__(self, target: Path, extra: Path, text: str, *, append: bool = True) -> None:
-        super().__init__(target)
-        self._extra = extra
-        self._text = text
-        self._append = append
-
-    async def execute(self, cwd: Path, request: AgentRequest) -> AsyncIterator[AgentEvent]:
-        async for event in super().execute(cwd, request):
-            yield event
-        if request.prompt.lower().startswith(("fix this issue", "fix these")):
-            extra = cwd / self._extra.relative_to(self._target)
-            before = extra.read_text() if self._append else ""
-            extra.write_text(before + self._text)
-
-
-def _fix_prompts(stub: StubBackend) -> list[str]:
-    # Same-file findings are batched into one "Fix these N issues" turn; a lone
-    # finding still uses the single-finding "Fix this issue" prompt. Match both.
-    return [c["prompt"] for c in stub.calls if c["prompt"].startswith(("Fix this issue", "Fix these"))]
-
-
-PR_SENTINEL = "DELIBERATE_RATIO_PASS_THROUGH_IS_INTENTIONAL"
