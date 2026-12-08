@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from daydream import review_enrichments, review_scheduler
 from daydream.host_tools import HostToolBinding, HostToolEndpoint
@@ -27,9 +27,9 @@ def assignment_of(prompt: str) -> dict[str, Any]:
 
 
 def lookup(binding: HostToolBinding, target_id: str) -> dict[str, Any]:
-    target: dict[str, Any] = binding.host_tools["review_source"].callback(
-        {"target_id": target_id, "path": None, "historical_context": None, "cursor": None})["target"]
-    return target
+    result = binding.host_tools["review_source"].callback(
+        {"target_id": target_id, "path": None, "historical_context": None, "cursor": None})
+    return cast("dict[str, dict[str, Any]]", result)["target"]
 
 
 def claim_on(target: dict[str, Any], title: str | None = None) -> dict[str, Any]:

@@ -30,6 +30,7 @@ from tests.deep_orchestrator.empty_synthesis_support import EmptyReviewBackend, 
 from tests.harness.console import collapse_panel_text
 from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import bare_remote, git, init_repo
+from tests.harness.review_agent import assignment_of, lookup
 from tests.harness.stub_backend import judge_packet
 from tests.harness.trajectory import read_trajectory
 from tests.harness.tree_manifest import tree_entries
@@ -138,12 +139,6 @@ def _original(target: str) -> Callable[..., Any]:
     return function
 
 
-def _assignment(prompt: str) -> dict[str, Any]:
-    token = prompt.split(' ', 1)[0]
-    value: dict[str, Any] = json.loads(prompt.split('\n')[1].removeprefix(f'{token} Committed review assignment: '))
-    return value
-
-
 def _spend_allowance(binding: HostToolBinding) -> NoReturn:
     while True:
         with contextlib.suppress(HostToolRejected):
@@ -160,10 +155,8 @@ def _restate_first_challenge() -> ReviewScript:
         if 'verdicts' not in value or done:
             return value
         done = True
-        predecessor = next(c for c in _assignment(prompt)['claims'] if c['title'] == 'Grounded defect')
-        source = binding.host_tools['review_source'].callback(
-            {'target_id': 'api.py', 'path': None, 'historical_context': None, 'cursor': None})
-        option = next(opt for opt in source['target']['source_options'] if opt['side'] == 'new')
+        predecessor = next(c for c in assignment_of(prompt)['claims'] if c['title'] == 'Grounded defect')
+        option = next(opt for opt in lookup(binding, 'api.py')['source_options'] if opt['side'] == 'new')
         payload = {**predecessor['payload'], 'claim': 'api.py line 2 changes the grounded behavior.',
                    'evidence_refs': [{key: option[key] for key in ('source_id', 'basis', 'source_range')}]}
         return {**value, 'claims': [{'uid': predecessor['uid'], 'revision': predecessor['revision'],
@@ -322,7 +315,7 @@ async def test_spent_challenge_exports_truthful_incomplete_coverage(
 
     def exhaust(answer: ReviewAnswer, prompt: str, binding: HostToolBinding) -> dict[str, Any]:
         # The first challenge revises the api.py claim; the challenge of that revision spends the allowance.
-        challenges.extend(['challenge'] if _assignment(prompt)['kind'] == 'challenge' else [])
+        challenges.extend(['challenge'] if assignment_of(prompt)['kind'] == 'challenge' else [])
         if len(challenges) < 2:
             return restate(answer, prompt, binding)
         _spend_allowance(binding)

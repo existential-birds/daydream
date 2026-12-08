@@ -191,7 +191,7 @@ async def test_run_agent_abort_records_reason_and_turn_end(tmp_path: Path) -> No
     assert reason is not None
     assert reason.code is TOOL
     partial = next(snapshot for snapshot in snapshots if snapshot.status == "partial")
-    cleanup_document = partial.documents[0].validated(recorder.session_id)[1]
+    cleanup_document: dict[str, Any] = partial.documents[0].validated(recorder.session_id)[1]
     final_document = read_trajectory(recorder.path)
     for document in (cleanup_document, final_document):
         step = _agent_step_with_stop_reason(document)
@@ -235,6 +235,7 @@ async def test_expiry_cleanup_is_shielded_and_bounded_by_the_grace(
         output, reason = outcome.output, stop_of(outcome)
     assert reason == ledger.stopped == StopRecord(
         code=WALL, owner="fix", bound="fix", limit=5.0, spent=10.0, attempts=1)
+    assert isinstance(output, str)
     assert "partial-output-sentinel" in output
     assert len(controlled.scopes) >= 2
     assert all(d == BUDGET_CLEANUP_GRACE_S for d in controlled.delays[1:])
