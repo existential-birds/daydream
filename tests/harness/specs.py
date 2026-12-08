@@ -86,7 +86,7 @@ def install_review_probe(
 
     The real runner still owns the workspace, artifact session, recorder, tracing and
     finalization, so a probe can drive exact ``run_agent`` turns through all of them."""
-    async def execute(run: DeepRun, _captured: object) -> int:
+    async def execute(run: DeepRun) -> int:
         with step_scope(name) as observed:
             exit_code = await probe(run)
             observed.finish(exit_code)

@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 FAKE_TOKEN = "ghs_fake_gh_token_0000000000"
 _EMPTY_THREADS: dict[str, Any] = {"data": {"repository": {"pullRequest": {"reviewThreads": {
     "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}}
-_EMPTY_LISTS = re.compile(r"repos/[^/]+/[^/]+/(?:pulls/\d+/(?:reviews|files|comments)|issues/\d+/comments)")
+_EMPTY_LISTS = re.compile(r"repos/[^/]+/[^/]+/pulls/\d+/(?:reviews|files|comments)")
 _PULL = re.compile(r"repos/([^/]+/[^/]+)/pulls(?:/(\d+))?")
 _SCOPE = re.compile(r"(?:repos/([^/]+/[^/]+)|orgs/([^/]+))/actions/(secrets|variables)(?:/[^/]+)?")
 
@@ -199,11 +199,6 @@ class FakeGh:
         """Serve App installations with ``account.login`` for owner verification."""
         self.set_response("GET", "app/installations", installations)
 
-    def serve_prior_issue_comments(self, comments: list[dict[str, Any]], *, repo: str = "acme/widgets",
-                                   number: int = 7) -> None:
-        """Serve REST issue comments for a PR (diagram inventory needs node_id, a marked body, user.login)."""
-        self.set_response("GET", f"repos/{repo}/issues/{number}/comments", comments)
-
     def serve_thread_pages(self, *pages: list[dict[str, Any]]) -> None:
         """Serve reviewThreads node pages; page ``i`` follows cursor ``CURSOR_i`` and links the next."""
         self.thread_pages = {None if i == 0 else f"CURSOR_{i}": {"data": {"repository": {"pullRequest": {
@@ -257,10 +252,6 @@ class FakeGh:
             return httpx.Response(201)
         if method == "POST" and re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/reviews", endpoint):
             return _reply({"id": 1, "html_url": "https://github.test/fake/pull/7#pullrequestreview-1"})
-        if method == "POST" and re.fullmatch(r"repos/[^/]+/[^/]+/issues/\d+/comments", endpoint):
-            self._seq += 1
-            return _reply({"id": 7000 + self._seq, "node_id": f"IC_fake{self._seq}",
-                           "html_url": f"https://github.test/fake/pull/7#issuecomment-{7000 + self._seq}"})
         if method == "POST" and re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/comments", endpoint):
             # GitHub 422s a file comment whose path is not in the PR diff; ``diff-paths`` reproduces it.
             allowed = self.responses.get("diff-paths")

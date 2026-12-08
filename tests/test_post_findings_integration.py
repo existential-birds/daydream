@@ -5,13 +5,11 @@ posted review payloads, and GraphQL mutations."""
 
 from __future__ import annotations
 
-import base64
 import importlib
 import json
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
 
 import pytest
 from rich.console import Console
@@ -20,10 +18,8 @@ from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.findings import write_findings_artifact
 from daydream.review_publish.models import PRInfo, parse_finding_markers
 from daydream.review_publish.publish import ReviewSubmission, review_body
-from daydream.reviews.diagrams import validate_diagram_payload
 from tests.harness.console import collapse_panel_text as _console_text
 from tests.harness.fake_gh import FakeGh
-from tests.harness.git_helpers import commit, git
 from tests.harness.review_result import findings_artifact
 from tests.harness.scripts import cli_main
 from tests.test_findings import immutable_findings_artifact
@@ -33,12 +29,11 @@ if TYPE_CHECKING:
 
 
 def _post_argv(
-    artifact: Path, *, pr: int = 7, head_sha: str | None = None, target: Path | None = None,
+    artifact: Path, *, pr: int = 7, head_sha: str | None = None,
     repo: str = 'o/r', base_sha: str | None = None, comparison_sha: str | None = None,
 ) -> list[str]:
     """The ``post-findings`` argv for *artifact*; override only what a test varies."""
     return ["post-findings", str(artifact), "--pr", str(pr), "--head-sha", head_sha or "h" * 40, "--repo", repo,
-        *(["--target", str(target)] if target is not None else []),
         *(['--base-sha', base_sha] if base_sha is not None else []),
         *(['--comparison-sha', comparison_sha] if comparison_sha is not None else []),
     ]
@@ -56,65 +51,20 @@ def _inline_finding(title: str, *, severity: str = "high") -> dict[str, Any]:
 
 
 def _write_artifact(path: Path, findings: list[dict[str, Any]], *, run_info: str = "test run info",
-    diagrams: dict[str, Any] | None = None, head_sha: str = "h" * 40,
+    head_sha: str = "h" * 40,
 ) -> Path:
     """Build a valid artifact via write_findings_artifact."""
-    write_findings_artifact(path, findings_artifact(findings, head_sha=head_sha, run_info=run_info, diagrams=diagrams))
+    write_findings_artifact(path, findings_artifact(findings, head_sha=head_sha, run_info=run_info))
     return path
 
 
 
-def _flowchart_payload() -> dict[str, Any]:
-    return {"results": {"flowchart": {"status": "rendered", "reason": None, "omit_reasons": [],
-                "spec_final": {"root": {"file": "a.py", "name": "run", "line": 1},
-                    "nodes": [{"id": "start", "kind": "start", "label": "run",
-                            "evidence": {"file": "a.py", "line": 1, "symbol": "run"},
-                        }, {"id": "end", "kind": "end", "label": "return",
-                            "evidence": {"file": "a.py", "line": 2, "symbol": None},
-                        },
-                    ], "edges": [{"from": "start", "to": "end", "label": None}],
-                },
-            }
-        }
-    }
-
-
-def _sequence_payload() -> dict[str, Any]:
-    return {"results": {"sequence": {"status": "rendered", "reason": None, "omit_reasons": [],
-                "spec_final": {"participants": [
-                        {"name": "api", "kind": "internal", "files": ["api.py"], "service": None},
-                        {"name": "worker", "kind": "internal", "files": ["worker.py"], "service": None},
-                    ], "messages": [{"from": "api", "to": "worker", "label": "call", "kind": "call", "changed": True,
-                            "evidence": {"file": "api.py", "line": 3, "symbol": "worker"},
-                        }, {"from": "worker", "to": "api", "label": "reply", "kind": "reply", "changed": True,
-                            "evidence": {"file": "worker.py", "line": 2, "symbol": "worker"},
-                        }, {"from": "api", "to": "worker", "label": "call again", "kind": "call", "changed": True,
-                            "evidence": {"file": "api.py", "line": 5, "symbol": "worker"},
-                        },
-                    ], "blocks": [{"kind": "opt",
-                            "branches": [
-                                {"condition": "enabled", "evidence": {"file": "api.py", "line": 4}, "messages": [2]}
-                            ],
-                        }
-                    ],
-                },
-            }
-        }
-    }
-
-
-def test_post_findings_rejects_invalid_targets_and_provenance_before_github(
-    fake_gh: FakeGh, tmp_path: Path, capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Every rejected target or immutable provenance fact fails before any GitHub read.
+def test_post_findings_rejects_invalid_provenance_before_github(fake_gh: FakeGh, tmp_path: Path) -> None:
+    """Every rejected immutable provenance fact fails before any GitHub read.
 
     A schema-2 PR/head check does not protect immutable requested/comparison bases,
     and CLI integer parsing hides Python's True == 1 alias from the library boundary.
     """
-    target = tmp_path / "file"
-    target.write_text("not a directory")
-    assert cli_main(_post_argv(_write_artifact(tmp_path / "findings.json", []), target=target)) == 2
-    assert "--target must be an existing directory" in capsys.readouterr().err
     path = tmp_path / 'immutable.json'
     write_findings_artifact(path, immutable_findings_artifact([_inline_finding('Confirmed concern')]))
     valid: dict[str, Any] = {'repo': 'o/r', 'pr': 7, 'head_sha': 'a' * 40, 'base_sha': 'b' * 40,
@@ -124,7 +74,7 @@ def test_post_findings_rejects_invalid_targets_and_provenance_before_github(
     artifact = immutable_findings_artifact([_inline_finding('Confirmed concern')])
     artifact['pr_number'] = artifact['immutable_input']['provenance']['pr_number'] = 1
     write_findings_artifact(path, artifact)
-    assert publish_findings_artifact(tmp_path, path, ArtifactEvent(
+    assert publish_findings_artifact(path, ArtifactEvent(
         pr_number=True, head_sha='a' * 40, repo='o/r', base_sha='b' * 40, comparison_sha='c' * 40,
     ), auth=None, console=Console()) == 1
     assert fake_gh.requests() == [], 'Rejected provenance must not reach even GitHub inventory reads'
@@ -155,246 +105,29 @@ def test_immutable_publisher_uses_original_head_and_gates_approval_on_complete_c
     assert len(posts) == 2 and posts[1].payload['event'] == 'APPROVE'
     assert posts[1].payload['commit_id'] == 'a' * 40
 
-def test_post_findings_drops_flowchart_nodes_absent_from_source(
-    fake_gh: FakeGh, git_repo: Path, capsys: pytest.CaptureFixture[str],
-) -> None:
-    (git_repo / "a.py").write_text("def run():\f\n    return 1\n")
-    git(git_repo, "add", "a.py")
-    head_sha = commit(git_repo, "add flowchart source")
-    assert validate_diagram_payload(_flowchart_payload(), target_dir=git_repo, head_sha=head_sha) is None
-    payload = _flowchart_payload()
-    flowchart = payload["results"]["flowchart"]
-    flowchart["spec_final"]["nodes"][0]["kind"] = "decision"
-    artifact = _write_artifact(
-        git_repo / "f.json", [_inline_finding("Already posted")], diagrams=payload, head_sha=head_sha,
-    )
-    fake_gh.serve_prior_threads(fingerprints=["a" * 64], viewer_did_author=True)
-
-    code = cli_main(_post_argv(artifact, head_sha=head_sha, target=git_repo) + ["--bot-login", "daydream"])
-
-    assert code == 0
-    assert "Diagram dropped (the findings are still posted)" in _console_text(capsys)
-    # No review is posted because the artifact's one finding is already on the
-    # PR, so the run reaches the no-new-findings short-circuit -- NOT because a
-    # forged diagram fails the run closed, which it no longer does (#1176).
-    assert fake_gh.calls("POST", "/repos/o/r/pulls/7/reviews") == []
-
-def test_post_findings_drops_sequence_calls_absent_from_source(
-    fake_gh: FakeGh, git_repo: Path, capsys: pytest.CaptureFixture[str],
-) -> None:
-    (git_repo / "api.py").write_text(
-        "from worker import worker\n"
-        "def api():\n"
-        "    worker()\n"
-        "    if enabled:\n"
-        "        worker()\n"
-    )
-    (git_repo / "worker.py").write_text("def worker():\n" "    return 1\n")
-    git(git_repo, "add", "api.py", "worker.py")
-    head_sha = commit(git_repo, "add sequence source")
-    payload = _sequence_payload()
-    assert validate_diagram_payload(payload, target_dir=git_repo, head_sha=head_sha) is None
-    payload["results"]["sequence"]["spec_final"]["messages"][0]["evidence"] = {
-        "file": "api.py", "line": 2, "symbol": "api",
-    }
-    artifact = _write_artifact(git_repo / "findings.json", [], diagrams=payload, head_sha=head_sha)
-
-    code = cli_main(_post_argv(artifact, head_sha=head_sha, target=git_repo))
-
-    assert code == 0
-    assert "Diagram dropped (the findings are still posted)" in _console_text(capsys)
-    # The artifact carries no findings, so the run reaches the no-new-findings
-    # short-circuit -- not the old fail-closed diagram gate (#1176).
-    assert fake_gh.calls("POST", "/repos/o/r/pulls/7/reviews") == []
-
-def test_post_findings_reports_a_damaged_local_object_as_unreadable_not_missing(
-    fake_gh: FakeGh, git_repo: Path, capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A missing local blob is a reader failure, not evidence of a forged citation."""
-    (git_repo / "a.py").write_text("def run():\n    return 1\n")
-    git(git_repo, "add", "a.py")
-    head_sha = commit(git_repo, "add flowchart source")
-    blob = git(git_repo, "rev-parse", f"{head_sha}:a.py").strip()
-    (git_repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
-    artifact = _write_artifact(git_repo / "findings.json", [], diagrams=_flowchart_payload(), head_sha=head_sha,)
-
-    code = cli_main(_post_argv(artifact, head_sha=head_sha, target=git_repo))
-
-    assert code == 0
-    printed = _console_text(capsys)
-    assert "flowchart diagram evidence could not be read from immutable head" in printed
-    assert "is missing from immutable head" not in printed
-
-
-# --- Issue #1167: head evidence without a checkout ---------------------------
-#
-# The shipped post workflow runs `post-findings` with no `actions/checkout` at
-# all, by design, so the poster reads immutable head evidence from the contents
-# API at the same SHA instead of from `git show`.
-
-_API_HEAD_SHA = "0123456789abcdef0123456789abcdef01234567"
-
-
-def _api_head_artifact(
-    tmp_path: Path, findings: list[dict[str, Any]] | None = None, *, diagrams: dict[str, Any] | None = None,
-) -> Path:
-    """An artifact pinned to the immutable API head, flowchart diagram by default."""
-    return _write_artifact(tmp_path / "findings.json", findings if findings is not None else [],
-        diagrams=_flowchart_payload() if diagrams is None else diagrams, head_sha=_API_HEAD_SHA,
-    )
-
-
-def _serve_contents(fake_gh: FakeGh, path: str, source: str) -> None:
-    """Serve *source* as the contents-API body for *path* (the ``?ref=`` is asserted separately)."""
-    fake_gh.set_response("GET", f"repos/o/r/contents/{quote(path)}",
-        value={"type": "file", "path": path, "sha": "a" * 40, "encoding": "base64",
-            "content": base64.b64encode(source.encode()).decode(),
-        },
-    )
-
-
-def _contents_calls(fake_gh: FakeGh) -> list[str]:
-    """Every contents-API endpoint the run requested, in order."""
-    return [f"{call.endpoint}?{call.query}" for call in fake_gh.calls("GET")
-            if call.endpoint.startswith("repos/o/r/contents/")]
-
-def test_post_findings_posts_sequence_evidence_read_without_a_checkout(fake_gh: FakeGh, tmp_path: Path,) -> None:
-    _serve_contents(fake_gh, "api.py",
-        "from worker import worker\ndef api():\n    worker()\n    if enabled:\n        worker()\n",
-    )
-    _serve_contents(fake_gh, "worker.py", "def worker():\n    return 1\n")
-    artifact = _api_head_artifact(tmp_path, diagrams=_sequence_payload())
-
-    code = cli_main(_post_argv(artifact, head_sha=_API_HEAD_SHA, target=tmp_path))
-
-    assert code == 0
-    assert sorted(_contents_calls(fake_gh)) == [
-        f"repos/o/r/contents/api.py?ref={_API_HEAD_SHA}", f"repos/o/r/contents/worker.py?ref={_API_HEAD_SHA}",
-    ]
-    posts = fake_gh.calls("POST", "/repos/o/r/pulls/7/reviews")
-    assert len(posts) == 1
-    assert "sequenceDiagram" in posts[0].payload["body"]
-
-@pytest.mark.parametrize("unreadable", [False, ], ids=["contradiction", ])
-def test_post_findings_posts_findings_when_invalid_diagram_is_dropped(
-    fake_gh: FakeGh, tmp_path: Path, capsys: pytest.CaptureFixture[str], unreadable: bool,
-) -> None:
-    if unreadable:
-        fake_gh.set_response("GET", "repos/o/r/contents/a.py",
-            value={"__error__": "gh: HTTP 403: API rate limit exceeded"},
-        )
-    else:
-        _serve_contents(fake_gh, "a.py", "x = 1\n")  # no `run` definition, one line
-    artifact = _api_head_artifact(
-        tmp_path, [_finding("a" * 64, path="a.py", line=1, placement="inline", title="Real finding")],
-    )
-
-    code = cli_main(_post_argv(artifact, head_sha=_API_HEAD_SHA, target=tmp_path))
-
-    assert code == 0
-    posts = fake_gh.calls("POST", "/repos/o/r/pulls/7/reviews")
-    assert len(posts) == 1
-    assert "Real finding" in json.dumps(posts[0].payload)
-    assert "```mermaid" not in posts[0].payload["body"]
-    printed = _console_text(capsys)
-    assert "Diagram dropped (the findings are still posted)" in printed
-    if unreadable:
-        assert "could not be read from immutable head" in printed
-
-@pytest.mark.parametrize(("label", "response", "present_message", "absent_message"),
-    [("directory", {"type": "dir", "path": "a.py"}, "is missing from immutable head",
-            "could not be read from immutable head",
-        ),
-    ], ids=["directory", ],
-)
-def test_post_findings_classifies_api_head_reads(
-    fake_gh: FakeGh, tmp_path: Path, capsys: pytest.CaptureFixture[str], label: str, response: dict[str, str],
-    present_message: str, absent_message: str,
-) -> None:
-    """Only positive absence evidence (404 or non-file) means missing.
-
-    Rate limits, unrecognized statuses and undecodable bodies mean unreadable.
-    With no findings, all cases reach the ordinary no-new-findings short-circuit
-    and post no review."""
-    fake_gh.set_response("GET", "repos/o/r/contents/a.py", value=response)
-    artifact = _api_head_artifact(tmp_path)
-
-    code = cli_main(_post_argv(artifact, head_sha=_API_HEAD_SHA, target=tmp_path))
-
-    assert code == 0
-    assert fake_gh.calls("POST", "/repos/o/r/pulls/7/reviews") == []
-    printed = _console_text(capsys)
-    assert present_message in printed, label
-    assert absent_message not in printed, label
-
-def test_post_findings_blames_the_artifact_for_a_malformed_citation_path(
-    fake_gh: FakeGh, tmp_path: Path, capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A path that is no relative Git name passes the schema but is never read.
-
-    No head read occurred; attribute the bad path to the artifact."""
-    payload = _flowchart_payload()
-    flowchart = payload["results"]["flowchart"]
-    flowchart["spec_final"]["root"]["file"] = "../a.py"
-    for node in flowchart["spec_final"]["nodes"]:
-        node["evidence"]["file"] = "../a.py"
-    artifact = _api_head_artifact(
-        tmp_path, [_finding("a" * 64, path="a.py", line=1, placement="inline", title="Real finding")], diagrams=payload,
-    )
-
-    code = cli_main(_post_argv(artifact, head_sha=_API_HEAD_SHA, target=tmp_path))
-
-    assert code == 0
-    printed = _console_text(capsys)
-    assert "flowchart diagram evidence cites an invalid repository path: '../a.py'" in printed
-    assert "could not be read from immutable head" not in printed
-    assert _contents_calls(fake_gh) == []
-    posts = fake_gh.calls("POST", "/repos/o/r/pulls/7/reviews")
-    assert len(posts) == 1
-    assert "```mermaid" not in posts[0].payload["body"]
-
-
-def test_post_findings_minimizes_stale_threads_on_a_degraded_artifact(
-    fake_gh: FakeGh, tmp_path: Path, capsys: pytest.CaptureFixture[str],
-) -> None:
-    fake_gh.set_response("GET", "repos/o/r/contents/a.py", value={"__error__": "gh: HTTP 403: API rate limit exceeded"},
-    )
+def test_post_findings_minimizes_stale_threads_of_a_complete_review(fake_gh: FakeGh, tmp_path: Path) -> None:
     fake_gh.serve_prior_threads(fingerprints=["a" * 64], viewer_did_author=True,)
-    artifact = _api_head_artifact(tmp_path)
+    artifact = _write_artifact(tmp_path / "findings.json", [])
 
-    code = cli_main(_post_argv(artifact, head_sha=_API_HEAD_SHA, target=tmp_path))
-
-    assert code == 0
+    assert cli_main(_post_argv(artifact)) == 0
     assert sum("minimizeComment" in call.payload.get("query", "") for call in fake_gh.calls("POST", "graphql")) == 1
-    assert "Diagram dropped (the findings are still posted)" in _console_text(capsys)
 
-def test_post_findings_approves_on_clean_with_a_degraded_artifact(fake_gh: FakeGh, tmp_path: Path,) -> None:
-    fake_gh.set_response("GET", "repos/o/r/contents/a.py", value={"__error__": "gh: HTTP 403: API rate limit exceeded"},
-    )
-    artifact = _api_head_artifact(
-        tmp_path, [_finding("a" * 64, path="a.py", line=1, placement="inline", title="Nit", severity="low")],
-    )
-
-    code = cli_main(_post_argv(artifact, head_sha=_API_HEAD_SHA, target=tmp_path) + ["--approve-on-clean"])
-
-    assert code == 0
-    posts = fake_gh.calls("POST", "/repos/o/r/pulls/7/reviews")
-    assert len(posts) == 1
-    assert posts[0].payload["event"] == "APPROVE"
-    assert len(posts[0].payload["comments"]) == 1
-    assert posts[0].payload["body"].startswith("Actionable comments posted: 1\n\n")
-    assert "```mermaid" not in posts[0].payload["body"]
-
-def test_post_findings_repo_config_cannot_approve(fake_gh: FakeGh, tmp_path: Path,) -> None:
+def test_post_findings_approves_only_on_the_flag_never_from_repo_config(
+    fake_gh: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
     (tmp_path / ".daydream.toml").write_text("approve_on_clean = true\n")
-    artifact = _api_head_artifact(
-        tmp_path, [_finding("a" * 64, path="a.py", line=1, placement="inline", title="Nit", severity="low")],
+    artifact = _write_artifact(
+        tmp_path / "findings.json",
+        [_finding("a" * 64, path="a.py", line=1, placement="inline", title="Nit", severity="low")],
     )
 
-    assert cli_main(_post_argv(artifact, head_sha=_API_HEAD_SHA, target=tmp_path)) == 0
+    assert cli_main(_post_argv(artifact)) == 0
+    assert cli_main(_post_argv(artifact) + ["--approve-on-clean"]) == 0
     posts = fake_gh.calls("POST", "/repos/o/r/pulls/7/reviews")
-    assert len(posts) == 1
-    assert posts[0].payload["event"] == "COMMENT"
+    assert [post.payload["event"] for post in posts] == ["COMMENT", "APPROVE"]
+    assert all(len(post.payload["comments"]) == 1 for post in posts)
+    assert posts[1].payload["body"].startswith("Actionable comments posted: 1\n\n")
 
 @pytest.mark.parametrize("immutable", [False, True], ids=["mutable", "immutable"])
 def test_post_findings_matched_blocking_finding_prevents_approval(
@@ -527,8 +260,6 @@ def test_complete_clean_review_supersedes_only_a_current_unfinished_notice(
     Notices on other heads or PRs, by other logins, or without the current renderer's footer are not superseded,
     nor is any notice when findings already on the PR remain current. The earlier review is never edited,
     dismissed or minimized, and nothing is approved."""
-    target = tmp_path / "no-checkout"
-    target.mkdir()
     parent, head = "1" * 40, "2" * 40
     pr = PRInfo(number=7, head_sha=head, base_sha="", base_ref="", head_ref="", owner="o", repo="r", url="")
 
@@ -557,7 +288,7 @@ def test_complete_clean_review_supersedes_only_a_current_unfinished_notice(
     fake_gh.serve_prior_threads(fingerprints=[finding["fingerprint"] for finding in findings], viewer_did_author=True)
     artifact = _write_artifact(tmp_path / "findings.json", findings, head_sha=head)
 
-    assert cli_main([*_post_argv(artifact, head_sha=head, target=target), "--bot-login", "daydream-bot"]) == 0
+    assert cli_main([*_post_argv(artifact, head_sha=head), "--bot-login", "daydream-bot"]) == 0
     posts = fake_gh.calls("POST", "/repos/o/r/pulls/7/reviews")
     assert not fake_gh.calls("PATCH") + fake_gh.calls("PUT") + fake_gh.calls("DELETE"), "never edited or dismissed"
     assert not any("minimizeComment" in call.payload.get("query", "") for call in fake_gh.calls("POST", "graphql"))

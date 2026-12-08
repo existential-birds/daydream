@@ -1063,7 +1063,7 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
     trajectory = read_trajectory(operator_policy.output_dir / RUN_DOCUMENT_NAME)
     assert (trajectory["extra"]["pr_repo"], trajectory["extra"]["pr_number"]) == ("captured/repository", 1421)
     # The offline export is postable against its captured provenance and approves when clean.
-    assert publish_findings_artifact(tmp_path, operator_policy.output_dir / "findings.json", ArtifactEvent(
+    assert publish_findings_artifact(operator_policy.output_dir / "findings.json", ArtifactEvent(
         pr_number=1421, repo="captured/repository", head_sha=envelope["provenance"]["head_sha"],
         base_sha=envelope["provenance"]["requested_base_sha"],
         comparison_sha=envelope["provenance"]["comparison_base_sha"], bot_login="daydream", approve_on_clean=True,

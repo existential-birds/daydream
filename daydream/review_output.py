@@ -343,10 +343,8 @@ def _phase_diagnostics(unfinished: dict[str, Any], warnings: dict[str, None]) ->
     return diagnostics
 
 
-def render_review_run_id(terminal: dict[str, Any] | None) -> str:
+def render_review_run_id(terminal: dict[str, Any]) -> str:
     """Render an already-validated run identity without letting it escape its fence."""
-    if terminal is None:
-        return ""
     run_id = redact_structured_text(terminal["run_id"])[:512].replace("\r", " ").replace("\n", " ")
     fence = "`" * max(3, max((len(m.group()) for m in re.finditer(r"`+", run_id)), default=0) + 1)
     return f"Run:\n{fence}text\n{run_id}\n{fence}"

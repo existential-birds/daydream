@@ -1,8 +1,8 @@
 """Shared model/effort defaults, budgets, artifact names, and rendering limits.
 
 PHASE_DEFAULT_MODELS and PHASE_DEFAULT_EFFORT map backend names to phase-keyed
-values. Improve categories/effort tiers and grounded-diagram vocabulary/caps
-are declared alongside their defaults so consumers share one policy.
+values. Improve categories and effort tiers are declared alongside their
+defaults so consumers share one policy.
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ VET_BATCH_MAX_FINDINGS: int = 20
 # tiers once so backends cannot drift when a phase is added. Pi is absent because
 # PiBackend first honors Pi's own settings, then DEFAULT_PI_MODEL.
 _MODEL_PHASE_TIERS = (
-    ("fix", "test", "verify", "diagram", "recon", "audit"),
+    ("fix", "test", "verify", "recon", "audit"),
     ("review", "arbiter", "vet", "plan_write"),
 )
 PHASE_DEFAULT_MODELS: dict[str, dict[str, str]] = {
@@ -120,7 +120,6 @@ DEEP_PHASE_DEFAULT_EFFORT: dict[str, dict[str, str]] = {
         "verify": "medium",
         "review": "medium",
         "arbiter": "high",
-        "diagram": "medium",
     },
 }
 
@@ -213,40 +212,6 @@ APP_PERMISSIONS: dict[str, str] = {
     "metadata": "read",
     "actions": "write",
 }
-
-
-# Issue #1113: grounded mermaid diagrams in the Code Review Summary. Two kinds,
-# rendered in this order when both are eligible.
-DIAGRAM_KINDS: tuple[str, ...] = ("sequence", "flowchart")
-
-# auto uses deterministic eligibility; explicit kinds force eligibility only,
-# never skip verification. off suppresses diagrams. File config permits auto/off;
-# --diagram permits every mode, and --diagram-only permits all except off.
-
-# Sequence eligibility requires these non-test file/module floors plus a cross-module
-# import edge. [tool.daydream.diagram] may override min_code_files/min_modules.
-DEFAULT_DIAGRAM_MIN_CODE_FILES: int = 3
-DEFAULT_DIAGRAM_MIN_MODULES: int = 2
-
-# Flowchart eligibility floor: some changed function must gain or modify at
-# least this many branch points inside head-side changed hunks. Overridable via
-# ``[tool.daydream.diagram] min_branch_points``.
-DEFAULT_DIAGRAM_MIN_BRANCH_POINTS: int = 3
-
-# Apply caps after grounding/pruning and before omission floors; renderers recheck.
-# Count every dropped element in capped and report it in the rendered footer.
-DIAGRAM_MAX_PARTICIPANTS: int = 10
-DIAGRAM_MAX_MESSAGES: int = 40
-DIAGRAM_MAX_BLOCKS: int = 8
-DIAGRAM_MAX_NODES: int = 25
-DIAGRAM_MAX_EDGES: int = 40
-
-# Label length caps, applied by the renderers' sanitizer after control
-# characters and mermaid metacharacters are stripped.
-DIAGRAM_LABEL_CAP_PARTICIPANT: int = 40
-DIAGRAM_LABEL_CAP_MESSAGE: int = 80
-DIAGRAM_LABEL_CAP_NODE: int = 60
-DIAGRAM_LABEL_CAP_EDGE: int = 30
 
 
 def system1_flag_enabled(env: Mapping[str, str] | None = None, key: str = "DAYDREAM_SYSTEM1_ENABLED") -> bool:

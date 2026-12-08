@@ -6,10 +6,6 @@
       {
         "name": "_check_workflows",
         "complexity": 16
-      },
-      {
-        "name": "_workflow_contract_intact",
-        "complexity": 17
       }
     ]
   },
@@ -118,90 +114,6 @@
     ]
   },
   {
-    "path": "daydream/deep/diagram_grounding/flowchart.py",
-    "file_name": "flowchart.py",
-    "functions": [
-      {
-        "name": "_ground_node",
-        "complexity": 25
-      },
-      {
-        "name": "ground_flowchart",
-        "complexity": 48
-      }
-    ]
-  },
-  {
-    "path": "daydream/deep/diagram_grounding/sequence.py",
-    "file_name": "sequence.py",
-    "functions": [
-      {
-        "name": "_ground_message",
-        "complexity": 22
-      },
-      {
-        "name": "_ground_participants",
-        "complexity": 26
-      },
-      {
-        "name": "ground_sequence",
-        "complexity": 31
-      }
-    ]
-  },
-  {
-    "path": "daydream/deep/diagram_render.py",
-    "file_name": "diagram_render.py",
-    "functions": [
-      {
-        "name": "render_flowchart_mermaid",
-        "complexity": 17
-      },
-      {
-        "name": "_block_ownership",
-        "complexity": 21
-      },
-      {
-        "name": "render_sequence_mermaid",
-        "complexity": 26
-      }
-    ]
-  },
-  {
-    "path": "daydream/deep/diagram_schema.py",
-    "file_name": "diagram_schema.py",
-    "functions": [
-      {
-        "name": "_coerce_blocks",
-        "complexity": 17
-      }
-    ]
-  },
-  {
-    "path": "daydream/deep/diagram_steps.py",
-    "file_name": "diagram_steps.py",
-    "functions": [
-      {
-        "name": "_run_diagram_kind",
-        "complexity": 25
-      },
-      {
-        "name": "_run_diagram_step",
-        "complexity": 32
-      }
-    ]
-  },
-  {
-    "path": "daydream/deep/diagram_trigger.py",
-    "file_name": "diagram_trigger.py",
-    "functions": [
-      {
-        "name": "count_function_branch_points",
-        "complexity": 21
-      }
-    ]
-  },
-  {
     "path": "daydream/deep/fix_state.py",
     "file_name": "fix_state.py",
     "functions": [
@@ -301,7 +213,7 @@
     "functions": [
       {
         "name": "finalize_review",
-        "complexity": 19
+        "complexity": 18
       },
       {
         "name": "_author_description",
@@ -368,16 +280,12 @@
     "file_name": "findings.py",
     "functions": [
       {
-        "name": "_validate_artifact",
-        "complexity": 19
-      },
-      {
         "name": "load_findings_artifact",
         "complexity": 21
       },
       {
         "name": "write_findings_artifact",
-        "complexity": 36
+        "complexity": 31
       }
     ]
   },
@@ -750,20 +658,6 @@
       {
         "name": "collect_supporting_candidates",
         "complexity": 18
-      }
-    ]
-  },
-  {
-    "path": "daydream/reviews/diagrams.py",
-    "file_name": "diagrams.py",
-    "functions": [
-      {
-        "name": "_diagram_head_evidence_problem",
-        "complexity": 47
-      },
-      {
-        "name": "validate_diagram_payload",
-        "complexity": 61
       }
     ]
   },

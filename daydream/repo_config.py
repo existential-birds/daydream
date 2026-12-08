@@ -16,9 +16,6 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from daydream.config import (
-    DEFAULT_DIAGRAM_MIN_BRANCH_POINTS,
-    DEFAULT_DIAGRAM_MIN_CODE_FILES,
-    DEFAULT_DIAGRAM_MIN_MODULES,
     DEFAULT_GROUP_MAX_SERIAL_ITEMS,
     DEFAULT_GROUP_MAX_WALL_S,
     DEFAULT_QUALITY_GATE_ENABLED,
@@ -100,17 +97,6 @@ class TestConfig(StrictModel):
     required_suites: list[str] = []
 
 
-class DiagramConfig(StrictModel):
-    """Grounded diagram policy (``[diagram]``); forcing a kind is CLI-only."""
-
-    mode: Literal["auto", "off"] | None = None
-    min_code_files: Positive = DEFAULT_DIAGRAM_MIN_CODE_FILES
-    min_modules: Positive = DEFAULT_DIAGRAM_MIN_MODULES
-    min_branch_points: Positive = DEFAULT_DIAGRAM_MIN_BRANCH_POINTS
-    # Empty roots inherit Improve's roots, then layout inference.
-    service_roots: list[str] = []
-
-
 class ImproveGitHubConfig(StrictModel):
     """Improve issue publication requires an explicit opt-in."""
 
@@ -149,7 +135,6 @@ class RepoConfig(StrictModel):
     review_profile: Annotated[str, Field(min_length=1)] | None = None
     fix: FixConfig = FixConfig()
     test: TestConfig = TestConfig()
-    diagram: DiagramConfig = DiagramConfig()
     improve: ImproveConfig = ImproveConfig()
     workspace: WorkspaceConfig = WorkspaceConfig()
 

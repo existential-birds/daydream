@@ -2,7 +2,7 @@
 
 ``publish_review`` is the one submission path. A live review places its findings in
 this checkout first (``publish_sealed_review``); a findings artifact arrives placed and
-is reconciled against prior bot comments (``findings.publish_findings_artifact``).
+is reconciled against prior bot comments (``commands.admin.publish_findings_artifact``).
 """
 
 from __future__ import annotations
@@ -68,7 +68,6 @@ class ReviewSubmission:
     run_info: str
     renderers: ReviewRenderers = DEFAULT_RENDERERS
     approve: bool = False
-    diagram_blocks: str | None = None
     review_warnings: tuple[str, ...] = ()
     review_summary: str | None = None
 
@@ -89,8 +88,7 @@ def review_body(submission: ReviewSubmission, placements: tuple[FindingPlacement
         findings=tuple(SummaryFinding(placement.finding, submission.renderers.render_finding(placement, "summary")
                                       + f"\n{finding_marker(placement.finding.fingerprint)}")
                        for placement in placements if isinstance(placement, SummaryOnly)),
-        review_info=f"<details>\n<summary>Run details</summary>\n\n{info}\n\n</details>",
-        diagrams=submission.diagram_blocks or None))
+        review_info=f"<details>\n<summary>Run details</summary>\n\n{info}\n\n</details>"))
     notice = submission.review_summary or (
         render_github_review_context(None, review_warnings=submission.review_warnings)
         if submission.review_warnings else "")
@@ -185,7 +183,7 @@ def publish_review(client: GitHubClient, submission: ReviewSubmission, policy: P
                    console: Console) -> PublishResult:
     """Gate, optionally confirm, revalidate and submit one review; report the outcome on ``console``."""
     pr = submission.pr
-    if not (submission.placements or submission.approve or submission.diagram_blocks
+    if not (submission.placements or submission.approve
             or submission.review_warnings or submission.review_summary):
         notice = (superseding_notice(client, pr, author=policy.author, console=console)
                   if policy.author is not None and policy.complete and not policy.has_findings else None)
@@ -243,7 +241,6 @@ class SealedReview:
     complete: bool = True
     findings_readable: bool = True
     approve_on_clean: bool = False
-    diagram_blocks: str | None = None
     review_warnings: tuple[str, ...] = ()
     review_summary: str | None = None
 
@@ -318,7 +315,7 @@ def publish_sealed_review(review: SealedReview, target: LiveTarget, *, auth: Git
     diff = target.snapshot_diff if target.snapshot_diff is not None else pr_diff(git, pr, client=client)
     submission = ReviewSubmission(
         pr=pr, placements=place_findings(git, pr.head_sha, findings, diff=diff), run_info=review.run_info,
-        renderers=review.renderers, diagram_blocks=review.diagram_blocks, review_warnings=review.review_warnings,
+        renderers=review.renderers, review_warnings=review.review_warnings,
         review_summary=review.review_summary,
         approve=review.approve_on_clean and review.complete and not review.review_warnings
         and not any(finding.blocks_approval for finding in findings))

@@ -342,34 +342,10 @@ def _check_permissions(creds: AppCredentials | None) -> Check:
     )
 
 
-#: The exact vocabulary of the review workflow's optional ``command`` dispatch
-#: input. Mirrors ``options: [review, sequence, flowchart]`` in the packaged
-#: ``daydream-review.yml``: `review` is the full review, the other two are
-#: diagram-only passes over the same approved head.
-_WORKFLOW_COMMAND_OPTIONS = ("review", "sequence", "flowchart")
-
-
-def _command_input_intact(spec: Any) -> bool:
-    """Allow an absent optional selector, or a choice restricted to approved commands.
-
-    A free-form selector or extra choice could dispatch a run the maintainer
-    did not approve.
-    """
-    if spec is None:
-        return True
-    if not isinstance(spec, dict) or spec.get("type") != "choice":
-        return False
-    options = spec.get("options")
-    if not isinstance(options, list):
-        return False
-    return sorted(str(option) for option in options) == sorted(_WORKFLOW_COMMAND_OPTIONS)
-
-
 def _workflow_contract_intact(name: str, content: str) -> bool:
     """Check the parsed workflow's approval boundary; invalid/unknown files fail.
 
     Reviews require approved_head_sha and may not trigger on pull_request.
-    An optional command selector must retain exactly the approved choices.
     Every command dispatch must bind the live API-resolved HEAD_SHA; post runs
     must follow workflow_run completion. Comments cannot satisfy these checks.
     """
@@ -391,9 +367,7 @@ def _workflow_contract_intact(name: str, content: str) -> bool:
             return False
         dispatch = triggers.get("workflow_dispatch")
         inputs = dispatch.get("inputs") if isinstance(dispatch, dict) else None
-        if not isinstance(inputs, dict) or "approved_head_sha" not in inputs:
-            return False
-        return _command_input_intact(inputs.get("command"))
+        return isinstance(inputs, dict) and "approved_head_sha" in inputs
     if name == "daydream-command.yml":
         # The single approval point: every review dispatch must bind the live
         # PR head to the approved_head_sha input. Require the binding itself —

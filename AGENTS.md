@@ -91,7 +91,7 @@ before fixes. Improve currently requires Claude for
 every model phase because it needs the snapshot-root tool boundary.
 
 ```text
-cli.py / commands/ → RunSpec → runner.run(spec, hooks) → deep/orchestrator.run_review | run_diagram
+cli.py / commands/ → RunSpec → runner.run(spec, hooks) → deep/orchestrator.run_review
                                                     → improve/orchestrator.run_improve
 orchestrator steps → phases/ → agent.run_agent() → Backend.execute()
 ```
@@ -110,7 +110,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `evidence/`, `observability/` | Typed local evidence records, the attempt accumulator and usage billing; per-run tracing as a one-way `TraceSink` projection |
 | `artifacts/`, `workspace.py` | Private workspace root and lock, run sessions, parking/publication/retention, and operational worktrees |
 | `git/` | The Git subprocess boundary (`GitRepo`), the one `IsolatedRepo` snapshot engine, worktree state, and the httpx `GitHubClient` |
-| `review_publish/`, `diff_parser.py`, `findings.py`, `reconcile.py`, `reviews/diagrams.py` | One `ReviewFinding` model and its placements, the one unified-diff parser, the findings handoff artifact, prior-comment reconciliation and review publication |
+| `review_publish/`, `diff_parser.py`, `findings.py`, `reconcile.py` | One `ReviewFinding` model and its placements, the one unified-diff parser, the findings handoff artifact, prior-comment reconciliation and review publication |
 | `dataset*.py`, `training/`, `eval/` | Frozen records/Hub exchange, corpus projection, deterministic analysis |
 | `run_bundle.py` | The `--dump-artifacts` bundle of one frozen run |
 
@@ -156,7 +156,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 - `item_uid` identifies a finding and integer `id` is its renumberable display
   position ([finding identity](docs/extensions.md#finding-identity)). Preserve
   identities through rewriting; content fingerprints answer similarity, not identity.
-- Compute diff keys, coverage and diagram inputs from the full captured patch
+- Compute diff keys and coverage from the full captured patch
   (`ReviewInput.snapshot_diff`).
 - Preserve admitted findings and truthful incomplete coverage on review failure.
   Validate submitted source references atomically against frozen side/range identities.
@@ -216,8 +216,7 @@ rules in these owners rather than expanding this file with defaults and inventor
 | Finding identity | [Finding identity](docs/extensions.md#finding-identity), [built-in flow steps](docs/extensions.md#built-in-flows-and-steps); `deep/records.py` owns item identity |
 | Fix, verify, test, commit, remote CI | [Flow gates](docs/extensions.md#built-in-flows-and-steps), [validation contracts](docs/runtime.md#validation-and-repair), [repair jobs](docs/extensions.md#repair-jobs-test-step) |
 | Artifacts, sanctioned inputs, recovery | [Working artifact paths](docs/extensions.md#working-artifact-paths), [artifact contracts](docs/runtime.md#artifacts-and-recovery), [terminal findings](docs/runtime.md#terminal-review-findings-contract) |
-| Diagrams | [Diagram contract](docs/runtime.md#diagrams), [diagram-only flow](docs/extensions.md#diagram); `deep/diagram_grounding/` is the drawing authority, models supply JSON specs and the host renders Mermaid |
 | Tracing, timing, billing | [Observability](docs/observability.md); tracing is operator-controlled and owns a per-run provider, never a global provider or `Traceloop.init()` |
-| Improve audit/plans | [Improve implementation](daydream/improve/), [Improve flow](docs/extensions.md#improve); `services.py` owns shared service discovery |
+| Improve audit/plans | [Improve implementation](daydream/improve/), [Improve flow](docs/extensions.md#improve); `services.py` owns service discovery |
 | Capture, harvest, adjudication, dataset publication, corpus projection | [Research](README.md#research), [record dataset workflow](docs/runbooks/record-dataset.md); preserve immutable evidence, repository provenance, and C5 benchmark isolation |
 | Bot/workflow publication or CI policy | [Packaged workflows](daydream/templates/workflows/README.md), [self-hosted bot](docs/self-hosted-bot-setup.md), [CI spend policy](.github/workflows/README.md#ci-spend-policy) |

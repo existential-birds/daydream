@@ -30,9 +30,8 @@ DAYDREAM_REPO_URL = "https://github.com/existential-birds/daydream"
 # Version-stable prefix: matching it (not the pinned footer) recognises any release's comments.
 DAYDREAM_FOOTER_PREFIX = "<sub>🧙 Posted by [daydream v"
 DAYDREAM_FOOTER = f"{DAYDREAM_FOOTER_PREFIX}{daydream.__version__}]({DAYDREAM_REPO_URL})</sub>"
-# Hidden markers in posted bodies let later runs recognise their own findings and diagrams.
+# Hidden markers in posted bodies let later runs recognise their own findings.
 FINDING_MARKER_RE = re.compile(r"<!-- daydream-finding: ([0-9a-f]{64}) -->")
-DIAGRAM_MARKER_RE = re.compile(r"<!-- daydream-diagram: ([a-z]+) ([0-9a-f]{7,40}) -->")
 _PLACEMENT_NOTE = "**Placement:** posted on line "
 FALLBACK_RUN_INFO = "*run details unavailable*"
 _ANCHOR_TOKEN = re.compile(r"`([^`\n]{3,80})`|\b([A-Za-z_][A-Za-z0-9_]{4,})\b")
@@ -44,14 +43,6 @@ def finding_marker(fingerprint: str) -> str:
 
 def parse_finding_markers(text: str) -> list[str]:
     return FINDING_MARKER_RE.findall(text)
-
-
-def diagram_marker(kind: str, head_sha: str) -> str:
-    return f"<!-- daydream-diagram: {kind} {head_sha} -->"
-
-
-def parse_diagram_markers(text: str) -> list[tuple[str, str]]:
-    return DIAGRAM_MARKER_RE.findall(text)
 
 
 def extract_anchors(text: str, *, prefer_quoted: bool = False) -> list[str]:
@@ -340,11 +331,10 @@ class SummaryFinding:
 
 @dataclass(frozen=True)
 class SummaryContext:
-    """Summary-renderer input with optional host-grounded diagram blocks."""
+    """Summary-renderer input."""
 
     findings: tuple[SummaryFinding, ...]
     review_info: str
-    diagrams: str | None = None
 
 
 def default_render_finding(finding: ReviewFinding, ctx: FindingRenderContext) -> str:
@@ -361,14 +351,14 @@ def default_render_finding(finding: ReviewFinding, ctx: FindingRenderContext) ->
 
 
 def default_render_summary(ctx: SummaryContext) -> str:
-    """Body-only findings grouped by file, diagrams, then run details."""
+    """Body-only findings grouped by file, then run details."""
     grouped: dict[str, list[str]] = {}
     for entry in ctx.findings:
         grouped.setdefault(entry.finding.path, []).append(entry.body_block)
     section = "\n".join(["<details>", f"<summary>Additional findings ({len(ctx.findings)})</summary>",
                          *(f"\n#### `{path}` ({len(blocks)})\n\n" + "\n\n---\n\n".join(blocks)
                            for path, blocks in grouped.items()), "\n</details>"]) if ctx.findings else ""
-    return "\n\n".join(part for part in (section, ctx.diagrams, ctx.review_info) if part)
+    return "\n\n".join(part for part in (section, ctx.review_info) if part)
 
 
 @dataclass(frozen=True)

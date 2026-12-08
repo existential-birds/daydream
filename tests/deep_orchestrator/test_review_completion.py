@@ -66,7 +66,7 @@ class ReviewRun:
     def load(self) -> dict[str, Any]:
         artifact = load_findings_artifact(self.output, expected_repo='o/r', expected_pr_number=7,
                                          expected_head_sha=self.pr.head_sha)
-        assert artifact.schema_version == 6 and artifact.head_sha == self.pr.head_sha
+        assert artifact.schema_version == 8 and artifact.head_sha == self.pr.head_sha
         data: dict[str, Any] = json.loads(self.output.read_text())
         revision = data['terminal_result']['analyzed_revision']
         assert (data['head_sha'], revision['head_sha'], revision['merge_base_sha']) == (
@@ -240,7 +240,7 @@ async def test_snapshot_boundaries(
         def post(artifact: Path = review.output, **facts: Any) -> int:
             event = ArtifactEvent(**{'pr_number': 7, 'head_sha': review.pr.head_sha, 'repo': 'o/r',
                                      'approve_on_clean': True, **facts})
-            return publish_findings_artifact(review.repo, artifact, event, auth=None,
+            return publish_findings_artifact(artifact, event, auth=None,
                                              console=Console(file=printed, width=200))
 
         produced = len(fake_gh.requests())
@@ -311,7 +311,7 @@ async def test_snapshot_boundaries(
              '.daydream/deep/merged-items.json': '{"items": [{"item_uid": "item:old"}]}\n',
              '.daydream/recommended.patch': 'prior recommended patch\n',
              '.review-output.md': '# Review\n\n## Issues\n1. [obsolete.py:9] PRIOR_FINDING\n\n'
-                                  '## Held Findings\n2. [obsolete.py:10] PRIOR_HELD\n\n## Diagrams\nPRIOR_DIAGRAM\n'}
+                                  '## Held Findings\n2. [obsolete.py:10] PRIOR_HELD\n'}
     for name, text in prior.items():
         path = review.repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -326,7 +326,7 @@ async def test_snapshot_boundaries(
     assert (review.repo / 'api.py').read_text() == 'DIRTY = True\n'
     assert 'DIRTY = True' not in (review.repo / '.daydream/diff.patch').read_text()
     report = (review.repo / '.review-output.md').read_text()
-    assert all(marker not in report for marker in ('PRIOR_FINDING', 'PRIOR_HELD', 'PRIOR_DIAGRAM', '## Change summary'))
+    assert all(marker not in report for marker in ('PRIOR_FINDING', 'PRIOR_HELD', '## Change summary'))
     sealed_empty = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())
     assert sealed_empty['change_summary'] == {'kind': 'unavailable', 'reason': 'no_changes'}
     assert 'Risk: unrated (nothing_reviewed).' in report
@@ -367,7 +367,7 @@ async def test_atomic_public_failure(
         assert json.loads(resealed.read_text())['run_id'] != first
         # Only a registered public name is published, so an earlier build meets nothing it would refuse either.
         assert {path.name for path in (repo / '.daydream').iterdir()} <= {
-            'deep', 'runs', 'diff.patch', 'hunk-index.json'}
+            'deep', 'runs', 'diff.patch'}
         return
     if fault == 'prior-install':
         assert await review.run() == 0
@@ -511,10 +511,13 @@ async def test_finalization_boundary(
         assert data['terminal_result']['analysis_state'] == 'complete'
         return
     if fault == 'pipeline':
-        # A flow step that fails after the review seals it as unfinished, with the failure retained run-wide.
-        def broken_step(*_a: Any, **_k: Any) -> Any:
+        # A flow failure after the review step seals it as unfinished, with the failure retained run-wide.
+        review_step = review_terminal._step_committed_review
+
+        async def broken_step(run: Any) -> Any:
+            await review_step(run)
             raise RuntimeError('flow step failed')
-        review.patch.setattr('daydream.deep.orchestrator._resolved_diagram_mode', broken_step)
+        review.patch.setattr('daydream.deep.orchestrator._step_committed_review', broken_step)
         with pytest.raises(RuntimeError, match='flow step failed'):
             await review.run()
         sealed = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())

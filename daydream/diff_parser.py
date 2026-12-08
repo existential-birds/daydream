@@ -1,26 +1,23 @@
-"""The one unified-diff parser: file blocks, header paths, hunks, added lines and the hunk index.
+"""The one unified-diff parser: file blocks, header paths, hunks and added lines.
 
-Posting, quote scrubbing, coverage, review assignments, verification selection and
-diagram grounding all read changed ranges through this module.
+Posting, quote scrubbing, coverage, review assignments and verification selection
+all read changed ranges through this module.
 """
 
 from __future__ import annotations
 
 import codecs
-import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
-    from pathlib import Path
 
 #: ``@@ -<old_start>[,<old_count>] +<new_start>[,<new_count>] @@``
 HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 PLUS_HEADER = re.compile(r"^\+\+\+ (.+)$", re.MULTILINE)
 MINUS_HEADER = re.compile(r"^--- (.+)$", re.MULTILINE)
-HUNK_INDEX_FILENAME = "hunk-index.json"
 _BLOCK_SPLIT = re.compile(r"^(?=diff --git )", re.MULTILINE)
 _GIT_HEADER = re.compile(r'^diff --git ("(?:[^"\\]|\\.)*"|a/.+?) ("(?:[^"\\]|\\.)*"|b/.+)$', re.MULTILINE)
 _RENAME_TO = re.compile(r"^rename to (.+)$", re.MULTILINE)
@@ -200,20 +197,3 @@ def diff_file_stats(diff: str, assignments: Sequence[Mapping[str, Any]]) -> list
             for path, (added, removed) in counts.items()]
     return sorted(rows, key=churn_key)
 
-
-def write_hunk_index(directory: Path, diff_text: str) -> Path:
-    """Persist path-sorted hunks and totals as ``hunk-index.json``; return its path."""
-    index = {path: {"hunks": [asdict(hunk) for hunk in info.hunks], "added_total": info.added_total,
-                    "removed_total": info.removed_total} for path, info in parse_diff(diff_text).items()}
-    path = directory / HUNK_INDEX_FILENAME
-    path.write_text(json.dumps(index, sort_keys=True, indent=2))
-    return path
-
-
-def load_hunk_ranges(directory: Path) -> dict[str, list[tuple[int, int]]]:
-    """Head-side ranges per file from a persisted index; a missing or malformed index is empty."""
-    try:
-        index = json.loads((directory / HUNK_INDEX_FILENAME).read_text())
-        return {path: [(hunk["new_start"], hunk["new_end"]) for hunk in info["hunks"]] for path, info in index.items()}
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return {}

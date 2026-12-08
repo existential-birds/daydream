@@ -27,11 +27,6 @@ def review_scale_for_diff(diff: str) -> int:
                  if lines > max_lines or size_kib > max_kib), 1)
 
 
-def review_deadline_at(seconds: float, *, diff: str = "", scaled: bool = False) -> float:
-    """A review's one absolute deadline, including queue and retry time; ``scaled`` grows it with the diff."""
-    return clock.monotonic() + seconds * (review_scale_for_diff(diff) if scaled else 1)
-
-
 class ReasonCode(StrEnum):
     """The one public cause vocabulary: every stop's ``code`` and every outcome's reasons."""
 

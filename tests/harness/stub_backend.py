@@ -13,7 +13,6 @@ import pytest
 from daydream.backends import (
     AgentEvent,
     AgentRequest,
-    ContinuationToken,
     InputTransport,
     ResultEvent,
     TextEvent,
@@ -91,28 +90,6 @@ class StubBackend:
         self.runaway_fix_tick: Callable[[], None] | None = None
         # Append a real tracked edit so recommended-change patches can capture it.
         self.fix_edit_line: str | None = None
-        # Per-kind author/repair spec queue; repeat its last entry when exhausted.
-        # An absent queue returns an empty spec, which grounds to an omission.
-        self.diagram_specs: dict[str, list[dict[str, Any]]] = {}
-        # Author continuation required for a repair turn to run.
-        self.diagram_session_id: str | None = None
-        # Diagram kinds whose author turn raises (the fail-open/exit-1 knob).
-        self.diagram_fail: frozenset[str] = frozenset()
-        # Turn counter per kind, so the repair turn reads the next queued spec.
-        self.diagram_turns: dict[str, int] = {}
-
-    @staticmethod
-    def _diagram_dispatch(pl: str) -> tuple[str, bool] | None:
-        """Return (kind, is_repair) from stable role/repair prompt openers."""
-        for kind in ("sequence", "flowchart"):
-            if f"diagram repair turn ({kind})" in pl:
-                return kind, True
-        if "you are the sequence-diagram author for this pull request." in pl:
-            return "sequence", False
-        if "you are the flowchart author for this pull request." in pl:
-            return "flowchart", False
-        return None
-
 
     def bind_review_context(self, original_source: Path) -> dict[str, object]:
         """As a native adapter does, keep the binding for every later invocation of this instance."""
@@ -212,30 +189,6 @@ class StubBackend:
             yield ResultEvent(structured_output=accepted, continuation=None)
             return
         pl = prompt.lower()
-
-        # Return the queued diagram spec and optional repair continuation.
-        dispatch = self._diagram_dispatch(pl)
-        if dispatch is not None:
-            kind, is_repair = dispatch
-            if kind in self.diagram_fail and not is_repair:
-                raise RuntimeError(f"stub: diagram author for {kind} blew up")
-            turn = self.diagram_turns.get(kind, 0)
-            self.diagram_turns[kind] = turn + 1
-            queue = self.diagram_specs.get(kind) or []
-            if queue:
-                spec = queue[min(turn, len(queue) - 1)]
-            elif kind == "sequence":
-                spec = {"participants": [], "messages": [], "blocks": []}
-            else:
-                spec = {"root": None, "nodes": [], "edges": []}
-            yield TextEvent(text="")
-            yield ResultEvent(structured_output=spec,
-                continuation=(ContinuationToken(backend="claude", data={"session_id": self.diagram_session_id})
-                    if self.diagram_session_id
-                    else None
-                ),
-            )
-            return
 
         # Specialists emit structured payloads plus raw JSON text, which the
         # production display gate must suppress.

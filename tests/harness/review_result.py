@@ -20,12 +20,8 @@ def terminal_result(state: str = "complete", *, head_sha: str = "h" * 40, run_id
     }).model_dump(mode="json")
 
 
-def findings_artifact(
-    findings: Iterable[dict[str, Any]] = (), *, kind: str = "review", **fields: Any,
-) -> dict[str, Any]:
+def findings_artifact(findings: Iterable[dict[str, Any]] = (), **fields: Any) -> dict[str, Any]:
     artifact = {"schema_version": FINDINGS_SCHEMA_VERSION, "repo": "o/r", "pr_number": 7, "head_sha": "h" * 40,
-                "findings": list(findings),
-                "kind": kind, "run_info": None, "review_warnings": [], "diagrams": None, **fields}
-    if kind == "review":
-        artifact.setdefault("terminal_result", terminal_result(head_sha=artifact["head_sha"]))
+                "findings": list(findings), "run_info": None, "review_warnings": [], **fields}
+    artifact.setdefault("terminal_result", terminal_result(head_sha=artifact["head_sha"]))
     return artifact

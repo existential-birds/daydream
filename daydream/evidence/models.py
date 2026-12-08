@@ -34,7 +34,6 @@ class DaydreamPhase(StrEnum):
     AUDIT = "audit"
     VET = "vet"
     PLAN_WRITE = "plan_write"
-    DIAGRAM = "diagram"
     MERGE = "merge"
     TEST_EXECUTION = "test-execution"
     HOOK_RUN = "hook-run"
@@ -52,7 +51,6 @@ class DaydreamRunFlow(StrEnum):
     DEEP = "deep"
     CUSTOM = "custom"
     IMPROVE = "improve"
-    DIAGRAM = "diagram"
     COMMITTED_REVIEW = "committed-review"
 
 

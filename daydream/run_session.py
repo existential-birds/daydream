@@ -21,7 +21,6 @@ from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
 from daydream.review_profile import Pipeline, ResolvedProfile, build_default_profile
 from daydream.run_spec import (
-    DiagramOnlyMode,
     DiscoverRepo,
     FindingsExportMode,
     FixLoopMode,
@@ -114,7 +113,7 @@ class GitHubTarget:
 def posts_to_github(spec: RunSpec, repo: RepoConfig) -> bool:
     """Whether the run may write to GitHub, which decides whether an App session mints a token."""
     match spec.mode:
-        case PRCommentMode() | DiagramOnlyMode() | FixLoopMode():
+        case PRCommentMode() | FixLoopMode():
             return True
         case LocalReviewMode() | FindingsExportMode():
             return False

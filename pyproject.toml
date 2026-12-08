@@ -209,7 +209,6 @@ forbidden_modules = [
     "daydream.eval",
     "daydream.observability",
     "daydream.evidence",
-    "daydream.reviews",
     "daydream.runner",
     "daydream.committed_review",
     "daydream.agent",
@@ -245,11 +244,6 @@ ignore_imports = [
     "daydream.phases.repair_checkpoint -> daydream.deep.artifacts",  # #2066
     "daydream.phases.test_evidence -> daydream.deep.evidence_reuse",  # #2066
     "daydream.phases.testing -> daydream.deep.repair_job",  # #2066
-    # Wave 3: diagram extraction (#2067)
-    "daydream.reviews.diagrams -> daydream.agent",  # #2067
-    "daydream.reviews.diagrams -> daydream.deep.diagram_grounding",  # #2067
-    "daydream.reviews.diagrams -> daydream.deep.diagram_render",  # #2067
-    "daydream.reviews.diagrams -> daydream.deep.diagram_schema",  # #2067
     # Wave 3: improve extraction (#2068)
     "daydream.review_profile -> daydream.improve.prompts",  # #2068
     # Wave 3: dataset & training extraction (#2069)

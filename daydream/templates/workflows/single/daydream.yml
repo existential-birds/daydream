@@ -32,8 +32,7 @@ on:
 permissions: {}
 
 jobs:
-  # Accepts a trusted bot command (`review`, `add sequence diagram`, or
-  # `add flowchart`) and resolves its immutable target head.
+  # Accepts a trusted `@<bot> review` command and resolves its immutable target head.
   # Holds the App key for API reads and the acknowledgement, but never checks
   # out code, so it may be privileged.
   gate:
@@ -48,22 +47,12 @@ jobs:
       pr_number: ${{ steps.decide.outputs.pr_number }}
       approved_head_sha: ${{ steps.decide.outputs.approved_head_sha }}
       approved_at: ${{ steps.decide.outputs.approved_at }}
-      # Read from the match step (not decide): the match snippet always writes
-      # `command=`, so this output is defined even on a non-matching comment.
-      command: ${{ steps.match.outputs.command }}
     steps:
-      # Three commands are recognized, in precedence order: `review`,
-      # `add sequence diagram` (alias `add sequence`), and `add flowchart`.
       # The comment body is untrusted and reaches the shell via `env:` only,
       # never `${{ }}` interpolation (footgun 2); matching is case-sensitive and
       # only the fixed token is ever read, so no comment text reaches a `run:`
-      # body or a prompt. `command` is ALWAYS written (empty on no match) so the
-      # gate job can expose it as an unconditional output; `matched` stays the
-      # gate. Accepted caveat: the sequence veto is evaluated over the whole
-      # body, so a body carrying BOTH a valid and a malformed sequence mention
-      # (e.g. `add sequence` plus `add sequence diagrams`) fails closed —
-      # nothing runs and the maintainer retries with a single clean command.
-      - name: Match bot command
+      # body or a prompt.
+      - name: Match review command
         id: match
         env:
           BODY: ${{ github.event.comment.body }}
@@ -72,23 +61,11 @@ jobs:
           # Single-quoted sed script holds literal regex metacharacters, not shell expansions.
           # shellcheck disable=SC2016
           ESCAPED_HANDLE=$(printf '%s' "$BOT_HANDLE" | sed 's/[].[\*^$()+?{}|\\]/\\&/g')
-          MENTION="(^|[[:space:]])@${ESCAPED_HANDLE}[[:space:]]+"
-          body_has() { printf '%s' "$BODY" | grep -Eq "${MENTION}$1"; }
-          COMMAND=""
-          if body_has 'review([[:space:]]|$)'; then
-            COMMAND=review
-          elif body_has 'add[[:space:]]+sequence([[:space:]]+diagram)?([[:space:]]|$)' \
-            && ! body_has 'add[[:space:]]+sequence[[:space:]]+diagram[^[:space:]]'; then
-            COMMAND=sequence
-          elif body_has 'add[[:space:]]+flowchart([[:space:]]|$)'; then
-            COMMAND=flowchart
-          fi
-          if [ -n "$COMMAND" ]; then
+          if printf '%s' "$BODY" | grep -Eq "(^|[[:space:]])@${ESCAPED_HANDLE}[[:space:]]+review([[:space:]]|$)"; then
             echo "matched=true" >> "$GITHUB_OUTPUT"
           else
             echo "matched=false" >> "$GITHUB_OUTPUT"
           fi
-          echo "command=$COMMAND" >> "$GITHUB_OUTPUT"
 
       # Mint the App token before resolving the trusted target and acknowledging
       # the command. The token never appears in a run: body.
@@ -157,7 +134,6 @@ jobs:
       PR_NUMBER: ${{ needs.gate.outputs.pr_number }}
       APPROVED_HEAD_SHA: ${{ needs.gate.outputs.approved_head_sha }}
       APPROVED_AT: ${{ needs.gate.outputs.approved_at }}
-      COMMAND: ${{ needs.gate.outputs.command }}
     steps:
       - name: Verify approved PR head and resolve base ref
         id: pr
@@ -237,11 +213,7 @@ jobs:
         # executable code.
         run: uv tool install --python 3.14 git+https://github.com/existential-birds/daydream@DAYDREAM_RELEASE_COMMIT
 
-      # The gate's matched `command` selects the run. `review` runs the default
-      # review, which writes only the findings artifact; `sequence` / `flowchart`
-      # run diagram-only over the same approved head. An unrecognized value fails
-      # closed rather than silently falling back to a different
-      # (credential-bearing) run than the one the maintainer approved.
+      # The default review writes only the findings artifact.
       - name: Run daydream
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -250,22 +222,9 @@ jobs:
           APPROVED_HEAD_SHA: ${{ needs.gate.outputs.approved_head_sha }}
         run: |
           mkdir -p findings
-          case "$COMMAND" in
-            review)
-              daydream --non-interactive --pr-number "$PR_NUMBER" \
-                --approved-head-sha "$APPROVED_HEAD_SHA" \
-                --findings-out findings/findings.json --base "origin/$BASE_REF" .
-              ;;
-            sequence|flowchart)
-              daydream --diagram-only "$COMMAND" --non-interactive --pr-number "$PR_NUMBER" \
-                --approved-head-sha "$APPROVED_HEAD_SHA" \
-                --findings-out findings/findings.json --base "origin/$BASE_REF" .
-              ;;
-            *)
-              echo "Unsupported command: $COMMAND" >&2
-              exit 1
-              ;;
-          esac
+          daydream --non-interactive --pr-number "$PR_NUMBER" \
+            --approved-head-sha "$APPROVED_HEAD_SHA" \
+            --findings-out findings/findings.json --base "origin/$BASE_REF" .
 
       # Any analyze failure (drift or otherwise) leaves the PR number where
       # surface-failure can resolve it: the drift branches write an
@@ -297,11 +256,9 @@ jobs:
           path: findings/
 
   # Posts the findings as the operator's App bot. Holds the App key, so it NEVER
-  # checks out PR code — it installs the reviewed diagram-capable revision and
-  # consumes only the passive findings artifact, validated by `daydream
-  # post-findings` against a strict schema and the LIVE PR head (the trust anchor).
-  # A rendered diagram's citations are re-read from the contents API at that head
-  # SHA (the minted token's `contents: read`), so that validation needs no checkout.
+  # checks out PR code — it installs the reviewed revision and consumes only the
+  # passive findings artifact, validated by `daydream post-findings` against a
+  # strict schema and the LIVE PR head (the trust anchor).
   post:
     needs: [gate, analyze]
     if: needs.gate.outputs.proceed == 'true' && needs.analyze.result == 'success'

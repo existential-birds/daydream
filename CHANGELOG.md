@@ -27,6 +27,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `deep/dependency.py` becomes `daydream/import_graph.py`
   ([#2065](https://github.com/existential-birds/daydream/issues/2065)).
 
+### Removed
+
+- **BREAKING — diagrams:** Remove the default-off grounded Mermaid diagram compiler from core `daydream`
+  (`deep/diagram_*`, `deep/diagram_grounding/`, `reviews/diagrams.py` and its System 1 gate). The `--diagram` and
+  `--diagram-only` flags, `DiagramOnlyMode`, `ReviewOptions.diagram`, the `[diagram]` repository table,
+  `DAYDREAM_SYSTEM1_DIAGRAM_THRESHOLD`, `SummaryContext.diagrams` and `post-findings --target` are gone; an existing
+  `[diagram]` table is now an unknown-key error. The packaged bot workflows serve only `@<bot> review`, so rerun
+  `daydream setup` to replace installed `add sequence` / `add flowchart` commands. Findings artifacts drop `kind` and
+  `diagrams` and move from schema 6 to 8, and immutable PR exports from 7 to 9; `post-findings` refuses an earlier
+  artifact with `artifact failed schema validation: unsupported schema version 6`. Tree-sitter statement
+  classification that only diagram grounding used is removed with it
+  ([#2067](https://github.com/existential-birds/daydream/issues/2067)).
+
 ## [0.46.0] - 2026-12-08
 
 ### Added

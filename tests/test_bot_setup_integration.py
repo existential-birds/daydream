@@ -157,9 +157,9 @@ def test_verify_healthy_install_passes_all_checks(
 
 @pytest.mark.parametrize(("target", "old", "new"),
     [pytest.param("daydream-review.yml",
-            "        type: choice\n        options: [review, sequence, flowchart]\n",
-            "        type: string\n",
-            id="unbounded-command-input",
+            "on:\n  workflow_dispatch:\n",
+            "on:\n  pull_request:\n  workflow_dispatch:\n",
+            id="automatic-pr-review",
         ), pytest.param("daydream-command.yml",
             '            -f approved_head_sha="$HEAD_SHA" \\\n',
             "", id="head-binding-removed",
@@ -169,7 +169,7 @@ def test_verify_healthy_install_passes_all_checks(
 def test_verify_rejects_workflow_that_loosens_the_command_contract(
     fake_gh: FakeGh, repo_with_origin: Path, target: str, old: str, new: str
 ) -> None:
-    """Reject automatic PR review, an unbounded command selector, and missing approved-head binding."""
+    """Reject automatic PR review and a missing approved-head binding."""
 
     fake_gh.set_response("GET", _RELEASE_TAG, value={"sha": _RELEASE_COMMIT})
     _install_workflows(repo_with_origin, drift=(target, old, new), message="add loosened workflows")
@@ -200,11 +200,6 @@ def test_verify_accepts_customized_workflow_with_intact_gate(fake_gh: FakeGh, re
     assert workflows_check.passed is True
     assert "daydream-review.yml" in workflows_check.detail
     assert "intentionally unsupported" in workflows_check.detail
-    # Automatic pull_request review is never an intact gate, whatever else is customized.
-    review = (repo_with_origin / ".github/workflows/daydream-review.yml").read_text()
-    assert bot_setup._workflow_contract_intact("daydream-review.yml", review)
-    assert not bot_setup._workflow_contract_intact(
-        "daydream-review.yml", review.replace("on:\n", "on:\n  pull_request:\n", 1))
 
 def test_land_workflows_warns_before_overwriting_customized_workflow(
     fake_gh: FakeGh, repo_with_origin: Path, monkeypatch: pytest.MonkeyPatch,

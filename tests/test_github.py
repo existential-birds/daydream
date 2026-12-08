@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import base64
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 
-from daydream.git.github import GitHubClient, file_at_ref
+from daydream.git.github import GitHubClient
 from daydream.git.models import (
     DeadlineExpired,
     EnvTokenAuth,
@@ -17,9 +16,7 @@ from daydream.git.models import (
     GitHubPageLimits,
     GitHubRequestBudget,
     GitTimeoutError,
-    PathAbsentError,
     RateLimitError,
-    RepoId,
 )
 
 if TYPE_CHECKING:
@@ -107,21 +104,3 @@ async def test_bounded_reads_fail_closed_at_shape_and_limit_boundaries(fake_gh: 
     assert excinfo.value.status == 404
 
 
-def test_file_at_ref_validates_before_requests_and_reads_past_the_inline_ceiling(fake_gh: FakeGh) -> None:
-    """Ref and model-derived path become endpoint text only once valid; a route name is percent-encoded,
-    an oversized file is read through its blob, and only 404 proves absence."""
-    client, repo, sha = GitHubClient(), RepoId.require("o/r"), "a" * 40
-    for ref, path in [("main", "a.py"), (sha, "../../etc/passwd")]:
-        with pytest.raises(GitError):
-            file_at_ref(client, repo, ref, path)
-    assert fake_gh.requests() == []
-
-    contents = "repos/o/r/contents/routes/users.%24id/%5Bslug%5D/%2Bpage.ts"
-    fake_gh.set_response("GET", contents, {"type": "file", "sha": "c" * 40, "encoding": "none"})
-    fake_gh.set_response("GET", "repos/o/r/git/blobs/" + "c" * 40,
-                         {"encoding": "base64", "content": base64.b64encode(b"large file\n").decode()})
-    assert file_at_ref(client, repo, sha, "routes/users.$id/[slug]/+page.ts") == b"large file\n"
-    assert next((call.endpoint, call.query) for call in fake_gh.calls("GET")) == (contents, f"ref={sha}")
-    fake_gh.set_response("GET", "repos/o/r/contents/gone.py", None)
-    with pytest.raises(PathAbsentError):
-        file_at_ref(client, repo, sha, "gone.py")
