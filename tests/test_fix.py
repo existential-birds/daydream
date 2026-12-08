@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from daydream.fix import finalize as cp
-from daydream.fix.confine import FixCycle, FixFootprintEvent, enforce_footprint, restore_generated
+from daydream.fix.confine import FixCycle, FixFootprintEvent, confine
 from daydream.fix.dispatch import group_items
 from daydream.fix.heal import Healer, classify_repair
 from daydream.fix.models import (
@@ -59,6 +59,19 @@ def _seed(repo: Path, files: dict[str, bytes]) -> None:
         (repo / name).write_bytes(content)
     git(repo, "add", ".")
     commit(repo, "seed")
+
+
+def _hook(repo: Path, name: str, body: str) -> None:
+    path = repo / ".git" / "hooks" / name
+    path.write_text(f"#!/bin/sh\n{body}")
+    path.chmod(0o755)
+
+
+def _feature_remote(repo: Path, tmp_path: Path) -> Path:
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "--bare", "-q", str(remote))
+    git(repo, "checkout", "-q", "-b", "feature")
+    return remote
 
 
 def _cycle(repo: Path, reviewed: set[str], items: list[FixItem] | None = None) -> FixCycle:
@@ -163,7 +176,7 @@ def test_enforce_footprint_restores_outside_edits_and_protected_untracked_state_
     residual = git_repo / "odd\n$(ignored).txt"
     residual.write_bytes(b"remove me")
 
-    assert enforce_footprint(cycle, phase="fix", round_number=1)
+    assert confine(cycle, phase="fix", round_number=1)
     assert (git_repo / "allowed.txt").read_bytes() == b"authorized\n"
     assert (scratch.read_bytes(), stat.S_IMODE(scratch.stat().st_mode)) == (b"\x00user-bytes\xff", 0o640)
     assert link.readlink() == Path("original-target")
@@ -172,10 +185,10 @@ def test_enforce_footprint_restores_outside_edits_and_protected_untracked_state_
     assert {("restore", "scratch.bin"), ("restore", "scratch-link"), ("restore", "outside.txt"),
             ("remove", "odd\n$(ignored).txt")} <= {(event.action, event.path) for event in cycle.footprint.events}
     assert cycle.capture().paths == {"allowed.txt"}
-    assert not enforce_footprint(cycle, phase="fix", round_number=2)
+    assert not confine(cycle, phase="fix", round_number=2)
     git(git_repo, "add", "scratch.bin")  # staging protected untracked bytes fails closed without deleting them
     with pytest.raises(GitError, match="outside the authorized run footprint"):
-        enforce_footprint(cycle, phase="fix", round_number=3)
+        confine(cycle, phase="fix", round_number=3)
     assert scratch.read_bytes() == b"\x00user-bytes\xff"
 
 
@@ -191,8 +204,9 @@ def test_restore_generated_restores_existing_output_and_manifests_but_approves_n
     (git_repo / ".daydream").mkdir()
     (git_repo / ".daydream/scratch.sql").write_bytes(b"-- private\n")
 
-    restored = restore_generated(cycle, phase="test_heal", round_number=None)
-    assert restored == ["Cargo.lock", "Cargo.toml", "migrations/0001_init.sql", "src/client.py"]
+    assert confine(cycle, phase="test_heal", round_number=None)
+    assert [event.path for event in cycle.footprint.events if event.action == "restore"] == [
+        "Cargo.lock", "Cargo.toml", "migrations/0001_init.sql", "src/client.py"]
     assert {name: (git_repo / name).read_bytes() for name in originals} == {
         **originals, "src/app.py": b"REPAIR = True\n"}
     assert "migrations/0002_new.sql" in cycle.footprint.run_allowed_paths
@@ -247,7 +261,7 @@ def test_gitlinks_dirty_ones_are_untouchable_and_a_moved_pre_run_checkout_is_res
     protected = git(nested, "rev-parse", "HEAD")
     cycle = _cycle(git_repo, set())
     git(nested, "checkout", "-q", "--detach", indexed)
-    assert enforce_footprint(cycle, phase="terminal", round_number=None)
+    assert confine(cycle, phase="terminal", round_number=None)
     assert git(nested, "rev-parse", "HEAD") == protected
     assert any(event.path == "dependency" and "gitlink" in event.reason for event in cycle.footprint.events)
 
@@ -379,9 +393,7 @@ async def test_tree_guard_blocks_push_when_a_commit_hook_disturbs_the_validated_
         cp.TreeGuard.stage(cycle, tree)
     (git_repo / "app.py").write_text("after\n")
     guard = cp.TreeGuard.stage(cycle, tree)
-    hook_path = git_repo / ".git" / "hooks" / "post-commit"
-    hook_path.write_text(f"#!/bin/sh\nset -eu\n{hook}")
-    hook_path.chmod(0o755)
+    _hook(git_repo, "post-commit", f"set -eu\n{hook}")
     GitRepo(git_repo).commit_staged(cp.commit_message([_item("u", "app.py")], "run-1"))
     with pytest.raises(GitError, match="post-commit validation failed; push blocked"):
         guard.verify("post-commit")
@@ -391,21 +403,17 @@ async def test_commit_push_validates_then_rejects_a_remote_changed_by_the_pre_pu
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Stale evidence reruns the suite, the user's hook runs, and a moved remote fails with the attempted receipt."""
-    remote = tmp_path / "remote.git"
-    git(tmp_path, "init", "--bare", "-q", str(remote))
-    git(git_repo, "checkout", "-q", "-b", "feature")
+    remote = _feature_remote(git_repo, tmp_path)
     original, replacement = "https://github.com/fork-user/widgets.git", "https://github.com/other/widgets.git"
     for url in (original, replacement):
         git(git_repo, "config", "--add", f"url.{remote.resolve().as_uri()}.insteadOf", url)
     git(git_repo, "remote", "add", "origin", original)
-    hook = git_repo / ".git" / "hooks" / "pre-push"
-    hook.write_text(f"#!/bin/sh\ngit config remote.origin.url {shlex.quote(replacement)}\n")
-    hook.chmod(0o755)
+    _hook(git_repo, "pre-push", f"git config remote.origin.url {shlex.quote(replacement)}\n")
     cycle = _cycle(git_repo, {"app.py"})
     (git_repo / "app.py").write_text("x = 1\n")
     tree = cycle.capture()
     stale = ExecutionKey(session_id="session", argv=(sys.executable, "-c", "pass"), package=_FACTS, tree_key="old",
-                         head_sha=cycle.base.stable_head)
+                         head_sha=cycle.stable_head)
     cycle.test_evidence = TestPassed(key=stale, output_tree_key="old")
     reported: list[str] = []
     monkeypatch.setattr("daydream.ui.print_info", lambda _console, message, *_a: reported.append(message))
@@ -427,13 +435,9 @@ async def test_commit_push_never_lands_or_pushes_on_a_red_validation_suite(
     git_repo: Path, tmp_path: Path, gate: str,
 ) -> None:
     """Without matching green evidence the suite reruns; red stops a declined commit and blocks the push."""
-    remote = tmp_path / "remote.git"
-    git(tmp_path, "init", "--bare", "-q", str(remote))
-    git(git_repo, "checkout", "-q", "-b", "feature")
+    remote = _feature_remote(git_repo, tmp_path)
     git(git_repo, "remote", "add", "origin", str(remote))
-    hook = git_repo / ".git" / "hooks" / "pre-push"
-    hook.write_text("#!/bin/sh\nexit 0\n")
-    hook.chmod(0o755)
+    _hook(git_repo, "pre-push", "exit 0\n")
     head = git(git_repo, "rev-parse", "HEAD")
     cycle = _cycle(git_repo, {"app.py"})
     (git_repo / "app.py").write_text("x = 1\n")

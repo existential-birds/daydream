@@ -1,9 +1,7 @@
-"""Real-Git/Fake-GitHub harness for the remote-CI evidence paths.
+"""Real-Git/Fake-GitHub harness for remote CI: a real pre-push hook hands the pushed SHA to a seeder thread.
 
-The real pre-push hook publishes the pushed SHA over a FIFO and blocks until a seeder thread
-has served that SHA's identity and evidence. ``NoCIRemote`` is the fixture-facing wrapper for
-"a push that lands and whose PR has no configured CI"; the cancellation test drives
-:func:`start_remote_ci_fake` directly.
+The hook writes the SHA to a FIFO and blocks until the seeder has served that SHA's identity and
+evidence. ``NoCIRemote`` serves "a push that lands and whose PR has no configured CI".
 """
 
 from __future__ import annotations
@@ -35,63 +33,38 @@ BASE_REPOSITORY = "base-user/project"
 HEAD_REPOSITORY = "fork-user/project"
 
 
-def _read_pushed_sha(sha_fd: int, stop_fd: int) -> str | None:
-    """Wait until the pre-push hook writes a full SHA line, or ``None`` once stop is signalled."""
-    received = b""
-    while True:
-        readable, _, _ = select.select([sha_fd, stop_fd], [], [])
-        if sha_fd not in readable:
-            return None
-        received += os.read(sha_fd, 4096)
-        if match := _SHA_LINE.search(received):
-            return match.group(1).decode()
-
-
 def seed_pr_identity(fake_gh: FakeGh, *, head_sha: str, branch: str = "feature") -> None:
-    """Publish the selected base repository and its PR naming ``head_sha``."""
+    """Select the base repository and serve its PR naming ``head_sha``."""
     fake_gh.monkeypatch.setenv("GH_REPO", BASE_REPOSITORY)
     fake_gh.serve_pull(BASE_REPOSITORY, PR_NUMBER, head=(branch, head_sha), head_repo=HEAD_REPOSITORY)
 
 
-def serve_no_ci_policy(fake_gh: FakeGh) -> None:
-    """Publish an unprotected ``main`` with no rulesets and no workflows: the policy read once per wait."""
-    fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/rules/branches/main?per_page=100&page=1", [])
-    fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/branches/main/protection/required_status_checks", None)
-    fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/actions/workflows?per_page=100&page=1",
+def serve_no_ci_policy(fake_gh: FakeGh, base: str = BASE_REPOSITORY) -> None:
+    """An unprotected ``main`` with no rulesets and no workflows."""
+    fake_gh.set_response("GET", f"repos/{base}/rules/branches/main?per_page=100&page=1", [])
+    fake_gh.set_response("GET", f"repos/{base}/branches/main/protection/required_status_checks", None)
+    fake_gh.set_response("GET", f"repos/{base}/actions/workflows?per_page=100&page=1",
                          {"total_count": 0, "workflows": []})
 
 
-def serve_no_ci_evidence(fake_gh: FakeGh, *, branch: str, head_sha: str) -> None:
-    """Publish the exact-SHA REST catalog proving the PR has no configured CI."""
-    head = {"ref": branch, "sha": head_sha, "repo": {"name": "project", "full_name": HEAD_REPOSITORY}}
-    fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/pulls/{PR_NUMBER}", {
-        "number": PR_NUMBER, "html_url": f"https://github.com/{BASE_REPOSITORY}/pull/{PR_NUMBER}", "state": "open",
-        "base": {"ref": "main", "sha": "0" * 40, "repo": {"name": "project", "full_name": BASE_REPOSITORY}},
-        "head": head, "merge_commit_sha": None})
-    serve_no_ci_policy(fake_gh)
-    commit = f"repos/{BASE_REPOSITORY}/commits/{head_sha}"
+def serve_commit_ci(fake_gh: FakeGh, base: str, sha: str, checks: list[dict[str, object]]) -> None:
+    """Serve ``checks`` and no statuses for exactly ``sha``."""
+    commit = f"repos/{base}/commits/{sha}"
     fake_gh.set_response("GET", f"{commit}/check-runs?filter=latest&per_page=100&page=1",
-                         {"total_count": 0, "check_runs": []})
+                         {"total_count": len(checks), "check_runs": checks})
     fake_gh.set_response("GET", f"{commit}/statuses?per_page=100&page=1", [])
 
 
 class RemoteCISeeder(NamedTuple):
-    """A running seeder plus the state its owning test asserts on."""
-
     future: Future[None]
     stop_w: int
     pushed_shas: list[str]
     fds: tuple[int, ...]
 
 
-def start_remote_ci_fake(
-    project: Path, fake_gh: FakeGh, hook_marker: Path, *, on_pushed: Callable[[str], None] | None = None,
-) -> RemoteCISeeder:
-    """Install a pre-push hook that hands the pushed SHA to a seeder thread over POSIX FIFOs.
-
-    *on_pushed* seeds the caller's evidence for that SHA; without it the PR read
-    blocks until cancelled (``fake_gh.blocked`` marks it in flight).
-    """
+def start_remote_ci_fake(project: Path, fake_gh: FakeGh, hook_marker: Path, *,
+                         on_pushed: Callable[[str], None] | None = None) -> RemoteCISeeder:
+    """Install the FIFO pre-push hook; without *on_pushed* the PR read blocks until cancelled."""
     sha_fifo, ready_fifo = (hook_marker.with_name(f"{hook_marker.name} {name}.fifo") for name in ("sha", "ready"))
     for fifo in (sha_fifo, ready_fifo):
         os.mkfifo(fifo, 0o600)
@@ -107,10 +80,13 @@ def start_remote_ci_fake(
     pushed_shas: list[str] = []
 
     def seed() -> None:
+        received = b""
         try:
-            if (sha := _read_pushed_sha(sha_fd, stop_r)) is None:
-                return
-            pushed_shas.append(sha)
+            while not (match := _SHA_LINE.search(received)):
+                if sha_fd not in select.select([sha_fd, stop_r], [], [])[0]:
+                    return
+                received += os.read(sha_fd, 4096)
+            pushed_shas.append(sha := match.group(1).decode())
             if on_pushed is not None:
                 on_pushed(sha)
             else:
@@ -134,46 +110,46 @@ def finish_remote_ci_fake(seeder: RemoteCISeeder) -> None:
             os.close(fd)
 
 
-def _virtual_remote_ci_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Drive ``remote_ci.wait`` on a virtual monotonic clock with zero wall-clock sleeps and short spans."""
-    real_wait = remote_ci.wait
-    limits = remote_ci.Limits(poll_s=30, discovery_s=60, completion_s=120, request_s=60)
-
-    async def wait(target: remote_ci.RemoteCITarget, *, auth: GitHubAuth | None,
-                   publish: Callable[[remote_ci.RemoteCIOutcome], None], **_: object) -> remote_ci.RemoteCIOutcome:
-        now = [0.0]
-
-        async def advance(delay: float) -> None:
-            now[0] += delay
-            await anyio.sleep(0)
-
-        return await real_wait(target, auth=auth, publish=publish, limits=limits, clock=lambda: now[0], sleep=advance)
-
-    monkeypatch.setattr(remote_ci, "wait", wait)
-
-
 class NoCIRemote:
-    """Route a GitHub-shaped remote to a real bare repo and serve no-CI evidence."""
+    """Route a GitHub-shaped remote to a real bare repo, serve no-CI evidence, and wait on a virtual clock."""
 
     pr_number = PR_NUMBER
     base_repository = BASE_REPOSITORY
-    head_repository = HEAD_REPOSITORY
 
     def __init__(self, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         self._fake_gh, self._tmp_path, self._seeders = fake_gh, tmp_path, list[RemoteCISeeder]()
-        _virtual_remote_ci_clock(monkeypatch)
+        real_wait, limits = remote_ci.wait, remote_ci.Limits(poll_s=30, discovery_s=60, completion_s=120, request_s=60)
 
-    def connect(self, repo: Path, bare: Path, *, remote: str = "origin", pr_branch: str | None = None) -> None:
-        """Connect *remote* through a GitHub URL and seed exact-SHA no-CI state for a PR naming *pr_branch*."""
-        raw_remote = f"https://github.com/{self.head_repository}.git"
+        async def wait(target: remote_ci.RemoteCITarget, *, auth: GitHubAuth | None,
+                       publish: Callable[[remote_ci.RemoteCIOutcome], None], **_: object) -> remote_ci.RemoteCIOutcome:
+            now = [0.0]
+
+            async def advance(delay: float) -> None:
+                now[0] += delay
+                await anyio.sleep(0)
+
+            return await real_wait(target, auth=auth, publish=publish, limits=limits, clock=lambda: now[0],
+                                   sleep=advance)
+
+        monkeypatch.setattr(remote_ci, "wait", wait)
+
+    def connect(self, repo: Path, bare: Path, *, pr_branch: str | None = None) -> None:
+        """Connect ``origin`` through a GitHub URL and seed exact-SHA no-CI state for a PR naming *pr_branch*."""
+        raw_remote = f"https://github.com/{HEAD_REPOSITORY}.git"
         git(repo, "config", f"url.{bare.resolve().as_uri()}.insteadOf", raw_remote)
-        git(repo, "remote", "set-url" if remote in git(repo, "remote").splitlines() else "add", remote, raw_remote)
+        git(repo, "remote", "set-url" if "origin" in git(repo, "remote").splitlines() else "add", "origin", raw_remote)
         branch = pr_branch or git(repo, "branch", "--show-current")
         seed_pr_identity(self._fake_gh, branch=branch, head_sha=git(repo, "rev-parse", "HEAD"))
 
         def seed_pushed(head_sha: str) -> None:
             seed_pr_identity(self._fake_gh, branch=branch, head_sha=head_sha)
-            serve_no_ci_evidence(self._fake_gh, branch=branch, head_sha=head_sha)
+            self._fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/pulls/{PR_NUMBER}", {
+                "number": PR_NUMBER, "html_url": f"https://github.com/{BASE_REPOSITORY}/pull/{PR_NUMBER}",
+                "state": "open", "merge_commit_sha": None,
+                "base": {"ref": "main", "sha": "0" * 40, "repo": {"name": "project", "full_name": BASE_REPOSITORY}},
+                "head": {"ref": branch, "sha": head_sha, "repo": {"name": "project", "full_name": HEAD_REPOSITORY}}})
+            serve_no_ci_policy(self._fake_gh)
+            serve_commit_ci(self._fake_gh, BASE_REPOSITORY, head_sha, [])
 
         marker = self._tmp_path / f"remote-ci-{len(self._seeders)}"
         self._seeders.append(start_remote_ci_fake(repo, self._fake_gh, marker, on_pushed=seed_pushed))

@@ -10,6 +10,7 @@ equals the gate's target; otherwise the suite runs for real.
 
 from __future__ import annotations
 
+import itertools
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,8 +107,8 @@ async def _retest(run: FixRun, heal: HealResult) -> str | None:
     context = resolve_run_context()
     heal.outcome = "passed" if isinstance(evidence, TestPassed) else "ignored" if (
         not heal.repairs and context.policy.assume is None and context.confirm(
-            safe_default=False, question="Final no-heal validation is still red. Ignore and continue? [y/N]",
-            default="n", console=agent.console)) else "failed"
+            "Final no-heal validation is still red. Ignore and continue? [y/N]", safe_default=False,
+            console=agent.console)) else "failed"
     run.record_tests(heal.outcome, heal.runs, heal)
     return None
 
@@ -150,7 +151,7 @@ def _capture(run: FixRun, tree: RetainedTree, evidence: TestRun) -> int | None:
     try:
         (run.dd.parent / "recommended.patch").write_bytes(tree.patch)
         run.recommended_capture = {"capture_point": "post_test", "tree_key": tree.tree_key,
-                                          "evidence_key": run.cycle.evidence_key(tree.tree_key)}
+                                   "evidence_key": run.cycle.evidence_key(tree.tree_key)}
         run.record_outcomes(tree.tree_key)
     except OSError as exc:
         return _unstable(run, f"recommended capture failed: {exc}", None)
@@ -161,7 +162,6 @@ def _capture(run: FixRun, tree: RetainedTree, evidence: TestRun) -> int | None:
 
 class PushAttemptError(GitError):
     """A push or its exact remote-ref verification failed; ``receipt`` names what was attempted."""
-
     def __init__(self, message: str, *, receipt: PushReceipt) -> None:
         super().__init__(message)
         self.receipt = receipt
@@ -177,7 +177,6 @@ def _index_projection(state: GitPathState) -> GitPathState:
 @dataclass(frozen=True)
 class TreeGuard:
     """The staged retained tree plus every worktree path a hook could disturb."""
-
     repo: Path
     sha_before: str
     retained: frozenset[str]
@@ -188,7 +187,7 @@ class TreeGuard:
     def stage(cls, cycle: FixCycle, tree: RetainedTree) -> TreeGuard:
         """Validate the untouched empty index and the retained states, then stage them once."""
         repo, git = cycle.work.repo, GitRepo(cycle.work.repo)
-        if ws.snapshot_index(repo) != cycle.base.initial_index or cycle.base.initial_index.paths:
+        if ws.snapshot_index(repo) != cycle.initial_index or cycle.initial_index.paths:
             raise GitError("Index changed during the fix cycle; refusing to stage")
         expected = tuple(sorted(tree.states, key=lambda state: os.fsencode(state.path)))
         if ws.snapshot_worktree_paths(repo, tree.paths) != expected:
@@ -266,8 +265,8 @@ async def _push(git: GitRepo) -> PushReceipt:
     if branch is None:
         raise GitError(f"Cannot push: {git.root} is in a detached-HEAD state with no current branch")
     sha, raw_remote = git.head_sha(), git.remote_url("origin")
-    provenance = None if raw_remote is None else RepoProvenance.from_remote_url(raw_remote)
-    repository = None if provenance is None else provenance.repository
+    provenance = RepoProvenance.from_remote_url(raw_remote or "")
+    repository = provenance.repository if provenance else None
     receipt = PushReceipt(remote="origin", branch=branch, sha=sha,
                           pushed_repository=None if repository is None else repository.slug.lower())
     async with phase_scope(DaydreamPhase.PUSH, host=True):
@@ -291,8 +290,7 @@ async def commit_push(cycle: FixCycle, tree: RetainedTree, recipe: TestRecipe,
     """Commit and push the retained tree, or validate it uncommitted when the operator declines."""
     agent.console.print()
     git = GitRepo(cycle.work.repo)
-    if not resolve_run_context().confirm(safe_default=False, question="Commit and push changes? [y/N]",
-                                         default="n", console=agent.console):
+    if not resolve_run_context().confirm("Commit and push changes? [y/N]", safe_default=False, console=agent.console):
         ui.print_dim(agent.console, "Skipping commit and push")
         await _validate(cycle, tree, recipe, "declined-commit", head_sha(cycle.work.repo))
         ui.print_success(agent.console, "Commit declined; post-fix validation passed (changes left uncommitted)")
@@ -337,14 +335,12 @@ async def commit(run: FixRun) -> int | None:
         run.receipt = await commit_push(cycle, tree, run.recipe, resolved)
         if run.receipt is not None:
             _push_verdict(run, run.receipt, started)
-    except PushAttemptError as exc:
-        try:
-            _push_verdict(run, exc.receipt, started, str(exc))
-        except OSError as artifact_exc:
-            ui.print_error(agent.console, "Push verdict persistence failed", str(artifact_exc))
-        ui.print_error(agent.console, "Commit/Push Failed", str(exc))
-        return 1
     except Exception as exc:  # noqa: BLE001 - every commit failure stops the run with its message
+        if isinstance(exc, PushAttemptError):
+            try:
+                _push_verdict(run, exc.receipt, started, str(exc))
+            except OSError as artifact_exc:
+                ui.print_error(agent.console, "Push verdict persistence failed", str(artifact_exc))
         ui.print_error(agent.console, "Commit/Push Failed", str(exc))
         return 1
     return None
@@ -388,12 +384,11 @@ def report_ci(outcome: RemoteCIOutcome) -> None:
 async def check_remote_ci(run: FixRun) -> int | None:
     """Wait for the exact pushed SHA's CI, recording every complete poll; anything but green fails."""
     assert run.receipt is not None
-    started, polls = now_iso(), [0]
+    started, polls = now_iso(), itertools.count(1)
 
     def publish(outcome: RemoteCIOutcome) -> None:
-        polls[0] += 1
         run.write(FixArtifact.REMOTE_CI_VERDICT, {"session_id": run.cycle.session_id, "started_at": started,
-                                                  "updated_at": now_iso(), "polls": polls[0],
+                                                  "updated_at": now_iso(), "polls": next(polls),
                                                   **outcome.model_dump(mode="json")})
 
     interrupted: BaseException | None = None

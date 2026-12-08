@@ -194,7 +194,7 @@ class Healer:
         requested = self._widen(ScopeRequest.parse(output), diagnostics)
         try:
             changed = tuple(path for path in git.confined_changed_paths(base)
-                            if path not in self.cycle.base.preexisting_untracked)
+                            if path not in self.cycle.preexisting_untracked)
         except (GitError, OSError) as exc:
             changed, diagnostics = (), [*diagnostics, f"changed_paths_unavailable: {exc}"]
         stop = agent.stop_of(outcome)
