@@ -15,7 +15,7 @@ from daydream_research.hub import MANIFEST_PATH
 from daydream_research.store import LocalRecordStore
 
 from daydream.run_record.model import StoreError
-from daydream.run_record.store import CommitResult, record_name
+from daydream.run_record.stream import CommitResult, record_name
 from research_tests.harness.adjudication import effective_judgment
 from research_tests.harness.dataset import observation, read_records
 from research_tests.harness.dataset_hub import FakeDatasetHub

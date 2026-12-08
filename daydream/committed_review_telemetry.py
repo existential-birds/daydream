@@ -14,8 +14,8 @@ if TYPE_CHECKING:
 
     from daydream.committed_review_model import ChallengeVerdict, Claim, SealedReview
     from daydream.evidence.recorder import EvidenceRecorder
-    from daydream.producer_provenance import RunTelemetryIdentity
     from daydream.review_result import JsonObject
+    from daydream.run_spec import RunTelemetryIdentity
 
 type EvidenceContext = tuple[str | None, str | None]
 _NO_CONTEXT: EvidenceContext = (None, None)

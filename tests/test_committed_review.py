@@ -45,11 +45,18 @@ from daydream.hosted_review import (
     UnsupportedHostedPolicy,
 )
 from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, Materialization
-from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_profile import ResolvedProfile, build_default_profile
-from daydream.run_record.store import commit_run
-from daydream.run_spec import EvidenceOptions, FrozenAuthorDescription, ModelChoice, ReviewOptions, RunSpec
+from daydream.run_record.stream import commit_run
+from daydream.run_spec import (
+    EvidenceOptions,
+    FrozenAuthorDescription,
+    ModelChoice,
+    ProducerProvenanceOverride,
+    ReviewOptions,
+    RunSpec,
+    RunTelemetryIdentity,
+)
 from tests.harness.claude_provider import LoopbackProvider, Turn, claude_cli_env, tool
 from tests.harness.codex_lifecycle_cli import install_codex_lifecycle_cli
 from tests.harness.fake_clock import FakeClock

@@ -8,12 +8,14 @@ precedence: CLI global > ``[phases.<name>]`` > file global > the packaged table.
 
 from __future__ import annotations
 
+import unicodedata
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Literal, Never
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, Never
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
 
 from daydream.config import PHASE_DEFAULT_EFFORT, PHASE_DEFAULT_MODELS
-from daydream.producer_provenance import RunTelemetryIdentity
 from daydream.repo_config import PhaseSettings, RepoConfig
 
 if TYPE_CHECKING:
@@ -189,6 +191,43 @@ class ReviewOptions:
     change_summary: bool | None = None
     risk: bool | None = None
     approve_on_clean: bool = False
+
+
+def _label(value: str) -> str:
+    if value != value.strip() or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in value):
+        raise ValueError("labels must be non-blank without surrounding whitespace, control or bidi characters")
+    return value
+
+
+def _nonzero(value: str) -> str:
+    if set(value) == {"0"}:
+        raise ValueError("trace_id must be a non-zero 32-hex OTel trace ID")
+    return value
+
+
+Label = Annotated[str, StringConstraints(min_length=1, max_length=256), AfterValidator(_label)]
+Sha256Hex = Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F]{64}$", to_lower=True)]
+
+
+class ProducerProvenanceOverride(BaseModel):
+    """Explicit executable identity overrides for cloud or packaged runtimes."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    commit: Label | None = None
+    wheel_sha256: Sha256Hex | None = None
+    runtime_sha256: Sha256Hex | None = None
+    install_source: Label | None = None
+
+
+class RunTelemetryIdentity(BaseModel):
+    """Caller-supplied cloud/job telemetry identity correlated across evidence and the line-1 run envelope."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    attempt_id: Label | None = None
+    job_id: Label | None = None
+    trace_id: Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F]{32}$", to_lower=True),
+                        AfterValidator(_nonzero)] | None = None
+    producer: ProducerProvenanceOverride | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from daydream_research.store import LocalRecordStore
 
-from daydream.run_record.store import DEFAULT_MAX_RECORD_BYTES
+from daydream.run_record.stream import DEFAULT_MAX_RECORD_BYTES
 from research_tests.harness.dataset_hub import FakeDatasetHub
 from tests.conftest import (  # noqa: F401 - re-registered core isolation fixtures
     _hermetic_skill_availability,

@@ -16,8 +16,7 @@ from pydantic import Field, model_validator
 from daydream.json_utils import canonical_json
 from daydream.repo_config import StrictModel
 from daydream.run_record.model import RUN_SCHEMA_VERSION, Identity, Sha256, StoreError
-from daydream.run_record.store import record_name
-from daydream.run_record.stream import parse_run
+from daydream.run_record.stream import parse_run, record_name
 from daydream_research.observation import parse_observation
 
 if TYPE_CHECKING:

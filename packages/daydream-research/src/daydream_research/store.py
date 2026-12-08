@@ -13,14 +13,15 @@ from typing import TYPE_CHECKING
 
 from daydream.json_utils import atomic_write_bytes, canonical_json
 from daydream.run_record.model import REJECTED, StoreError, timestamp
-from daydream.run_record.store import (
+from daydream.run_record.stream import (
     DEFAULT_MAX_RECORD_BYTES,
     CommitResult,
+    RawRecord,
     commit_run,
+    parse_run,
     record_name,
     store_lock,
 )
-from daydream.run_record.stream import RawRecord, parse_run
 from daydream_research.observation import (
     SNAPSHOT_SCHEMA_VERSION,
     SnapshotSource,

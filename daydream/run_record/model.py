@@ -1,8 +1,6 @@
 """The typed ``daydream.run.v6`` record: Pydantic sections, value-free errors and trajectory checks.
 
-A run record is one canonical JSON object; its stored bytes stay the producer's canonical JSON,
-validated here without rewriting.
-"""
+Stored bytes stay the producer's canonical JSON, validated here without rewriting."""
 
 from __future__ import annotations
 
@@ -79,8 +77,7 @@ def _present(value: object) -> object:
     return value
 
 
-type Omittable[T] = Annotated[T | None, BeforeValidator(_present)]
-"""A field that may be absent but, when present, is never null."""
+type Omittable[T] = Annotated[T | None, BeforeValidator(_present)]  # absent, or present and never null
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 Identity = Annotated[str, StringConstraints(min_length=1)]
 
@@ -205,8 +202,6 @@ class Findings(StrictModel):
 
 
 class RunRecord(StrictModel):
-    """The validated ``daydream.run.v6`` record; stored bytes remain the producer's canonical JSON."""
-
     schema_version: Literal["daydream.run.v6"]
     run_id: Identity
     captured_at: str
@@ -286,16 +281,12 @@ class _StepRef(BaseModel):
 
 
 class _Invocation(BaseModel, extra="allow"):
-    """One invocation summary: identity, owning document and the steps it produced."""
-
     invocation_id: Identity
     trajectory_id: str = ""
     step_ids: list[StrictInt]
 
 
-class _ForkSummary(BaseModel, extra="allow"):
-    """A fork wrapper; a failed fork keeps its identity without a document."""
-
+class _ForkSummary(BaseModel, extra="allow"):  # a failed fork keeps its identity without a document
     trajectory_id: str
     invocations: list[dict[str, JsonValue]] = []
 

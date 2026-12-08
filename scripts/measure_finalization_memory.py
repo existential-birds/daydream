@@ -40,8 +40,8 @@ import anyio
 # Import lazily loaded consumers up front so stage figures exclude module loading.
 import daydream.git.snapshot
 import daydream.immutable_review
-import daydream.producer_provenance
 import daydream.retry  # noqa: F401
+import daydream.run_record.capture
 from daydream.artifacts.models import ArtifactTreeSnapshot
 from daydream.backends import TextEvent, ToolResultEvent, ToolStartEvent, TurnEndEvent
 from daydream.evidence.journal import read_document_view
@@ -62,7 +62,7 @@ from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_publish.models import render_run_info, usage_from_documents
 from daydream.run_bundle import write_run_bundle
 from daydream.run_record.capture import capture_run_record
-from daydream.run_record.store import commit_run
+from daydream.run_record.stream import commit_run
 from daydream.run_session import BackendPool, RunSession
 from daydream.run_spec import EvidenceOptions, ModelChoice, ModelPolicy, RunSpec
 

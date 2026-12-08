@@ -389,7 +389,7 @@ class _Run:
         selected = capture.final or capture.partial
         if outputs.run_record is None:
             return session.freeze(selected) if selected is not None else session.freeze_unproduced()
-        from daydream.run_record.hosted import HostedRun, stage_hosted_run_record  # noqa: PLC0415
+        from daydream.run_record.capture import HostedRun, stage_hosted_run_record  # noqa: PLC0415
 
         run = HostedRun(sealed, staged.diff, run_session, capture.manifest_identity, selected,
                         self.request.immutable_input, staged.program.review.provenance,

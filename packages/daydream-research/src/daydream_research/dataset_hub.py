@@ -16,7 +16,7 @@ from daydream.json_utils import atomic_write_bytes, canonical_json
 from daydream.redaction import contains_blocking_secret
 from daydream.repo_config import StrictModel
 from daydream.run_record.model import JsonObject, StoreError
-from daydream.run_record.store import record_name
+from daydream.run_record.stream import record_name
 from daydream_research.hub import (
     MANIFEST_PATH,
     MAX_HUB_BYTES,

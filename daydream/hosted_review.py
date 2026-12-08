@@ -19,8 +19,8 @@ from daydream.backends.pi_hosted import (
     HOSTED_PI_TOOLS,
     UnsupportedHostedPolicy,
 )
-from daydream.producer_provenance import RunTelemetryIdentity
 from daydream.review_profile import ResolvedProfile
+from daydream.run_spec import RunTelemetryIdentity
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

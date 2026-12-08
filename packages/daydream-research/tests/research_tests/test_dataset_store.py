@@ -220,7 +220,7 @@ def test_failed_commit_is_not_visible_and_abandoned_staging_recovers_privately(
         assert "credentials" not in str(error.value)
     assert [run["run_id"] for run in read_records(store).runs] == ["run-1"]
     now_epoch = 1_760_000_000.0
-    monkeypatch.setattr("daydream.run_record.store.time", SimpleNamespace(time=lambda: now_epoch))
+    monkeypatch.setattr("daydream.run_record.stream.time", SimpleNamespace(time=lambda: now_epoch))
     abandoned = store.root / "runs" / "record-abandoned.tmp"
     abandoned.write_bytes(b'{"partial":')
     os.utime(abandoned, (0, 0))

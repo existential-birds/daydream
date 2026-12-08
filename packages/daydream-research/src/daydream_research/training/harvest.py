@@ -24,7 +24,7 @@ from daydream.git.models import GitError, RateLimitError, RepoProvenance
 from daydream.git.repo import GitRepo, clone
 from daydream.json_utils import canonical_json
 from daydream.redaction import redact_text as _redact_text
-from daydream.run_record.store import record_name
+from daydream.run_record.stream import record_name
 from daydream.ui import create_console, print_warning
 from daydream_research.observation import reply_evidence_digest, semantic_evidence_digest
 from daydream_research.store import LocalRecordStore, SnapshotRecords

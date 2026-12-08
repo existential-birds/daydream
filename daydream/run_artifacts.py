@@ -14,13 +14,13 @@ from daydream.config import DEFAULT_PI_MODEL
 from daydream.evidence.models import DaydreamRunFlow, run_document_path
 from daydream.evidence.recorder import EvidenceRecorder
 from daydream.observability.spans import associate_run_trajectory
-from daydream.producer_provenance import open_telemetry_fields
 from daydream.run_bundle import write_run_bundle
 from daydream.run_record.capture import (
     ManifestRunIdentity,
     RunPhaseCapabilities,
     RunProfileIdentity,
     capture_run_record,
+    open_telemetry_fields,
 )
 from daydream.run_spec import FindingsExportMode, LocalReviewMode
 from daydream.ui import print_error
