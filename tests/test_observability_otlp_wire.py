@@ -87,14 +87,14 @@ def _assert_vendor_scope(vendor: str, native: dict[str, Any], source: dict[str, 
 def _pressured_root() -> tuple[ReadableSpan, BoundedAttributes, BoundedList[Event], BoundedList[Link]]:
     """A root whose attributes, events and links each drop one entry, with repeated link identities."""
     attrs = BoundedAttributes(maxlen=3, attributes={
-        "discarded": 0, "daydream.span.kind": "attempt", "daydream.attempt": 1, "gen_ai.usage.input_tokens": 100})
+        "daydream.span.kind": "attempt", "daydream.attempt": 1, "gen_ai.usage.input_tokens": 100, "discarded": 0})
     events: BoundedList[Event] = BoundedList(2)
     events.extend((Event("discarded"), Event("retained", attributes=BoundedAttributes(
-        maxlen=1, attributes={"discarded": 0, "retained": 1})), Event("last")))
+        maxlen=1, attributes={"retained": 1, "discarded": 0})), Event("last")))
     links: BoundedList[Link] = BoundedList(4)
     links.append(Link(_ctx(LINK_TRACE, LINK + 1)))
     links.extend([Link(_ctx(LINK_TRACE, LINK, remote=remote, sampled=sampled, state=state),
-                      attributes=BoundedAttributes(maxlen=1, attributes={"discarded": 0, "retained": 1}))
+                      attributes=BoundedAttributes(maxlen=1, attributes={"retained": 1, "discarded": 0}))
                  for remote, sampled, state in ((False, False, "a"), (False, True, "b"), (True, False, "c"),
                                                 (True, True, "d"))])
     root = ReadableSpan(name="root", context=_ctx(TRACE, ROOT), attributes=attrs, events=events, links=links,
