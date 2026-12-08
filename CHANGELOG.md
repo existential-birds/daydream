@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.46.0] - 2026-12-08
+
 ### Added
 
 - **RL-mining telemetry & cloud identity:** Add strictly validated `ProducerProvenanceOverride`
@@ -51,8 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`TextOutput | JsonOutput | HostToolOutput`) and backends declare `BackendCapabilities` instead of being probed.
   `run_agent` returns `AgentOutcome = Completed | InvalidStructuredOutput | Stopped` (its `result_schema`
   parameter and `StructuredOutputFailure` are removed), retry lives in `daydream/retry.py`, and usage is one
-  `UsageEvent` with `TokenUsage` (the Generation events are retired, so new evidence records neither
-  `generation_lifecycle` nor per-step `extra.generation`; readers still accept older shards that carry them). One loopback endpoint
+  `UsageEvent` with `TokenUsage` (the legacy Generation events and `generation_lifecycle` are retired;
+  readers still accept older shards that carry them, and per-step `extra.generation` is populated from
+  `TurnEndEvent` per `#2080`). One loopback endpoint
   (`backends/host_endpoint.py`) serves host tools to Claude, Codex and Pi (`host_tools_server.py` and Claude's
   private SDK patches are removed; Pi has one 140-line extension), one declarative `ToolPolicy` decides native
   tool calls, and `HostToolBinding` state is a `BindingState` union. Antigravity moves to the
@@ -4033,7 +4036,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.45.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.46.0...HEAD
+[0.46.0]: https://github.com/existential-birds/daydream/compare/v0.45.0...v0.46.0
 [0.45.0]: https://github.com/existential-birds/daydream/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/existential-birds/daydream/compare/v0.43.0...v0.44.0
 [0.43.0]: https://github.com/existential-birds/daydream/compare/v0.42.0...v0.43.0
