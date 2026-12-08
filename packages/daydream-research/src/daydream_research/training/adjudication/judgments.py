@@ -14,11 +14,12 @@ from typing import TYPE_CHECKING, Any
 
 from daydream.json_utils import canonical_json
 from daydream_research.observation import MODEL_AUTHOR_RE
-from daydream_research.store import LocalRecordStore
 from daydream_research.training.models import DECISIVE_DISPOSITIONS, HUMAN_LABELER_VERSION
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
+
+    from daydream_research.store import LocalRecordStore
 
 HUMAN_ROLES = frozenset({"rater", "adjudicator"})
 

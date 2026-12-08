@@ -124,6 +124,14 @@ type ObservationPayload = Annotated[
 ]
 
 
+def _match_sources(replies: Sequence[Mapping[str, object]], contents: Sequence[_Content]) -> None:
+    """Each retained content must match exactly one source reply and its body digest."""
+    for content in contents:
+        matching = [reply for reply in replies if reply_key(reply) == content.source_reply_id]
+        if len(matching) != 1 or matching[0].get("body_sha256") != getattr(content, "body_sha256", None):
+            raise ValueError("correction conflicts with source evidence")
+
+
 class Observation(StrictModel):
     """One immutable ``daydream.observation.v4`` judgment, annotation or enrichment of a captured run."""
 
@@ -176,11 +184,7 @@ class Observation(StrictModel):
         if not isinstance(evidence, list) or not all(isinstance(reply, dict) for reply in evidence):
             raise ValueError("reply semantic evidence must be a list of objects")
         replies = [reply for reply in evidence if isinstance(reply, dict)]
-        contents: list[_Content] = [*([self.correction] if self.correction else []), *captures]
-        for content in contents:
-            matching = [reply for reply in replies if reply_key(reply) == content.source_reply_id]
-            if len(matching) != 1 or matching[0].get("body_sha256") != getattr(content, "body_sha256", None):
-                raise ValueError("correction conflicts with source evidence")
+        _match_sources(replies, [*([self.correction] if self.correction else []), *captures])
         return reply_evidence_digest(replies)
 
 

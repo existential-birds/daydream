@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 from daydream.json_utils import canonical_json
 from daydream_research.observation import reply_evidence_digest
-from daydream_research.store import SnapshotRecords
 from daydream_research.training.adjudication.judgments import (
     effective_adjudication,
     observation_recency,
@@ -20,6 +19,8 @@ from daydream_research.training.models import record_finding_id
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
+
+    from daydream_research.store import SnapshotRecords
 
 
 def section_value(run: Mapping[str, Any], name: str) -> Any:
