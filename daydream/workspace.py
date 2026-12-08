@@ -1,4 +1,4 @@
-"""Open in-place and detached-worktree workspaces; the audit snapshot shape Improve binds to its backends."""
+"""Open in-place and detached-worktree workspaces, and the audit snapshot shape that Improve binds to backends."""
 
 from __future__ import annotations
 

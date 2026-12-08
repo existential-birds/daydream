@@ -76,8 +76,8 @@ def _scan_cwd(cwd: Path) -> tuple[list[str], set[str]]:
     for root, directories, files in os.walk(cwd, followlinks=True):
         for path in (Path(root, name) for name in (*directories, *files)):
             entries.append(path.relative_to(cwd).as_posix())
-            if path.is_file():
-                hits |= {canary for canary in (SOURCE_CANARY, *HIDDEN_CANARIES) if canary.encode() in path.read_bytes()}
+            if path.is_file() and (data := path.read_bytes()):
+                hits |= {canary for canary in (SOURCE_CANARY, *HIDDEN_CANARIES) if canary.encode() in data}
     return sorted(entries), hits
 
 

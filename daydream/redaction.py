@@ -102,7 +102,7 @@ _LOGPROB_KEYS = frozenset({"token", "logprob"})
 
 
 def _is_logprob(entry: object, keys: frozenset[str] = _LOGPROB_KEYS | {"top_logprobs"}) -> bool:
-    """A strict LLM logprob entry (no raw byte arrays) whose ``token`` text is not a credential."""
+    """A strict LLM logprob entry (no raw byte arrays); its ``token`` text is still scanned for inline secrets."""
     if not isinstance(entry, dict) or not entry.keys() <= keys or not isinstance(entry.get("token"), str):
         return False
     logprob, top = entry.get("logprob"), entry.get("top_logprobs", [])
@@ -272,6 +272,7 @@ def redact_value[T](value: T) -> T:
 
 
 def redact_structured_text(value: str) -> str:
+    """Redact text, decoding a JSON document so its structure survives (it is re-serialized)."""
     return redact(value).value
 
 

@@ -38,7 +38,7 @@ def test_transport_selection_inline_scrubbing_and_aggregate_bytes(tmp_path: Path
     scrubbed = inline.render_prompt(f"Read {first.resolve()}")
     assert (inline.inline, "x" * 100 in inline.render(), str(first.resolve()) in scrubbed,
             "sanctioned input 'alpha'" in scrubbed) == (True, True, False, True)
-    # A diff reference stays a pointer even when the call inlines other inputs.
+    # A diff-reference transport passes the diff as a path pointer and never inlines its contents.
     pointer = prepare_sanctioned_inputs(ScriptedBackend(input_transport=InputTransport.DIFF_REFERENCE), tmp_path,
                                         {"diff": diff}, read_only=True)
     assert (pointer.inputs[0].text, str(diff) in pointer.render(), "UNIQUE_DIFF_SENTINEL" in pointer.render()) == (

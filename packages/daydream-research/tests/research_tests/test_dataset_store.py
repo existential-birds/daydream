@@ -485,15 +485,15 @@ async def test_commit_run_preserves_request_contexts_and_step_redaction_flags(tm
             ))
             observe_text_and_result(root_inv, "root step OPENAI_API_KEY=sk-store-step-secret")
         async with fork_scope(recorder, "child") as child, child.invocation(phase=DaydreamPhase.FIX) as child_inv:
-                child_inv.observe(RequestEvent(
-                    prompt="child",
-                    system_prompt="child prompt",
-                    tools=[{"name": "find", "description": "Bearer sk-store-tool-secret",
-                            "parameters": {"type": "object"}}],
-                    controls=RequestControls(backend="pi", read_only=True),
-                ))
-                child_inv.observe(TextEvent("child step clean"))
-                child_inv.observe(ResultEvent(structured_output=None, continuation=None))
+            child_inv.observe(RequestEvent(
+                prompt="child",
+                system_prompt="child prompt",
+                tools=[{"name": "find", "description": "Bearer sk-store-tool-secret",
+                        "parameters": {"type": "object"}}],
+                controls=RequestControls(backend="pi", read_only=True),
+            ))
+            child_inv.observe(TextEvent("child step clean"))
+            child_inv.observe(ResultEvent(structured_output=None, continuation=None))
 
     documents = [
         portable_evidence_document(recorder.path.read_bytes(), trajectory_id="run-ctx", session_id="run-ctx"),
