@@ -6,7 +6,6 @@ identity and reconciles prior bot comments before submitting a review."""
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -15,23 +14,15 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from daydream import git_ops
 from daydream.bot_identity import bot_login_matches
-from daydream.extensions import (
-    get_registry,
-)
 from daydream.git_ops import INHERIT_GITHUB_AUTH, GitError, GitHubAuth
 from daydream.pr_comment_renderer import render_run_info
-from daydream.review_reporting import UNREADABLE_FINDINGS_LINE
 from daydream.reviews.diagrams import (
     post_diagram_artifact as post_diagram_artifact,
     render_diagram_blocks_from_payload as render_diagram_blocks_from_payload,
     validate_diagram_payload as validate_diagram_payload,
 )
 from daydream.reviews.identity import (
-    DAYDREAM_FOOTER as DAYDREAM_FOOTER,
     DAYDREAM_FOOTER_PREFIX as DAYDREAM_FOOTER_PREFIX,
-    FINDING_MARKER_RE as FINDING_MARKER_RE,
-    diagram_marker as diagram_marker,
-    finding_marker as finding_marker,
     parse_diagram_markers as parse_diagram_markers,
     parse_finding_markers as parse_finding_markers,
 )
@@ -48,12 +39,10 @@ from daydream.reviews.models import (
     ReviewPostResult as ReviewPostResult,
 )
 from daydream.reviews.rendering import (
+    DEFAULT_RENDERERS,
     ReviewRenderers as ReviewRenderers,
     build_payload_for_event as build_payload_for_event,
-    default_render_finding as default_render_finding,
-    default_render_summary as default_render_summary,
     format_comment_body as format_comment_body,
-    resolve_review_renderers as resolve_review_renderers,
 )
 from daydream.run_context import resolve_run_context
 from daydream.severity import normalize_severity
@@ -63,9 +52,14 @@ if TYPE_CHECKING:
     from rich.console import Console
 
 
+def resolve_review_renderers() -> ReviewRenderers:
+    """Capture the run's renderer selection (its ``Hooks.comment_renderer``) before payload assembly."""
+    return resolve_run_context().hooks.comment_renderer or DEFAULT_RENDERERS
+
+
 async def post_review_to_pr_from_report(
     target_dir: Path,
-    merged_items_path: Path,
+    issues: list[ParsedIssue],
     *,
     console: Console,
     run_info: str,
@@ -83,37 +77,18 @@ async def post_review_to_pr_from_report(
     publication_dir: Path | None = None,
     auth: GitHubAuth = INHERIT_GITHUB_AUTH,
 ) -> PostStatus:
-    """Post canonical findings.
+    """Post the sealed review's canonical findings.
 
     Callers supply captured run-info and renderers. An explicit pr_number disables
     branch discovery; lookup errors fail, while missing PRs return NO_PR.
     post skips interactive confirmation; approve_on_clean enables severity-gated approval."""
-    if findings_readable and not merged_items_path.exists():
-        return PostStatus.NOTHING_TO_POST
-    try:
-        payload = json.loads(merged_items_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
-        payload = None
-    items = payload.get("items") if isinstance(payload, dict) else None
-    issues = parsed_issues_from_items(items) if isinstance(items, list) and all(
-        isinstance(item, dict) for item in items) else []
-    if not findings_readable or not isinstance(items, list) or len(issues) != len(items):
-        # A corrupt, partially-written or misshapen merged-items.json must not crash
-        # the run, and an item the parser drops must not let a clean review approve
-        # over it (#400). Items that finalization sealed as an unusable projection, including
-        # a file a later step deleted, are never posted either. An incomplete review cannot
-        # approve, so its sealed outcome still posts as a findings-free COMMENT; otherwise skip
-        # the post cleanly.
-        problem = (f"Could not read {merged_items_path.name}" if findings_readable
-                   else "Merged items are unusable")
+    if not findings_readable:
+        # Items that finalization sealed as an unusable projection are never posted. Their
+        # review failed, so it cannot approve: its sealed outcome posts as a findings-free COMMENT.
         if review_complete or not review_summary:
-            print_warning(console, f"{problem}; skipping PR post.")
+            print_warning(console, "Merged items are unusable; skipping PR post.")
             return PostStatus.NOTHING_TO_POST
-        print_warning(console, f"{problem}; posting the review outcome without findings.")
-        if UNREADABLE_FINDINGS_LINE not in review_summary:
-            # The summary cannot say so when finalization accepted items a later step damaged,
-            # or when it fell back without the terminal result.
-            review_summary += "\n\n" + UNREADABLE_FINDINGS_LINE
+        print_warning(console, "Merged items are unusable; posting the review outcome without findings.")
         issues = []
     elif (not issues and not approve_on_clean and not review_warnings
           and not (diagram_blocks and diagram_blocks.strip())):
@@ -551,7 +526,7 @@ def classify(
 
     Only changed files accept file comments; body-only findings have no repliable
     thread for the labeler. Inline relocation annotates the caller-owned issue body."""
-    renderers = renderers if renderers is not None else resolve_review_renderers(get_registry())
+    renderers = renderers if renderers is not None else resolve_review_renderers()
     out = ClassifiedIssues()
     hunks_cache: dict[str, list[tuple[int, int]]] = {}
     if snapshot_diff is not None:
@@ -1133,7 +1108,7 @@ def post_findings_from_artifact(
         print_info(console, f"Stale findings minimized: {resolved} succeeded, {failed} failed.")
 
     new_fingerprints = set(plan.new)
-    renderers = resolve_review_renderers(get_registry())
+    renderers = resolve_review_renderers()
     classified = ClassifiedIssues()
     for finding in artifact.findings:
         if finding.fingerprint not in new_fingerprints:

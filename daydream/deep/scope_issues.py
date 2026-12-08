@@ -14,13 +14,11 @@ from typing import TYPE_CHECKING
 
 from daydream import git_ops
 from daydream.agent import console
-from daydream.deep.state import DeepState
 from daydream.fix_footprint import AuthorizedFixFootprint, FixFootprintAction
 from daydream.git_ops import INHERIT_GITHUB_AUTH, GitHubAuth, GitPathState
 from daydream.ui import print_warning
 
 if TYPE_CHECKING:
-    from daydream.flows.engine import FlowContext
     from daydream.workspace import WorkContext
 
 
@@ -268,27 +266,3 @@ def _file_reverted_edit_issue(
         f"{marker}"
     )
     _file_scope_issue(repo, title=title, body=body, noun="edit", ident=path, auth=auth)
-
-
-def _resolve_changed_files(ctx: FlowContext) -> set[str] | None:
-    """Read reviewed paths from flow state, falling back to diff on fix resumes.
-
-    The footprint records reviewed origins; the quality gate uses their Python
-    subset. Canonical finding paths are authorized independently.
-    """
-    deep_state = DeepState(ctx.data)
-    from daydream.deep.diff import _diff_changed_files, _read_full_diff
-
-    changed_files: set[str] | None = deep_state.changed_files_or_none
-    if changed_files is None:
-        # Issue #644 — ctx.data["diff"] is the gather-time BOUNDED diff; the
-        # resume path must resolve provenance from the FULL diff.patch (via
-        # diff_path) so a truncated-away file is not silently omitted. Fall
-        # back to the bounded text only when the ctx carries no diff_path.
-        try:
-            diff_str = _read_full_diff(ctx) or ""
-        except OSError:
-            diff_str = deep_state.diff_or_empty or ""
-        if diff_str:
-            changed_files = set(_diff_changed_files(diff_str))
-    return changed_files

@@ -17,7 +17,9 @@ import pytest
 from daydream import git_ops
 from daydream.config import DIAGRAM_MAX_NODES
 from daydream.findings import FINDINGS_SCHEMA_VERSION, write_findings_artifact
-from daydream.pr_review import diagram_marker, parse_diagram_markers, validate_diagram_payload
+from daydream.pr_review import parse_diagram_markers, validate_diagram_payload
+from daydream.reviews.identity import diagram_marker
+from daydream.run_spec import DiagramKind, DiagramOnlyMode, DiscoverRepo, LocalCheckout, PinnedPRTarget, PinnedRepo
 from daydream.runner import run
 from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.harness import diagram_repos as dr
@@ -36,7 +38,7 @@ SEQUENCE_HEADING = "<details><summary><h3>Sequence Diagram</h3></summary>"
 
 
 @pytest.fixture
-def diagram_run(monkeypatch: pytest.MonkeyPatch, make_config: Callable[..., Any], silence_console: Callable[..., None],
+def diagram_run(monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., Any], silence_console: Callable[..., None],
 ) -> Callable[..., Any]:
     """Run a ``--diagram-only`` flow with a diagram-scripted stub backend."""
     for module in (
@@ -49,17 +51,22 @@ def diagram_run(monkeypatch: pytest.MonkeyPatch, make_config: Callable[..., Any]
     silence_console("daydream.deep.orchestrator", keep=("console", "print_error"))
     silence(monkeypatch)
 
-    async def _run(target: Path, *, diagram: str = "auto", specs: dict[str, list[dict[str, Any]]] | None = None,
+    async def _run(target: Path, *, diagram: DiagramKind = "auto", specs: dict[str, list[dict[str, Any]]] | None = None,
         session_id: str | None = None, fail: frozenset[str] = frozenset(),
-        **config_overrides: Any,
+        **target_options: Any,
     ) -> tuple[int, StubBackend]:
 
         stub = install_stub_backend(monkeypatch, target)
         stub.diagram_specs = specs or {}
         stub.diagram_session_id = session_id
         stub.diagram_fail = fail
-        config = make_config(target, output_mode="diagram", diagram=diagram, **config_overrides)
-        return await run(config), stub
+        findings_out, pr_number, pr_repo = (target_options.get(key) for key in ("findings_out", "pr_number", "pr_repo"))
+        mode = DiagramOnlyMode(kind=diagram, findings_out=None if findings_out is None else Path(findings_out))
+        spec = make_spec(
+            target, mode, github=DiscoverRepo() if pr_repo is None else PinnedRepo(pr_repo),
+            git=LocalCheckout() if pr_number is None else PinnedPRTarget(number=pr_number, branch=None, base=None),
+        )
+        return await run(spec), stub
 
     return _run
 
@@ -241,8 +248,8 @@ async def test_findings_out_rejects_dirty_moved_or_unresolved_heads_before_diagr
     def explode(*_a: Any, **_k: Any) -> Any:
         raise git_ops.GitError("gh pr view: connection reset")
 
-    monkeypatch.setattr("daydream.pr_review.find_pr_by_number", explode)
-    monkeypatch.setattr("daydream.pr_review.find_open_pr", explode)
+    monkeypatch.setattr("daydream.deep.orchestrator.find_pr_by_number", explode)
+    monkeypatch.setattr("daydream.deep.orchestrator.find_open_pr", explode)
     exit_code, panel = await export()
     assert exit_code == 1
     assert "Unable to resolve pull request for findings export" in panel

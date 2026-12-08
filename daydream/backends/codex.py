@@ -35,6 +35,7 @@ from daydream.backends import (
     ContinuationToken,
     CostEvent,
     DiagnosticEvent,
+    InputTransport,
     MetricsEvent,
     RequestEvent,
     ResultEvent,
@@ -63,7 +64,7 @@ from daydream.backends.lifecycle import (
     lifecycle_failure_diagnostic,
 )
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
-from daydream.pricing import ModelPrice, compute_cost_from_totals, load_user_prices, resolve_prices
+from daydream.pricing import compute_cost_from_totals, effective_prices
 from daydream.prompts import grounding
 from daydream.trajectory import redact_structured_text
 
@@ -224,27 +225,6 @@ def _isolated_child_env(
         if real_git_dir and "PATH" in child_env:
             child_env["PATH"] = real_git_dir + os.pathsep + child_env["PATH"]
     return child_env
-
-
-def _resolved_prices_for_execution(
-    execution_input: BackendExecutionInput | None,
-) -> dict[str, ModelPrice]:
-    """Load prices from the run environment, or ambient overrides for direct callers.
-
-    An injected environment lacking both a prices path and HOME uses built-ins.
-    """
-    if execution_input is None:
-        return resolve_prices(load_user_prices())
-
-    environment = execution_input.child_environment()
-    prices_path = environment.get("DAYDREAM_PRICES_FILE")
-    if prices_path:
-        overrides = load_user_prices(Path(prices_path))
-    elif home := environment.get("HOME"):
-        overrides = load_user_prices(Path(home) / ".daydream" / "prices.toml")
-    else:
-        overrides = {}
-    return resolve_prices(overrides)
 
 
 def _rebind_source_paths(prompt: str, source: Path, execution: Path) -> str:
@@ -543,10 +523,8 @@ class CodexBackend:
 
     supports_host_tools = True
 
-    # Codex operates in a disposable read-only clone of the workspace, so it
-    # can safely have over-budget diffs inlined (truncated) rather than
-    # pointed at on-disk artifact files.
-    read_only_disposable_clone = True
+    # Read-only turns run in a disposable clone that cannot read host artifact paths.
+    input_transport = InputTransport.INLINE_WHEN_READ_ONLY
 
     def __init__(
         self,
@@ -1207,7 +1185,7 @@ class CodexBackend:
                         total_input_tokens=in_tok or 0,
                         cached_input_tokens=cached_tokens or 0,
                         output_tokens=out_tok or 0,
-                        prices=_resolved_prices_for_execution(self._execution_input),
+                        prices=effective_prices(base_environment),
                     )
                     if in_tok is not None and out_tok is not None:
                         yield MetricsEvent(

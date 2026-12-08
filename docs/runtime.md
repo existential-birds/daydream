@@ -1,7 +1,7 @@
 # Review runtime contracts
 
 Read this before changing review completion, publication, recovery, or validation.
-Use [configuration](../daydream/config.py), [resolution](../daydream/run_config.py),
+Use [configuration](../daydream/config.py), [repository policy](../daydream/repo_config.py),
 and `daydream --help-all` for settings rather than copying defaults into docs.
 
 ## Terminal review findings contract
@@ -312,7 +312,7 @@ recorded is `null`, never `0`; without a recorder every evidence-derived value i
 | `counts.assignments` | Planned assignments of the [assignment policy](#assignment-policy-and-work), `0` for a change with no diff |
 | `counts.targets` | `planned` targets, and `reviewed` / `not_reviewed` target decisions |
 | `counts.claims` | Claims `proposed`, then by disposition: `confirmed`, `rejected` (by the challenge) and `unresolved` |
-| `counts.findings` | Sealed `confirmed` findings and the items `delivered`; an extension step that rewrites the `deep` flow's items can make them differ, and a run that is cancelled or raises (such as an unsupported hosted policy) delivers none |
+| `counts.findings` | Sealed `confirmed` findings and the items `delivered`; a [`Hooks.filter_findings`](extensions.md#hooks) that rewrites the `deep` flow's items can make them differ, and a run that is cancelled or raises (such as an unsupported hosted policy) delivers none |
 | `budget_stops` | Count by host exhaustion code of the sealed execution stops, refused dispatches included |
 | `retries` | `total` retried attempts and their count `by_reason`, the recorded [`FailureClass`](../daydream/retry_policy.py) that admitted each |
 | `phases.review`, `phases.arbiter` | The `[phases.review]` (discovery, follow-up, cross-assignment) and `[phases.arbiter]` (challenge) work: config-resolved `backend`, `model` and `reasoning_effort`; `prompt_tokens`, `cached_tokens`, `completion_tokens` and `cost_usd`; and `wall_seconds`, the union of the phase's intervals |
@@ -322,9 +322,8 @@ and inherits billing's semantics: it sums the dimensions observed, so a cost can
 some invocations were unpriced, and a fork whose evidence failed to seal drops out as it does
 from the run total. It covers only review work; `FinalizedReview.usage` covers the whole run.
 Resolved settings are what Daydream hands the backend, not the model a provider served; `null`
-leaves the adapter's native default, as Pi's does. `daydream.run_config` names them publicly:
-`resolved_backend_name`, `resolved_model`, `resolved_reasoning_effort` and
-`resolved_phase_settings(config, phases)`.
+leaves the adapter's native default, as Pi's does. `daydream.run_spec.ModelPolicy` names them publicly:
+`backend(phase)`, `model(phase)`, `reasoning_effort(phase)` and `phase_settings(phases)`.
 
 ### Review confidence
 
@@ -646,7 +645,7 @@ outer deadline must set `review_wall_budget_s` to it. The 120 s are a fixed fina
 closes, on every route. `run_committed_review` also refuses to stage or install output
 once its window has closed. The `deep` flow reserves the allowance when it plans the
 review and applies no such refusal: the steps that follow the review (diagrams,
-extension steps, sealing, the fix cycle) are not bounded by the review window.
+sealing, the fix cycle) are not bounded by the review window.
 Diagrams generated after the review share the flow's outer review deadline with it:
 `review_wall_budget_s`, times the tier in the default profile, from when the flow
 starts its steps. When `INV * scale + 120` reaches it, the review window equals that
@@ -982,7 +981,7 @@ other-harness/CLI integration boundaries still apply.
 
 `CommittedReviewRequest.operator_instructions` (`repr=False`, default `None`) accepts optional
 operator-configured review focus guidance on any committed-review request (with no CLI option,
-no config-file key, and no field on `RunConfig`, `ImmutableReviewInput`, or `ReviewProfile`).
+no config-file key, and no field on `RunSpec`, `RepoConfig`, `ImmutableReviewInput`, or `ReviewProfile`).
 [`operator_instructions`](../daydream/operator_instructions.py) validates the input at the top of
 `run_committed_review` before tracing, source preparation, or any model call:
 
@@ -1559,17 +1558,16 @@ exercised.
 
 Committed review is the only reviewer. It reviews the whole change in one program, so
 the settings of the staged reviewer it replaced select nothing. Its command-line options
-are gone, and `review` and `shallow` are ordinary custom flow names, unregistered unless an
-extension registers them.
+are gone, and there is no `review` or `shallow` flow.
 
-- **Refused when loading repository settings:** any top-level key Daydream does not read,
-  such as the staged reviewer's settings, fails with one message naming each key. Phase
-  tables accept extension phases, so tables for retired phases are ignored.
+- **Refused when loading repository settings:** any key Daydream does not read, such as
+  the staged reviewer's settings, fails the load with a message naming it. Phase table
+  names are open, so tables for retired phases are ignored; their keys are still checked.
   `[phases.review]` configures discovery and `[phases.arbiter]` configures the challenge.
 - **Refused:** a review or challenge backend without native host tools. Pi, Claude,
   Codex and Antigravity serve them.
 - **Review profiles:** the former `[pipeline]` keys fail with the generic
-  `pipeline: unknown key` error. Strategy names stay open to extension steps, so a former
+  `pipeline: unknown key` error. Strategy names stay open, so a former
   strategy such as `strategies.arbitration` loads, counts in the profile digest and steers
   nothing; the challenge reads `strategies.challenge`.
 
@@ -1592,9 +1590,8 @@ review are generated after it.
 ## Validation and repair
 
 A review ends with findings. Fixing is selected explicitly: `--fix` on the CLI,
-`output_mode="loop"` for embedded callers. `--yes` (`assume="yes"`) answers the gates
-of a selected fixing run or a custom flow and never selects fixing; without `--fix` the
-CLI rejects it except on a custom `--flow`. There is no shallow mode and no resume
+`FixLoopMode` for embedded callers. `--yes` (`assume="yes"`) answers the gates
+of a selected fixing run and never selects fixing; without `--fix` the CLI rejects it. There is no shallow mode and no resume
 ([replaced options](#replaced-reviewer-options)). To fix what a review reported,
 rerun with `--fix`.
 
@@ -1639,7 +1636,7 @@ and `.review-output.md` belong to the source checkout even when work runs in an
 operational worktree. The publication target is one of `PublicCheckoutTarget`,
 `HostedOutputDir` (an initially absent directory the session creates; nothing touches the
 checkout) or `PrivateOnly`. Only an in-place run whose models work in the checkout (in-place
-`--fix`, `--diagram-only`, custom flows) hides the public roots: opening renames them into
+`--fix`, `--diagram-only`) hides the public roots: opening renames them into
 the private root's `parked-roots/`, or into the checkout's Git common directory
 (`daydream-parked/`) when only that is on the checkout's filesystem, after recording the
 location in `parked`; with neither, the run is refused. The next open returns a tree a crashed run left parked. A tree that appears in the
@@ -1735,5 +1732,5 @@ path of the captured change or the checked-out tree, such as `src/routes/[slug]/
 or `app/routes/users.$userId.tsx`. Posting reads every cited file from the head tree by
 that exact name (percent-encoded on GitHub's contents API); no path is expanded.
 Review diagram failures warn and retain findings; diagram-only failures exit 1.
-Custom flow ordering remains authoritative. Read [diagram flow](extensions.md#diagram)
-and [grounding](../daydream/deep/diagram_grounding/) before changing this boundary.
+Read [diagram flow](extensions.md#diagram) and [grounding](../daydream/deep/diagram_grounding/)
+before changing this boundary.

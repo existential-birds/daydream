@@ -45,11 +45,11 @@ from daydream.backends.pi import (
     PiBackend,
     PiError,
 )
-from daydream.extensions.registry import Registry
 from daydream.host_tools import HostTool, HostToolBinding, HostToolEndpoint, UnsubmittedTurn
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.runtime import trace_run
 from daydream.operator_instructions import OPERATOR_GUIDANCE_LINE, OperatorInstructions
+from daydream.outage_circuit import CircuitState, Closed
 from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase
@@ -718,7 +718,7 @@ async def test_pi_truncated_streams_and_exits_classify_without_misattributing_re
     schema = {"type": "object", "properties": {"done": {"type": "boolean"}}, "required": ["done"]}
     call = {"type": "toolCall", "id": "submit", "name": "structured_output", "arguments": {"done": True}}
     for submits in ([False, True], [False, False]):
-        conversations: list[tuple[bool, str]] = []
+        conversations: list[tuple[bool, CircuitState]] = []
         run_context = RunContext(InteractionPolicy(interactive=False))
 
         async def spawn(*args: str, env: dict[str, str], **kwargs: Any) -> Any:
@@ -758,8 +758,8 @@ async def test_pi_truncated_streams_and_exits_classify_without_misattributing_re
                     await invocation
                 assert unsubmitted.value.reason_code == "missing_output"
         # Each conversation is fresh and dispatches with the circuit closed.
-        assert conversations == [(submitted, "closed") for submitted in submits]
-        assert run_context.outage_circuit.state() == "closed"
+        assert conversations == [(submitted, Closed()) for submitted in submits]
+        assert isinstance(run_context.outage_circuit.state(), Closed)
 
 
 def test_pi_retry_policy_is_built_from_ambient_environment(caplog: pytest.LogCaptureFixture) -> None:
@@ -1524,13 +1524,11 @@ async def test_pi_wire_system_prompt_host_dispatch_and_diagnostic_step_fidelity(
         return make_mock_process([json.dumps(frame) for frame in frames])
 
     exporter = InMemorySpanExporter()
-    registry = Registry()
-    registry.register_trace_exporter("memory", lambda _: exporter)
     recorder = make_recorder(tmp_path)
     use_op = source_mode == "diagnostic"
     with patch("daydream.backends._transport.asyncio.create_subprocess_exec", side_effect=spawn):
-        async with trace_run(ObservabilityConfig(destinations=("memory",), capture_content=True), registry,
-                             flow="review"):
+        async with trace_run(ObservabilityConfig(destinations=("memory",), capture_content=True),
+                             {"memory": lambda _: exporter}, flow="review"):
             async with recorder:
                 result = await run_agent(
                     PiBackend(model="glm-5.2"), tmp_path, "Review", phase=DaydreamPhase.REVIEW,

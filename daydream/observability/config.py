@@ -59,7 +59,7 @@ class ObservabilityConfig:
 class TraceExporterFactory(Protocol):
     """Build an owned synchronous OTel exporter when a selected run starts.
 
-    Registration and ``ext validate`` never invoke factories. The runtime owns
+    Binding a factory in ``Hooks`` never invokes it. The runtime owns
     exporter flushing and shutdown, including cleanup after partial setup failure.
     """
 

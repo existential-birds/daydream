@@ -14,7 +14,7 @@ import tracemalloc
 import urllib.request
 import zlib
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -64,10 +64,9 @@ from daydream.committed_review_prompts import (
 from daydream.committed_review_summary import build_review_summary, validate_review_summary
 from daydream.deep.detection import StackAssignment
 from daydream.deep.diff import diff_file_stats
-from daydream.extensions import ToolDecision, get_registry, set_registry
-from daydream.extensions.registry import Registry
 from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_bytes
 from daydream.git_ops.captured_source import capture_source
+from daydream.hooks import Hooks, ToolDecision
 from daydream.host_tools import HostTool, HostToolBinding, HostToolFatal, HostToolRejected, UnsubmittedTurn
 from daydream.hosted_review import (
     HOSTED_PI_SINGLE_BATCH_TOOLS,
@@ -85,12 +84,21 @@ from daydream.operator_instructions import (
 from daydream.pr_review import post_findings_from_artifact
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
+from daydream.repo_config import RepoConfig
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_result import validate_terminal_result
 from daydream.review_source_refs import source_options
 from daydream.review_stage_inputs import CanonicalChange, StageInputFactory
-from daydream.run_config import FrozenAuthorDescription, RunConfig
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
+from daydream.run_spec import (
+    EvidenceOptions,
+    FrozenAuthorDescription,
+    ModelChoice,
+    ModelPolicy,
+    ReviewOptions,
+    RunSpec,
+)
 from daydream.trajectory import RUN_DOCUMENT_NAME, get_current_recorder
 from tests.harness.backend import ScriptedBackend
 from tests.harness.claude_provider import LoopbackProvider, Turn, claude_cli_env, tool
@@ -111,6 +119,16 @@ from tests.harness.stub_backend import extract_summary_packet
 from tests.harness.trajectory import read_trajectory, root_trajectory
 from tests.harness.tree_manifest import tree_entries
 from tests.test_deep_orchestrator import _profile_with_pipeline
+
+
+def _review_spec(
+    backend: str = "pi", *, profile: ResolvedProfile | None = None, author: FrozenAuthorDescription | None = None,
+    ignore_paths: tuple[str, ...] = (), hub_repo: str | None = None, observability: ObservabilityConfig | None = None,
+) -> RunSpec:
+    """A local committed-review request's run options."""
+    return RunSpec(models=ModelChoice(backend=backend),
+                   review=ReviewOptions(profile=profile, author=author, ignore_paths=ignore_paths),
+                   evidence=EvidenceOptions(observability=observability, hub_repo=hub_repo))
 
 
 @pytest.fixture(autouse=True)
@@ -316,7 +334,8 @@ async def _challenge_case(review_inputs: StageInputFactory, change: str) -> None
         assert all(c["uid"] != pending[0]["uid"] for c in value["findings"])
         # Its summary counts the rejection and copies the recorded empty name; what nothing recorded (other
         # settings, a recorder) is null, never zero.
-        summary = build_review_summary(value, config=RunConfig(), recorder=None, delivered=0)
+        summary = build_review_summary(value, models=ModelPolicy(ModelChoice(), RepoConfig()), recorder=None,
+                                       delivered=0)
         validate_review_summary(summary)
         assert summary["counts"]["claims"] == {"proposed": 1, "confirmed": 0, "rejected": 1, "unresolved": 0}
         assert (summary["profile"], summary["counts"]["assignments"], summary["budget_stops"], summary["retries"],
@@ -622,11 +641,10 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
     review_request = CommittedReviewRequest(
         repo,
         review_inputs.revision["merge_base_sha"],
-        config=RunConfig(
-            backend="pi", output_mode="review",
-            trajectory_hub_repo="fixture/requested-export" if challenge == "hub-export" else None,
-            review_profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=10),
-            frozen_author_description=FrozenAuthorDescription(review_inputs.revision["head_sha"], author_context),
+        spec=_review_spec(
+            hub_repo="fixture/requested-export" if challenge == "hub-export" else None,
+            profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=10),
+            author=FrozenAuthorDescription(review_inputs.revision["head_sha"], author_context),
             observability=ObservabilityConfig(destinations=("local",)),
         ),
         change_summary=challenge != "hub-export",
@@ -649,13 +667,16 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
             (FrozenAuthorDescription(review_inputs.revision["merge_base_sha"], author_context + "!"),
              "frozen author description exceeds its encoded UTF-8 bound"),
         ):
-            config = replace(review_request.config, trajectory_hub_repo=None, frozen_author_description=description)
+            spec = review_request.spec
+            spec = replace(spec, evidence=replace(spec.evidence, hub_repo=None),
+                           review=replace(spec.review, author=description))
             with pytest.raises(ValueError, match=message):
-                await run_committed_review(replace(review_request, config=config))
+                await run_committed_review(replace(review_request, spec=spec))
             # Only the head refusal needs the workspace; the size refusal after it must not open one.
             monkeypatch.setattr(committed_review, "open_workspace", None)
         # Invalid operator instructions fail before tracing, workspace open, capture, or dispatch, without leaking text.
-        clean_config = replace(review_request.config, trajectory_hub_repo=None, frozen_author_description=None)
+        clean_spec = replace(review_request.spec, evidence=replace(review_request.spec.evidence, hub_repo=None),
+                             review=replace(review_request.spec.review, author=None))
         monkeypatch.setattr(committed_review, "trace_run", None)  # No operator refusal may follow tracing.
         for bad_instructions, pattern in (
             (operator_text + "!", r"operator instructions exceed 4000 characters: 4001"),
@@ -677,7 +698,7 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
         ):
             with pytest.raises(ValueError, match=pattern) as excinfo:
                 await run_committed_review(replace(
-                    review_request, config=clean_config, operator_instructions=bad_instructions,  # type: ignore[arg-type]
+                    review_request, spec=clean_spec, operator_instructions=bad_instructions,  # type: ignore[arg-type]
                 ))
             assert operator_sentinel not in str(excinfo.value)
         # OperatorInstructions.recorded fails closed when the guidance line is absent or duplicated.
@@ -841,10 +862,10 @@ async def test_local_capture_corruption_retains_challenged_findings_and_unfinish
     monkeypatch.setattr(committed_review, 'agent', SimpleNamespace(run_agent=execute, console=agent.console))
     result = await run_committed_review(CommittedReviewRequest(
         repo, review_inputs.revision['merge_base_sha'], local=True,
-        config=RunConfig(
-            backend='pi', output_mode='review', ignore_paths=['support'],
-            review_profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=12),
-            frozen_author_description=FrozenAuthorDescription(review_inputs.revision['head_sha'], ' \n\t '),
+        spec=_review_spec(
+            ignore_paths=('support',),
+            profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=12),
+            author=FrozenAuthorDescription(review_inputs.revision['head_sha'], ' \n\t '),
         ),
         operator_instructions=' \n\t ',
     ))
@@ -1014,7 +1035,7 @@ async def test_backends_without_host_tools_are_refused_before_source_preparation
     before = git(repo, "worktree", "list", "--porcelain")
     with pytest.raises(ValueError, match=r"native host tools \(pi, claude, codex or antigravity\); 'custom' does not"):
         await run_committed_review(CommittedReviewRequest(
-            repo, review_inputs.revision["merge_base_sha"], config=RunConfig(backend="custom", output_mode="review"),
+            repo, review_inputs.revision["merge_base_sha"], spec=_review_spec("custom"),
         ))
     assert git(repo, "worktree", "list", "--porcelain") == before
     assert not (repo / ".daydream").exists()
@@ -1294,7 +1315,7 @@ async def test_committed_diff_uses_raw_commit_endpoints_despite_local_diff_drive
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=fail_summary, console=agent.console))
     only = (await run_committed_review(CommittedReviewRequest(
         repo, base,
-        config=RunConfig(backend="pi", output_mode="review", ignore_paths=["api.py", "link.bin", "mode.sh"]),
+        spec=_review_spec(ignore_paths=("api.py", "link.bin", "mode.sh")),
         change_summary=True,
         risk=True,
     ))).to_dict()
@@ -2620,9 +2641,8 @@ async def test_bounded_navigation_reaches_late_bytes_and_retains_partial_work(
     monkeypatch.setattr(committed_review_prompts, "INCREMENTAL_ADMISSION_TARGET_THRESHOLD", 1)
     # At a fan-out of 1 the cross-assignment follows local work as in v0.42.0.
     monkeypatch.setenv("DAYDREAM_FANOUT_CONCURRENCY", "1")
-    result = await run_committed_review(CommittedReviewRequest(repo, base, config=RunConfig(
-        backend="pi", output_mode="review",
-        review_profile=replace(_profile_with_pipeline(
+    result = await run_committed_review(CommittedReviewRequest(repo, base, spec=_review_spec(
+        profile=replace(_profile_with_pipeline(
             reviewer_investigation_budget_s=600, reviewer_tool_call_budget=8000), source_kind="operator"))))
     value = result.to_dict()
     validate_committed_result(value)
@@ -2986,19 +3006,13 @@ async def test_denied_over_limit_discovery_start_cannot_spend_protected_challeng
 
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
     exporter = InMemorySpanExporter()
-    registry = Registry()
-    registry.register_trace_exporter("memory", lambda _: exporter)
-    previous_registry = get_registry()
-    set_registry(registry)
-    try:
+    hooks = Hooks(trace_exporters={"memory": lambda _: exporter})
+    with bind_run_context(RunContext(InteractionPolicy(), hooks=hooks)):
         # The review owns its run session: the operator's destinations, including the local file.
         profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=10)
         result = await run_committed_review(CommittedReviewRequest(
             review_inputs.work.source, review_inputs.revision["merge_base_sha"],
-            config=RunConfig(backend="pi", output_mode="review", review_profile=profile,
-                             observability=ObservabilityConfig(destinations=("local", "memory")))))
-    finally:
-        set_registry(previous_registry)
+            spec=_review_spec(profile=profile, observability=ObservabilityConfig(destinations=("local", "memory")))))
     *_, root = exporter.get_finished_spans()
     assert root.parent is None and (root.attributes or {})["daydream.flow"] == "committed-review"
     local_trace, = workspaces_root.glob("*/runs/*/otel-trace.jsonl")
@@ -3174,29 +3188,24 @@ async def test_each_stop_path_seals_one_cause_with_its_bound_and_observed_facts(
                               retry_policy=RetryPolicy(attempts=1, base_delay_s=0.0, max_delay_s=0.0))
     monkeypatch.setattr(backend, "execute", stream)
     monkeypatch.setattr(backend, "cancel", cancel)
-    registry = Registry()
-    registry.register_tool_supervisor(lambda *_args, **_kwargs: ToolDecision(veto=True, reason="reads are vetoed"))
-    previous_registry = get_registry()
-    if end_is_veto := "veto" in ends.values():
-        set_registry(registry)
+    vetoing = Hooks(tool_supervisor=lambda *_args, **_kwargs: ToolDecision(veto=True, reason="reads are vetoed"))
+    supervised = (bind_run_context(RunContext(InteractionPolicy(), hooks=vetoing)) if "veto" in ends.values()
+                  else nullcontext())
     review = Review(inputs, "stops")
-    settings = committed_review.review_settings(RunConfig(backend="pi", output_mode="review", review_profile=(
-        _profile_with_pipeline(reviewer_investigation_budget_s=int(_WINDOW), reviewer_tool_call_budget=tool_calls))))
+    settings = committed_review.review_settings(
+        _profile_with_pipeline(reviewer_investigation_budget_s=int(_WINDOW), reviewer_tool_call_budget=tool_calls))
     backends: dict[str, Any] = {"discovery": backend, "challenge": backend}
     schedule = committed_review._Schedule(review, backends, tool_calls, settings,
                                           started=fake.monotonic(), deadline=fake.monotonic() + _WINDOW)
     program = committed_review.ReviewProgram(review, schedule, settings, backends, fake.monotonic() + _WINDOW)
     assert schedule.decompose is (shape == "split")
-    try:
+    with supervised:
         if ends.get("dispatch") != "none":
             async with anyio.create_task_group() as group:
                 group.start_soon(program.dispatch, None)
                 if "interrupt" in ends.values():
                     await interrupted.wait()
                     group.cancel_scope.cancel()
-    finally:
-        if end_is_veto:
-            set_registry(previous_registry)
     await program.quiesce()
     sealed = program.seal()
     terminal = sealed["terminal_result"]
@@ -3627,10 +3636,9 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
     )
     with anyio.fail_after(60):
         result = await run_committed_review(CommittedReviewRequest(repo, base,
-            config=RunConfig(
-                backend="pi", output_mode="review",
-                frozen_author_description=FrozenAuthorDescription(git(repo, "rev-parse", "HEAD"), "Author context."),
-                review_profile=None if default else _profile_with_pipeline(
+            spec=_review_spec(
+                author=FrozenAuthorDescription(git(repo, "rev-parse", "HEAD"), "Author context."),
+                profile=None if default else _profile_with_pipeline(
                     reviewer_investigation_budget_s=90, reviewer_tool_call_budget=calls)),
             operator_instructions=None if default else guidance))
     value = result.to_dict()
@@ -4059,10 +4067,9 @@ async def test_committed_review_completes_through_native_host_tools(
     operator_sentinel = "OPERATOR-SENTINEL-NATIVE-7f3a"
     guidance = f'Prioritize division guards ({operator_sentinel}).\n\tNo raw "quotes"\\newlines.'
     guidance_digest = hashlib.sha256(guidance.encode()).hexdigest()
-    request = CommittedReviewRequest(repo, git(repo, "rev-parse", "main"), config=RunConfig(
-        backend=backend, output_mode="review",
-        frozen_author_description=FrozenAuthorDescription(git(repo, "rev-parse", "HEAD"), description),
-        review_profile=replace(profile, profile=replace(profile.profile, strategies=strategies))),
+    request = CommittedReviewRequest(repo, git(repo, "rev-parse", "main"), spec=_review_spec(
+        backend, author=FrozenAuthorDescription(git(repo, "rev-parse", "HEAD"), description),
+        profile=replace(profile, profile=replace(profile.profile, strategies=strategies))),
         operator_instructions=guidance)
     delivered: list[tuple[str, str]] = []
     capture_reads: list[bool] = []
@@ -4329,7 +4336,7 @@ async def test_committed_review_completes_through_native_host_tools(
         split = install_codex_lifecycle_cli(tmp_path / "split")
         monkeypatch.setenv("PATH", f"{split.bin_dir}{os.pathsep}{os.environ['PATH']}")
         sealed = (await run_committed_review(CommittedReviewRequest(
-            wide, git(wide, "rev-parse", "main"), config=RunConfig(backend="codex", output_mode="review")))).to_dict()
+            wide, git(wide, "rev-parse", "main"), spec=_review_spec("codex")))).to_dict()
         assert sealed["settings"]["assignment_policy"] == {"name": "broad", "decomposed": True,
                                                           "planned_assignments": 5, "cross_assignment": "required"}
         assert sorted((e["assignment"], e["accepted"], _code(e), e["allocation"]) for e in sealed["execution"]) == [

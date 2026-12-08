@@ -14,10 +14,8 @@ from daydream.backends import effective_fanout_concurrency
 from daydream.config import (
     PLAN_WRITE_MAX_CONCURRENCY,
 )
-from daydream.extensions.api import Stop
 from daydream.improve import artifacts
-from daydream.improve.authoring import _verification_commands, author_plan, failed_plan_result
-from daydream.improve.context import _audit_repo
+from daydream.improve.authoring import author_plan, failed_plan_result
 from daydream.improve.plan_diagnostics import (
     _attempt_diagnostic,
     record_plan_write_diagnostics,
@@ -25,21 +23,20 @@ from daydream.improve.plan_diagnostics import (
 from daydream.improve.plans import (
     PlanWriteSession,
 )
+from daydream.improve.prompts import build_plan_writer_prompt
 from daydream.improve.reanchor import (
     prune_stale_reanchor_worktrees,
 )
 from daydream.improve.render import plan_slug
 from daydream.pr_review import compute_fingerprint
 from daydream.run_context import resolve_run_context
+from daydream.run_session import Stop
 from daydream.ui import print_info, print_success, print_warning
 
 if TYPE_CHECKING:
-    from daydream.flows.engine import FlowContext
+    from daydream.improve.state import ImproveRun
 
 
-from daydream.improve.issue_publication import (
-    _automatic_issue_publishing,
-)
 from daydream.improve.reporting import (
     _findings_table,
 )
@@ -74,28 +71,14 @@ def _parse_selection(raw: str, *, total: int) -> list[int] | None:
     return selected
 
 
-def _default_selection(defects: list[dict[str, Any]]) -> list[int]:
-    return list(range(1, min(5, len(defects)) + 1))
-
-
-def _selection_prompt(
-    findings: list[dict[str, Any]],
-) -> str:
-    return "\n\n".join(
-        [
-            "Choose findings to turn into plans (comma-separated numbers or ranges).",
-            _findings_table(findings),
-        ]
-    )
-
-
-async def _step_select(ctx: FlowContext) -> Stop | None:
+async def _step_select(run: ImproveRun) -> Stop | None:
     """Persist the user's plan selection or the silent unattended default."""
-    default_findings: list[dict[str, Any]] = ctx.data["defects"]
+    default_findings = run.vet.defects
     run_context = resolve_run_context()
     interactive = run_context.policy.interactive
-    publish_all = not interactive and _automatic_issue_publishing(ctx)
-    default_numbers = list(range(1, len(default_findings) + 1)) if publish_all else _default_selection(default_findings)
+    publish_all = not interactive and run.publish_issues
+    # Unattended publishing plans every defect; otherwise the top five are the default.
+    default_numbers = list(range(1, (len(default_findings) if publish_all else min(5, len(default_findings))) + 1))
     mode = (
         "automatic-publishing"
         if publish_all
@@ -107,7 +90,11 @@ async def _step_select(ctx: FlowContext) -> Stop | None:
         print_success(console, "No vetted defect findings -- done.")
     elif interactive:
         default_text = f"1-{len(default_numbers)}" if len(default_numbers) > 1 else "1"
-        for prompt in (_selection_prompt(default_findings), "Invalid selection; try once more"):
+        table_prompt = (
+            "Choose findings to turn into plans (comma-separated numbers or ranges).\n\n"
+            f"{_findings_table(default_findings)}"
+        )
+        for prompt in (table_prompt, "Invalid selection; try once more"):
             raw = run_context.choice(
                 prompt, default=default_text, safe_default=default_text, console=console,
             )
@@ -118,23 +105,14 @@ async def _step_select(ctx: FlowContext) -> Stop | None:
 
     selected_findings = [default_findings[number - 1] for number in selected_numbers]
     selected = [finding["fingerprint"] for finding in selected_findings]
-    ctx.data["selected_findings"] = selected_findings
-    ctx.data["selection_mode"] = mode
+    run.plans.selected = selected_findings
+    run.plans.selection_mode = mode
     artifacts.write_artifact(
-        ctx.data["improve_dir"] / "selected.json",
+        run.improve_dir / "selected.json",
         {"mode": mode, "selected": selected},
         phase=trajectory.DaydreamPhase.PLAN_WRITE,
     )
     return None
-
-
-def _legacy_verification_commands(recon: dict[str, Any]) -> list[str]:
-    """Return the documented prompt-override compatibility view."""
-    return [
-        command
-        for record in _verification_commands(recon)
-        if isinstance((command := record.get("command")), str)
-    ]
 
 
 def _description_finding(description: str) -> dict[str, Any]:
@@ -164,16 +142,13 @@ def _description_finding(description: str) -> dict[str, Any]:
     }
 
 
-async def _step_write_plans(ctx: FlowContext) -> None:
+async def _step_write_plans(run: ImproveRun) -> None:
     """Write selected findings as host-stamped, reconciling handoff plans."""
-    description = ctx.config.improve_plan_description
-    if description is not None:
-        selected = [_description_finding(description)]
-        ctx.data["selected_findings"] = selected
-        ctx.data["selection_mode"] = "description"
-    else:
-        selected = ctx.data["selected_findings"]
-    if ctx.work.is_unborn:
+    work, plans = run.session.work, run.plans
+    if run.description is not None:
+        plans.selected, plans.selection_mode = [_description_finding(run.description)], "description"
+    selected = plans.selected
+    if work.is_unborn:
         diagnostics = [
             _attempt_diagnostic(
                 finding=finding,
@@ -198,36 +173,35 @@ async def _step_write_plans(ctx: FlowContext) -> None:
             "diagnostics": diagnostics,
         }
         record_plan_write_diagnostics(
-            (ctx.data["improve_dir"] / artifacts.PLAN_WRITE_DIAGNOSTICS_FILENAME),
+            (run.improve_dir / artifacts.PLAN_WRITE_DIAGNOSTICS_FILENAME),
             diagnostics,
             artifact_provenance=artifacts._artifact_provenance(
                 phase=trajectory.DaydreamPhase.PLAN_WRITE
             ),
         )
-        ctx.data["plan_write"] = result
-        ctx.data["plan_exit_code"] = 1 if selected else 0
+        plans.write, plans.exit_code = result, 1 if selected else 0
         return
-    assert ctx.work.head_sha is not None
-    prune_stale_reanchor_worktrees(ctx.work.repo, private_workspace_owner=ctx.private_workspace_owner)
-    backend = ctx.backend_for("plan_write")
+    assert work.head_sha is not None
+    prune_stale_reanchor_worktrees(work.repo, private_workspace_owner=run.session.owner)
+    backend = run.session.backend_for("plan_write")
     recorder = trajectory.get_current_recorder()
     limiter = anyio.CapacityLimiter(
         effective_fanout_concurrency(PLAN_WRITE_MAX_CONCURRENCY, backend)
     )
     authoring_diagnostics: list[tuple[int, dict[str, Any]]] = []
-    plans_dir = ctx.work.repo / "daydream_plans"
+    plans_dir = work.repo / "daydream_plans"
     planned_at: str
     try:
-        planned_at = git_ops.head_sha(ctx.work.repo)
+        planned_at = git_ops.head_sha(work.repo)
     except git_ops.GitError:
-        planned_at = ctx.work.head_sha
+        planned_at = work.head_sha
 
     session = PlanWriteSession(
         plans_dir,
         planned_at=planned_at,
-        non_interactive_default=(ctx.data["selection_mode"] in {"non-interactive-default", "automatic-publishing"}),
+        non_interactive_default=(plans.selection_mode in {"non-interactive-default", "automatic-publishing"}),
         run_session_id=trajectory.current_session_id(),
-        private_workspace_owner=ctx.private_workspace_owner,
+        private_workspace_owner=run.session.owner,
     )
     # Numbers are claimed here, in selection order, before any writer runs, so
     # a plan's number never depends on which writer finishes first.
@@ -274,16 +248,11 @@ async def _step_write_plans(ctx: FlowContext) -> None:
                 "model": getattr(backend, "model", "unknown-model"),
             }
             try:
-                prompt = ctx.registry.prompt("plan-writer")(
+                prompt = build_plan_writer_prompt(
                     finding=finding,
-                    recon_summary=json.dumps(
-                        ctx.data["recon"],
-                        sort_keys=True,
-                    ),
-                    verification_commands=_legacy_verification_commands(
-                        ctx.data["recon"]
-                    ),
-                    cwd=_audit_repo(ctx),
+                    recon_summary=json.dumps(run.recon.facts, sort_keys=True),
+                    verification_commands=[record["command"] for record in run.recon.facts.get("commands", [])],
+                    cwd=run.audit_repo,
                 )
             except Exception:  # noqa: BLE001 - isolate each plan safely
                 _land(selection_index, failed_plan_result(finding, attempt, ("PROMPT_CONSTRUCTION_FAILED",)))
@@ -300,7 +269,7 @@ async def _step_write_plans(ctx: FlowContext) -> None:
                     async with trajectory.maybe_fork(recorder, task_descriptor):
                         try:
                             record = await author_plan(
-                                ctx, backend, finding=current, prompt=task_prompt, attempt=task_attempt,
+                                run, backend, finding=current, prompt=task_prompt, attempt=task_attempt,
                                 record_retry=lambda diagnostic: authoring_diagnostics.append(
                                     (current_index, diagnostic)
                                 ),
@@ -329,7 +298,7 @@ async def _step_write_plans(ctx: FlowContext) -> None:
 
     result = session.finish()
     record_plan_write_diagnostics(
-        (ctx.data["improve_dir"] / artifacts.PLAN_WRITE_DIAGNOSTICS_FILENAME),
+        (run.improve_dir / artifacts.PLAN_WRITE_DIAGNOSTICS_FILENAME),
         [
             *(
                 entry
@@ -344,10 +313,8 @@ async def _step_write_plans(ctx: FlowContext) -> None:
             phase=trajectory.DaydreamPhase.PLAN_WRITE
         ),
     )
-    ctx.data["plan_write"] = result
-    ctx.data["plan_exit_code"] = (
-        1 if result["failed"] and not result["written"] else 0
-    )
+    plans.write = result
+    plans.exit_code = 1 if result["failed"] and not result["written"] else 0
     if result["skipped"]:
         print_warning(
             console,

@@ -33,7 +33,7 @@ from daydream.review_source_refs import (
     source_revision,
     validate_source_refs,
 )
-from daydream.severity import model_facing_levels
+from daydream.severity import Severity
 
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 4096}
 _ID = {"type": "string", "maxLength": 512}
@@ -274,7 +274,7 @@ def scored_confidence(
         rationale = "Complete review with no findings."
     else:
         counts = Counter(finding["payload"]["severity"] for finding in findings)
-        breakdown = ", ".join(f"{counts[sev]} {sev}" for sev in model_facing_levels() if counts[sev])
+        breakdown = ", ".join(f"{counts[sev]} {sev}" for sev in Severity if counts[sev])
         total = len(findings)
         label = REVIEW_CONFIDENCE_CRITERIA[score].split(":", 1)[0]
         rationale = f"{label}: {total} finding{'' if total == 1 else 's'} to resolve ({breakdown})."

@@ -306,13 +306,6 @@ class ResolvedProfile:
         return self.profile.name
 
 
-def resolve_pipeline(profile: ResolvedProfile | None) -> Pipeline:
-    """Return the resolved pipeline or packaged defaults when unresolved."""
-    if profile is not None:
-        return profile.profile.pipeline
-    return build_default_profile().pipeline
-
-
 def _read_and_parse(path: Path, source: str) -> ReviewProfile:
     try:
         text = path.read_text(encoding="utf-8")
@@ -352,13 +345,13 @@ def _guard_repo_path(path: Path, repo_root: Path | None) -> Path:
 def resolve_profile(
     *,
     explicit_path: str | None = None,
-    file_config: object | None = None,
+    repo_path: str | None = None,
     env: Mapping[str, str] | None = None,
     repo_root: Path | None = None,
 ) -> ResolvedProfile:
-    """Resolve CLI path, normal environment, repository config, then packaged default.
+    """Resolve CLI path, normal environment, ``review_profile`` repository policy, then packaged default.
 
-    An invalid higher-precedence source raises; only repository paths are confined.
+    An invalid higher-precedence source raises; only repository paths are confined to ``repo_root``.
     """
     if explicit_path is not None:
         return _resolved_file(explicit_path, "explicit")
@@ -369,24 +362,9 @@ def resolve_profile(
     if env_value:
         return _resolved_file(str(env_value), "env")
 
-    if file_config is not None:
-        repo_path = getattr(file_config, "review_profile", None)
-        if repo_path is not None:
-            guarded = _guard_repo_path(Path(repo_path), repo_root)
-            return _resolved_file(guarded, "repo")
+    if repo_path is not None:
+        return _resolved_file(_guard_repo_path(Path(repo_path), repo_root), "repo")
 
     return ResolvedProfile(
         profile=build_default_profile(), source_kind="default"
-    )
-
-
-def resolve_from_runconfig(cfg: object) -> ResolvedProfile:
-    """Resolve once using caller policy and the target as the repository path root."""
-    file_config = getattr(cfg, "file_config", None)
-    explicit = getattr(cfg, "review_profile_path", None)
-    explicit_str = str(explicit) if explicit is not None else None
-    repo_root = getattr(cfg, "target", None)
-    repo_root = Path(repo_root) if repo_root else None
-    return resolve_profile(
-        explicit_path=explicit_str, file_config=file_config, repo_root=repo_root
     )

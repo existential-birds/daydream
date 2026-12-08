@@ -1,9 +1,9 @@
-"""Workspace, extension registry, and flow dispatch for one run.
+"""Resolve one ``RunSpec`` into a ``RunSession`` and dispatch its typed orchestrator.
 
-``run`` binds the per-run registry and opens the workspace. The explicit ``deep``
-alias, plus review/comment/diagram/loop output modes,
-use ``deep.orchestrator.run_deep``. ``improve`` opens a read-only audit workspace;
-other registered flow names use the custom-flow preamble.
+``run`` loads repository policy once, binds the interaction policy and hooks, opens
+tracing, the private owner, the GitHub session, the workspace and the artifact
+session, then calls ``run_review``, ``run_diagram`` or ``run_improve``. Finalization
+freezes and publishes the run's evidence whatever the orchestrator returned.
 """
 
 import asyncio
@@ -11,510 +11,215 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, AsyncIterator
+from typing import assert_never
 
 import anyio
 from rich.console import Console
 
-from daydream import git_ops, github_app, pr_review
+from daydream import git_ops, github_app
 from daydream.agent import console
 from daydream.artifacts.models import (
     ArtifactVisibilityError,
-    DumpBundle,
+    DumpBundle as BundleTo,
     NoBundle,
     PrivateWorkspaceOwner,
     PublicCheckoutTarget,
 )
-from daydream.artifacts.session import artifact_dir_for, open_artifact_session
-from daydream.artifacts.workspace_owner import operational_worktree_root, resolve_private_workspace_owner
-from daydream.backends import (
-    AUDIT_ROOT_ISOLATION,
-    AuditIsolationError,
-    Backend,
-    BackendExecutionInput,
-    create_backend,
-    load_adapters,
-)
-from daydream.config import (
-    BUDGET_CLEANUP_GRACE_S,
-    EFFORT_TIERS,
-)
-from daydream.extensions import (
-    ExtensionError,
-    build_registry,
-    get_registry,
-    set_registry,
-)
-from daydream.findings import (
-    FindingsValidationError,
-    build_findings_artifact,
-    write_findings_artifact,
-)
-from daydream.flows import FlowContext, run_flow
-from daydream.flows.engine import BackendCache, BackendFactory
+from daydream.artifacts.session import ArtifactSession, open_artifact_session
+from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
+from daydream.backends import Backend, BackendExecutionInput, load_adapters
+from daydream.committed_review import bounded_author_description
+from daydream.config import BUDGET_CLEANUP_GRACE_S
+from daydream.deep.orchestrator import run_diagram, run_review
 from daydream.git_ops import GitError
-from daydream.hunk_index import write_hunk_index
-from daydream.observability.config import (
-    ObservabilityError,
-    resolve_observability_config,
-)
+from daydream.hooks import Hooks, RuleBasedToolSupervisor
+from daydream.hub import resolve_hub_repo
+from daydream.improve.orchestrator import run_improve
+from daydream.observability.config import ObservabilityError, resolve_observability_config
 from daydream.observability.runtime import record_local_trace, trace_run
 from daydream.observability.spans import step_scope
-from daydream.phases.inputs import (
-    _git_branch,
-    _git_log,
-)
+from daydream.repo_config import RepoConfig, load_repo_config
+from daydream.review_capture import capture_review_workspace
+from daydream.review_profile import ProfileError, ResolvedProfile, resolve_profile
 from daydream.review_result import FinalizedReview
-from daydream.run_artifacts import (
-    _finalize_run_artifacts,
-    _open_recorder,
-    _resolve_review_profile,
-    _RunArtifacts,
-    _RunWriteCapture,
-)
-from daydream.run_config import (
-    DEEP_FLOW_ALIASES,
-    RunConfig,
-    _default_backend_name,
-    _file_config_or_empty,
-    resolved_backend_name,
-    resolved_model,
-    resolved_reasoning_effort,
-    retained_runs,
-    runs_review,
-)
+from daydream.run_artifacts import _finalize_run_artifacts, _RunArtifacts, _RunWriteCapture
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_gate, resolve_run_context
-from daydream.trajectory import DaydreamRunFlow
+from daydream.run_session import (
+    BackendInputs,
+    BackendPool,
+    GitHubTarget,
+    RunSession,
+    resolve_github_session,
+    resolve_github_target,
+)
+from daydream.run_spec import (
+    DiagramOnlyMode,
+    DumpBundle,
+    FindingsExportMode,
+    FixLoopMode,
+    ImproveAuditMode,
+    ImprovePlanMode,
+    Interactive,
+    LocalCheckout,
+    LocalReviewMode,
+    ModelPolicy,
+    PinnedPRTarget,
+    PRCommentMode,
+    RunSpec,
+    flow_label,
+    is_improve,
+)
+from daydream.trajectory import RunWriteSnapshot
 from daydream.ui import (
-    print_dim,
     print_error,
     print_info,
     print_phase_hero,
     print_success,
-    print_warning,
 )
-from daydream.workspace import (
-    AuditWorkspace,
-    WorkContext,
-    open_audit_workspace,
-    open_workspace,
-)
-
-if TYPE_CHECKING:
-    from daydream.pr_review import ParsedIssue
-
-# Output mode: ``loop`` runs review→fix→test; ``comment`` posts inline PR
-# comments and exits; ``review`` writes a report and exits; ``diagram``
-# (issue #1113) runs the diagram-only flow and posts a standalone comment.
+from daydream.workspace import WorkContext, open_workspace
 
 
 @dataclass(frozen=True)
 class RunnerExecutionInput:
-    """Runtime-only backend and GitHub capabilities for an embedded run.
+    """Runtime-only backend and GitHub capabilities for an embedded run; never persisted."""
 
-    Kept outside RunConfig and all persisted run metadata. Ordinary callers
-    omit this input and retain native environment inheritance.
-    """
-
-    backend: BackendExecutionInput = field(repr=False, compare=False)
+    backends: BackendInputs = field(repr=False, compare=False)
     github: github_app.GitHubExecutionInput = field(repr=False, compare=False)
-    backends: Mapping[str, BackendExecutionInput | None] = field(default_factory=dict, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "backends", MappingProxyType(dict(self.backends)))
 
 
-def _resolve_backend(
-    config: RunConfig,
-    phase: str,
-    cache: BackendCache | None = None,
-    *,
-    cwd: Path | None = None,
-    audit_workspace: AuditWorkspace | None = None,
-    execution_input: BackendExecutionInput | None = None,
-) -> Backend:
-    """Resolve and optionally cache a phase backend; the resolved effort participates in the cache key."""
-    backend_name = resolved_backend_name(config, phase)
-    model = resolved_model(config, phase)
-    effort = resolved_reasoning_effort(config, phase)
-    audit_root = (
-        audit_workspace.repo.resolve(strict=True)
-        if audit_workspace is not None
-        else None
-    )
-    audit_outward_symlinks = (
-        audit_workspace.outward_symlinks
-        if audit_workspace is not None
-        else frozenset()
-    )
+@dataclass(frozen=True)
+class _Resolved:
+    """Policy resolved before any workspace or GitHub work."""
 
-    def _make() -> Backend:
-        # ``cwd`` stays pi-only: it exists solely to resolve Pi's configured
-        # default model, and widening it churns every patched create_backend.
-        kwargs: dict[str, Any] = {
-            "model": model,
-            "reasoning_effort": effort,
-            "audit_root": audit_root,
-            "audit_outward_symlinks": audit_outward_symlinks,
-        }
-        if backend_name == "pi":
-            kwargs["cwd"] = cwd
-        if execution_input is not None:
-            kwargs["execution_input"] = execution_input
-        return create_backend(backend_name, **kwargs)
-
-    if cache is None:
-        return _make()
-    cache_key = (backend_name, model, effort, audit_root)
-    if cache_key not in cache:
-        cache[cache_key] = _make()
-    return cache[cache_key]
+    spec: RunSpec
+    repo: RepoConfig
+    profile: ResolvedProfile
+    target_dir: Path
+    execution: RunnerExecutionInput | None
 
 
-_IMPROVE_MODEL_PHASES: tuple[str, ...] = ("recon", "audit", "vet", "plan_write")
-
-
-def _preflight_improve_backends(ctx: FlowContext) -> None:
-    """Validate every Improve backend inside its bound audit workspace before model calls.
-
-    Reject unsupported direct contexts without an audit workspace.
-    """
-    audit = ctx.audit_workspace
-    if audit is None:
-        raise AuditIsolationError("claude", "wrong_root", phase="recon")
-    expected_root = audit.repo.resolve(strict=True)
-    for phase in _IMPROVE_MODEL_PHASES:
-        backend_name = resolved_backend_name(ctx.config, phase)
-        try:
-            backend = ctx.backend_for(phase)
-        except AuditIsolationError as exc:
-            raise AuditIsolationError(
-                exc.backend_name,
-                exc.reason,
-                phase=phase,
-            ) from exc
-        marker = object()
-        capability = getattr(backend, "audit_root_isolation", marker)
-        if capability is marker:
-            raise AuditIsolationError(
-                backend_name,
-                "missing_capability",
-                phase=phase,
-            )
-        if capability != AUDIT_ROOT_ISOLATION:
-            raise AuditIsolationError(
-                backend_name,
-                "wrong_capability",
-                phase=phase,
-            )
-        bound_root = getattr(backend, "audit_root", None)
-        try:
-            resolved_root = (
-                bound_root.resolve(strict=True)
-                if isinstance(bound_root, Path)
-                else None
-            )
-        except (OSError, RuntimeError, ValueError):
-            resolved_root = None
-        if resolved_root != expected_root:
-            raise AuditIsolationError(
-                backend_name,
-                "wrong_root",
-                phase=phase,
-            )
-
-
-def _truthy(value: str | None) -> bool:
-    """Treat None, empty, 0, and false (case-insensitive) as false; other strings as true."""
-    if value is None:
+def _interactive(spec: RunSpec) -> bool:
+    """Prompt only when interactive, with a TTY stdin and no truthy CI."""
+    if not isinstance(spec.interaction, Interactive):
         return False
-    return value.strip().lower() not in ("", "0", "false")
-
-
-def _stdin_isatty() -> bool:
-    """Return whether stdin is a TTY; detached or closed stdin is noninteractive."""
     try:
-        return sys.stdin.isatty()
+        tty = sys.stdin.isatty()
     except (AttributeError, ValueError):
-        return False
+        tty = False
+    return tty and os.environ.get("CI", "").strip().lower() in ("", "0", "false")
 
 
-def _resolve_interactive(config: "RunConfig") -> bool:
-    """Prompt only with TTY stdin, no truthy CI, and no explicit --non-interactive flag."""
-    if config.non_interactive:
-        return False
-    return _stdin_isatty() and not _truthy(os.environ.get("CI"))
-
-
-def _load_selected_adapters(config: RunConfig) -> None:
-    """Import every adapter a phase of this run can select, so a broken SDK fails before any work.
-
-    The default backend covers phases without their own setting; unused adapters stay unloaded.
-    """
-    phases = ("review", "fix", "test", *_file_config_or_empty(config).phases)
-    load_adapters({_default_backend_name(config), *(resolved_backend_name(config, phase) for phase in phases)})
-
-
-def _run_posts_to_github(config: RunConfig) -> bool:
-    """Return whether this run posts to GitHub."""
-    if config.flow_name not in (None, "deep"):
-        return config.flow_name == "improve" and _file_config_or_empty(config).improve_github_publish_issues
-
-    if config.output_mode in ("comment", "diagram"):
-        return True
-
-    return config.output_mode == "loop"
-
-
-def _fix_request_refusal(config: RunConfig) -> str | None:
-    """Explain why a requested fix would end as a successful review, or return None."""
-    if config.output_mode != "loop" or config.flow_name not in (None, *DEEP_FLOW_ALIASES):
-        return None
-    if config.findings_out is not None:
-        return "A findings export ends with findings; drop it or the fixing request."
-    if resolve_gate(assume=config.assume, interactive=_resolve_interactive(config), safe_default=False) is False:
-        return ('The fix gate cannot be confirmed: the run is unattended or assumes "no". '
-                'Pass --yes (assume="yes"), or drop --fix (output_mode="loop") to review only.')
-    return None
-
-
-def _review_refusal(config: RunConfig) -> str | None:
-    """Explain why the reviewer cannot serve this request, before any workspace or GitHub call."""
-    if not runs_review(config):
-        return None
-    from daydream.committed_review import bounded_author_description
-
+def _refusal(spec: RunSpec) -> tuple[str, str] | None:
+    """Explain why the request cannot run, before any workspace or GitHub call."""
+    if isinstance(spec.mode, FixLoopMode) and resolve_gate(
+        assume=spec.interaction.assume, interactive=_interactive(spec), safe_default=False,
+    ) is False:
+        return "Fix Not Possible", ('The fix gate cannot be confirmed: the run is unattended or assumes "no". '
+                                    "Pass --yes, or drop --fix to review only.")
     try:
-        author = bounded_author_description(config)
-        if author is not None and config.approved_head_sha is not None:
-            author.for_head(config.approved_head_sha)
+        author = bounded_author_description(spec.review.author)
+        if author is not None and spec.review.approved_head_sha is not None:
+            author.for_head(spec.review.approved_head_sha)
     except ValueError as exc:
-        return f"The supplied author description cannot be used: {exc}."
+        return "Review Not Possible", f"The supplied author description cannot be used: {exc}."
     return None
 
 
-# Public entry points
+def _resolve_evidence(spec: RunSpec) -> RunSpec:
+    """An explicit or environment Hub destination enables capture unless capture was disabled."""
+    evidence = spec.evidence
+    if evidence.capture is False:
+        return spec
+    hub = resolve_hub_repo(evidence.hub_repo)
+    if hub:
+        evidence = replace(evidence, capture=True, hub_repo=hub)
+    return replace(spec, evidence=evidence)
+
+
+def _bind_hooks(hooks: Hooks, repo: RepoConfig) -> Hooks:
+    supervisor = repo.fix.supervisor
+    if supervisor.mode == "off":
+        return hooks
+    if hooks.tool_supervisor is not None:
+        raise ValueError("tool supervisor conflict: [fix.supervisor] mode = \"rules\" cannot coexist "
+                         "with a Hooks.tool_supervisor")
+    rules = RuleBasedToolSupervisor(deny_globs=supervisor.deny_globs, bash_deny=supervisor.bash_deny)
+    return replace(hooks, tool_supervisor=rules)
+
+
+def _resolve(spec: RunSpec, execution: RunnerExecutionInput | None, context: RunContext) -> _Resolved:
+    """Load repository policy and the review profile once from the target directory."""
+    if spec.target is not None:
+        target_dir = spec.target.resolve()
+    else:
+        target_dir = Path(context.choice("Enter target directory", default=".", safe_default=".")).resolve()
+    if not target_dir.is_dir():
+        raise ValueError(f"'{target_dir}' is not a valid directory")
+    repo = load_repo_config(target_dir)
+    profile = spec.review.profile or resolve_profile(
+        explicit_path=None if spec.review.profile_path is None else str(spec.review.profile_path),
+        repo_path=repo.review_profile, repo_root=target_dir,
+    )
+    return _Resolved(spec, repo, profile, target_dir, execution)
 
 
 async def run(
-    config: RunConfig | None = None, *, private_base: Path | None = None,
+    spec: RunSpec | None = None, *, private_base: Path | None = None,
     execution: RunnerExecutionInput | None = None,
     review_result_handler: Callable[[FinalizedReview], None] | None = None,
+    hooks: Hooks | None = None,
 ) -> int:
-    """Execute a flow, delivering callback-owned review evidence before publication.
-    Missing delivery is unavailable analysis; callback errors fail the flow. Return the workflow exit code."""
-    if config is None:
-        config = RunConfig()
-    refusal = _fix_request_refusal(config)
+    """Execute one run, delivering callback-owned review evidence before publication.
+
+    Missing delivery is unavailable analysis; callback errors fail the run. Return the exit code.
+    """
+    spec = _resolve_evidence(spec or RunSpec())
+    refusal = _refusal(spec)
     if refusal is not None:
-        print_error(console, "Fix Not Possible", refusal)
+        print_error(console, *refusal)
         return 1
-    refusal = _review_refusal(config)
-    if refusal is not None:
-        print_error(console, "Review Not Possible", refusal)
+    policy = InteractionPolicy(
+        assume=spec.interaction.assume, interactive=_interactive(spec),
+        quiet=spec.presentation.quiet, log_mode=spec.presentation.log_mode,
+    )
+    try:
+        resolved = _resolve(spec, execution, RunContext(policy))
+        hooks = _bind_hooks(hooks or Hooks(), resolved.repo)
+    except (ValueError, ProfileError) as exc:
+        print_error(console, "Configuration Error", str(exc))
         return 1
-    if config.dataset_capture_disabled:
-        config = replace(config, dataset_capture=False)
-    else:
-        from daydream.hub import resolve_hub_repo
-
-        hub_repo = resolve_hub_repo(config)
-        if hub_repo:
-            config = replace(config, dataset_capture=True, trajectory_hub_repo=hub_repo)
-    _load_selected_adapters(config)
-
-    backend_factory: BackendFactory | None = None
-    if execution is not None:
-        backend_execution = execution.backend
-
-        def create_for_context(
-            flow_config: RunConfig, phase: str, cache: BackendCache,
-            cwd: Path, audit: AuditWorkspace | None,
-        ) -> Backend:
-            return _resolve_backend(
-                flow_config, phase, cache, cwd=cwd, audit_workspace=audit,
-                execution_input=execution.backends.get(resolved_backend_name(flow_config, phase), backend_execution),
-            )
-
-        backend_factory = create_for_context
-
-    # Codex backends need shell output visible (the commands ARE the signal), so
-    # disable quiet when any phase resolves to codex. Done before backend construction.
-    quiet = config.quiet
-    if quiet:
-        codex_in_use = any(
-            resolved_backend_name(config, phase) == "codex"
-            for phase in ("review", "fix", "test")
-        )
-        if codex_in_use:
-            quiet = False
-    run_context = RunContext(InteractionPolicy(
-        assume=config.assume,
-        interactive=_resolve_interactive(config),
-        quiet=quiet,
-        log_mode=config.log_mode,
-    ), review_result_handler=review_result_handler)
-    with bind_run_context(run_context):
+    models = ModelPolicy(spec.models, resolved.repo)
+    load_adapters(models.selectable_backends())
+    # Codex shell output is the signal, so a run with any Codex phase is never quiet.
+    if any(models.backend(phase) == "codex" for phase in ("review", "fix", "test")):
+        policy = replace(policy, quiet=False)
+    context = RunContext(policy, review_result_handler=review_result_handler, hooks=hooks)
+    with bind_run_context(context):
         try:
-            return await _run_with_context(
-                config, private_base=private_base,
-                backend_factory=backend_factory,
-                backend_execution=(None if execution is None else execution.backends.get(
-                    resolved_backend_name(config, "review"), execution.backend)),
-                github_execution=None if execution is None else execution.github,
-            )
+            return await _traced(resolved, private_base)
         except anyio.get_cancelled_exc_class():
             # Only the run owner may cancel every invocation of a shared backend.
-            # Individual attempts already close their own streams during unwind.
             async def cancel_backend(backend: Backend) -> None:
-                # Defer lookup/call into the task as well: an extension's broken
-                # cancel implementation must not replace the run cancellation.
                 await backend.cancel()
 
             with anyio.move_on_after(BUDGET_CLEANUP_GRACE_S, shield=True):
-                await asyncio.gather(
-                    *(cancel_backend(backend) for backend in run_context.used_backends()), return_exceptions=True,
-                )
+                await asyncio.gather(*(cancel_backend(b) for b in context.used_backends()), return_exceptions=True)
             raise
 
 
-async def _run_with_context(
-    config: RunConfig, *, private_base: Path | None,
-    backend_factory: BackendFactory | None = None,
-    backend_execution: BackendExecutionInput | None = None,
-    github_execution: github_app.GitHubExecutionInput | None = None,
-) -> int:
-    """Execute with the runner's immutable policy bound before any output."""
+async def _traced(resolved: _Resolved, private_base: Path | None) -> int:
     print_phase_hero(console, "DAYDREAM", "the mind wanders, the code improves")
-
-
-    # Build the per-run registry (builtins + optional daydream_ext) and set it
-    # on the ContextVar so every downstream phase resolves through it.
+    spec = resolved.spec
     try:
-        registry = build_registry()
-        file_config = _file_config_or_empty(config)
-        if file_config.tool_supervisor == "rules":
-            from daydream.supervision import RuleBasedToolSupervisor
-
-            try:
-                registry.register_tool_supervisor(
-                    RuleBasedToolSupervisor(
-                        deny_globs=file_config.supervisor_deny_globs,
-                        bash_deny=file_config.tool_bash_deny,
-                    )
-                )
-            except ExtensionError as exc:
-                raise ExtensionError(
-                    "tool supervisor conflict: config-enabled built-in "
-                    "RuleBasedToolSupervisor cannot coexist with an "
-                    f"extension-registered tool supervisor ({exc})"
-                ) from exc
-        set_registry(registry)
-    except ExtensionError as exc:
-        print_error(console, "Extension Error", str(exc))
-        return 1
-
-    # Resolve target dir outside the workspace context so path-validation errors
-    # short-circuit before any git work.
-    if config.target is not None:
-        target_dir = Path(config.target).resolve()
-    else:
-        target_input = resolve_run_context().choice(
-            "Enter target directory", default=".", safe_default=".",
-        )
-        target_dir = Path(target_input).resolve()
-
-    if not target_dir.is_dir():
-        print_error(console, "Invalid Path", f"'{target_dir}' is not a valid directory")
-        return 1
-
-    try:
-        observability = config.observability if config.observability is not None else resolve_observability_config()
-        async with trace_run(
-            observability, registry, flow=config.flow_name or "deep",
-        ) as observed:
-            observed.attrs({"daydream.output_mode": config.output_mode})
-            try:
-                private_owner = resolve_private_workspace_owner(target_dir, base=private_base)
-            except ArtifactVisibilityError as exc:
-                print_error(console, "Artifact Storage", str(exc))
-                observed.finish(1)
-                return 1
-
-            # Resolve the active GitHub identity only after source ownership
-            # succeeds. Ordinary posting flows may acquire an installation
-            # token; embedded callers retain their supplied auth capability.
-            try:
-                if github_execution is None:
-                    session = github_app.resolve_run_identity(
-                        target_dir, config.pr_repo, is_posting=_run_posts_to_github(config),
-                    )
-                else:
-                    session = github_app.ResolvedGitHubSession(
-                        identity=github_app.GitHubIdentity(github_app.resolve_user_identity(
-                            target_dir, auth=github_execution.auth,
-                        )),
-                        execution=github_execution,
-                    )
-            except github_app.GitHubAppError as exc:
-                print_error(console, "GitHub App", str(exc))
-                observed.finish(1)
-                return 1
-
-            # CLI provenance follows gh's selected base repository, which may
-            # differ from a fork origin. App sessions already bind gh routing
-            # locally; embedded callers never add implicit remote discovery.
-            if config.pr_repo is None:
-                try:
-                    repository = git_ops.resolve_github_repository(
-                        target_dir, base_environment=session.execution.auth.environment_for_request(),
-                    )
-                    if config.discover_github_provenance:
-                        try:
-                            selected = git_ops.gh_repo_view(target_dir, auth=session.execution.auth)
-                        except git_ops.GitError:
-                            selected = None
-                        if selected is not None:
-                            repository = selected
-                except git_ops.GitError:
-                    repository = None
-                if repository is not None:
-                    config.pr_repo = "/".join(repository)
-
-            # Resolve the CLI's branch PR while the original checkout still has its
-            # symbolic branch, using the same run-owned auth as later reads.
-            if (
-                config.discover_github_provenance
-                and config.pr_number is None
-                and config.branch is None
-                and (config.flow_name is None or config.flow_name in DEEP_FLOW_ALIASES)
-            ):
-                try:
-                    pr = git_ops.gh_pr_view(target_dir, None, auth=session.execution.auth)
-                except git_ops.GitError:
-                    pr = None
-                if pr is not None and isinstance(pr.get("number"), int):
-                    config.pr_number = pr["number"]
-
-            config.identity = session.identity.login
-            resolve_run_context().github_identity = session.identity
-
-            # Report-only flows skip the test phase and its .env copy; custom flows keep both.
-            skip_tests = config.flow_name == "improve" or (
-                config.flow_name in (None, *DEEP_FLOW_ALIASES) and config.output_mode != "loop"
-            )
-            result = await _run_workspace(
-                config, target_dir, skip_tests=skip_tests, private_owner=private_owner,
-                github_execution=session.execution,
-                backend_factory=backend_factory,
-                backend_execution=backend_execution,
-            )
+        observability = spec.evidence.observability or resolve_observability_config()
+        async with trace_run(observability, resolve_run_context().hooks.trace_exporters,
+                             flow=flow_label(spec.mode)) as observed:
+            observed.attrs({"daydream.run_mode": type(spec.mode).__name__})
+            result = await _owned(resolved, private_base)
             observed.finish(result)
             return result
     except ObservabilityError as exc:
@@ -522,559 +227,192 @@ async def _run_with_context(
         return 1
 
 
-def _public_checkout_target(work: WorkContext, config: RunConfig) -> PublicCheckoutTarget:
-    """Only a model working in the checkout itself must not see the public tree.
-
-    Improve's model turns all run in its audit snapshot.
-    """
-    return PublicCheckoutTarget(hide_during_run=work.repo == work.source and config.flow_name != "improve")
-
-
-def _absolute_output_path(path: str | Path | None) -> Path | None:
-    """Anchor a CLI-supplied relative output path on the invocation directory."""
-    if path is None:
-        return None
-    requested = Path(path)
-    return requested if requested.is_absolute() else Path(os.path.abspath(requested))
-
-
-async def _run_workspace(
-    config: RunConfig, target_dir: Path, *, skip_tests: bool,
-    private_owner: PrivateWorkspaceOwner,
-    github_execution: github_app.GitHubExecutionInput,
-    backend_factory: BackendFactory | None = None,
-    backend_execution: BackendExecutionInput | None = None,
-) -> int:
-    """Keep workspace errors inside the run span so returned failures are recorded."""
-    # ``open_workspace`` runs ``assert_is_worktree`` and surfaces
-    # ``NotAWorktreeError`` (a ``GitError``) caught below — a loud error instead of
-    # a confusing "no diff found". ``WrongBranchError`` is raised in ``_dispatch``.
+async def _owned(resolved: _Resolved, private_base: Path | None) -> int:
     try:
-        async with (
-            open_workspace(
-                source=target_dir,
-                branch=config.branch,
-                base=config.base,
-                force_ephemeral=config.force_worktree,
-                extra_copy=config.extra_copy,
-                skip_tests=skip_tests,
-                allow_unborn=config.flow_name == "improve",
-                private_owner=private_owner, auth=github_execution.auth,
-            ) as original_work,
-            _capture_review_workspace(original_work, config, private_owner, github_execution) as work,
-        ):
-            if work.review_pr is not None:
-                config = replace(config, pr_number=work.review_pr.number,
-                                 pr_repo=f"{work.review_pr.owner}/{work.review_pr.repo}")
-            session_id = str(uuid.uuid4())
-            dump = _absolute_output_path(config.dump_artifacts)
-            async with open_artifact_session(
-                work.checkout, session_id=session_id, owner=private_owner, retained_runs=retained_runs(config),
-                publication=_public_checkout_target(work, config),
-                bundle=NoBundle() if dump is None else DumpBundle(dump),
-            ) as artifacts:
-                record_local_trace(artifacts.otel_trace)
-                trajectory = artifacts.register_trajectory_output(_absolute_output_path(config.trajectory_path))
-                findings_path = _absolute_output_path(config.findings_out)
-                findings = None if findings_path is None else artifacts.register_destination(findings_path)
-                capture = _RunWriteCapture(session_id=session_id)
-                run_artifacts = _RunArtifacts(
-                    artifacts, private_owner, trajectory, capture,
-                    execution_input=backend_execution,
-                )
-                dispatch_config = config
-                if work.captured_source is not None or findings is not None:
-                    dispatch_config = replace(config, findings_out=(
-                        config.findings_out if findings is None else str(findings.write_path)))
-                primary: BaseException | None = None
-                result = 1
-                try:
-                    result = await _dispatch(
-                        work, dispatch_config, run_artifacts,
-                        github_execution=github_execution, backend_factory=backend_factory,
-                    )
-                except BaseException as exc:
-                    primary = exc
-
-                selected = (
-                    capture.final if capture.validation_error is None and capture.final is not None
-                    else capture.partial
-                )
-                finalization_error: Exception | None = capture.validation_error
-                if selected is not None or config.dataset_capture or finalization_error is not None:
-                    successful = primary is None and result == 0 and finalization_error is None
-                    # Durable stderr lines survive pipes/noninteractive runs and keep
-                    # presentation separate from the already frozen trajectory.
-                    progress_console = Console(stderr=True)
-                    started = time.monotonic()
-                    print_info(progress_console, "Finalization started.")
-                    def progress(stage: str) -> None:
-                        print_info(progress_console, f"Finalization: {stage}.")
-                    try:
-                        finalize = partial(
-                            _finalize_run_artifacts, run_artifacts, selected=selected,
-                            config=dispatch_config, work=work, successful=successful,
-                            interrupted=primary is not None and not isinstance(primary, Exception),
-                            progress=progress,
-                        )
-                        with anyio.CancelScope(shield=True):
-                            with step_scope("artifact-finalization") as observed:
-                                outcomes = await anyio.to_thread.run_sync(finalize)
-                                observed.finish()
-                    except BaseException as exc:
-                        print_error(
-                            progress_console, "Finalization",
-                            f"Finalization failed after {time.monotonic() - started:.1f}s ({type(exc).__name__}).",
-                        )
-                        if primary is None:
-                            raise
-                        primary.add_note(
-                            f"artifact finalization retained a secondary base failure ({type(exc).__name__})"
-                        )
-                    else:
-                        elapsed = time.monotonic() - started
-                        if finalization_error is not None or not outcomes.successful:
-                            print_error(
-                                progress_console, "Finalization",
-                                f"Finalization finished with errors after {elapsed:.1f}s.",
-                            )
-                        else:
-                            print_success(progress_console, f"Finalization complete after {elapsed:.1f}s.")
-                    finally:
-                        run_artifacts.outcomes.report(progress)
-
-                if primary is not None:
-                    if isinstance(primary, SystemExit) and primary.code == 2 and capture.validation_error is not None:
-                        print_error(console, "Artifact Finalization", str(capture.validation_error))
-                        return 1
-                    if finalization_error is not None:
-                        primary.add_note(
-                            f"artifact finalization retained a closed failure ({type(finalization_error).__name__})"
-                        )
-                    raise primary
-                if finalization_error is not None:
-                    print_error(console, "Artifact Finalization", str(finalization_error))
-                    return 1
-                return result
+        owner = resolve_private_workspace_owner(resolved.target_dir, base=private_base)
+    except ArtifactVisibilityError as exc:
+        print_error(console, "Artifact Storage", str(exc))
+        return 1
+    try:
+        github = None if resolved.execution is None else resolved.execution.github
+        session = resolve_github_session(resolved.target_dir, resolved.spec, resolved.repo, github)
+    except github_app.GitHubAppError as exc:
+        print_error(console, "GitHub App", str(exc))
+        return 1
+    target = resolve_github_target(resolved.target_dir, resolved.spec, session)
+    resolve_run_context().github_identity = session.identity
+    try:
+        return await _workspace(resolved, owner, session.execution, target)
     except git_ops.WrongBranchError:
-        # Propagate to ``cli.main`` for the actionable error panel.
         raise
-    except git_ops.GitError as exc:
+    except GitError as exc:
         print_error(console, "Workspace Error", str(exc))
         return 1
     except ArtifactVisibilityError as exc:
         print_error(console, "Artifact Storage", str(exc))
         return 1
-    except ExtensionError as exc:
-        # ``run_flow``'s pre-flight resolve pass raises ``UnresolvedExtensionError``
-        # naming flow + step before any step executes; the flow helpers let it
-        # propagate here so every broken-extension abort renders the same panel.
-        print_error(console, "Extension Error", str(exc))
+
+
+async def _workspace(
+    resolved: _Resolved, owner: PrivateWorkspaceOwner, github: github_app.GitHubExecutionInput, target: GitHubTarget,
+) -> int:
+    spec, repo = resolved.spec, resolved.repo
+    git = spec.git
+    async with (
+        open_workspace(
+            source=resolved.target_dir, branch=spec.branch, base=git.base,
+            force_ephemeral=isinstance(git, LocalCheckout | PinnedPRTarget) and git.worktree,
+            extra_copy=list(spec.mode.copy) if isinstance(spec.mode, FixLoopMode) else None,
+            copy_paths=repo.workspace.copy_paths, skip_tests=not isinstance(spec.mode, FixLoopMode),
+            allow_unborn=is_improve(spec.mode), private_owner=owner, auth=github.auth,
+        ) as original,
+        capture_review_workspace(original, spec, owner, github, target) as work,
+    ):
+        if work.review_pr is not None:
+            target = replace(target, pr_number=work.review_pr.number,
+                             repo=f"{work.review_pr.owner}/{work.review_pr.repo}")
+        session_id = str(uuid.uuid4())
+        dump = _absolute(spec.archive.directory) if isinstance(spec.archive, DumpBundle) else None
+        async with open_artifact_session(
+            work.checkout, session_id=session_id, owner=owner, retained_runs=repo.retained_runs,
+            # Only a model working in the checkout itself must not see the public tree;
+            # Improve's model turns all run in its audit snapshot.
+            publication=PublicCheckoutTarget(hide_during_run=work.repo == work.source and not is_improve(spec.mode)),
+            bundle=NoBundle() if dump is None else BundleTo(dump),
+        ) as artifacts:
+            record_local_trace(artifacts.otel_trace)
+            models = ModelPolicy(spec.models, repo)
+            inputs = None if resolved.execution is None else resolved.execution.backends
+            review_input = None if inputs is None else inputs.for_backend(models.backend("review"))
+            run_artifacts, spec = _route_outputs(spec, artifacts, owner, review_input)
+            session = RunSession(
+                spec=spec, repo=repo, work=work, profile=resolved.profile, backends=BackendPool(models, inputs),
+                github=github, target=target, artifacts=artifacts, owner=owner,
+            )
+            return await _run_and_finalize(session, run_artifacts)
+
+
+def _absolute(path: Path | None) -> Path | None:
+    """Anchor a CLI-supplied relative output path on the invocation directory."""
+    return None if path is None else Path(os.path.abspath(path))
+
+
+def _route_outputs(
+    spec: RunSpec, artifacts: ArtifactSession, owner: PrivateWorkspaceOwner,
+    review_input: BackendExecutionInput | None,
+) -> tuple[_RunArtifacts, RunSpec]:
+    """Register explicit outputs before model work; the findings export moves to its write path."""
+    trajectory = artifacts.register_trajectory_output(_absolute(spec.evidence.trajectory_path))
+    requested = _absolute(spec.findings_out)
+    findings = None if requested is None else artifacts.register_destination(requested)
+    if findings is not None:
+        mode = spec.mode
+        if isinstance(mode, FindingsExportMode):
+            spec = replace(spec, mode=replace(mode, path=findings.write_path))
+        elif isinstance(mode, DiagramOnlyMode):
+            spec = replace(spec, mode=replace(mode, findings_out=findings.write_path))
+    capture = _RunWriteCapture(session_id=artifacts.session_id)
+    return _RunArtifacts(artifacts, owner, trajectory, capture, execution_input=review_input), spec
+
+
+async def _dispatch(session: RunSession, run_artifacts: _RunArtifacts) -> int:
+    """Verify the approved head and call the run mode's orchestrator."""
+    spec, work = session.spec, session.work
+    # Only Improve opens an unborn checkout; it has no commit to approve.
+    if work.is_unborn and spec.review.approved_head_sha is not None:
+        raise GitError("unborn checkout cannot satisfy a commit-anchored review")
+    approved = spec.review.approved_head_sha
+    if approved is not None and work.head_sha != approved:
+        print_error(console, "Head Mismatch", f"Approved PR head is {approved}, but the checked-out head is "
+                                              f"{work.head_sha}. Re-approve the current head.")
         return 1
+    match spec.mode:
+        case FixLoopMode():
+            _require_reviewable_branch(work, spec)
+            return await run_review(session, run_artifacts)
+        case LocalReviewMode() | PRCommentMode() | FindingsExportMode():
+            return await run_review(session, run_artifacts)
+        case DiagramOnlyMode():
+            return await run_diagram(session, run_artifacts)
+        case ImproveAuditMode() | ImprovePlanMode() as mode:
+            return await run_improve(session, mode, run_artifacts)
+        case unreachable:
+            assert_never(unreachable)
 
 
-# Dispatch
+async def _run_and_finalize(session: RunSession, run_artifacts: _RunArtifacts) -> int:
+    """Run the orchestrator, then freeze and publish evidence whatever it returned or raised."""
+    primary: BaseException | None = None
+    result = 1
+    try:
+        result = await _dispatch(session, run_artifacts)
+    except BaseException as exc:
+        primary = exc
+    capture = run_artifacts.capture
+    selected = capture.final if capture.validation_error is None and capture.final is not None else capture.partial
+    failure: Exception | None = capture.validation_error
+    if selected is not None or session.spec.evidence.capture or failure is not None:
+        successful = primary is None and result == 0 and failure is None
+        interrupted = primary is not None and not isinstance(primary, Exception)
+        await _finalize(session, run_artifacts, selected=selected, successful=successful,
+                        interrupted=interrupted, primary=primary, failure=failure)
+    if primary is not None:
+        if isinstance(primary, SystemExit) and primary.code == 2 and failure is not None:
+            print_error(console, "Artifact Finalization", str(failure))
+            return 1
+        if failure is not None:
+            primary.add_note(f"artifact finalization retained a closed failure ({type(failure).__name__})")
+        raise primary
+    if failure is not None:
+        print_error(console, "Artifact Finalization", str(failure))
+        return 1
+    return result
 
 
-@asynccontextmanager
-async def _capture_review_workspace(
-    work: WorkContext, config: RunConfig, owner: PrivateWorkspaceOwner,
-    github_execution: github_app.GitHubExecutionInput,
-) -> AsyncIterator[WorkContext]:
-    """Hold accepted review bytes through execution and artifact finalization."""
-    from daydream.deep.orchestrator import _resolve_mode
-    from daydream.git_ops.captured_source import capture_source
+async def _finalize(
+    session: RunSession, run_artifacts: _RunArtifacts, *, selected: RunWriteSnapshot | None, successful: bool,
+    interrupted: bool, primary: BaseException | None, failure: Exception | None,
+) -> None:
+    # Durable stderr lines survive pipes and keep presentation apart from the frozen trajectory.
+    progress_console = Console(stderr=True)
+    started = time.monotonic()
+    print_info(progress_console, "Finalization started.")
 
-    mode = _resolve_mode(config)
-    if (config.flow_name not in (None, *DEEP_FLOW_ALIASES)
-            or mode == "diagram"
-            or (mode not in {"review", "comment"} and config.findings_out is None)):
-        if config.flow_name in (None, *DEEP_FLOW_ALIASES) and mode == "loop" and git_ops.has_worktree_edits(work.repo):
-            print_info(console, "Fixing reviews the checkout as is: its tracked uncommitted edits are reviewed "
-                                "with the commits and committed with the fixes.")
-        yield work
-        return
-    assert work.head_sha is not None and work.base_sha is not None
-    committed = mode == "comment" or config.findings_out is not None
-    pinned_pr = None
-    head, base = work.head_sha, work.base_sha
-    if committed:
-        if config.pr_number is not None:
-            pinned_pr = pr_review.find_pr_by_number(work.source, config.pr_number, auth=github_execution.auth)
-        elif config.branch is not None:
-            pinned_pr = pr_review.find_open_pr(work.source, branch=config.branch, auth=github_execution.auth)
-        else:
-            pinned_pr = pr_review.find_open_pr(work.source, auth=github_execution.auth)
-        if pinned_pr is None:
-            raise GitError("No target PR found; select the committed PR before rerunning the review.")
-        head = pinned_pr.head_sha
-        tip = pr_review.capture_pr_base_tip(work.source, pinned_pr, auth=github_execution.auth)
-        if mode == "comment" and tip is None:
-            raise GitError("The target PR base could not be pinned; fetch its refs and rerun.")
-        try:
-            base = git_ops.resolve_diff_merge_base(work.repo, config.base or tip or pinned_pr.base_sha, head)
-        except GitError as exc:
-            raise GitError("The pinned PR comparison objects are unavailable; fetch its refs and rerun.") from exc
-        pinned_pr = replace(pinned_pr, base_sha=base, pr_base_sha=tip)
+    def progress(stage: str) -> None:
+        print_info(progress_console, f"Finalization: {stage}.")
+
+    finalize = partial(_finalize_run_artifacts, run_artifacts, selected=selected, session=session,
+                       successful=successful, interrupted=interrupted, progress=progress)
+    try:
+        with anyio.CancelScope(shield=True), step_scope("artifact-finalization") as observed:
+            outcomes = await anyio.to_thread.run_sync(finalize)
+            observed.finish()
+    except BaseException as exc:
+        elapsed = time.monotonic() - started
+        print_error(progress_console, "Finalization",
+                    f"Finalization failed after {elapsed:.1f}s ({type(exc).__name__}).")
+        if primary is None:
+            raise
+        primary.add_note(f"artifact finalization retained a secondary base failure ({type(exc).__name__})")
     else:
-        base = git_ops.resolve_diff_merge_base(work.repo, work.base_branch, head)
-    if committed and git_ops.status_porcelain(work.source).strip():
-        print_info(console, "Committed PR review excludes local tracked and untracked edits.")
-    destination = operational_worktree_root(owner) / f"review-capture-{uuid.uuid4().hex}"
-    captured = capture_source(work.repo, destination, base_sha=base,
-                              head_sha=head, local=not committed, exclude=config.ignore_paths)
-    try:
-        captured.validate()
-        yield replace(work, repo=captured.root, captured_source=captured, review_pr=pinned_pr,
-                      head_sha=head, base_sha=base, base_branch=base, is_ephemeral=True)
+        elapsed = time.monotonic() - started
+        if failure is not None or not outcomes.successful:
+            print_error(progress_console, "Finalization", f"Finalization finished with errors after {elapsed:.1f}s.")
+        else:
+            print_success(progress_console, f"Finalization complete after {elapsed:.1f}s.")
     finally:
-        try:
-            captured.remove()
-        except (OSError, GitError) as exc:
-            print_warning(console, f"Captured source retained after integrity failure ({type(exc).__name__}).")
+        run_artifacts.outcomes.report(progress)
 
 
-def _require_reviewable_branch(work: WorkContext, config: RunConfig) -> None:
-    """Raise WrongBranchError when a base-branch loop would review itself.
-
-    cli.main renders the same actionable error for the default and deep flows.
-    """
-    if (
-        config.branch is None
-        and not config.force_worktree
-        and work.head_branch is not None
-        and work.head_branch == work.base_branch
-    ):
+def _require_reviewable_branch(work: WorkContext, spec: RunSpec) -> None:
+    """Raise WrongBranchError when a fixing run on the base branch would review itself."""
+    git = spec.git
+    if (spec.branch is None and not (isinstance(git, LocalCheckout | PinnedPRTarget) and git.worktree)
+            and work.head_branch is not None and work.head_branch == work.base_branch):
         raise git_ops.WrongBranchError(
-            f"cwd is on the base branch {work.base_branch!r} -- "
-            "there's nothing to review against itself.\n"
+            f"cwd is on the base branch {work.base_branch!r} -- there's nothing to review against itself.\n"
             "Either:\n"
-            f"  - check out a feature branch in this worktree and re-run, or\n"
-            f"  - run with --branch <feature-branch> to review the server's version, or\n"
-            f"  - run with --worktree to force ephemeral isolation."
+            "  - check out a feature branch in this worktree and re-run, or\n"
+            "  - run with --branch <feature-branch> to review the server's version, or\n"
+            "  - run with --worktree to force ephemeral isolation."
         )
-
-
-async def _dispatch_selected_flow(
-    work: WorkContext, config: RunConfig, run_artifacts: _RunArtifacts, *,
-    github_execution: github_app.GitHubExecutionInput,
-    backend_factory: BackendFactory | None = None,
-) -> int:
-    """Resolve the built-in ``deep`` alias before registered flows.
-
-    Unknown names raise ``UnresolvedExtensionError`` for ``run`` to render as an Extension Error.
-    """
-    name = config.flow_name
-    assert name is not None
-
-    # Resolve the alias before the registry lookup so the deep routing wins over the "not registered" error.
-    if name in DEEP_FLOW_ALIASES:
-        # A review or comment run arrives captured, with the base commit as base_branch, so this never binds it.
-        _require_reviewable_branch(work, config)
-        return await _run_loop_deep(
-            work, config, run_artifacts, github_execution=github_execution,
-            backend_factory=backend_factory,
-        )
-    if name == "improve":
-        return await _run_improve(
-            work, config, run_artifacts, github_execution=github_execution,
-            backend_factory=backend_factory,
-        )
-
-    # Resolve-check first; unknown names raise UnresolvedExtensionError, caught
-    # by run()'s Extension Error panel (exit 1). Do not swallow it here.
-    get_registry().flow(name)
-    return await _run_custom_flow(
-        work, config, run_artifacts, github_execution=github_execution,
-        backend_factory=backend_factory,
-    )
-
-
-def _verify_approved_head(work: WorkContext, config: RunConfig) -> int:
-    """Reject a checkout that has drifted from a maintainer-approved PR head."""
-    approved = config.approved_head_sha
-    if approved is None or work.head_sha == approved:
-        return 0
-    print_error(
-        console,
-        "Head Mismatch",
-        f"Approved PR head is {approved}, but the checked-out head is {work.head_sha}. Re-approve the current head.",
-    )
-    return 1
-
-
-async def _dispatch(
-    work: WorkContext, config: RunConfig, run_artifacts: _RunArtifacts, *,
-    github_execution: github_app.GitHubExecutionInput,
-    backend_factory: BackendFactory | None = None,
-) -> int:
-    """Verify the approved head and dispatch the selected flow."""
-    if work.is_unborn:
-        if config.flow_name != "improve" or config.approved_head_sha is not None:
-            raise GitError("unborn checkout cannot satisfy a commit-anchored review")
-        return await _run_improve(
-            work, config, run_artifacts, github_execution=github_execution,
-            backend_factory=backend_factory,
-        )
-    head_status = _verify_approved_head(work, config)
-    if head_status != 0:
-        return head_status
-
-    if config.flow_name is not None:
-        return await _dispatch_selected_flow(
-            work, config, run_artifacts, github_execution=github_execution,
-            backend_factory=backend_factory,
-        )
-
-    if config.output_mode not in ("comment", "review", "diagram"):
-        _require_reviewable_branch(work, config)
-    return await _run_loop_deep(
-        work, config, run_artifacts, github_execution=github_execution,
-        backend_factory=backend_factory,
-    )
-
-
-def _write_findings_for_parsed(
-    target_dir: Path,
-    config: RunConfig,
-    parsed: list["ParsedIssue"],
-    *,
-    kind: str = "review",
-    diagrams: dict[str, Any] | None = None,
-    review_warnings: tuple[str, ...] = (),
-    run_info: str,
-    renderers: "pr_review.ReviewRenderers",
-    auth: git_ops.GitHubAuth = git_ops.INHERIT_GITHUB_AUTH,
-    captured_pr: "pr_review.PRInfo",
-    terminal_result: dict[str, Any] | None = None,
-    snapshot_diff: str | None = None,
-    frozen_only: bool = False,
-    review_context: dict[str, Any] | None = None,
-) -> int:
-    """Write the artifact for the PR identity the caller captured at run start.
-
-    The writer never resolves a target itself, so an artifact always declares
-    the commit its analysis read. Empty findings still produce an artifact so
-    Phase B can clear stale comments.
-    """
-    assert config.findings_out is not None  # caller gates on findings_out
-
-    artifact = build_findings_artifact(
-        target_dir,
-        captured_pr,
-        parsed,
-        run_info=run_info,
-        review_warnings=review_warnings,
-        renderers=renderers,
-        kind=kind,
-        diagrams=diagrams,
-        auth=auth,
-        terminal_result=terminal_result,
-        snapshot_diff=snapshot_diff,
-        frozen_only=frozen_only,
-        review_context=review_context,
-    )
-    out_path = Path(config.findings_out)
-    try:
-        write_findings_artifact(out_path, artifact)
-    except FindingsValidationError as exc:
-        print_error(console, "Findings Artifact", str(exc))
-        return 1
-    print_success(console, "Findings artifact prepared.")
-    return 0
-
-
-def _gather_diff_seed(work: WorkContext, config: RunConfig) -> tuple[str | None, str, str]:
-    """Gather the (diff, log, branch) git seed for a flow preamble.
-
-    The diff is None when the base branch cannot be resolved.
-    """
-    try:
-        diff: str | None = git_ops.diff(work.repo, work.base_branch, exclude=config.ignore_paths)
-    except GitError:
-        diff = None
-    log = _git_log(work.repo)
-    branch = work.head_branch or _git_branch(work.repo)
-    return diff, log, branch
-
-
-# Helper: generic custom flow (--flow <name>)
-
-
-async def _run_improve(
-    work: WorkContext, config: RunConfig, run_artifacts: _RunArtifacts, *,
-    github_execution: github_app.GitHubExecutionInput,
-    backend_factory: BackendFactory | None = None,
-) -> int:
-    """Preamble for the registered repository-wide improve flow."""
-    from daydream.improve.artifacts import improve_dir
-
-    target_dir = work.repo
-    if work.is_unborn and config.improve_focus == "branch":
-        print_error(
-            console,
-            "Unborn Improve Unsupported",
-            "--focus branch requires a commit anchor; create the initial commit "
-            "or run improve without branch focus.",
-        )
-        return 1
-    if work.is_unborn and config.improve_plan_description is not None:
-        print_error(
-            console,
-            "Unborn Improve Unsupported",
-            "improve plan requires a planned-at commit; create the initial commit "
-            "before requesting a plan.",
-        )
-        return 1
-
-    directory = improve_dir(target_dir, session=run_artifacts.session)
-    tier = EFFORT_TIERS[config.improve_effort]
-
-    async with _open_recorder(
-        config=config,
-        target_dir=target_dir,
-        work=work,
-        flow_kind=DaydreamRunFlow.IMPROVE,
-        run_artifacts=run_artifacts,
-        allow_standalone=False,
-    ):
-        _resolve_review_profile(config)
-        # The standalone snapshot gives improve independent Git storage. The
-        # root-bound backend capability below is the separate filesystem-tool
-        # boundary; neither mechanism is described as an OS sandbox.
-        branch_base_ref = (
-            work.base_branch if config.improve_focus == "branch" else None
-        )
-        expected_head_sha = work.head_sha if branch_base_ref is not None else None
-        async with open_audit_workspace(
-            work.repo,
-            run_id=work.run_id,
-            branch_base_ref=branch_base_ref,
-            expected_head_sha=expected_head_sha,
-        ) as audit:
-            ctx = FlowContext(
-                config=config,
-                work=work,
-                registry=get_registry(),
-                review_profile=config.review_profile,
-                audit_workspace=audit,
-                private_workspace_owner=run_artifacts.owner,
-                artifacts=run_artifacts.session,
-                github_execution=github_execution,
-                _backend_factory=backend_factory,
-                allow_standalone_artifacts=False,
-            )
-            ctx.data["audit_repo"] = audit.repo
-            ctx.data["improve_dir"] = directory
-            ctx.data["effort_tier"] = tier
-            ctx.data["improve_publish_issues"] = (
-                _file_config_or_empty(config).improve_github_publish_issues
-            )
-
-            try:
-                _preflight_improve_backends(ctx)
-            except AuditIsolationError as exc:
-                phase = exc.phase or "unknown"
-                print_error(
-                    console,
-                    "Improve Audit Isolation",
-                    f"Phase {phase!r} selected backend {exc.backend_name!r}, "
-                    f"which cannot provide strict audit isolation ({exc.reason}). "
-                    "Use backend 'claude' for every improve model phase.",
-                )
-                return 1
-
-            console.print()
-            print_info(console, f"Target directory: {target_dir}")
-            print_info(console, f"Effort: {config.improve_effort}")
-            print_info(console, f"Focus: {config.improve_focus or 'all'}")
-            print_info(
-                console,
-                "GitHub issue publishing: "
-                f"{'enabled' if ctx.data['improve_publish_issues'] else 'disabled'}",
-            )
-            print_info(console, f"Model: {ctx.backend_for('recon').model}")
-            print_info(console, f"GitHub identity: {config.identity}")
-            console.print()
-
-            return await run_flow(ctx.registry, "improve", ctx)
-
-
-async def _run_custom_flow(
-    work: WorkContext, config: RunConfig, run_artifacts: _RunArtifacts, *,
-    github_execution: github_app.GitHubExecutionInput,
-    backend_factory: BackendFactory | None = None,
-) -> int:
-    """Seed a registered custom flow with diff/log/branch and a shared recorder.
-
-    An unavailable diff becomes an empty seed: custom flows may not require one.
-    """
-    flow_name = config.flow_name
-    assert flow_name is not None
-    target_dir = work.repo
-
-    diff, log, branch = _gather_diff_seed(work, config)
-
-    if not diff:
-        print_dim(console, "No diff found — custom flow will run without a diff seed.")
-        diff = ""
-
-    daydream_dir = artifact_dir_for(target_dir, session=run_artifacts.session, allow_standalone=False)
-    daydream_dir.mkdir(exist_ok=True)
-    diff_path = daydream_dir / "diff.patch"
-    diff_path.write_text(diff)
-    # Persist the hunk index alongside diff.patch so custom-flow steps can
-    # source changed-line ranges from the run-time authority.
-    write_hunk_index(daydream_dir, diff)
-
-    async with _open_recorder(
-        config=config, target_dir=target_dir, work=work, flow_kind=DaydreamRunFlow.CUSTOM,
-        run_artifacts=run_artifacts,
-        allow_standalone=False,
-    ):
-        _resolve_review_profile(config)
-        ctx = FlowContext(
-            config=config,
-            work=work,
-            registry=get_registry(),
-            review_profile=config.review_profile,
-            private_workspace_owner=run_artifacts.owner,
-            artifacts=run_artifacts.session,
-            github_execution=github_execution,
-            _backend_factory=backend_factory,
-            allow_standalone_artifacts=False,
-        )
-        ctx.data["post_to_pr"] = False  # custom flows do not post to PR by default
-        ctx.data["diff"] = diff
-        ctx.data["log"] = log
-        ctx.data["branch"] = branch
-        ctx.data["daydream_dir"] = daydream_dir
-        ctx.data["diff_path"] = diff_path
-
-        console.print()
-        print_info(console, f"Target directory: {target_dir}")
-        print_info(console, f"Flow: {flow_name}")
-        print_info(console, f"Branch: {branch}")
-        print_info(console, f"GitHub identity: {config.identity}")
-        console.print()
-
-        return await run_flow(ctx.registry, flow_name, ctx)
-
-
-# Helper: deep (single-flow dispatch)
-
-
-async def _run_loop_deep(
-    work: WorkContext, config: RunConfig, run_artifacts: _RunArtifacts, *,
-    github_execution: github_app.GitHubExecutionInput,
-    backend_factory: BackendFactory | None = None,
-) -> int:
-    """Delegate to the deep-mode orchestrator (the only PR-process flow, #330)."""
-    from daydream.deep.orchestrator import run_deep
-
-    _resolve_review_profile(config)
-    return await run_deep(
-        config, work, run_artifacts=run_artifacts, github_execution=github_execution,
-        backend_factory=backend_factory,
-        allow_standalone=False,
-    )

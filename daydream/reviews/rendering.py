@@ -1,4 +1,4 @@
-"""Render findings and authorized review payloads with captured extension functions."""
+"""Render findings and authorized review payloads with the run's comment renderers."""
 from __future__ import annotations
 
 import logging
@@ -6,13 +6,49 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from daydream.extensions import CommentFinding, FindingRenderContext, Registry, SummaryContext, SummaryFinding
 from daydream.review_reporting import render_github_review_context
 from daydream.reviews.identity import DAYDREAM_FOOTER, finding_marker
 from daydream.reviews.models import ClassifiedIssues, ParsedIssue, PRInfo, ReviewEvent, ReviewPayload
-from daydream.severity import model_facing_levels
+from daydream.severity import Severity
 
 _logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class CommentFinding:
+    """Public ParsedIssue fields passed to a finding renderer."""
+
+    path: str
+    line: int | None
+    title: str
+    body: str
+    severity: str | None
+    confidence: str | None
+    fingerprint: str | None
+
+
+@dataclass(frozen=True)
+class FindingRenderContext:
+    """Finding placement: inline, file_level, or summary."""
+
+    placement: str
+
+
+@dataclass(frozen=True)
+class SummaryFinding:
+    """Summary entry whose host-rendered body_block already contains its finding marker."""
+
+    finding: CommentFinding
+    body_block: str
+
+
+@dataclass(frozen=True)
+class SummaryContext:
+    """Summary-renderer input with optional host-grounded diagram blocks."""
+
+    findings: tuple[SummaryFinding, ...]
+    review_info: str
+    diagrams: str | None = None
 
 
 _SEVERITY_EMOJI: dict[str, str] = {
@@ -72,7 +108,7 @@ def _render_component(render: Callable[[], object], fallback: Callable[[], str],
 
 
 def _render_finding(issue: ParsedIssue, placement: str, renderers: ReviewRenderers) -> str:
-    """Render a finding through the captured extension, with its built-in fallback."""
+    """Render a finding through the bound renderer, with its built-in fallback."""
     cf = _comment_finding(issue)
     ctx = FindingRenderContext(placement=placement)
     _fn = renderers.finding
@@ -145,12 +181,8 @@ class ReviewRenderers:
     summary: Callable[[SummaryContext], str]
 
 
-def resolve_review_renderers(registry: Registry) -> ReviewRenderers:
-    """Capture the run's renderer selection before payload assembly."""
-    return ReviewRenderers(
-        finding=registry.renderer("finding"),
-        summary=registry.renderer("summary"),
-    )
+DEFAULT_RENDERERS = ReviewRenderers(finding=default_render_finding, summary=default_render_summary)
+
 
 
 def _count_labels(
@@ -197,7 +229,7 @@ def build_payload_for_event(
         f"(https://github.com/{commit_slug}/commit/{pr.head_sha})"
     )
     extra_info_lines: list[str] = []
-    for attr, order in (("severity", model_facing_levels()), ("confidence", ("HIGH", "MEDIUM", "LOW"))):
+    for attr, order in (("severity", tuple(Severity)), ("confidence", ("HIGH", "MEDIUM", "LOW"))):
         labels = _count_labels(all_issues_with_inline_meta, attr, order)
         if labels:
             extra_info_lines.append(f"- **{attr.title()}:** " + ", ".join(labels))

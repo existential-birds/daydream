@@ -6,14 +6,11 @@ import os
 import shutil
 import stat
 from contextlib import nullcontext
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
-from daydream import run_artifacts, runner
-from daydream.agent import run_agent
 from daydream.artifacts.models import (
     ArtifactSourceUnavailableError,
     ArtifactTreeSnapshot,
@@ -29,28 +26,20 @@ from daydream.artifacts.models import (
 from daydream.artifacts.retention import prune_runs
 from daydream.artifacts.session import ArtifactSession, assert_model_cwd_clean, open_artifact_session
 from daydream.artifacts.workspace_owner import CodeWorkspace, park_public_roots, resolve_private_workspace_owner
-from daydream.backends import ResultEvent
-from daydream.deep.orchestrator import run_deep
 from daydream.trajectory import (
-    DaydreamPhase,
-    DaydreamRunFlow,
     RunWriteSnapshot,
     TrajectoryDocumentReference,
     TrajectoryDocumentSnapshot,
     run_document_path,
     sibling_document_path,
 )
-from daydream.workspace import WorkContext
-from tests.harness.backend import ScriptedBackend
 from tests.harness.git_helpers import commit, git
 from tests.harness.trajectory import evidence_document, read_trajectory
 from tests.harness.tree_manifest import public_tree, tree_entries
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from contextlib import AbstractAsyncContextManager
 
-    from daydream.run_config import RunConfig
 
 HIDE = PublicCheckoutTarget(hide_during_run=True)
 PRIOR = {".daydream/deep/prior.txt": b"prior deep\n", ".daydream/runs/earlier/evidence.jsonl": b"earlier\n",
@@ -284,29 +273,3 @@ def test_retention_keeps_the_newest_runs_and_never_follows_links(tmp_path: Path)
     assert prune_runs(runs, current="current", retained=2) == 0
     assert sorted(path.name for path in runs.iterdir()) == ["current", "linked", "newest"]
     assert prune_runs(tmp_path / "absent" / "runs", current="current", retained=1) == 0
-
-
-async def test_standalone_routing_is_explicit_and_refuses_an_active_session(
-    tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, make_config: Callable[..., RunConfig],
-) -> None:
-    repo, config = tiny_diff_target, make_config(tiny_diff_target)
-    standalone = partial(run_artifacts._open_recorder, config=config, target_dir=repo, work=None,  # noqa: SLF001
-                         flow_kind=DaydreamRunFlow.CUSTOM)
-    with pytest.raises(ArtifactVisibilityError, match="allow_standalone=True"):
-        standalone()
-    async with standalone(allow_standalone=True) as recorder:
-        await run_agent(ScriptedBackend(events=[ResultEvent(structured_output=None, continuation=None)]), repo,
-                        "Record one standalone turn.", phase=DaydreamPhase.REVIEW)
-    assert read_trajectory(recorder.path)["session_id"] == recorder.session_id
-    backend = ScriptedBackend(events=[ResultEvent(structured_output=None, continuation=None)])
-    monkeypatch.setattr(runner, "create_backend", lambda *_args, **_kwargs: backend)
-    async with _session(repo, session_id="bound") as session:
-        with pytest.raises(ArtifactVisibilityError, match="inside an active artifact session"):
-            standalone(allow_standalone=True)
-        work = WorkContext(repo=repo, source=repo, base_branch="main", base_sha=git(repo, "rev-parse", "main"),
-                           head_branch="feature", head_sha=git(repo, "rev-parse", "HEAD"), is_ephemeral=False,
-                           run_id="bound")
-        with pytest.raises(ArtifactVisibilityError, match=r"standalone.*active artifact session"):
-            await run_deep(config, work, allow_standalone=True)
-        assert list(session.daydream_dir.iterdir()) == []
-    assert backend.call_count == 0

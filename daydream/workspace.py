@@ -25,7 +25,6 @@ from daydream.artifacts.workspace_owner import (
     resolve_private_workspace_owner,
     validate_private_workspace_owner,
 )
-from daydream.config_file import load_toml_or_empty
 from daydream.git_ops import BranchNotFoundError, GitError
 
 if TYPE_CHECKING:
@@ -58,8 +57,8 @@ def reject_public_operational_storage(source: Path) -> None:
 
 _logger = logging.getLogger(__name__)
 
-# Default copy list for ephemeral worktrees when ``pyproject.toml`` does not
-# specify ``[tool.daydream.workspace] copy``.  Files are only copied when
+# Default copy list for ephemeral worktrees when the caller passes no configured
+# list (``RepoConfig.workspace.copy_paths`` from ``[workspace] copy``).  Files are only copied when
 # they are gitignored in the source -- tracked files come along with the
 # worktree checkout itself.
 _DEFAULT_COPY_PATHS: tuple[str, ...] = (".env", ".env.local")
@@ -119,7 +118,7 @@ async def open_workspace(
     branch: str | None,
     base: str | None,
     force_ephemeral: bool,
-    extra_copy: list[Path] | None = None,
+    extra_copy: list[Path] | None = None, copy_paths: list[str] | None = None,
     skip_tests: bool,
     allow_unborn: bool = False,
     private_owner: PrivateWorkspaceOwner | None = None,
@@ -186,7 +185,7 @@ async def open_workspace(
         code = CodeWorkspace(repo)
         if is_ephemeral:
             source_code.run(lambda: code.run(lambda: copy_files_into_ephemeral(
-                source, repo, extra=extra_copy, skip=skip_tests,
+                source, repo, configured=copy_paths, extra=extra_copy, skip=skip_tests,
             )))
         if not code.run(lambda: git_ops.ref_exists(repo, base_branch)):
             raise BranchNotFoundError(f"base ref '{base_branch}' not found in {repo}")
@@ -336,12 +335,13 @@ def copy_files_into_ephemeral(
     source: Path,
     dest: Path,
     *,
+    configured: list[str] | None = None,
     extra: list[Path] | None = None,
     skip: bool = False,
 ) -> list[Path]:
     """Copy configured support files, then additive ``extra`` entries, in first-seen order.
 
-    The pyproject workspace.copy list replaces defaults; defaults include only
+    A ``[workspace] copy`` list (``configured``) replaces defaults; defaults include only
     ignored .env/.env.local/.env.* files. Missing/non-files are skipped.
     Validate every entry against both roots before copying anything: absolute,
     parent-traversing, unresolved or outward-symlink paths abort the whole copy.
@@ -350,7 +350,7 @@ def copy_files_into_ephemeral(
     if skip:
         return []
 
-    entries = _resolve_copy_entries(source)
+    entries = _resolve_copy_entries(source, configured)
 
     if extra:
         entries.extend(extra)
@@ -460,17 +460,10 @@ def _resolve_base(
     return git_ops.default_branch(source)
 
 
-def _resolve_copy_entries(source: Path) -> list[Path]:
-    """A configured workspace.copy replaces defaults; use ignored .env* defaults only when absent."""
-    pyproject = source / "pyproject.toml"
-    if pyproject.is_file():
-        data = load_toml_or_empty(pyproject)
-        tool = data.get("tool")
-        daydream_cfg = tool.get("daydream") if isinstance(tool, dict) else None
-        workspace_cfg = daydream_cfg.get("workspace") if isinstance(daydream_cfg, dict) else None
-        override = workspace_cfg.get("copy") if isinstance(workspace_cfg, dict) else None
-        if isinstance(override, list):
-            return [Path(p) for p in override if isinstance(p, str)]
+def _resolve_copy_entries(source: Path, configured: list[str] | None) -> list[Path]:
+    """A configured ``[workspace] copy`` list replaces defaults; use ignored .env* defaults only when absent."""
+    if configured is not None:
+        return [Path(p) for p in configured]
 
     candidates: list[str] = list(_DEFAULT_COPY_PATHS)
     candidates.extend(p.name for p in source.glob(_DEFAULT_COPY_GLOB))

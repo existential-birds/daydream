@@ -5,8 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from daydream import agent, config as phase_config, git_ops, ui
-from daydream.config_file import DaydreamFileConfig
+from daydream import agent, git_ops, ui
 from daydream.deep.evidence_reuse import (
     ReuseTarget,
 )
@@ -19,6 +18,7 @@ from daydream.test_execution import (
     TestCommandDiagnostic,
     TestExecutionIdentity,
     TestExecutionResult,
+    TestPolicy,
     TestRecipe,
     check_test_command_executable,
     resolve_test_command_fact,
@@ -28,35 +28,21 @@ from daydream.test_execution import (
 from daydream.workspace import WorkContext
 
 
-def test_command_fact(config: Any, recipe: TestRecipe | None, *, repo: Path | None = None) -> ResolvedFact:
+def test_command_fact(
+    config: TestPolicy, recipe: TestRecipe | None, *, repo: Path | None = None,
+) -> ResolvedFact:
     """Read frozen readiness or direct configuration, optionally checking host executability."""
-    if recipe is not None:
-        fact = validate_test_command_fact(recipe.command)
-    else:
-        file_config = getattr(config, "file_config", None)
-        if not isinstance(file_config, DaydreamFileConfig):
-            file_config = DaydreamFileConfig()
-        fact = resolve_test_command_fact(file_config, config)
+    fact = validate_test_command_fact(recipe.command) if recipe is not None else resolve_test_command_fact(config)
     if repo is not None:
         cwd = repo if recipe is None else repo / recipe.package.cwd_relative
         return check_test_command_executable(fact, cwd=cwd)
     return fact
 
 
-def _test_command_wall_budget(config: Any) -> float:
-    """Resolve file-config test_command_wall_s over the default TEST_WALL_BUDGET_S."""
-    file_config = getattr(config, "file_config", None)
-    if isinstance(file_config, DaydreamFileConfig):
-        configured = file_config.test_command_wall_s
-        if configured is not None:
-            return configured
-    return phase_config.TEST_WALL_BUDGET_S
-
-
 async def _run_host_test_command(
     cmd: list[str],
     work: WorkContext,
-    config: Any,
+    config: TestPolicy,
     *,
     recipe: TestRecipe | None = None,
 ) -> TestExecutionResult:
@@ -68,7 +54,7 @@ async def _run_host_test_command(
     return await run_test_command(
         cmd=cmd,
         cwd=cwd,
-        wall_budget_s=_test_command_wall_budget(config),
+        wall_budget_s=config.config.wall_s,
     )
 
 
@@ -260,7 +246,7 @@ class TestAndHealResult:
 async def phase_test_once(
     work: WorkContext,
     *,
-    config: Any,
+    config: TestPolicy,
     session_id: str,
     capture_tree_key: Callable[[], str],
     command_override: list[str] | None = None,
@@ -302,7 +288,7 @@ async def phase_test_once(
         if host_result.timed_out:
             ui.print_warning(
                 agent.console,
-                f"Test command hit the {_test_command_wall_budget(config):g}s wall budget and was killed.",
+                f"Test command hit the {config.config.wall_s:g}s wall budget and was killed.",
             )
         output = host_result.merged_output
         passed = host_result.passed

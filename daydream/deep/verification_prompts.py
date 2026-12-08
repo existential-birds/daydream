@@ -7,8 +7,7 @@ prompt text. The host persists each verdict and interprets missing entries.
 from pathlib import Path
 from typing import Any
 
-from daydream.phases.inputs import _render_bash_allowlist
-from daydream.prompts.grounding import CWD_GROUNDING_INSTRUCTION
+from daydream.prompts.grounding import CWD_GROUNDING_INSTRUCTION, render_bash_allowlist
 
 
 def _read_only_contract(*, depth: bool = False) -> str:
@@ -16,7 +15,7 @@ def _read_only_contract(*, depth: bool = False) -> str:
     parts = [
         "Read-only contract (MANDATORY):\n"
         "  - Allowed tools: Read, Grep, Glob, Bash.\n"
-        f"  - Bash is restricted to non-mutating commands only: {_render_bash_allowlist()}.\n"
+        f"  - Bash is restricted to non-mutating commands only: {render_bash_allowlist()}.\n"
         "  - Do NOT write, edit, or move files. Do NOT run `git commit`, "
         "`git add`, `git checkout`, `git reset`, `git stash`, or any other "
         "state-changing command."

@@ -13,7 +13,6 @@ from daydream.agent import run_agent
 from daydream.backends import Backend
 from daydream.backends._subprocess import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
-from daydream.extensions.registry import Registry
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.runtime import trace_run
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
@@ -118,9 +117,8 @@ async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
     backend.retry_max_delay_s = 4.0
     ledger = BudgetLedger("fix", wall_s=5.0)
     exporter = InMemorySpanExporter()
-    registry = Registry()
-    registry.register_trace_exporter("memory", lambda _: exporter)
-    async with trace_run(ObservabilityConfig(destinations=("memory",)), registry, flow="review") as run:
+    async with trace_run(ObservabilityConfig(destinations=("memory",)), {"memory": lambda _: exporter},
+                         flow="review") as run:
         with pytest.raises(PiError) as failure:
             await run_agent(
                 cast(Backend, backend), tmp_path, "p", phase=DaydreamPhase.FIX, budget=ledger,

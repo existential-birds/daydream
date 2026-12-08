@@ -1,14 +1,12 @@
 """Tests for CLI argument parsing."""
 
-import json
-import os
-import select
+from __future__ import annotations
+
 import signal
-import subprocess
 import sys
-from dataclasses import replace
+from operator import attrgetter
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import pytest
@@ -16,11 +14,21 @@ import pytest
 from daydream import cli
 from daydream.commands.improve import _parse_improve_args
 from daydream.commands.review import _parse_args
-from daydream.config_file import DaydreamFileConfig
-from daydream.run_config import RunConfig, change_summary_enabled, risk_enabled
-from daydream.trajectory import DOCUMENT_SUFFIX, read_document_view
-from daydream.trajectory.journal import read_journal
-from daydream.trajectory.view import SNAPSHOT_EVENT
+from daydream.repo_config import RepoConfig
+from daydream.run_spec import (
+    FindingsExportMode,
+    FixLoopMode,
+    ImprovePlanMode,
+    Interactive,
+    PinnedPRTarget,
+    Unattended,
+)
+from tests.harness.specs import make_session
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from daydream.workspace import WorkContext
 
 
 def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: pytest.MonkeyPatch,) -> None:
@@ -43,100 +51,67 @@ def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: py
     [
         (
             [
-                "--review",
-                "--approved-head-sha",
-                "a" * 40,
-                "--pr-number",
-                "42",
-                "--findings-out",
-                "findings/out.json",
-                "--capture-data",
-                "--dataset-store",
-                "/tmp/records",
-                "--worktree",
-                "--non-interactive",
-                "--branch",
-                "feat/x",
-                "--base",
-                "develop",
-                "--ignore-path",
-                ".planning",
-                "--ignore-path",
-                "vendor",
-                "--copy",
-                "a.env",
-                "--copy",
-                "b.env",
-                "--summary",
-                "--no-risk",
-                "/tmp/project",
+                "--review", "--approved-head-sha", "a" * 40, "--pr-number", "42",
+                "--findings-out", "findings/out.json", "--capture-data", "--dataset-store", "/tmp/records",
+                "--worktree", "--non-interactive", "--branch", "feat/x", "--base", "develop",
+                "--ignore-path", ".planning", "--ignore-path", "vendor", "--summary", "--no-risk", "/tmp/project",
             ],
             {
-                "output_mode": "review",
-                "approved_head_sha": "a" * 40,
-                "pr_number": 42,
-                "findings_out": "findings/out.json",
-                "dataset_capture": True,
-                "dataset_store_path": Path("/tmp/records"),
-                "force_worktree": True,
-                "non_interactive": True,
-                "branch": "feat/x",
-                "base": "develop",
-                "ignore_paths": [".planning", "vendor"],
-                "extra_copy": [Path("a.env"), Path("b.env")],
-                "change_summary": True,
-                "risk": False,
+                "mode": FindingsExportMode(Path("findings/out.json")),
+                "target": Path("/tmp/project"),
+                "git": PinnedPRTarget(number=42, branch="feat/x", base="develop", worktree=True),
+                "interaction": Unattended(None),
+                "review.approved_head_sha": "a" * 40,
+                "review.ignore_paths": (".planning", "vendor"),
+                "review.change_summary": True,
+                "review.risk": False,
+                "evidence.capture": True,
+                "evidence.store_path": Path("/tmp/records"),
             },
         ),
         (
             ["--non-interactive", "--pr-number", "42", "--approved-head-sha", "a" * 40,
              "--findings-out", "findings/findings.json", "--base", "origin/main", "/tmp/project"],
-            {"output_mode": "review", "findings_out": "findings/findings.json", "assume": None,
-             "change_summary": None, "risk": None},
+            {"mode": FindingsExportMode(Path("findings/findings.json")), "interaction": Unattended(None),
+             "git": PinnedPRTarget(number=42, base="origin/main"),
+             "review.change_summary": None, "review.risk": None},
         ),
         (
-            ["--fix", "--yes", "--no-summary", "--risk", "/tmp/project"],
-            {"output_mode": "loop", "assume": "yes", "change_summary": False, "risk": True},
-        ),
-        (
-            ["--flow", "x", "--yes", "/tmp/project"],
-            {"output_mode": "review", "assume": "yes", "flow_name": "x"},
+            ["--fix", "--yes", "--no-summary", "--risk", "--copy", "a.env", "--copy", "b.env", "/tmp/project"],
+            {"mode": FixLoopMode(copy=(Path("a.env"), Path("b.env"))), "interaction": Interactive("yes"),
+             "review.change_summary": False, "review.risk": True},
         ),
     ],
-    ids=["configured-review", "packaged-single-workflow-export", "selected-fixing", "custom-flow-gates"],
+    ids=["configured-review", "packaged-single-workflow-export", "selected-fixing"],
 )
 def test_compatible_cli_vectors_resolve_coherent_configuration(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], make_work: Callable[..., WorkContext],
     argv: list[str],
     expected: dict[str, Any],
 ) -> None:
     """Compatible options compose in one real parse, including defaults and repeatable flags."""
-    config = _cfg(monkeypatch, argv)
+    monkeypatch.setattr(sys, "argv", ["daydream", *argv])
+    spec = _parse_args()
     for field, value in expected.items():
-        actual = getattr(config, field)
+        actual = attrgetter(field)(spec)
         if value is None or isinstance(value, bool):
             assert actual is value, field
         else:
             assert actual == value, field
     improve = _parse_improve_args(["improve", "plan", "add rate limiting", "/tmp/x"])
-    assert improve.improve_plan_description == "add rate limiting"
+    assert improve.mode == ImprovePlanMode(description="add rate limiting")
     # The two-tier help: --help-all shows --verbose but never the removed --log.
     with pytest.raises(SystemExit):
         _parse_args(["--help-all"])
     help_out = capsys.readouterr().out
     assert "--verbose" in help_out and "--log" not in help_out
-    for summary_file, risk_file in ((True, False), (False, None), (None, True)):
-        merged = replace(config, file_config=DaydreamFileConfig(change_summary=summary_file, risk=risk_file))
-        assert change_summary_enabled(merged) is (
-            config.change_summary if config.change_summary is not None else bool(summary_file)
-        )
-        assert risk_enabled(merged) is (config.risk if config.risk is not None else bool(risk_file))
-
-
-def _cfg(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> RunConfig:
-    """Parse ``daydream <args>`` into a RunConfig via the real CLI parser."""
-    monkeypatch.setattr(sys, "argv", ["daydream", *args])
-    return _parse_args()
+    # A CLI switch overrides repository policy; an unset switch defers to it.
+    cli_summary, cli_risk = spec.review.change_summary, spec.review.risk
+    for summary_file, risk_file in ((True, False), (False, True)):
+        session = make_session(make_work(Path("/tmp/project")), spec=spec,
+                               repo=RepoConfig(change_summary=summary_file, risk=risk_file))
+        assert session.change_summary is (cli_summary if cli_summary is not None else summary_file)
+        assert session.risk is (cli_risk if cli_risk is not None else risk_file)
 
 
 def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
@@ -144,10 +119,6 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
 ) -> None:
     """Each conflicting or misspelled option exits 2 and names what to fix."""
     rejected = [
-        (["--flow", "x", "--review", "/tmp/project"], ""),
-        (["--flow", "x", "--shallow", "/tmp/project"], "unrecognized arguments: --shallow"),
-        (["--flow", "x", "--fix", "/tmp/project"], "--flow cannot be combined"),
-        (["--flow", "deep", "--yes", "/tmp/repo"], "use --fix in place of --flow deep"),
         (["--yes", "/tmp/repo"], "--yes only answers the gates of a fixing run; add --fix"),
         (["--comment", "--yes", "/tmp/repo"], "it does not apply to --comment"),
         (["--fix", "--non-interactive", "/tmp/repo"], "cannot confirm the fix gate; add --yes"),
@@ -169,152 +140,6 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
     for improve_flag in ("--verbose=true", "--log=true", "--latency-profile=fast"):
         with pytest.raises(SystemExit):
             _parse_improve_args(["improve", "/tmp/x", improve_flag])
-
-
-def _write_signal_fake_gh(tmp_path: Path) -> tuple[Path, Path]:
-    """Install a child-PATH ``gh`` shim answering only the two read-only calls this test allows."""
-    bin_dir, log_path = tmp_path / "signal-bin", tmp_path / "signal-gh.log"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    gh = bin_dir / "gh"
-    gh.write_text(
-        "#!/bin/sh\n"
-        'printf \'%s\\n\' "$*" >> "$DAYDREAM_SIGNAL_GH_LOG"\n'
-        'case "$*" in\n'
-        "  'repo view --json nameWithOwner -q .nameWithOwner') printf '%s\\n' 'acme/widgets' ;;\n"
-        '  \'api /user\') printf \'%s\\n\' \'{"login":"signal-fixture"}\' ;;\n'
-        '  *) printf \'%s\\n\' "unexpected gh call: $*" >&2; exit 91 ;;\n'
-        "esac\n",
-        encoding="utf-8",
-    )
-    gh.chmod(0o755)
-    return bin_dir, log_path
-
-
-_SIGNAL_FIXTURE_EXTENSION = """
-import os
-
-import anyio
-
-from daydream.backends import ResultEvent, TextEvent
-from daydream.extensions import FlowStep
-from daydream.trajectory import DaydreamPhase, get_current_recorder
-
-
-async def _hold_child(root, descriptor, marker, entered):
-    async with root.fork(descriptor) as child:
-        async with child.invocation(phase=DaydreamPhase.REVIEW) as inv:
-            inv.observe(TextEvent(text=marker))
-            inv.observe(ResultEvent(structured_output=None, continuation=None))
-            entered.set()
-            await anyio.sleep_forever()
-
-
-async def _signal_fixture(ctx):
-    root = get_current_recorder()
-    assert root is not None
-    async with root.invocation(phase=DaydreamPhase.REVIEW) as inv:
-        inv.observe(TextEvent(text="ROOT_SIGNAL_ONLY"))
-        inv.observe(ResultEvent(structured_output=None, continuation=None))
-
-    entered_a = anyio.Event()
-    entered_b = anyio.Event()
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(_hold_child, root, "signal-a", "SIGNAL_A_ONLY", entered_a)
-        await entered_a.wait()
-        tg.start_soon(_hold_child, root, "signal-b", "SIGNAL_B_ONLY", entered_b)
-        await entered_b.wait()
-        ready_fd = int(os.environ["DAYDREAM_SIGNAL_READY_FD"])
-        os.write(ready_fd, b"ready\\n")
-        os.close(ready_fd)
-        await anyio.sleep_forever()
-
-
-def register(registry):
-    registry.register_phase(FlowStep(name="signal-fixture-step", run=_signal_fixture))
-    registry.set_flow("signal-fixture", ["signal-fixture-step"])
-"""
-
-
-def test_signal_flushes_all_runner_recorders(tmp_path: Path, git_repo: Path, ext_dir: Any) -> None:
-    extension_dir = ext_dir.write_module(_SIGNAL_FIXTURE_EXTENSION)
-    bin_dir, gh_log = _write_signal_fake_gh(tmp_path)
-    read_fd, write_fd = os.pipe()
-    child_env = {
-        key: value for key, value in os.environ.items()
-        if key not in {
-            "DAYDREAM_APP_ID", "DAYDREAM_APP_PRIVATE_KEY", "GH_TOKEN", "GITHUB_TOKEN", "HF_TOKEN",
-            "HUGGING_FACE_HUB_TOKEN",
-        }
-    }
-    child_env.update({
-        "DAYDREAM_EXT_DIR": str(extension_dir), "DAYDREAM_SIGNAL_GH_LOG": str(gh_log),
-        "DAYDREAM_SIGNAL_READY_FD": str(write_fd),
-        "PATH": os.pathsep.join((str(bin_dir), child_env.get("PATH", ""))),
-        "HOME": str(tmp_path / "home"),
-    })
-    argv = [
-        sys.executable, "-m", "daydream", "--non-interactive", "--flow", "signal-fixture",
-        "--pr-number", "1", str(git_repo),
-    ]
-    # Files, not pipes: nothing drains a pipe before READY, and a full one blocks the child's banner.
-    stdout_path, stderr_path = tmp_path / "signal.stdout", tmp_path / "signal.stderr"
-    proc: subprocess.Popen[bytes] | None = None
-    try:
-        try:
-            with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
-                proc = subprocess.Popen(  # noqa: S603 - controlled production entrypoint
-                    argv, cwd=Path(__file__).resolve().parents[1], env=child_env,
-                    stdout=stdout_file, stderr=stderr_file, pass_fds=(write_fd,),
-                )
-        finally:
-            os.close(write_fd)
-
-        def _logs() -> str:
-            return f"stdout={stdout_path.read_text()}\nstderr={stderr_path.read_text()}"
-
-        ready, _, _ = select.select([read_fd], [], [], 60.0)
-        assert ready, f"signal fixture did not expose two live sibling invocations\n{_logs()}"
-        if os.read(read_fd, 64) != b"ready\n":
-            proc.wait(timeout=30)
-            pytest.fail(f"signal fixture exited before READY: {proc.returncode}\n{_logs()}")
-        os.kill(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=30)
-        assert proc.returncode == 130, f"signal=SIGTERM exit={proc.returncode}\n{_logs()}"
-    finally:
-        os.close(read_fd)
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=30)
-    stdout = stdout_path.read_text()
-    stderr = stderr_path.read_text()
-
-    run_root = git_repo / ".daydream" / "runs"
-    run_dirs = [path for path in run_root.iterdir() if path.is_dir()]
-    assert len(run_dirs) == 1
-    documents = sorted(run_dirs[0].rglob(f"*{DOCUMENT_SUFFIX}"))
-    assert len(documents) == 3
-    by_name = {path.name.split("--")[0].removesuffix(DOCUMENT_SUFFIX): path.read_bytes() for path in documents}
-    assert set(by_name) == {"evidence", "signal-a", "signal-b"}
-    # The signal appended one snapshot to every live document before the run unwound and sealed it aborted.
-    for raw in by_name.values():
-        assert [record.event_name for record in read_journal(raw).records].count(SNAPSHOT_EVENT) == 1
-    views = {name: read_document_view(raw) for name, raw in by_name.items()}
-    assert all(item.get("extra", {}).get("partial") is True for item in views.values())
-
-    root_text = json.dumps(views["evidence"], sort_keys=True)
-    a_text = json.dumps(views["signal-a"], sort_keys=True)
-    b_text = json.dumps(views["signal-b"], sort_keys=True)
-    assert "ROOT_SIGNAL_ONLY" in root_text
-    assert "SIGNAL_A_ONLY" not in root_text and "SIGNAL_B_ONLY" not in root_text
-    assert "SIGNAL_A_ONLY" in a_text
-    assert "SIGNAL_B_ONLY" not in a_text and "ROOT_SIGNAL_ONLY" not in a_text
-    assert "SIGNAL_B_ONLY" in b_text
-    assert "SIGNAL_A_ONLY" not in b_text and "ROOT_SIGNAL_ONLY" not in b_text
-    assert "Traceback" not in stdout + stderr
-    assert "evidence write failed" not in (stdout + stderr).lower()
-
-    calls = gh_log.read_text(encoding="utf-8").splitlines()
-    assert calls == ["api /user", "repo view --json nameWithOwner -q .nameWithOwner"]
 
 
 def test_cli_maps_only_a_purely_grouped_interrupt_to_shutdown_exit(

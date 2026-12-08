@@ -11,10 +11,11 @@ import pytest
 from daydream.committed_review_prompts import HISTORICAL_PREVIEW_LABEL
 from daydream.first_message_context import HISTORICAL_PREVIEW_MAX_BYTES
 from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES
+from daydream.run_spec import PinnedPRTarget
 from daydream.runner import run
+from tests.harness.specs import make_spec
 from tests.test_deep_orchestrator import (
     PR_SENTINEL,
-    MakeConfig,
     _install_stub_backend,
     _silence,
 )
@@ -22,7 +23,7 @@ from tests.test_deep_orchestrator import (
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_pr_body_reaches_the_reviewer_as_bounded_untrusted_context(
-    multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch, make_config: MakeConfig,
+    multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The pinned PR's body reaches each assignment via a bounded preview + review_source; oversized text is cut.
@@ -40,7 +41,7 @@ async def test_pr_body_reaches_the_reviewer_as_bounded_untrusted_context(
 
     async def delivered() -> tuple[dict[str, object] | None, list[tuple[str, str, dict[str, str]]]]:
         stub.calls.clear()
-        assert await run(make_config(multi_stack_target, pr_number=7)) == 0
+        assert await run(make_spec(multi_stack_target, git=PinnedPRTarget(number=7))) == 0
         sealed = json.loads((multi_stack_target / ".daydream/deep/committed-review.json").read_text())
         dispatches = [call for call in stub.calls if call.get("review_instructions")]
         # The sealed settings record exactly what each assignment received.

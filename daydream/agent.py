@@ -38,10 +38,9 @@ from daydream.backends import (
 from daydream.backends.lifecycle import BackendLifecycleCollector, BackendLifecycleSnapshot
 from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.diagnostics import exception_text, sanitize_verbose_message
-from daydream.extensions import get_registry
 from daydream.host_tools import HostToolBinding
 from daydream.observability.spans import agent_scope, attempt_scope
-from daydream.outage_circuit import CIRCUIT_CLOSED, CIRCUIT_HALF_OPEN
+from daydream.outage_circuit import Closed, HalfOpen
 from daydream.prompt_budget import PreparedSanctionedInputs
 from daydream.prompts.grounding import (
     READ_ONLY_ANTIGRAVITY_SEARCH_GUIDANCE,
@@ -448,8 +447,8 @@ async def _run_agent(
     # The last backend failure, kept even when a deadline later ends the call.
     last_error: BaseException | None = None
     lifecycle: BackendLifecycleCollector | None = None
-    tool_supervisor = get_registry().tool_supervisor_if_registered()
     run_context = resolve_run_context()
+    tool_supervisor = run_context.hooks.tool_supervisor
 
     with run_context.backend_registration(backend):
         try:
@@ -675,7 +674,7 @@ async def _run_agent(
                                                 if isinstance(command, str):
                                                     supervisor_input = dict(event.input)
                                                     supervisor_input["command"] = supervisor_shell_command(command)
-                                            decision = tool_supervisor(event.name, supervisor_input, phase=phase)
+                                            decision = tool_supervisor(event.name, supervisor_input, phase)
                                         except Exception as exc:  # noqa: BLE001 - policy failures must propagate
                                             raise _ToolSupervisorFailure(exc) from exc
                                         if decision.veto:
@@ -783,7 +782,7 @@ async def _run_agent(
                         opened_here = (
                             False
                             if completed or admission.allowed
-                            and admission.state == CIRCUIT_HALF_OPEN
+                            and isinstance(admission.state, HalfOpen)
                             else run_context.outage_circuit.record_failure(circuit_now)
                         )
                         if not admission.allowed:
@@ -821,7 +820,7 @@ async def _run_agent(
                         # Do not consume a granted half-open probe twice; the tripper retains its retry.
                         if (
                             not opened_here
-                            and admission.state == CIRCUIT_CLOSED
+                            and isinstance(admission.state, Closed)
                             and not run_context.outage_circuit.admit_retry(
                                 clock.monotonic()
                             ).allowed
@@ -856,7 +855,7 @@ async def _run_agent(
             diagnostic = (
                 f"{type(original).__name__}: {detail}" if detail else type(original).__name__
             )
-            print_error(console, "Extension Failure", sanitize_verbose_message(diagnostic))
+            print_error(console, "Tool Supervisor Failure", sanitize_verbose_message(diagnostic))
             # Outer handlers may print str(exc) without redaction. Rebuild instead of only
             # changing args: custom str/repr and OSError fields can retain credentials.
             raise _scrubbed_supervisor_error(original) from original

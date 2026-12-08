@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from daydream import git_ops
+from daydream import git_ops, runner
 from daydream.deep import orchestrator
 from daydream.git_ops import queries
 from daydream.git_ops.models import GitError
@@ -18,6 +18,7 @@ from daydream.review_source_refs import (
     source_id,
     validate_source_refs,
 )
+from daydream.run_spec import LocalReviewMode
 from tests.deep_orchestrator.test_review_completion import ReviewRun
 from tests.harness.git_helpers import git, seed_feature_branch, tracked_source_state
 
@@ -35,16 +36,17 @@ async def test_local_capture_failures_refuse_dispatch_without_changing_the_sourc
     before = tracked_source_state(repo)
     index = (repo / '.git/index').read_bytes()
     observed: list[Path] = []
-    setup = orchestrator.run_deep
+    setup = orchestrator.run_review
 
-    async def corrupt_before_setup(config: Any, work: Any, *args: Any, **kwargs: Any) -> int:
+    async def corrupt_before_setup(session: Any, *args: Any, **kwargs: Any) -> int:
+        work = session.work
         assert work.captured_source is not None and work.repo != repo
         observed.append(work.repo)
         (work.repo / 'api.py').write_bytes(b'TAMPER = True\n')
-        return await setup(config, work, *args, **kwargs)
+        return await setup(session, *args, **kwargs)
 
-    monkeypatch.setattr(orchestrator, 'run_deep', corrupt_before_setup)
-    assert await review.run(findings_out=None) == 1
+    monkeypatch.setattr(runner, 'run_review', corrupt_before_setup)
+    assert await review.run(LocalReviewMode()) == 1
     assert 'captured native source integrity failed' in collapse_panel_text(capsys)
     assert review.backend.calls == []
     assert len(observed) == 1 and not observed[0].exists()

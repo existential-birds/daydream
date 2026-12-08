@@ -24,8 +24,16 @@ from daydream.deep import review_terminal
 from daydream.findings import FindingsValidationError, load_findings_artifact
 from daydream.host_tools import HostToolRejected
 from daydream.pr_review import ReviewEvent, post_findings_from_artifact
+from daydream.run_spec import (
+    EvidenceOptions,
+    FindingsExportMode,
+    FixLoopMode,
+    PinnedPRTarget,
+    PRCommentMode,
+    RunMode,
+)
 from daydream.trajectory import RUN_DOCUMENT_NAME
-from tests.deep_orchestrator.empty_synthesis_support import EmptyReviewBackend, empty_review_config
+from tests.deep_orchestrator.empty_synthesis_support import EmptyReviewBackend, empty_review_spec
 from tests.harness.console import collapse_panel_text
 from tests.harness.dataset import read_records
 from tests.harness.fake_gh import FakeGh
@@ -42,11 +50,16 @@ class ReviewRun:
         self.pr = _pin_findings_pr(patch, repo)
         self.output = tmp / 'findings.json'
         self.backend = EmptyReviewBackend(repo)
-        self.config = empty_review_config(repo, tmp / RUN_DOCUMENT_NAME, findings_out=str(self.output), pr_number=7)
-        patch.setattr('daydream.runner.create_backend', lambda *_a, **_k: self.backend)
+        self.target = PinnedPRTarget(number=7, base='main')
+        self.spec = empty_review_spec(repo, tmp / RUN_DOCUMENT_NAME, mode=FindingsExportMode(self.output),
+                                      git=self.target)
+        patch.setattr('daydream.run_session.create_backend', lambda *_a, **_k: self.backend)
 
-    async def run(self, **overrides: Any) -> int:
-        return await runner.run(replace(self.config, **overrides))
+    async def run(self, mode: RunMode | None = None, *, worktree: bool = False, **review: Any) -> int:
+        """Run the findings export, or ``mode``, with ``review`` options replaced."""
+        spec = replace(self.spec, mode=mode or self.spec.mode, review=replace(self.spec.review, **review),
+                       git=replace(self.target, worktree=worktree))
+        return await runner.run(spec)
 
     def load(self) -> dict[str, Any]:
         artifact = load_findings_artifact(self.output, expected_repo='o/r', expected_pr_number=7,
@@ -106,37 +119,28 @@ async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
     finalize = review_terminal.finalize_review
 
     def corrupt_before_finalization(ctx: Any, *args: Any, **kwargs: Any) -> int:
-        (ctx.work.repo / 'api.py').unlink()
+        (ctx.session.work.repo / 'api.py').unlink()
         return finalize(ctx, *args, **kwargs)
 
     review.patch.setattr(review_terminal, 'finalize_review', corrupt_before_finalization)
     review.patch.setattr('daydream.pr_review.post_classified_review', _recording_fake_submit(plans))
-    # The summary of the terminal result cannot be rendered: the post falls back to the checked warnings.
-    summarize = review_reporting.render_github_review_context
-
-    def unrenderable(result: Any, **kwargs: Any) -> str:
-        if result is not None:
-            raise ValueError('summary cannot be rendered')
-        return summarize(result, **kwargs)
-
-    review.patch.setattr(review_reporting, 'render_github_review_context', unrenderable)
-    assert await review.run(output_mode='comment', findings_out=None, approve_on_clean=True,
-                            review_backend='codex') == 0
+    (review.repo / '.daydream.toml').write_text('[phases.review]\nbackend = "codex"\n')
+    assert await review.run(PRCommentMode(), approve_on_clean=True) == 0
     assert read_trajectory((review.tmp / RUN_DOCUMENT_NAME))['extra']['review_backend'] == 'codex'
+    terminal = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())['terminal_result']
+    assert terminal['analysis_state'] == 'incomplete'
     plan = plans['plan']
-    assert plan.review_summary == summarize(None, review_warnings=plan.review_warnings) and plan.review_warnings
+    assert plan.review_warnings and plan.review_summary == review_reporting.render_github_review_context(
+        terminal, review_warnings=plan.review_warnings)
     assert plan.pr.head_sha == review.pr.head_sha != local_head
     assert plan.pr.base_sha == review.pr.base_sha and plan.pr.pr_base_sha == review.pr.base_sha
     assert plan.event is ReviewEvent.COMMENT
-    terminal = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())['terminal_result']
-    assert terminal['analysis_state'] == 'incomplete'
     assert 'evidence_incomplete' in terminal['reason_codes']
     patch = (review.repo / '.daydream/diff.patch').read_text()
     assert 'LOCAL_' not in patch and patch
     assert captured_roots and all(not root.exists() for root in captured_roots)
     panel = collapse_panel_text(capsys)
     assert 'excludes local tracked and untracked edits' in panel
-    assert 'Review summary unavailable: ValueError' in panel
     assert git_ops.head_sha(review.repo) == local_head and (review.repo / '.git/index').read_bytes() == before
     assert (review.repo / 'api.py').read_text() == 'LOCAL_WORKING = True\n'
     assert (review.repo / 'untracked.py').read_text() == 'LOCAL_UNTRACKED = True\n'
@@ -290,7 +294,7 @@ async def test_snapshot_boundaries(
         review.patch.setattr(review.backend, '_scripted_review', exhaust)
         live, partial = review.pr, review.tmp / 'incomplete.json'
         capsys.readouterr()
-        assert await review.run(findings_out=str(partial), change_summary=True) == 0
+        assert await review.run(FindingsExportMode(partial), change_summary=True) == 0
         # The console says the review is unfinished, with what was left and the profile key that raises the
         # spent allowance, though the run exits 0; the report and the pull request notice say it once.
         allowance = ('The review used up its allowance before it finished; raise {0}reviewer_tool_call_budget{1} '
@@ -377,7 +381,8 @@ async def test_atomic_public_failure(
         else:
             sealed.write_text(sealed.read_text() + '\n')
         calls = len(review.backend.calls)
-        assert await review.run(target=str(repo)) == 0
+        review.spec = replace(review.spec, target=repo)
+        assert await review.run() == 0
         assert len(review.backend.calls) > calls
         # Each run says how its review ended.
         assert collapse_panel_text(capsys).count('Review complete: no confirmed findings.') == 2
@@ -390,14 +395,14 @@ async def test_atomic_public_failure(
     if fault == 'prior-install':
         assert await review.run() == 0
     prior = review.output.read_bytes() if review.output.exists() else None
-    replace, stage, allocate = Path.replace, json_utils._stage_bytes, tempfile.mkstemp
+    path_replace, stage, allocate = Path.replace, json_utils._stage_bytes, tempfile.mkstemp
     injected: list[bool] = []
     staging_findings = False
     def fail_install(staged: Path, destination: Any) -> Path:
         if Path(destination) == review.output and not injected:
             injected.append(True)
             raise OSError('public install failed')
-        return replace(staged, destination)
+        return path_replace(staged, destination)
     def observe_stage(path: Path, content: bytes, **kwargs: Any) -> Path:
         nonlocal staging_findings
         staging_findings = b'"terminal_result"' in content
@@ -507,7 +512,7 @@ async def test_finalization_boundary(review: ReviewRun, capsys: pytest.CaptureFi
 
         review.patch.setattr(review.backend, '_scripted_review', exhaust_challenge)
     if fault == 'fix':
-        assert await review.run(output_mode='loop', findings_out=None, test_command=f'{sys.executable} -c pass') == 1
+        assert await review.run(FixLoopMode(test_command=f'{sys.executable} -c pass')) == 1
         saved_path = review.repo / '.daydream/deep/review-coverage.json'
         assert state['failed'] and state['writes'] and all(not after for after, _ in state['writes'])
         assert saved_path.read_bytes() == state['writes'][-1][1]
@@ -529,7 +534,7 @@ async def test_finalization_boundary(review: ReviewRun, capsys: pytest.CaptureFi
         # A flow step that fails after the review seals it as unfinished, with the failure retained run-wide.
         def broken_step(*_a: Any, **_k: Any) -> Any:
             raise RuntimeError('flow step failed')
-        review.patch.setattr('daydream.deep.merge_steps.review_output_path_for', broken_step)
+        review.patch.setattr('daydream.deep.orchestrator._resolved_diagram_mode', broken_step)
         with pytest.raises(RuntimeError, match='flow step failed'):
             await review.run()
         sealed = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())
@@ -557,12 +562,14 @@ async def test_finalization_boundary(review: ReviewRun, capsys: pytest.CaptureFi
         review.patch.setattr(ArtifactSession, 'finalize', fail_publication)
     # A retired lens is rewritten in comment mode, where the failed outcome is also posted.
     plans: dict[str, Any] = {}
-    comment = {'output_mode': 'comment', 'findings_out': None} if fault == 'retired-lens' else {}
+    comment = fault == 'retired-lens'
     if comment:
         review.patch.setattr('daydream.pr_review.post_classified_review', _recording_fake_submit(plans))
     # The reviewer retains its own failures, so every row ends as an exit status, never as an exception.
-    assert await review.run(dataset_capture=fault in ('source-loss', 'publication'), dataset_store_path=store.root,
-                            force_worktree=force_worktree, **comment) == 1
+    review.spec = replace(review.spec, evidence=EvidenceOptions(
+        trajectory_path=review.spec.evidence.trajectory_path, capture=fault in ('source-loss', 'publication'),
+        store_path=store.root))
+    assert await review.run(PRCommentMode() if comment else None, worktree=force_worktree) == 1
     panel = collapse_panel_text(capsys)
     if fault == 'publication':
         assert 'public installation failed' in panel and state['records_before_publication'] == []

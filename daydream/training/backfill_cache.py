@@ -16,8 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from daydream.clock import now_iso_utc
 from daydream.json_utils import atomic_write_json
-from daydream.timeutil import now_iso_utc
 from daydream.training import labeler_versions
 from daydream.ui import create_console, print_warning
 

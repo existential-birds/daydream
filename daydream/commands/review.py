@@ -6,7 +6,20 @@ from pathlib import Path
 from typing import Any
 
 from daydream.commands import common
-from daydream.run_config import DEEP_FLOW_ALIASES, RunConfig
+from daydream.run_spec import (
+    BranchTarget,
+    DiagramOnlyMode,
+    FindingsExportMode,
+    FixLoopMode,
+    GitTarget,
+    LocalCheckout,
+    LocalReviewMode,
+    PinnedPRTarget,
+    PRCommentMode,
+    ReviewOptions,
+    RunMode,
+    RunSpec,
+)
 
 
 class _HelpAllAction(argparse.Action):
@@ -106,20 +119,13 @@ def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
         help="Force ephemeral worktree even when --branch is omitted." if full_help else argparse.SUPPRESS,
     )
     parser.add_argument(
-        "--flow",
-        metavar="NAME",
-        dest="flow_name",
-        help="Dispatch a registered flow by name (built-in: deep, the default review; "
-             "or a daydream_ext custom flow)." if full_help else argparse.SUPPRESS,
-    )
-    parser.add_argument(
         "--test-command",
         help="Canonical test command (issue #726), split with shell-style quoting "
              "and run without a shell from the repository root, so pipes, &&, "
              "globs and VAR=value prefixes are not interpreted; wrap them in a "
              "script. Its exit status is the pass/fail signal. Also "
-             "settable via the test_command key in .daydream.toml or "
-             "[tool.daydream] in pyproject.toml. Missing or invalid commands "
+             "settable via [test] command in .daydream.toml or "
+             "[tool.daydream.test] in pyproject.toml. Missing or invalid commands "
              "stop actionable fix runs with configuration guidance before "
              "tests or repairs execute."
         if full_help else argparse.SUPPRESS,
@@ -135,7 +141,7 @@ def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
         "--file-scope-issues",
         action="store_true",
         help="Opt in to filing out-of-scope findings and reverted edits as GitHub "
-             "issues (issue #1056; default off). Also settable via [tool.daydream] "
+             "issues (issue #1056; default off). Also settable via [fix] "
              "scope_issue_filing in a config file."
         if full_help else argparse.SUPPRESS,
     )
@@ -235,64 +241,63 @@ def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
     return parser
 
 
-def _parse_args(argv: list[str] | None = None) -> RunConfig:
-    """Parse target, output mode, branch/worktree selection, and modifiers; deep is the default."""
-    raw_argv = sys.argv[1:] if argv is None else list(argv)
-
-    # Strip explicit review so it parses identically to the default verb.
-    if raw_argv and raw_argv[0] == "review":
-        raw_argv = raw_argv[1:]
-
-    parser = _build_main_parser()
-    args = parser.parse_args(raw_argv)
-
-    output_mode: str = "review"
+def _review_mode(args: argparse.Namespace) -> RunMode:
     if args.fix:
-        output_mode = "loop"
-    elif args.comment:
-        output_mode = "comment"
-    elif args.diagram_only is not None:
-        output_mode = "diagram"
+        return FixLoopMode(test_command=args.test_command, copy=tuple(args.extra_copy))
+    if args.comment:
+        return PRCommentMode()
+    findings_out = Path(args.findings_out) if args.findings_out is not None else None
+    if args.diagram_only is not None:
+        return DiagramOnlyMode(kind=args.diagram_only, findings_out=findings_out)
+    return LocalReviewMode() if findings_out is None else FindingsExportMode(findings_out)
 
-    # Diagram modifies review, while diagram-only replaces it; the two modes are incompatible.
-    if args.diagram is not None and args.diagram_only is not None:
-        parser.error("--diagram cannot be combined with --diagram-only")
-    if args.change_summary and args.diagram_only is not None:
-        parser.error("--summary cannot be combined with --diagram-only")
-    if args.risk and args.diagram_only is not None:
-        parser.error("--risk cannot be combined with --diagram-only")
 
-    # Every message below names flags the parser accepts: unattended fixing must also confirm its gate.
-    fix = "--fix" if args.assume == "yes" or not args.non_interactive else "--fix --yes"
+def _git_target(args: argparse.Namespace) -> GitTarget:
+    if args.pr_number is not None:
+        return PinnedPRTarget(number=args.pr_number, branch=args.branch, base=args.base, worktree=args.force_worktree)
+    if args.branch is not None:
+        return BranchTarget(branch=args.branch, base=args.base)
+    return LocalCheckout(base=args.base, worktree=args.force_worktree)
 
-    if args.flow_name is not None:
-        if args.fix or args.comment or args.review or args.diagram_only is not None:
-            parser.error("--flow cannot be combined with --fix/--review/--comment/--diagram-only")
 
-    # ``--yes`` answers the gates of a fixing run or a custom flow; it never selects fixing.
-    review_only = (
-        "--comment" if args.comment else "--review" if args.review
-        else "--diagram-only" if args.diagram_only is not None
-        else "--findings-out" if args.findings_out is not None else None
-    )
-    if args.assume == "yes" and not (
-            args.fix or (args.flow_name is not None and args.flow_name not in DEEP_FLOW_ALIASES)):
-        hint = (
-            f"it does not apply to {review_only}" if review_only is not None
-            else f"use {fix} in place of --flow deep" if args.flow_name == "deep" else f"add {fix}"
-        )
+def _review_only_flag(args: argparse.Namespace) -> str | None:
+    """The review-only flag a stray ``--yes`` would be paired with, if any."""
+    flags = (("--comment", args.comment), ("--review", args.review),
+             ("--diagram-only", args.diagram_only is not None), ("--findings-out", args.findings_out is not None))
+    return next((flag for flag, selected in flags if selected), None)
+
+
+def _refuse_conflicts(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Reject the flag combinations argparse groups cannot express; each message names accepted flags."""
+    if args.diagram_only is not None:
+        for flag, value in (("--diagram", args.diagram is not None), ("--summary", args.change_summary),
+                            ("--risk", args.risk)):
+            if value:
+                parser.error(f"{flag} cannot be combined with --diagram-only")
+    # ``--yes`` answers the gates of a fixing run; it never selects fixing.
+    if args.assume == "yes" and not args.fix:
+        review_only = _review_only_flag(args)
+        hint = f"it does not apply to {review_only}" if review_only is not None else "add --fix"
         parser.error(f"--yes only answers the gates of a fixing run; {hint}")
-
     # Unattended, the fix gate declines: a requested fix would end as a successful review.
     if args.fix and args.non_interactive and args.assume != "yes":
         parser.error("--fix --non-interactive cannot confirm the fix gate; add --yes")
-
-    if args.findings_out is not None and output_mode not in ("review", "diagram"):
+    if args.findings_out is not None and (args.fix or args.comment):
         parser.error("--findings-out exports review or --diagram-only findings; it cannot follow --comment or --fix")
 
-    return common.config_from_args(
-        parser, args, detect_pr=True, output_mode=output_mode,
-        # An explicit diagram-only kind overrides a repo's diagram mode.
-        diagram=args.diagram_only if args.diagram_only is not None else args.diagram,
-        scope_issue_filing=args.file_scope_issues,
+
+def _parse_args(argv: list[str] | None = None) -> RunSpec:
+    """Parse target, run mode, branch/worktree selection and modifiers into one run request."""
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    # Strip explicit review so it parses identically to the default verb.
+    if raw_argv and raw_argv[0] == "review":
+        raw_argv = raw_argv[1:]
+    parser = _build_main_parser()
+    args = parser.parse_args(raw_argv)
+    _refuse_conflicts(parser, args)
+    review = ReviewOptions(
+        ignore_paths=tuple(args.ignore_paths), approved_head_sha=args.approved_head_sha, diagram=args.diagram,
+        change_summary=args.change_summary, risk=args.risk, approve_on_clean=args.approve_on_clean,
+        file_scope_issues=True if args.file_scope_issues else None,
     )
+    return common.spec_from_args(parser, args, _review_mode(args), git=_git_target(args), review=review)

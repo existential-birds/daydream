@@ -92,10 +92,9 @@ from daydream.committed_review_prompts import (
     oversized_submission_message,
 )
 from daydream.committed_review_summary import build_review_summary
-from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
+from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE, system1_flag_enabled
 from daydream.deep.detection import StackAssignment
 from daydream.deep.diff import diff_file_stats
-from daydream.extensions import get_registry
 from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_bytes
 from daydream.first_message_context import (
     historical_context_preview,
@@ -132,24 +131,27 @@ from daydream.output_schema import strict_object
 from daydream.prompt_budget import SanctionedInputUnavailable, truncate_utf8_to_budget
 from daydream.redaction import redact_structured_text, redact_text
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
+from daydream.repo_config import RepoConfig, load_repo_config
 from daydream.repository_paths import REPOSITORY_FILE_PATH_MAX_LENGTH
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, review_scale_for_diff
-from daydream.review_profile import ResolvedProfile, build_default_profile, resolve_from_runconfig
+from daydream.review_profile import ResolvedProfile, build_default_profile, resolve_profile
 from daydream.review_result import AnalyzedRevision, PlannedScope, ReviewCoverage, preserved_target_decisions
 from daydream.review_source_refs import SOURCE_SELECTORS_SCHEMA, SourceSelectorRejected, _SubmissionSources
 from daydream.review_stage_inputs import CanonicalChange, StageInputFactory
-from daydream.run_config import (
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
+from daydream.run_session import GitHubTarget, resolve_backend
+from daydream.run_spec import (
+    DumpBundle,
     FrozenAuthorDescription,
-    RunConfig,
-    resolve_system1_client,
-    resolve_system1_standalone_client,
-    resolved_backend_name,
-    retained_runs,
-    system1_flag_enabled,
+    LocalReviewMode,
+    ModelChoice,
+    ModelPolicy,
+    PinnedRepo,
+    PRCommentMode,
+    RunSpec,
 )
-from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from daydream.runner import _resolve_backend
 from daydream.severity import SEVERITY_RANK
+from daydream.system1_clients import resolve_system1_client, resolve_system1_standalone_client
 from daydream.trajectory import RUN_DOCUMENT_NAME, DaydreamPhase, DaydreamRunFlow, partial_document_path, phase_scope
 from daydream.trajectory.lifecycle import maybe_fork
 from daydream.workspace import WorkContext, open_workspace
@@ -164,7 +166,7 @@ class CommittedReviewRequest:
 
     source: Path
     base: str
-    config: RunConfig = field(default_factory=lambda: RunConfig(backend="pi", output_mode="review"))
+    spec: RunSpec = field(default_factory=lambda: RunSpec(models=ModelChoice(backend="pi")))
     hosted_policy: HostedReviewPolicy | None = None
     immutable_input: ImmutableReviewInput | None = None
     immutable_bundle: Path | None = None
@@ -1209,9 +1211,8 @@ class Review:
         return deepcopy(result)
 
 
-def bounded_author_description(config: RunConfig) -> FrozenAuthorDescription | None:
+def bounded_author_description(author: FrozenAuthorDescription | None) -> FrozenAuthorDescription | None:
     """Refuse embedder-supplied author text over its UTF-8 bound before any source preparation."""
-    author = config.frozen_author_description
     if author is not None and len(author.description.encode()) > HISTORICAL_CONTEXT_MAX_BYTES:
         raise ValueError("frozen author description exceeds its encoded UTF-8 bound")
     return author
@@ -1231,9 +1232,8 @@ def fit_author_context(text: str) -> str:
     return prefix + marker.format(len(prefix.encode()))
 
 
-def review_settings(config: RunConfig) -> dict[str, Any]:
+def review_settings(profile: ResolvedProfile) -> dict[str, Any]:
     """Validate the resolved profile's allowances; return the recorded settings."""
-    profile = config.review_profile = config.review_profile or resolve_from_runconfig(config)
     pipeline = profile.profile.pipeline
     investigation_s, wall_s = pipeline.reviewer_investigation_budget_s, pipeline.review_wall_budget_s
     tool_calls = pipeline.reviewer_tool_call_budget
@@ -1304,7 +1304,7 @@ def bind_native_context(settings: dict[str, Any], kind: str, phase: str, name: s
 
 
 async def bind_optional_fast_backends(
-    config: RunConfig,
+    models: ModelPolicy,
     settings: dict[str, Any],
     backends: dict[str, Any],
     source: Path,
@@ -1323,17 +1323,14 @@ async def bind_optional_fast_backends(
     sys1_config = System1Config.from_environment(effective_env)
     hosted = hosted_input is not None
     specs = (
-        ("discovery_fast", "review_fast", resolve_fast_phase_spec(config, sys1_config, "review", hosted=hosted)),
-        ("challenge_fast", "arbiter_fast", resolve_fast_phase_spec(config, sys1_config, "arbiter", hosted=hosted)),
+        ("discovery_fast", "review_fast", resolve_fast_phase_spec(models, sys1_config, "review", hosted=hosted)),
+        ("challenge_fast", "arbiter_fast", resolve_fast_phase_spec(models, sys1_config, "arbiter", hosted=hosted)),
     )
     for kind, phase_label, spec in specs:
         if spec is None:
             continue
+        # resolve_fast_phase_spec already refuses a hosted non-Pi harness.
         fast_name, fast_model, fast_effort = spec
-        if hosted_input is not None and fast_name != "pi":
-            raise UnsupportedHostedPolicy(
-                "Hosted review supports only Pi; select the supported operator policy without switching harnesses."
-            )
         try:
             fast_exec_input = (
                 hosted_input
@@ -1342,14 +1339,8 @@ async def bind_optional_fast_backends(
             )
         except ValueError:
             raise ValueError(host_tools_refusal(kind, fast_name)) from None
-        kwargs: dict[str, Any] = {
-            "model": fast_model,
-            "reasoning_effort": fast_effort,
-            "execution_input": fast_exec_input,
-        }
-        if fast_name == "pi":
-            kwargs["cwd"] = source
-        fast_backend: Any = create_backend(fast_name, **kwargs)
+        fast_backend: Any = create_backend(
+            fast_name, fast_model, reasoning_effort=fast_effort, execution_input=fast_exec_input, cwd=source)
         bind_native_context(settings, kind, phase_label, fast_name, fast_backend, source)
         if hosted_input is not None:
             await fast_backend.validate_hosted_policy()
@@ -1399,7 +1390,7 @@ class ReviewProgram:
 
 
 async def plan_review(
-    config: RunConfig, work: WorkContext, backends: dict[str, Any], settings: dict[str, Any], *,
+    profile: ResolvedProfile, work: WorkContext, backends: dict[str, Any], settings: dict[str, Any], *,
     run_id: str, revision: dict[str, Any], diff_path: Path, index_path: Path, files: list[str],
     started: float, allowed_tools: frozenset[str] | None = None, immutable_input: ImmutableReviewInput | None = None,
     historical_context: dict[str, str] | None = None, system1_env: Mapping[str, str] | None = None,
@@ -1410,8 +1401,6 @@ async def plan_review(
     operator_instructions: OperatorInstructions | None = None,
 ) -> ReviewProgram:
     """Plan the complete target population, its allowances and its schedule before any model work."""
-    profile = config.review_profile
-    assert profile is not None
     pipeline = profile.profile.pipeline
     resolved_graph: Mapping[str, set[str]]
     resolved_graph_complete: bool
@@ -1520,10 +1509,10 @@ async def run_committed_review(request: CommittedReviewRequest) -> CommittedRevi
     if type(request.risk) is not bool:
         raise ValueError("committed review risk must be a boolean")
     operator = validate_operator_instructions(request.operator_instructions)
-    observability = request.config.observability
+    observability = request.spec.evidence.observability
     async with trace_run(
-        resolve_observability_config() if observability is None else observability, get_registry(),
-        flow="committed-review",
+        resolve_observability_config() if observability is None else observability,
+        resolve_run_context().hooks.trace_exporters, flow="committed-review",
     ) as run:
         result = await _review_request(request, started=started, operator=operator)
         # As the deep flow's exit: failed analysis or uninstalled output fails the run.
@@ -1567,42 +1556,35 @@ async def _run_committed_review(
     prepared_source: Path | None = None, verify_source: Callable[[], None] | None = None,
 ) -> CommittedReviewResult:
     """Review a pinned detached worktree; retain concerns and interrupted coverage before propagating cancellation."""
-    from daydream.config_file import load_file_config
     from daydream.run_artifacts import _open_recorder, _RunArtifacts, _RunWriteCapture
+    from daydream.run_session import BackendPool, RunSession
 
     source = request.source.resolve(strict=True)
     hosted = request.hosted_policy
     hosted_input: BackendExecutionInput | None = None
+    spec = request.spec
     if hosted is None:
-        config = deepcopy(request.config)
-        config.target = str(source)
-        if config.file_config is None:
-            config.file_config = load_file_config(source)
-    else:
-        from daydream.config_file import DaydreamFileConfig
-
-        hosted_input = hosted.execution_input(source)
-        config = RunConfig(
-            target=str(source), backend=hosted.backend, model=hosted.model, output_mode="review",
-            reasoning_effort=hosted_input.pi_thinking or "high", file_config=DaydreamFileConfig(),
-            review_profile=ResolvedProfile(deepcopy(hosted.profile.profile), "operator"),
-            non_interactive=True,
+        repo = load_repo_config(source)
+        profile = spec.review.profile or resolve_profile(
+            explicit_path=None if spec.review.profile_path is None else str(spec.review.profile_path),
+            repo_path=repo.review_profile, repo_root=source,
         )
+        _refuse_external_routes(spec)
+    else:
+        hosted_input = hosted.execution_input(source)
+        repo = RepoConfig()
+        spec = RunSpec(models=ModelChoice(backend=hosted.backend, model=hosted.model,
+                                          reasoning_effort=hosted_input.pi_thinking or "high"))
+        profile = ResolvedProfile(deepcopy(hosted.profile.profile), "operator")
+    pinned = spec.github.slug if isinstance(spec.github, PinnedRepo) else None
+    target = GitHubTarget(repo=pinned, pr_number=spec.pinned_pr)
     provenance: dict[str, Any] | None = None
     if request.immutable_input is not None:
         provenance = request.immutable_input.to_dict()["provenance"]
-        config.pr_repo, config.pr_number = provenance["repository"], provenance["pr_number"]
-    if config.flow_name or config.output_mode not in {"review", "comment"}:
-        raise ValueError("committed review requires review-only policy without a custom flow")
-    if (
-        config.dataset_capture or config.findings_out or config.trajectory_path or config.dump_artifacts
-        or config.trajectory_hub_repo
-    ):
-        raise ValueError(
-            "committed review uses its run-owned bundle; external export routes belong to entry integration"
-        )
-    author = bounded_author_description(config)
-    settings = review_settings(config)
+        target = GitHubTarget(repo=provenance["repository"], pr_number=provenance["pr_number"])
+    models = ModelPolicy(spec.models, repo)
+    author = bounded_author_description(spec.review.author)
+    settings = review_settings(profile)
     backends: dict[str, Any] = {}
     inputs_by_kind: dict[str, BackendExecutionInput] = {}
     if hosted is not None:
@@ -1614,19 +1596,19 @@ async def _run_committed_review(
     historical = (None if provenance is None
                   else {key: provenance[key] for key in ("title", "body", "context")})
     for kind, phase in REVIEW_PHASES:
-        name = resolved_backend_name(config, phase)
+        name = models.backend(phase)
         try:
             inputs_by_kind[kind] = (hosted_input if hosted_input is not None
                                     else BackendExecutionInput.from_environment(dict(os.environ), backend=name))
         except ValueError:
             raise ValueError(host_tools_refusal(kind, name)) from None
-        backend: Any = _resolve_backend(config, phase, cwd=source, execution_input=inputs_by_kind[kind])
+        backend: Any = resolve_backend(models, phase, cwd=source, execution_input=inputs_by_kind[kind])
         bind_native_context(settings, kind, phase, name, backend, source)
         backends[kind] = backend
         if hosted is not None:
             await backend.validate_hosted_policy()
     await bind_optional_fast_backends(
-        config,
+        models,
         settings,
         backends,
         source,
@@ -1636,7 +1618,8 @@ async def _run_committed_review(
     if prepared_source is not None:
         source = prepared_source
     owner = resolve_private_workspace_owner(source, base=None if hosted is None else hosted.private_base)
-    context = RunContext(InteractionPolicy(interactive=False, quiet=config.quiet))
+    context = RunContext(InteractionPolicy(interactive=False, quiet=spec.presentation.quiet),
+                         hooks=resolve_run_context().hooks)
     async with AsyncExitStack() as lifetime:
         run_id = str(uuid.uuid4())
         local: dict[str, Any] | None = None
@@ -1650,7 +1633,8 @@ async def _run_committed_review(
                 # Opaque author text: one context value, with no title/body split invented for it.
                 historical = {"context": author.description}
             captured = capture_source(source, captured_root, base_sha=original.base_sha,
-                                      head_sha=original.head_sha, local=request.local, exclude=config.ignore_paths)
+                                      head_sha=original.head_sha, local=request.local,
+                                      exclude=list(spec.review.ignore_paths))
             lifetime.callback(_remove_capture, captured)
             work = replace(original, repo=captured_root, is_ephemeral=True, run_id=run_id, captured_source=captured)
         else:
@@ -1667,7 +1651,7 @@ async def _run_committed_review(
             git_ops.validate_committed_worktree(captured_root, original.head_sha)
         lifetime.enter_context(bind_run_context(context))
         session = await lifetime.enter_async_context(open_artifact_session(
-            work.checkout, session_id=run_id, owner=owner, retained_runs=retained_runs(config),
+            work.checkout, session_id=run_id, owner=owner, retained_runs=repo.retained_runs,
             # A captured review's model works in its private capture, never in the checkout.
             publication=PublicCheckoutTarget(hide_during_run=False) if hosted is None
             else HostedOutputDir(hosted.output_dir),
@@ -1713,7 +1697,7 @@ async def _run_committed_review(
         files = (list(work.captured_source.files) if work.captured_source is not None else
                  git_ops.diff_name_only_strict(captured_root, original.base_sha, original.head_sha))
         program = await plan_review(
-            config, work, backends, settings, run_id=run_id, revision=revision, diff_path=diff_path,
+            profile, work, backends, settings, run_id=run_id, revision=revision, diff_path=diff_path,
             index_path=index_path, files=files, started=started, historical_context=historical,
             allowed_tools=None if hosted is None else HOSTED_PI_TOOLS, immutable_input=request.immutable_input,
             system1_env=None if hosted is None else hosted.environment,
@@ -1723,16 +1707,11 @@ async def _run_committed_review(
         )
         program.verify_source = verify_source
         finish = program.finish
+        run_session = RunSession(spec=spec, repo=repo, work=work, profile=profile, backends=BackendPool(models),
+                                 target=target, artifacts=session, owner=owner)
         recorder = _open_recorder(
-            config=config, target_dir=captured_root, work=work,
-            flow_kind=DaydreamRunFlow.CUSTOM, run_artifacts=artifacts,
+            run_session, artifacts, DaydreamRunFlow.CUSTOM,
             immutable_input=None if request.immutable_input is None else request.immutable_input.to_dict(),
-        )
-        profile = config.review_profile
-        assert profile is not None
-        recorder.record_profile(
-            schema_version=profile.profile.schema_version, name=profile.name,
-            source_kind=profile.source_kind, digest=profile.digest,
         )
         cancellation: asyncio.CancelledError | None = None
         unsupported: UnsupportedHostedPolicy | None = None
@@ -1765,7 +1744,7 @@ async def _run_committed_review(
                         raise TimeoutError("finalization allowance exhausted before output staging")
                     # A cancelled or unsupported run raises instead of returning: it hands nothing over.
                     handed_over = cancellation is None and unsupported is None
-                    built = build_review_summary(payload, config=config, recorder=recorder,
+                    built = build_review_summary(payload, models=models, recorder=recorder,
                                                  delivered=len(payload["findings"]) if handed_over else 0)
                     write_committed_review_output(session, payload, report_path=report_path, result_path=result_path,
                                                   summary=built, summary_path=summary_path)
@@ -1796,8 +1775,7 @@ async def _run_committed_review(
                             payload=payload,
                             diff=diff,
                             target_dir=captured_root,
-                            work=work,
-                            config=config,
+                            session=run_session,
                             identity=capture.manifest_identity,
                             selected=selected,
                             capture_validation_error=capture.validation_error,
@@ -1832,6 +1810,15 @@ async def _run_committed_review(
                 raise cancellation
             if unsupported is not None:
                 raise unsupported
+
+
+def _refuse_external_routes(spec: RunSpec) -> None:
+    """Committed review is review-only and owns its bundle; export routes belong to entry integration."""
+    if not isinstance(spec.mode, LocalReviewMode | PRCommentMode):
+        raise ValueError("committed review requires a review-only mode")
+    evidence = spec.evidence
+    if evidence.capture or evidence.trajectory_path or evidence.hub_repo or isinstance(spec.archive, DumpBundle):
+        raise ValueError("committed review owns its bundle; external export routes belong to entry integration")
 
 
 def _remove_capture(capture: CapturedSource) -> None:

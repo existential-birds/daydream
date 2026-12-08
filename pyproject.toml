@@ -66,8 +66,7 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 # Explicitly declare the source package and all non-Python package data so the
 # distribution contract does not rely on hatchling's default discovery heuristics.
-# daydream_ext is the fork extension package (docs/extensions.md); absent upstream by design.
-packages = ["daydream", "daydream_ext"]
+packages = ["daydream"]
 include = [
     "daydream/templates/**",
     "daydream/backends/pi_structured_output.ts",
@@ -156,10 +155,8 @@ type = "protected"
 protected_modules = ["daydream.improve"]
 allowed_importers = ["daydream.commands.improve"]
 ignore_imports = [
-    "daydream.extensions.builtins -> daydream.improve.orchestrator",  # #2059/#2068
-    "daydream.extensions.builtins -> daydream.improve.prompts",  # #2059/#2068
     "daydream.review_profile -> daydream.improve.prompts",  # #2068
-    "daydream.runner -> daydream.improve.artifacts",  # #2068
+    "daydream.runner -> daydream.improve.orchestrator",  # #2068
 ]
 broken_contract_guidance = "Do not add new imports of daydream.improve from core runtime; Improve is being extracted to a sibling package (#2068)."
 
@@ -197,8 +194,6 @@ source_modules = [
 ]
 forbidden_modules = [
     "daydream.commands",
-    "daydream.flows",
-    "daydream.extensions",
     "daydream.deep",
     "daydream.phases",
     "daydream.improve",
@@ -222,28 +217,8 @@ broken_contract_guidance = "Break the import cycle by moving shared types to a l
 ignore_imports = [
     # Eval extraction (#2069)
     "daydream.eval.system1_calibration -> daydream.deep.diff",  # #2069
-    # Wave 1: core flows, extensions, runner, supervision (#2059)
-    "daydream.extensions.api -> daydream.flows.engine",  # #2059
-    "daydream.extensions.builtins -> daydream.deep.diagram_prompts",  # #2059
-    "daydream.extensions.builtins -> daydream.deep.orchestrator",  # #2059
-    "daydream.extensions.builtins -> daydream.deep.verification_prompts",  # #2059
-    "daydream.extensions.builtins -> daydream.flows.engine",  # #2059
-    "daydream.extensions.builtins -> daydream.improve.orchestrator",  # #2059/#2068
-    "daydream.extensions.builtins -> daydream.improve.prompts",  # #2059/#2068
-    "daydream.extensions.builtins -> daydream.phases.testing",  # #2059
-    "daydream.extensions.builtins -> daydream.pr_review",  # #2059
-    "daydream.flows.engine -> daydream.runner",  # #2059
-    "daydream.observability.runtime -> daydream.extensions.registry",  # #2059/#2063
-    "daydream.run_config -> daydream.observability.config",  # #2059
+    # Wave 1: core run API (#2059)
     "daydream.run_context -> daydream.agent",  # #2059
-    "daydream.run_context -> daydream.backends",  # #2059
-    "daydream.run_context -> daydream.review_result",  # #2059
-    "daydream.runner -> daydream.committed_review",  # #2059
-    "daydream.runner -> daydream.deep.orchestrator",  # #2059
-    "daydream.runner -> daydream.improve.artifacts",  # #2059/#2068
-    "daydream.runner -> daydream.phases.inputs",  # #2059
-    "daydream.supervision -> daydream.extensions",  # #2059
-    "daydream.supervision -> daydream.trajectory",  # #2059
     # Wave 1: UI simplification (#2061)
     "daydream.ui.stream -> daydream.backends",  # #2061/#2062
     "daydream.ui.stream -> daydream.backends.codex",  # #2061/#2062
@@ -252,13 +227,9 @@ ignore_imports = [
     "daydream.git_ops.process -> daydream.backends._subprocess",  # #2062/#2064
     "daydream.host_tools_server -> daydream.host_tools",  # #2062
     "daydream.hosted_review -> daydream.backends",  # #2062
-    "daydream.pr_run_info -> daydream.agent",  # #2062/#2064
-    "daydream.prompt_budget -> daydream.backends",  # #2062
     "daydream.reconcile -> daydream.agent",  # #2062/#2064
     "daydream.review_budget -> daydream.backends.lifecycle",  # #2062/#2065
     "daydream.test_execution -> daydream.backends._subprocess",  # #2062
-    "daydream.test_execution -> daydream.trajectory",  # #2062/#2063
-    "daydream.workspace -> daydream.agent",  # #2062/#2064
     # Wave 2: evidence & observability (#2063)
     "daydream.diagnostics -> daydream.observability.privacy",  # #2063
     "daydream.trajectory.generation -> daydream.backends",  # #2063
@@ -270,22 +241,15 @@ ignore_imports = [
     "daydream.findings -> daydream.pr_review",  # #2064
     "daydream.pr_review -> daydream.deep.diff",  # #2064
     "daydream.reconcile -> daydream.pr_review",  # #2064
-    "daydream.workspace -> daydream.pr_review",  # #2064
     # Wave 3: committed review & system1 (#2065)
     "daydream.committed_review -> daydream.deep.dependency",  # #2065
     "daydream.committed_review -> daydream.deep.detection",  # #2065
     "daydream.committed_review -> daydream.deep.diff",  # #2065
     "daydream.committed_review_model -> daydream.deep.diff",  # #2065
-    "daydream.committed_review_output -> daydream.committed_review_model",  # #2065
-    "daydream.committed_review_output -> daydream.committed_review_summary",  # #2065
-    "daydream.review_result -> daydream.review_source_refs",  # #2065
     "daydream.review_stage_inputs -> daydream.deep.detection",  # #2065
     "daydream.review_stage_inputs -> daydream.deep.diff",  # #2065
     "daydream.review_system1 -> daydream.deep.dependency",  # #2065
     "daydream.review_system1 -> daydream.deep.diagram_trigger",  # #2065/#2067
-    "daydream.system1 -> daydream.prompts.grounding",  # #2065
-    "daydream.system1 -> daydream.run_config",  # #2065
-    "daydream.system1 -> daydream.trajectory",  # #2065
     # Wave 3: fix/phases consolidation (#2066)
     "daydream.phases.fix_fanout -> daydream.deep.scope_issues",  # #2066
     "daydream.phases.publish -> daydream.deep.artifacts",  # #2066
@@ -293,20 +257,12 @@ ignore_imports = [
     "daydream.phases.repair_checkpoint -> daydream.deep.artifacts",  # #2066
     "daydream.phases.test_evidence -> daydream.deep.evidence_reuse",  # #2066
     "daydream.phases.testing -> daydream.deep.repair_job",  # #2066
-    "daydream.phases.testing -> daydream.deep.settings",  # #2066
-    "daydream.phases.verify -> daydream.deep.artifacts",  # #2066
     # Wave 3: diagram extraction (#2067)
     "daydream.reviews.diagrams -> daydream.agent",  # #2067
     "daydream.reviews.diagrams -> daydream.deep.diagram_grounding",  # #2067
     "daydream.reviews.diagrams -> daydream.deep.diagram_render",  # #2067
     "daydream.reviews.diagrams -> daydream.deep.diagram_schema",  # #2067
     # Wave 3: improve extraction (#2068)
-    "daydream.improve.audit -> daydream.deep.diff",  # #2068
-    "daydream.improve.audit_scope -> daydream.deep.detection",  # #2068
-    "daydream.improve.audit_scope -> daydream.deep.diff",  # #2068
-    "daydream.improve.partition -> daydream.deep.detection",  # #2068
-    "daydream.improve.recon -> daydream.deep.detection",  # #2068
-    "daydream.improve.recon -> daydream.deep.diff",  # #2068
     "daydream.review_profile -> daydream.improve.prompts",  # #2068
     # Wave 3: dataset & training extraction (#2069)
     "daydream.dataset -> daydream.training.adjudication.precedence",  # #2069

@@ -25,8 +25,7 @@ from daydream.backends import (
 )
 from daydream.config import DEFAULT_WALL_BUDGET_S, TEST_WALL_BUDGET_S
 from daydream.deep.artifacts import DeepArtifact
-from daydream.extensions import Registry
-from daydream.extensions.builtins import register_builtins
+from daydream.deep.verify import phase_fix_verify
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.git_ops import GitError, WorktreeRollbackSnapshot
 from daydream.phases import (
@@ -51,8 +50,15 @@ from daydream.phases.repair_outcome import (
 from daydream.phases.testing import (
     _reject_test_healing_generated_file_edits,
 )
+from daydream.repo_config import TestConfig
 from daydream.review_budget import ReasonCode, StopRecord
-from daydream.test_execution import TestExecutionIdentity, TestExecutionResult, resolve_test_recipe, run_test_command
+from daydream.test_execution import (
+    TestExecutionIdentity,
+    TestExecutionResult,
+    TestPolicy,
+    resolve_test_recipe,
+    run_test_command,
+)
 from daydream.trajectory import (
     DOCUMENT_SUFFIX,
     DaydreamRunFlow,
@@ -88,14 +94,11 @@ def _record_host_runs(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return calls
 
 
-def _host_suite_config(repo: Path, *, mode: Literal["first", "all"] = "first") -> Any:
+def _host_suite_config(repo: Path, *, mode: Literal["first", "all"] = "first") -> TestPolicy:
     """Keep suite instrumentation outside the tested tree; exit status owns its verdict."""
-    return SimpleNamespace(
-        file_config=None,
-        test_command=host_test_command(
-            repo.parent / f"{repo.name}-host-suite", mode=mode, output="1 failed, 0 passed",
-        ),
-    )
+    return TestPolicy(cli_command=host_test_command(
+        repo.parent / f"{repo.name}-host-suite", mode=mode, output="1 failed, 0 passed",
+    ))
 
 
 def _execution_identity(
@@ -155,16 +158,13 @@ def _quiet_phase_ui(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_phase_entry_points_require_explicit_authority_contracts(
     tmp_path: Path, make_work: Callable[..., WorkContext],
 ) -> None:
-    """A caller omission of evidence, edit scope, or round state fails before any dispatch."""
+    """A caller omission of edit scope or round state fails before any dispatch."""
     backend = ScriptedBackend()
     init_repo(tmp_path)
     (tmp_path / "app.py").write_text("original\n")
     git(tmp_path, "add", "app.py")
     git_commit(tmp_path, "round contract baseline")
     work = make_work(tmp_path)
-    with pytest.raises(TypeError, match="requires session_id, capture_tree_key, and footprint"):
-        await phases.phase_test_and_heal(backend, work, config=None, session_id="missing-contract",
-                                         capture_tree_key=lambda: "unchanged")
     item = {"file": "app.py", "description": "repair"}
     with pytest.raises(TypeError, match="require explicit edit_scope and read_scope"):
         await phases.phase_fix(backend, work, [item], [1], 1, read_scope=frozenset({"app.py"}))
@@ -401,9 +401,9 @@ def _install_pre_push_hook(work_repo: Path) -> None:
     hook.chmod(0o755)
 
 
-def _hook_run_config(test_command: str = "true") -> Any:
-    """Minimal RunConfig stand-in resolving a canonical test command."""
-    return SimpleNamespace(file_config=None, test_command=test_command)
+def _hook_run_config(test_command: str = "true") -> TestPolicy:
+    """A test policy resolving a canonical host test command."""
+    return TestPolicy(cli_command=test_command)
 
 
 @pytest.mark.asyncio
@@ -734,7 +734,7 @@ async def test_fix_verify_keeps_one_cleaned_outcome_per_finding_and_carries_chec
         {"issue_id": 2, "verdict": "wrong_target", "reason": "edit belongs elsewhere", "path": " src/other.py "},
         {"issue_id": "x", "verdict": "resolved", "reason": "ignored"}, {"issue_id": 3, "verdict": "bogus"},
     ]})])
-    verdicts = await phases.phase_fix_verify(backend, make_work(git_repo), items, "", round_number=2)
+    verdicts = await phase_fix_verify(backend, make_work(git_repo), items, "", round_number=2)
     assert verdicts == [
         {"issue_id": 1, "verdict": "regressed", "reason": "returns the wrong value", "check_command": None,
          "check_only": False},
@@ -760,15 +760,15 @@ def _init_plain_repo(tmp_path: Path) -> Path:
 @pytest.mark.asyncio
 async def test_declined_commit_requires_green_configured_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_work: Callable[..., WorkContext],
-    make_config: Callable[..., Any], _quiet_phase_ui: None,
+    _quiet_phase_ui: None,
 ) -> None:
     """A declined commit cannot fabricate a validation verdict from red evidence or a missing command."""
 
     monkeypatch.setattr("daydream.run_context.RunContext.confirm", lambda self, **k: False)
     _record_host_runs(monkeypatch)
     red_repo = _init_plain_repo(tmp_path / "red")
-    red_config = make_config(red_repo, test_command="false")
-    recipe = resolve_test_recipe(red_config, red_config, repo_root=red_repo)
+    red_config = _hook_run_config("false")
+    recipe = resolve_test_recipe(red_config, repo_root=red_repo)
     identity = _execution_identity(red_repo, recipe=recipe, argv=("false",), outcome="failed")
     with pytest.raises(RuntimeError, match="validation"):
         await phase_commit_push(make_work(red_repo), config=red_config, recipe=recipe,
@@ -784,7 +784,7 @@ async def test_declined_commit_requires_green_configured_validation(
 
     repo = _init_plain_repo(tmp_path)
     work = make_work(repo)
-    config = make_config(tmp_path, test_command=None)
+    config = TestPolicy()
     with pytest.raises(RuntimeError, match="--test-command"):
         await phase_commit_push(work, config=config)
 
@@ -814,7 +814,8 @@ async def test_approved_investigator_command_stays_host_side(
     assert result.passed is True
     assert result.retries == 0
     assert result.proceed is True
-    assert [attempt.command for attempt in result.attempts] == [tuple(shlex.split(config.test_command)), tuple(argv)]
+    suite = tuple(shlex.split(config.cli_command or ""))
+    assert [attempt.command for attempt in result.attempts] == [suite, tuple(argv)]
     assert [attempt.passed for attempt in result.attempts] == [False, True]
     assert result.attempts[-1].identity is not None
     assert result.attempts[-1].identity.cwd_relative == "."
@@ -846,7 +847,7 @@ async def test_approved_investigator_backtick_only_command_is_skipped_not_crash(
     assert result.retries == 1
     assert result.proceed is True
     # Only the original suite executes; the empty approved suggestion never gets argv.
-    assert [attempt.command for attempt in result.attempts] == [tuple(shlex.split(config.test_command))] * 2
+    assert [attempt.command for attempt in result.attempts] == [tuple(shlex.split(config.cli_command or ""))] * 2
     assert backend.call_count == 1
 
 
@@ -885,7 +886,7 @@ async def test_unreplaced_test_command_retries_original_host_command(
         )
         assert result.passed is True
         assert result.retries == 1
-        assert [attempt.command for attempt in result.attempts] == [tuple(shlex.split(config.test_command))] * 2
+        assert [attempt.command for attempt in result.attempts] == [tuple(shlex.split(config.cli_command or ""))] * 2
         assert [attempt.passed for attempt in result.attempts] == [False, True]
         assert len(backend.prompts) == 1
         assert "read-only setup-investigator" in backend.prompts[0]
@@ -1145,11 +1146,11 @@ async def test_phase_test_and_heal_records_each_host_attempt_and_heal_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_work: Callable[..., WorkContext],
 ) -> None:
 
-    feedback = [{"id": 1, "item_uid": "item:1", "file": "a.py"}]
+    feedback = [{"id": 1, "item_uid": "item:1", "file": "a.py", "evidence": "a.py:3"}]
     footprint = AuthorizedFixFootprint.build(tmp_path, {"readme.md"}, feedback)
     backend = ScriptedBackend(script=[_FIX_TURN])
     setattr(backend, "concise_fix_prompts", True)
-    config = SimpleNamespace(file_config=None, test_command=host_test_command(
+    config = TestPolicy(cli_command=host_test_command(
         tmp_path.parent / f"{tmp_path.name}-host-suite", mode="first",
         output="\n".join(f"line {i}" for i in range(500)),
     ))
@@ -1183,13 +1184,14 @@ async def test_phase_test_and_heal_records_each_host_attempt_and_heal_scope(
     assert "tail of the test output (truncated to its last 100 lines" in heal_prompt
     assert "line 400\n" in heal_prompt and "line 499" in heal_prompt
     assert "line 399\n" not in heal_prompt and "line 0\n" not in heal_prompt
-    assert "- a.py" in heal_prompt and str(tmp_path / "a.py") not in heal_prompt
+    assert "Finding target files (not a diff of what changed):\n- a.py" in heal_prompt
+    assert "Evidence exemplars:\n- a.py:3" in heal_prompt and str(tmp_path / "a.py") not in heal_prompt
     assert "ONLY these repository-relative paths" in heal_prompt and "another file" not in heal_prompt
     assert all(value in heal_prompt for value in ("CONCISE MODE", "Apply the fix directly",
                                                   "Output only the tool calls needed to apply the fix"))
 
     # An infrastructure failure cannot be healed by a fix turn: abort before the heal gate.
-    environmental = SimpleNamespace(file_config=None, test_command=host_test_command(
+    environmental = TestPolicy(cli_command=host_test_command(
         tmp_path.parent / f"{tmp_path.name}-env-suite", mode="all", output="psycopg: connection refused"))
     idle = ScriptedBackend()
     result = await phases.phase_test_and_heal(
@@ -1200,7 +1202,6 @@ async def test_phase_test_and_heal_records_each_host_attempt_and_heal_scope(
     assert idle.prompts == []
     # A configured wall budget kills a hung suite; the timeout is recorded, not read as a failure.
     monkeypatch.setattr("daydream.run_context._prompt_user", lambda *args, **kwargs: "3")
-    from daydream.config_file import DaydreamFileConfig
     seen_budgets: list[float] = []
     spawned: list[asyncio.subprocess.Process] = []
 
@@ -1230,9 +1231,9 @@ async def test_phase_test_and_heal_records_each_host_attempt_and_heal_scope(
     )
     # Trigger run_test_command's wall-budget kill path immediately without waiting on wall time,
     # against a real indefinitely-blocking child killed by terminate_process.
-    hung = SimpleNamespace(
-        file_config=DaydreamFileConfig(test_command_wall_s=0.5),
-        test_command=shlex.join([sys.executable, "-c", "import signal; signal.pause()"]),
+    hung = TestPolicy(
+        cli_command=shlex.join([sys.executable, "-c", "import signal; signal.pause()"]),
+        config=TestConfig(wall_s=0.5),
     )
     with monkeypatch.context() as mp:
         mp.setattr("daydream.test_execution.asyncio", fake_asyncio)
@@ -1287,16 +1288,6 @@ async def test_strict_commit_real_hook_distinguishes_runtime_artifacts_from_user
 # --- Issue #172 Fix B extended: inline small diffs into intent / wonder ------
 
 
-def test_registered_fix_prompt_keeps_relative_targets_without_repository() -> None:
-    """Extensions may use the built-in builder's default repo without granting an absolute target."""
-    registry = Registry()
-    register_builtins(registry)
-    prompt = registry.prompt("fix")("failure", [{"file": "src/a.py", "evidence": "src/a.py:3"}], concise_mode=True)
-    assert "Finding target files (not a diff of what changed):\n- src/a.py" in prompt
-    assert "Evidence exemplars:\n- src/a.py:3" in prompt
-    assert "CONCISE MODE" in prompt and "Apply the fix directly" in prompt
-
-
 def _reuse_offer(identity: TestExecutionIdentity) -> TestAttemptEvidence:
     """A matching green host offer bound to *identity*'s output tree key."""
     return TestAttemptEvidence(session_id="s", kind="host", command=("true",), passed=True,
@@ -1313,7 +1304,7 @@ async def test_matching_evidence_cannot_bypass_failed_commit_verification(
     (repo / "fix.py").write_text("fixed\n")
     runs = _record_host_runs(monkeypatch)
     config = _hook_run_config()
-    recipe = resolve_test_recipe(config, config, repo_root=repo)
+    recipe = resolve_test_recipe(config, repo_root=repo)
     identity = _execution_identity(repo, recipe=recipe, argv=("true",))
 
     # A post-commit mutation invalidates an otherwise matching evidence offer.
@@ -1344,7 +1335,7 @@ def _capture_gate_report(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_reuse_decision_or_named_mismatch_is_reported_and_persisted(
-    tmp_path: Path, make_work: Callable[..., WorkContext], make_config: Callable[..., Any],
+    tmp_path: Path, make_work: Callable[..., WorkContext],
     monkeypatch: pytest.MonkeyPatch, _quiet_phase_ui: None,
 ) -> None:
     monkeypatch.setattr("daydream.run_context.RunContext.confirm", lambda self, **k: False)
@@ -1353,8 +1344,8 @@ async def test_reuse_decision_or_named_mismatch_is_reported_and_persisted(
     repo = _init_plain_repo(tmp_path)
     deep = repo / ".daydream" / "deep"
     deep.mkdir(parents=True)
-    config = make_config(repo, test_command="true")
-    recipe = resolve_test_recipe(config, config, repo_root=repo)
+    config = _hook_run_config()
+    recipe = resolve_test_recipe(config, repo_root=repo)
     identity = _execution_identity(repo, recipe=recipe, argv=("true",))
 
     result = await phase_commit_push(make_work(repo), config=config, recipe=recipe,
@@ -1393,7 +1384,7 @@ async def test_reuse_decision_or_named_mismatch_is_reported_and_persisted(
 def test_fresh_verdicts_bind_only_to_the_findings_asked_about() -> None:
     """Verdicts for findings the verifier was not shown are dropped before they reach a finding."""
     from daydream.deep.fix_steps import _attach_verdicts
-    from daydream.phases.verify import _asked_verdicts
+    from daydream.deep.verify import _asked_verdicts
     findings: list[dict[str, Any]] = [{"item_uid": f"item:{n}", "id": i} for n, i in ((1, 9), (2, 2), (3, 3))]
     shown = {"issue_id": 2, "verdict": "uncertain", "evidence": "shown"}
     stray = [{"issue_id": n, "verdict": "contradicts", "evidence": "stray"} for n in (3, 99, "2")]

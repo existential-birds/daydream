@@ -113,6 +113,26 @@ def render_test_recipe_block(recipe: TestRecipe) -> str:
         "still do not install dependencies, download packages, or repair the environment."
     )
 
+# Shared read-only Bash families; shell controls are rejected separately.
+# Claude enforces this list and inspection prompts render the same list.
+READ_ONLY_BASH_ALLOWLIST: tuple[str, ...] = (
+    "ls",
+    "cat",
+    "git status",
+    "git ls-files",
+    DAYDREAM_SEARCH_COMMAND,
+    "git log",
+    "git show",
+    "git blame",
+    "git diff",
+)
+
+
+def render_bash_allowlist() -> str:
+    """Render the backend-enforced read-only Bash allowlist identically for every prompt."""
+    return ", ".join(f"`{cmd}`" for cmd in READ_ONLY_BASH_ALLOWLIST)
+
+
 __all__ = [
     "CWD_GROUNDING_INSTRUCTION",
     "DAYDREAM_SEARCH_COMMAND",
@@ -120,5 +140,7 @@ __all__ = [
     "REPOSITORY_SEARCH_GUIDANCE",
     "READ_ONLY_PI_SEARCH_GUIDANCE",
     "READ_ONLY_ANTIGRAVITY_SEARCH_GUIDANCE",
+    "READ_ONLY_BASH_ALLOWLIST",
+    "render_bash_allowlist",
     "render_test_recipe_block",
 ]

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 
-from daydream import timeutil, ui
+from daydream import clock, ui
 from daydream.trajectory.context import _RECORDER_VAR
 from daydream.trajectory.invocation import Invocation
 from daydream.trajectory.lifecycle import DispatchHandle, ForkIdentity, _CompletedFork
@@ -24,7 +24,7 @@ _console = ui.create_console()
 async def invocation_scope(recorder: EvidenceRecorder, phase: DaydreamPhase) -> AsyncIterator[Invocation]:
     """Register an active invocation, then append its terminal evidence and steps."""
     invocation = Invocation(recorder=recorder, phase=phase, invocation_id=recorder._next_invocation_id())
-    invocation.started_at = timeutil.now_iso()
+    invocation.started_at = clock.now_iso()
     recorder._active_invocations.append(invocation)
     try:
         yield invocation
@@ -45,7 +45,7 @@ async def invocation_scope(recorder: EvidenceRecorder, phase: DaydreamPhase) -> 
     finally:
         try:
             invocation.finish()
-            invocation.ended_at = timeutil.now_iso()
+            invocation.ended_at = clock.now_iso()
             recorder._register_subtrajectory(invocation)
         finally:
             with suppress(ValueError):
@@ -88,7 +88,7 @@ async def fork_scope(
     if identity is not None:
         child._trajectory_id = identity.fork_id
     child._signal_registry = registry
-    entered_at = timeutil.now_iso()
+    entered_at = clock.now_iso()
     child._run_started_at = entered_at
     child._open_document()
     registry.register(child)
@@ -100,7 +100,7 @@ async def fork_scope(
         raise
     finally:
         try:
-            exited_at = timeutil.now_iso()
+            exited_at = clock.now_iso()
             child._run_ended_at = exited_at
             sealed = False
             try:

@@ -246,7 +246,7 @@ HOST_NAME = 'caf\udce9'  # A host value from an undecodable file name keeps a lo
 async def test_partial_graph_preserves_empty_ancestry_and_original_private_identities(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str, planned: str | None,
 ) -> None:
-    monkeypatch.setattr("daydream.timeutil.now_iso", sequential_iso_clock())
+    monkeypatch.setattr("daydream.clock.now_iso", sequential_iso_clock())
     private = 'opaque-first-canary' in label
     second_label = label.replace('opaque-first-canary', 'opaque-second-canary') if private else 'second-public'
     queued = '{"type":"oauth","access":"opaque-queued-canary"}'
@@ -464,7 +464,7 @@ async def _hold_fork(
 async def test_signal_flush_prepare_failure_never_publishes_disconnected_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("daydream.timeutil.now_iso", sequential_iso_clock())
+    monkeypatch.setattr("daydream.clock.now_iso", sequential_iso_clock())
     snapshots: list[RunWriteSnapshot] = []
     warnings: list[str] = []
     root = make_recorder(tmp_path, on_write=lambda _rec, snapshot: snapshots.append(snapshot))

@@ -19,17 +19,12 @@ from daydream import cli, git_ops
 from daydream.artifacts.workspace_owner import operational_worktree_root, resolve_private_workspace_owner
 from daydream.phases import UnconfinedFindingError
 from tests.harness.git_helpers import git
-from tests.test_deep_orchestrator import (
-    _force_interactive,
-    _install_stub_backend,
-    _silence,
-)
-from tests.test_improve_plans import _repo
+from tests.harness.stub_backend import force_interactive, install_stub_backend, silence
 
 
 def _silence_all(monkeypatch: pytest.MonkeyPatch) -> None:
     """Silence the shared agent harness plus the cli/runner gh and UI seams."""
-    _silence(monkeypatch)
+    silence(monkeypatch)
     _silence_cli_and_runner(monkeypatch)
 
 
@@ -71,14 +66,14 @@ def test_cli_main_only_fix_selects_fixing(
     The operator answers yes to every question, so an offered fix gate would edit the tree. The change
     also adds route files whose legal names fall outside the model-path grammar; the fix edits them too."""
     _silence_all(monkeypatch)
-    _force_interactive(monkeypatch)
+    force_interactive(monkeypatch)
     routes = ("src/routes/[slug]/+page.ts", "app/routes/users.$userId.tsx")
     for route in routes:
         (tiny_diff_target / route).parent.mkdir(parents=True)
         (tiny_diff_target / route).write_text("export const a = 1;\n")
     git(tiny_diff_target, "add", ".")
     git(tiny_diff_target, "commit", "-m", "add routes")
-    stub = _install_stub_backend(monkeypatch, tiny_diff_target)
+    stub = install_stub_backend(monkeypatch, tiny_diff_target)
     stub.fix_edit_line = "# fixed by the selected loop\n"
     stub.review_claims = [{"title": "Sample issue", "file": "api.py", "line": 1},
                           *({"title": f"Route issue in {route}", "file": route, "line": 1} for route in routes)]
@@ -91,8 +86,8 @@ def test_cli_main_only_fix_selects_fixing(
 
     monkeypatch.setattr("daydream.run_context._prompt_user", answer)
     # The repository's own .daydream.toml supplies the only test command, so the fix loop can pass only if
-    # the CLI parser path attached the file config to the run.
-    (tiny_diff_target / ".daydream.toml").write_text(f"test_command = '{sys.executable} -c pass'\n")
+    # the runner loaded repository policy from the CLI's target.
+    (tiny_diff_target / ".daydream.toml").write_text(f"[test]\ncommand = '{sys.executable} -c pass'\n")
     target = (str(tiny_diff_target), "--no-cleanup")
 
     code = _cli_main_exit(monkeypatch, *target)
@@ -145,7 +140,7 @@ def test_cli_main_rejects_workspace_copy_traversal(repo_with_origin: Path, monke
 
     --worktree reaches copying before the ordinary WrongBranch guard."""
     _silence_all(monkeypatch)
-    _install_stub_backend(monkeypatch, repo_with_origin)
+    install_stub_backend(monkeypatch, repo_with_origin)
     monkeypatch.setattr("daydream.runner.print_error", lambda *a, **kw: None)
 
     code = _cli_main_exit(
@@ -156,9 +151,8 @@ def test_cli_main_rejects_workspace_copy_traversal(repo_with_origin: Path, monke
     wt_root = repo_with_origin / ".daydream" / "worktrees"
     assert not wt_root.exists() or not any(wt_root.iterdir())
 
-def test_cli_main_prune_reanchor_removes_or_rejects_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-
-    repo, _ = _repo(tmp_path)
+def test_cli_main_prune_reanchor_removes_or_rejects_name(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = git_repo
     owner = resolve_private_workspace_owner(repo)
     target = operational_worktree_root(owner) / "run-abcd-reanchor"
     git(repo, "worktree", "add", "--detach", str(target), "HEAD")
@@ -191,7 +185,7 @@ def test_cli_main_pre_config_failure_diagnoses_only_with_a_real_verbose_token(
             ] == [True, True, True]
     assert not any(scan(argv) for argv in (["/t", "--", "--verbose"], ["--verbose=true", "/t"], ["--log", "/t"],
                                            ["/t"], []))
-    _silence(monkeypatch)
+    silence(monkeypatch)
     monkeypatch.setattr("daydream.commands.common._resolve_cli_observability", _denied_observability)
     for verbose in (True, False):
         code = _cli_main_exit(monkeypatch, *(["--verbose"] if verbose else []), str(git_repo))

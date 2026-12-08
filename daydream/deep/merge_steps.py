@@ -1,60 +1,20 @@
-"""Item loading and review publication steps of the deep flow."""
+"""Review publication step of the deep flow."""
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
-
 from daydream.agent import console
-from daydream.artifacts.session import review_output_path_for
-from daydream.deep.artifacts import (
-    DeepArtifact,
-)
-from daydream.deep.state import DeepState
-from daydream.extensions.api import Stop
-from daydream.flows.engine import FlowContext
+from daydream.deep.review_state import DeepRun
 from daydream.review_budget import (
     review_warnings,
 )
+from daydream.run_session import Stop
 from daydream.trajectory import (
     get_current_recorder,
 )
-from daydream.ui import print_error, print_warning
+from daydream.ui import print_warning
 
 
-async def _step_load_items(ctx: FlowContext) -> Stop | None:
-    """Host-side guard: the canonical items file must exist before any later step reads it."""
-    deep_state = DeepState(ctx.data)
-    target_dir = ctx.work.repo
-    dd = deep_state.dd
-
-    merged_report = review_output_path_for(
-        target_dir,
-        session=ctx.artifacts,
-        allow_standalone=ctx.allow_standalone_artifacts,
-    )
-
-    # merged-items.json is the canonical source of truth; review-output.md is render-only.
-    items_file = DeepArtifact.MERGED_ITEMS.at(dd)
-    if not items_file.is_file():
-        print_error(
-            console,
-            "Missing Merged Items",
-            f"Expected canonical merged items at {items_file}",
-        )
-        return Stop(1)
-
-    deep_state.merged_report = merged_report
-    deep_state.items_file = items_file
-    return None
-
-
-async def _step_findings_out(ctx: FlowContext) -> Stop:
-    """Stop at the review boundary; recorder-scoped finalization owns the export."""
-    return Stop(0)
-
-
-async def _step_post_review(ctx: FlowContext) -> Stop | None:
+async def _step_post_review(ctx: DeepRun) -> Stop | None:
     """Offer to post in loop mode; ``--comment`` auto-posts.
 
     In comment mode posting is the run's deliverable, so a missing PR or a
@@ -62,75 +22,56 @@ async def _step_post_review(ctx: FlowContext) -> Stop | None:
     warn-and-continue the default deep flow gets (#8). Report-only review mode
     never resolves a PR or enters the posting helper.
     """
-    deep_state = DeepState(ctx.data)
-    if ctx.config.findings_out is None:
-        from daydream.deep.review_terminal import finalize_review
+    from daydream.deep.review_terminal import finalize_review
 
-        if not deep_state.review_coverage.is_finalized:
-            finalize_review(ctx, "completed")
+    coverage = ctx.review.coverage
+    if coverage is not None and not coverage.is_finalized:
+        finalize_review(ctx, "completed")
     # A review without usable evidence still publishes its truthful notice, then fails the run.
-    failed = (ctx.data.get("terminal_review_result") or {}).get("analysis_state") == "failed"
-    if deep_state.mode == "review":
+    failed = ctx.review.analysis_failed
+    if ctx.input.mode == "review":
         return Stop(1) if failed else None
 
-    from daydream.pr_review import PostStatus, post_review_to_pr_from_report, resolve_review_renderers
-    from daydream.pr_run_info import LiveRunInfoSource, render_live_run_info
-
-    recorder = get_current_recorder()
-    run_info = render_live_run_info(LiveRunInfoSource(recorder, ctx.artifacts))
-    if run_info.diagnostic is not None:
-        print_warning(console, run_info.diagnostic)
-
-    items_file: Path = deep_state.items_file
-    pr_kwargs: dict[str, Any] = (
-        {"pr_number": ctx.config.pr_number}
-        if ctx.config.pr_number is not None
-        else {}
+    from daydream.pr_review import (
+        PostStatus,
+        parsed_issues_from_items,
+        post_review_to_pr_from_report,
+        resolve_review_renderers,
     )
-    warnings = review_warnings(ctx.data.get("terminal_review_result"))
-    if warnings:
-        pr_kwargs["review_warnings"] = warnings
+    from daydream.pr_run_info import LiveRunInfoSource, render_live_run_info
     from daydream.review_reporting import render_github_review_context, render_review_run_id
 
-    run_markdown = run_info.markdown
-    result = ctx.data.get("terminal_review_result")
-    if deep_state.mode == "comment":
-        from daydream.pr_review import PRInfo
-
-        pinned = ctx.data.get("analyzed_pr")
-        if not isinstance(pinned, PRInfo):
-            print_warning(console, "Committed PR target was not captured; rerun the review before posting.")
-            return Stop(1)
-        pr_kwargs.update(captured_pr=pinned, snapshot_diff=ctx.data["snapshot_diff"],
-                         publication_dir=ctx.work.source)
-    pr_kwargs["review_complete"] = isinstance(result, dict) and result.get("analysis_state") == "complete"
-    pr_kwargs["findings_readable"] = not (isinstance(result, dict) and result.get("projection_valid") is False)
-    try:
-        pr_kwargs["review_summary"] = render_github_review_context(result, review_warnings=warnings)
-    except (OSError, ValueError, TypeError, RecursionError) as exc:
-        print_warning(console, f'Review summary unavailable: {type(exc).__name__}')
-        try:
-            pr_kwargs["review_summary"] = render_github_review_context(None, review_warnings=warnings)
-        except (OSError, ValueError, TypeError, RecursionError):
-            pr_kwargs["review_summary"] = '⚠️ **Review completeness unavailable.**'
-    try:
-        run_id = render_review_run_id(result)
-        if run_id:
-            run_markdown += '\n\n' + run_id
-    except (ValueError, TypeError, KeyError, RecursionError) as exc:
-        print_warning(console, f'Review run identity unavailable: {type(exc).__name__}')
+    run_info = render_live_run_info(LiveRunInfoSource(get_current_recorder(), ctx.session.artifacts))
+    if run_info.diagnostic is not None:
+        print_warning(console, run_info.diagnostic)
+    terminal = ctx.review.terminal
+    assert terminal is not None, "post-review runs after the review is sealed"
+    result, pinned = terminal.result, ctx.input.analyzed_pr
+    comment = ctx.input.mode == "comment"
+    if comment and pinned is None:
+        print_warning(console, "Committed PR target was not captured; rerun the review before posting.")
+        return Stop(1)
+    warnings = review_warnings(result)
+    run_id = render_review_run_id(result)
     outcome = await post_review_to_pr_from_report(
-        ctx.work.repo,
-        items_file,
-        run_info=run_markdown,
-        renderers=resolve_review_renderers(ctx.registry),
+        ctx.session.work.repo,
+        parsed_issues_from_items(terminal.items),
+        run_info=run_info.markdown + ("\n\n" + run_id if run_id else ""),
+        renderers=resolve_review_renderers(),
         console=console,
-        post=deep_state.mode == "comment",
-        approve_on_clean=ctx.config.approve_on_clean,
-        diagram_blocks=(deep_state.diagrams or {}).get("blocks"),
-        auth=ctx.github_execution.auth,
-        **pr_kwargs,
+        post=comment,
+        approve_on_clean=ctx.session.spec.review.approve_on_clean,
+        pr_number=ctx.session.target.pr_number,
+        diagram_blocks=(ctx.review.diagrams or {}).get("blocks"),
+        review_warnings=warnings,
+        review_summary=render_github_review_context(result, review_warnings=warnings),
+        review_complete=result["analysis_state"] == "complete",
+        findings_readable=result["projection_valid"],
+        auth=ctx.session.github.auth,
+        captured_pr=pinned if comment else None,
+        snapshot_diff=ctx.input.snapshot_diff if comment else None,
+        publication_dir=ctx.session.work.source if comment else None,
     )
-    if failed or deep_state.mode == "comment" and outcome in (PostStatus.NO_PR, PostStatus.FAILED):
+    if failed or comment and outcome in (PostStatus.NO_PR, PostStatus.FAILED):
         return Stop(1)
     return None

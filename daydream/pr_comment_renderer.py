@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import daydream
-from daydream.pricing import ModelPrice, compute_cost_from_totals, load_user_prices, resolve_prices
-from daydream.timeutil import parse_iso_timestamp
+from daydream.clock import parse_iso_timestamp
+from daydream.pricing import MODEL_PRICES, ModelPrice, compute_cost_from_totals, effective_prices
 from daydream.trajectory import read_document_view
 from daydream.trajectory.billing import GENERIC_MODEL_LABELS
 
@@ -120,7 +120,7 @@ def render_run_info(
     Empty/no-phase input returns fallback markdown. This value-only path performs no
     user-price I/O and propagates unexpected errors to its orchestration provider.
     """
-    agg = _aggregate(trajectories, resolve_prices() if prices is None else prices)
+    agg = _aggregate(trajectories, MODEL_PRICES if prices is None else prices)
     if not agg.phases:
         return _render_fallback()
     return _render(agg)
@@ -132,8 +132,7 @@ def render_run_info_block(trajectory_paths: Sequence[Path]) -> str:
     caller owns the outer details shell; output includes the version footer.
     """
     try:
-        prices = resolve_prices(load_user_prices())
-        return render_run_info(_load_trajectories(trajectory_paths), prices=prices)
+        return render_run_info(_load_trajectories(trajectory_paths), prices=effective_prices())
     except Exception:  # noqa: BLE001 - K8/M9: comment must always post
         return _render_fallback()
 

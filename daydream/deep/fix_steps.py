@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
@@ -9,32 +10,17 @@ from typing import TYPE_CHECKING, Any, Literal
 from daydream import git_ops
 from daydream.agent import console
 from daydream.artifacts.session import artifact_dir_for, review_output_path_for
-from daydream.config import (
-    DEFAULT_GROUP_MAX_SERIAL_ITEMS,
-    DEFAULT_GROUP_MAX_WALL_S,
-    DEFAULT_QUALITY_GATE_ENABLED,
-    REVIEW_OUTPUT_FILE,
-)
+from daydream.config import REVIEW_OUTPUT_FILE
 from daydream.deep import fix_state
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.fix_state import EvidenceKey, FixCycleState
 from daydream.deep.quality_gate import QualityGateThresholds, _evaluate_quality_gate, capture_quality
 from daydream.deep.records import stamp_item_uids
 from daydream.deep.repair_coordinator import continue_repair_job, repair_job_id
-from daydream.deep.review_terminal import CANONICAL_ITEMS_ERRORS, load_canonical_items
-from daydream.deep.scope_issues import (
-    _resolve_changed_files,
-)
-from daydream.deep.settings import (
-    _resolve_config_value,
-    _resolve_opt_in,
-    repair_job_grant_s,
-    repair_job_policy,
-)
-from daydream.deep.state import DeepState
-from daydream.extensions.api import BreakLoop, Stop
+from daydream.deep.repair_job import RepairJobPolicy
+from daydream.deep.review_state import DeepRun
+from daydream.deep.verify import phase_fix_verify, phase_verify_recommendations
 from daydream.fix_footprint import AuthorizedFixFootprint
-from daydream.flows.engine import FlowContext
 from daydream.json_utils import atomic_write_json
 from daydream.phases import (
     FIX_VERIFY_ACTIONABLE_VERDICTS,
@@ -48,11 +34,11 @@ from daydream.phases import (
     phase_fix_parallel,
     phase_test_and_heal,
     phase_test_once,
-    phase_verify_recommendations,
     require_empty_staged_index,
 )
 from daydream.phases.test_evidence import test_command_fact
 from daydream.run_context import resolve_run_context
+from daydream.run_session import BreakLoop, Stop
 from daydream.severity import severity_sorted
 from daydream.test_execution import TestCommandDiagnostic
 from daydream.trajectory import (
@@ -110,42 +96,39 @@ def _record_fix_preflight_rejection(dd: Path, items: list[dict[str, Any]]) -> No
         print_error(console, "Fix preflight failure audit failed", str(exc))
 
 
-def _artifact_dir(ctx: FlowContext) -> Path:
+def _artifact_dir(ctx: DeepRun) -> Path:
     """Resolve the active private artifact directory for this run."""
     return artifact_dir_for(
-        ctx.work.repo,
-        session=ctx.artifacts,
-        allow_standalone=ctx.allow_standalone_artifacts,
+        ctx.session.work.repo,
+        session=ctx.session.artifacts,
+        allow_standalone=ctx.session.allow_standalone_artifacts,
     )
 
 
-async def _step_fix_gate(ctx: FlowContext) -> Stop | None:
+async def _step_fix_gate(ctx: DeepRun) -> Stop | None:
     """Fix-apply gate; on accept, load and severity-sort the canonical items."""
-    deep_state = DeepState(ctx.data)
     # Fix-apply gate across the two interaction axes. ``--yes`` auto-applies;
     # an unattended run with no assumption declines (safe_default=False) so a
     # piped/CI run never mutates without intent; otherwise prompt.
     decision = resolve_run_context().confirm(
-        safe_default=False,
-        question="Apply fixes now? [y/N]",
-        default="n",
-        console=console,
-    )
+        safe_default=False, question="Apply fixes now? [y/N]", default="n", console=console)
     if not decision:
-        print_success(console, f"Report written to {deep_state.merged_report}. Exiting.")
+        report = review_output_path_for(ctx.session.work.repo, session=ctx.session.artifacts,
+                                        allow_standalone=ctx.session.allow_standalone_artifacts)
+        print_success(console, f"Report written to {report}. Exiting.")
         return Stop(0)
 
     # A rejected index preflight must preserve prior artifacts as well as
     # source bytes. Only an admitted run may start a new evidence session.
     try:
-        initial_index = require_empty_staged_index(ctx.work)
+        initial_index = require_empty_staged_index(ctx.session.work)
     except (OSError, git_ops.GitError) as exc:
         print_error(console, "Fix preflight failed", str(exc))
         return Stop(1)
 
     # An accepted gate starts a new evidence session. No prior run's success,
     # patch, or policy audit may be inherited if this run later stops early.
-    dd: Path = deep_state.dd
+    dd: Path = ctx.input.dd
     stale_paths = (
         DeepArtifact.FIX_FOOTPRINT.at(dd),
         DeepArtifact.FIX_OUTCOMES.at(dd),
@@ -164,13 +147,9 @@ async def _step_fix_gate(ctx: FlowContext) -> Stop | None:
         print_error(console, "Fix preflight failed", str(exc))
         return Stop(1)
 
-    # Read canonical merged items directly; extension steps may have rewritten
-    # them since review finalization, so refuse any malformed record.
-    try:
-        items = load_canonical_items(ctx.work.repo, deep_state.items_file)
-    except CANONICAL_ITEMS_ERRORS as exc:
-        print_error(console, "Fix preflight failed", f"merged items are malformed: {type(exc).__name__}")
-        return Stop(1)
+    # The fix loop annotates its own copy of the sealed, validated canonical items.
+    assert ctx.review.terminal is not None, "the fix gate follows the sealed review"
+    items = copy.deepcopy(ctx.review.terminal.items)
     stamp_item_uids(items)
     if not items:
         print_success(console, "No actionable items -- done.")
@@ -178,30 +157,27 @@ async def _step_fix_gate(ctx: FlowContext) -> Stop | None:
 
     # Command readiness belongs before verification and mutation: a missing
     # suite is configuration evidence, never permission to start a fix cycle.
-    command = test_command_fact(ctx.config, deep_state.test_recipe, repo=ctx.work.repo)
+    command = test_command_fact(ctx.session.test_policy, ctx.fix.test_recipe, repo=ctx.session.work.repo)
     if command.diagnostic is not None:
         return _no_execution_stop(ctx, command.diagnostic)
 
-    # Authorize canonical primary/related paths even outside the diff, without
-    # widening each fixer to every reviewed file.
-    changed_files = _resolve_changed_files(ctx)
 
     try:
-        stable_head = git_ops.head_sha(ctx.work.repo)
-        stable_ref = git_ops.stash_create(ctx.work.repo) or stable_head
+        stable_head = git_ops.head_sha(ctx.session.work.repo)
+        stable_ref = git_ops.stash_create(ctx.session.work.repo) or stable_head
         preexisting_untracked = git_ops.snapshot_untracked_paths(
-            ctx.work.repo, include_runtime_artifacts=False
+            ctx.session.work.repo, include_runtime_artifacts=False
         )
-        preexisting_gitlinks = git_ops.snapshot_worktree_gitlinks(ctx.work.repo)
-        footprint = AuthorizedFixFootprint.build(
-            ctx.work.repo, set(changed_files or []), items
-        )
+        preexisting_gitlinks = git_ops.snapshot_worktree_gitlinks(ctx.session.work.repo)
+        # Authorize canonical primary/related paths even outside the diff, without
+        # widening each fixer to every reviewed file.
+        footprint = AuthorizedFixFootprint.build(ctx.session.work.repo, set(ctx.input.changed_files), items)
     except (OSError, ValueError, git_ops.GitError) as exc:
         _record_fix_preflight_rejection(dd, items)
         print_error(console, "Fix preflight failed", str(exc))
         return Stop(1)
 
-    session_id = current_session_id() or ctx.work.run_id
+    session_id = current_session_id() or ctx.session.work.run_id
     state = FixCycleState(
         session_id=session_id,
         stable_ref=stable_ref,
@@ -211,9 +187,9 @@ async def _step_fix_gate(ctx: FlowContext) -> Stop | None:
         preexisting_gitlinks=preexisting_gitlinks,
         footprint=footprint,
     )
-    deep_state.fix_cycle_state = state
+    ctx.fix.cycle_state = state
     try:
-        initial_key = EvidenceKey(fix_state._capture_full_delta_key(ctx.work, state), footprint.policy_revision)
+        initial_key = EvidenceKey(fix_state._capture_full_delta_key(ctx.session.work, state), footprint.policy_revision)
         fix_state._write_footprint_audit(ctx, state, initial_key)
     except (OSError, git_ops.GitError) as exc:
         _record_fix_preflight_rejection(dd, items)
@@ -222,55 +198,53 @@ async def _step_fix_gate(ctx: FlowContext) -> Stop | None:
 
     # Severity-ordered (high before medium before low), stable within a
     # tier so equal-severity items keep their canonical merge order.
-    deep_state.items = severity_sorted(items)
+    ctx.fix.items = severity_sorted(items)
     return None
 
 
-async def _step_verify(ctx: FlowContext) -> None:
+async def _step_verify(ctx: DeepRun) -> None:
     """Recommendation verification (#83) + verdict join rendering."""
-    deep_state = DeepState(ctx.data)
-    dd = deep_state.dd
-    items: list[dict[str, Any]] = deep_state.items
+    dd = ctx.input.dd
+    items: list[dict[str, Any]] = ctx.fix.items
 
     # Accepted fix gates verify recommendations; declined gates
     # produce neither a verifier call nor its artifact.
     async with phase_scope(DaydreamPhase.VERIFY):
         verdicts_payload = await phase_verify_recommendations(
-            ctx.backend_for("verify"),
-            ctx.work,
+            ctx.session.backend_for("verify"),
+            ctx.session.work,
             items,
             deep_dir=dd,
-            strategy=ctx.strategy("verification"),
+            strategy=ctx.session.strategy("verification"),
+            recipe=ctx.fix.test_recipe,
         )
 
     # Attach verifier verdicts to items by `id` (advisory; phase_fix reads them).
     items = _attach_verdicts(items, verdicts_payload)
-    deep_state.items = items
+    ctx.fix.items = items
     console.print(format_verdict_join(items))
 
 
+FIX_ROUNDS = 3
 MAX_POST_TEST_STABILIZATION_PASSES = 2
 ACTIONABLE_VERDICTS = frozenset(FIX_VERIFY_ACTIONABLE_VERDICTS)
 RETARGETABLE_VERDICTS = frozenset(FIX_VERIFY_RETARGETABLE_VERDICTS)
 
 
-def _round_dispatch_items(ctx: FlowContext, canonical: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _round_dispatch_items(ctx: DeepRun, canonical: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Copy the canonical items selected for this fix round.
 
     The first round dispatches all findings. Later rounds retain only actionable
     verdicts and carry their reasons into prompts. Retargeting is confined to the
     authorized edit set and cannot widen it; canonical items remain unchanged.
     """
-    deep_state = DeepState(ctx.data)
-    iteration = deep_state.iteration
-    outcomes = deep_state.fix_outcomes or {}
-    state = deep_state.fix_cycle_state
-    if iteration in (None, 1) or not outcomes:
+    round_number, outcomes, state = ctx.fix.iteration, ctx.fix.outcomes, ctx.fix.cycle
+    assert round_number is not None, "fix rounds are numbered by the fix loop"
+    if round_number == 1:
         initial_dispatch = [dict(i) for i in canonical]
         for item in initial_dispatch:
             state.last_fix_target_by_uid[item["item_uid"]] = item["file"]
         return initial_dispatch
-    round_number = iteration
     dispatched: list[dict[str, Any]] = []
     for item in canonical:
         uid = item["item_uid"]
@@ -280,7 +254,7 @@ def _round_dispatch_items(ctx: FlowContext, canonical: list[dict[str, Any]]) -> 
         copy = dict(item)
         if outcome.get("verdict") in RETARGETABLE_VERDICTS:
             accepted = state.footprint.accept_retarget(
-                ctx.work.repo,
+                ctx.session.work.repo,
                 uid,
                 outcome.get("path"),
                 phase="fix",
@@ -297,7 +271,7 @@ def _round_dispatch_items(ctx: FlowContext, canonical: list[dict[str, Any]]) -> 
 
 
 def _confinement_stop(
-    ctx: FlowContext,
+    ctx: DeepRun,
     state: FixCycleState,
     phase: str,
     round_number: int | None,
@@ -328,7 +302,7 @@ def _confinement_stop(
 
 
 def _stabilization_stop(
-    ctx: FlowContext,
+    ctx: DeepRun,
     state: FixCycleState,
     reason: str,
     *,
@@ -350,29 +324,23 @@ def _stabilization_stop(
     return Stop(1)
 
 
-async def _step_fix(ctx: FlowContext) -> Stop | None:
+async def _step_fix(ctx: DeepRun) -> Stop | None:
     """Run one policy-bound fix round using its own complete rollback point."""
-    deep_state = DeepState(ctx.data)
-    state = deep_state.fix_cycle_state
-    items = _round_dispatch_items(ctx, deep_state.items)
-    if not items:
-        return None
+    state, round_number = ctx.fix.cycle, ctx.fix.iteration
+    assert round_number is not None, "fix rounds are numbered by the fix loop"
+    items = _round_dispatch_items(ctx, ctx.fix.items)
     try:
-        round_snapshot = fix_state._round_rollback_snapshot(state, ctx.work)
+        round_snapshot = fix_state._round_rollback_snapshot(state, ctx.session.work)
     except Exception as exc:
         print_error(console, "Fix snapshot failed", str(exc))
         return Stop(1)
-    config = ctx.config
-    quality_enabled = _resolve_config_value(
-        config, "quality_gate_enabled", DEFAULT_QUALITY_GATE_ENABLED
-    )
-    reviewed_python = {
-        path for path in (_resolve_changed_files(ctx) or []) if path.endswith(".py")
-    }
+    fix_config = ctx.session.repo.fix
+    quality_enabled = fix_config.quality_gate.enabled
+    reviewed_python = {path for path in ctx.input.changed_files if path.endswith(".py")}
     if quality_enabled:
         quality_before, quality_unavailable = await capture_quality(
             _artifact_dir(ctx),
-            ctx.work.repo,
+            ctx.session.work.repo,
             reviewed_python,
         )
     else:
@@ -380,55 +348,52 @@ async def _step_fix(ctx: FlowContext) -> Stop | None:
     async with phase_scope(DaydreamPhase.FIX):
         try:
             failures = await phase_fix_parallel(
-                ctx.backend_for("fix"),
-                ctx.work,
+                ctx.session.backend_for("fix"),
+                ctx.session.work,
                 items,
-                group_max_wall_s=_resolve_config_value(
-                    config, "group_max_wall_s", DEFAULT_GROUP_MAX_WALL_S
-                ),
-                group_max_serial_items=_resolve_config_value(
-                    config, "group_max_serial_items", DEFAULT_GROUP_MAX_SERIAL_ITEMS
-                ),
+                group_max_wall_s=fix_config.group_max_wall_s,
+                group_max_serial_items=fix_config.group_max_serial_items,
                 footprint=state.footprint,
                 round_snapshot=round_snapshot,
-                file_scope_issues=_resolve_opt_in(config, "scope_issue_filing"),
-                auth=ctx.github_execution.auth,
+                file_scope_issues=ctx.session.file_scope_issues,
+                auth=ctx.session.github.auth,
+                recipe=ctx.fix.test_recipe,
             )
         except Exception as exc:
-            return _confinement_stop(ctx, state, "fix_failure", deep_state.iteration, "Fix failed", str(exc))
+            return _confinement_stop(ctx, state, "fix_failure", round_number, "Fix failed", str(exc))
     budget_prefix = "file_group_budget_exceeded:"
     exception_failures = {
         path: reason
         for path, reason in failures.items()
         if not reason.startswith(budget_prefix)
     }
-    failures_artifact = DeepArtifact.FIX_FAILURES.at(deep_state.dd)
+    failures_artifact = DeepArtifact.FIX_FAILURES.at(ctx.input.dd)
     try:
         if failures:
             atomic_write_json(failures_artifact, failures, sort_keys=True)
         else:
             failures_artifact.unlink(missing_ok=True)
     except Exception as exc:
-        return _confinement_stop(ctx, state, "fix_failure", deep_state.iteration, "Fix failure audit failed", str(exc))
+        return _confinement_stop(ctx, state, "fix_failure", round_number, "Fix failure audit failed", str(exc))
     if exception_failures:
         confinement_error = fix_state._enforce_terminal_confinement(
             ctx,
             state,
             phase="fix_failure",
-            round_number=deep_state.iteration,
+            round_number=round_number,
         )
         artifact_errors: list[str] = []
         try:
             leftover = sorted(
                 set(
                     git_ops.snapshot_untracked_paths(
-                        ctx.work.repo, include_runtime_artifacts=False
+                        ctx.session.work.repo, include_runtime_artifacts=False
                     )
                 )
                 - set(state.preexisting_untracked)
             )
             if leftover:
-                atomic_write_json(DeepArtifact.FIX_LEFTOVER_UNTRACKED.at(deep_state.dd), leftover)
+                atomic_write_json(DeepArtifact.FIX_LEFTOVER_UNTRACKED.at(ctx.input.dd), leftover)
         except Exception as exc:
             artifact_errors.append(str(exc))
         print_warning(
@@ -446,54 +411,54 @@ async def _step_fix(ctx: FlowContext) -> Stop | None:
             ctx,
             state,
             phase="fix",
-            round_number=deep_state.iteration,
+            round_number=round_number,
         )
-        snapshot = fix_state.capture_retained_tree(ctx.work, state)
+        snapshot = fix_state.capture_retained_tree(ctx.session.work, state)
     except Exception as exc:
         return _confinement_stop(
-            ctx, state, "fix_failure", deep_state.iteration, "Fix scope enforcement failed", str(exc)
+            ctx, state, "fix_failure", round_number, "Fix scope enforcement failed", str(exc)
         )
-    deep_state.fix_round_snapshot = snapshot
+    ctx.fix.round_snapshot = snapshot
     try:
         await _evaluate_quality_gate(
             enabled=quality_enabled,
-            thresholds=QualityGateThresholds.from_config(config),
+            thresholds=QualityGateThresholds.from_config(fix_config.quality_gate),
             daydream_dir=_artifact_dir(ctx),
-            code_workspace=ctx.work.repo,
-            dd=deep_state.dd,
+            code_workspace=ctx.session.work.repo,
+            dd=ctx.input.dd,
+            rounds=ctx.fix.quality_rounds,
             candidates={path for path in snapshot.paths if path.endswith(".py")}
-            | {item["file"] for item in deep_state.items if item["file"].endswith(".py")},
+            | {item["file"] for item in ctx.fix.items if item["file"].endswith(".py")},
             before=quality_before,
             before_unavailable_reason=quality_unavailable,
-            iteration=deep_state.iteration,
+            iteration=round_number,
         )
     except Exception as exc:
         return _confinement_stop(
-            ctx, state, "fix_failure", deep_state.iteration, "Fix quality evaluation failed", str(exc)
+            ctx, state, "fix_failure", round_number, "Fix quality evaluation failed", str(exc)
         )
     return None
 
 
 async def verify_retained_tree(
-    ctx: FlowContext,
+    ctx: DeepRun,
     snapshot: fix_state.RetainedTreeSnapshot,
     items: list[dict[str, Any]],
     *,
     pass_number: int,
 ) -> dict[str, dict[str, Any]]:
     """Verify all canonical findings and join numeric wire ids to durable uids."""
-    from daydream.phases import phase_fix_verify
-
     async with phase_scope(DaydreamPhase.VERIFY):
         verdicts = await phase_fix_verify(
-            ctx.backend_for("verify"),
-            ctx.work,
+            ctx.session.backend_for("verify"),
+            ctx.session.work,
             items,
             snapshot.verifier_patch,
             round_number=pass_number,
+            recipe=ctx.fix.test_recipe,
         )
     by_id = {item["id"]: item for item in items}
-    state = DeepState(ctx.data).fix_cycle_state
+    state = ctx.fix.cycle
     outcomes: dict[str, dict[str, Any]] = {}
     for verdict in verdicts:
         item = by_id.get(verdict.get("issue_id"))
@@ -511,14 +476,13 @@ async def verify_retained_tree(
 
 
 def _persist_fix_outcomes_current(
-    ctx: FlowContext,
+    ctx: DeepRun,
     state: FixCycleState,
     key: EvidenceKey,
     outcomes: dict[str, dict[str, Any]],
 ) -> None:
-    deep_state = DeepState(ctx.data)
     atomic_write_json(
-        DeepArtifact.FIX_OUTCOMES.at(deep_state.dd),
+        DeepArtifact.FIX_OUTCOMES.at(ctx.input.dd),
         {
             "session_id": state.session_id,
             "evidence_key": fix_state._evidence_payload(key),
@@ -528,35 +492,26 @@ def _persist_fix_outcomes_current(
     )
 
 
-async def _step_fix_verify(ctx: FlowContext) -> BreakLoop | Stop | None:
-    deep_state = DeepState(ctx.data)
-    state = deep_state.fix_cycle_state
-    snapshot = deep_state.fix_round_snapshot
-    if snapshot is None:
-        try:
-            snapshot = fix_state.capture_retained_tree(ctx.work, state)
-        except Exception as exc:
-            return _confinement_stop(
-                ctx, state, "fix_verify_failure", deep_state.iteration, "Fix verification capture failed", str(exc)
-            )
-    iteration = deep_state.iteration
-    round_number = iteration if isinstance(iteration, int) else 1
+async def _step_fix_verify(ctx: DeepRun) -> BreakLoop | Stop | None:
+    state, snapshot, round_number = ctx.fix.cycle, ctx.fix.round_snapshot, ctx.fix.iteration
+    assert snapshot is not None, "every fix round captures its retained tree"
+    assert round_number is not None, "fix rounds are numbered by the fix loop"
     try:
         outcomes = await verify_retained_tree(
-            ctx, snapshot, deep_state.items, pass_number=round_number
+            ctx, snapshot, ctx.fix.items, pass_number=round_number
         )
         key = EvidenceKey(snapshot.tree_key, state.footprint.policy_revision)
         state.latest_retained = snapshot
         state.verifier_key = key
-        deep_state.fix_outcomes = outcomes
+        ctx.fix.outcomes = outcomes
         _persist_fix_outcomes_current(ctx, state, key, outcomes)
         fix_state._write_footprint_audit(ctx, state, key)
     except Exception as exc:
         return _confinement_stop(ctx, state, "fix_verify_failure", round_number, "Fix verification failed", str(exc))
     actionable = _actionable_verdicts(outcomes)
-    if actionable and iteration not in (None, 3):
+    if actionable and round_number < FIX_ROUNDS:
         return None
-    _render_fix_outcome_summary(deep_state.items, outcomes)
+    _render_fix_outcome_summary(ctx.fix.items, outcomes)
     if "regressed" in actionable:
         print_error(
             console, "Fix verification failed",
@@ -619,7 +574,7 @@ def _test_attempt_payload(attempt: TestAttemptEvidence) -> dict[str, Any]:
 
 
 def _persist_test_verdict(
-    ctx: FlowContext,
+    ctx: DeepRun,
     state: FixCycleState | None,
     *,
     passed: bool,
@@ -628,13 +583,12 @@ def _persist_test_verdict(
     repairs: list[RepairAttemptEvidence] | None = None,
     diagnostic: TestCommandDiagnostic | None = None,
 ) -> None:
-    deep_state = DeepState(ctx.data)
     from daydream.remote_ci import local_host_facts
 
     atomic_write_json(
-        DeepArtifact.TEST_VERDICT.at(deep_state.dd),
+        DeepArtifact.TEST_VERDICT.at(ctx.input.dd),
         {
-            "session_id": state.session_id if state is not None else current_session_id() or ctx.work.run_id,
+            "session_id": state.session_id if state is not None else current_session_id() or ctx.session.work.run_id,
             "status": "no-execution" if diagnostic is not None else "executed",
             "diagnostic": diagnostic.payload() if diagnostic is not None else None,
             "passed": passed,
@@ -651,7 +605,7 @@ def _persist_test_verdict(
 
 
 def _no_execution_stop(
-    ctx: FlowContext,
+    ctx: DeepRun,
     diagnostic: TestCommandDiagnostic,
     state: FixCycleState | None = None,
     *,
@@ -664,7 +618,7 @@ def _no_execution_stop(
         state.latest_retained = None
     if attempts is None:
         attempts = [TestAttemptEvidence(
-            session_id=state.session_id if state is not None else current_session_id() or ctx.work.run_id,
+            session_id=state.session_id if state is not None else current_session_id() or ctx.session.work.run_id,
             kind="no-execution",
             command=None,
             passed=False,
@@ -695,15 +649,14 @@ def _authorize_final_red_override() -> bool:
 
 
 async def finalize_retained_tree_after_test(
-    ctx: FlowContext, result: TestAndHealResult
+    ctx: DeepRun, result: TestAndHealResult
 ) -> Stop | None:
     """Strictly stabilize post-heal state in at most two guard passes."""
-    deep_state = DeepState(ctx.data)
-    state = deep_state.fix_cycle_state
+    state = ctx.fix.cycle
     attempts = list(result.attempts)
     if result.diagnostic is not None:
         return _no_execution_stop(ctx, result.diagnostic, state, attempts=attempts, repairs=list(result.repairs))
-    command = test_command_fact(ctx.config, deep_state.test_recipe, repo=ctx.work.repo)
+    command = test_command_fact(ctx.session.test_policy, ctx.fix.test_recipe, repo=ctx.session.work.repo)
     if command.diagnostic is not None:
         return _no_execution_stop(ctx, command.diagnostic, state, attempts=attempts, repairs=list(result.repairs))
     if not attempts:
@@ -724,23 +677,23 @@ async def finalize_retained_tree_after_test(
                 phase="post_test",
                 round_number=pass_number,
             )
-            snapshot = fix_state.capture_retained_tree(ctx.work, state)
+            snapshot = fix_state.capture_retained_tree(ctx.session.work, state)
             key = EvidenceKey(snapshot.tree_key, state.footprint.policy_revision)
             fix_state._write_footprint_audit(ctx, state, key)
         except Exception as exc:
             return _stop(f"guard/capture/audit failed: {exc}")
 
         if state.verifier_key != key:
-            prior_outcomes = deep_state.fix_outcomes or {}
+            prior_outcomes = ctx.fix.outcomes or {}
             try:
                 outcomes = await verify_retained_tree(
-                    ctx, snapshot, deep_state.items, pass_number=pass_number
+                    ctx, snapshot, ctx.fix.items, pass_number=pass_number
                 )
                 _persist_fix_outcomes_current(ctx, state, key, outcomes)
             except Exception as exc:
                 return _stop(f"final verifier failed: {exc}")
             state.verifier_key = key
-            deep_state.fix_outcomes = outcomes
+            ctx.fix.outcomes = outcomes
             if any(
                 outcome.get("verdict") == "regressed"
                 or (
@@ -762,11 +715,11 @@ async def finalize_retained_tree_after_test(
         if not matching_test and pass_number == 1:
             try:
                 evidence, _ = await phase_test_once(
-                    ctx.work,
-                    config=ctx.config,
+                    ctx.session.work,
+                    config=ctx.session.test_policy,
                     session_id=state.session_id,
-                    capture_tree_key=lambda: fix_state._capture_full_delta_key(ctx.work, state),
-                    recipe=deep_state.test_recipe,
+                    capture_tree_key=lambda: fix_state._capture_full_delta_key(ctx.session.work, state),
+                    recipe=ctx.fix.test_recipe,
                 )
             except Exception as exc:
                 return _stop(f"final test failed to run: {exc}")
@@ -805,7 +758,7 @@ async def finalize_retained_tree_after_test(
             patch_path.parent.mkdir(parents=True, exist_ok=True)
             patch_path.write_bytes(snapshot.recommended_patch)
             atomic_write_json(
-                DeepArtifact.RECOMMENDED_CAPTURE.at(deep_state.dd),
+                DeepArtifact.RECOMMENDED_CAPTURE.at(ctx.input.dd),
                 {
                     "session_id": state.session_id,
                     "capture_point": "post_test",
@@ -831,11 +784,10 @@ async def finalize_retained_tree_after_test(
     )
 
 
-async def _step_test(ctx: FlowContext) -> Stop | None:
+async def _step_test(ctx: DeepRun) -> Stop | None:
     """Run typed, identity-bound tests and strictly finalize the retained tree."""
-    deep_state = DeepState(ctx.data)
-    state = deep_state.fix_cycle_state
-    command = test_command_fact(ctx.config, deep_state.test_recipe, repo=ctx.work.repo)
+    state = ctx.fix.cycle
+    command = test_command_fact(ctx.session.test_policy, ctx.fix.test_recipe, repo=ctx.session.work.repo)
     if command.diagnostic is not None:
         return _no_execution_stop(ctx, command.diagnostic, state)
     async with phase_scope(DaydreamPhase.TEST):
@@ -844,11 +796,12 @@ async def _step_test(ctx: FlowContext) -> Stop | None:
             # the TEST backend, while the heal turn is a fix turn and runs on the FIX
             # backend, so repair gets the fix configuration (and the repair record
             # names the instance that actually served it).
-            test_backend = ctx.backend_for("test")
-            repair_backend = ctx.backend_for("fix")
+            test_backend = ctx.session.backend_for("test")
+            repair_backend = ctx.session.backend_for("fix")
+            fix_config = ctx.session.repo.fix
 
             def _capture_tree_key() -> str:
-                return fix_state._capture_full_delta_key(ctx.work, state)
+                return fix_state._capture_full_delta_key(ctx.session.work, state)
 
             def _confine_after_repair() -> None:
                 # Requirement 12: full confinement runs after every repair outcome,
@@ -866,23 +819,20 @@ async def _step_test(ctx: FlowContext) -> Stop | None:
                 continued repair job is the same phase call with a fresh execution
                 context — never a second implementation of the heal loop.
                 """
-                result = await phase_test_and_heal(
+                return await phase_test_and_heal(
                     test_backend,
-                    ctx.work,
-                    feedback_items=deep_state.items,
-                    config=ctx.config,
+                    ctx.session.work,
+                    feedback_items=ctx.fix.items,
+                    config=ctx.session.test_policy,
                     session_id=state.session_id,
                     capture_tree_key=_capture_tree_key,
                     footprint=state.footprint,
                     repair_backend=repair_backend,
                     confinement=_confine_after_repair,
-                    artifact_session=ctx.artifacts,
-                    allow_standalone=ctx.allow_standalone_artifacts,
-                    recipe=deep_state.test_recipe,
+                    artifact_session=ctx.session.artifacts,
+                    allow_standalone=ctx.session.allow_standalone_artifacts,
+                    recipe=ctx.fix.test_recipe,
                 )
-                if not isinstance(result, TestAndHealResult):
-                    raise TypeError("phase_test_and_heal returned an invalid evidence result")
-                return result
 
             started = time.monotonic()
             result = await _run_execution()
@@ -895,16 +845,18 @@ async def _step_test(ctx: FlowContext) -> Stop | None:
             # execution owes another one, restores captured work first, and is the
             # only thing that dispatches a second execution.
             continuation = await continue_repair_job(
-                work=ctx.work,
-                deep_dir_path=deep_state.dd,
+                work=ctx.session.work,
+                deep_dir_path=ctx.input.dd,
                 job_id=repair_job_id(state.session_id),
                 footprint=state.footprint,
                 capture_tree_key=_capture_tree_key,
                 first=result,
                 dispatch=_run_execution,
-                policy=repair_job_policy(ctx.config),
+                policy=RepairJobPolicy(execution_s=fix_config.repair_execution_wall_s,
+                                       job_total_s=fix_config.repair_job_wall_s,
+                                       max_executions=fix_config.repair_max_executions),
                 first_elapsed_s=first_elapsed_s,
-                granted_allowance_s=repair_job_grant_s(ctx.config),
+                granted_allowance_s=fix_config.repair_grant_job_wall_s,
             )
             if continuation.result is not None and continuation.result is not result:
                 # Evidence from every execution of this job, not just the last one:
@@ -940,14 +892,8 @@ async def _step_test(ctx: FlowContext) -> Stop | None:
                     f"Repair job {job.job_id} is {job.state.value}; "
                     "not reporting a passing verdict and not authorizing a commit.",
                 )
-            _persist_test_verdict(
-                ctx,
-                state,
-                passed=result.passed,
-                ignored=result.ignored,
-                attempts=list(result.attempts),
-                repairs=list(result.repairs),
-            )
+            _persist_test_verdict(ctx, state, passed=result.passed, ignored=result.ignored,
+                                  attempts=list(result.attempts), repairs=list(result.repairs))
             # The concise reason codes also land on the enclosing step's telemetry,
             # so a scan can tell an interrupted repair from a completed one
             # without reading the artifact back.
@@ -969,7 +915,7 @@ async def _step_test(ctx: FlowContext) -> Stop | None:
 
 
 def _persist_push_verdict(
-    ctx: FlowContext,
+    ctx: DeepRun,
     receipt: PushReceipt,
     *,
     status: Literal["succeeded", "failed"],
@@ -977,8 +923,7 @@ def _persist_push_verdict(
     diagnostic: str | None = None,
 ) -> None:
     """Replace the current session's exact push-attempt outcome atomically."""
-    deep_state = DeepState(ctx.data)
-    state = deep_state.fix_cycle_state
+    state = ctx.fix.cycle
     payload: dict[str, object] = {
         "schema_version": 1,
         "session_id": state.session_id,
@@ -993,7 +938,7 @@ def _persist_push_verdict(
     if diagnostic is not None:
         payload["diagnostic"] = redact_structured_text(diagnostic)[:2_000]
     atomic_write_json(
-        DeepArtifact.PUSH_VERDICT.at(deep_state.dd),
+        DeepArtifact.PUSH_VERDICT.at(ctx.input.dd),
         payload,
         indent=2,
         sort_keys=True,
@@ -1001,14 +946,11 @@ def _persist_push_verdict(
     )
 
 
-async def _step_commit(ctx: FlowContext) -> Stop | None:
+async def _step_commit(ctx: DeepRun) -> Stop | None:
     """Stage the finalized retained paths once, then commit and push them."""
-    deep_state = DeepState(ctx.data)
-    state = deep_state.fix_cycle_state
+    state = ctx.fix.cycle
     snapshot = state.latest_retained
-    if snapshot is None:
-        print_error(console, "Commit/Push Failed", "retained tree was not finalized")
-        return Stop(1)
+    assert snapshot is not None, "the test step finalizes the retained tree before commit"
     key = EvidenceKey(snapshot.tree_key, state.footprint.policy_revision)
     try:
         for path in sorted(snapshot.paths):
@@ -1027,17 +969,14 @@ async def _step_commit(ctx: FlowContext) -> Stop | None:
     started_at = now_iso()
     try:
         receipt = await phase_commit_push(
-            ctx.work,
-            config=ctx.config,
-            items=[
-                item for item in deep_state.items_or_empty or []
-                if (deep_state.fix_outcomes or {}).get(item.get("item_uid", ""), {}).get("verdict")
-                == "resolved"
-            ],
+            ctx.session.work,
+            config=ctx.session.test_policy,
+            items=[item for item in ctx.fix.items
+                   if ctx.fix.outcomes.get(item["item_uid"], {}).get("verdict") == "resolved"],
             retained_paths=snapshot.paths,
             retained_states=snapshot.states,
             initial_index=state.initial_index,
-            recipe=deep_state.test_recipe,
+            recipe=ctx.fix.test_recipe,
             evidence=state.latest_test_evidence,
             retained_tree_key=snapshot.tree_key,
         )
@@ -1068,28 +1007,27 @@ async def _step_commit(ctx: FlowContext) -> Stop | None:
         except Exception as exc:
             print_error(console, "Push verdict persistence failed", str(exc))
             return Stop(1)
-        deep_state.push_receipt = receipt
+        ctx.fix.push_receipt = receipt
     return None
 
 
-async def _perform_cleanup(ctx: FlowContext) -> None:
+async def _perform_cleanup(ctx: DeepRun) -> None:
     """Remove review output on successful exits when cleanup is enabled.
 
     Explicit flags win; otherwise --yes accepts, unattended runs retain it, and
     interactive runs prompt. Early Stop(0) honors cleanup; failures keep evidence.
     """
-    config = ctx.config
-    target_dir = ctx.work.repo
-
-    enabled = config.cleanup if config.cleanup is not None else resolve_run_context().confirm(
+    target_dir = ctx.session.work.repo
+    cleanup = ctx.session.spec.presentation.cleanup
+    enabled = cleanup if cleanup is not None else resolve_run_context().confirm(
         safe_default=False, question="Cleanup review output after completion? [y/N]", default="n", console=console,
     )
     if not enabled:
         return
     review_output_path = review_output_path_for(
         target_dir,
-        session=ctx.artifacts,
-        allow_standalone=ctx.allow_standalone_artifacts,
+        session=ctx.session.artifacts,
+        allow_standalone=ctx.session.allow_standalone_artifacts,
     )
     if review_output_path.exists():
         review_output_path.unlink()

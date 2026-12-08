@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 
 from daydream import runner
+from daydream.agent import run_agent
+from daydream.artifacts.session import artifact_dir_for
 from daydream.backends import (
     CostEvent,
     MetricsEvent,
@@ -19,10 +21,12 @@ from daydream.backends import (
     ToolResultEvent,
     ToolStartEvent,
 )
-from daydream.run_config import RunConfig
-from tests.conftest import ExtDir
+from daydream.deep.review_state import DeepRun
+from daydream.run_spec import FixLoopMode, RunSpec
+from daydream.trajectory import DaydreamPhase
 from tests.harness.backend import Responder, ScriptedBackend
 from tests.harness.otlp import attributes, otlp_collector
+from tests.harness.specs import install_review_probe
 
 _SECRET = "opaque-observability-credential-73951"
 _PROMPT = "Review the observability sample and return its answer."
@@ -30,29 +34,18 @@ _SYSTEM = "Use the declared answer schema."
 _REPLY = "The sample was checked successfully."
 _SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
 
-_FLOW = '''
-import json
-from daydream.agent import run_agent
-from daydream.artifacts.session import artifact_dir_for
-from daydream.extensions import FlowStep
-from daydream.trajectory import DaydreamPhase
 
-async def trace_probe(ctx):
+
+async def _trace_probe(run: DeepRun) -> int:
+    session = run.session
     output, _, _ = await run_agent(
-        ctx.backend_for("review"), ctx.work.repo,
-        "Review the observability sample and return its answer.",
-        phase=DaydreamPhase.REVIEW,
-        output_schema={"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]},
+        session.backend_for("review"), session.work.repo, _PROMPT, phase=DaydreamPhase.REVIEW, output_schema=_SCHEMA,
     )
     result_path = artifact_dir_for(
-        ctx.work.repo, session=ctx.artifacts, allow_standalone=False
+        session.work.repo, session=session.artifacts, allow_standalone=False,
     ) / "observability-result.json"
     result_path.write_text(json.dumps(output))
-
-def register(r):
-    r.register_phase(FlowStep(name="trace-probe", run=trace_probe))
-    r.set_flow("trace-probe", ["trace-probe"])
-'''
+    return 0
 
 
 def _backend(*, responder: Responder | None = None) -> ScriptedBackend:
@@ -85,7 +78,7 @@ def _configure(monkeypatch: pytest.MonkeyPatch, base_url: str, destination: str)
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_runner_redacts_encoded_and_decoded_url_credentials_despite_malformed_unrelated_url(
-    ext_dir: ExtDir, feature_branch_repo: Path, make_config: Callable[..., RunConfig],
+    feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
     install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     endpoint_setting = "UPSTREAM_ENDPOINT"
@@ -93,7 +86,7 @@ async def test_runner_redacts_encoded_and_decoded_url_credentials_despite_malfor
     exposed_text = "Observed values: " + " then ".join(credentials)
     monkeypatch.setenv(endpoint_setting, "https://operator%2Fname:opaque%2Fsecret@service.test")
     monkeypatch.setenv("BROKEN_API_URL", "https://[malformed-ipv6")
-    ext_dir.write_module(_FLOW)
+    install_review_probe(monkeypatch, "trace-probe", _trace_probe)
     install_backend(ScriptedBackend(events=[
         RequestEvent(exposed_text), ToolStartEvent("credential-probe", "Read", {"note": exposed_text}),
         ToolResultEvent("credential-probe", exposed_text, False), TextEvent(exposed_text), CostEvent(0.005, 20, 4),
@@ -101,7 +94,7 @@ async def test_runner_redacts_encoded_and_decoded_url_credentials_despite_malfor
     ]))
     with otlp_collector() as receiver:
         _configure(monkeypatch, receiver.base_url, "otlp")
-        assert await runner.run(make_config(feature_branch_repo, flow_name="trace-probe")) == 0
+        assert await runner.run(make_spec(feature_branch_repo, FixLoopMode())) == 0
     assert json.loads((feature_branch_repo / ".daydream/observability-result.json").read_text()) == {"answer": "safe"}
     payload = json.dumps([request["body"] for request in receiver.requests])
     for credential in credentials:
@@ -127,17 +120,16 @@ async def test_runner_redacts_encoded_and_decoded_url_credentials_despite_malfor
         assert "Observed values:" in text and "[REDACTED_CREDENTIAL]" in text
 
 async def test_invalid_destination_setup_fails_before_agent_work(
-    ext_dir: ExtDir, feature_branch_repo: Path, make_config: Callable[..., RunConfig],
+    feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
     install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    ext_dir.write_module(_FLOW)
     backend = _backend()
     install_backend(backend)
     monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
     monkeypatch.delenv("HH_API_KEY", raising=False)
     for destination in ("unknown-exporter", "langsmith"):
         monkeypatch.setenv("DAYDREAM_TRACE_TO", destination)
-        assert await runner.run(make_config(feature_branch_repo, flow_name="trace-probe")) == 1
+        assert await runner.run(make_spec(feature_branch_repo)) == 1
         assert backend.calls == []
         assert destination in capsys.readouterr().out.lower()
 

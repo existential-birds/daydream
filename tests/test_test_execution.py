@@ -3,14 +3,15 @@
 import asyncio
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
+from daydream.repo_config import TestConfig
 from daydream.test_execution import (
     RecipeConfinementError,
     TestExecutionResult,
+    TestPolicy,
     TestRecipe,
     resolve_package,
     resolve_test_command_fact,
@@ -24,17 +25,11 @@ def _run(argv: list[str], tmp_path: Path, *, wall_budget_s: float = 10.0, env: d
     return asyncio.run(run_test_command(argv, cwd=tmp_path, wall_budget_s=wall_budget_s, env=env))
 
 def test_command_and_provenance_share_cli_over_config_precedence() -> None:
-    cfg, run = SimpleNamespace(test_command="pytest -x"), SimpleNamespace(test_command="/cli/cmd")
-    fact = resolve_test_command_fact(cfg, run)
+    fact = resolve_test_command_fact(TestPolicy(cli_command="/cli/cmd", config=TestConfig(command="pytest -x")))
     assert fact.value == ("/cli/cmd",)
     assert fact.source == "cli"
-    none = SimpleNamespace(test_command=None)
-    for config, run_config, reason in (
-        (SimpleNamespace(test_command="pytest", test_command_invalid=True), none, "invalid-type"),
-        (SimpleNamespace(test_command=["pytest"]), none, "invalid-type"),
-        (none, SimpleNamespace(test_command="   "), "blank"),
-    ):
-        miss = resolve_test_command_fact(config, run_config)
+    for policy, reason in ((TestPolicy(), "missing"), (TestPolicy(cli_command="   "), "blank")):
+        miss = resolve_test_command_fact(policy)
         assert miss.value is None and miss.diagnostic is not None and miss.diagnostic.reason_code == reason
     # A bare executable is looked up on PATH; a missing one is a named "unavailable" miss.
     from daydream.test_execution import ResolvedFact, check_test_command_executable
@@ -61,10 +56,8 @@ def test_package_cwd_outside_the_worktree_is_rejected(tmp_path: Path) -> None:
         resolve_package(repo, outside)
 
 
-def _recipe(tmp_path: Path, *, cli: str | None = None, config: str | None = None) -> TestRecipe:
-    return resolve_test_recipe(
-        SimpleNamespace(test_command=config), SimpleNamespace(test_command=cli), repo_root=tmp_path
-    )
+def _recipe(tmp_path: Path, *, cli: str | None = None) -> TestRecipe:
+    return resolve_test_recipe(TestPolicy(cli_command=cli), repo_root=tmp_path)
 
 def test_recipe_config_digest_is_a_named_miss_when_an_input_is_unreadable(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n")

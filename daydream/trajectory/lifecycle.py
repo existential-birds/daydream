@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 
-from daydream import timeutil, ui
+from daydream import clock, ui
 from daydream.redaction import redact_value as redact_value
 from daydream.trajectory.context import get_current_recorder
 from daydream.trajectory.types import (
@@ -435,7 +435,7 @@ async def dispatch_scope(
         phase=phase,
         descriptors=planned,
         _recorder=recorder,
-        _started_at=timeutil.now_iso(),
+        _started_at=clock.now_iso(),
     )
     recorder._active_dispatches.append(handle)
     _record_active_event("daydream.dispatch.start", {"daydream.dispatch.id": handle.dispatch_id})
@@ -446,7 +446,7 @@ async def dispatch_scope(
         raise
     finally:
         handle._finalize_default()
-        handle._close(timeutil.now_iso())
+        handle._close(clock.now_iso())
         _record_active_event("daydream.dispatch.end", {"daydream.dispatch.id": handle.dispatch_id})
         try:
             recorder._create_dispatch_step(handle)

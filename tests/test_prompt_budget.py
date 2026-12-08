@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from daydream.backends.pi import PiBackend
-from daydream.prompt_budget import prepare_sanctioned_inputs
+from daydream.prompt_budget import DiffPointerInput, prepare_sanctioned_inputs
 
 
 def test_pi_diff_reference_falls_back_to_a_pointer(tmp_path: Path) -> None:
@@ -13,4 +13,4 @@ def test_pi_diff_reference_falls_back_to_a_pointer(tmp_path: Path) -> None:
     prepared = prepare_sanctioned_inputs(backend, tmp_path, {"diff": diff}, read_only=True)
     assert str(diff) in prepared.render()
     assert "UNIQUE_DIFF_SENTINEL" not in prepared.render()
-    assert prepared.inputs[0].text is None
+    assert isinstance(prepared.inputs[0], DiffPointerInput)

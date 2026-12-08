@@ -208,8 +208,8 @@ This guide links rather than duplicates; these documents carry the detail:
 
 - [AGENTS.md](AGENTS.md#architecture) — architecture boundaries, runtime invariants,
   and required references for each subsystem.
-- [docs/extensions.md](docs/extensions.md) — the versioned extension API for
-  forks (`daydream_ext`).
+- [docs/extensions.md](docs/extensions.md) — run modes, step order and the
+  `Hooks` customization seam for forks and embedders.
 - [docs/coverage.md](docs/coverage.md) — the coverage gate and ratchet
   procedure.
 

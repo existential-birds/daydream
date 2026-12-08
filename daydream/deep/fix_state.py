@@ -8,14 +8,12 @@ from typing import Any
 from daydream import git_ops
 from daydream.config import REVIEW_OUTPUT_FILE
 from daydream.deep.artifacts import DeepArtifact
+from daydream.deep.review_state import DeepRun
 from daydream.deep.scope_issues import (
     ScopeEnforcementResult,
     enforce_authorized_fix_footprint,
 )
-from daydream.deep.settings import _resolve_opt_in
-from daydream.deep.state import DeepState
 from daydream.fix_footprint import AuthorizedFixFootprint
-from daydream.flows.engine import FlowContext
 from daydream.generated_files import is_generated_file, related_manifest_paths
 from daydream.git_ops import GitPathState, IndexSnapshot, WorktreeRollbackSnapshot
 from daydream.json_utils import atomic_write_json
@@ -104,18 +102,16 @@ def _evidence_payload(key: EvidenceKey) -> dict[str, Any]:
     return {"tree_key": key.tree_key, "policy_revision": key.policy_revision}
 
 
-def _write_footprint_audit(ctx: FlowContext, state: FixCycleState, key: EvidenceKey) -> None:
-    deep_state = DeepState(ctx.data)
+def _write_footprint_audit(ctx: DeepRun, state: FixCycleState, key: EvidenceKey) -> None:
     atomic_write_json(
-        DeepArtifact.FIX_FOOTPRINT.at(deep_state.dd),
+        DeepArtifact.FIX_FOOTPRINT.at(ctx.input.dd),
         state.footprint.audit_payload(state.session_id, evidence_key=_evidence_payload(key)),
     )
 
 
-def _persist_stabilization_failure(ctx: FlowContext, state: FixCycleState, reason: str) -> None:
-    deep_state = DeepState(ctx.data)
+def _persist_stabilization_failure(ctx: DeepRun, state: FixCycleState, reason: str) -> None:
     atomic_write_json(
-        DeepArtifact.STABILIZATION_FAILED.at(deep_state.dd),
+        DeepArtifact.STABILIZATION_FAILED.at(ctx.input.dd),
         {"session_id": state.session_id, "reason": reason},
     )
 
@@ -135,7 +131,7 @@ def _round_rollback_snapshot(state: FixCycleState, work: WorkContext) -> Worktre
 
 
 def _enforce_footprint(
-    ctx: FlowContext,
+    ctx: DeepRun,
     state: FixCycleState,
     *,
     phase: str,
@@ -143,44 +139,43 @@ def _enforce_footprint(
 ) -> ScopeEnforcementResult:
     """Restore unauthorized state and return the enforced footprint result."""
     return enforce_authorized_fix_footprint(
-        ctx.work,
+        ctx.session.work,
         state.stable_ref,
         state.footprint,
         preexisting_untracked=state.preexisting_untracked,
         preexisting_gitlinks=state.preexisting_gitlinks,
         phase=phase,
         round_number=round_number,
-        file_scope_issues=_resolve_opt_in(ctx.config, "scope_issue_filing"),
-        auth=ctx.github_execution.auth,
+        file_scope_issues=ctx.session.file_scope_issues,
+        auth=ctx.session.github.auth,
     )
 
 
 def _strict_scope_and_scrub(
-    ctx: FlowContext,
+    ctx: DeepRun,
     state: FixCycleState,
     *,
     phase: str,
     round_number: int | None,
 ) -> bool:
     """Apply the run-wide guard and quote scrub, returning whether bytes changed."""
-    deep_state = DeepState(ctx.data)
 
-    before = _capture_full_delta_key(ctx.work, state)
+    before = _capture_full_delta_key(ctx.session.work, state)
     generated_restores: list[str] = []
-    for path in git_ops.changed_paths_z(ctx.work.repo, state.stable_ref):
+    for path in git_ops.changed_paths_z(ctx.session.work.repo, state.stable_ref):
         if path.startswith(".daydream/") or path == REVIEW_OUTPUT_FILE:
             continue
         try:
-            baseline = git_ops.show(ctx.work.repo, state.stable_ref, path)
+            baseline = git_ops.show(ctx.session.work.repo, state.stable_ref, path)
         except git_ops.GitError:
-            absolute = ctx.work.repo / path
+            absolute = ctx.session.work.repo / path
             try:
                 current = absolute.read_bytes()
             except OSError:
                 current = None
             if current is not None and is_generated_file(path, current):
                 state.footprint.authorize_widened_path(
-                    ctx.work.repo,
+                    ctx.session.work.repo,
                     path,
                     action="approve_generated",
                     origin="generated",
@@ -195,7 +190,7 @@ def _strict_scope_and_scrub(
     if generated_restores:
         restore_paths = sorted(set(generated_restores))
         git_ops.restore_worktree_paths_from_ref(
-            ctx.work.repo, state.stable_ref, restore_paths
+            ctx.session.work.repo, state.stable_ref, restore_paths
         )
         for path in restore_paths:
             state.footprint.record_git_event(
@@ -207,7 +202,7 @@ def _strict_scope_and_scrub(
                 reason="restored an edit to existing generated output or its manifest",
             )
         atomic_write_json(
-            DeepArtifact.GENERATED_FILE_VIOLATIONS.at(deep_state.dd),
+            DeepArtifact.GENERATED_FILE_VIOLATIONS.at(ctx.input.dd),
             {
                 "session_id": state.session_id,
                 "violations": restore_paths,
@@ -218,16 +213,16 @@ def _strict_scope_and_scrub(
         )
     enforced = _enforce_footprint(ctx, state, phase=phase, round_number=round_number)
     scrub_smart_quotes_changed_files(
-        ctx.work.repo,
+        ctx.session.work.repo,
         sorted(enforced.retained_paths),
         pre_fix_ref=state.stable_ref,
     )
-    after = _capture_full_delta_key(ctx.work, state)
+    after = _capture_full_delta_key(ctx.session.work, state)
     return bool(generated_restores) or enforced.mutated or before != after
 
 
 def _enforce_terminal_confinement(
-    ctx: FlowContext,
+    ctx: DeepRun,
     state: FixCycleState,
     *,
     phase: str,
@@ -237,7 +232,7 @@ def _enforce_terminal_confinement(
     try:
         _enforce_footprint(ctx, state, phase=phase, round_number=round_number)
         key = EvidenceKey(
-            _capture_full_delta_key(ctx.work, state),
+            _capture_full_delta_key(ctx.session.work, state),
             state.footprint.policy_revision,
         )
         _write_footprint_audit(ctx, state, key)

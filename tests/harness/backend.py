@@ -12,7 +12,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from pathlib import Path
 from typing import Any
 
-from daydream.backends import AgentEvent, ResultEvent
+from daydream.backends import AgentEvent, InputTransport, ResultEvent
 
 Turn = Sequence[AgentEvent | BaseException]
 
@@ -30,6 +30,8 @@ _DEFAULT_TURN: Turn = (ResultEvent(structured_output=None, continuation=None),)
 class ScriptedBackend:
     """Record execute arguments in calls and expose ordered prompt, schema and
     read-only projections. Count cancellation separately."""
+
+    input_transport = InputTransport.EXACT_PATHS
 
     def __init__(self, script: Sequence[Turn] | None = None, *, events: Turn | None = None,
         responses_by_schema: Sequence[tuple[dict[str, Any] | None, Turn]] | None = None,

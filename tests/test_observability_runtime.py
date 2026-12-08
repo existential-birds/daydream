@@ -30,9 +30,9 @@ from daydream.backends import (
     ToolResultEvent,
     ToolStartEvent,
 )
-from daydream.extensions.registry import Registry
 from daydream.observability.config import (
     ObservabilityConfig,
+    TraceExporterFactory,
     resolve_observability_config,
 )
 from daydream.observability.privacy import PrivacyPolicy, diagnostic_scope
@@ -43,12 +43,10 @@ from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import ControlledCancelScopes
 
 
-def _memory_tracing() -> tuple[InMemorySpanExporter, Registry]:
-    """An in-memory span exporter registered as the active ``memory`` destination."""
+def _memory_tracing() -> tuple[InMemorySpanExporter, dict[str, TraceExporterFactory]]:
+    """An in-memory span exporter named as the active ``memory`` destination."""
     exporter = InMemorySpanExporter()
-    registry = Registry()
-    registry.register_trace_exporter("memory", lambda _: exporter)
-    return exporter, registry
+    return exporter, {"memory": lambda _: exporter}
 
 
 @pytest.mark.anyio
@@ -139,9 +137,7 @@ async def test_shutdown_deadline_is_total_and_shutdown_once(
             return super().export(spans)
 
     exporters = [BlockedExporter(), BlockedExporter()]
-    registry = Registry()
-    registry.register_trace_exporter("first", lambda _: exporters[0])
-    registry.register_trace_exporter("second", lambda _: exporters[1])
+    registry: dict[str, TraceExporterFactory] = {"first": lambda _: exporters[0], "second": lambda _: exporters[1]}
     returned = anyio.Event()
 
     async def run() -> None:
@@ -340,8 +336,7 @@ async def test_run_trace_identity_and_delivery_failures_never_block_the_run(
         def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
             return SpanExportResult.FAILURE
 
-    registry = Registry()
-    registry.register_trace_exporter("rejecting", lambda _: RejectingExporter())
+    registry: dict[str, TraceExporterFactory] = {"rejecting": lambda _: RejectingExporter()}
     ambient = NonRecordingSpan(SpanContext(123, 456, False, TraceFlags(TraceFlags.SAMPLED)))
     blocked = tmp_path / "regular-file" / "otel-trace.jsonl"
     blocked.parent.write_text("")

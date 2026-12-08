@@ -15,7 +15,6 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -39,6 +38,7 @@ from daydream.deep.repair_job import (
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.phases.repair_outcome import repair_scope_request
 from daydream.repository_paths import InvalidRepositoryFilePath
+from daydream.test_execution import TestPolicy
 from daydream.workspace import WorkContext
 from tests.harness.backend import ScriptedBackend
 from tests.harness.execution import host_test_command
@@ -84,7 +84,7 @@ async def test_phase_blocks_the_repair_when_the_checkpoint_cannot_be_persisted(
 
     monkeypatch.setattr("daydream.json_utils.os.replace", reject_checkpoint_install)
     suite_dir = tmp_path.parent / f"{tmp_path.name}-suite"
-    config = SimpleNamespace(file_config=None, test_command=host_test_command(suite_dir, mode="all"))
+    config = TestPolicy(cli_command=host_test_command(suite_dir, mode="all"))
     fail_turn = [TextEvent(text="1 failed, 0 passed"), _RESULT]
 
     def responder(_cwd: Path, prompt: str, *_rest: Any) -> Any:

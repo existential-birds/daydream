@@ -21,7 +21,7 @@ from daydream.dataset import (
     portable_evidence_document,
 )
 from daydream.dataset_capture import capture_run_record
-from daydream.run_config import RunConfig
+from daydream.run_spec import EvidenceOptions, RunSpec
 from daydream.trajectory import DaydreamPhase
 from daydream.trajectory.layout import run_document_path, siblings_directory
 from daydream.trajectory.verify import verify_run_evidence
@@ -166,8 +166,9 @@ def test_unsafe_storage_is_refused(tmp_path: Path, store: LocalRecordStore) -> N
     owned = SimpleNamespace(source=source, repo=source, root=tmp_path / "artifacts" / "root")
     with pytest.raises(ValueError, match="overlaps a run-owned namespace"):
         capture_run_record(artifacts=cast(Any, owned), artifact_session=cast(Any, None), selected=None,
-                           original_task=None, identity=None, work=cast(Any, owned), outcome="success",
-                           config=RunConfig(dataset_store_path=source / ".daydream" / "records"))
+                           original_task=None, identity=None, outcome="success", session=cast(Any, SimpleNamespace(
+                               work=owned, spec=RunSpec(evidence=EvidenceOptions(
+                                   store_path=source / ".daydream" / "records")))))
 
 
 def test_failed_commit_is_not_visible_and_abandoned_staging_recovers_privately(

@@ -9,11 +9,10 @@ import anyio
 from daydream import git_ops
 from daydream.agent import console
 from daydream.deep.artifacts import DeepArtifact
-from daydream.deep.state import DeepState
-from daydream.extensions.api import Stop
-from daydream.flows.engine import FlowContext
+from daydream.deep.review_state import DeepRun
 from daydream.git_ops import GitError
 from daydream.phases import PushReceipt
+from daydream.run_session import Stop
 from daydream.trajectory import DaydreamPhase, host_phase_scope, now_iso
 from daydream.ui import print_error, print_info, print_success, print_warning
 
@@ -21,23 +20,22 @@ if TYPE_CHECKING:
     from daydream.remote_ci import RemoteCITarget, RemoteCIVerdict
 
 
-def _resolve_remote_ci_target(ctx: FlowContext, receipt: PushReceipt) -> RemoteCITarget:
+def _resolve_remote_ci_target(ctx: DeepRun, receipt: PushReceipt) -> RemoteCITarget:
     """Bind the pushed repository/ref to one configured P04 pull request."""
     from daydream import pr_review
     from daydream.remote_ci import RemoteCITarget
 
-    configured_repo = ctx.config.pr_repo
-    configured_pr = ctx.config.pr_number
-    if git_ops.split_owner_repo(configured_repo or "") is None:
+    configured_repo = ctx.session.target.repo
+    configured_pr = ctx.session.target.pr_number
+    if configured_repo is None or git_ops.split_owner_repo(configured_repo) is None:
         raise GitError("remote CI requires a configured GitHub base repository")
-    assert configured_repo is not None
-    if not isinstance(configured_pr, int) or isinstance(configured_pr, bool) or configured_pr <= 0:
+    if configured_pr is None or configured_pr <= 0:
         raise GitError("remote CI requires a configured pull request number")
     if receipt.pushed_repository is None:
         raise GitError("the successful push remote has no GitHub repository identity")
 
     pr = pr_review.find_pr_by_number(
-        ctx.work.repo, configured_pr, auth=ctx.github_execution.auth
+        ctx.session.work.repo, configured_pr, auth=ctx.session.github.auth
     )
     if pr is None:
         raise GitError(f"configured pull request #{configured_pr} was not found")
@@ -45,7 +43,7 @@ def _resolve_remote_ci_target(ctx: FlowContext, receipt: PushReceipt) -> RemoteC
     expected = {
         "pull request": (configured_pr, pr.number),
         "configured base repository": (configured_repo.lower(), base_repository.lower()),
-        "base ref": (ctx.work.base_branch, pr.base_ref),
+        "base ref": (ctx.session.work.base_branch, pr.base_ref),
         "head repository": (receipt.pushed_repository.lower(), (pr.head_repo or "").lower()),
         "head ref": (receipt.branch, pr.head_ref),
     }
@@ -58,7 +56,7 @@ def _resolve_remote_ci_target(ctx: FlowContext, receipt: PushReceipt) -> RemoteC
     if pr.head_repo is None:
         raise GitError("pull request head repository is unavailable")
     return RemoteCITarget(
-        target_dir=ctx.work.repo.resolve(),
+        target_dir=ctx.session.work.repo.resolve(),
         base_repository=base_repository,
         base_ref=pr.base_ref,
         head_repository=pr.head_repo,
@@ -98,9 +96,8 @@ def _print_remote_ci_result(verdict: RemoteCIVerdict) -> None:
         print_info(console, f"CI details: {url}")
 
 
-async def _step_remote_ci(ctx: FlowContext) -> Stop | None:
+async def _step_remote_ci(ctx: DeepRun) -> Stop | None:
     """Bind and wait for exact pushed-SHA GitHub CI, failing closed."""
-    deep_state = DeepState(ctx.data)
     from daydream.remote_ci import (
         DEFAULT_LIMITS,
         GitHubRemoteCIFetcher,
@@ -111,10 +108,9 @@ async def _step_remote_ci(ctx: FlowContext) -> Stop | None:
         write_remote_ci_verdict,
     )
 
-    receipt = deep_state.push_receipt
-    if not isinstance(receipt, PushReceipt):
-        return None
-    state = deep_state.fix_cycle_state
+    receipt = ctx.fix.push_receipt
+    assert receipt is not None, "remote CI runs only after a successful push"
+    state = ctx.fix.cycle
     limits = DEFAULT_LIMITS
     started_at = now_iso()
     monotonic_started = anyio.current_time()
@@ -125,7 +121,7 @@ async def _step_remote_ci(ctx: FlowContext) -> Stop | None:
 
     def write_snapshot(snapshot: RemoteCIVerdict) -> None:
         write_remote_ci_verdict(
-            DeepArtifact.REMOTE_CI_VERDICT.at(deep_state.dd),
+            DeepArtifact.REMOTE_CI_VERDICT.at(ctx.input.dd),
             snapshot,
             session_id=state.session_id,
             poll_count=poll_count,
@@ -167,7 +163,7 @@ async def _step_remote_ci(ctx: FlowContext) -> Stop | None:
                 # The new target is durable before the previous attempt's
                 # guidance is retired. Do this before any CI request so a
                 # blocked or abruptly interrupted resume cannot expose it.
-                DeepArtifact.REMOTE_CI_HANDOFF.at(deep_state.dd).unlink(missing_ok=True)
+                DeepArtifact.REMOTE_CI_HANDOFF.at(ctx.input.dd).unlink(missing_ok=True)
                 print_info(
                     console,
                     f"Verifying remote CI for {target.base_repository} PR "
@@ -177,7 +173,7 @@ async def _step_remote_ci(ctx: FlowContext) -> Stop | None:
                     verdict = await wait_for_remote_ci(
                         target,
                         fetcher=GitHubRemoteCIFetcher(
-                            limits=limits, auth=ctx.github_execution.auth
+                            limits=limits, auth=ctx.session.github.auth
                         ),
                         limits=limits,
                         monotonic_started_at=monotonic_started,
@@ -200,7 +196,7 @@ async def _step_remote_ci(ctx: FlowContext) -> Stop | None:
             try:
                 with anyio.CancelScope(shield=True):
                     write_remote_ci_handoff(
-                        DeepArtifact.REMOTE_CI_HANDOFF.at(deep_state.dd),
+                        DeepArtifact.REMOTE_CI_HANDOFF.at(ctx.input.dd),
                         verdict,
                         session_id=state.session_id,
                     )
@@ -212,7 +208,7 @@ async def _step_remote_ci(ctx: FlowContext) -> Stop | None:
         return Stop(1)
 
     _print_remote_ci_result(verdict)
-    handoff = DeepArtifact.REMOTE_CI_HANDOFF.at(deep_state.dd)
+    handoff = DeepArtifact.REMOTE_CI_HANDOFF.at(ctx.input.dd)
     if verdict.status in {"passed", "no_ci"}:
         try:
             handoff.unlink(missing_ok=True)

@@ -2,12 +2,12 @@
 
 from typing import Any
 
-from daydream.severity import model_facing_levels
+from daydream.severity import Severity
 
 
 def severity_enum_schema(*, nullable: bool = False) -> dict[str, Any]:
     """Build a fresh model-facing severity enum schema."""
-    enum_schema: dict[str, Any] = {"type": "string", "enum": list(model_facing_levels())}
+    enum_schema: dict[str, Any] = {"type": "string", "enum": [level.value for level in Severity]}
     if nullable:
         return {"anyOf": [enum_schema, {"type": "null"}]}
     return enum_schema

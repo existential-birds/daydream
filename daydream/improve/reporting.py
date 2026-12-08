@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any
 
 from daydream import trajectory
 from daydream.agent import console
-from daydream.extensions.api import Stop
 from daydream.improve import artifacts
 from daydream.improve.partition import (
     PartitionGroup,
@@ -20,12 +19,14 @@ from daydream.improve.prioritize import (
     leverage_score,
 )
 from daydream.improve.render import markdown_cell
+from daydream.run_session import Stop
 from daydream.ui import print_error, print_success
 
 if TYPE_CHECKING:
-    from daydream.flows.engine import FlowContext
+    from daydream.improve.state import ImproveRun
 
-
+# Publication failure stages that reached GitHub; every other stage lacked a local plan.
+_GITHUB_STAGES = frozenset({"preflight", "issue-create"})
 
 
 def _report_with_provenance(content: str) -> str:
@@ -122,47 +123,30 @@ def _coverage_bullet(entry: dict[str, Any]) -> str:
     )
 
 
-def _render_report(ctx: FlowContext) -> str:
-    services = ctx.data["services"]
-    all_services = ctx.data["all_services"]
-    stacks = ctx.data["stacks"]
-    audit = ctx.data["audit"]
-    findings = ctx.data["vetted"]["findings"]
-    discarded_no_evidence = ctx.data["audit_discarded_no_evidence"]
-    dropped_low_confidence = ctx.data["audit_dropped_low_confidence"]
-    dropped_by_cap = ctx.data["audit_dropped_by_cap"]
-    previously_rejected = ctx.data["previously_rejected"]
-    vet_rejected = ctx.data["vet_rejected"]
-    findings_table = ctx.data["findings_table"]
-    effort = ctx.config.improve_effort
-    scope = ctx.config.improve_scope
-    plan_write = ctx.data["plan_write"]
-    issue_publication = ctx.data.get("issue_publication")
-    partitions = ctx.data["partitions"]
-    groups = ctx.data["partition_groups"]
-    failures = audit.get("failed", {})
-    ledger = ctx.data["audit_coverage"]
-    not_audited = ledger["not_audited"]
-    partially_audited = ledger["partially_audited"]
+def _render_report(run: ImproveRun) -> str:
+    recon, vet = run.recon, run.vet
+    services = recon.services
+    audit = run.audit.findings
+    findings = vet.vetted["findings"]
+    plan_write = run.plans.write
+    ledger = run.audit.coverage
     service_lines = (
         "\n".join(f"- **{service.name}** — `{service.root.as_posix()}`" for service in services)
         or "- No service roots detected."
     )
-    top_offender_lines = _top_offender_lines(findings)
-    cleanup_pressure_lines = _cleanup_pressure_lines(findings)
-    stack_lines = "\n".join(f"- **{stack.stack_name}**" for stack in stacks) or "- No stacks detected."
-    roots_by_group = {group.name: _group_roots_cell(group) for group in groups}
+    stack_lines = "\n".join(f"- **{stack.stack_name}**" for stack in recon.stacks) or "- No stacks detected."
+    roots_by_group = {group.name: _group_roots_cell(group) for group in recon.groups}
     failed_assignment_lines = (
         "\n".join(
             f"- **{assignment.replace(':', ' / ')}** "
             f"({roots_by_group.get(assignment.partition(':')[2], 'unknown group')})"
             f" — {reason}"
-            for assignment, reason in failures.items()
+            for assignment, reason in audit.get("failed", {}).items()
         )
         or "- None."
     )
     coverage_bullets = [
-        _coverage_bullet(entry) for entry in not_audited + partially_audited
+        _coverage_bullet(entry) for entry in ledger["not_audited"] + ledger["partially_audited"]
     ]
     coverage_lines = (
         (
@@ -171,7 +155,7 @@ def _render_report(ctx: FlowContext) -> str:
             + "\n".join(coverage_bullets)
         )
         if coverage_bullets
-        else f"- All {len(partitions)} partitions were audited."
+        else f"- All {len(recon.partitions)} partitions were audited."
     )
     if submodules := ledger.get("unavailable_submodule_contents"):
         coverage_lines += (
@@ -191,11 +175,11 @@ def _render_report(ctx: FlowContext) -> str:
             "audited, and the partition ledger below is authoritative for what "
             "was reached."
         ),
-    }[effort]
-    if scope:
+    }[run.mode.effort]
+    if scope := run.mode.scope:
         audited_roots = {service.root for service in services}
         unaudited = [
-            service for service in all_services if service.root not in audited_roots
+            service for service in recon.all_services if service.root not in audited_roots
         ]
         unaudited_lines = (
             "\n".join(
@@ -218,17 +202,16 @@ def _render_report(ctx: FlowContext) -> str:
         f"- Plans blocked by plan-writing failure: {len(plan_write['failed'])}\n"
         f"{_blocked_plan_attempt_lines(plan_write)}"
     )
-    publication_lines = _publication_report_lines(issue_publication)
     return (
         "# Improve Report\n\n"
         "## Findings\n\n"
-        f"{findings_table}\n\n"
+        f"{vet.findings_table}\n\n"
         "## Cleanup pressure\n\n"
-        f"{cleanup_pressure_lines}\n\n"
+        f"{_cleanup_pressure_lines(findings)}\n\n"
         "## Services\n\n"
         f"{service_lines}\n\n"
         "## Top offenders\n\n"
-        f"{top_offender_lines}\n\n"
+        f"{_top_offender_lines(findings)}\n\n"
         "## Stacks\n\n"
         f"{stack_lines}\n\n"
         "## What ran\n\n"
@@ -241,17 +224,17 @@ def _render_report(ctx: FlowContext) -> str:
         "### Failed audit assignments\n\n"
         f"{failed_assignment_lines}\n\n"
         "## Audit filtering\n\n"
-        f"- Findings without `path:line` evidence discarded: {discarded_no_evidence}\n"
-        f"- Findings rejected during vetting: {vet_rejected}\n"
-        f"- Findings dropped without a usable vet verdict: {ctx.data['vet_undecided']}\n"
-        f"- Non-HIGH-confidence findings dropped by tier: {dropped_low_confidence}\n"
-        f"- Lowest-leverage findings dropped by tier cap: {dropped_by_cap}\n"
-        f"- Previously rejected findings suppressed: {previously_rejected}\n"
+        f"- Findings without `path:line` evidence discarded: {run.audit.discarded_no_evidence}\n"
+        f"- Findings rejected during vetting: {vet.rejected}\n"
+        f"- Findings dropped without a usable vet verdict: {vet.undecided}\n"
+        f"- Non-HIGH-confidence findings dropped by tier: {run.audit.dropped_low_confidence}\n"
+        f"- Lowest-leverage findings dropped by tier cap: {run.audit.dropped_by_cap}\n"
+        f"- Previously rejected findings suppressed: {vet.previously_rejected}\n"
         "\n## Plan writing\n\n"
         f"{plan_lines}\n\n"
-        f"{_reanchored_report_section(ctx.work.repo / 'daydream_plans')}"
+        f"{_reanchored_report_section(run.session.work.repo / 'daydream_plans')}"
         "## GitHub issues\n\n"
-        f"{publication_lines}"
+        f"{_publication_report_lines(run.plans.issue_publication)}"
     )
 
 
@@ -325,46 +308,28 @@ def _cleanup_pressure_lines(findings: list[dict[str, Any]]) -> str:
 
 
 def _publication_report_lines(publication: dict[str, Any] | None) -> str:
-    if publication is None or not publication.get("enabled"):
+    if publication is None or not publication["enabled"]:
         return "- Automatic issue publishing was disabled."
-    published = publication.get("published", [])
-    failed = publication.get("failed", [])
-    dispositions = Counter(str(entry.get("disposition")) for entry in published if isinstance(entry, dict))
-    unavailable = sum(
-        1
-        for entry in failed
-        if isinstance(entry, dict)
-        and entry.get("stage")
-        in {
-            "plan-write",
-            "plan-reconciliation",
-            "local-plan",
-            "plan-accounting",
-        }
-    )
-    github_failures = len(failed) - unavailable if isinstance(failed, list) else 0
+    failed = publication["failed"]
+    dispositions = Counter(str(entry["disposition"]) for entry in publication["published"])
+    github_failures = sum(entry["stage"] in _GITHUB_STAGES for entry in failed)
     return (
         f"- Issues created: {dispositions['created']}\n"
         f"- Existing issues reused: {dispositions['existing']}\n"
         f"- Ambiguous creates reconciled: {dispositions['reconciled']}\n"
-        f"- Packages without a validated local plan: {unavailable}\n"
+        f"- Packages without a validated local plan: {len(failed) - github_failures}\n"
         f"- GitHub publication failures: {github_failures}"
     )
 
 
-def _improve_failure_message(ctx: FlowContext) -> tuple[str, str]:
+def _improve_failure_message(run: ImproveRun) -> tuple[str, str]:
     """Describe planning and publication failures without conflating them."""
-    plan_failures = len(ctx.data["plan_write"]["failed"])
-    publication = ctx.data.get("issue_publication")
-    failed = publication.get("failed", []) if isinstance(publication, dict) and publication.get("enabled") else []
-    local_plan_failures = sum(
-        1
-        for entry in failed
-        if isinstance(entry, dict) and entry.get("stage") in {"plan-reconciliation", "local-plan", "plan-accounting"}
-    )
-    github_failures = sum(
-        1 for entry in failed if isinstance(entry, dict) and entry.get("stage") in {"preflight", "issue-create"}
-    )
+    plan_failures = len(run.plans.write["failed"])
+    publication = run.plans.issue_publication
+    failed = publication["failed"] if publication is not None and publication["enabled"] else []
+    github_failures = sum(entry["stage"] in _GITHUB_STAGES for entry in failed)
+    # Plan-write failures are already counted as plan failures above.
+    local_plan_failures = sum(entry["stage"] not in {*_GITHUB_STAGES, "plan-write"} for entry in failed)
     issue_failures = local_plan_failures + github_failures
     if plan_failures and issue_failures:
         heading = "Improve planning and issue publishing failed"
@@ -382,11 +347,12 @@ def _improve_failure_message(ctx: FlowContext) -> tuple[str, str]:
     return heading, "; ".join(details) + "."
 
 
-async def _step_report(ctx: FlowContext) -> Stop | None:
+async def _step_report(run: ImproveRun) -> Stop | None:
     """Render the improve report for reconnaissance and audit coverage."""
-    if ctx.config.improve_plan_description is not None:
-        plan_write = ctx.data["plan_write"]
-        (ctx.data["improve_dir"] / artifacts.REPORT_FILENAME).write_text(
+    report_path = run.improve_dir / artifacts.REPORT_FILENAME
+    if run.description is not None:
+        plan_write = run.plans.write
+        report_path.write_text(
             _report_with_provenance(
                 "# Improve Report\n\n"
                 "## What ran\n\n"
@@ -398,24 +364,22 @@ async def _step_report(ctx: FlowContext) -> Stop | None:
                 f"- Plan-writing failures: {len(plan_write['failed'])}\n"
                 f"{_blocked_plan_attempt_lines(plan_write)}\n\n"
                 "## GitHub issues\n\n"
-                f"{_publication_report_lines(ctx.data.get('issue_publication'))}"
+                f"{_publication_report_lines(run.plans.issue_publication)}"
             ),
             encoding="utf-8",
         )
         success_message = "Description plan complete."
     else:
-        (ctx.data["improve_dir"] / artifacts.REPORT_FILENAME).write_text(
-            _report_with_provenance(_render_report(ctx))
-        )
+        report_path.write_text(_report_with_provenance(_render_report(run)))
         success_message = (
             "Improve audit complete: "
-            f"{len(ctx.data['services'])} services, "
-            f"{len(ctx.data['stacks'])} stacks, "
-            f"{len(ctx.data['vetted']['findings'])} vetted findings."
+            f"{len(run.recon.services)} services, "
+            f"{len(run.recon.stacks)} stacks, "
+            f"{len(run.vet.vetted['findings'])} vetted findings."
         )
-    if ctx.data["plan_exit_code"]:
-        heading, detail = _improve_failure_message(ctx)
+    if run.plans.exit_code:
+        heading, detail = _improve_failure_message(run)
         print_error(console, heading, detail)
-        return Stop(ctx.data["plan_exit_code"])
+        return Stop(run.plans.exit_code)
     print_success(console, success_message)
     return None

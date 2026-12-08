@@ -24,16 +24,11 @@ from daydream.backends import (
     ToolStartEvent,
 )
 from daydream.phases.handoff import _emit_failure_handoff
-from daydream.run_config import RunConfig
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase
 from daydream.ui.stream import AgentDisplay
 from daydream.workspace import WorkContext
 from tests.harness.backend import ScriptedBackend
-
-MakeConfig = Callable[..., RunConfig]
-InstallBackend = Callable[[object], object]
-
 
 _SECRET = "ghp_" + "x" * 16
 

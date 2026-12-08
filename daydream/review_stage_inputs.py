@@ -38,18 +38,14 @@ class _Part:
     diff: str
 
 
-def _capture_canonical(label: str, path: Path) -> inputs.PreparedSanctionedInput:
-    return inputs._capture_input(label, path, inputs.SanctionedInputTransport.EXACT_PATHS, 0, pointer_only=True)
-
-
-def _revalidate(canonical: tuple[inputs.PreparedSanctionedInput, ...], captured_source: CapturedSource | None) -> None:
+def _revalidate(canonical: tuple[inputs.DiffPointerInput, ...], captured_source: CapturedSource | None) -> None:
     if captured_source is not None:
         try:
             captured_source.validate()
         except (GitError, OSError) as exc:
             raise inputs.SanctionedInputUnavailable(f'captured source changed or is unavailable: {exc}') from exc
     for expected in canonical:
-        if _capture_canonical(expected.label, expected.path) != expected:
+        if inputs.capture_diff_reference(expected.label, expected.path) != expected:
             raise inputs.SanctionedInputUnavailable(f"sanctioned input {expected.label!r} changed after capture")
 
 
@@ -72,7 +68,7 @@ class CanonicalChange:
     parses private copies of only the files it is assigned.
     """
 
-    canonical: tuple[inputs.PreparedSanctionedInput, ...]
+    canonical: tuple[inputs.DiffPointerInput, ...]
     text: str
     diff_paths: Mapping[str, tuple[str, str]]
     index_entries: Mapping[str, str]
@@ -81,7 +77,7 @@ class CanonicalChange:
     def capture(cls, diff_path: Path, hunk_index_path: Path,
                 captured_source: CapturedSource | None = None) -> CanonicalChange:
         """Capture identities with bounded no-follow streaming, then bind the bytes read to them once."""
-        canonical = tuple(_capture_canonical(label, path) for label, path in (
+        canonical = tuple(inputs.capture_diff_reference(label, path) for label, path in (
             ("canonical-diff", diff_path), ("canonical-index", hunk_index_path)))
         text = captured_source.diff if captured_source is not None else None
         if text is None or hashlib.sha256(text.encode()).hexdigest() != canonical[0].sha256:
@@ -128,7 +124,7 @@ class StageInputFactory:
             {src: set(dsts) for src, dsts in import_graph.items()} if import_graph else {}
         )
         self.import_graph_complete: bool = import_graph_complete
-        self.transport = inputs.sanctioned_transport_for(backend, work.repo, read_only=read_only)
+        self.transport = inputs.sanctioned_transport_for(backend, read_only=read_only)
         self.change = change
         # Identities stay host-only on both transports.
         self.canonical = change.canonical

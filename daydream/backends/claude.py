@@ -50,6 +50,7 @@ from daydream.backends import (
     ContinuationToken,
     CostEvent,
     DiagnosticEvent,
+    InputTransport,
     MetricsEvent,
     ModelUsageTotals,
     RequestEvent,
@@ -951,9 +952,8 @@ class ClaudeBackend:
         self.reasoning_effort = _claude_effort(reasoning_effort)
         self._execution_input = execution_input
         self.audit_root = audit_root.resolve(strict=True) if audit_root is not None else None
-        self.audit_root_isolation = (
-            AUDIT_ROOT_ISOLATION if self.audit_root is not None else None
-        )
+        self.audit_root_isolation = AUDIT_ROOT_ISOLATION if self.audit_root is not None else None
+        self.input_transport = InputTransport.EXACT_PATHS if self.audit_root is None else InputTransport.INLINE
         lexical_links = frozenset(
             Path(os.path.abspath(path)) for path in audit_outward_symlinks
         )

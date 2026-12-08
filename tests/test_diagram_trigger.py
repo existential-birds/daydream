@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from daydream.config_file import DaydreamFileConfig
 from daydream.deep import diagram_trigger
 from daydream.deep.dependency import build_import_graph
 from daydream.deep.detection import StackAssignment, detect_stacks
@@ -272,9 +271,7 @@ def test_service_ownership_is_the_deepest_root_and_a_repo_root_service_owns_noth
         "scripts/tool.py": "def tool():\n    return 3\n",
     }
     changed, ranges = _diff_repo(repo, base, head)
-    services = enumerate_services(
-        repo, DaydreamFileConfig(improve_service_roots=["services/*", "services/api/inner", "."])
-    )
+    services = enumerate_services(repo, ["services/*", "services/api/inner", "."])
 
     eligibility = _decide(repo, changed, ranges, services=services)
 

@@ -7,36 +7,36 @@ from __future__ import annotations
 
 import copy
 import json
-import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from daydream import git_ops
 from daydream.dataset import LocalRecordStore
-from daydream.run_config import RunConfig, resolved_model
+from daydream.repo_config import load_repo_config
+from daydream.run_spec import (
+    DumpBundle,
+    EvidenceOptions,
+    FixLoopMode,
+    Interactive,
+    ModelChoice,
+    ModelPolicy,
+    PinnedPRTarget,
+    PinnedRepo,
+)
 from daydream.runner import run
 from daydream.training.labeler_signals import local_commit_applied_signal
 from daydream.trajectory import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, siblings_directory
 from tests.harness.dataset import read_records
 from tests.harness.git_helpers import bare_remote, git
 from tests.harness.remote_ci import NoCIRemote
+from tests.harness.specs import make_spec
 from tests.harness.stub_backend import (
     StubBackend,
     force_interactive,
     silence,
 )
 from tests.harness.trajectory import diff_adding, read_trajectory
-
-
-def _deep_run_config(target: Path, **overrides: Any) -> RunConfig:
-    config: dict[str, Any] = {
-        "target": str(target), "test_command": f"{sys.executable} -c pass",
-        "assume": "yes", "output_mode": "loop", "cleanup": False,
-    }
-    config.update(overrides)
-    return RunConfig(**config)
 
 
 async def _run_real_phases_deep(
@@ -50,15 +50,16 @@ async def _run_real_phases_deep(
     force_interactive(monkeypatch)
     stub = StubBackend(multi_stack_target)
     # One instance per resolved phase backend, as the real factory builds them; the copies share the script.
-    monkeypatch.setattr("daydream.runner.create_backend", lambda name, model=None, **kwargs: copy.copy(stub))
+    monkeypatch.setattr("daydream.run_session.create_backend", lambda name, model=None, **kwargs: copy.copy(stub))
     stub.fix_edit_line = "# daydream recommended change\n"
     stub.review_claims = [{"title": "Sample issue", "file": "api.py", "line": 1}]
-    exit_code = await run(_deep_run_config(
-            multi_stack_target, backend="pi", review_backend="codex",
-            pr_number=no_ci_remote.pr_number, pr_repo=no_ci_remote.base_repository,
-            dataset_capture=True, dataset_store_path=dataset_store, dump_artifacts=str(work_dir / "bundle"),
-        )
-    )
+    # Untracked repository policy: Pi by default, with the review phase on Codex.
+    (multi_stack_target / ".daydream.toml").write_text('backend = "pi"\n\n[phases.review]\nbackend = "codex"\n')
+    exit_code = await run(make_spec(
+        multi_stack_target, FixLoopMode(), interaction=Interactive("yes"),
+        git=PinnedPRTarget(number=no_ci_remote.pr_number), github=PinnedRepo(no_ci_remote.base_repository),
+        evidence=EvidenceOptions(capture=True, store_path=dataset_store), archive=DumpBundle(work_dir / "bundle"),
+    ))
     # Review context stays on the reviewer's own instances: no turn that may edit the checkout runs on one.
     assert {call["review_bound"] for call in stub.calls if call["review_instructions"]} == {True}
     assert {call["review_bound"] for call in stub.calls if not call["read_only"]} == {False}
@@ -103,7 +104,7 @@ async def test_deep_run_bundles_records_and_separates_recommended_from_reviewed_
 
     # Stored records name the reviewer that ran: discovery on the review phase's backend, not on a phase
     # table this build ignores.
-    review_model = resolved_model(RunConfig(backend="pi", review_backend="codex"), "review")
+    review_model = ModelPolicy(ModelChoice(), load_repo_config(multi_stack_target)).model("review")
     assert trajectory["extra"]["review_backend"] == "codex"
     merge_events = [event for event in trajectory["extra"]["phase_events"] if event["phase"] == "merge"]
     assert len(merge_events) == 2

@@ -11,19 +11,12 @@ from typing import TYPE_CHECKING, Any
 import anyio
 
 from daydream.agent import console
-from daydream.config import (
-    DEFAULT_QUALITY_GATE_EROSION_ABSOLUTE,
-    DEFAULT_QUALITY_GATE_EROSION_DELTA,
-    DEFAULT_QUALITY_GATE_VERBOSITY_ABSOLUTE,
-    DEFAULT_QUALITY_GATE_VERBOSITY_DELTA,
-)
 from daydream.deep.artifacts import DeepArtifact
-from daydream.deep.settings import _resolve_non_negative_float
 from daydream.trajectory import current_session_id
 from daydream.ui import print_warning
 
 if TYPE_CHECKING:
-    from daydream.run_config import RunConfig
+    from daydream.repo_config import QualityGateConfig
 
 
 async def capture_quality(
@@ -54,21 +47,8 @@ class QualityGateThresholds:
     verbosity_absolute: float
 
     @classmethod
-    def from_config(cls, config: RunConfig) -> "QualityGateThresholds":
-        return cls(
-            erosion_delta=_resolve_non_negative_float(
-                config, "quality_gate_erosion_delta", DEFAULT_QUALITY_GATE_EROSION_DELTA
-            ),
-            verbosity_delta=_resolve_non_negative_float(
-                config, "quality_gate_verbosity_delta", DEFAULT_QUALITY_GATE_VERBOSITY_DELTA
-            ),
-            erosion_absolute=_resolve_non_negative_float(
-                config, "quality_gate_erosion_absolute", DEFAULT_QUALITY_GATE_EROSION_ABSOLUTE
-            ),
-            verbosity_absolute=_resolve_non_negative_float(
-                config, "quality_gate_verbosity_absolute", DEFAULT_QUALITY_GATE_VERBOSITY_ABSOLUTE
-            ),
-        )
+    def from_config(cls, config: QualityGateConfig) -> QualityGateThresholds:
+        return cls(config.erosion_delta, config.verbosity_delta, config.erosion_absolute, config.verbosity_absolute)
 
     def payload(self) -> dict[str, float]:
         """The threshold fields exactly as persisted in the gate artifact."""
@@ -113,40 +93,6 @@ def _quality_flagged(
     return False
 
 
-def _load_quality_gate_rounds(gate_p: Path, session_id: str | None) -> list[dict[str, Any]]:
-    """Load valid round objects only from the current session.
-
-    Unreadable files start fresh. Warn on malformed payloads, missing round lists,
-    or another session; malformed individual rounds are dropped with a warning.
-    """
-    try:
-        raw = gate_p.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    try:
-        existing = json.loads(raw)
-    except (json.JSONDecodeError, AttributeError, TypeError):
-        existing = None
-    if not isinstance(existing, dict):
-        print_warning(console, f"Quality gate artifact {gate_p} is malformed; starting rounds fresh")
-        return []
-    if existing.get("session_id") != session_id:
-        print_warning(
-            console,
-            f"Quality gate artifact {gate_p} belongs to another run's session; "
-            "its rounds were not carried forward",
-        )
-        return []
-    existing_rounds = existing.get("rounds")
-    if not isinstance(existing_rounds, list):
-        print_warning(console, f"Quality gate artifact {gate_p} has no rounds list; starting rounds fresh")
-        return []
-    valid = [r for r in existing_rounds if isinstance(r, dict)]
-    if len(valid) != len(existing_rounds):
-        print_warning(console, f"Quality gate artifact {gate_p} has non-object round entries; dropping them")
-    return valid
-
-
 def _persist_quality_round(
     path: Path,
     rounds: list[dict[str, Any]],
@@ -154,14 +100,15 @@ def _persist_quality_round(
     session_id: str | None,
     thresholds: QualityGateThresholds,
 ) -> None:
-    """Replace this round while retaining other rounds from the same session."""
-    retained = [row for row in rounds if row.get("round") != entry["round"]]
+    """Replace this round while retaining the run's other rounds; update *rounds* once written."""
+    updated = [*(row for row in rounds if row["round"] != entry["round"]), entry]
     path.write_text(json.dumps({
         "enabled": True,
         **thresholds.payload(),
         "session_id": session_id,
-        "rounds": [*retained, entry],
+        "rounds": updated,
     }, indent=2))
+    rounds[:] = updated
 
 
 def _persist_quality_gate_unavailable(
@@ -192,16 +139,17 @@ async def _evaluate_quality_gate(
     daydream_dir: Path,
     code_workspace: Path,
     dd: Path,
-    candidates: set[str] | None,
+    rounds: list[dict[str, Any]],
+    candidates: set[str],
     before: dict[str, Any] | None,
     before_unavailable_reason: str | None,
-    iteration: int | None,
+    iteration: int,
 ) -> None:
     """Persist session-bound quality evidence without blocking the fix run.
 
-    Disabled gates record enabled:false. Otherwise replace this iteration's round
-    (or append the next sequence number). Missing candidates, capture failures
-    and persistence failures produce an unavailable entry when writing still works.
+    Disabled gates record enabled:false. Otherwise replace this iteration's round among
+    the run's *rounds*. Capture failures and persistence failures produce an
+    unavailable entry when writing still works.
     Missing before/after file metrics are flagged, never treated as a clean pass.
     Warn on flagged files and any unavailable result, including failed persistence.
     """
@@ -213,26 +161,18 @@ async def _evaluate_quality_gate(
                 json.dumps({"enabled": False, "session_id": session_id}, indent=2)
             )
             return
-        rounds = _load_quality_gate_rounds(gate_p, session_id)
-        round_no = iteration if iteration is not None else len(rounds) + 1
 
         def _unavailable(stage: str, reason: str) -> None:
             _persist_quality_gate_unavailable(
                 gate_p=gate_p,
                 rounds=rounds,
-                round_no=round_no,
+                round_no=iteration,
                 stage=stage,
                 reason=reason,
                 session_id=session_id,
                 thresholds=thresholds,
             )
 
-        if candidates is None:
-            _unavailable(
-                "candidates",
-                "could not enumerate files changed by the fix pass against the pre-fix snapshot",
-            )
-            return
         if before is None:
             _unavailable(
                 "before",
@@ -283,7 +223,7 @@ async def _evaluate_quality_gate(
                 entry["flagged"] = _quality_flagged(**entry, thresholds=thresholds)
             per_file[rel] = entry
         _persist_quality_round(
-            gate_p, rounds, {"round": round_no, "per_file": per_file}, session_id, thresholds,
+            gate_p, rounds, {"round": iteration, "per_file": per_file}, session_id, thresholds,
         )
         flagged = [rel for rel, entry in per_file.items() if entry["flagged"]]
         if flagged:
@@ -311,13 +251,10 @@ async def _evaluate_quality_gate(
         # ALWAYS warn -- a gate failure that surfaces nothing reads as a clean
         # pass, which is the exact hazard #329 describes.
         try:
-            gate_p = DeepArtifact.FIX_QUALITY_GATE.at(dd)
-            rounds = _load_quality_gate_rounds(gate_p, session_id)
-            round_no = iteration if iteration is not None else len(rounds) + 1
             _persist_quality_gate_unavailable(
-                gate_p=gate_p,
+                gate_p=DeepArtifact.FIX_QUALITY_GATE.at(dd),
                 rounds=rounds,
-                round_no=round_no,
+                round_no=iteration,
                 stage="persist",
                 reason=f"{type(exc).__name__}: {exc}",
                 session_id=session_id,
@@ -326,7 +263,7 @@ async def _evaluate_quality_gate(
         except Exception as inner:  # noqa: BLE001 - nothing left to persist; stay fail-open
             print_warning(
                 console,
-                f"Quality gate unavailable (round {iteration if iteration is not None else '?'}, "
+                f"Quality gate unavailable (round {iteration}, "
                 f"persist): {type(exc).__name__}: {exc}; could not persist unavailable verdict "
                 f"({type(inner).__name__}: {inner})",
             )

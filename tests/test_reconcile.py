@@ -7,13 +7,13 @@ import pytest
 
 from daydream import git_ops, reconcile
 from daydream.git_ops import GitError, GraphQLUnavailableError
-from daydream.pr_review import finding_marker
 from daydream.reconcile import (
     fetch_prior_diagram_comments,
     fetch_prior_findings,
     minimize_comment,
     partition,
 )
+from daydream.reviews.identity import finding_marker
 
 
 def _thread(comment_node_id: str, body: str, *, author: str | None = None,

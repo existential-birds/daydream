@@ -13,29 +13,28 @@ from urllib.parse import urlparse
 
 from daydream import git_ops
 from daydream.artifacts.models import ArtifactTreeSnapshot, ArtifactVisibilityError
+from daydream.clock import now_iso_utc
 from daydream.deep.diff import _diff_changed_files
 from daydream.deep.records import item_source_uids
 from daydream.git_ops import normalize_remote_url
 from daydream.observability.runtime import current_run_trace_id
 from daydream.pr_review import parsed_issues_from_items
 from daydream.producer_provenance import capture_producer_provenance
-from daydream.timeutil import now_iso_utc
+from daydream.run_spec import flow_label
 
 if TYPE_CHECKING:
     from daydream.artifacts.session import ArtifactSession
     from daydream.immutable_review import ImmutableReviewInput
-    from daydream.run_artifacts import _RunArtifacts
-    from daydream.run_config import RunConfig
-    from daydream.run_snapshot import ManifestRunIdentity
+    from daydream.run_artifacts import ManifestRunIdentity, _RunArtifacts
+    from daydream.run_session import RunSession
     from daydream.trajectory import RunWriteSnapshot
-    from daydream.workspace import WorkContext
 
 
 def retain_original_task(
-    run_artifacts: _RunArtifacts, *, work: WorkContext, config: RunConfig,
-    analyzed_revision: dict[str, Any], diff: str,
+    run_artifacts: _RunArtifacts, *, session: RunSession, analyzed_revision: dict[str, Any], diff: str,
 ) -> None:
     """Retain producer endpoints and complete input before any model work."""
+    work, target = session.work, session.target
     try:
         remote = git_ops.remote_url(work.source)
     except git_ops.GitError:
@@ -57,11 +56,10 @@ def retain_original_task(
         "diff_sha256": hashlib.sha256(diff.encode()).hexdigest(),
         "repository": {"repo_slug": slug, "remote_url": canonical,
                        "host": urlparse(canonical).hostname if canonical else None},
-        "pr": {"number": config.pr_number if work.review_pr is None else work.review_pr.number,
-               "repo": config.pr_repo if work.review_pr is None else f'{work.review_pr.owner}/{work.review_pr.repo}'},
+        "pr": {"number": target.pr_number if work.review_pr is None else work.review_pr.number,
+               "repo": target.repo if work.review_pr is None else f'{work.review_pr.owner}/{work.review_pr.repo}'},
         "changed_files": _diff_changed_files(diff),
         "input_scope": ("captured_working" if local else "committed" if captured is not None
-                        or config.findings_out is not None and config.output_mode != "diagram"
                         else "committed_and_tracked_worktree"),
         "dirty_tracked": dirty_tracked,
         "untracked_files_included": local,
@@ -84,7 +82,7 @@ def collect_verification(deep: Path, read_json: Callable[[Path], Any]) -> dict[s
 def capture_run_record(
     *, artifacts: ArtifactTreeSnapshot, artifact_session: ArtifactSession, selected: RunWriteSnapshot | None,
     original_task: dict[str, Any] | None, identity: ManifestRunIdentity | None,
-    config: RunConfig, work: WorkContext, outcome: Literal["success", "failed", "interrupted"],
+    session: RunSession, outcome: Literal["success", "failed", "interrupted"],
     forbidden_store_roots: tuple[Path, ...] = (),
 ) -> None:
     """Commit one raw run, without archive reconstruction or trace readback.
@@ -92,7 +90,8 @@ def capture_run_record(
     Evidence documents stream into the store one checked read at a time, as their exact OTLP/JSON lines."""
     from daydream.dataset import RUN_SCHEMA_VERSION, LocalRecordStore, portable_evidence_document
 
-    store_path = config.dataset_store_path or Path.home() / ".daydream" / "dataset"
+    work = session.work
+    store_path = session.spec.evidence.store_path or Path.home() / ".daydream" / "dataset"
     resolved_store = store_path.resolve()
     for owned_root in (work.source, work.repo, artifacts.root.parent, *forbidden_store_roots):
         resolved_owned = owned_root.resolve()
@@ -148,16 +147,11 @@ def capture_run_record(
                   "repository_context": {"branch": work.head_branch, "base_branch": work.base_branch,
                                          "source_path": str(work.source)},
                   "effective_configuration": None if identity is None else asdict(identity),
-                  "flow": config.flow_name or ("diagram" if config.output_mode == "diagram" else "deep")}
-    if identity is not None and identity.profile is not None:
-        profile = identity.profile
-        provenance["profile"] = {"profile_schema_version": profile.schema_version,
-                                 "profile_name": profile.name, "profile_source_kind": profile.source_kind,
-                                 "profile_digest": profile.digest}
-    from daydream.run_config import resolved_phase_settings
-
-    provenance["resolved_phases"] = resolved_phase_settings(config, ("review", "arbiter", "verify", "fix", "test"))
-    provenance["file_configuration"] = None if config.file_config is None else asdict(config.file_config)
+                  "flow": flow_label(session.spec.mode)}
+    if identity is not None:
+        provenance["profile"] = _profile_metadata(session)
+    provenance["resolved_phases"] = session.models.phase_settings(("review", "arbiter", "verify", "fix", "test"))
+    provenance["file_configuration"] = session.repo.model_dump(mode="json", by_alias=True)
     provenance["collection_diagnostics"] = acquisition_failures
     def evidence(value: Any, *, failed: bool = False, absent: str = "unproduced") -> dict[str, Any]:
         return {"status": "available" if value is not None else "failed" if failed else absent,
@@ -192,22 +186,11 @@ def capture_run_record(
     }, documents)
 
 
-def _is_hosted_partial(
-    *,
-    payload: Mapping[str, Any],
-    selected: RunWriteSnapshot | None,
-    capture_validation_error: BaseException | None,
-    cancellation: BaseException | None,
-    unsupported: BaseException | None,
-) -> bool:
-    return (
-        cancellation is not None
-        or unsupported is not None
-        or selected is None
-        or selected.status == "partial"
-        or capture_validation_error is not None
-        or payload["terminal_result"]["pipeline_state"] == "cancelled"
-    )
+def _profile_metadata(session: RunSession) -> dict[str, Any]:
+    """The resolved review profile's identity as recorded in run provenance."""
+    profile = session.profile
+    return {"profile_schema_version": profile.profile.schema_version, "profile_name": profile.name,
+            "profile_source_kind": profile.source_kind, "profile_digest": profile.digest}
 
 
 def build_hosted_run_record_envelope(
@@ -216,32 +199,20 @@ def build_hosted_run_record_envelope(
     payload: Mapping[str, Any],
     diff: str,
     target_dir: Path,
-    work: WorkContext,
-    config: RunConfig,
+    session: RunSession,
     identity: ManifestRunIdentity | None,
     selected: RunWriteSnapshot | None,
     capture_validation_error: BaseException | None = None,
     immutable_input: ImmutableReviewInput | None = None,
     cancellation: BaseException | None = None,
     unsupported: BaseException | None = None,
-    is_partial: bool | None = None,
+    is_partial: bool,
 ) -> dict[str, Any]:
     """Build line 1 of a hosted committed-review ``daydream.run.v5`` record."""
+    work = session.work
     from daydream.dataset import RUN_SCHEMA_VERSION
     from daydream.findings import classify_committed_findings
-    from daydream.run_config import resolved_phase_settings
 
-    partial_run = (
-        _is_hosted_partial(
-            payload=payload,
-            selected=selected,
-            capture_validation_error=capture_validation_error,
-            cancellation=cancellation,
-            unsupported=unsupported,
-        )
-        if is_partial is None
-        else is_partial
-    )
     terminal = payload["terminal_result"]
     if cancellation is not None or terminal["pipeline_state"] == "cancelled":
         outcome: Literal["success", "failed", "interrupted"] = "interrupted"
@@ -281,15 +252,15 @@ def build_hosted_run_record_envelope(
             remote = git_ops.remote_url(work.source)
         except git_ops.GitError:
             remote = None
-        slug, canonical = normalize_remote_url(remote) if remote else (config.pr_repo, None)
+        slug, canonical = normalize_remote_url(remote) if remote else (session.target.repo, None)
         repository = {
             "repo_slug": slug,
             "remote_url": canonical,
             "host": urlparse(canonical).hostname if canonical else None,
         }
         pr_info = {
-            "number": config.pr_number,
-            "repo": config.pr_repo,
+            "number": session.target.pr_number,
+            "repo": session.target.repo,
         }
 
     original_task = {
@@ -313,7 +284,7 @@ def build_hosted_run_record_envelope(
             "status": "available",
             "value": {
                 "root_trajectory_id": selected.root_trajectory_id,
-                "status": "partial" if partial_run else "complete",
+                "status": "partial" if is_partial else "complete",
                 "cutoff_at": selected.cutoff_at,
             },
             "reason": None,
@@ -327,23 +298,7 @@ def build_hosted_run_record_envelope(
 
     canonical_items = classify_committed_findings(target_dir, payload, snapshot_diff=diff)
 
-    profile_meta: dict[str, Any] | None = None
-    if identity is not None and identity.profile is not None:
-        profile = identity.profile
-        profile_meta = {
-            "profile_schema_version": profile.schema_version,
-            "profile_name": profile.name,
-            "profile_source_kind": profile.source_kind,
-            "profile_digest": profile.digest,
-        }
-    elif config.review_profile is not None:
-        rp = config.review_profile
-        profile_meta = {
-            "profile_schema_version": rp.profile.schema_version,
-            "profile_name": rp.name,
-            "profile_source_kind": rp.source_kind,
-            "profile_digest": rp.digest,
-        }
+    profile_meta = _profile_metadata(session)
 
     imm_provenance: dict[str, Any] | None = None
     if imm_dict is not None:
@@ -379,7 +334,7 @@ def build_hosted_run_record_envelope(
         "effective_configuration": None if identity is None else asdict(identity),
         "flow": "committed-review",
         "profile": profile_meta,
-        "resolved_phases": resolved_phase_settings(config, ("review", "arbiter")),
+        "resolved_phases": session.models.phase_settings(("review", "arbiter")),
         "hosted_policy": payload["settings"].get("hosted_policy"),
         "immutable_input": imm_provenance,
         "collection_diagnostics": {},
@@ -411,7 +366,7 @@ def build_hosted_run_record_envelope(
         "provenance": provenance,
         "completeness": {
             "artifact_acquisition": "complete",
-            "trajectory": "unproduced" if selected is None else ("partial" if partial_run else "complete"),
+            "trajectory": "unproduced" if selected is None else ("partial" if is_partial else "complete"),
             "terminal_review": "available",
         },
     }
@@ -424,15 +379,14 @@ def stage_hosted_run_record(
     payload: Mapping[str, Any],
     diff: str,
     target_dir: Path,
-    work: WorkContext,
-    config: RunConfig,
+    session: RunSession,
     identity: ManifestRunIdentity | None,
     selected: RunWriteSnapshot | None,
     capture_validation_error: BaseException | None = None,
     immutable_input: ImmutableReviewInput | None = None,
     cancellation: BaseException | None = None,
     unsupported: BaseException | None = None,
-    is_partial: bool | None = None,
+    is_partial: bool,
 ) -> bool:
     """Stream a hosted ``daydream.run.v5`` JSONL record to ``dst`` without LocalRecordStore or Hub.
 
@@ -441,31 +395,19 @@ def stage_hosted_run_record(
     """
     from daydream.dataset import portable_evidence_document, write_run_record_stream
 
-    partial_run = (
-        _is_hosted_partial(
-            payload=payload,
-            selected=selected,
-            capture_validation_error=capture_validation_error,
-            cancellation=cancellation,
-            unsupported=unsupported,
-        )
-        if is_partial is None
-        else is_partial
-    )
     envelope = build_hosted_run_record_envelope(
         run_id=run_id,
         payload=payload,
         diff=diff,
         target_dir=target_dir,
-        work=work,
-        config=config,
+        session=session,
         identity=identity,
         selected=selected,
         capture_validation_error=capture_validation_error,
         immutable_input=immutable_input,
         cancellation=cancellation,
         unsupported=unsupported,
-        is_partial=partial_run,
+        is_partial=is_partial,
     )
     if selected is None:
         write_run_record_stream(dst, envelope, None, max_record_bytes=None)
@@ -479,7 +421,7 @@ def stage_hosted_run_record(
         )
         for document in selected.documents
     )
-    if not partial_run:
+    if not is_partial:
         write_run_record_stream(dst, envelope, documents, max_record_bytes=None)
         return True
 

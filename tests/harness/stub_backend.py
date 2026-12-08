@@ -13,6 +13,7 @@ import pytest
 from daydream.backends import (
     AgentEvent,
     ContinuationToken,
+    InputTransport,
     ResultEvent,
     TextEvent,
     ToolStartEvent,
@@ -33,6 +34,7 @@ class StubBackend:
 
     model = "mock-model"
     supports_host_tools = True
+    input_transport = InputTransport.EXACT_PATHS
 
     def __init__(self, target: Path, *, model: str = "mock-model") -> None:
         self.model = model
@@ -368,12 +370,12 @@ def silence(monkeypatch: pytest.MonkeyPatch, *, prompts: bool = True) -> None:
 
 def force_interactive(monkeypatch: pytest.MonkeyPatch) -> None:
     """Set TTY stdin and clear CI so prompt tests exercise real interactive gates."""
-    monkeypatch.setattr("daydream.runner._stdin_isatty", lambda: True)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.delenv("CI", raising=False)
 
 
 def install_stub_backend(monkeypatch: pytest.MonkeyPatch, target: Path) -> StubBackend:
     """Install one backend instance for every phase the runner creates."""
     stub = StubBackend(target)
-    monkeypatch.setattr("daydream.runner.create_backend", lambda name, model=None, **kwargs: stub)
+    monkeypatch.setattr("daydream.run_session.create_backend", lambda name, model=None, **kwargs: stub)
     return stub

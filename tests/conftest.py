@@ -16,11 +16,10 @@ import pytest
 from rich.console import Console
 
 from daydream.artifacts import workspace_owner as artifact_ownership
-from daydream.extensions import EXTENSION_API_VERSION
 from daydream.workspace import WorkContext
 
 if TYPE_CHECKING:
-    from daydream.run_config import RunConfig
+    from daydream.run_spec import RunSpec
 from tests.harness.fake_gh import FakeGh, install_fake_gh, install_gh_guard
 from tests.harness.git_helpers import (
     bare_remote as _bare_remote,
@@ -288,29 +287,21 @@ def make_work() -> Callable[..., WorkContext]:
 
 
 @pytest.fixture
-def make_config() -> Callable[..., "RunConfig"]:
-    """Build RunConfig with a real passing host command and unattended defaults.
+def make_spec() -> Callable[..., "RunSpec"]:
+    """Build an unattended RunSpec that never cleans up; fixing runs get a real passing test command.
 
-    Other fields retain production defaults; explicit overrides always win.
-    Paths are stringified to match RunConfig.target."""
-    from daydream.run_config import RunConfig
+    ``overrides`` replace RunSpec fields; explicit overrides always win."""
+    from tests.harness.specs import make_spec as _make_spec
 
-    def _make(target: Path | str, **overrides: object) -> RunConfig:
-        fields: dict[str, object] = {"target": str(target), "non_interactive": True, "cleanup": False,
-            "test_command": f"{sys.executable} -c pass",
-        }
-        fields.update(overrides)
-        return RunConfig(**fields)  # type: ignore[arg-type]
-
-    return _make
+    return _make_spec
 
 
 @pytest.fixture
 def install_backend(monkeypatch: pytest.MonkeyPatch) -> Callable[[object], object]:
-    """Install and return a fake at the runner.create_backend seam."""
+    """Install and return a fake at the run_session.create_backend seam."""
 
     def _install(backend: object) -> object:
-        monkeypatch.setattr("daydream.runner.create_backend", lambda *_args, **_kwargs: backend)
+        monkeypatch.setattr("daydream.run_session.create_backend", lambda *_args, **_kwargs: backend)
         return backend
 
     return _install
@@ -510,30 +501,6 @@ def workspaces_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     base = tmp_path.parent / f"{tmp_path.name}-artifact-private"
     monkeypatch.setattr(artifact_ownership, "_default_private_base", lambda: base)
     return base / "workspaces"
-
-
-class ExtDir:
-    """Helper for the ``ext_dir`` fixture: writes a ``daydream_ext`` package to tmp."""
-
-    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        self._root = root
-        self._monkeypatch = monkeypatch
-
-    def write_module(self, source: str, *, api_version: Any = EXTENSION_API_VERSION) -> Path:
-        """Write a package and point DAYDREAM_EXT_DIR at it.
-
-        api_version is interpolated as raw Python, so tests can declare malformed values."""
-        package = self._root / "daydream_ext"
-        package.mkdir(exist_ok=True)
-        (package / "__init__.py").write_text(f"DAYDREAM_EXT_API = {api_version}\n{source}")
-        self._monkeypatch.setenv("DAYDREAM_EXT_DIR", str(package))
-        return package
-
-
-@pytest.fixture
-def ext_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ExtDir:
-    """Write extension packages through DAYDREAM_EXT_DIR without altering sys.modules."""
-    return ExtDir(tmp_path, monkeypatch)
 
 
 @pytest.fixture

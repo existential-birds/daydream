@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import textwrap
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any
@@ -14,6 +13,7 @@ import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from daydream import runner
+from daydream.agent import run_agent
 from daydream.backends import (
     AgentEvent,
     CostEvent,
@@ -30,51 +30,42 @@ from daydream.backends import (
     ToolStartEvent,
 )
 from daydream.dataset import LocalRecordStore
-from daydream.extensions import Registry, build_registry
+from daydream.deep.review_state import DeepRun
+from daydream.hooks import Hooks
 from daydream.observability.config import ObservabilityConfig
-from daydream.run_config import RunConfig
-from tests.conftest import ExtDir
+from daydream.review_budget import BudgetLedger
+from daydream.run_spec import EvidenceOptions, FixLoopMode, PinnedPRTarget, PinnedRepo, RunSpec
+from daydream.trajectory import DaydreamPhase
 from tests.harness.backend import ScriptedBackend
 from tests.harness.otlp import TraceCollector, attributes, kind_of as _kind, otlp_collector
+from tests.harness.specs import install_review_probe
 from tests.harness.trajectory import read_trajectory
 
 _RESULT_FILE = ".daydream/trace-failure-result.json"
-_FLOW_IMPORTS = """
-import anyio
-import json
-from daydream.agent import run_agent
-from daydream.extensions import FlowStep, Stop
-from daydream.review_budget import BudgetLedger
-from daydream.trajectory import DaydreamPhase
-"""
-_SINGLE_AGENT_BODY = """
-output, _, aborted = await run_agent(
-    ctx.backend_for("review"), ctx.work.repo, "inspect sample", phase=DaydreamPhase.REVIEW,
-    {controls}
-)
-(ctx.data["daydream_dir"] / "trace-failure-result.json").write_text(
-    json.dumps({{"output": output, "aborted": aborted and aborted.code}})
-)
-return Stop(1) if aborted else None
-"""
 
 
-def _flow(ext_dir: ExtDir, *, body: str | None = None, controls: str = "") -> None:
-    source = _FLOW_IMPORTS + "\nasync def probe(ctx):\n"
-    source += textwrap.indent(body or _SINGLE_AGENT_BODY.format(controls=controls), "    ")
-    source += "\ndef register(r):\n"
-    source += "    r.register_phase(FlowStep(name='trace-failures', run=probe))\n"
-    source += "    r.set_flow('trace-failures', ['trace-failures'])\n"
-    ext_dir.write_module(source)
+def _probe(monkeypatch: pytest.MonkeyPatch, *, budget: BudgetLedger | None = None) -> None:
+    """Run one review agent turn and write its output and stop code to the run's public result file."""
+    async def probe(run: DeepRun) -> int:
+        session = run.session
+        output, _, aborted = await run_agent(
+            session.backend_for("review"), session.work.repo, "inspect sample", phase=DaydreamPhase.REVIEW,
+            budget=budget,
+        )
+        assert session.artifacts is not None
+        (session.artifacts.daydream_dir / "trace-failure-result.json").write_text(
+            json.dumps({"output": output, "aborted": aborted and aborted.code}))
+        return 1 if aborted else 0
+
+    install_review_probe(monkeypatch, "trace-failures", probe)
 
 
-def _config(
-    make_config: Callable[..., RunConfig], repo: Path, endpoint: str, monkeypatch: pytest.MonkeyPatch
-) -> RunConfig:
+def _spec(make_spec: Callable[..., RunSpec], repo: Path, endpoint: str, monkeypatch: pytest.MonkeyPatch) -> RunSpec:
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint + "/v1/traces")
-    return make_config(
-        repo, flow_name="trace-failures", observability=ObservabilityConfig(destinations=("otlp", "local")),
-        pr_repo="octo/sample", pr_number=7,
+    return make_spec(
+        repo, FixLoopMode(),
+        evidence=EvidenceOptions(observability=ObservabilityConfig(destinations=("otlp", "local"))),
+        git=PinnedPRTarget(number=7), github=PinnedRepo("octo/sample"),
     )
 
 
@@ -105,27 +96,21 @@ class _ActiveToolBackend:
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_runner_cleanup_outage_preserves_captured_root_and_review_output(
-    ext_dir: ExtDir, feature_branch_repo: Path,
-    make_config: Callable[..., RunConfig], install_backend: Callable[[object], object],
+    feature_branch_repo: Path,
+    make_spec: Callable[..., RunSpec], install_backend: Callable[[object], object],
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, workspaces_root: Path,
 ) -> None:
-    _flow(ext_dir)
+    _probe(monkeypatch)
     install_backend(ScriptedBackend(events=[TextEvent("review completed during outage"), ResultEvent(None, None)]))
     exporter = InMemorySpanExporter()
-    def with_memory_exporter() -> Registry:
-        registry = build_registry()
-        registry.register_trace_exporter("memory", lambda _: exporter)
-        return registry
-
-    monkeypatch.setattr(runner, "build_registry", with_memory_exporter)
     def fail_shutdown(_exporter: InMemorySpanExporter) -> None:
         raise RuntimeError("exporter unavailable")
     monkeypatch.setattr(InMemorySpanExporter, "shutdown", fail_shutdown)
-    config = make_config(feature_branch_repo, flow_name="trace-failures", dataset_capture=True,
-        dataset_store_path=feature_branch_repo.parent / "records",
-        observability=ObservabilityConfig(destinations=("memory",)))
+    spec = make_spec(feature_branch_repo, FixLoopMode(), evidence=EvidenceOptions(
+        capture=True, store_path=feature_branch_repo.parent / "records",
+        observability=ObservabilityConfig(destinations=("memory",))))
     with anyio.fail_after(15):
-        assert await runner.run(config) == 0
+        assert await runner.run(spec, hooks=Hooks(trace_exporters={"memory": lambda _: exporter})) == 0
     assert [run.joinpath("otel-trace.jsonl").exists() for run in workspaces_root.glob("*/runs/*")] == [False]
     assert "Trace exporter shutdown failed" in caplog.text
     assert json.loads((feature_branch_repo / _RESULT_FILE).read_text()) == {
@@ -136,8 +121,8 @@ async def test_runner_cleanup_outage_preserves_captured_root_and_review_output(
     assert root.context is not None
     trace_id = f"{root.context.trace_id:032x}"
     assert len(trace_id) == 32 and int(trace_id, 16) != 0
-    assert config.dataset_store_path is not None
-    store = LocalRecordStore(config.dataset_store_path)
+    assert spec.evidence.store_path is not None
+    store = LocalRecordStore(spec.evidence.store_path)
     records = store.read_snapshot(store.select_snapshot(observed_before="2100-01-01T00:00:00Z")["snapshot_id"])
     record, = records.runs
     assert record["outcome"] == "success" and record["trace_id"] == trace_id
@@ -146,17 +131,17 @@ async def test_runner_cleanup_outage_preserves_captured_root_and_review_output(
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_runner_partial_outcome_preserves_the_budget_stop_record(
-    ext_dir: ExtDir, feature_branch_repo: Path, make_config: Callable[..., RunConfig],
+    feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
     install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A tool-call stop keeps its partial output and records one stop on the agent span."""
     reason = "host_tool_budget_exhaustion"
-    _flow(ext_dir, controls="budget=BudgetLedger('review:sample', limit=0),")
+    _probe(monkeypatch, budget=BudgetLedger("review:sample", limit=0))
     backend = _ActiveToolBackend()
     install_backend(backend)
     with otlp_collector() as collector:
         with anyio.fail_after(15):
-            assert await runner.run(_config(make_config, feature_branch_repo, collector.base_url, monkeypatch)) == 1
+            assert await runner.run(_spec(make_spec, feature_branch_repo, collector.base_url, monkeypatch)) == 1
     assert backend.finished
     assert json.loads((feature_branch_repo / _RESULT_FILE).read_text()) == {
         "output": "partial response before interruption", "aborted": reason,
@@ -225,15 +210,14 @@ def _read_subtrajectory(repo: Path) -> dict[str, Any]:
 
 
 async def _run_lifecycle_flow(
-    ext_dir: ExtDir, repo: Path, make_config: Callable[..., RunConfig], install_backend: Callable[[object], object],
+    repo: Path, make_spec: Callable[..., RunSpec], install_backend: Callable[[object], object],
     monkeypatch: pytest.MonkeyPatch, backend: object,
 ) -> TraceCollector:
     """One real runner.run() over a scripted backend, returning the collector."""
-    _flow(ext_dir)
+    _probe(monkeypatch)
     install_backend(backend)
     with otlp_collector() as collector:
-        config = _config(make_config, repo, collector.base_url, monkeypatch)
-        assert await runner.run(config) == 0
+        assert await runner.run(_spec(make_spec, repo, collector.base_url, monkeypatch)) == 0
     return collector
 
 
@@ -259,13 +243,11 @@ class _ExactAllocationBackend(_NoCancelBackend):
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_runner_exact_allocation_bills_children_and_chain_matches_wire(
-    ext_dir: ExtDir, feature_branch_repo: Path, make_config: Callable[..., RunConfig],
+    feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
     install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch, workspaces_root: Path,
 ) -> None:
     backend = _ExactAllocationBackend()
-    collector = await _run_lifecycle_flow(
-        ext_dir, feature_branch_repo, make_config, install_backend, monkeypatch, backend
-    )
+    collector = await _run_lifecycle_flow(feature_branch_repo, make_spec, install_backend, monkeypatch, backend)
     local_trace, = workspaces_root.glob("*/runs/*/otel-trace.jsonl")
     local = [span for line in local_trace.read_text().splitlines() for resource in json.loads(line)["resourceSpans"]
              for scope in resource["scopeSpans"] for span in scope["spans"]]
@@ -345,11 +327,11 @@ class _LateMissingMetricsBackend(_NoCancelBackend):
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_runner_late_missing_metrics_bill_chain_children_stay_custom(
-    ext_dir: ExtDir, feature_branch_repo: Path, make_config: Callable[..., RunConfig],
+    feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
     install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     collector = await _run_lifecycle_flow(
-        ext_dir, feature_branch_repo, make_config, install_backend, monkeypatch, _LateMissingMetricsBackend(),
+        feature_branch_repo, make_spec, install_backend, monkeypatch, _LateMissingMetricsBackend(),
     )
     lifecycle = _read_subtrajectory(feature_branch_repo)
     assert lifecycle["billing_owner"] == "structural_attempt"

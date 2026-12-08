@@ -26,12 +26,12 @@ from daydream.committed_review_model import (
     validate_committed_result,
 )
 from daydream.config import DEFAULT_SYSTEM1_MODEL, EFFORT_TIERS
-from daydream.config_file import DaydreamFileConfig
 from daydream.dataset import LocalRecordStore
+from daydream.deep import diagram_steps
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.detection import StackAssignment
-from daydream.deep.diagram_steps import DiagramInputs, _generate_diagrams
 from daydream.deep.diagram_trigger import CandidateRoot, DiagramThresholds, Eligibility, KindDecision
+from daydream.deep.review_state import ImportGraph
 from daydream.eval.system1_calibration import (
     CalibrationReport,
     CrossAssignmentShadowCase,
@@ -42,13 +42,14 @@ from daydream.eval.system1_calibration import (
     load_shadow_cases_from_store,
     run_shadow_calibration,
 )
-from daydream.extensions import get_registry
 from daydream.first_message_context import extract_claim_enclosing_source, preinlined_claim_blocks
-from daydream.flows.engine import FlowContext
 from daydream.hosted_review import UnsupportedHostedPolicy
 from daydream.hunk_index import write_hunk_index
 from daydream.improve import audit as improve_audit
 from daydream.improve.plan_index import load_rejections
+from daydream.improve.state import ImproveRun
+from daydream.repo_config import RepoConfig
+from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_stage_inputs import CanonicalChange, StageInputFactory
 from daydream.review_system1 import (
     BATCH_PAIR_COUPLING_QUESTIONS,
@@ -81,7 +82,15 @@ from daydream.review_system1 import (
     resolve_fast_phase_spec,
     triage_improve_vet_candidates,
 )
-from daydream.run_config import FrozenAuthorDescription, RunConfig
+from daydream.run_session import BackendPool, RunSession
+from daydream.run_spec import (
+    FrozenAuthorDescription,
+    ImproveAuditMode,
+    ModelChoice,
+    ModelPolicy,
+    ReviewOptions,
+    RunSpec,
+)
 from daydream.system1 import (
     ChoiceAnswer,
     ChoiceQuestion,
@@ -111,6 +120,7 @@ from tests.harness.fake_clock import ControlledCancelScopes, FakeClock
 from tests.harness.git_helpers import git, seed_feature_branch, work_context
 from tests.harness.record_projection import projection_run
 from tests.harness.scripts import cli_main
+from tests.harness.specs import make_deep_run, make_session, make_spec
 from tests.harness.trajectory import read_trajectory
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
@@ -1302,14 +1312,10 @@ async def test_mode1_weighted_allocation_fast_tier_routing_and_triage_rules(
     assert hints.group_weight(("unscored.py",)) == pytest.approx(3.0)
 
     # resolve_fast_phase_spec precedence and hosted isolation for both review and arbiter phases.
-    base_cfg = RunConfig(
-        backend="pi",
-        model="base-model",
-        file_config=DaydreamFileConfig(phases={
-            "review_fast": {"model": "toml-fast", "reasoning_effort": "low"},
-            "arbiter_fast": {"model": "toml-arb-fast", "reasoning_effort": "low"},
-        }),
-    )
+    base_cfg = ModelPolicy(ModelChoice(backend="pi", model="base-model"), RepoConfig.model_validate({"phases": {
+        "review_fast": {"model": "toml-fast", "reasoning_effort": "low"},
+        "arbiter_fast": {"model": "toml-arb-fast", "reasoning_effort": "low"},
+    }}))
     assert resolve_fast_phase_spec(base_cfg, System1Config(enabled=False), "review", hosted=False) is None
     assert resolve_fast_phase_spec(base_cfg, System1Config(enabled=True), "review", hosted=False) == (
         "pi", "toml-fast", "low",
@@ -1539,7 +1545,7 @@ async def test_import_graph_batching_and_cross_assignment_plan(tmp_path: Path) -
     # Review.set_system1_calibrated_severities refuses mutation after seal().
     sealed_review = committed_review.Review(plain, "seal-guard")
     sealed_review.set_system1_calibrated_severities({("c1", 1): "high"})
-    sealed_review.seal(committed_review.review_settings(RunConfig(backend="pi")))
+    sealed_review.seal(committed_review.review_settings(ResolvedProfile(build_default_profile(), "default")))
     with pytest.raises(ValueError, match="Review is sealed"):
         sealed_review.set_system1_calibrated_severities({("c1", 1): "low", ("c2", 1): "medium"})
     assert sealed_review._system1_calibrated_severity == {("c1", 1): "high"}
@@ -1665,15 +1671,15 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     dispatches_off, exec_off = _scripted_review_agent()
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_off, console=agent.console))
-    cfg = RunConfig(
-        backend="pi",
-        model="pi-full",
-        output_mode="review",
-        frozen_author_description=FrozenAuthorDescription(head_sha, secret_author_prose),
-    )
+    cfg = RunSpec(models=ModelChoice(backend="pi", model="pi-full"),
+                  review=ReviewOptions(author=FrozenAuthorDescription(head_sha, secret_author_prose)))
+    # Repository policy routes only the review phase to its own model beneath the file-global one.
+    policy = repo / ".daydream.toml"
+    policy.write_text('model = "pi-full"\n[phases.review]\nmodel = "pi-review"\n')
     res_off = await run_committed_review(CommittedReviewRequest(
-        repo, base_sha, config=replace(cfg, review_model="pi-review"), risk=True,
+        repo, base_sha, spec=replace(cfg, models=ModelChoice(backend="pi")), risk=True,
     ))
+    policy.unlink()
     val_off = res_off.to_dict()
     validate_committed_result(val_off)
     assert [d["kind"] for d in dispatches_off] == ["discovery", "risk"]
@@ -1794,7 +1800,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     dispatches_on, exec_on = _scripted_review_agent(propose_claims_fn=_make_claims, challenge_fn=_challenge_handler)
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_on, console=agent.console))
     res_on = await run_committed_review(CommittedReviewRequest(
-        repo, base_sha, config=cfg, operator_instructions=operator_guidance,
+        repo, base_sha, spec=cfg, operator_instructions=operator_guidance,
     ))
     val_on = res_on.to_dict()
     validate_committed_result(val_on)
@@ -1868,7 +1874,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         propose_claims_fn=lambda refs: _make_claims(refs, only_nit=True),
     )
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_rej, console=agent.console))
-    res_rej = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    res_rej = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
     val_rej = res_rej.to_dict()
     validate_committed_result(val_rej)
     assert res_rej.complete and val_rej["findings"] == [] and [d["kind"] for d in dispatches_rej] == ["discovery"]
@@ -1920,7 +1926,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         propose_claims_fn=_propose_local_only, challenge_fn=_revise_then_confirm,
     )
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_rev, console=agent.console))
-    res_rev = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    res_rev = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
     val_rev = res_rev.to_dict()
     validate_committed_result(val_rev)
     rev_challenges = [d for d in dispatches_rev if d["kind"] == "challenge"]
@@ -1946,7 +1952,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
             monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", first_size)
         dispatches_plain, exec_plain = _scripted_review_agent(propose_claims_fn=_make_claims)
         monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_plain, console=agent.console))
-        res_plain = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+        res_plain = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
         assert res_plain.complete and res_plain.summary is not None
         assert res_plain.summary["counts"]["claims"]["unresolved"] == 0
         (plain_ch,) = [d for d in dispatches_plain if d["kind"] == "challenge"]
@@ -2038,7 +2044,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     dispatches_s1, exec_s1 = _scripted_review_agent(propose_claims_fn=_two_severity_claims)
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_s1, console=agent.console))
     res_s1 = await run_committed_review(CommittedReviewRequest(
-        repo, base_sha, config=cfg, risk=True, operator_instructions=operator_guidance,
+        repo, base_sha, spec=cfg, risk=True, operator_instructions=operator_guidance,
     ))
     val_s1 = res_s1.to_dict()
     validate_committed_result(val_s1)
@@ -2098,7 +2104,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     )
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_fb, console=agent.console))
     res_fb = await run_committed_review(CommittedReviewRequest(
-        repo, base_sha, config=cfg, risk=True, operator_instructions=operator_guidance,
+        repo, base_sha, spec=cfg, risk=True, operator_instructions=operator_guidance,
     ))
     val_fb = res_fb.to_dict()
     validate_committed_result(val_fb)
@@ -2134,7 +2140,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         risk_exc=UnsupportedHostedPolicy("risk judge refused"),
     )
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_fail, console=agent.console))
-    res_fail = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg, risk=True))
+    res_fail = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg, risk=True))
     val_fail = res_fail.to_dict()
     validate_committed_result(val_fail)
     assert res_fail.complete and val_fail["terminal_result"]["analysis_state"] == "complete"
@@ -2205,12 +2211,8 @@ async def test_committed_review_system1_decomposed_modes_and_cross_focus(
         )
 
     _patch_s1(monkeypatch, handler)
-    cfg = RunConfig(
-        backend="pi",
-        model="pi-full-tier",
-        output_mode="review",
-        review_profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=48),
-    )
+    cfg = RunSpec(models=ModelChoice(backend="pi", model="pi-full-tier"), review=ReviewOptions(
+        profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=48)))
 
     # 1. Mode 1: batch promotion, supplied risk order, follow-up hint inheritance, weighted budgets, fast tier,
     #    and focused cross_assignment (cross-batch import edge prevents host noop).
@@ -2219,7 +2221,7 @@ async def test_committed_review_system1_decomposed_modes_and_cross_focus(
     monkeypatch.setenv("DAYDREAM_SYSTEM1_FAST_REVIEW_EFFORT", "low")
     dispatches_m1, exec_m1 = _scripted_review_agent(defer_first_discovery=True)
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_m1, console=agent.console))
-    res_m1 = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    res_m1 = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
     val_m1 = res_m1.to_dict()
     validate_committed_result(val_m1)
     assert res_m1.complete and val_m1["settings"]["assignment_policy"]["decomposed"] is True
@@ -2262,7 +2264,7 @@ async def test_committed_review_system1_decomposed_modes_and_cross_focus(
     monkeypatch.delenv("DAYDREAM_SYSTEM1_FAST_REVIEW_EFFORT", raising=False)
     dispatches_m2, exec_m2 = _scripted_review_agent()
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_m2, console=agent.console))
-    res_m2 = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    res_m2 = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
     val_m2 = res_m2.to_dict()
     validate_committed_result(val_m2)
     assert res_m2.complete and val_m2["settings"]["assignment_policy"]["decomposed"] is False
@@ -2291,7 +2293,7 @@ async def test_committed_review_system1_decomposed_modes_and_cross_focus(
     _patch_s1(monkeypatch, _s1_503)
     dispatches_fail, exec_fail = _scripted_review_agent()
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_fail, console=agent.console))
-    res_fail = await run_committed_review(CommittedReviewRequest(repo, base_sha, config=cfg))
+    res_fail = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
     val_fail = res_fail.to_dict()
     validate_committed_result(val_fail)
     assert res_fail.complete and val_fail["planned_work_id"] == val_m1["planned_work_id"]
@@ -2330,7 +2332,7 @@ async def test_committed_review_system1_zero_work_fast_paths(
     dispatches_docs, exec_docs = _scripted_review_agent()
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_docs, console=agent.console))
     res_docs = await run_committed_review(CommittedReviewRequest(
-        docs_repo, docs_base, config=RunConfig(backend="pi", output_mode="review"),
+        docs_repo, docs_base, spec=RunSpec(models=ModelChoice(backend="pi")),
     ))
     val_docs = res_docs.to_dict()
     validate_committed_result(val_docs)
@@ -2364,12 +2366,9 @@ async def test_committed_review_system1_zero_work_fast_paths(
     _patch_s1(monkeypatch, dec_handler)
     dispatches_dec, exec_dec = _scripted_review_agent()
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_dec, console=agent.console))
-    cfg = RunConfig(
-        backend="pi",
-        output_mode="review",
-        review_profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40),
-    )
-    res_dec = await run_committed_review(CommittedReviewRequest(repo_dec, dec_base, config=cfg))
+    cfg = RunSpec(models=ModelChoice(backend="pi"), review=ReviewOptions(
+        profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)))
+    res_dec = await run_committed_review(CommittedReviewRequest(repo_dec, dec_base, spec=cfg))
     val_dec = res_dec.to_dict()
     validate_committed_result(val_dec)
     assert res_dec.complete and val_dec["settings"]["assignment_policy"]["decomposed"] is True
@@ -2396,7 +2395,7 @@ async def test_committed_review_system1_zero_work_fast_paths(
     js_base = git(repo_js, "rev-parse", "main")
     dispatches_js, exec_js = _scripted_review_agent()
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_js, console=agent.console))
-    res_js = await run_committed_review(CommittedReviewRequest(repo_js, js_base, config=cfg))
+    res_js = await run_committed_review(CommittedReviewRequest(repo_js, js_base, spec=cfg))
     val_js = res_js.to_dict()
     validate_committed_result(val_js)
     assert res_js.complete and val_js["settings"]["assignment_policy"]["decomposed"] is True
@@ -2468,30 +2467,22 @@ async def test_diagram_system1_semantic_gate_and_forced_bypass(
     assert (await apply_system1_diagram_gate(el_auto, client=inj_client, diff_text="+x\n",
                                              import_graph={})) is el_auto
 
-    # End-to-end _generate_diagrams with System 1 gating skips backend authoring and persists skip reasons.
+    # End-to-end diagram step with System 1 gating skips backend authoring and persists skip reasons.
     repo, dd = tmp_path / "repo", tmp_path / "dd"
     repo.mkdir()
-    dd.mkdir()
-    diff_path = dd / "diff.patch"
-    diff_path.write_text("--- a/a/mod1.py\n+++ a/a/mod1.py\n@@ -1 +1 @@\n-x=1\n+x=2\n", encoding="utf-8")
-    ctx = FlowContext(
-        config=RunConfig(backend="pi", diagram="auto"),
-        work=_work_ctx(repo, "diag-s1"),
-        registry=get_registry(),
-        data={
-            "mode": "review",
-            "dd": dd,
-            "diff": diff_path.read_text(encoding="utf-8"),
-            "diff_path": diff_path,
-            "changed_files": ["a/mod1.py", "b/mod2.py", "b/mod3.py"],
-            "import_graph": {"a/mod1.py": {"b/mod2.py"}},
-        },
-        _backend_factory=lambda *_a, **_kw: pytest.fail("System 2 diagram backend must not be constructed when gated"),
-    )
+    spec = make_spec(repo, models=ModelChoice(backend="pi"), review=ReviewOptions(diagram="auto"))
+    ctx = make_deep_run(make_session(_work_ctx(repo, "diag-s1"), spec=spec), dd=dd, mode="review",
+                        diff="--- a/a/mod1.py\n+++ a/a/mod1.py\n@@ -1 +1 @@\n-x=1\n+x=2\n",
+                        changed_files=("a/mod1.py", "b/mod2.py", "b/mod3.py"))
+    ctx.input = replace(ctx.input, graph=ImportGraph(edges={"a/mod1.py": {"b/mod2.py"}}, complete=True))
+    monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_kw: pytest.fail(
+        "System 2 diagram backend must not be constructed when gated"))
     monkeypatch.setenv("DAYDREAM_SYSTEM1_ENABLED", "1")
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
     _patch_s1(monkeypatch, low_handler)
-    assert await _generate_diagrams(ctx, inputs=DiagramInputs(_eligibility("auto"), {"a/mod1.py": [(1, 1)]})) is None
+    monkeypatch.setattr(diagram_steps, "_prepare_diagram_inputs",
+                        lambda _ctx: (_eligibility("auto"), {"a/mod1.py": [(1, 1)]}))
+    assert await diagram_steps._step_diagram(ctx) is None
     persisted = json.loads(DeepArtifact.DIAGRAM.at(dd).read_text(encoding="utf-8"))
     assert persisted["results"]["sequence"]["status"] == "skipped"
     assert persisted["results"]["flowchart"]["status"] == "skipped"
@@ -2574,27 +2565,24 @@ async def test_improve_vet_system1_triage_ordering_prefilter_and_isolation(
     monkeypatch.setattr(improve_audit, "run_agent", fake_run_agent)
     audit_ws = AuditWorkspace(repo=repo.resolve(), outward_symlinks=frozenset())
 
-    def _vet_ctx(run_id: str, out_dir: Path, findings: list[dict[str, Any]]) -> FlowContext:
-        out_dir.mkdir(exist_ok=True)
-        return FlowContext(
-            config=RunConfig(backend="claude"),
-            work=_work_ctx(repo, run_id),
-            registry=get_registry(),
-            audit_workspace=audit_ws,
-            data={
-                "audit_repo": repo.resolve(),
-                "improve_dir": out_dir,
-                "effort_tier": EFFORT_TIERS["quick"],
-                "audit": {"findings": findings},
-                "services": [],
-                "partitions": [],
-            },
-            _backend_factory=lambda *_a, **_kw: SimpleNamespace(fanout_concurrency=2),
-        )
+    monkeypatch.setattr("daydream.run_session.create_backend",
+                        lambda *_a, **_kw: SimpleNamespace(fanout_concurrency=2))
 
-    ctx = _vet_ctx("imp-s1", improve_dir, candidates)
-    assert await improve_audit._step_vet(ctx) is None
-    assert ctx.data["vet_system1_prefiltered"] == 1 and len(vet_prompts) == 1
+    def _vet_run(run_id: str, out_dir: Path, findings: list[dict[str, Any]]) -> ImproveRun:
+        out_dir.mkdir(exist_ok=True)
+        mode = ImproveAuditMode(effort="quick")
+        session = RunSession(
+            spec=RunSpec(mode=mode), repo=RepoConfig(), work=_work_ctx(repo, run_id),
+            profile=ResolvedProfile(build_default_profile(), "default"),
+            backends=BackendPool(ModelPolicy(ModelChoice(), RepoConfig())), audit_workspace=audit_ws,
+        )
+        vet_run = ImproveRun(session=session, mode=mode, improve_dir=out_dir, tier=EFFORT_TIERS["quick"])
+        vet_run.audit.findings = {"findings": findings}
+        return vet_run
+
+    vet_run = _vet_run("imp-s1", improve_dir, candidates)
+    assert await improve_audit._step_vet(vet_run) is None
+    assert vet_run.vet.system1_prefiltered == 1 and len(vet_prompts) == 1
     assert "fp-nit" not in vet_prompts[0] and "fp-real" in vet_prompts[0] and "fp-inj" in vet_prompts[0]
     prefilter_artifact = json.loads((improve_dir / "vet-system1-prefilter.json").read_text(encoding="utf-8"))
     assert [r["fingerprint"] for r in prefilter_artifact["prefiltered"]] == ["fp-nit"]
@@ -2603,9 +2591,9 @@ async def test_improve_vet_system1_triage_ordering_prefilter_and_isolation(
 
     # All-noise pre-filter completes cleanly with 0 xhigh vet calls; HTTP 503 fails open to unfiltered order.
     vet_prompts.clear()
-    ctx_all_noise = _vet_ctx("imp-s1-noise", tmp_path / "improve2", [candidates[0]])
-    assert await improve_audit._step_vet(ctx_all_noise) is None
-    assert vet_prompts == [] and ctx_all_noise.data["vet_system1_prefiltered"] == 1
+    all_noise = _vet_run("imp-s1-noise", tmp_path / "improve2", [candidates[0]])
+    assert await improve_audit._step_vet(all_noise) is None
+    assert vet_prompts == [] and all_noise.vet.system1_prefiltered == 1
 
     kept_fail, dropped_fail = await triage_improve_vet_candidates(
         candidates[:2], client=_s1_client(_s1_503, improve_prefilter=True), repo=repo,

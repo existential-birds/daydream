@@ -28,6 +28,7 @@ from daydream.backends import (
 from daydream.backends.codex import CodexBackend
 from daydream.backends.pi import PiBackend
 from daydream.config import BUDGET_CLEANUP_GRACE_S, RETRY_CIRCUIT_FAILURE_THRESHOLD
+from daydream.hooks import RuleBasedToolSupervisor
 from daydream.host_tools import (
     NATIVE_SUBMIT,
     HostToolBinding,
@@ -36,10 +37,10 @@ from daydream.host_tools import (
     HostToolRejected,
     UnsubmittedTurn,
 )
+from daydream.outage_circuit import Closed, HalfOpen, Open
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from daydream.supervision import RuleBasedToolSupervisor
 from daydream.trajectory import DaydreamPhase, RunWriteSnapshot
 from daydream.ui.stream import AgentDisplay
 from tests.harness.backend import ScriptedBackend
@@ -502,8 +503,8 @@ async def test_concurrent_invocations_share_one_run_scoped_circuit(
                         tg.start_soon(_expect_retryable_failure, backend, tmp_path)
         assert sorted(b.call_count for b in backends) == [1, 1, 2]  # threshold + the one tripper retry
         assert len(slept) == 3
-        assert run_context.outage_circuit.state() == "open"
-        assert RunContext(InteractionPolicy(interactive=False)).outage_circuit.state() == "closed"
+        assert isinstance(run_context.outage_circuit.state(), Open)
+        assert isinstance(RunContext(InteractionPolicy(interactive=False)).outage_circuit.state(), Closed)
         patch_retry_sleep(monkeypatch, fake_clock)
         # Reviewers that never submit, each retried once, leave the circuit closed; the provider failures that
         # follow one more unsubmitted turn still get the whole threshold of retries.
@@ -513,7 +514,7 @@ async def test_concurrent_invocations_share_one_run_scoped_circuit(
             silent = ScriptedBackend(events=[unsubmitted], model="mock-model", retry_policy=policy)
             with pytest.raises(UnsubmittedTurn):
                 await run_agent(silent, tmp_path, "go", phase=DaydreamPhase.FIX)
-            assert silent.call_count == 2 and run_context.outage_circuit.state() == "closed"
+            assert silent.call_count == 2 and isinstance(run_context.outage_circuit.state(), Closed)
         flaky = ScriptedBackend(model="mock-model", retry_policy=policy, script=[
             [unsubmitted], *[[_RetryableBackendError("transient")]] * RETRY_CIRCUIT_FAILURE_THRESHOLD,
             [TextEvent(text="recovered")]])
@@ -535,7 +536,7 @@ async def test_a_granted_half_open_probe_is_never_counted_as_its_own_failed_prob
     # Open the circuit up front, then let the first ladder's retry be the probe.
     for _ in range(RETRY_CIRCUIT_FAILURE_THRESHOLD):
         run_context.outage_circuit.record_failure(fake_clock.monotonic_value)
-    assert run_context.outage_circuit.state() == "open"
+    assert isinstance(run_context.outage_circuit.state(), Open)
     probe_ladder = _retryable_failing_backend(advance=fake_clock.advance, advance_s=0.0)
     setattr(probe_ladder, "retry_policy", RetryPolicy(attempts=1, base_delay_s=0.0, max_delay_s=0.0))
     recorder = make_recorder(tmp_path)
@@ -547,7 +548,7 @@ async def test_a_granted_half_open_probe_is_never_counted_as_its_own_failed_prob
     assert probe_ladder.call_count == 2
     assert (meta["code"], meta["attempts"], meta["error"]["retryable"]) == ("backend_failure", 2, True)
     # The probe remains outstanding after dispatch; its own grant cannot reopen the circuit.
-    assert run_context.outage_circuit.state() == "half_open"
+    assert isinstance(run_context.outage_circuit.state(), HalfOpen)
     assert str(fake_clock.monotonic_value) not in recorder.path.read_text(encoding="utf-8")
     # While that probe is outstanding, a second ladder gets no probe of its own.
     sibling = _retryable_failing_backend(advance=fake_clock.advance, advance_s=0.0)
@@ -559,7 +560,7 @@ async def test_a_granted_half_open_probe_is_never_counted_as_its_own_failed_prob
                 await run_agent(sibling, tmp_path, "go", phase=DaydreamPhase.FIX)
     _sibling_traj, sibling_meta = _budget_stop(sibling_recorder)
     assert (sibling_meta["code"], sibling_meta["attempts"]) == ("backend_failure", 1)
-    assert run_context.outage_circuit.state() == "open"
+    assert isinstance(run_context.outage_circuit.state(), Open)
     assert str(fake_clock.monotonic_value) not in sibling_recorder.path.read_text(encoding="utf-8")
     assert sibling.call_count == 1  # suppressed before its own probe could dispatch
 
@@ -660,15 +661,18 @@ async def test_sanctioned_input_preparation_expiry_never_dispatches_pi(
 
 
 def test_rule_based_tool_supervision_vetoes_denied_writes_and_commands() -> None:
-    """Denied writes and Bash commands are vetoed with their reason; reads and other paths pass."""
+    """Denied writes and shell commands are vetoed under Claude and Codex names; reads and other paths pass."""
     supervisor = RuleBasedToolSupervisor(deny_globs=["*.lock"], bash_deny=[r"\brm\b"])
     review = DaydreamPhase.REVIEW
-    assert supervisor("Edit", {"file_path": "deps/uv.lock"}, phase=review).veto
-    assert not supervisor("Write", {"path": "src/app.py"}, phase=review).veto
-    denied = supervisor("Bash", {"command": "rm -rf build"}, phase=review)
+    assert supervisor("Edit", {"file_path": "deps/uv.lock"}, review).veto
+    assert not supervisor("Write", {"path": "src/app.py"}, review).veto
+    denied = supervisor("Bash", {"command": "rm -rf build"}, review)
     assert denied.veto and denied.reason == "Bash command denied by regex '\\brm\\b'"
-    assert not supervisor("Bash", {"command": "git status"}, phase=review).veto
-    assert not supervisor("Read", {"file_path": "deps/uv.lock"}, phase=review).veto
+    assert not supervisor("Bash", {"command": "git status"}, review).veto
+    assert not supervisor("Read", {"file_path": "deps/uv.lock"}, review).veto
+    patch = {"changes": [{"path": "src/app.py", "kind": "update"}, {"path": "deps/uv.lock", "kind": "update"}]}
+    assert supervisor("patch", patch, review).veto
+    assert supervisor("shell", {"command": "rm -rf build"}, review).veto
 
 
 async def test_staged_assistant_text_is_bounded_per_turn(tmp_path: Path) -> None:

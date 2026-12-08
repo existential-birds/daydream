@@ -21,12 +21,11 @@ from typing import TYPE_CHECKING, Any, Literal
 import anyio
 
 from daydream import clock
-from daydream.config import DEFAULT_SYSTEM1_MODEL
+from daydream.config import DEFAULT_SYSTEM1_MODEL, system1_flag_enabled
 from daydream.json_utils import canonical_json
 from daydream.pricing import compute_cost_from_totals
 from daydream.prompts.grounding import UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY
 from daydream.redaction import redact_structured_text
-from daydream.run_config import system1_flag_enabled
 from daydream.trajectory import DaydreamPhase, get_current_recorder
 
 if TYPE_CHECKING:
@@ -465,11 +464,7 @@ def estimate_tokens(value: Any) -> int:
     return -(-len(encoded) // SYSTEM1_BYTES_PER_TOKEN_ESTIMATE)
 
 
-def fits_context_budget(
-    state: Any,
-    questions: Mapping[str, DecisionQuestion],
-    config: System1Config,
-) -> bool:
+def fits_context_budget(state: Any, questions: Mapping[str, DecisionQuestion], config: System1Config) -> bool:
     """Check both total request budget (~64k) and per-question budget (~32k)."""
     state_tokens = estimate_tokens(state)
     question_tokens = [estimate_tokens(question.to_payload()) for question in questions.values()]
@@ -502,11 +497,7 @@ def with_injection_guard(questions: Mapping[str, DecisionQuestion]) -> dict[str,
     return {**questions, INJECTION_QUESTION_KEY: PROMPT_INJECTION_QUESTION}
 
 
-def injection_detected(
-    outcome: DecisionOutcome,
-    *,
-    threshold: float = DEFAULT_INJECTION_THRESHOLD,
-) -> bool:
+def injection_detected(outcome: DecisionOutcome, *, threshold: float = DEFAULT_INJECTION_THRESHOLD) -> bool:
     """Fail closed toward System 2: return True on error, refusal, missing guard, or elevated probability."""
     probability = outcome.noul(INJECTION_QUESTION_KEY)
     return probability is None or probability >= threshold
@@ -672,11 +663,7 @@ def parse_decisions_response(
     )
 
 
-def charge_usage_to_recorder(
-    usage: DecisionUsage,
-    *,
-    phase: DaydreamPhase = DaydreamPhase.REVIEW,
-) -> bool:
+def charge_usage_to_recorder(usage: DecisionUsage, *, phase: DaydreamPhase = DaydreamPhase.REVIEW) -> bool:
     """Record one System 1 DecisionUsage on the active EvidenceRecorder, returning whether one was active."""
     recorder = get_current_recorder()
     if recorder is None:
