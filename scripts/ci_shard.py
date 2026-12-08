@@ -16,15 +16,32 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    import pytest
 
 _CONFIG_ENV = "DAYDREAM_CI_SHARD"
 _PARTITION_ALGORITHM = "duration-lpt-v1"
 _STATE: dict[str, Any] = {}
+# mode -> required (legacy baseline, static, shard, coverage) job results
+_GATES = {
+    "baseline": ("success", "skipped", "skipped", "skipped"),
+    "full": ("skipped", "success", "success", "success"),
+    "basic": ("skipped", "success", "skipped", "skipped"),
+    "reuse": ("skipped", "success", "skipped", "skipped"),
+}
+
+
+class _Worker(Protocol):
+    """The xdist worker controller fields the controller-side hook reads."""
+
+    workeroutput: dict[str, object]
 
 
 def _digest(path: Path) -> str:
@@ -47,7 +64,7 @@ def load_timing_profile(path: Path | None = None) -> TimingProfile:
     if not isinstance(profile, dict) or profile.get("schema") != 1:
         raise ValueError("unsupported timing profile schema")
 
-    def seconds(value: Any) -> float:
+    def seconds(value: object) -> float:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
             raise ValueError("timing estimates must be finite and positive")
         return float(value)
@@ -101,7 +118,7 @@ def _selection(collection: list[str], index: int, count: int, profile: TimingPro
     return partition(collection, count, profile)[index]
 
 
-def pytest_configure(config: Any) -> None:
+def pytest_configure() -> None:
     if _CONFIG_ENV not in os.environ:
         return
     _STATE.clear()
@@ -114,20 +131,21 @@ def pytest_configure(config: Any) -> None:
     _STATE.update(collections=[], reports={}, errors=[])
 
 
-def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     if not _STATE:
         return
     collection = sorted(item.nodeid for item in items)
     selected = _selection(collection, _STATE["index"], _STATE["count"], _STATE["profile"])
-    if hasattr(config, "workeroutput"):
-        config.workeroutput["ci_collection"] = collection
+    workeroutput = getattr(config, "workeroutput", None)
+    if workeroutput is not None:
+        workeroutput["ci_collection"] = collection
     else:
         _STATE["collections"].append(collection)
     positions = {node: index for index, node in enumerate(selected)}
     items[:] = sorted((item for item in items if item.nodeid in positions), key=lambda item: positions[item.nodeid])
 
 
-def pytest_testnodedown(node: Any, error: Any) -> None:
+def pytest_testnodedown(node: _Worker, error: object) -> None:
     if not _STATE:
         return
     if error is not None:
@@ -139,7 +157,7 @@ def pytest_testnodedown(node: Any, error: Any) -> None:
         _STATE["collections"].append(collection)
 
 
-def pytest_runtest_logreport(report: Any) -> None:
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     if not _STATE:
         return
     phases = _STATE["reports"].setdefault(report.nodeid, {})
@@ -148,7 +166,7 @@ def pytest_runtest_logreport(report: Any) -> None:
     phases[report.when] = {"outcome": report.outcome, "seconds": report.duration}
 
 
-def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if not _STATE or hasattr(session.config, "workerinput"):
         return
     receipt = {key: _STATE[key] for key in (
@@ -156,6 +174,20 @@ def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
     )}
     receipt["exitstatus"] = int(exitstatus)
     Path(_STATE["receipt"]).write_text(json.dumps(receipt), encoding="utf-8")
+
+
+def _check_phases(nodeid: str, phases: object, outcomes: set[str]) -> None:
+    if not isinstance(phases, dict) or not {"setup", "teardown"} <= phases.keys():
+        raise ValueError(f"incomplete execution: {nodeid}")
+    if set(phases) - {"setup", "call", "teardown"}:
+        raise ValueError(f"unexpected execution phase: {nodeid}")
+    if any(phase["outcome"] not in outcomes for phase in phases.values()):
+        raise ValueError(f"unsuccessful execution: {nodeid}")
+    if not all(isinstance(phase["seconds"], (int, float)) and 0 <= phase["seconds"] < float("inf")
+               for phase in phases.values()):
+        raise ValueError(f"invalid duration: {nodeid}")
+    if phases["setup"]["outcome"] == "passed" and "call" not in phases:
+        raise ValueError(f"missing test call: {nodeid}")
 
 
 def _execution(
@@ -175,21 +207,23 @@ def _execution(
     reports = manifest["reports"]
     if not isinstance(reports, dict) or set(reports) != set(selected):
         raise ValueError("execution does not match shard selection")
+    outcomes = {"passed", "skipped", "failed"} if allow_failure else {"passed", "skipped"}
     for nodeid, phases in reports.items():
-        if not isinstance(phases, dict) or not {"setup", "teardown"} <= phases.keys():
-            raise ValueError(f"incomplete execution: {nodeid}")
-        if set(phases) - {"setup", "call", "teardown"}:
-            raise ValueError(f"unexpected execution phase: {nodeid}")
-        for phase in phases.values():
-            outcomes = {"passed", "skipped", "failed"} if allow_failure else {"passed", "skipped"}
-            if phase["outcome"] not in outcomes:
-                raise ValueError(f"unsuccessful execution: {nodeid}")
-            seconds = phase["seconds"]
-            if not isinstance(seconds, (int, float)) or not 0 <= seconds < float("inf"):
-                raise ValueError(f"invalid duration: {nodeid}")
-        if phases["setup"]["outcome"] == "passed" and "call" not in phases:
-            raise ValueError(f"missing test call: {nodeid}")
+        _check_phases(nodeid, phases, outcomes)
     return collection
+
+
+def _receipt(receipt: Path, returncode: int) -> dict[str, Any]:
+    """The plugin's receipt, once every worker agreed on the collection and the exit status matches."""
+    if not receipt.is_file():
+        raise ValueError("pytest did not publish an execution receipt")
+    evidence: dict[str, Any] = json.loads(receipt.read_text(encoding="utf-8"))
+    collections = evidence["collections"]
+    if not collections or any(collection != collections[0] for collection in collections):
+        raise ValueError("workers did not agree on the full collection")
+    if returncode != evidence["exitstatus"]:
+        raise ValueError("pytest process and receipt exit status differ")
+    return evidence
 
 
 def _run(args: argparse.Namespace) -> None:
@@ -219,14 +253,8 @@ def _run(args: argparse.Namespace) -> None:
         raise ValueError("checkout identity changed while pytest was running")
     if _digest(profile_path) != profile.sha256:
         raise ValueError("timing profile changed while pytest was running")
-    if not receipt.is_file():
-        raise ValueError("pytest did not publish an execution receipt")
-    evidence = json.loads(receipt.read_text(encoding="utf-8"))
+    evidence = _receipt(receipt, result.returncode)
     collections = evidence.pop("collections")
-    if not collections or any(collection != collections[0] for collection in collections):
-        raise ValueError("workers did not agree on the full collection")
-    if result.returncode != evidence["exitstatus"]:
-        raise ValueError("pytest process and receipt exit status differ")
     manifest = {"schema": 1, **identity, "index": args.index, "count": args.count, "workers": args.workers,
                 "collection": collections[0],
                 "selected": _selection(collections[0], args.index, args.count, profile),
@@ -243,10 +271,45 @@ def _run(args: argparse.Namespace) -> None:
     _execution(manifest, args.count, args.index, profile)
 
 
-def _combine(args: argparse.Namespace) -> None:
-    from coverage import Coverage, CoverageData
-    from coverage.exceptions import CoverageException
+def _shard_manifest(shard: Path, index: int, count: int, identity: dict[str, str]) -> dict[str, Any]:
+    if not shard.is_dir() or {path.name for path in shard.iterdir()} != {"manifest.json", "coverage"}:
+        raise ValueError("unexpected or missing shard files")
+    manifest: dict[str, Any] = json.loads((shard / "manifest.json").read_text(encoding="utf-8"))
+    if manifest["schema"] != 1 or manifest["index"] != index or manifest["count"] != count:
+        raise ValueError("incorrect shard identity")
+    if any(manifest.get(key) != value for key, value in identity.items()):
+        raise ValueError("shard belongs to a different checkout/run/attempt")
+    if _digest(shard / "coverage") != manifest["coverage_sha256"]:
+        raise ValueError("coverage checksum mismatch")
+    return manifest
 
+
+def _check_coverage(path: Path) -> None:
+    # The dependency-free gate subcommand runs without coverage installed.
+    from coverage import CoverageData  # noqa: PLC0415
+    from coverage.exceptions import CoverageException  # noqa: PLC0415
+
+    data = CoverageData(basename=str(path))
+    try:
+        data.read()
+        if not data.has_arcs() or not data.measured_files():
+            raise ValueError("shard lacks branch coverage data")
+    except CoverageException as error:
+        raise ValueError(f"invalid coverage database: {error}") from error
+
+
+def _combine_coverage(staging: Path) -> tuple[float, float]:
+    from coverage import Coverage  # noqa: PLC0415
+
+    combined = Coverage()
+    combined.combine(data_paths=[str(staging)], strict=True, keep=True)
+    combined.save()
+    total = combined.report(show_missing=True)
+    combined.xml_report(outfile="coverage.xml")
+    return total, combined.config.fail_under
+
+
+def _combine(args: argparse.Namespace) -> None:
     identity = _identity()
     # A failed validation must not leave a previous report available for publication.
     Path("coverage.xml").unlink(missing_ok=True)
@@ -254,74 +317,41 @@ def _combine(args: argparse.Namespace) -> None:
     root = args.input.resolve()
     if args.count < 1 or {path.name for path in root.iterdir()} != {f"shard-{i}" for i in range(args.count)}:
         raise ValueError("coverage artifacts do not match the complete expected shard set")
-    full_collection: list[str] | None = None
-    manifests: list[dict[str, Any]] = []
+    collections: list[list[str]] = []
+    durations: list[float] = []
     execution_errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="daydream-coverage-") as temporary:
         staging = Path(temporary)
         for index in range(args.count):
             shard = root / f"shard-{index}"
-            if not shard.is_dir() or {path.name for path in shard.iterdir()} != {"manifest.json", "coverage"}:
-                raise ValueError("unexpected or missing shard files")
-            manifest = json.loads((shard / "manifest.json").read_text(encoding="utf-8"))
-            if manifest["schema"] != 1 or manifest["index"] != index or manifest["count"] != args.count:
-                raise ValueError("incorrect shard identity")
-            if any(manifest.get(key) != value for key, value in identity.items()):
-                raise ValueError("shard belongs to a different checkout/run/attempt")
-            collection = _execution(manifest, args.count, index, profile, allow_failure=args.diagnostic)
+            manifest = _shard_manifest(shard, index, args.count, identity)
+            collections.append(_execution(manifest, args.count, index, profile, allow_failure=args.diagnostic))
             if args.diagnostic:
                 try:
                     _execution(manifest, args.count, index, profile)
                 except ValueError as error:
                     execution_errors.append(f"shard-{index}: {error}")
-            if full_collection is not None and collection != full_collection:
+            if collections[-1] != collections[0]:
                 raise ValueError("shards disagree on the full collection")
-            full_collection = collection
-            coverage = shard / "coverage"
-            if _digest(coverage) != manifest["coverage_sha256"]:
-                raise ValueError("coverage checksum mismatch")
-            data = CoverageData(basename=str(coverage))
-            try:
-                data.read()
-                if not data.has_arcs() or not data.measured_files():
-                    raise ValueError("shard lacks branch coverage data")
-            except CoverageException as error:
-                raise ValueError(f"invalid coverage database: {error}") from error
-            shutil.copyfile(coverage, staging / f".coverage.shard-{index}")
-            manifests.append(manifest)
-        combined = Coverage()
-        combined.combine(data_paths=[str(staging)], strict=True, keep=True)
-        combined.save()
-        total = combined.report(show_missing=True)
-        combined.xml_report(outfile="coverage.xml")
-        if execution_errors:
-            raise ValueError("diagnostic coverage only; " + "; ".join(execution_errors))
-        if total < combined.config.fail_under:
-            raise ValueError(f"combined coverage {total:.2f} is below {combined.config.fail_under}")
-    durations = [manifest["elapsed_seconds"] for manifest in manifests]
-    print(json.dumps({"shards": args.count, "tests": len(full_collection or []),
+            _check_coverage(shard / "coverage")
+            shutil.copyfile(shard / "coverage", staging / f".coverage.shard-{index}")
+            durations.append(manifest["elapsed_seconds"])
+        total, floor = _combine_coverage(staging)
+    if execution_errors:
+        raise ValueError("diagnostic coverage only; " + "; ".join(execution_errors))
+    if total < floor:
+        raise ValueError(f"combined coverage {total:.2f} is below {floor}")
+    print(json.dumps({"shards": args.count, "tests": len(collections[0]),
                       "shard_seconds": durations, "coverage": total}, sort_keys=True))
 
 
 def _gate(args: argparse.Namespace) -> None:
-    if args.mode == "baseline":
-        if args.baseline_result != "success" or any(
-            result != "skipped" for result in (args.static_result, args.shard_result, args.coverage_result)
-        ):
-            raise ValueError("baseline gate requires successful legacy job and skipped shard jobs")
-        return
-    if args.baseline_result != "skipped":
-        raise ValueError("unexpected legacy baseline job")
-    if args.static_result != "success":
-        raise ValueError("static gate did not succeed")
-    if args.mode == "full":
-        if args.shard_result != "success" or args.coverage_result != "success":
-            raise ValueError("full gate requires successful shards and combined coverage")
-    elif args.mode in {"basic", "reuse"}:
-        if args.shard_result != "skipped" or args.coverage_result != "skipped":
-            raise ValueError("basic/reuse gate requires skipped full-suite jobs")
-    else:
+    if args.mode not in _GATES:
         raise ValueError("unknown CI gate mode")
+    observed = (args.baseline_result, args.static_result, args.shard_result, args.coverage_result)
+    if observed != _GATES[args.mode]:
+        raise ValueError(f"{args.mode} gate requires baseline/static/shard/coverage results "
+                         f"{_GATES[args.mode]}, observed {observed}")
 
 
 def main() -> None:

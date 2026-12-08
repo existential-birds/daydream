@@ -23,11 +23,12 @@ def gh(*args: str) -> str:
     return subprocess.check_output(["gh", *args], text=True, timeout=60)
 
 
-def api(endpoint: str) -> Any:
-    return json.loads(gh("api", endpoint))
+def api(endpoint: str) -> dict[str, Any]:
+    value: dict[str, Any] = json.loads(gh("api", endpoint))
+    return value
 
 
-def save(path: Path, value: Any) -> None:
+def save(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2) + "\n")
 
@@ -38,15 +39,13 @@ def runs(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return [run for run in result["workflow_runs"] if run["head_sha"] == manifest["sha"]]
 
 
-def dispatch_title(dispatch_id: Any) -> str:
-    if not isinstance(dispatch_id, str):
-        raise ValueError("Missing benchmark dispatch UUID; cannot prove dispatch identity")
+def dispatch_title(dispatch_id: object) -> str:
     try:
-        valid = str(UUID(dispatch_id)) == dispatch_id
+        valid = isinstance(dispatch_id, str) and str(UUID(dispatch_id)) == dispatch_id
     except ValueError:
         valid = False
     if not valid:
-        raise ValueError("Invalid benchmark dispatch UUID")
+        raise ValueError("Missing or invalid benchmark dispatch UUID; cannot prove dispatch identity")
     return f"CI benchmark {dispatch_id}"
 
 
@@ -69,20 +68,37 @@ def resolve(manifest: dict[str, Any], path: Path, run_id: int | None = None) -> 
     print(run["html_url"])
 
 
-def launch(args: argparse.Namespace) -> None:
-    if args.manifest.exists():
-        manifest = json.loads(args.manifest.read_text())
-        if (manifest["repository"], manifest["ref"], manifest["sha"]) != (args.repo, args.ref, args.sha):
-            raise ValueError("Manifest belongs to another repository/ref/revision")
-    else:
-        manifest = {"schema": 1, "repository": args.repo, "ref": args.ref, "sha": args.sha, "runs": []}
+def _manifest(args: argparse.Namespace) -> dict[str, Any]:
+    if not args.manifest.exists():
+        return {"schema": 1, "repository": args.repo, "ref": args.ref, "sha": args.sha, "runs": []}
+    manifest: dict[str, Any] = json.loads(args.manifest.read_text())
+    if (manifest["repository"], manifest["ref"], manifest["sha"]) != (args.repo, args.ref, args.sha):
+        raise ValueError("Manifest belongs to another repository/ref/revision")
     if manifest.get("pending"):
         raise ValueError("Resolve the previous dispatch before launching another run")
+    return manifest
+
+
+def _discover(manifest: dict[str, Any], path: Path) -> None:
+    """Bounded discovery only: this wait never waits for pytest or CI."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            resolve(manifest, path)
+        except ValueError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
+        else:
+            return
+
+
+def launch(args: argparse.Namespace) -> None:
+    manifest = _manifest(args)
     # Resolve the remote branch immediately before each dispatch. A moved branch
     # must never silently create a different-revision benchmark treatment.
     for _ in range(args.repeat):
-        branch = api(f"repos/{args.repo}/commits/{args.ref}")
-        if branch["sha"] != args.sha:
+        if api(f"repos/{args.repo}/commits/{args.ref}")["sha"] != args.sha:
             raise ValueError("Remote ref moved from the requested benchmark SHA")
         before = [run["id"] for run in runs(manifest)]
         dispatch_id = str(uuid4())
@@ -90,16 +106,7 @@ def launch(args: argparse.Namespace) -> None:
         save(args.manifest, manifest)
         gh("workflow", "run", "ci.yml", "--repo", args.repo, "--ref", args.ref,
            "-f", f"test_jobs={args.jobs}", "-f", f"benchmark_id={dispatch_id}")
-        # Discovery only: this bounded wait never waits for pytest or CI.
-        deadline = time.monotonic() + 30
-        while True:
-            try:
-                resolve(manifest, args.manifest)
-                break
-            except ValueError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(2)
+        _discover(manifest, args.manifest)
 
 
 def timestamp(value: str) -> float:

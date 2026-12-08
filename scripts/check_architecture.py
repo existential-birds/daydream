@@ -54,6 +54,14 @@ ALLOWED_EXTERNAL_SEAM_PROTOCOLS = frozenset(
         "daydream/observability/config.py::TraceExporterFactory",
     }
 )
+# Stdlib/third-party override hooks the framework calls by name, which vulture cannot see.
+ALLOWED_FRAMEWORK_OVERRIDES = frozenset(
+    {
+        "daydream/github_app.py::method::do_GET",
+        "daydream/github_app.py::method::log_message",
+        "daydream/observability/runtime.py::method::on_end",
+    }
+)
 
 REMEDIATION_FILE_LOC = "Split this module along cohesive domain boundaries so every file stays <= 450 LOC."
 REMEDIATION_FUNC_LOC = "Extract cohesive helper functions so every function/method stays <= 60 LOC."
@@ -339,15 +347,17 @@ def _record_schema_assignment(rel: str, node: ast.Assign | ast.AnnAssign, snapsh
         snapshot.raw_schema_dicts.append(f"{rel}::{name}")
 
 
-def _scan_prod_node(rel: str, node: ast.AST, snapshot: ScanSnapshot, classes: list[_ClassSurface]) -> None:
+def _jsonschema_imports(rel: str, node: ast.AST) -> list[str]:
     if isinstance(node, ast.Import):
-        for alias in node.names:
-            if _is_jsonschema_module(alias.name):
-                snapshot.jsonschema_imports.append(f"{rel}::{alias.name}")
-    elif isinstance(node, ast.ImportFrom):
-        if _is_jsonschema_module(node.module):
-            snapshot.jsonschema_imports.append(f"{rel}::{node.module}")
-    elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+        return [f"{rel}::{alias.name}" for alias in node.names if _is_jsonschema_module(alias.name)]
+    if isinstance(node, ast.ImportFrom) and _is_jsonschema_module(node.module):
+        return [f"{rel}::{node.module}"]
+    return []
+
+
+def _scan_prod_node(rel: str, node: ast.AST, snapshot: ScanSnapshot, classes: list[_ClassSurface]) -> None:
+    snapshot.jsonschema_imports.extend(_jsonschema_imports(rel, node))
+    if isinstance(node, (ast.Assign, ast.AnnAssign)):
         _record_schema_assignment(rel, node, snapshot)
     elif isinstance(node, ast.ClassDef):
         classes.append(_class_surface(rel, node))
@@ -426,11 +436,10 @@ def _scan_prod_vulture(root: Path) -> list[str]:
         raise ArchitectureCheckError(f"prod-only vulture scan failed with exit code {scanner.exit_code}")
     entries: set[str] = set()
     for item in scanner.get_unused_code(min_confidence=VULTURE_MIN_CONFIDENCE):
-        if item.typ not in VULTURE_PROD_TYPES:
-            continue
         rel = Path(item.filename).resolve().relative_to(resolved_root).as_posix()
         entries.add(f"{rel}::{item.typ}::{item.name}")
-    return sorted(entries)
+    return sorted(entry for entry in entries if entry.split("::")[1] in VULTURE_PROD_TYPES
+                  and entry not in ALLOWED_FRAMEWORK_OVERRIDES)
 
 
 def scan_repository(root: Path) -> ScanSnapshot:
