@@ -1,9 +1,7 @@
 """Backend-failure classification and the bounded retry ladder's delay policy.
 
-One module owns which failures may retry (``classify_failure``), how a native error
-message maps to a category (``message_category``), the per-backend retry settings
-and the delay before the next attempt. Explicit permanent conditions take precedence
-over transient message hints; exception text goes through the shared safe conversion.
+Explicit permanent conditions take precedence over transient message hints;
+exception text goes through the shared safe conversion.
 """
 
 from __future__ import annotations
@@ -11,12 +9,15 @@ from __future__ import annotations
 import math
 import random
 import re
-from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from daydream.diagnostics import exception_text
 from daydream.json_utils import extract_json
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 class FailureClass(StrEnum):
@@ -33,9 +34,6 @@ class FailureClass(StrEnum):
     NOT_RETRYABLE = "NOT_RETRYABLE"
 
 
-_PERMANENT = frozenset({FailureClass.AUTH_CONFIG, FailureClass.SCHEMA, FailureClass.TOOL_POLICY,
-                        FailureClass.PERMANENT, FailureClass.NOT_RETRYABLE})
-# Backend diagnostic categories that name a transient class; the stream families are transport failures.
 _TRANSIENT = {"RATE_LIMIT": FailureClass.RATE_LIMIT, "SERVER_ERROR": FailureClass.SERVER_ERROR,
               "TIMEOUT": FailureClass.TIMEOUT, "TRANSPORT": FailureClass.TRANSPORT,
               "STREAM_DROP": FailureClass.TRANSPORT, "STREAM_TRUNCATION": FailureClass.TRANSPORT}
@@ -82,11 +80,9 @@ class RetryPolicy:
     max_delay_s: float
 
     def __post_init__(self) -> None:
-        if self.attempts < 0:
-            raise ValueError("retry attempts must be >= 0")
-        for label, value in (("base", self.base_delay_s), ("max", self.max_delay_s)):
-            if not math.isfinite(value) or value < 0:
-                raise ValueError(f"retry {label} delay must be finite and >= 0")
+        delays = (self.base_delay_s, self.max_delay_s)
+        if self.attempts < 0 or not all(math.isfinite(value) and value >= 0 for value in delays):
+            raise ValueError("retry attempts and delays must be finite and >= 0")
         if self.base_delay_s > self.max_delay_s:
             raise ValueError(f"retry_base_delay_s ({self.base_delay_s}) must not exceed "
                              f"retry_max_delay_s ({self.max_delay_s})")
@@ -95,8 +91,7 @@ class RetryPolicy:
 def retry_policy_from_environment(environment: Mapping[str, str], *, backend: str) -> RetryPolicy:
     """Read the operator's attempt count; delays are fixed per backend."""
     raw = environment.get("DAYDREAM_PI_RETRY_ATTEMPTS", "20")
-    attempts = int(raw) if raw.isdigit() else 20
-    return RetryPolicy(attempts=attempts, base_delay_s=10.0 if backend == "pi" else 2.0, max_delay_s=120.0)
+    return RetryPolicy(int(raw) if raw.isdigit() else 20, 10.0 if backend == "pi" else 2.0, 120.0)
 
 
 def message_category(message: str) -> str:
@@ -105,43 +100,28 @@ def message_category(message: str) -> str:
     return next((category for category, pattern in _MESSAGE_CATEGORIES if pattern.search(lower)), "UNKNOWN")
 
 
-def _declared_class(value: object) -> FailureClass | None:
-    if isinstance(value, FailureClass):
-        return value
-    if isinstance(value, str):
-        return next((member for member in FailureClass if value in {member.value, member.name}), None)
-    return None
-
-
-def _permanent_class(exc: BaseException, category: str) -> FailureClass | None:
-    """A declared class, policy stop, permanent category, flag or message; host attributes come first."""
-    if (declared := _declared_class(getattr(exc, "failure_class", None))) is not None:
-        return declared
-    if getattr(exc, "tool_policy_stop", False):
-        return FailureClass.TOOL_POLICY
-    if category in {FailureClass.AUTH_CONFIG, FailureClass.SCHEMA}:
-        return FailureClass(category)
-    if getattr(exc, "permanent", False) or _PERMANENT_MESSAGE.search(exception_text(exc) or ""):
-        return FailureClass.PERMANENT
-    return None
-
-
 def _failure_class(exc: BaseException) -> FailureClass:
+    """A declared class, a permanent category or message, then the retryable flag and transient category."""
+    declared = getattr(exc, "failure_class", None)
+    if isinstance(declared, FailureClass):
+        return declared
     raw = getattr(exc, "category", None)
     category = raw.upper() if isinstance(raw, str) else ""
-    if (permanent := _permanent_class(exc, category)) is not None:
-        return permanent
+    if category in {FailureClass.AUTH_CONFIG, FailureClass.SCHEMA}:
+        return FailureClass(category)
+    if _PERMANENT_MESSAGE.search(exception_text(exc) or ""):
+        return FailureClass.PERMANENT
     if getattr(exc, "retryable", False):
         return _TRANSIENT.get(category, FailureClass.SERVER_ERROR)
-    # Without a retryable flag, a transient category decides.
+    # Without a retryable attribute, a transient category decides.
     return FailureClass.NOT_RETRYABLE if hasattr(exc, "retryable") else _TRANSIENT.get(
         category, FailureClass.NOT_RETRYABLE)
 
 
 def classify_failure(exc: BaseException) -> RetryDecision:
-    """Classify *exc*: declared class, policy stop, permanent category/flag/message, then transient."""
+    """Classify *exc*; only the transient classes may retry."""
     failure_class = _failure_class(exc)
-    return RetryDecision(failure_class, failure_class not in _PERMANENT)
+    return RetryDecision(failure_class, failure_class in _TRANSIENT.values())
 
 
 def decode_retry_seconds(raw: object) -> float | None:
@@ -155,19 +135,18 @@ def decode_retry_seconds(raw: object) -> float | None:
     return value if math.isfinite(value) and value >= 0 else None
 
 
+def _member(value: object, key: str) -> object:
+    return value.get(key) if isinstance(value, dict) else None
+
+
 def parse_message_retry_hint(message: str) -> float | None:
-    """A structured ``metadata.headers.Retry-After`` value wins; the plain-text token is the fallback."""
-    payload = extract_json(message) if message else None
-    metadata = payload.get("metadata") if isinstance(payload, Mapping) else None
-    headers = metadata.get("headers") if isinstance(metadata, Mapping) else None
-    if isinstance(headers, Mapping):
-        for key, value in headers.items():
-            if isinstance(key, str) and key.strip().lower() == "retry-after":
-                hint = decode_retry_seconds(value)
-                if hint is not None:
-                    return hint
+    """A valid structured ``metadata.headers.Retry-After`` wins; the plain-text token is the fallback."""
+    headers = _member(_member(extract_json(message) if message else None, "metadata"), "headers")
+    hints = [decode_retry_seconds(value) for key, value in headers.items()
+             if str(key).strip().lower() == "retry-after"] if isinstance(headers, dict) else []
     match = _RETRY_HINT.search(message)
-    return decode_retry_seconds(match.group(1)) if match else None
+    return next((hint for hint in hints if hint is not None),
+                decode_retry_seconds(match.group(1)) if match else None)
 
 
 def retry_hint(exc: BaseException) -> float | None:
@@ -186,10 +165,8 @@ def sample_retry_delay(cap: float) -> float:
 def plan_retry_delay(policy: RetryPolicy, *, attempt: int, deadline_remaining_s: float | None,
                      hint: float | None) -> float | None:
     """A hint is waited in full unless it outlasts the deadline (None); otherwise capped jitter."""
+    remaining = math.inf if deadline_remaining_s is None else deadline_remaining_s
     if hint is not None:
-        return None if deadline_remaining_s is not None and hint > deadline_remaining_s else max(hint, 0.0)
-    cap = min(policy.base_delay_s * (2 ** attempt), policy.max_delay_s)
-    if deadline_remaining_s is not None:
-        cap = min(cap, deadline_remaining_s)
-    cap = max(cap, 0.0)
+        return None if hint > remaining else hint
+    cap = max(min(policy.base_delay_s * (2 ** attempt), policy.max_delay_s, remaining), 0.0)
     return float(min(sample_retry_delay(cap), cap))

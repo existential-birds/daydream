@@ -1,52 +1,46 @@
-"""Tests for the OpenAI cost-synthesis price table."""
+"""Tests for the cost-synthesis price table and user overrides."""
 
 from datetime import date
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from daydream.pricing import MODEL_PRICES, ModelPrice, compute_cost_from_totals, effective_prices
 
+if TYPE_CHECKING:
+    from pathlib import Path
 
-def test_claude_sonnet_5_uses_the_rate_in_effect_on_the_usage_date() -> None:
+
+def test_dated_and_long_context_rates_apply_to_the_usage() -> None:
     """Introductory pricing lasts through 2026-08-31; an omitted date uses standard rates."""
-    def cost(effective_date: date | None = None) -> float | None:
-        return compute_cost_from_totals("claude-sonnet-5", total_input_tokens=2_000_000, cached_input_tokens=1_000_000,
+    def cost(model: str = "claude-sonnet-5", effective_date: date | None = None) -> float | None:
+        return compute_cost_from_totals(model, total_input_tokens=2_000_000, cached_input_tokens=1_000_000,
                                         output_tokens=1_000_000, effective_date=effective_date)
 
-    assert cost(date(2026, 8, 31)) == pytest.approx(12.20)
-    assert cost(date(2026, 9, 1)) == pytest.approx(18.30)
-    assert cost() == pytest.approx(18.30)
+    assert cost(effective_date=date(2026, 8, 31)) == pytest.approx(12.20)
+    assert cost(effective_date=date(2026, 9, 1)) == cost() == pytest.approx(18.30)
+    # 2M > 272k context doubles input rates and scales output by 1.5; unknown models are unpriced.
+    assert cost("gpt-6.1-sol") == pytest.approx(1 * 2.00 * 2 + 1 * 0.10 * 2 + 1 * 10.00 * 1.5)
+    assert cost("unknown-model") is None
 
 
-# --- User-overridable pricing -------------------------------------------------
-
-
-def _write(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    return path
-
-
-def test_effective_prices_skip_invalid_entries_and_unresolvable_home(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+def test_effective_prices_merge_valid_overrides_and_skip_invalid_entries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    prices_file = _write(tmp_path / "prices.toml",
+    prices_file = tmp_path / "prices.toml"
+    prices_file.write_text(
         '[prices."has-output"]\noutput = 5.0\n[prices."neg"]\ninput = -1.0\noutput = 2.0\n'
-        '[prices."nan-model"]\ninput = nan\noutput = 2.0\n[prices."ok"]\ninput = 1.0\noutput = 2.0\n',
-    )
+        '[prices."nan-model"]\ninput = nan\noutput = 2.0\n[prices."flag"]\ninput = true\noutput = 2.0\n'
+        '[prices."ok"]\ninput = 1\noutput = 2.0\n[prices."gpt-5.5"]\ninput = 1.0\ncached_input = 0.5\noutput = 2.0\n',
+        encoding="utf-8")
     with caplog.at_level("WARNING"):
         loaded = effective_prices({"DAYDREAM_PRICES_FILE": str(prices_file)})
-    assert loaded == {**MODEL_PRICES, "ok": ModelPrice(input=1.0, cached_input=1.0, output=2.0)}
-    assert any("'has-output' missing required field 'input'" in rec.message for rec in caplog.records)
-    assert any("'neg' field 'input' is negative" in rec.message for rec in caplog.records)
-    assert any("'nan-model' field 'input' is non-finite" in rec.message for rec in caplog.records)
-    monkeypatch.delenv("DAYDREAM_PRICES_FILE", raising=False)
-
-    def _raise() -> Path:
-        raise RuntimeError("Could not determine home directory.")
-
-    monkeypatch.setattr(Path, "home", staticmethod(_raise))
-    with caplog.at_level("WARNING"):
-        loaded = effective_prices()
-    assert loaded == MODEL_PRICES
-    assert any("could not resolve home directory" in rec.message.lower() for rec in caplog.records)
+    assert loaded == {**MODEL_PRICES, "ok": ModelPrice(input=1.0, cached_input=1.0, output=2.0),
+                      "gpt-5.5": ModelPrice(input=1.0, cached_input=0.5, output=2.0)}
+    skipped = {model for model in ("has-output", "neg", "nan-model", "flag")
+               if any(f"{model!r} is invalid" in record.message for record in caplog.records)}
+    assert skipped == {"has-output", "neg", "nan-model", "flag"}
+    (tmp_path / ".daydream").mkdir()
+    prices_file.rename(tmp_path / ".daydream" / "prices.toml")
+    assert effective_prices({"HOME": str(tmp_path)})["ok"] == ModelPrice(1.0, 1.0, 2.0)
+    assert effective_prices({}) == MODEL_PRICES

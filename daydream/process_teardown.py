@@ -25,11 +25,7 @@ class ProcessCleanupTimeout(TimeoutError):
 
 
 async def observe_process_exit(proc: asyncio.subprocess.Process) -> int:
-    """Observe the child's exit independently of inherited pipe disconnection.
-
-    A registered ``Process.wait()`` waiter can stay pending after the child watcher
-    sets returncode until every inherited pipe disconnects; poll the public returncode.
-    """
+    """Poll the public returncode: a ``Process.wait()`` waiter can outlive the exit until inherited pipes close."""
     while proc.returncode is None:
         await asyncio.sleep(0.01)
     return proc.returncode
@@ -43,19 +39,16 @@ def _signal_group(proc: asyncio.subprocess.Process, sig: int) -> None:
 
 
 def _close_pipes(proc: asyncio.subprocess.Process, *, close_transport: bool = True) -> None:
-    """Close the fd-owning transport (or only its pipes) and stdin, even without StreamReader EOF.
+    """Close the fd-owning transport and stdin, even without StreamReader EOF.
 
-    Closing the whole transport calls ``Popen.poll()``, which can reap a killed child
-    before asyncio's watcher and turn its status into 255, so a pending exit closes pipes only.
+    Closing the transport calls ``Popen.poll()``, which can reap a killed child before
+    asyncio's watcher and turn its status into 255, so a pending exit closes only the pipes.
     """
     transport = getattr(proc, "_transport", None)
-    if transport is not None and close_transport:
-        transport.close()
-    elif transport is not None:
-        for fd in (0, 1, 2):
-            pipe = transport.get_pipe_transport(fd)
-            if pipe is not None:
-                pipe.close()
+    pipes = [transport] if close_transport else [transport and transport.get_pipe_transport(fd) for fd in (0, 1, 2)]
+    for pipe in pipes:
+        if pipe is not None:
+            pipe.close()
     if proc.stdin is not None:
         proc.stdin.close()
 
