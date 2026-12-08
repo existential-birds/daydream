@@ -1,4 +1,5 @@
 """Real Git/gh setup tests; only the live browser and manifest code exchange are replaced."""
+
 import html
 import json
 import re
@@ -183,18 +184,20 @@ def test_land_workflows_warns_before_overwriting_customized_workflow(
     fake_gh.set_response("POST", "repos/o/r/pulls", {"html_url": "https://github.com/o/r/pull/5"})
 
     review_template = next(t for t in workflow_template_files() if t.name == "daydream-review.yml")
-    url = bot_setup.land_workflows(repo_with_origin, branch="daydream/setup-bot", commit=_RELEASE_COMMIT,
-                                   repository="o/r")
+    url = bot_setup.land_workflows(
+        repo_with_origin, branch="daydream/setup-bot", commit=_RELEASE_COMMIT, repository="o/r"
+    )
 
     assert url == "https://github.com/o/r/pull/5"
     assert any("daydream-review.yml" in w and "intentionally unsupported" in w for w in warnings)
     assert (workflows_dir / "daydream-review.yml").read_text() == render_workflow(review_template, _RELEASE_COMMIT)
 
 
-
-
 def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
-    fake_gh: FakeGh, repo_with_origin: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    fake_gh: FakeGh,
+    repo_with_origin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Run the setup CLI with real Git/gh and a minted PEM; replace only the browser exchange.
 
@@ -237,7 +240,9 @@ def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
     wf = repo_with_origin / ".github/workflows"
     # Producer and poster install the release that ran setup, at its tag's commit.
     assert {p.name: re.findall(r"existential-birds/daydream@(\S+)", p.read_text()) for p in wf.glob("*.yml")} == {
-        "daydream-review.yml": [_RELEASE_COMMIT], "daydream-post.yml": [_RELEASE_COMMIT], "daydream-command.yml": [],
+        "daydream-review.yml": [_RELEASE_COMMIT],
+        "daydream-post.yml": [_RELEASE_COMMIT],
+        "daydream-command.yml": [],
     }
     # The bot goes live on merge: a reviewable PR was opened on a non-default branch.
     assert [call.payload["head"] for call in fake_gh.calls("POST", "repos/o/r/pulls")] == ["daydream/setup-bot"]
@@ -245,8 +250,11 @@ def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
     assert GitRepo(repo_with_origin).current_branch() != GitRepo(repo_with_origin).default_branch()
     assert "https://github.com/o/r/pull/5" in capsys.readouterr().out
 
+
 def test_setup_fails_cleanly_when_key_absent_and_noninteractive(
-    fake_gh: FakeGh, repo_with_origin: Path, monkeypatch: pytest.MonkeyPatch,
+    fake_gh: FakeGh,
+    repo_with_origin: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A missing key with non-TTY input must fail before registration or secret deposit."""
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
