@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import itertools
 import json
 import shlex
 import sys
+import threading
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -35,10 +38,13 @@ from daydream.backends import (
 )
 from daydream.backends.claude import ClaudeAgentError, ClaudeBackend
 from daydream.config import TEST_WALL_BUDGET_S
-from daydream.host_tools import HostToolBinding, HostToolEndpoint
+from daydream.host_tools import HostTool, HostToolBinding, HostToolEndpoint, HostToolFatal
 from daydream.prompts import grounding
 from daydream.retry import RetryPolicy
+from daydream.review_budget import BudgetLedger
 from tests.harness.claude_provider import (
+    MODEL,
+    LoopbackProvider,
     MockAssistantMessage,
     MockResultMessage,
     MockTextBlock,
@@ -46,10 +52,14 @@ from tests.harness.claude_provider import (
     MockToolResultBlock,
     MockToolUseBlock,
     MockUserMessage,
+    Turn,
+    claude_cli_env,
     patch_claude_sdk,
     scripted_client,
+    tool,
 )
 from tests.harness.fake_cli_process import collect
+from tests.harness.fake_clock import FakeClock
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -57,6 +67,8 @@ if TYPE_CHECKING:
     from claude_agent_sdk import ClaudeAgentOptions
     from claude_agent_sdk.types import ModelUsage
     from pydantic import JsonValue
+
+    from daydream.backends.host_endpoint import McpHostEndpoint
 
 
 type Payload = dict[str, Any]
@@ -436,8 +448,9 @@ _VERDICT: dict[str, JsonValue] = {"type": "object", "properties": {"verdict": {"
                                   "required": ["verdict"], "additionalProperties": False}
 
 
-def _hosted(binding: HostToolBinding, prompt: str = "Inspect") -> AgentRequest:
-    return AgentRequest(prompt, output=HostToolOutput(_VERDICT, binding), read_only=True, persist_session=False)
+def _hosted(binding: HostToolBinding, prompt: str = "Inspect", instructions: str | None = None) -> AgentRequest:
+    return AgentRequest(prompt, output=HostToolOutput(_VERDICT, binding), read_only=True, persist_session=False,
+                        instructions=instructions)
 
 
 class _Endpoint(HostToolEndpoint):  # the hook's view of an attempt; the shared MCP server is not under test
@@ -495,3 +508,85 @@ async def test_policy_hook_charges_only_its_own_attempt_and_fails_closed(
         assert _is_denied(await _decide(third.options, read))
         assert broken.fatal_error is not None
         assert broken.fatal_error.code == "callback_failed"
+
+
+_LOOKUP: dict[str, JsonValue] = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"],
+                                 "additionalProperties": False}
+
+
+def _source_binding(repo: Path, owner: str) -> HostToolBinding:
+    return HostToolBinding(budget=BudgetLedger(owner, deadline=clock.monotonic() + 60, limit=8),
+                           accept=lambda value: {"final": value["verdict"]}, host_tools={"review_source": HostTool(
+                               _LOOKUP, lambda arguments: {"content": (repo / str(arguments["path"])).read_text()})})
+
+
+@dataclass
+class _Script:
+    """MAIN looks up source, submits, then settles or fails natively; it continues only after SIBLING closed."""
+
+    route: str
+    steps: dict[str, int] = field(default_factory=dict)
+    sibling_closed: threading.Event = field(default_factory=threading.Event)
+
+    def respond(self, body: Payload) -> Turn:
+        role = "SIBLING" if "SIBLING" in json.dumps(body.get("system")) else "MAIN"
+        step = self.steps[role] = self.steps.get(role, 0) + 1
+        if role == "SIBLING":
+            return tool("other", "mcp__daydream__review_source", {"path": "source.py"}) if step == 1 else Turn(
+                text="stopped")
+        assert step != 2 or self.sibling_closed.wait(60)
+        return [tool("look", "mcp__daydream__review_source", {"path": "source.py"}),
+                tool("final", "mcp__daydream__structured_output", {"verdict": "concern"}),
+                Turn(error_status=400) if self.route == "failed" else Turn(text="done")][min(step, 3) - 1]
+
+
+@pytest.mark.parametrize("route", ["settled", "failed"])
+async def test_host_tools_through_the_real_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str) -> None:
+    """The bundled CLI against a loopback provider: host tools are ready before any provider request; abandoning
+    a sibling revokes only its own attempt; a native failure after acceptance never settles; a registration fault
+    starts no provider work."""
+    (tmp_path / "source.py").write_text("SOURCE_CANARY\n")
+    FakeClock(monotonic_value=100.0).install(monkeypatch)
+    script = _Script(route)
+    provider = LoopbackProvider(script.respond)
+    backend = ClaudeBackend(model=MODEL, execution_input=BackendExecutionInput.from_environment(
+        claude_cli_env(monkeypatch, provider, tmp_path / "home"), backend="claude"))
+    main, sibling = _source_binding(tmp_path, "main"), _source_binding(tmp_path, "sibling")
+
+    async def abandon() -> None:
+        stream = backend.execute(tmp_path, _hosted(sibling, instructions="SIBLING assignment"))
+        try:
+            async for event in stream:
+                if isinstance(event, ToolStartEvent):
+                    break
+            await stream.aclose()
+        finally:
+            script.sibling_closed.set()
+
+    with provider.serving():
+        events, _ = await asyncio.gather(_run(backend, tmp_path, _hosted(main, instructions="MAIN assignment")),
+                                         abandon(), return_exceptions=True)
+        if route == "failed":
+            assert (isinstance(events, ClaudeAgentError), "400" in str(events)) == (True, True)
+            serve = _Invocation.__value__.serve
+
+            def misregistered(self: _Invocation, endpoint: McpHostEndpoint) -> None:
+                serve(self, endpoint)
+                self.options.mcp_servers = {"daydream": {"type": "http", "url": endpoint.mcp_url,
+                                                         "headers": {"Authorization": "Bearer wrong"}}}
+
+            monkeypatch.setattr(_Invocation.__value__, "serve", misregistered)
+            before, broken = len(provider.requests), _source_binding(tmp_path, "broken")
+            with pytest.raises(HostToolFatal) as refused:
+                await _run(backend, tmp_path, _hosted(broken))
+            assert (refused.value.code, len(provider.requests), broken.calls) == ("native_readiness", before, 0)
+        else:
+            results = [e.structured_output for e in cast("list[AgentEvent]", events) if isinstance(e, ResultEvent)]
+            assert results == [{"final": "concern"}]
+    main_requests = [body for body in provider.requests if "MAIN" in json.dumps(body.get("system"))]
+    offered = {item["name"]: item.get("input_schema") for item in main_requests[0]["tools"]}
+    assert (offered["mcp__daydream__review_source"], offered["mcp__daydream__structured_output"]) == (_LOOKUP, _VERDICT)
+    assert "SOURCE_CANARY" in json.dumps(main_requests[1]["messages"][-1])
+    assert (main.accepted_result, main.native_settled, main.cleanup_complete) == (
+        {"final": "concern"}, route == "settled", True)
+    assert (sibling.authority_open, sibling.accepted, sibling.cleanup_complete) == (False, False, True)
