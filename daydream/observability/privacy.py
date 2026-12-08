@@ -10,7 +10,7 @@ import re
 import traceback
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from urllib.parse import unquote_to_bytes
 
 from daydream.redaction import environment_secrets, redact
@@ -18,77 +18,54 @@ from daydream.redaction import environment_secrets, redact
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
-#: Resource keys whose values are treated as credentials: the key is retained
-#: but the value is replaced before export. Key names themselves never carry
-#: secrets; values under these names do. The stems match credential-denoting
-#: names (``api_key``, ``AUTH_TOKEN``, ``secret``, ``bearer``) without claiming
-#: every key-shaped name such as ``unicode.key``.
-_RESOURCE_SECRET_KEY = re.compile(r"api[_-]?key|auth|token|secret|passw(or)?d|credential|bearer|private[_-]?key", re.I)
+    from pydantic import JsonValue
 
-#: Fixed diagnostic for a rejected operator resource variable. It never echoes
-#: a pair, key, or value fragment.
+#: Resource keys whose values are credentials: the key is retained but the value is replaced before
+#: export. The stems match credential-denoting names (``api_key``, ``AUTH_TOKEN``, ``secret``,
+#: ``bearer``) without claiming every key-shaped name such as ``unicode.key``.
+_RESOURCE_SECRET_KEY = re.compile(r"api[_-]?key|auth|token|secret|passw(or)?d|credential|bearer|private[_-]?key", re.I)
+#: Fixed diagnostic for a rejected operator resource variable; it never echoes a pair, key or value.
 RESOURCE_DIAGNOSTIC = (
     "OTEL_RESOURCE_ATTRIBUTES ignored: malformed, invalid, or duplicate operator resource settings; "
     "using Daydream defaults"
 )
 
 
-
-
 class ResourceParseError(ValueError):
     """A strict operator-resource parse failure; never carries input fragments."""
 
 
-def _percent_decode(text: str) -> str:
-    """Decode OTel-style percent escapes strictly as UTF-8; no lenient fallback."""
+def _decoded(text: str) -> str:
+    """Decode OTel-style percent escapes strictly as UTF-8, rejecting control characters."""
     if re.search(r"%(?![0-9A-Fa-f]{2})", text):
-        raise ResourceParseError()
+        raise ResourceParseError
     try:
-        return unquote_to_bytes(text).decode("utf-8")
+        decoded = unquote_to_bytes(text).decode("utf-8")
     except UnicodeDecodeError:
-        raise ResourceParseError() from None
-
-
-def _has_control_character(text: str) -> bool:
-    return any(ord(char) < 32 or ord(char) == 127 for char in text)
+        raise ResourceParseError from None
+    if any(ord(char) < 32 or ord(char) == 127 for char in decoded):
+        raise ResourceParseError
+    return decoded
 
 
 def parse_operator_resource_attributes(raw: str) -> dict[str, str]:
-    """Decode string attributes; reject the whole variable on malformed input.
-
-    Reject malformed pairs/escapes, empty keys, controls, and duplicate decoded keys.
-    """
+    """Decode string attributes; reject the whole variable on malformed pairs or escapes, empty keys,
+    controls, or duplicate decoded keys."""
     attributes: dict[str, str] = {}
-    if not raw:
-        return attributes
-    for pair in raw.split(","):
-        if not pair:
-            continue
+    for pair in filter(None, raw.split(",")):
         key, separator, value = pair.partition("=")
-        if not separator:
-            raise ResourceParseError()
-        decoded_key = _percent_decode(key)
-        decoded_value = _percent_decode(value)
-        if not decoded_key or _has_control_character(decoded_key) or _has_control_character(decoded_value):
-            raise ResourceParseError()
-        if decoded_key in attributes:
-            raise ResourceParseError()
-        attributes[decoded_key] = decoded_value
+        decoded_key = _decoded(key)
+        if not separator or not decoded_key or decoded_key in attributes:
+            raise ResourceParseError
+        attributes[decoded_key] = _decoded(value)
     return attributes
 
 
-def sanitize_operator_resource_attributes(
-    attributes: Mapping[str, str], policy: PrivacyPolicy
-) -> dict[str, str]:
+def sanitize_operator_resource_attributes(attributes: Mapping[str, str], policy: PrivacyPolicy) -> dict[str, str]:
     """Copy attributes with secret-key values replaced and literal credentials scrubbed."""
-    sanitized: dict[str, str] = {}
-    for key, value in attributes.items():
-        safe_key = policy.text(key)
-        if _RESOURCE_SECRET_KEY.search(safe_key):
-            sanitized[safe_key] = "[REDACTED_CREDENTIAL]"
-        else:
-            sanitized[safe_key] = policy.text(value)
-    return sanitized
+    safe = {policy.text(key): value for key, value in attributes.items()}
+    return {key: "[REDACTED_CREDENTIAL]" if _RESOURCE_SECRET_KEY.search(key) else policy.text(value)
+            for key, value in safe.items()}
 
 
 class PrivacyPolicy:
@@ -102,12 +79,12 @@ class PrivacyPolicy:
         """Scrub free text before it crosses the telemetry boundary."""
         return redact(value, literals=self._secrets).value
 
-    def value(self, value: Any) -> Any:
+    def value(self, value: object) -> JsonValue:
         """Build a JSON-safe sanitized copy; arbitrary objects fail closed."""
         try:
-            # Serialization rejects unsupported objects and detects cycles before
-            # the shared redactor sees them. Never use repr/default=str.
-            plain = json.loads(json.dumps(value, allow_nan=False))
+            # Serialization rejects unsupported objects and detects cycles before the shared redactor
+            # sees them. Never use repr/default=str.
+            plain: JsonValue = json.loads(json.dumps(value, allow_nan=False))
         except (TypeError, ValueError, RecursionError):
             return "[UNSERIALIZABLE]"
         return redact(plain, literals=self._secrets).value
@@ -120,24 +97,18 @@ class PrivacyPolicy:
 _diagnostic_policy: ContextVar[PrivacyPolicy | None] = ContextVar("daydream_telemetry_diagnostics", default=None)
 
 
-def _sanitize_record(record: logging.LogRecord, policy: PrivacyPolicy) -> None:
-    """Replace a telemetry record's message with policy-scrubbed text and drop raw arguments."""
+def _safe_message(record: logging.LogRecord, policy: PrivacyPolicy) -> str:
     if not policy.capture_content:
-        record.msg = "Telemetry transport diagnostic (content capture disabled)"
-    else:
-        try:
-            message = record.getMessage()
-            if record.exc_info:
-                message += "\n" + "".join(traceback.format_exception(*record.exc_info))
-            if record.stack_info:
-                message += "\n" + record.stack_info
-            record.msg = policy.text(message)
-        except Exception:  # noqa: BLE001 - an unformattable diagnostic must not escape raw
-            record.msg = "Telemetry diagnostic could not be formatted safely"
-    record.args = ()
-    record.exc_info = None
-    record.exc_text = None
-    record.stack_info = None
+        return "Telemetry transport diagnostic (content capture disabled)"
+    try:
+        message = record.getMessage()
+        if record.exc_info:
+            message += "\n" + "".join(traceback.format_exception(*record.exc_info))
+        if record.stack_info:
+            message += "\n" + record.stack_info
+    except Exception:  # noqa: BLE001 - an unformattable diagnostic must not escape raw
+        return "Telemetry diagnostic could not be formatted safely"
+    return policy.text(message)
 
 
 @functools.cache
@@ -148,7 +119,9 @@ def _install_diagnostic_boundary() -> None:
         record = previous(*args, **kwargs)
         policy = _diagnostic_policy.get()
         if policy is not None and record.name.startswith(("opentelemetry", "traceloop", "requests", "urllib3")):
-            _sanitize_record(record, policy)
+            # Replace the message with policy-scrubbed text and drop raw arguments.
+            record.msg, record.args = _safe_message(record, policy), ()
+            record.exc_info = record.exc_text = record.stack_info = None
         return record
 
     logging.setLogRecordFactory(factory)

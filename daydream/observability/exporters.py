@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import TypedDict
 from urllib.parse import urlsplit
 
 import httpx
@@ -84,6 +84,14 @@ class AckFailed:
 type AckOutcome = AckOk | AckRejected | AckRetryable | AckFailed
 
 
+class LedgerSnapshot(TypedDict):
+    delivered: int
+    rejected: int
+    unverified: int
+    warning: bool
+    diagnostics: list[str]
+
+
 class DeliveryLedger:
     """Thread-safe per-destination delivered/rejected/unverified record."""
 
@@ -107,7 +115,7 @@ class DeliveryLedger:
                     self.diagnostics = (*self.diagnostics[-7:], diagnostic)
             return SpanExportResult.FAILURE
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self) -> LedgerSnapshot:
         with self._lock:
             return {"delivered": self.delivered, "rejected": self.rejected, "unverified": self.unverified,
                     "warning": self.warning, "diagnostics": list(self.diagnostics)}
@@ -227,7 +235,7 @@ class OtlpHttpExporter(SpanExporter):
                 ack = self._read_ack(response, deadline)
         except httpx.TimeoutException:
             return AckFailed("OTLP_DEADLINE_EXCEEDED_AFTER_SEND")  # ambiguous: never retried
-        except Exception:  # sanitized transport failure seam
+        except Exception:  # noqa: BLE001 - every transport failure becomes one sanitized diagnostic
             return AckFailed("OTLP_CONNECTION_FAILED")
         if response.is_redirect:
             _logger.warning("Trace destination redirected; configure its final endpoint")
@@ -259,7 +267,7 @@ class OtlpHttpExporter(SpanExporter):
         if client is not None:
             client.close()
 
-    def delivery_snapshot(self) -> dict[str, Any]:
+    def delivery_snapshot(self) -> LedgerSnapshot:
         return self.ledger.snapshot()
 
 
@@ -346,11 +354,11 @@ def _otlp_settings() -> tuple[str, float, bool]:
         endpoint = _validated_endpoint(shared, "OTEL_EXPORTER_OTLP_ENDPOINT") + "/v1/traces"
     try:
         timeout = float(_otel("TIMEOUT", "10") or "")
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError
     except ValueError:
+        timeout = math.nan
+    if not math.isfinite(timeout) or timeout <= 0:
         raise ObservabilityError("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT / OTEL_EXPORTER_OTLP_TIMEOUT must be a finite "
-                                 "positive number of seconds") from None
+                                 "positive number of seconds")
     if (compression := _otel("COMPRESSION", "none")) not in ("none", "gzip"):
         raise ObservabilityError("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION / OTEL_EXPORTER_OTLP_COMPRESSION must be "
                                  "'none' or 'gzip'")
@@ -430,9 +438,9 @@ def _langsmith_attributes(attributes: dict[str, AttributeValue]) -> dict[str, At
         added["langsmith.metadata.ls_agent_type"] = role
     if kind == "attempt":
         added["langsmith.metadata.invocation_aggregate"] = True
-        usage: dict[str, Any] = _renamed(attributes, (
+        usage: dict[str, AttributeValue | dict[str, AttributeValue]] = {**_renamed(attributes, (
             ("gen_ai.usage.input_tokens", "input_tokens"), ("gen_ai.usage.output_tokens", "output_tokens"),
-            ("gen_ai.usage.total_tokens", "total_tokens"), ("gen_ai.usage.cost", "total_cost")))
+            ("gen_ai.usage.total_tokens", "total_tokens"), ("gen_ai.usage.cost", "total_cost")))}
         for group, names in (("input_token_details", (("gen_ai.usage.cache_read.input_tokens", "cache_read"), (
                 "gen_ai.usage.cache_creation.input_tokens", "cache_creation"))),
                 ("output_token_details", (("gen_ai.usage.reasoning.output_tokens", "reasoning"),))):
@@ -441,3 +449,7 @@ def _langsmith_attributes(attributes: dict[str, AttributeValue]) -> dict[str, At
         if usage:
             added["langsmith.usage_metadata"] = json.dumps(usage, separators=(",", ":"))
     return added
+
+
+#: Built-in destination factories by name; the runtime imports this module only when a run selects one.
+EXPORTER_FACTORIES = {"langsmith": langsmith_exporter, "honeyhive": honeyhive_exporter, "otlp": otlp_exporter}
