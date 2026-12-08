@@ -14,15 +14,15 @@ import threading
 import webbrowser
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
 import jwt as pyjwt
+from pydantic import Field, ValidationError
 
 from daydream import config
-from daydream.git.github import GitHubClient, bearer_token, mint_jwt, resolve_repository
+from daydream.git.github import GHModel, GHUser, GitHubClient, bearer_token, mint_jwt, resolve_repository
 from daydream.git.models import AppInstallationAuth, EnvTokenAuth, GhCliTokenAuth, GitError, GitHubAuth
-from daydream.review_publish.models import DAYDREAM_REPO_URL
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 
 APP_ID_ENV = "DAYDREAM_APP_ID"
 APP_PRIVATE_KEY_ENV = "DAYDREAM_APP_PRIVATE_KEY"
+#: Daydream's own repository, which the App manifest names and setup resolves release tags against.
+DAYDREAM_REPO = "existential-birds/daydream"
 
 
 class GitHubAppError(Exception):
@@ -70,81 +72,106 @@ class ResolvedGitHubSession:
     execution: GitHubExecutionInput = field(repr=False, compare=False)
 
 
+class _Account(GHModel):
+    login: str | None = None
+
+
+class Installation(GHModel):
+    """One App installation and the account it is installed on."""
+
+    id: int | None = None
+    account: _Account = _Account()
+    app_slug: str | None = None
+
+
+class AppMetadata(GHModel):
+    """The App's own slug and granted permissions."""
+
+    slug: str | None = None
+    permissions: dict[str, str] = Field(default_factory=dict)
+
+
+class _ManifestConversion(GHModel):
+    id: int
+    pem: str = Field(min_length=1)
+    slug: str | None = None
+
+
 def resolve_credentials(environment: Mapping[str, str] | None = None) -> AppCredentials | None:
     """Read both App environment variables, returning None only when both are absent.
 
     Partial configuration or a noninteger App id raises ValueError naming the field.
     """
     source = os.environ if environment is None else environment
-    app_id_raw, private_key = source.get(APP_ID_ENV), source.get(APP_PRIVATE_KEY_ENV)
-    if app_id_raw is None and private_key is None:
-        return None
-    if app_id_raw is None:
-        raise ValueError(f"{APP_ID_ENV} is required when {APP_PRIVATE_KEY_ENV} is set")
-    if private_key is None:
-        raise ValueError(f"{APP_PRIVATE_KEY_ENV} is required when {APP_ID_ENV} is set")
+    app_id, private_key = source.get(APP_ID_ENV), source.get(APP_PRIVATE_KEY_ENV)
+    if app_id is None or private_key is None:
+        if app_id is private_key:
+            return None
+        missing, present = (APP_ID_ENV, APP_PRIVATE_KEY_ENV) if app_id is None else (APP_PRIVATE_KEY_ENV, APP_ID_ENV)
+        raise ValueError(f"{missing} is required when {present} is set")
     try:
-        return AppCredentials(app_id=int(app_id_raw), private_key=private_key)
+        return AppCredentials(app_id=int(app_id), private_key=private_key)
     except ValueError as exc:
-        raise ValueError(f"{APP_ID_ENV} must be an integer, got {app_id_raw!r}") from exc
+        raise ValueError(f"{APP_ID_ENV} must be an integer, got {app_id!r}") from exc
 
 
-def installations(creds: AppCredentials) -> list[dict[str, Any]]:
+def installations(creds: AppCredentials) -> list[Installation]:
     """Every installation of the App; transport failures raise GitError."""
-    return [row for row in creds.client().paginate("/app/installations") if isinstance(row, dict)]
+    return [Installation.model_validate(row) for row in creds.client().paginate("/app/installations")]
 
 
 def find_installation(creds: AppCredentials, owner: str) -> tuple[int, str]:
     """The installation id and ``"{slug}[bot]"`` identity for ``owner``; absence raises ValueError."""
     for entry in installations(creds):
-        login = (entry.get("account") or {}).get("login")
-        if isinstance(login, str) and login.lower() == owner.lower():
-            installation_id = entry.get("id")
-            if not isinstance(installation_id, int):
+        if (entry.account.login or "").lower() == owner.lower():
+            if entry.id is None:
                 raise ValueError(f"installation for {owner!r} is missing an integer id")
-            slug = entry.get("app_slug")
-            return installation_id, f"{slug}[bot]" if isinstance(slug, str) and slug else "unknown"
+            return entry.id, f"{entry.app_slug}[bot]" if entry.app_slug else "unknown"
     raise ValueError(f"no App installation found for owner {owner!r}")
 
 
 def exchange_manifest_code(code: str) -> tuple[AppCredentials, str]:
     """Exchange the manifest callback code for App id, key and slug; failures raise GitHubAppError."""
     try:
-        payload = GitHubClient().post(f"/app-manifests/{code}/conversions")
+        payload = _ManifestConversion.model_validate(GitHubClient().post(f"/app-manifests/{code}/conversions"))
     except GitError as exc:
         raise GitHubAppError(f"failed to exchange App manifest code: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise GitHubAppError("App manifest conversion response is not a JSON object")
-    app_id, private_key, slug = payload.get("id"), payload.get("pem"), payload.get("slug")
-    if not isinstance(app_id, int):
-        raise GitHubAppError("App manifest conversion response is missing an integer 'id' field")
-    if not isinstance(private_key, str) or not private_key:
-        raise GitHubAppError("App manifest conversion response is missing the 'pem' field")
-    return AppCredentials(app_id=app_id, private_key=private_key), slug if isinstance(slug, str) and slug else "unknown"
+    except ValidationError as exc:  # field names only: the input carries the private key
+        fields = ", ".join(str(error["loc"][0]) for error in exc.errors() if error["loc"]) or "object"
+        raise GitHubAppError(f"App manifest conversion response is missing or invalid: {fields}") from None
+    return AppCredentials(app_id=payload.id, private_key=payload.pem), payload.slug or "unknown"
 
 
-def get_app_metadata(creds: AppCredentials) -> dict[str, Any]:
-    """Read ``/app`` as the App; transport or non-object responses raise GitHubAppError."""
+def get_app_metadata(creds: AppCredentials) -> AppMetadata:
+    """Read ``/app`` as the App; transport or malformed responses raise GitHubAppError."""
     try:
-        payload = creds.client().get("/app")
+        return AppMetadata.model_validate(creds.client().get("/app"))
     except (GitError, pyjwt.PyJWTError, ValueError) as exc:
         raise GitHubAppError(f"failed to read App metadata: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise GitHubAppError("App metadata response is not a JSON object")
-    return payload
 
 
 def resolve_user_identity(auth: GitHubAuth | None = None) -> str:
     """The active user login; identity display is cosmetic, so any failure is ``unknown``."""
     try:
-        login = GitHubClient(auth).get("/user").get("login")
+        return GHUser.model_validate(GitHubClient(auth).get("/user")).login or "unknown"
     except Exception:  # noqa: BLE001 - identity display is cosmetic; never abort a run
         return "unknown"
-    return login if isinstance(login, str) and login else "unknown"
+
+
+def _inherited_auth(environment: Mapping[str, str] | None) -> GitHubAuth | None:
+    """The supplied environment's token (or the ``gh`` login); ``None`` follows the live environment."""
+    if environment is None:
+        return None
+    token = environment.get("GH_TOKEN") or environment.get("GITHUB_TOKEN")
+    return EnvTokenAuth(token=token) if token else GhCliTokenAuth()
 
 
 def resolve_run_identity(
-    target_dir: Path, pr_repo: str | None, *, is_posting: bool, base_environment: Mapping[str, str] | None = None,
+    target_dir: Path,
+    pr_repo: str | None,
+    *,
+    is_posting: bool,
+    base_environment: Mapping[str, str] | None = None,
 ) -> ResolvedGitHubSession:
     """Validate credential configuration even for read-only runs.
 
@@ -157,10 +184,7 @@ def resolve_run_identity(
     except ValueError as exc:
         raise GitHubAppError(str(exc)) from exc
     if credentials is None or not is_posting:
-        inherited: GitHubAuth | None = None
-        if base_environment is not None:
-            token = environment.get("GH_TOKEN") or environment.get("GITHUB_TOKEN")
-            inherited = EnvTokenAuth(token=token) if token else GhCliTokenAuth()
+        inherited = _inherited_auth(base_environment)
         return ResolvedGitHubSession(GitHubIdentity(resolve_user_identity(inherited)), GitHubExecutionInput(inherited))
     repository = resolve_repository(target_dir, pr_repo, environment=environment)
     if repository is None:
@@ -168,20 +192,23 @@ def resolve_run_identity(
     try:
         installation_id, identity = find_installation(credentials, repository.owner)
         auth = AppInstallationAuth(
-            app_id=credentials.app_id, private_key=credentials.private_key, installation_id=installation_id,
-            repository=repository, identity=identity,
+            app_id=credentials.app_id,
+            private_key=credentials.private_key,
+            installation_id=installation_id,
+            repository=repository,
+            identity=identity,
         )
         bearer_token(auth)
-    except Exception:
+    except GitError, ValueError, TypeError, pyjwt.PyJWTError:
         raise GitHubAppError("App token resolution failed") from None
     return ResolvedGitHubSession(GitHubIdentity(identity), GitHubExecutionInput(auth))
 
 
-def _manifest_form(action: str, redirect_url: str) -> str:
+def _manifest_page(action: str, redirect_url: str) -> str:
     """A self-submitting form posting the private App manifest to GitHub's App-creation page."""
     manifest = {
         "name": "Daydream Review Bot",
-        "url": DAYDREAM_REPO_URL,
+        "url": f"https://github.com/{DAYDREAM_REPO}",
         "public": False,
         "redirect_url": redirect_url,
         "default_permissions": dict(config.APP_PERMISSIONS),
@@ -200,9 +227,7 @@ def register_app_via_manifest(*, org: str | None) -> tuple[AppCredentials, str]:
 
     A callback without a code (the user declined) raises GitHubAppError without an exchange.
     """
-    action = (
-        f"https://github.com/organizations/{org}/settings/apps/new" if org else "https://github.com/settings/apps/new"
-    )
+    action = f"https://github.com/{f'organizations/{org}/' if org else ''}settings/apps/new"
     outcome: list[tuple[AppCredentials, str] | GitHubAppError] = []
     done = threading.Event()
 
@@ -213,16 +238,16 @@ def register_app_via_manifest(*, org: str | None) -> tuple[AppCredentials, str]:
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path != "/callback":
-                return self._html(_manifest_form(action, f"http://localhost:{port}/callback"))
+                return self._html(_manifest_page(action, f"http://localhost:{port}/callback"))
             code = parse_qs(parsed.query).get("code", [""])[0]
             try:
                 outcome.append(exchange_manifest_code(code) if code else GitHubAppError("Registration was cancelled"))
             except GitHubAppError as exc:
                 outcome.append(exc)
+            cancelled = isinstance(outcome[0], GitHubAppError)
             self._html(
-                "<p>Daydream: App registration was cancelled. Return to the terminal.</p>"
-                if isinstance(outcome[0], GitHubAppError)
-                else "<p>Daydream: App created. You can close this tab and return to the terminal.</p>"
+                f"<p>Daydream: {'App registration was cancelled' if cancelled else 'App created'}. "
+                "Return to the terminal.</p>"
             )
             done.set()
             return None
