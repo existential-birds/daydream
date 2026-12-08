@@ -384,11 +384,12 @@ async def step_post_review(ctx: DeepRun) -> Stop | None:
         renderers=run.hooks.comment_renderer or DEFAULT_RENDERERS, complete=result["analysis_state"] == "complete",
         findings_readable=result["projection_valid"] is True, approve_on_clean=ctx.session.spec.review.approve_on_clean,
         review_warnings=warnings, review_summary=render_github_review_context(result, review_warnings=warnings))
-    # Comment mode posts to the captured PR without asking; loop mode asks before posting to the branch's PR.
-    target = publish.LiveTarget(
-        git=review_git(work), publication_dir=work.source if comment else work.repo,
-        pr_number=ctx.session.target.pr_number, pinned=pinned if comment else None,
-        snapshot_diff=ctx.input.snapshot_diff if comment else None, author=run.github_identity.login,
-        confirm=None if comment else partial(run.confirm, safe_default=False, default="n", console=console))
+    # Loop mode asks before posting to the branch's PR; comment mode posts to the captured PR without asking.
+    target = publish.LiveTarget(git=review_git(work), publication_dir=work.repo, pr_number=ctx.session.target.pr_number,
+                                author=run.github_identity.login,
+                                confirm=partial(run.confirm, safe_default=False, default="n", console=console))
+    if comment:
+        target = replace(target, publication_dir=work.source, pinned=pinned, snapshot_diff=ctx.input.snapshot_diff,
+                         confirm=None)
     outcome = publish.publish_sealed_review(review, target, auth=ctx.session.github.auth, console=console)
     return Stop(1) if failed or (comment and isinstance(outcome, NoPullRequest | PublishFailed)) else None

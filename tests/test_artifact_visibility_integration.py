@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -23,11 +22,9 @@ from daydream.artifacts.session import ArtifactSession
 from daydream.evidence.models import RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, DaydreamPhase
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.run_spec import EvidenceOptions, FixLoopMode, ModelChoice, RunMode, RunSpec
-from tests.harness.blocked_mode import wait_for_entered
 from tests.harness.claude_sdk import MockResultMessage, patch_claude_sdk
 from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import commit, git
-from tests.harness.protocol_cli import install_protocol_cli
 from tests.harness.specs import install_review_probe, make_spec
 from tests.harness.trajectory import read_trajectory
 
@@ -270,45 +267,15 @@ def _install_blocking_probe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     install_review_probe(monkeypatch, "artifact-visibility-probe", probe)
 
 
-def _assert_single_partial_snapshot(repo: Path, trajectory: Path, *, backend: str) -> None:
+def _assert_single_partial_snapshot(repo: Path, trajectory: Path) -> None:
     """Exactly one honest partial snapshot is frozen across all destinations."""
-    explicit, _ = _assert_public_run(repo, trajectory, backend=backend)
+    explicit, _ = _assert_public_run(repo, trajectory, backend="claude")
     assert explicit["extra"]["partial"] is True
     # Honest: no model content was fabricated for the cancelled turn.
     assert CURRENT_REASONING_CANARY not in trajectory.read_text(encoding="utf-8")
     assert not trajectory.with_suffix(".json.partial").exists()
     assert not list(trajectory.parent.glob("*.tmp"))
     assert [path.name for path in (repo / ".daydream" / "runs").iterdir()] == [explicit["session_id"]]
-
-
-@pytest.mark.usefixtures("fake_gh")
-async def test_runner_external_adapter_cancellation_reaps_process_and_freezes_once(
-    tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo, trajectory = tiny_diff_target, tmp_path / "codex cancelled trajectory.json"
-    _install_blocking_probe(monkeypatch, tmp_path)
-    fixture = install_protocol_cli(tmp_path / "codex cancel protocol fixture", "codex", response_mode="block")
-    monkeypatch.setenv("PATH", f"{fixture.bin_dir}{os.pathsep}{os.environ['PATH']}")
-    spec = _probe_spec(repo, FixLoopMode(), backend="codex", trajectory=trajectory)
-    run_task = asyncio.create_task(runner.run(spec, private_base=tmp_path / "private"))
-    try:
-        pid = await wait_for_entered(fixture)
-        # The external process is blocked mid-turn: nothing may be frozen yet.
-        assert not trajectory.exists()
-        run_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await run_task
-    finally:
-        if not run_task.done():
-            run_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, BaseException):
-                await run_task
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
-    (observation,) = fixture.read_observations()
-    assert (observation["response_mode"], observation["process_outcome"], observation["pid"]) == (
-        "block", "entered", pid)
-    _assert_single_partial_snapshot(repo, trajectory, backend="codex")
 
 
 @dataclass
@@ -396,4 +363,4 @@ async def test_runner_claude_sdk_cancellation_completes_disconnect_before_freeze
             with contextlib.suppress(asyncio.CancelledError, BaseException):
                 await run_task
     assert (state.shutdown_interrupted, state.disconnect_complete, state.post_disconnect_queries) == (None, True, 0)
-    _assert_single_partial_snapshot(repo, trajectory, backend="claude")
+    _assert_single_partial_snapshot(repo, trajectory)

@@ -72,12 +72,7 @@ def _read_json(path: Path, failures: list[str]) -> JsonValue:
     return None
 
 
-def collect_report_context(deep: Path, *, author_unavailable: bool = False) -> ReviewContext:
-    """Read the existing verification within its budget (test and remote-CI identity first) and the author context."""
-    from daydream.run_record.capture import collect_verification  # noqa: PLC0415 - capture imports deep
-
-    failures: list[str] = []
-    verification = collect_verification(deep, lambda path: _read_json(path, failures))
+def _budgeted(verification: dict[str, JsonValue]) -> tuple[dict[str, JsonValue], list[str]]:
     retained: dict[str, JsonValue] = {}
     omitted: list[str] = []
     size = 0
@@ -89,6 +84,15 @@ def collect_report_context(deep: Path, *, author_unavailable: bool = False) -> R
             omitted.append(name)
         else:
             retained[name], size = verification[name], size + cost
+    return retained, omitted
+
+
+def collect_report_context(deep: Path, *, author_unavailable: bool = False) -> ReviewContext:
+    """Read the existing verification within its budget (test and remote-CI identity first) and the author context."""
+    from daydream.run_record.capture import collect_verification  # noqa: PLC0415 - capture imports deep
+
+    failures: list[str] = []
+    retained, omitted = _budgeted(collect_verification(deep, lambda path: _read_json(path, failures)))
     status: Literal["available", "unproduced", "failed"] = (
         "failed" if failures or omitted else "available" if retained else "unproduced")
     author = None
@@ -197,8 +201,20 @@ def render_review_context(context: ReviewContext, terminal: Mapping[str, object]
     return header[:MAX_REVIEW_CONTEXT_CHARS] + note + escaped + "</pre>"
 
 
-def _is_heading(line: str) -> bool:
-    return line.startswith(("# ", "## "))
+def _remove_section(report_text: str, heading: str) -> list[str]:
+    lines: list[str] = []
+    skipping = False
+    for line in report_text.split("\n"):
+        if line.strip() == heading:
+            skipping = True
+            while lines[-1:] == [""]:
+                lines.pop()
+        elif not skipping or line.startswith(("# ", "## ")):
+            # Only surviving neighbors need a separator; edge blanks would break the inverse.
+            lines += [""] if skipping and lines else []
+            skipping = False
+            lines.append(line)
+    return lines
 
 
 def replace_section(report_text: str, heading: str, section_text: str) -> str:
@@ -206,20 +222,7 @@ def replace_section(report_text: str, heading: str, section_text: str) -> str:
 
     Removal exactly reverses insertion, and the report's trailing-newline convention is kept.
     """
-    lines: list[str] = []
-    skipping = False
-    for line in report_text.split("\n"):
-        if line.strip() == heading:
-            skipping = True
-            while lines and lines[-1] == "":
-                lines.pop()
-            continue
-        if skipping and not _is_heading(line):
-            continue
-        # Only surviving neighbors need a separator; edge blanks would break the inverse.
-        lines += [""] if skipping and lines else []
-        skipping = False
-        lines.append(line)
+    lines = _remove_section(report_text, heading)
     body = section_text.strip("\n")
     if body.strip():
         anchor = next((i for i, line in enumerate(lines) if line.strip() == "# Review"), None)

@@ -23,12 +23,15 @@ from tests.harness.review_result import terminal_result
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from pydantic import JsonValue
+
 SUMMARY = '## Change summary'
 
 
 def test_report_sections_replace_idempotently_and_remove_exactly() -> None:
-    items = [{'id': 1, 'lens': 'per-stack', 'file': 'a.py', 'line': 9, 'description': 'bug'},
-             {'id': 2, 'lens': 'wonder', 'file': 'b.py', 'line': None, 'description': 'drift'}]
+    items: list[dict[str, JsonValue]] = [
+        {'id': 1, 'lens': 'per-stack', 'file': 'a.py', 'line': 9, 'description': 'bug'},
+        {'id': 2, 'lens': 'wonder', 'file': 'b.py', 'line': None, 'description': 'drift'}]
     # Every finding is one plain issue in order: no lens groups, and none is dropped for its lens.
     assert render_report(items) == '# Review\n\n## Issues\n1. [a.py:9] bug\n2. [b.py] drift\n'
     context = ReviewContext.model_validate({

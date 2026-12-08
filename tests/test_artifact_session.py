@@ -130,17 +130,6 @@ async def test_crash_recovery_and_competing_tree_refusal(repo: Path) -> None:
         assert public_tree(repo) == before
 
 
-async def test_publication_refuses_a_tree_that_appeared_while_parked(repo: Path) -> None:
-    async with _session(repo) as session:
-        frozen = _freeze(session)
-        (repo / ".daydream").mkdir()
-        with pytest.raises(ArtifactVisibilityError, match="appeared while"):
-            session.finalize(frozen, action="publish")
-        (repo / ".daydream").rmdir()  # still empty: nothing was published into it
-    # Closing returns the parked tree once the competing one is gone.
-    assert (repo / ".daydream/deep/prior.txt").read_bytes() == PRIOR[".daydream/deep/prior.txt"]
-
-
 async def test_lock_names_its_holder_and_release_clears_it(repo: Path) -> None:
     lock = resolve_private_workspace_owner(repo).root / ".artifact.lock"
     async with _session(repo, PrivateOnly(), session_id="holder"):

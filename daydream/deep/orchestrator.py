@@ -104,29 +104,6 @@ def _export_target(session: RunSession, head: str, base: str) -> PRInfo | int:
     return replace(pr, base_sha=base)
 
 
-def _live_diff(session: RunSession, base: str, head: str) -> tuple[WorkContext, str, bool]:
-    """Diff the checkout; findings export reviews the committed head, other runs freeze tracked edits."""
-    work, git = session.work, GitRepo(session.work.repo)
-    ignore = list(session.spec.review.ignore_paths)
-    paths = [".", *(f":(exclude){p.rstrip('/')}" for p in ignore)]
-    if session.spec.findings_out is not None:
-        return work, git.diff(f"{base}..{head}", paths=paths), False
-    tracked = git.has_worktree_edits()
-    if tracked:
-        try:
-            work = replace(work, reviewed_worktree=git.stash_create())
-        except GitError as exc:
-            # Ranges must never measure moving lines.
-            raise _FreezeError(str(exc)) from exc
-    if work.reviewed_worktree is None:
-        return work, git.branch_diff(work.base_branch, exclude=ignore), tracked
-    return work, git.diff(f"{base}..{work.reviewed_worktree}", paths=paths), tracked
-
-
-class _FreezeError(Exception):
-    """Tracked working edits could not be frozen for review."""
-
-
 def _capture(session: RunSession) -> _Captured | int:
     """Freeze the endpoints and diff once, before any model work."""
     work, pr = session.work, session.work.review_pr
@@ -151,11 +128,23 @@ def _capture(session: RunSession) -> _Captured | int:
 
 
 def _freeze_live(session: RunSession, head: str, base: str, pr: PRInfo | None) -> _Captured | int:
+    """Diff the checkout: a findings export reviews the committed head; other runs freeze tracked edits first,
+    so ranges never measure moving lines."""
+    work, git, tracked = session.work, GitRepo(session.work.repo), False
+    ignore = list(session.spec.review.ignore_paths)
+    paths = [".", *(f":(exclude){p.rstrip('/')}" for p in ignore)]
     try:
-        work, diff, tracked = _live_diff(session, base, head)
-    except _FreezeError as exc:
-        print_error(console, "Git Error", f"Reviewed working edits could not be frozen: {exc}")
-        return 1
+        if session.spec.findings_out is not None:
+            diff = git.diff(f"{base}..{head}", paths=paths)
+        else:
+            if tracked := git.has_worktree_edits():
+                try:
+                    work = replace(work, reviewed_worktree=git.stash_create())
+                except GitError as exc:
+                    print_error(console, "Git Error", f"Reviewed working edits could not be frozen: {exc}")
+                    return 1
+            diff = (git.branch_diff(work.base_branch, exclude=ignore) if work.reviewed_worktree is None
+                    else git.diff(f"{base}..{work.reviewed_worktree}", paths=paths))
     except GitTimeoutError as exc:
         return _git_failure(exc)
     except GitError:

@@ -1,4 +1,4 @@
-"""Compatibility helpers for deep-orchestrator tests and sibling modules."""
+"""Shared fixtures for the deep-orchestrator tests: feature-branch repositories, stub fix turns and pinned PRs."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from daydream.git.repo import GitRepo
 from daydream.review_profile import ResolvedProfile, build_default_profile, parse_profile
 from daydream.review_publish.models import PRInfo
-from daydream.run_spec import FixLoopMode, Interactive, ReviewOptions, RunSpec
+from daydream.run_spec import FixLoopMode, Interactive, ReviewOptions
 from daydream.runner import run
 from tests.harness.git_helpers import seed_feature_branch
 from tests.harness.specs import PASSING_TEST_COMMAND, make_spec
@@ -29,9 +29,8 @@ _force_interactive = force_interactive
 
 _install_stub_backend = install_stub_backend
 
-MakeConfig = Callable[..., "RunSpec"]
-
 Mute = Callable[..., None]
+
 
 def _add_bare_remote(repo: Path) -> Path:
     """Create a sibling bare origin for real push and remote-HEAD verification."""
@@ -40,11 +39,13 @@ def _add_bare_remote(repo: Path) -> Path:
     subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(bare)], check=True, capture_output=True,)
     return bare
 
+
 def _profile_with_pipeline(**overrides: object) -> ResolvedProfile:
     """Build a test ResolvedProfile with the default strategies + pipeline overrides."""
     pipeline = "\n".join(f"{key} = {json.dumps(value)}" for key, value in overrides.items())
     parsed = parse_profile(f"[pipeline]\n{pipeline}")
     return ResolvedProfile(build_default_profile().model_copy(update={"pipeline": parsed.pipeline}), "test")
+
 
 async def _run_deep(
     target: Path, *, approve_on_clean: bool = False, review_profile: ResolvedProfile | None = None,
@@ -56,12 +57,11 @@ async def _run_deep(
                      interaction=Interactive())
     return await run(spec)
 
-def _merge_item(item_id: int, file: str, severity: str, *, desc: str | None = None) -> dict[str, object]:
-    """Build a validated merged item (shape copied from the stub default)."""
-    return {"id": item_id, "lens": "per-stack", "file": file, "line": 1, "severity": severity,
-        "description": desc if desc is not None else f"{severity} issue in {file}", "confidence": "MEDIUM",
-        "rationale": "rationale", "evidence": f"{file}:1", "related_files": None, "source_uids": None,
-    }
+
+def _feature_branch_repo(tmp_path: Path, name: str, *, initial: dict[str, str], changed: dict[str, str]) -> Path:
+    """Commit ``initial`` on the default branch, branch, then commit ``changed``."""
+    seed_feature_branch(tmp_path / name, base=initial, feature=changed, base_message="init", feature_message="change")
+    return tmp_path / name
 
 
 def _migration_project(tmp_path: Path, name: str) -> tuple[Path, Path]:
@@ -97,11 +97,6 @@ def _pin_findings_pr(monkeypatch: pytest.MonkeyPatch, target: Path) -> PRInfo:
     monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", lambda _target_dir, _n, **_kwargs: pr)
     return pr
 
-def _feature_branch_repo(tmp_path: Path, name: str, *, initial: dict[str, str], changed: dict[str, str],) -> Path:
-    """Commit ``initial`` on the default branch, branch, then commit ``changed``."""
-    project = tmp_path / name
-    seed_feature_branch(project, base=initial, feature=changed, base_message="init", feature_message="change",)
-    return project
 
 def _build_scope_creep_target(tmp_path: Path, name: str) -> Path:
     """Change only api.py while leaving unrelated.py tracked outside the reviewed diff."""
@@ -131,9 +126,11 @@ class _ExtraEditBackend(StubBackend):
             before = extra.read_text() if self._append else ""
             extra.write_text(before + self._text)
 
+
 def _fix_prompts(stub: StubBackend) -> list[str]:
     # Same-file findings are batched into one "Fix these N issues" turn; a lone
     # finding still uses the single-finding "Fix this issue" prompt. Match both.
     return [c["prompt"] for c in stub.calls if c["prompt"].startswith(("Fix this issue", "Fix these"))]
+
 
 PR_SENTINEL = "DELIBERATE_RATIO_PASS_THROUGH_IS_INTENTIONAL"
