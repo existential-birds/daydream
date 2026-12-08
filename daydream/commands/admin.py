@@ -28,7 +28,6 @@ from daydream.review_publish.models import (
     FALLBACK_RUN_INFO,
     PRInfo,
     PublishFailed,
-    RunUsageSummary,
     render_run_info,
     usage_from_documents,
 )
@@ -69,7 +68,7 @@ def summarize(path: Path) -> int:
     try:
         output = render_run_info(usage_from_documents(_documents(paths), effective_prices()))
     except (KeyError, TypeError, ValueError):
-        output = render_run_info(RunUsageSummary())
+        output = render_run_info(None)
     print(output)
     return 2 if FALLBACK_RUN_INFO in output else 0
 
@@ -203,7 +202,7 @@ def publish_findings_artifact(artifact_path: Path, event: ArtifactEvent, *,
     if plan.stale and clean:
         resolved, failed = resolve_threads(client, plan.stale, console=console)
         print_info(console, f"Stale findings minimized: {resolved} succeeded, {failed} failed.")
-    run_info = artifact.run_info if artifact.run_info is not None else render_run_info(RunUsageSummary())
+    run_info = artifact.run_info if artifact.run_info is not None else render_run_info(None)
     submission = ReviewSubmission(
         pr=PRInfo(event.pr_number, event.head_sha, "", "", "", repo.owner, repo.name, ""),
         placements=tuple(p for p in artifact.findings if p.finding.fingerprint in set(plan.new)),

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from daydream.commands.admin import summarize
 from daydream.evidence.models import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, UsageLedger
 from daydream.pricing import MODEL_PRICES
-from daydream.review_publish.models import RunUsageSummary, render_run_info, usage_from_documents
+from daydream.review_publish.models import render_run_info, usage_from_documents
 from tests.harness.trajectory import evidence_document
 
 if TYPE_CHECKING:
@@ -120,7 +120,7 @@ def test_run_info_folds_forks_by_phase_and_never_shows_unknown_cost_as_zero() ->
     ledger = UsageLedger()
     ledger.charge("review", prompt=10, completion=-1, cached=20, cost=0.001)
     ledger.charge("fix", prompt=None, completion=None, cached=None, cost=None)
-    live = render_run_info(RunUsageSummary.from_ledger(ledger))
+    live = render_run_info(ledger)
     for line in ("- **Cost:** —", "- **Tokens:** 10 in (10 cached, 100% hit) → 0 out",
                  "| Review | 10 (100%) | 0 | <$0.01 |", "| Fix | 0 | 0 | — |"):
         assert line in live

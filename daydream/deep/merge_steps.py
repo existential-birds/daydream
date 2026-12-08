@@ -8,8 +8,9 @@ from typing import TYPE_CHECKING
 from daydream.agent import console
 from daydream.deep import review_terminal
 from daydream.deep.review_terminal import findings_from_items, review_git
+from daydream.evidence.recorder import root_usage
 from daydream.review_output import render_github_review_context, render_review_run_id
-from daydream.review_publish import models, publish
+from daydream.review_publish import publish
 from daydream.review_publish.models import (
     DEFAULT_RENDERERS,
     NoPullRequest,
@@ -63,7 +64,7 @@ async def _step_post_review(ctx: DeepRun) -> Stop | None:
     run_id = render_review_run_id(result)
     review = SealedReview(
         findings=tuple(findings_from_items(terminal.items)),
-        run_info=render_run_info(models.live_usage()) + "\n\n" + run_id,
+        run_info=render_run_info(root_usage()) + "\n\n" + run_id,
         renderers=run.hooks.comment_renderer or DEFAULT_RENDERERS, complete=result["analysis_state"] == "complete",
         findings_readable=result["projection_valid"] is True, approve_on_clean=ctx.session.spec.review.approve_on_clean,
         review_warnings=warnings,
