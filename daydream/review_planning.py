@@ -12,11 +12,11 @@ from pydantic import JsonValue, TypeAdapter
 
 from daydream.committed_review_model import ADMIT_TOOL, LOOKUP_TOOL, HostStop, SealedReview, section
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE, system1_flag_enabled
+from daydream.first_message_context import CATALOG_PAGE_MAX_BYTES, LOOKUP_PAGE_MAX_BYTES
 from daydream.git.models import GitError
 from daydream.hosted_review import UnsupportedHostedPolicy
 from daydream.review_budget import ReasonCode, StopRecord, review_scale_for_diff
 from daydream.review_engine import SUBMISSION_MAX_BYTES, Review
-from daydream.review_navigation import CATALOG_PAGE_MAX_BYTES, LOOKUP_PAGE_MAX_BYTES
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_scheduler import FINALIZATION_S, ReviewPlan, Schedule, Window
 from daydream.review_seal import seal
@@ -197,7 +197,7 @@ def _import_graph(files: list[str], repo: Path) -> tuple[dict[str, set[str]], bo
     if not files:
         return {}, True
     try:
-        from daydream.import_graph import build_import_graph_with_status  # noqa: PLC0415
+        from daydream.tree_sitter_index import build_import_graph_with_status  # noqa: PLC0415
 
         return build_import_graph_with_status(list(files), repo)
     except Exception:  # noqa: BLE001 -- an unknown graph only loses batching precision

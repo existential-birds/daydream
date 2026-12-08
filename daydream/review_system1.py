@@ -20,7 +20,6 @@ from daydream.committed_review_prompts import REVIEW_CONFIDENCE_CRITERIA, REVIEW
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder
 from daydream.first_message_context import conventional_test_paths, read_confined_utf8
-from daydream.import_graph import direct_import_paths
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repo_config import PhaseSettings
 from daydream.system1 import (
@@ -44,6 +43,7 @@ from daydream.system1 import (
     with_injection_guard,
 )
 from daydream.system1_triage import TriageDecision, triage_decision
+from daydream.tree_sitter_index import direct_import_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence

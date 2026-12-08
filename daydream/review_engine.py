@@ -35,13 +35,13 @@ from daydream.committed_review_model import (
 )
 from daydream.committed_review_prompts import oversized_submission_message
 from daydream.committed_review_telemetry import ClaimProvenance
+from daydream.first_message_context import Navigator
 from daydream.host_tools import HostTool, HostToolBinding, HostToolFatal, HostToolRejected, NativeCapacityRequirement
 from daydream.json_utils import canonical_json
 from daydream.output_schema import strict_model_schema
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.review_admission import Attempt, Batch, ReviewTables, apply_claims, apply_verdicts, validate
-from daydream.review_navigation import Navigator
-from daydream.review_source_refs import SourceResolver
+from daydream.review_stage_inputs import SourceResolver
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping

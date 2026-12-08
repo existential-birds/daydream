@@ -1,7 +1,20 @@
-"""Generated-file and lockfile policy shared by fix confinement, quote scrubbing and hook globs."""
+"""Generated-file and lockfile policy shared by fix confinement and hook globs, and smart-quote scrubbing."""
+
+from __future__ import annotations
 
 import re
+import stat
 from fnmatch import fnmatchcase
+from typing import TYPE_CHECKING
+
+from daydream.diff_parser import parse_diff
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo, literal
+from daydream.json_utils import atomic_write_bytes
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from pathlib import Path
 
 # Lockfiles mapped to the dependency manifests that must stay in sync with them.
 _LOCKFILE_MANIFESTS: dict[str, tuple[str, ...]] = {
@@ -20,6 +33,8 @@ GENERATED_FILE_GLOBS: tuple[str, ...] = (
 )
 _GENERATED_MARKER = re.compile(r"@generated|Code generated.*DO NOT EDIT\.", re.IGNORECASE)
 _HEADER_COMMENT_PREFIXES = ("#", "//", "/*", "*", "--", ";")
+# U+201C/U+201D double and U+2018/U+2019 single quotation marks.
+_SMART_QUOTES = str.maketrans({"\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'"})
 
 GENERATED_FILES_PROMPT_RULE = """
 Never edit or rewrite an existing generated file. This includes SQL migrations under `migrations/`
@@ -59,3 +74,42 @@ def related_manifest_paths(path: str) -> tuple[str, ...]:
     directory, _, filename = path.replace("\\", "/").lstrip("/").rpartition("/")
     prefix = f"{directory}/" if directory else ""
     return tuple(f"{prefix}{manifest}" for manifest in _LOCKFILE_MANIFESTS.get(filename, ()))
+
+
+def _added_lines(repo: Path, ref: str, paths: list[str]) -> dict[str, set[int]]:
+    """Attribute added lines from Git's own unified diff; undecodable output raises GitError."""
+    if not paths:
+        return {}
+    try:
+        diff = GitRepo(repo).diff(ref, paths=[literal(p) for p in paths], strict=True)
+    except UnicodeDecodeError as exc:
+        raise GitError(f"attribution diff against {ref} is not valid UTF-8: {exc}") from exc
+    return {path: info.added_lines for path, info in parse_diff(diff).items()}
+
+
+def scrub_smart_quotes_changed_files(repo: Path, changed_files: Iterable[str], *, pre_fix_ref: str) -> list[str]:
+    """Normalize four smart quotes on agent-added lines, returning rewritten paths in input order.
+
+    Tracked additions come from the diff against pre_fix_ref; paths absent from it (untracked files)
+    are normalized whole, preserving CRLF endings. Generated/.daydream files and per-file I/O or UTF-8
+    failures are skipped. Writes are atomic and follow symlinks.
+    """
+    changed = list(changed_files)
+    attributed = _added_lines(repo, pre_fix_ref, changed)
+    scrubbed: list[str] = []
+    for path in changed:
+        try:
+            file_path = (repo / path).resolve() if (repo / path).is_symlink() else repo / path
+            decoded = file_path.read_bytes().decode("utf-8")
+            if path.startswith(".daydream/") or is_generated_file(path, decoded):
+                continue
+            added = attributed.get(path)
+            normalized = "\n".join(part.translate(_SMART_QUOTES) if added is None or index in added else part
+                                   for index, part in enumerate(decoded.split("\n"), start=1))
+            if normalized != decoded:
+                atomic_write_bytes(file_path, normalized.encode("utf-8"), fsync=True, dir_fsync=True,
+                                   mode=stat.S_IMODE(file_path.stat().st_mode))
+                scrubbed.append(path)
+        except (OSError, UnicodeDecodeError):
+            continue
+    return scrubbed

@@ -34,7 +34,6 @@ from daydream.fix.run import FixRun
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, GitTimeoutError
 from daydream.git.repo import GitRepo
-from daydream.import_graph import build_import_graph_with_status
 from daydream.item_identity import stamp_item_uids
 from daydream.observability.spans import step_scope
 from daydream.prompt_budget import SanctionedInputUnavailable
@@ -47,6 +46,7 @@ from daydream.run_record.capture import original_task_value
 from daydream.run_session import Stop
 from daydream.run_spec import FixLoopMode, PRCommentMode
 from daydream.severity import severity_sorted
+from daydream.tree_sitter_index import build_import_graph_with_status
 from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:

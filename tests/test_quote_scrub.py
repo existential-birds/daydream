@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from daydream.generated_files import scrub_smart_quotes_changed_files
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
-from daydream.quote_scrub import scrub_smart_quotes_changed_files
 from tests.harness.git_helpers import git, init_repo
 
 if TYPE_CHECKING:
