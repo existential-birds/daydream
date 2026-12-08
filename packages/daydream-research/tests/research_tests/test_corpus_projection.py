@@ -4,11 +4,11 @@ import hashlib
 import json
 from typing import TYPE_CHECKING, Any
 
-import jsonschema
 import pytest
 from daydream_research.observation import reply_evidence_digest, semantic_evidence_digest
 from daydream_research.store import LocalRecordStore
 from daydream_research.training.corpus import BuildFrozenCorpusConfig, build_frozen_corpus
+from daydream_research.training.corpus_record import CorpusRecord
 from daydream_research.training.models import EXCLUSION_PATH
 from daydream_research.training.projection import (
     GoldGateError,
@@ -134,10 +134,10 @@ def test_cli_build_records_keeps_finding_population_and_lineage(tmp_path: Path) 
         ("accepted", "sess-a:fix-0", "seg-0"), ("rejected", "sess-a:fix-0", "seg-0")]
     frozen = store.read_snapshot(config.snapshot_id)
     runs = {run["run_id"]: run for run in frozen.runs}
-    # Every emitted row conforms to the schema file shipped beside the corpus.
-    schema = json.loads((config.out_dir / "schema.json").read_text())
+    # The shipped schema file is the record model's schema, and every emitted row validates against that model.
+    assert json.loads((config.out_dir / "schema.json").read_text()) == CorpusRecord.model_json_schema()
     for row in rows:
-        jsonschema.validate(row, schema)
+        CorpusRecord.model_validate(row)
         identity, lineage = row["task_identity"], row["lineage"]
         assert (row["finding_text"], row["finding_text_sha256"], row["diff"], identity["base_sha"],
                 identity["head_sha"], identity["diff_ref"]["run_id"], lineage["snapshot_id"],

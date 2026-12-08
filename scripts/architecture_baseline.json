@@ -1,81 +1,10 @@
 {
-  "file_loc": {
-    "daydream/committed_review_model.py": 510,
-    "daydream/host_tools.py": 681,
-    "daydream/workspace.py": 467,
-    "packages/daydream-improve/src/daydream_improve/audit.py": 461,
-    "packages/daydream-improve/src/daydream_improve/models.py": 533,
-    "packages/daydream-improve/src/daydream_improve/recon.py": 512,
-    "packages/daydream-research/src/daydream_research/store.py": 578,
-    "packages/daydream-research/src/daydream_research/system1_calibration.py": 486,
-    "packages/daydream-research/src/daydream_research/training/harvest.py": 740,
-    "packages/daydream-research/src/daydream_research/training/labeler_signals.py": 572
-  },
-  "function_loc": {
-    "daydream/commands/review.py::_build_main_parser": 181,
-    "daydream/commands/search.py::search_repository": 66,
-    "daydream/deep/detection.py::detect_stacks": 92,
-    "daydream/deep/review_terminal.py::finalize_review": 72,
-    "daydream/findings.py::load_findings_artifact": 74,
-    "daydream/host_tools.py::_submission_schema_error": 62,
-    "daydream/workspace.py::open_audit_workspace": 89,
-    "daydream/workspace.py::open_workspace": 108,
-    "packages/daydream-improve/src/daydream_improve/render.py::render_plan": 119,
-    "packages/daydream-improve/src/daydream_improve/render.py::render_report": 74,
-    "packages/daydream-research/src/daydream_research/training/corpus.py::build_frozen_corpus": 87,
-    "packages/daydream-research/src/daydream_research/training/record_evidence.py::sessions_from_snapshot": 131
-  },
-  "jsonschema_imports": [
-    "daydream/deep/review_terminal.py::jsonschema",
-    "daydream/findings.py::jsonschema",
-    "daydream/host_tools.py::jsonschema",
-    "daydream/immutable_review.py::jsonschema",
-    "daydream/json_utils.py::jsonschema",
-    "daydream/json_utils.py::jsonschema.exceptions",
-    "daydream/json_utils.py::jsonschema.protocols",
-    "daydream/json_utils.py::jsonschema.validators"
-  ],
-  "optional_soup_dataclasses": [
-    "daydream/review_budget.py::BudgetLedger",
-    "daydream/workspace.py::WorkContext",
-    "packages/daydream-backend-antigravity/src/daydream_backend_antigravity/codec.py::AgyCodec",
-    "packages/daydream-improve/src/daydream_improve/state.py::ImproveState",
-    "packages/daydream-research/src/daydream_research/training/harvest_types.py::HarvestRow"
-  ],
-  "raw_schema_dicts": [
-    "daydream/deep/review_terminal.py::_CANONICAL_ITEMS_SCHEMA",
-    "daydream/findings.py::FINDINGS_SCHEMA",
-    "daydream/findings.py::IMMUTABLE_FINDINGS_SCHEMA",
-    "daydream/immutable_review.py::IMMUTABLE_REVIEW_INPUT_SCHEMA",
-    "daydream/repository_paths.py::DIRECTORY_SCOPE_SCHEMA",
-    "daydream/repository_paths.py::REPOSITORY_FILE_PATH_SCHEMA"
-  ],
-  "single_impl_protocols": [
-    "packages/daydream-research/src/daydream_research/hub.py::DatasetHub"
-  ],
-  "test_private_imports": [
-    "tests/test_agent.py::daydream.agent::_RedactedSupervisorError",
-    "tests/test_agent.py::daydream.agent::_scrubbed_supervisor_error",
-    "tests/test_backends_events.py::daydream.observability.spans::_admit_observed_identity_list",
-    "tests/test_cli.py::daydream.commands.review::_parse_args",
-    "tests/test_deep_merge.py::daydream.deep.merge_steps::_step_post_review",
-    "tests/test_evidence_journal.py::daydream.cli::_command_handlers",
-    "tests/test_runner.py::daydream.run_artifacts::_RunSnapshotCaptureError",
-    "tests/test_runner.py::daydream.run_artifacts::_RunWriteCapture",
-    "tests/test_trajectory.py::daydream.cli::_signal_handler",
-    "tests/test_workspace.py::daydream.workspace::_resolve_base",
-    "tests/test_workspace.py::daydream.workspace::_resolve_ref"
-  ],
-  "vulture_prod_unused": [
-    "daydream/git/snapshot.py::function::immutable_review_diff",
-    "daydream/git/snapshot.py::function::materialize_immutable_source",
-    "daydream/github_app.py::method::do_GET",
-    "daydream/github_app.py::method::log_message",
-    "daydream/import_graph.py::function::build_import_graph",
-    "daydream/json_utils.py::function::_fsync_file",
-    "daydream/observability/exporters.py::function::honeyhive_exporter",
-    "daydream/observability/exporters.py::function::langsmith_exporter",
-    "daydream/observability/exporters.py::function::otlp_exporter",
-    "daydream/observability/runtime.py::method::on_end"
-  ]
+  "file_loc": {},
+  "function_loc": {},
+  "jsonschema_imports": [],
+  "optional_soup_dataclasses": [],
+  "raw_schema_dicts": [],
+  "single_impl_protocols": [],
+  "test_private_imports": [],
+  "vulture_prod_unused": []
 }

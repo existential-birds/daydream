@@ -318,7 +318,7 @@ async def test_capture_review_workspace_refuses_an_unpinned_comment_base(
 ) -> None:
     """Comment mode requires a pinned PR base."""
     work = WorkContext(repo=tmp_path, source=tmp_path, base_branch="main", base_sha="1" * 40, head_branch="feature",
-                       head_sha="2" * 40, is_ephemeral=False, run_id="run-1")
+                       head_sha="2" * 40, run_id="run-1")
     owner: Any = None
     monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", lambda *_a, **_k: _ARTIFACT_PR)
     monkeypatch.setattr("daydream.review_publish.placement.find_open_pr", lambda *_a, **_k: _ARTIFACT_PR)

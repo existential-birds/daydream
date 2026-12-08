@@ -202,7 +202,7 @@ def improve_artifact(repo: Path, name: str) -> dict[str, Any]:
 def make_state(repo: Path, **fields: Any) -> ImproveState:  # noqa: ANN401
     """An Improve state whose audit snapshot is ``repo`` itself, for host-only steps."""
     work = WorkContext(repo=repo, source=repo, base_branch="main", base_sha="1" * 40, head_branch="feature",
-                       head_sha="2" * 40, is_ephemeral=False, run_id="run-1")
+                       head_sha="2" * 40, run_id="run-1")
     session = replace(make_session(work), audit_workspace=AuditWorkspace(repo=repo, outward_symlinks=frozenset()))
     (repo / ".improve").mkdir(exist_ok=True)
     return ImproveState(session=session, improve_dir=repo / ".improve", tier=EFFORT_TIERS["standard"],

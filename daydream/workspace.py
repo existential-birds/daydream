@@ -76,7 +76,6 @@ class WorkContext:
     base_sha: str | None
     head_branch: str | None
     head_sha: str | None
-    is_ephemeral: bool
     run_id: str
     captured_source: IsolatedRepo | None = field(default=None, kw_only=True, repr=False, compare=False)
     review_pr: PRInfo | None = field(default=None, kw_only=True, repr=False, compare=False)
@@ -158,7 +157,7 @@ def _unborn(source: Path, request: WorkspaceRequest, symbolic: str | None) -> Wo
     if symbolic is None:
         raise GitError("unborn improve requires a symbolic HEAD")
     return WorkContext(repo=source, source=source, base_branch=symbolic, base_sha=None,
-                       head_branch=symbolic, head_sha=None, is_ephemeral=False, run_id=_make_run_id())
+                       head_branch=symbolic, head_sha=None, run_id=_make_run_id())
 
 
 def _anchored(repo: Path, source: Path, base: str, run_id: str) -> WorkContext:
@@ -170,8 +169,7 @@ def _anchored(repo: Path, source: Path, base: str, run_id: str) -> WorkContext:
     if base_sha is None:
         raise BranchNotFoundError(f"could not resolve merge-base for '{base}' in {repo}")
     return WorkContext(repo=repo, source=source, base_branch=base, base_sha=base_sha,
-                       head_branch=git.current_branch(), head_sha=git.head_sha(), is_ephemeral=repo != source,
-                       run_id=run_id)
+                       head_branch=git.current_branch(), head_sha=git.head_sha(), run_id=run_id)
 
 
 def _lstat(path: Path) -> os.stat_result | None:

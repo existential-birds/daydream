@@ -145,7 +145,7 @@ def assert_failed_pipeline_fails_hosted_record(repo: Path, sealed: dict[str, Any
         diff="",
         session=make_session(
             WorkContext(repo=repo, source=repo, base_branch="main", base_sha=head,
-                        head_branch="main", head_sha=head, is_ephemeral=False, run_id="run-failed-pipe"),
+                        head_branch="main", head_sha=head, run_id="run-failed-pipe"),
             target=GitHubTarget(repo="owner/repo", pr_number=1)),
         identity=None,
         selected=RunWriteSnapshot(status="complete", cutoff_at="2026-10-04T12:01:00Z",

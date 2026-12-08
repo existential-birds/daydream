@@ -64,7 +64,7 @@ async def capture_review_workspace(
     try:
         captured.validate()
         yield replace(work, repo=captured.root, captured_source=captured, review_pr=pr,
-                      head_sha=head, base_sha=base, base_branch=base, is_ephemeral=True)
+                      head_sha=head, base_sha=base, base_branch=base)
     finally:
         try:
             shutil.rmtree(captured.root)

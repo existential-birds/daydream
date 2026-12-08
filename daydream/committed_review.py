@@ -239,7 +239,7 @@ class _Run:
             local = self.request.immutable_input.to_dict()["materialization"]
             work = WorkContext(repo=self.prepared.root, source=self.prepared.root,
                                base_branch=local["requested_base_sha"], base_sha=local["comparison_base_sha"],
-                               head_branch=None, head_sha=local["head_sha"], is_ephemeral=True, run_id=run_id,
+                               head_branch=None, head_sha=local["head_sha"], run_id=run_id,
                                captured_source=self.prepared)
             return work, work, historical
         original = await lifetime.enter_async_context(open_workspace(
@@ -253,7 +253,7 @@ class _Run:
         captured = capture_source(self.source, root, base_sha=original.base_sha, head_sha=original.head_sha,
                                   local=self.request.local, exclude=list(spec.review.ignore_paths))
         lifetime.callback(_remove_capture, captured)
-        return original, replace(original, repo=root, is_ephemeral=True, run_id=run_id,
+        return original, replace(original, repo=root, run_id=run_id,
                                  captured_source=captured), historical
 
     async def review(self) -> CommittedReviewResult:

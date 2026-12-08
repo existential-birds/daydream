@@ -179,7 +179,7 @@ class FixIsolationRound:
         destination = self.root / str(len(list(self.root.iterdir())))
         ws.writable_copy(self.root / "baseline", destination, include_untracked=True)
         untracked = ws.snapshot_untracked_paths(destination, include_runtime_artifacts=False)
-        return replace(self.work, repo=destination, is_ephemeral=True), _snapshot(destination, paths, untracked)
+        return replace(self.work, repo=destination), _snapshot(destination, paths, untracked)
 
     def retain_group(self, repo: Path, paths: frozenset[str], snapshot: ws.WorktreeRollbackSnapshot) -> None:
         """Queue a successful group's assigned paths; audit everything else it wrote as discarded."""
