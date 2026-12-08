@@ -80,6 +80,17 @@ def test_a_grounded_diagram_outside_the_changed_hunks_is_omitted() -> None:
     assert _ground(GROUNDED, {"store/db.py": [(9, 9)]}).omitted == ["NO_CHANGED_INTERACTION"]
 
 
+def test_lines_count_lf_only_as_git_hunks_do() -> None:
+    """A form feed or lone CR inside a line must not shift the citations after it."""
+    TREE["paged.py"] = "def a():\f  # page\r\n    return 1\n"
+    try:
+        grounder = Grounder(_Tree(), {})
+        assert (grounder.text("paged.py", 2), grounder.lines("paged.py")) == (
+            "    return 1", ["def a():\f  # page\r", "    return 1"])
+    finally:
+        del TREE["paged.py"]
+
+
 def test_caps_keep_only_participants_and_blocks_the_kept_messages_use(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(review_diagram, "MAX_MESSAGES", 2)
     monkeypatch.setattr(review_diagram, "MAX_BLOCKS", 1)

@@ -187,7 +187,9 @@ class Grounder:
     def lines(self, path: str) -> list[str] | None:
         if path not in self._lines:
             data = self.reader.read(path)
-            self._lines[path] = None if data is None else data.decode("utf-8", errors="replace").splitlines()
+            # LF only, as Git hunks and tree-sitter rows count lines; splitlines() would also split on CR or FF.
+            text = None if data is None else data.decode("utf-8", errors="replace").removesuffix("\n")
+            self._lines[path] = None if text is None else text.split("\n")
         return self._lines[path]
 
     def text(self, path: str, line: int) -> str:

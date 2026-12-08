@@ -408,10 +408,11 @@ System 1 call runs.
 The host grounds every element against the captured head tree through one `SourceReader`
 (regular UTF-8 blobs of the captured revision) and tree-sitter definitions: a participant's
 files must exist; a message's citation must exist at head, lie in its sender's files (an
-external entrypoint cites its receiver's handler), and carry its symbol on the cited line
-(snapped within three lines); a call into an internal participant must name a definition in
-its files, where only an unindexable file may prove it by token; a reply must follow its
-reversed call and cite a `return` inside the function it names; a block branch must cite a
+external entrypoint cites its receiver's handler); a call or self message must carry its
+symbol on the cited line (snapped within three lines), and a call into an internal participant
+must name a definition in its files, where only an unindexable file may prove it by token; a
+reply must follow its reversed call and cite a `return` line whose innermost enclosing
+definition is the function its symbol names (no snap); a block branch must cite a
 branch statement. When any element fails, one repair call receives the previous spec and the
 rejected elements with their reason codes. Ungrounded elements are then dropped, participants
 are capped at 10, messages at 40 and blocks at 8, and the diagram is omitted when fewer than 3
