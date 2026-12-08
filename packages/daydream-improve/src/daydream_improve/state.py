@@ -19,12 +19,12 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
-    from daydream.deep.detection import StackAssignment
     from daydream.evidence.models import DaydreamPhase
     from daydream.run_session import RunSession
-    from daydream.services import Service
+    from daydream_improve.detection import StackAssignment
     from daydream_improve.models import EffortTier, Finding, PlanAttemptResult, ReconCommand
     from daydream_improve.recon import Coverage, PartitionGroup
+    from daydream_improve.services import Service
 
 
 @dataclass

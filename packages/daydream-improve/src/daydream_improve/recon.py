@@ -19,7 +19,6 @@ from pydantic import ValidationError
 
 from daydream.agent import console, run_agent
 from daydream.config import DEFAULT_WALL_BUDGET_S
-from daydream.deep.detection import GENERIC_STACK, StackAssignment, detect_stacks
 from daydream.diff_parser import changed_files, iter_diff_blocks
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
@@ -35,10 +34,11 @@ from daydream.repository_paths import (
 )
 from daydream.review_budget import BudgetLedger
 from daydream.run_session import Stop
-from daydream.services import Service, enumerate_services, filter_scope
 from daydream.ui import print_error, print_warning
+from daydream_improve.detection import GENERIC_STACK, StackAssignment, detect_stacks
 from daydream_improve.models import AuthoredCommand, Discovery, ReconCommand
 from daydream_improve.prompts import build_recon_prompt
+from daydream_improve.services import Service, enumerate_services, filter_scope
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
