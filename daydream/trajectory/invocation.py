@@ -65,6 +65,12 @@ _SEEN_CONTEXTS_LOCK = threading.RLock()
 _SEEN_CONTEXTS_BY_RECORDER: dict[int, tuple[weakref.ref[Any], set[str]]] = {}
 
 
+def _is_context_seen(recorder: Any, context_key: str) -> bool:
+    with _SEEN_CONTEXTS_LOCK:
+        entry = _SEEN_CONTEXTS_BY_RECORDER.get(id(recorder))
+        return entry is not None and entry[0]() is recorder and context_key in entry[1]
+
+
 def _mark_context_seen(recorder: Any, context_key: str) -> bool:
     """Return True once per distinct *context_key* for this *recorder* instance."""
     rec_id = id(recorder)
@@ -158,14 +164,8 @@ class _CostDelta:
 # ``Invocation.finish()`` for tool calls still in flight. Never formatted with
 # tool data, so it is redaction-stable.
 INCOMPLETE_CALL_CONTENT = "[interrupted: call did not complete before invocation ended]"
-
-
 _UNSUPPORTED_DIAGNOSTIC_KEY = "[UNSUPPORTED_DIAGNOSTIC_KEY]"
-
-
 _UNSUPPORTED_DIAGNOSTIC_VALUE = "[UNSUPPORTED_DIAGNOSTIC_VALUE]"
-
-
 _DIAGNOSTIC_REDACTION_FAILED = {
     "code": "diagnostic_redaction_failed",
     "message": "[DIAGNOSTIC_REDACTION_FAILED]",
@@ -206,7 +206,8 @@ def _normalize_diagnostic_record(event: "DiagnosticEvent") -> dict[str, Any]:
 
 
 def _result_extra(event: ToolResultEvent) -> dict[str, Any]:
-    """Project outcome metadata and sanitized details; never copy tool text or arguments."""
+    """Project outcome metadata and compact details (redacted at step materialization);
+    never copy result content or call args."""
     extra: dict[str, Any] = {"is_error": event.is_error}
     if event.exit_code is not None:
         extra["exit_code"] = event.exit_code
@@ -467,20 +468,22 @@ class Invocation:
                 }
             self.steps[index] = updated_step
 
-    def flush_request_contexts(self) -> None:
+    def flush_request_contexts(self, *, blocking: bool = True) -> bool:
         """Persist deduplicated pending request contexts before finish or partial snapshot."""
         for index, (entry, pending, source) in enumerate(self._request_records):
             if pending is None:
                 continue
             context_key, body = pending
+            if not _is_context_seen(self.recorder, context_key):
+                attrs = {"daydream.trajectory.id": self.recorder.trajectory_id,
+                         "daydream.invocation.id": self.invocation_id,
+                         "daydream.request.context_sha256": body["context_sha256"]}
+                recorded = self.recorder._record(REQUEST_CONTEXT_EVENT, body, attrs, blocking=blocking)
+                if not recorded and not blocking:
+                    return False
+                _mark_context_seen(self.recorder, context_key)
             self._request_records[index] = (entry, None, source)
-            if _mark_context_seen(self.recorder, context_key):
-                attrs = {
-                    "daydream.trajectory.id": self.recorder.trajectory_id,
-                    "daydream.invocation.id": self.invocation_id,
-                    "daydream.request.context_sha256": body["context_sha256"],
-                }
-                self.recorder._record(REQUEST_CONTEXT_EVENT, body, attrs)
+        return True
 
     @_dispatch.register
     def _observe_request(self, event: RequestEvent) -> None:

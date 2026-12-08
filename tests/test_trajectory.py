@@ -461,6 +461,21 @@ async def test_signal_flush_prepare_failure_never_publishes_disconnected_snapsho
     root = make_recorder(tmp_path, on_write=lambda _rec, snapshot: snapshots.append(snapshot))
     monkeypatch.setattr('daydream.ui.print_warning', lambda _console, message: warnings.append(message))
     async with root:
+        async with root.invocation(phase=DaydreamPhase.REVIEW) as root_inv:
+            root_inv.observe(RequestEvent(
+                prompt="p", system_prompt="pending-signal-prompt", tools=None,
+                config=PiRequestConfig(read_only=True), system_prompt_source="configured",
+            ))
+            # Holding the non-reentrant journal lock simulates a signal arriving mid-write:
+            # signal flush must return non-blockingly without deadlocking or dropping the pending context.
+            with root._journal._lock:
+                flush_active_signal_recorders()
+            assert snapshots == [] and warnings == []
+            observe_text_and_result(root_inv, "root-done")
+        root_view = read_document_view(root.path.read_bytes())
+        assert [ctx["system_prompt"] for ctx in root_view["extra"]["request_contexts"].values()] == [
+            "pending-signal-prompt"
+        ]
         async with root.fork('active-child') as child:
             async with child.invocation(phase=DaydreamPhase.REVIEW) as invocation:
                 invocation.observe(TextEvent('valid previous evidence'))
