@@ -1,4 +1,4 @@
-"""The one reducer of an attempt's backend events: transcript steps, usage, tool pairing.
+"""The one reducer of an attempt's backend events: redacted transcript steps, usage and tool pairing.
 
 :class:`AttemptAccumulator` owns the turn buffer, the attempt's :class:`UsageLedger` and the
 in-flight tool map. It charges the recorder's document ledger with exactly what it charges
@@ -8,9 +8,13 @@ spans agree by construction. Recording failures never interrupt agent work.
 
 from __future__ import annotations
 
+import copy
 import time
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+
+import anyio
 
 from daydream import clock, ui
 from daydream.backends import (
@@ -27,7 +31,6 @@ from daydream.backends import (
 )
 from daydream.evidence.models import GENERIC_MODEL_LABELS, JsonObject, RequestContextRecord, TraceSink, UsageLedger
 from daydream.evidence.steps import (
-    SUBSET_KEYS,
     Turn,
     diagnostic_record,
     fold_subsets,
@@ -46,7 +49,7 @@ from daydream.evidence.steps import (
 from daydream.redaction import redact
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable
 
     from pydantic import JsonValue
 
@@ -56,23 +59,16 @@ if TYPE_CHECKING:
     from daydream.review_budget import AttemptLifecycle
 
 _console = ui.create_console()
+_BILLED = ("prompt", "completion", "cached", "cost")
 _USAGE = (("prompt", "input_tokens"), ("completion", "output_tokens"), ("cached", "cached_tokens"),
           ("reasoning", "reasoning_tokens"), ("cache_creation", "cache_creation_tokens"))
-
-
-def _usage_values(event: UsageEvent) -> dict[str, float | None]:
-    """The ledger dimensions one usage event observed; unknown ones stay ``None``."""
-    values: dict[str, float | None] = {name: getattr(event.usage, key) for name, key in _USAGE}
-    return values | {"cost": event.cost_usd}
-
-
 @dataclass
 class _InFlight:
     """A started tool: its open turn, or the index of the step that turn closed into."""
 
     turn: Turn | None
     span: object
-    started_at: str  # host timestamp of the start event
+    started_at: str
     started_ns: int  # monotonic clock at start: the fallback duration
     closed_index: int = -1
 
@@ -108,23 +104,20 @@ class AttemptAccumulator:
         self._step_ids = 0
         self._collector: LifecycleCollector | None = None
         self._lifecycle: AttemptLifecycle | None = None
-        self._host_dispatch: dict[str, int | str] | None = None
-        self._retry_failure_class: str | None = None
+        self._summary: JsonObject = {}
 
     @property
     def open_turns(self) -> int:
         """1 while a turn is open: a signal snapshot materializes it under the next step id."""
         return int(self._turn is not None)
 
-    # -- host observations ------------------------------------------------------
-
     def record_host_dispatch(self, dispatch: dict[str, int | str]) -> None:
-        self._host_dispatch = dispatch
+        self._summary["host_dispatch"] = dict(dispatch)
         self.sink.attributes("daydream.host_dispatch", {k: v for k, v in dispatch.items() if k != "attempt"})
 
     def record_retry(self, failure_class: str) -> None:
         """Retain the bounded failure class that admitted this retried attempt."""
-        self._retry_failure_class = failure_class
+        self._summary["retry_failure_class"] = failure_class
 
     def observe_backend_lifecycle(self, collector: LifecycleCollector) -> None:
         """Bind the live collector so a signal snapshot reads in-flight lifecycle observations."""
@@ -154,15 +147,11 @@ class AttemptAccumulator:
         self._open()
         recorder = self.recorder
         while recorder is not None:
-            recorder.aborted = True
-            recorder = recorder.parent
+            recorder.aborted, recorder = True, recorder.parent
 
     def mark_errored(self, subtype: str) -> None:
-        """Stamp error/error_subtype on the closing step."""
         self.error_subtype = subtype
         self._open()
-
-    # -- events -----------------------------------------------------------------
 
     def observe(self, event: AgentEvent) -> None:
         """Reduce one backend event; recording failures warn and never interrupt the attempt."""
@@ -175,7 +164,11 @@ class AttemptAccumulator:
             ui.print_warning(_console, f"Evidence recording: {type(exc).__name__}: {exc}")
 
     def _observe(self, event: AgentEvent) -> None:
-        self._identity(event)
+        model = None if isinstance(event, RequestEvent) else getattr(event, "model_name", None)
+        for value, seen in ((model, self.models), (getattr(event, "provider_name", None), self.providers)):
+            if value is not None and value not in seen:
+                seen.append(value)
+        self.finish_reason = getattr(event, "finish_reason", None) or self.finish_reason
         match event:
             case TextEvent(text=text):
                 self._open().text.append(text)
@@ -184,12 +177,13 @@ class AttemptAccumulator:
             case DiagnosticEvent():
                 self._diagnostic(event)
             case RequestEvent():
-                self._request(event)
+                self.request = event
+                self._requests.append(request_context(event))
+                self.sink.request(event)
             case _:
                 self._observe_turn(event)
 
     def _observe_turn(self, event: AgentEvent) -> None:
-        """Usage, turn boundaries and tool pairing; other events are identity-only."""
         match event:
             case UsageEvent(scope="total"):
                 self._total(event)
@@ -198,7 +192,9 @@ class AttemptAccumulator:
             case TurnEndEvent():
                 self._turn_end(event)
             case ResultEvent():
-                self._result(event)
+                self.result = event
+                self._note_model(event.model_name)
+                self._close("result")
             case ToolStartEvent():
                 self._tool_start(event)
             case ToolResultEvent():
@@ -206,44 +202,29 @@ class AttemptAccumulator:
             case _:
                 pass
 
-    def _diagnostic(self, event: DiagnosticEvent) -> None:
-        record = diagnostic_record(event)
-        self._open().diagnostics.append(record)
-        self.sink.diagnostic(event)
-        if event.code == "pi_compaction" and self.recorder is not None:
-            # The host's invocation identity wins over the diagnostic's metadata.
-            metadata = record.get("metadata")
-            self.recorder.emit_phase_event(self.phase, "compaction", metadata={
-                **(metadata if isinstance(metadata, dict) else {}), "invocation_id": self.invocation_id})
-
-    def _request(self, event: RequestEvent) -> None:
-        self.request = event
-        self._requests.append(request_context(event))
-        self.sink.request(event)
-
     def _turn_end(self, event: TurnEndEvent) -> None:
         if (duration_ms := valid_duration_ms(event.duration_ms)) is not None:
             self.turn_durations_ms.append(duration_ms)
         if self._turn is not None:
-            self._turn.duration_ms, self._turn.generation = duration_ms, step_generation(event)
+            self._turn.extra.update({"generation_duration_ms": duration_ms, "generation": step_generation(event)})
+            self._turn.extra = {key: value for key, value in self._turn.extra.items() if value is not None}
         self._close("turn_end")
 
-    def _result(self, event: ResultEvent) -> None:
-        self.result = event
-        self._note_model(event.model_name)
-        self._close("result")
-
-    def _identity(self, event: AgentEvent) -> None:
-        model = None if isinstance(event, RequestEvent) else getattr(event, "model_name", None)
-        for value, seen in ((model, self.models), (getattr(event, "provider_name", None), self.providers)):
-            if value is not None and value not in seen:
-                seen.append(value)
-        self.finish_reason = getattr(event, "finish_reason", None) or self.finish_reason
+    def _diagnostic(self, event: DiagnosticEvent) -> None:
+        record = diagnostic_record(event)
+        diagnostics = self._open().extra.setdefault("backend_diagnostics", [])
+        assert isinstance(diagnostics, list)
+        diagnostics.append(record)
+        self.sink.diagnostic(event)
+        if event.code == "pi_compaction" and self.recorder is not None:
+            # The host's invocation identity wins over the diagnostic's.
+            metadata = record.get("metadata")
+            self.recorder.emit_phase_event(self.phase, "compaction", metadata={
+                **(metadata if isinstance(metadata, dict) else {}), "invocation_id": self.invocation_id})
 
     def _tool_start(self, event: ToolStartEvent) -> None:
         turn = self._open()
-        turn.tool_calls.append({"tool_call_id": event.id, "function_name": event.name,
-                                "arguments": event.input or {}})
+        turn.tool_calls.append({"tool_call_id": event.id, "function_name": event.name, "arguments": event.input or {}})
         if (previous := self._in_flight.get(event.id)) is not None:
             self.sink.tool_finished(previous.span, None, "interrupted")
         self._in_flight[event.id] = _InFlight(turn, self.sink.tool_started(event), event.timestamp,
@@ -251,9 +232,10 @@ class AttemptAccumulator:
 
     def _tool_result(self, event: ToolResultEvent) -> None:
         host = self._in_flight.pop(event.id, None)
-        if host is None:
-            # Preserve unmatched evidence without emitting an invalid source_call_id.
-            self._open().unmatched.append(event.id)
+        if host is None:  # preserve unmatched evidence without emitting an invalid source_call_id
+            unmatched = self._open().extra.setdefault("unmatched_tool_results", [])
+            assert isinstance(unmatched, list)
+            unmatched.append(event.id)
             return
         self.sink.tool_finished(host.span, event,
                                 "cancelled" if event.cancelled else "error" if event.is_error else "success")
@@ -267,13 +249,10 @@ class AttemptAccumulator:
             step["extra"] = merge_step_redaction(step.get("extra"), {"observation"}, failed=redacted.failed)
         self.steps[host.closed_index] = step
 
-    # -- usage ------------------------------------------------------------------
-
     def _charge(self, values: dict[str, float | None]) -> None:
         """Charge this attempt and its document identically."""
-        self.usage.charge(self.phase.value, **values)
-        if self.recorder is not None:
-            self.recorder.usage.charge(self.phase.value, **values)
+        for ledger in (self.usage, *(() if self.recorder is None else (self.recorder.usage,))):
+            ledger.charge(self.phase.value, **values)
 
     def _turn_usage(self, event: UsageEvent) -> None:
         if event.message_id and event.message_id in self._metered:
@@ -283,29 +262,28 @@ class AttemptAccumulator:
             return
         self._metered.add(event.message_id)
         self.message_usage.append(event)
-        values = _usage_values(event)
-        incoming = step_metrics({key: values[key] for key in ("prompt", "completion", "cached", "cost")},
-                                event.usage.reasoning_tokens, event.usage.cache_creation_tokens)
-        target = self._turn if self._turn is not None or self.steps else self._open()
-        if target is not None:
-            target.metrics = merge_metrics(target.metrics, incoming)
+        values = {name: getattr(event.usage, key) for name, key in _USAGE} | {"cost": event.cost_usd}
+        incoming = step_metrics({key: values[key] for key in _BILLED}, {
+            "reasoning_tokens": event.usage.reasoning_tokens, "cache_write_tokens": event.usage.cache_creation_tokens})
+        if self._turn is not None or not self.steps:
+            self._open().metrics = merge_metrics(self._open().metrics, incoming)
         else:
             self._fold_into_last_step(lambda metrics: merge_metrics(metrics, incoming), event.model_name)
         self._note_model(event.model_name)
         self._charge(values)
 
     def _total(self, event: UsageEvent) -> None:
-        """Charge the positive residual of the total over this attempt's charges; unknown dimensions stay absent."""
+        """Charge the positive residual of the total over this attempt's charges; unknown dimensions stay absent.
+
+        A subset's whole total counts until a turn metered it; afterwards only a positive excess does."""
         self.total = event
-        observed = _usage_values(event)
+        observed = {name: getattr(event.usage, key) for name, key in _USAGE} | {"cost": event.cost_usd}
         residual = {name: None if value is None else max(0, value - (getattr(self.usage, name) or 0))
                     for name, value in observed.items()}
-        # A subset's whole total counts until a turn metered it; afterwards only a positive excess does.
-        counted = {name: observed[name] if getattr(self.usage, name) is None else residual[name] or None
-                   for name in ("reasoning", "cache_creation")}
-        subsets = {key: None if value is None else int(value)
-                   for key, value in zip(SUBSET_KEYS, counted.values(), strict=True)}
-        self._place_total(event, {key: residual[key] for key in ("prompt", "completion", "cached", "cost")}, subsets)
+        counted = {key: observed[name] if getattr(self.usage, name) is None else residual[name] or None
+                   for key, name in (("reasoning_tokens", "reasoning"), ("cache_write_tokens", "cache_creation"))}
+        subsets = {key: None if value is None else int(value) for key, value in counted.items()}
+        self._place_total(event, {key: residual[key] for key in _BILLED}, subsets)
         self._note_model(event.model_name)
         self._charge(residual)
 
@@ -318,7 +296,7 @@ class AttemptAccumulator:
                 metrics["cost_usd"] = event.cost_usd
             turn.metrics = fold_subsets(metrics, subsets)
         elif any(billed.values()):
-            # No metrics-bearing turn is open: mint one holding exactly the residual and the subsets within it.
+            # No metrics-bearing turn is open: mint one holding the residual and the subsets that fit within it.
             self._open().metrics, unplaced = place_subsets(delta, subsets)
             if unplaced:
                 self._fold_into_last_step(lambda metrics: fold_subsets(metrics, unplaced), mint=False)
@@ -348,8 +326,6 @@ class AttemptAccumulator:
         self.steps = [{**step, "model_name": model_name} if step["source"] == "agent"
                       and (step.get("model_name") or "") in stale else step for step in self.steps]
 
-    # -- turns and steps --------------------------------------------------------
-
     def _next_step_id(self) -> int:
         if self.recorder is not None:
             return self.recorder.next_step_id()
@@ -357,17 +333,14 @@ class AttemptAccumulator:
         return self._step_ids
 
     def _labels(self) -> JsonObject:
-        flow = "" if self.recorder is None else self.recorder.run_flow.value
-        return {"daydream_phase": self.phase.value, "daydream_run_flow": flow}
+        return {"daydream_phase": self.phase.value,
+                "daydream_run_flow": "" if self.recorder is None else self.recorder.run_flow.value}
 
     def _open(self) -> Turn:
         """The open turn, opened on its first event."""
         if self._turn is None:
             self._turn = Turn(model_name="" if self.recorder is None else self.recorder.agent_model_name)
         return self._turn
-
-    def _materialize(self, turn: Turn, step_id: int, **overrides: JsonValue) -> JsonObject:
-        return turn.step(step_id, {**self._labels(), **overrides})
 
     def _close(self, boundary: str) -> None:
         """Redact and append the open turn; in-flight tools retarget to the closed step."""
@@ -379,7 +352,7 @@ class AttemptAccumulator:
             overrides["stop_reason"] = self.stop_reason
         if self.error_subtype is not None:
             overrides.update(error=True, error_subtype=self.error_subtype)
-        self.steps.append(self._materialize(turn, self._next_step_id(), **overrides))
+        self.steps.append(turn.step(self._next_step_id(), {**self._labels(), **overrides}))
         for host in self._in_flight.values():
             if host.turn is turn:
                 host.turn, host.closed_index = None, len(self.steps) - 1
@@ -388,12 +361,11 @@ class AttemptAccumulator:
         """Materialize closed and open steps without changing either; in-flight calls read as interrupted."""
         steps = list(self.steps)
         if self._turn is not None:
-            steps.append(self._materialize(self._turn, snapshot_step_id, partial_step=True))
+            steps.append(self._turn.step(snapshot_step_id, {**self._labels(), "partial_step": True}))
         for host in reversed(self._in_flight.values()):
             index = -1 if host.turn is not None else host.closed_index
             steps[index] = with_result(steps[index], interrupted_result())
-        materialized: list[JsonValue] = [*steps]
-        return materialized
+        return [*steps]
 
     def summary(self, *, partial: bool = False) -> JsonObject:
         """Invocation identity, timing, lifecycle and requests."""
@@ -403,12 +375,8 @@ class AttemptAccumulator:
             "ended_at": None if partial else self.ended_at, "step_ids": [step["step_id"] for step in self.steps]}
         lifecycle = self._collector.snapshot() if partial and self._collector is not None else self._lifecycle
         if lifecycle is not None:
-            backend_lifecycle: JsonObject = {**lifecycle.to_dict()}
-            summary["backend_lifecycle"] = backend_lifecycle
-        if self._host_dispatch is not None:
-            summary["host_dispatch"] = dict(self._host_dispatch)
-        if self._retry_failure_class is not None:
-            summary["retry_failure_class"] = self._retry_failure_class
+            summary["backend_lifecycle"] = {**lifecycle.to_dict()}
+        summary.update(copy.deepcopy(self._summary))
         if self._requests:
             summary["requests"] = [*redact([entry for entry, _context in self._requests]).value]
         return summary
@@ -427,8 +395,8 @@ class AttemptAccumulator:
         try:
             self.flush_request_contexts()
             self._close("invocation_end")
-            reason = self.stop_reason or ("cancelled" if error is not None and not isinstance(error, Exception)
-                                          else "interrupted")
+            reason = self.stop_reason or ("interrupted" if error is None or isinstance(error, Exception)
+                                          else "cancelled")
             while self._in_flight:
                 _call_id, host = self._in_flight.popitem()
                 self.sink.tool_finished(host.span, None, reason)
@@ -438,3 +406,34 @@ class AttemptAccumulator:
                 self.recorder.extend_steps(self.steps)
         finally:
             self.sink.finish(self, error)
+
+
+@asynccontextmanager
+async def accumulate(recorder: EvidenceRecorder | None, phase: DaydreamPhase,
+                     sink: TraceSink | None = None) -> AsyncIterator[AttemptAccumulator]:
+    """One attempt's accumulator; with a recorder, its steps and summary land in that document.
+
+    Cancellation is a terminal attempt outcome; an earlier budget/veto reason stays authoritative."""
+    attempt = AttemptAccumulator(recorder, phase, sink or TraceSink(),
+                                 "" if recorder is None else recorder.next_id("invocation"))
+    attempts = [] if recorder is None else recorder.active_attempts
+    attempts.append(attempt)
+    error: BaseException | None = None
+    try:
+        yield attempt
+    except BaseException as exc:
+        error = exc
+        if not isinstance(exc, anyio.get_cancelled_exc_class()):
+            if isinstance(exc, Exception):
+                attempt.mark_errored(str(getattr(exc, "subtype", None) or type(exc).__name__))
+        elif attempt.stop_reason is None:
+            attempt.mark_aborted("cancelled")
+        raise
+    finally:
+        try:
+            attempt.finish(error)
+            if recorder is not None:
+                recorder.append_summary(attempt.summary())
+        finally:
+            with suppress(ValueError):
+                attempts.remove(attempt)

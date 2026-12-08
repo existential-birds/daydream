@@ -24,8 +24,7 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.evidence.documents import verify_run_evidence
-from daydream.evidence.journal import read_document_view
+from daydream.evidence.journal import read_document_view, verify_run_evidence
 from daydream.evidence.lifecycle import dispatch_scope, fork_scope
 from daydream.evidence.models import DaydreamPhase, run_document_path, siblings_directory
 from daydream.json_utils import canonical_json

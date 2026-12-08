@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
     from daydream.artifacts.session import ArtifactSession, ArtifactTreeSnapshot
     from daydream.committed_review_model import SealedReview
-    from daydream.evidence.documents import RunWriteSnapshot
+    from daydream.evidence.journal import RunWriteSnapshot
     from daydream.review_engine import ClaimProvenance
     from daydream.review_result import ImmutableReviewInput
     from daydream.run_session import RunSession

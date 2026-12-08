@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
     from daydream.artifacts.session import ArtifactSession, ArtifactTreeSnapshot, TrajectoryOutputRoute
     from daydream.artifacts.storage import PrivateWorkspaceOwner
-    from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
+    from daydream.evidence.journal import RunWriteSnapshot, TrajectoryDocumentReference
     from daydream.run_record.model import Outcome
     from daydream.run_session import RunSession
 

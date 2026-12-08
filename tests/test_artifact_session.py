@@ -30,7 +30,7 @@ from daydream.artifacts.storage import (
     prune_runs,
     resolve_private_workspace_owner,
 )
-from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
+from daydream.evidence.journal import RunWriteSnapshot, TrajectoryDocumentReference
 from daydream.evidence.models import run_document_path, sibling_document_path
 from tests.harness.git_helpers import commit, git, public_tree, tree_entries
 from tests.harness.trajectory import evidence_document, read_trajectory, written_reference

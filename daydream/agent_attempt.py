@@ -43,7 +43,8 @@ from daydream.backends import (
 from daydream.backends.driver import LifecycleCollector
 from daydream.backends.policy import display_shell_command
 from daydream.config import BUDGET_CLEANUP_GRACE_S
-from daydream.evidence.recorder import accumulate, get_current_recorder
+from daydream.evidence.accumulator import accumulate
+from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import attempt_scope
 from daydream.retry import Closed, HalfOpen, classify_failure, plan_retry_delay, retry_hint
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord

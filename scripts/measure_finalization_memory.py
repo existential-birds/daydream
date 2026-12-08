@@ -43,6 +43,7 @@ import daydream.retry
 import daydream.review_result  # noqa: F401
 from daydream.artifacts.session import ArtifactTreeSnapshot
 from daydream.backends import TextEvent, ToolResultEvent, ToolStartEvent, TurnEndEvent
+from daydream.evidence.accumulator import accumulate
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.lifecycle import fork_scope
 from daydream.evidence.models import (
@@ -55,7 +56,7 @@ from daydream.evidence.models import (
     run_directory,
     run_document_path,
 )
-from daydream.evidence.recorder import EvidenceRecorder, accumulate
+from daydream.evidence.recorder import EvidenceRecorder
 from daydream.repo_config import RepoConfig
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_publish.models import render_run_info, usage_from_documents
@@ -67,7 +68,7 @@ from daydream.run_spec import EvidenceOptions, ModelChoice, ModelPolicy, RunSpec
 
 if TYPE_CHECKING:
     from daydream.evidence.accumulator import AttemptAccumulator
-    from daydream.evidence.documents import RunWriteSnapshot
+    from daydream.evidence.journal import RunWriteSnapshot
 
 MIB = 1024 * 1024
 SESSION = "0d1714aa-0000-4000-8000-000000000000"

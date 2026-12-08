@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
     from daydream.artifacts.session import ArtifactTreeSnapshot
     from daydream.deep.review_state import DeepRun
-    from daydream.evidence.documents import RunWriteSnapshot
+    from daydream.evidence.journal import RunWriteSnapshot
     from daydream.run_session import Stop
 
 SOURCE_CANARY = "SOURCE_CANARY"

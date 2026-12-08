@@ -8,20 +8,16 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from daydream.backends import RequestControls, RequestEvent, TokenUsage, UsageEvent
-from daydream.evidence.journal import read_document_view
 from daydream.evidence.lifecycle import dispatch_scope, fork_scope
-from daydream.evidence.models import DaydreamPhase, run_document_path, siblings_directory
-from daydream.run_record.model import portable_evidence_document
-from daydream.run_record.stream import write_run_record_stream
-from tests.harness.dataset import run_record
-from tests.harness.trajectory import make_recorder, observe_text_and_result
+from daydream.evidence.models import DaydreamPhase, run_document_path
+from tests.harness.trajectory import make_recorder, observe_text_and_result, run_dir_documents, write_run_record
 from tools.harbor_export.atif import TrajectoryValidator
 from tools.harbor_export.harbor import AtifExportError, main
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.evidence.documents import RunWriteSnapshot
+    from daydream.evidence.journal import RunWriteSnapshot
     from daydream.evidence.recorder import EvidenceRecorder
 
 
@@ -61,18 +57,18 @@ def _validated_export(source: Path, out: Path) -> tuple[dict[str, Any], dict[str
     subagents = {path.name: json.loads(path.read_text()) for path in out.glob("trajectory.subagent-*.json")}
     for document in (root, *subagents.values()):
         assert validator.validate(document, validate_images=False), validator.errors
+    assert root["schema_version"] == "ATIF-v1.7"
     return root, subagents
 
 
 async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Forks nest under their parents for usage, exist once as flat files for traces, and validate as ATIF."""
+    """Forks nest under their parents for usage, exist once as flat files for traces, and validate as ATIF;
+    the run's run record exports the same files."""
     run_dir = await _forked_run(tmp_path, monkeypatch)
     root, subagents = _validated_export(run_dir, tmp_path / "export")
-    assert "sk-harbor-" not in json.dumps(root)
-    assert "sk-harbor-" not in json.dumps(subagents)
-    assert root["schema_version"] == "ATIF-v1.7"
+    assert "sk-harbor-" not in json.dumps(root) + json.dumps(subagents)
     assert [step["llm_call_count"] for step in root["steps"]] == [0]
     (fork,) = root["subagent_trajectories"]
     assert [nested["trajectory_id"] for nested in fork["subagent_trajectories"]] == ["run:challenge"]
@@ -91,45 +87,32 @@ async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
     for exported_fork in (fork, flat_fork):
         (ctx_entry,) = exported_fork["extra"]["request_contexts"].values()
         assert ctx_entry["extra"] == {"redacted": True, "redacted_surfaces": ["system_prompt"]}
-        assert exported_fork["steps"][0]["extra"]["redacted"] is True
-        assert exported_fork["steps"][0]["extra"]["redacted_surfaces"] == ["message"]
-        assert "redaction_failed" not in exported_fork["steps"][0]["extra"]
-        assert exported_fork["steps"][1]["message"] == "[REDACTION_FAILED]"
-        assert exported_fork["steps"][1]["extra"]["redaction_failed"] is True
+        first, failed = exported_fork["steps"][:2]
+        assert first["extra"] == {**first["extra"], "redacted": True, "redacted_surfaces": ["message"]}
+        assert "redaction_failed" not in first["extra"]
+        assert (failed["message"], failed["extra"]["redaction_failed"]) == ("[REDACTION_FAILED]", True)
     (nested_exported,) = fork["subagent_trajectories"]
     assert "request_contexts" not in nested_exported["extra"]
     assert "redacted" not in nested_exported["steps"][0]["extra"]
 
-
-
-async def test_run_records_export_like_their_run_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A multi-fork run record exports the same ATIF; a partial one keeps completed fork steps and metrics."""
-    run_dir = await _forked_run(tmp_path, monkeypatch)
-    doc_paths = [run_document_path(run_dir), *sorted(siblings_directory(run_dir).glob("*.jsonl"))]
-    portable_docs = [portable_evidence_document(raw, trajectory_id=str(read_document_view(raw)["trajectory_id"]),
-                                                session_id="run") for raw in (path.read_bytes() for path in doc_paths)]
-    record_path = tmp_path / "run-record.jsonl"
-    write_run_record_stream(record_path, run_record(run_id="run", trajectories={"status": "available", "value": {
-        "root_trajectory_id": "run", "status": "complete", "cutoff_at": "2026-10-04T12:01:00Z"}}), portable_docs)
-    rec_root, rec_subs = _validated_export(record_path, tmp_path / "export-record")
-    assert rec_root["schema_version"] == "ATIF-v1.7"
+    record = write_run_record(tmp_path / "run-record.jsonl", "run", run_dir_documents(run_dir))
+    rec_root, rec_subs = _validated_export(record, tmp_path / "export-record")
     assert sorted(doc["trajectory_id"] for doc in rec_subs.values()) == ["run:challenge", "run:dispatch:1:fork:1"]
     assert rec_root["final_metrics"]["total_prompt_tokens"] == 10
 
+
+async def test_partial_run_record_keeps_completed_fork_steps_and_metrics(tmp_path: Path) -> None:
     partial_dir = tmp_path / "runs" / "partial-run"
     snapshots: list[RunWriteSnapshot] = []
     partial_rec = make_recorder(tmp_path, path=run_document_path(partial_dir), session_id="partial-run",
                                 artifact_run_dir=partial_dir, on_write=lambda _r, snap: snapshots.append(snap))
     with pytest.raises(RuntimeError, match="interrupted"):
         await _interrupted_fork(partial_rec)
-    snap = snapshots[-1]
-    partial_docs = [portable_evidence_document(d.validated("partial-run")[0], trajectory_id=d.trajectory_id,
-                                               session_id="partial-run") for d in snap.documents]
-    partial_path = tmp_path / "run-record.jsonl.partial"
-    write_run_record_stream(partial_path, run_record(
-        run_id="partial-run", outcome="interrupted", trajectories={"status": "available", "value": {
-            "root_trajectory_id": "partial-run", "status": "partial", "cutoff_at": snap.cutoff_at}}), partial_docs)
-    part_root, part_subs = _validated_export(partial_path, tmp_path / "export-partial")
+    record = write_run_record(tmp_path / "run-record.jsonl.partial", "partial-run",
+                              [document.validated("partial-run")[0] for document in snapshots[-1].documents],
+                              status="partial", cutoff_at=snapshots[-1].cutoff_at, outcome="interrupted")
+    part_root, part_subs = _validated_export(record, tmp_path / "export-partial")
+
     assert part_root["extra"]["partial"] is True
     assert part_root["final_metrics"]["total_prompt_tokens"] == 7
     assert [doc["trajectory_id"] for doc in part_subs.values()] == ["partial-run:dispatch:1:fork:1"]

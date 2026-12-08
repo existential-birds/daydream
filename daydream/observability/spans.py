@@ -6,7 +6,6 @@ sink only renders its tool pairing, usage and transcript as spans and attributes
 
 from __future__ import annotations
 
-import logging
 import re
 from contextlib import AbstractContextManager, asynccontextmanager
 from contextvars import ContextVar, Token
@@ -34,15 +33,13 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from opentelemetry.util.types import AttributeValue
-    from pydantic import JsonValue
 
     from daydream.backends import DiagnosticEvent, RequestEvent, ToolResultEvent, ToolStartEvent
     from daydream.evidence.accumulator import AttemptAccumulator
     from daydream.review_budget import StopRecord
 
-_logger = logging.getLogger(__name__)
-_NO_ATTRIBUTES: Mapping[str, object] = MappingProxyType({})
-_scope_attributes: ContextVar[Mapping[str, object]] = ContextVar("daydream_trace_attributes", default=_NO_ATTRIBUTES)
+_scope_attributes: ContextVar[Mapping[str, object]] = ContextVar("daydream_trace_attributes",
+                                                                 default=MappingProxyType({}))
 # Only nested agent scopes create subagent attribution; retries and siblings do not.
 _agent_depth: ContextVar[int] = ContextVar("daydream_agent_depth", default=0)
 _PRIVATE_PATH = re.compile(r"^(?:/|\\\\|~|[A-Za-z]:[\\/]|home/|Users/)")
@@ -57,6 +54,7 @@ _USAGE = {"prompt": "gen_ai.usage.input_tokens", "completion": "gen_ai.usage.out
 # Lifecycle evidence has a closed export surface independent of future snapshot additions.
 _LIFECYCLE_FIELDS = frozenset({"attempt", "backend", "elapsed_s", "lines", "last_progress_s", "active_tools",
                                "terminal_s", "stdout_eof", "returncode", "expired"})
+_SPAN_KINDS = {"run": "workflow", "agent": "agent", "tool": "tool"}
 
 
 def admit_observed_identity_list(values: object, *, max_chars: int) -> tuple[tuple[str, ...] | None, str | None]:
@@ -71,7 +69,7 @@ def admit_observed_identity_list(values: object, *, max_chars: int) -> tuple[tup
     return (None, "config_list_overflow") if len(distinct) > 16 else (distinct, None)
 
 
-def session_identity_attributes(session_id: str) -> dict[str, str]:
+def _identity(session_id: str) -> dict[str, str]:
     """The run's root evidence identity, shared by the run span and every later scope."""
     return {"daydream.session.id": session_id, "daydream.trajectory.id": session_id,
             "traceloop.association.properties.session_id": session_id}
@@ -82,26 +80,28 @@ def _inherit(attributes: Mapping[str, object]) -> Token[Mapping[str, object]]:
                                   if key in _INHERITED and value is not None})
 
 
-def associate_trajectory_identity(session_id: str) -> None:
-    """Seed inherited session identity for scopes opened after root evidence association."""
-    _inherit({**_scope_attributes.get(), **session_identity_attributes(session_id)})
+def _attribute(session: TraceSession, value: object) -> AttributeValue:
+    """A policy-safe OTel attribute: a scalar, a homogeneous scalar array, or JSON text."""
+    safe = session.policy.value(value)
+    if isinstance(safe, (str, int, float, bool)) or (isinstance(safe, list) and all(
+            type(item) is type(safe[0]) and type(item) in (str, int, float, bool) for item in safe)):
+        return cast("AttributeValue", safe)
+    return session.policy.json(safe)
 
 
-def _reason_code(reason: str | None) -> str:
-    """A bounded status description: a stop's public code or a fixed outcome, never free text."""
-    return reason if reason is not None and reason in {"error", "cancelled", "interrupted", *ReasonCode} else "error"
+def _safe(session: TraceSession, attributes: Mapping[str, object]) -> dict[str, AttributeValue]:
+    return {key: _attribute(session, value) for key, value in attributes.items() if value is not None}
 
 
-def _record_failure(span: trace.Span, session: TraceSession, reason: str, error_type: str,
+def _record_failure(span: trace.Span, session: TraceSession, reason: str | None, error_type: str,
                     message: str | None = None) -> None:
-    """OTel's portable error surface, without implicit raw exception capture."""
-    code = _reason_code(reason)
+    """OTel's portable error surface with a bounded description, never implicit raw exception capture."""
+    code = reason if reason is not None and reason in {"error", "cancelled", "interrupted", *ReasonCode} else "error"
     span.set_status(Status(StatusCode.ERROR, description=code))
-    safe_type = session.policy.text(error_type)
-    span.set_attribute("error.type", safe_type)
+    span.set_attribute("error.type", safe_type := session.policy.text(error_type))
     attributes = {"exception.type": safe_type}
     if session.policy.capture_content:
-        attributes["exception.message"] = session.policy.text(message if message is not None else code)
+        attributes["exception.message"] = session.policy.text(code if message is None else message)
     span.add_event("exception", attributes)
 
 
@@ -128,39 +128,33 @@ class SpanScope:
 
     def _start(self, session: TraceSession) -> None:
         common = {**({} if self.kind == "run" else _scope_attributes.get()), **self.attributes,
-                  "daydream.run.id": session.run_id,
-                  "traceloop.association.properties.daydream_run_id": session.run_id}
+                  "daydream.run.id": session.run_id, "traceloop.association.properties.daydream_run_id": session.run_id}
         if (recorder := get_current_recorder()) is not None:
-            common.update(session_identity_attributes(recorder.session_id),
-                          **{"daydream.trajectory.id": recorder.trajectory_id,
-                             "daydream.trajectory.descriptor": recorder.descriptor or None})
+            common.update(_identity(recorder.session_id), **{"daydream.trajectory.id": recorder.trajectory_id,
+                                                              "daydream.trajectory.descriptor": recorder.descriptor
+                                                              or None})
         self._inherited = _inherit(common)
-        self.span = session.tracer.start_span(session.policy.text(self.name), kind=SpanKind.INTERNAL,
+        name = session.policy.text(self.name)
+        self.span = session.tracer.start_span(name, kind=SpanKind.INTERNAL,
                                               context=Context() if self.kind == "run" else None)
         self._context = trace.use_span(self.span, end_on_exit=False, record_exception=False,
                                        set_status_on_exception=False)
         self._context.__enter__()
         if self.kind == "agent":
-            depth = _agent_depth.get() + 1
-            self._depth = _agent_depth.set(depth)
-            common["daydream.agent.role"] = "root" if depth == 1 else "subagent"
+            self._depth = _agent_depth.set(depth := _agent_depth.get() + 1)
             phase = self.attributes.get("daydream.phase")
-            common["traceloop.entity.path"] = session.policy.text(f"daydream.agent.{phase}" if phase else self.name)
+            common.update({"daydream.agent.role": "root" if depth == 1 else "subagent",
+                           "traceloop.entity.path": session.policy.text(f"daydream.agent.{phase}") if phase else name})
         elif self.kind == "run":
-            name = session.policy.text(self.name)
             common.update({"traceloop.workflow.name": name, "traceloop.entity.path": name,
                            "traceloop.entity.version": version("daydream")})
-        kind = {"run": "workflow", "agent": "agent", "tool": "tool"}.get(self.kind, "task")
         self.attrs({**common, "daydream.span.kind": self.kind, "traceloop.entity.name": self.name,
-                    "traceloop.span.kind": kind})
+                    "traceloop.span.kind": _SPAN_KINDS.get(self.kind, "task")})
 
     def attrs(self, attributes: Mapping[str, object]) -> None:
-        if self.span is None or self.session is None:
-            return
-        with _fail_open("attribute recording"):
-            for key, value in attributes.items():
-                if value is not None:
-                    self.span.set_attribute(key, _attribute(self.session, value))
+        if self.span is not None and self.session is not None:
+            with _fail_open("attribute recording"):
+                self.span.set_attributes(_safe(self.session, attributes))
 
     def content(self, key: str, value: object) -> None:
         if self.session is not None and self.session.policy.capture_content:
@@ -172,11 +166,11 @@ class SpanScope:
     def finish(self, exit_code: int = 0, *, reason: str | None = None, error_type: str = "DaydreamError",
                message: str | None = None) -> None:
         self.attrs({"daydream.exit_code": exit_code,
-                    "daydream.outcome": reason or ("success" if not exit_code else "error")})
+                    "daydream.outcome": reason or ("error" if exit_code else "success")})
         if self.span is not None and self.session is not None:
             with _fail_open("status recording"):
                 if exit_code:
-                    _record_failure(self.span, self.session, _reason_code(reason), error_type, message)
+                    _record_failure(self.span, self.session, reason, error_type, message)
                 else:
                     self.span.set_status(Status(StatusCode.OK))
 
@@ -185,8 +179,8 @@ class SpanScope:
         with _fail_open("span finalization"):
             if exc is not None:
                 text = exception_text(exc)
-                message = text if text is not None else "[UNSERIALIZABLE_ERROR]"
-                self.finish(1, reason="cancelled" if not isinstance(exc, Exception) else "error",
+                message = "[UNSERIALIZABLE_ERROR]" if text is None else text
+                self.finish(1, reason="error" if isinstance(exc, Exception) else "cancelled",
                             error_type=type(exc).__name__, message=message)
                 self.content("daydream.error.message", message)
             if self._context is not None:
@@ -197,15 +191,6 @@ class SpanScope:
             _agent_depth.reset(self._depth)
         if self._inherited is not None:
             _scope_attributes.reset(self._inherited)
-
-
-def _attribute(session: TraceSession, value: object) -> AttributeValue:
-    """A policy-safe OTel attribute: a scalar, a homogeneous scalar array, or JSON text."""
-    safe = session.policy.value(value)
-    if isinstance(safe, (str, int, float, bool)) or (isinstance(safe, list) and all(
-            type(item) is type(safe[0]) and type(item) in (str, int, float, bool) for item in safe)):
-        return cast("AttributeValue", safe)
-    return session.policy.json(safe)
 
 
 def step_scope(name: str, *, iteration: object = None, phase: str | None = None) -> SpanScope:
@@ -223,8 +208,7 @@ def record_active_event(name: str, attributes: Mapping[str, object]) -> None:
     """Add an event to the active span of the current tracing session."""
     if (session := current_session()) is not None:
         with _fail_open(f"event {name}"):
-            trace.get_current_span().add_event(name, {key: session.policy.value(value)
-                                                      for key, value in attributes.items() if value is not None})
+            trace.get_current_span().add_event(name, _safe(session, attributes))
 
 
 def record_stop(stop: StopRecord) -> None:
@@ -232,54 +216,72 @@ def record_stop(stop: StopRecord) -> None:
     record_active_event("daydream.stop", stop.attributes())
 
 
+def _messages(step: JsonObject) -> list[JsonObject]:
+    """One evidence step as GenAI output messages: assistant text and tool calls, then tool responses."""
+    message, calls, observation = step.get("message"), step.get("tool_calls"), step.get("observation")
+    parts: list[JsonObject] = [{"type": "text", "content": message}] if isinstance(message, str) and message else []
+    parts += [{"type": "tool_call", "id": call.get("tool_call_id"), "name": call.get("function_name"),
+               "arguments": call.get("arguments")} for call in (calls if isinstance(calls, list) else [])
+              if isinstance(call, dict)]
+    results = observation.get("results") if isinstance(observation, dict) else None
+    responses: list[JsonObject] = [{"role": "tool", "parts": [{
+        "type": "tool_call_response", "id": result["source_call_id"], "response": result.get("content")}]}
+        for result in (results if isinstance(results, list) else [])
+        if isinstance(result, dict) and "source_call_id" in result]
+    assistant: list[JsonObject] = [{"role": "assistant", "parts": [*parts]}] if parts else []
+    return assistant + responses
+
+
+def _text(attempt: AttemptAccumulator, key: str) -> str:
+    return "".join(value for step in attempt.steps if step["source"] == "agent"
+                   and isinstance(value := step.get(key), str))
+
+
 class OtelTraceSink(TraceSink):
     """Render one reduced attempt as its span, tool child spans and attributes."""
 
     def __init__(self, scope: SpanScope, session: TraceSession) -> None:
-        self.scope, self.session = scope, session
+        self.scope, self.session, self.policy = scope, session, session.policy
         self.reason: str | None = None
 
     def request(self, event: RequestEvent) -> None:
         self.scope.attrs({**{f"daydream.request.config.{key}": value for key, value in asdict(event.controls).items()
-                             if key != "backend"},
-                          "gen_ai.request.model": event.model_name,
+                             if key != "backend"}, "gen_ai.request.model": event.model_name,
                           "gen_ai.request.reasoning_effort": event.reasoning_effort,
                           "daydream.request.timestamp": event.timestamp})
 
-    def diagnostic(self, event: DiagnosticEvent) -> None:
-        policy = self.session.policy
-        attributes = {"daydream.backend_diagnostic.code": policy.text(event.code)}
-        if policy.capture_content:
-            attributes["daydream.backend_diagnostic.message"] = policy.text(event.message)
-            attributes["daydream.backend_diagnostic.metadata"] = policy.json(event.metadata)
+    def _diagnostic(self, code: str, content: dict[str, str] | None = None) -> None:
         if self.scope.span is not None:
-            self.scope.span.add_event("daydream.backend_diagnostic", attributes)
+            self.scope.span.add_event("daydream.backend_diagnostic", {
+                "daydream.backend_diagnostic.code": code, **(content if self.policy.capture_content and content
+                                                             else {})})
+
+    def diagnostic(self, event: DiagnosticEvent) -> None:
+        self._diagnostic(self.policy.text(event.code), {
+            "daydream.backend_diagnostic.message": self.policy.text(event.message),
+            "daydream.backend_diagnostic.metadata": self.policy.json(event.metadata)})
 
     def tool_started(self, event: ToolStartEvent) -> object:
         # Tool spans are direct attempt children even when executions overlap.
-        policy = self.session.policy
-        span = self.session.tracer.start_span(policy.text(event.name), context=trace.set_span_in_context(
+        span = self.session.tracer.start_span(self.policy.text(event.name), context=trace.set_span_in_context(
             self.scope.span) if self.scope.span else None)
-        attributes = {**_scope_attributes.get(), "daydream.span.kind": "tool", "traceloop.span.kind": "tool",
-                      "traceloop.entity.name": event.name, "gen_ai.operation.name": "execute_tool",
-                      "gen_ai.tool.name": event.name, "gen_ai.tool.call.id": event.id,
-                      "daydream.tool.started_at": event.timestamp}
-        if policy.capture_content:
-            attributes["traceloop.entity.input"] = policy.json(event.input)
-        span.set_attributes({key: policy.value(value) for key, value in attributes.items() if value is not None})
+        span.set_attributes(_safe(self.session, {
+            **_scope_attributes.get(), "daydream.span.kind": "tool", "traceloop.span.kind": "tool",
+            "traceloop.entity.name": event.name, "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": event.name, "gen_ai.tool.call.id": event.id,
+            "daydream.tool.started_at": event.timestamp,
+            "traceloop.entity.input": self.policy.json(event.input) if self.policy.capture_content else None}))
         return span
 
     def tool_finished(self, handle: object, event: ToolResultEvent | None, reason: str) -> None:
         if not isinstance(handle, trace.Span):
             return
-        policy = self.session.policy
         if event is not None:
-            values = {"daydream.tool.error": event.is_error, "daydream.tool.status": event.status,
-                      "daydream.tool.exit_code": event.exit_code, "daydream.tool.cancelled": event.cancelled,
-                      "daydream.tool.truncated": event.truncated, "daydream.tool.completed_at": event.timestamp}
-            if policy.capture_content:
-                values["traceloop.entity.output"] = policy.json(event.output)
-            handle.set_attributes({key: policy.value(value) for key, value in values.items() if value is not None})
+            handle.set_attributes(_safe(self.session, {
+                "daydream.tool.error": event.is_error, "daydream.tool.status": event.status,
+                "daydream.tool.exit_code": event.exit_code, "daydream.tool.cancelled": event.cancelled,
+                "daydream.tool.truncated": event.truncated, "daydream.tool.completed_at": event.timestamp,
+                "traceloop.entity.output": self.policy.json(event.output) if self.policy.capture_content else None}))
         handle.set_attribute("daydream.outcome", reason)
         if reason == "success":
             handle.set_status(Status(StatusCode.OK))
@@ -289,8 +291,8 @@ class OtelTraceSink(TraceSink):
         handle.end()
 
     def attributes(self, prefix: str, values: Mapping[str, object]) -> None:
-        self.scope.attrs({f"{prefix}.{key}": value for key, value in values.items() if value is not None
-                          and (prefix != "daydream.backend_lifecycle" or key in _LIFECYCLE_FIELDS)})
+        self.scope.attrs({f"{prefix}.{key}": value for key, value in values.items()
+                          if prefix != "daydream.backend_lifecycle" or key in _LIFECYCLE_FIELDS})
 
     def abort(self, reason: str) -> None:
         self.reason = reason
@@ -300,43 +302,41 @@ class OtelTraceSink(TraceSink):
         with _fail_open("attempt finalization"):
             self._usage(attempt)
             self._identity(attempt)
-            if self.session.policy.capture_content:
+            if self.policy.capture_content:
                 self._content(attempt)
             if error is None and self.reason is None:
                 self.scope.finish()
 
     def _usage(self, attempt: AttemptAccumulator) -> None:
         """Exactly the usage this attempt charged to its document, with per-turn metadata."""
-        usage = {attribute: getattr(attempt.usage, name) for name, attribute in _USAGE.items()}
-        if attempt.usage.prompt is not None and attempt.usage.completion is not None:
-            usage["gen_ai.usage.total_tokens"] = attempt.usage.prompt + attempt.usage.completion
-        total = attempt.total
-        self.scope.attrs({**usage, "daydream.turn_duration_ms": list(attempt.turn_durations_ms) or None,
-                          "daydream.model_usage": None if total is None or total.models is None else {
-                              key: asdict(value) for key, value in total.models.items()},
-                          "daydream.message_usage": [{
-                              "message_id": event.message_id, "model": event.model_name,
-                              "provider": event.provider_name, "timestamp": event.timestamp,
-                              "usage": {**{key: value for key, value in asdict(event.usage).items()
-                                           if value is not None},
-                                        **({} if event.cost_usd is None else {"cost_usd": event.cost_usd})}}
-                              for event in attempt.message_usage] or None})
+        usage, total = attempt.usage, attempt.total
+        self.scope.attrs({
+            **{attribute: getattr(usage, name) for name, attribute in _USAGE.items()},
+            "gen_ai.usage.total_tokens": usage.usage().get("total_tokens"),
+            "daydream.turn_duration_ms": list(attempt.turn_durations_ms) or None,
+            "daydream.model_usage": None if total is None or total.models is None else {
+                key: asdict(value) for key, value in total.models.items()},
+            "daydream.message_usage": [{
+                "message_id": event.message_id, "model": event.model_name, "provider": event.provider_name,
+                "timestamp": event.timestamp, "usage": {
+                    **{key: value for key, value in asdict(event.usage).items() if value is not None},
+                    **({} if event.cost_usd is None else {"cost_usd": event.cost_usd})}}
+                for event in attempt.message_usage] or None})
 
     def _admitted(self, labels: object, max_chars: int) -> list[str] | None:
         """Admit observed identity labels, recording a rejected list's code as a backend diagnostic."""
         admitted, diagnostic = admit_observed_identity_list(labels, max_chars=max_chars)
-        if diagnostic is not None and self.scope.span is not None:
-            self.scope.span.add_event("daydream.backend_diagnostic", {"daydream.backend_diagnostic.code": diagnostic})
+        if diagnostic is not None:
+            self._diagnostic(diagnostic)
         return list(admitted) if admitted else None
 
     def _identity(self, attempt: AttemptAccumulator) -> None:
+        # Scalar identities come from the admitted lists, so an unsafe label never crosses the boundary.
         models, providers = self._admitted(attempt.models, 256), self._admitted(attempt.providers, 128)
         result, request = attempt.result, attempt.request
-        # The scalar identities come from the admitted lists, so an unsafe label never crosses the boundary.
         provider = providers and providers[-1]
         self.scope.attrs({
-            "daydream.models": models, "daydream.providers": providers,
-            "gen_ai.response.model": models and models[-1],
+            "daydream.models": models, "daydream.providers": providers, "gen_ai.response.model": models and models[-1],
             "gen_ai.provider.name": provider, "gen_ai.system": provider,
             "gen_ai.conversation.id": (result and result.session_id) or (request and request.session_id),
             "gen_ai.response.finish_reasons": None if attempt.finish_reason is None else [attempt.finish_reason],
@@ -348,66 +348,38 @@ class OtelTraceSink(TraceSink):
         if request is not None:
             fields = {"prompt": request.prompt, "system_prompt": request.system_prompt,
                       "output_schema": request.output_schema}
-            self.scope.content("traceloop.entity.input",
-                               {key: value for key, value in fields.items() if value is not None})
+            self.scope.content("traceloop.entity.input", {key: value for key, value in fields.items()
+                                                          if value is not None})
+            system = [] if request.system_prompt is None else [
+                {"role": "system", "parts": [{"type": "text", "content": request.system_prompt}]}]
             self.scope.content("gen_ai.input.messages", [
-                *([] if request.system_prompt is None else [
-                    {"role": "system", "parts": [{"type": "text", "content": request.system_prompt}]}]),
-                {"role": "user", "parts": [{"type": "text", "content": request.prompt}]}])
-        agent_steps = [step for step in attempt.steps if step["source"] == "agent"]
-        self.scope.content("gen_ai.output.messages", [message for step in agent_steps for message in _messages(step)])
-        reasoning = "".join(_text(step, "reasoning_content") for step in agent_steps)
-        if reasoning:
+                *system, {"role": "user", "parts": [{"type": "text", "content": request.prompt}]}])
+        self.scope.content("gen_ai.output.messages", [message for step in attempt.steps if step["source"] == "agent"
+                                                      for message in _messages(step)])
+        if reasoning := _text(attempt, "reasoning_content"):
             self.scope.content("daydream.reasoning", reasoning)
         structured = None if result is None else result.structured_output
-        self.scope.output(structured if structured is not None else "".join(_text(step, "message")
-                                                                             for step in agent_steps))
-
-
-def _text(step: JsonObject, key: str) -> str:
-    value = step.get(key)
-    return value if isinstance(value, str) else ""
-
-
-def _objects(value: JsonValue) -> list[JsonObject]:
-    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
-
-
-def _messages(step: JsonObject) -> list[JsonValue]:
-    """One evidence step as GenAI output messages: assistant text and tool calls, then tool responses."""
-    parts: list[JsonValue] = [{"type": "text", "content": _text(step, "message")}] if _text(step, "message") else []
-    parts += [{"type": "tool_call", "id": call.get("tool_call_id"), "name": call.get("function_name"),
-               "arguments": call.get("arguments")} for call in _objects(step.get("tool_calls"))]
-    observation = step.get("observation")
-    results = _objects(observation.get("results") if isinstance(observation, dict) else None)
-    responses: list[JsonValue] = [{"role": "tool", "parts": [{
-        "type": "tool_call_response", "id": result["source_call_id"], "response": result.get("content")}]}
-        for result in results if "source_call_id" in result]
-    assistant: list[JsonValue] = [{"role": "assistant", "parts": parts}] if parts else []
-    return [*assistant, *responses]
+        self.scope.output(_text(attempt, "message") if structured is None else structured)
 
 
 @asynccontextmanager
 async def attempt_scope(number: int) -> AsyncIterator[TraceSink]:
     """One attempt's aggregate span and its sink; the base sink when tracing is off."""
-    inherited = _scope_attributes.get()
-    session = current_session()
+    inherited, session = _scope_attributes.get(), current_session()
     with SpanScope(session, f"daydream.attempt.{number} ({inherited.get('daydream.backend', 'backend')} invocation "
-                   "aggregate)", "attempt", {
-                       "daydream.attempt": number, "daydream.invocation.aggregate": True,
-                       "gen_ai.operation.name": "invoke_agent",
-                       "gen_ai.agent.name": inherited.get("daydream.agent.name")}) as scope:
+                   "aggregate)", "attempt", {"daydream.attempt": number, "daydream.invocation.aggregate": True,
+                                             "gen_ai.operation.name": "invoke_agent",
+                                             "gen_ai.agent.name": inherited.get("daydream.agent.name")}) as scope:
         yield TraceSink() if session is None else OtelTraceSink(scope, session)
 
 
 def associate_run_trajectory(session_id: str, *, pr_repo: str | None = None, pr_number: int | None = None) -> None:
-    """Link the early run span once its root evidence identity is available."""
+    """Link the early run span once its root evidence identity is available, and seed descendants with it."""
     session = current_session()
     if session is not None and session.root_scope is not None:
-        session.root_scope.attrs({**session_identity_attributes(session_id), "daydream.pr_repo": pr_repo,
+        session.root_scope.attrs({**_identity(session_id), "daydream.pr_repo": pr_repo,
                                   "daydream.pr_number": pr_number})
-        # Seed descendants even without a recorder; root exit resets this context.
-        associate_trajectory_identity(session_id)
+        _inherit({**_scope_attributes.get(), **_identity(session_id)})  # the root scope's exit resets it
 
 
 @asynccontextmanager
@@ -418,8 +390,7 @@ async def trace_run(config: ObservabilityConfig, exporters: Mapping[str, TraceEx
     ``exporters`` adds or replaces named destinations over the built-in factories. Evidence
     lifecycle scopes add their span events through :data:`TRACE_EVENT` while the session is active."""
     if not config.destinations:
-        # Explicit off also isolates nested runs from an enclosing active session.
-        with bind_session(None):
+        with bind_session(None):  # explicit off also isolates nested runs from an enclosing session
             yield SpanScope(None, "daydream.run", "run")
         return
     session = TraceSession(config, cleanup_timeout_s=cleanup_timeout_s)

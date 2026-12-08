@@ -31,8 +31,8 @@ from daydream.backends.codex import CodexBackend
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.backends.pi import PiBackend
 from daydream.config import BUDGET_CLEANUP_GRACE_S, RETRY_CIRCUIT_FAILURE_THRESHOLD
-from daydream.evidence.documents import flush_active_signal_recorders
 from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import flush_active_signal_recorders
 from daydream.hooks import RuleBasedToolSupervisor
 from daydream.host_tools import (
     NATIVE_SUBMIT,
@@ -60,7 +60,7 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from daydream.evidence.documents import RunWriteSnapshot
+    from daydream.evidence.journal import RunWriteSnapshot
     from daydream.evidence.recorder import EvidenceRecorder
 
 WALL, TOOL = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
