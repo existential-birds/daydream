@@ -9,33 +9,28 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
-import re
 import stat
 import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING
 
 from daydream.artifacts.fs import create_private_directory, projection_path
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.json_utils import _publish_staged
+from daydream.run_record.model import REJECTED, JsonObject, StoreError
+from daydream.run_record.stream import Documents, RawRecord, close_documents, run_envelope, write_run_text
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
-
-    pass
-from daydream.run_record.model import REJECTED, Record, StoreError
-from daydream.run_record.stream import close_documents, run_envelope, write_run_text
+    from collections.abc import Iterator
 
 DEFAULT_MAX_RECORD_BYTES = 64 * 1024 * 1024
-
-
-RECORD_NAME = re.compile(r"[0-9a-f]{64}\.jsonl")
-
-
 STORE_DIRECTORIES = ("runs", "observations", "snapshots")
+# Recovery removes a stage only once it is unlocked and untouched this long: on Docker Desktop's
+# macOS bind mounts descriptors in one container can share a lock, so a live stage looks abandoned (#1883).
+_STAGE_GRACE_SECONDS = 3600
 
 
 def record_name(identity: str) -> str:
@@ -47,14 +42,11 @@ def default_store_path() -> Path:
     return Path.home() / ".daydream" / "dataset"
 
 
-# Recovery removes a stage only once it is unlocked and untouched this long: on Docker Desktop's
-# macOS bind mounts descriptors in one container can share a lock, so a live stage looks abandoned (#1883).
-_STAGE_GRACE_SECONDS = 3600
-
-
 def _abandoned(staged: Path) -> bool:
-    """Whether a staged temp is still linked, unlocked, and untouched for the grace period."""
+    """Whether a regular staged temp is still linked, unlocked, and untouched for the grace period."""
     try:
+        if not stat.S_ISREG(staged.lstat().st_mode):
+            raise StoreError("unsafe_storage_path")
         handle = staged.open("rb")
     except FileNotFoundError:
         return False
@@ -77,17 +69,11 @@ def store_lock(root: Path) -> Iterator[tuple[str, ...]]:
         with os.fdopen(os.open(root / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "rb") as lock:
             os.fchmod(lock.fileno(), 0o600)
             fcntl.flock(lock, fcntl.LOCK_EX)
-            diagnostics: list[str] = []
-            for staged in (path for name in STORE_DIRECTORIES for path in (root / name).glob("*.tmp")):
-                try:
-                    if not stat.S_ISREG(staged.lstat().st_mode):
-                        raise StoreError("unsafe_storage_path")
-                except FileNotFoundError:
-                    continue
-                if _abandoned(staged):
-                    staged.unlink(missing_ok=True)
-                    diagnostics.append("recovered_interrupted_write")
-            yield tuple(diagnostics)
+            recovered = [staged for name in STORE_DIRECTORIES for staged in (root / name).glob("*.tmp")
+                         if _abandoned(staged)]
+            for staged in recovered:
+                staged.unlink(missing_ok=True)
+            yield ("recovered_interrupted_write",) * len(recovered)
     except ArtifactVisibilityError:
         raise StoreError("unsafe_storage_path") from None
     except OSError:
@@ -103,10 +89,7 @@ class CommitResult:
 
 
 def commit_run(
-    root: Path,
-    record: Mapping[str, Any] | str | bytes | os.PathLike[str],
-    documents: Iterable[Mapping[str, Any]] | None = None,
-    *,
+    root: Path, record: RawRecord, documents: Documents | None = None, *,
     max_record_bytes: int = DEFAULT_MAX_RECORD_BYTES,
 ) -> CommitResult:
     """Commit one immutable run shard; an identical retry is a no-op.
@@ -121,7 +104,8 @@ def commit_run(
         raise StoreError("invalid_or_unknown_record_schema") from None
     except OSError:
         raise StoreError("persistence_failed") from None
-    path = root / "runs" / record_name(envelope["run_id"])
+    identity = str(envelope["run_id"])
+    path = root / "runs" / record_name(identity)
     try:
         with store_lock(root) as recovered:
             stage = tempfile.NamedTemporaryFile("wb", dir=path.parent, suffix=".tmp", delete=False)  # noqa: SIM115
@@ -134,29 +118,22 @@ def commit_run(
         try:
             size, digest, recorded = _write_stage(stage, envelope, documents, max_record_bytes)
             with store_lock(root) as also_recovered:
-                result = CommitResult(
-                    envelope["run_id"], digest, committed=not path.exists(), diagnostics=recovered + also_recovered
-                )
-                if not result.committed:
-                    if not _holds(path, size, recorded):
-                        raise StoreError("immutable_identity_conflict")
-                    return result
-                try:
-                    _publish_staged(path, staged, dir_fsync=True, mode=0o600)
-                except OSError:
-                    path.unlink(missing_ok=True)
-                    raise
+                result = CommitResult(identity, digest, not path.exists(), recovered + also_recovered)
+                if not result.committed and not _holds(path, size, recorded):
+                    raise StoreError("immutable_identity_conflict")
+                if result.committed:
+                    try:
+                        _publish_staged(path, staged, dir_fsync=True, mode=0o600)
+                    except OSError:
+                        path.unlink(missing_ok=True)
+                        raise
                 return result
         finally:
             staged.unlink(missing_ok=True)  # before closing the stage releases its lock
 
 
-def _write_stage(
-    stage: IO[bytes],
-    envelope: Record,
-    documents: Iterable[Any] | None,
-    limit: int,
-) -> tuple[int, str, str]:
+def _write_stage(stage: IO[bytes], envelope: JsonObject, documents: Documents | None,
+                 limit: int) -> tuple[int, str, str]:
     """Write the single-line shard; return its size and the SHA-256 of the record and of the shard."""
     digest, size = hashlib.sha256(), 0
 

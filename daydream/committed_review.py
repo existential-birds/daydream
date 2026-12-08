@@ -403,17 +403,14 @@ class _Run:
         selected = capture.final or capture.partial
         if outputs.run_record is None:
             return session.freeze(selected) if selected is not None else session.freeze_unproduced()
-        from daydream.run_record.hosted import stage_hosted_run_record  # noqa: PLC0415
+        from daydream.run_record.hosted import HostedRun, stage_hosted_run_record  # noqa: PLC0415
 
-        is_partial = (self.cancellation is not None or self.unsupported is not None or selected is None
-                      or selected.status == "partial" or capture.validation_error is not None
-                      or sealed.terminal_result.pipeline_state == "cancelled")
-        used_snapshot = stage_hosted_run_record(
-            outputs.run_record[1] if is_partial else outputs.run_record[0], run_id=sealed.run_id, sealed=sealed,
-            diff=staged.diff, target_dir=run_session.work.repo, session=run_session, identity=capture.manifest_identity,
-            selected=selected, capture_validation_error=capture.validation_error,
-            immutable_input=self.request.immutable_input, cancellation=self.cancellation,
-            unsupported=self.unsupported, is_partial=is_partial, claim_provenance=staged.program.review.provenance)
+        run = HostedRun(sealed, staged.diff, run_session, capture.manifest_identity, selected,
+                        self.request.immutable_input, staged.program.review.provenance,
+                        cancelled=self.cancellation is not None, unsupported=self.unsupported is not None,
+                        capture_failed=capture.validation_error is not None)
+        is_partial = run.is_partial
+        used_snapshot = stage_hosted_run_record(outputs.run_record[1] if is_partial else outputs.run_record[0], run)
         if selected is None or not used_snapshot:
             return session.freeze_unproduced()
         try:

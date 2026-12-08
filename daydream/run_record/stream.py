@@ -16,30 +16,42 @@ import shutil
 import stat
 import tempfile
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import BinaryIO
 from uuid import uuid4
+
+from pydantic import JsonValue
 
 from daydream.artifacts.fs import create_private_directory, projection_path
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.evidence.models import DOCUMENT_SUFFIX, run_document_path, sibling_document_path, siblings_directory
 from daydream.json_utils import _fsync_directory, _publish_staged, canonical_json
-from daydream.run_record.model import InvalidRecord, Record, StoreError, TrajectoryChecks, invalid, validate_run
+from daydream.run_record.model import InvalidRecord, JsonObject, StoreError, TrajectoryChecks, invalid, validate_run
+
+type RawRecord = Mapping[str, JsonValue] | str | bytes | os.PathLike[str]
+type Documents = Iterable[JsonValue]
 
 
-def _document_lines(handle: BinaryIO, *, size: int, limit: int | None) -> Generator[dict[str, Any]]:
+def _bounded(size: int, limit: int | None) -> None:
+    if limit is not None and size > limit:
+        raise StoreError("record_too_large")
+
+
+def _read_limit(limit: int | None, size: int) -> int:
+    return -1 if limit is None else limit - size + 1
+
+
+def _document_lines(handle: BinaryIO, *, size: int, limit: int | None) -> Generator[JsonValue]:
     """Yield lines 2..N as objects, enforcing the record size limit; the caller closes ``handle``."""
     saw_line = False
-    while line := handle.readline(-1 if limit is None else limit - size + 1):
+    while line := handle.readline(_read_limit(limit, size)):
         size += len(line)
-        if limit is not None and size > limit:
-            raise StoreError("record_too_large")
+        _bounded(size, limit)
         saw_line = True
         with invalid("RunRecord"):
             if not line.endswith(b"\n") or not line[:-1].strip():
                 raise ValueError("record")
-            document = json.loads(line[:-1])
+            document: JsonValue = json.loads(line[:-1])
             if not isinstance(document, dict):
                 raise TypeError("record")
         yield document
@@ -53,7 +65,7 @@ class DocumentStream:
     def __init__(self, handle: BinaryIO, *, size: int, limit: int | None) -> None:
         self._handle, self._lines = handle, _document_lines(handle, size=size, limit=limit)
 
-    def __iter__(self) -> Iterator[dict[str, Any]]:
+    def __iter__(self) -> Iterator[JsonValue]:
         return self._lines
 
     def close(self) -> None:
@@ -61,21 +73,8 @@ class DocumentStream:
         self._handle.close()
 
 
-def _bounded(size: int, limit: int | None) -> None:
-    if limit is not None and size > limit:
-        raise StoreError("record_too_large")
-
-
-def _open(raw: str | bytes | os.PathLike[str], limit: int | None) -> BinaryIO:
-    """Open bytes, text or a regular non-symlink file as one bounded binary stream."""
-    if not isinstance(raw, os.PathLike):
-        try:
-            data = raw.encode("utf-8") if isinstance(raw, str) else raw
-        except UnicodeError:
-            raise InvalidRecord("invalid RunRecord: record") from None
-        _bounded(len(data), limit)
-        return io.BytesIO(data)
-    path = Path(os.fspath(raw))
+def _open_file(path: Path, limit: int | None) -> BinaryIO:
+    """Open a regular non-symlink file as one bounded binary stream."""
     if not stat.S_ISREG(path.lstat().st_mode):
         raise StoreError("unsafe_storage_path")
     try:
@@ -87,73 +86,87 @@ def _open(raw: str | bytes | os.PathLike[str], limit: int | None) -> BinaryIO:
     opened = os.fstat(handle.fileno())
     if not stat.S_ISREG(opened.st_mode) or (limit is not None and opened.st_size > limit):
         handle.close()
-        raise StoreError("unsafe_storage_path" if not stat.S_ISREG(opened.st_mode) else "record_too_large")
+        raise StoreError("record_too_large" if stat.S_ISREG(opened.st_mode) else "unsafe_storage_path")
     return handle
 
 
-def _decode(handle: BinaryIO, limit: int | None, *, stream: bool) -> tuple[object, DocumentStream | None]:
+def _open(raw: str | bytes | os.PathLike[str], limit: int | None) -> BinaryIO:
+    if isinstance(raw, os.PathLike):
+        return _open_file(Path(os.fspath(raw)), limit)
+    try:
+        data = raw.encode("utf-8") if isinstance(raw, str) else raw
+    except UnicodeError:
+        raise InvalidRecord("invalid RunRecord: record") from None
+    _bounded(len(data), limit)
+    return io.BytesIO(data)
+
+
+def _trajectory(value: JsonObject) -> tuple[JsonObject, JsonObject] | None:
+    """The trajectories section and its value, when both are objects."""
+    section = value.get("trajectories")
+    payload = section.get("value") if isinstance(section, dict) else None
+    return (section, payload) if isinstance(section, dict) and isinstance(payload, dict) else None
+
+
+def _decode(handle: BinaryIO, limit: int | None, *, stream: bool) -> tuple[JsonValue, DocumentStream | None]:
     """Decode line 1, or the whole input when line 1 alone is not JSON; stream lines 2..N when allowed.
 
     A returned stream owns ``handle``.
     """
-    line1 = handle.readline(-1 if limit is None else limit + 1)
+    line1 = handle.readline(_read_limit(limit, 0))
     _bounded(len(line1), limit)
     try:
-        value = json.loads(line1)
+        value: JsonValue = json.loads(line1)
     except ValueError:
-        rest = handle.read(-1 if limit is None else limit - len(line1) + 1)
+        rest = handle.read(_read_limit(limit, len(line1)))
         _bounded(len(line1) + len(rest), limit)
-        return json.loads(line1 + rest), None
+        whole: JsonValue = json.loads(line1 + rest)
+        return whole, None
     if not isinstance(value, dict):
         raise TypeError("schema_version")
-    if stream and line1.endswith(b"\n") and _streamable(value):
+    parts = _trajectory(value)
+    if stream and line1.endswith(b"\n") and parts is not None and parts[0].get("status") == "available" and (
+            "documents" not in parts[1]):
         return value, DocumentStream(handle, size=len(line1), limit=limit)
     if handle.read(1):
         raise ValueError("record")
     return value, None
 
 
-def _streamable(value: dict[str, Any]) -> bool:
-    section = value.get("trajectories")
-    payload = section.get("value") if isinstance(section, dict) else None
-    return (
-        isinstance(section, dict)
-        and section.get("status") == "available"
-        and isinstance(payload, dict)
-        and "documents" not in payload
-    )
-
-
-def _split_documents(value: object, documents: Iterable[Any] | None) -> Iterable[Any] | None:
+def _split_documents(value: JsonValue, documents: Documents | None) -> Documents | None:
     """Take the trajectory documents out of ``value`` (or check that streamed ones have a place there)."""
     if not isinstance(value, dict):
         raise TypeError("schema_version")
-    section = value.get("trajectories")
-    payload = section.get("value") if isinstance(section, dict) else None
-    if not isinstance(section, dict) or not isinstance(payload, dict):
+    parts = _trajectory(value)
+    if parts is None:
         if documents is not None:
             raise ValueError("record")
         return None
-    if documents is None and isinstance(payload.get("documents"), list):
-        documents = payload["documents"]
-    elif documents is not None and "documents" in payload:
+    section, payload = parts
+    embedded = payload.get("documents")
+    if documents is not None and "documents" in payload:
         raise ValueError("record")
+    if documents is None and isinstance(embedded, list):
+        documents = embedded
     if documents is not None:  # each document is validated as it streams
         value["trajectories"] = {**section, "value": {**payload, "documents": [{}]}}
     return documents
 
 
-def close_documents(documents: Iterable[Any] | None) -> None:
+def close_documents(documents: Documents | None) -> None:
     if isinstance(documents, DocumentStream):
         documents.close()
 
 
+def _placeholder(envelope: JsonObject) -> JsonObject:
+    parts = _trajectory(envelope)
+    assert parts is not None  # an envelope with split documents has a trajectory value
+    return parts[1]
+
+
 def run_envelope(
-    raw: Mapping[str, Any] | str | bytes | os.PathLike[str],
-    documents: Iterable[Any] | None = None,
-    *,
-    max_record_bytes: int | None = None,
-) -> tuple[Record, Iterable[Any] | None]:
+    raw: RawRecord, documents: Documents | None = None, *, max_record_bytes: int | None = None,
+) -> tuple[JsonObject, Documents | None]:
     """Validate a run record with its trajectory documents split out for streaming.
 
     ``documents`` supplies them for a record whose trajectory value omits them; a multi-line
@@ -164,13 +177,14 @@ def run_envelope(
     handle = None if isinstance(raw, Mapping) else _open(raw, max_record_bytes)
     try:
         with invalid("RunRecord"):
-            value: object = dict(raw) if isinstance(raw, Mapping) else None
+            value: JsonValue = dict(raw) if isinstance(raw, Mapping) else None
             if handle is not None:
                 value, stream = _decode(handle, max_record_bytes, stream=documents is None)
                 if stream is not None:
                     handle, documents = None, stream
             documents = _split_documents(value, documents)
-        envelope = validate_run(cast("dict[str, Any]", value))
+            assert isinstance(value, dict)
+        envelope = validate_run(value)
     except BaseException:
         close_documents(documents)
         raise
@@ -178,30 +192,33 @@ def run_envelope(
         if handle is not None:
             handle.close()
     if documents is not None:
-        envelope["trajectories"]["value"]["documents"] = f"documents-{uuid4().hex}"
+        _placeholder(envelope)["documents"] = f"documents-{uuid4().hex}"
     return envelope, documents
 
 
-def checked_documents(envelope: Record, documents: Iterable[Any] | None) -> Iterator[tuple[Any, str]]:
+def checked_documents(envelope: JsonObject, documents: Documents | None) -> Iterator[tuple[JsonObject, str]]:
     """Admit each streamed document with its canonical text, then the run-level checks; close the stream."""
     try:
         if documents is not None:
-            checks = TrajectoryChecks(envelope)
+            root = _placeholder(envelope).get("root_trajectory_id")
+            checks = TrajectoryChecks(str(envelope["run_id"]), str(root))
             for document in documents:
-                yield document, checks.admit(document)
+                text = checks.admit(document)
+                assert isinstance(document, dict)
+                yield document, text
                 del document  # a loop variable would keep it alive while the next is read
             checks.finish()
     finally:
         close_documents(documents)
 
 
-def write_run_text(envelope: Record, documents: Iterable[Any] | None, write: Callable[[str], None]) -> None:
+def write_run_text(envelope: JsonObject, documents: Documents | None, write: Callable[[str], None]) -> None:
     """Write the single-line canonical text of the whole record, splicing in each checked document."""
     text = canonical_json(envelope)
     if documents is None:
         write(text)
         return
-    prefix, suffix = text.split(json.dumps(envelope["trajectories"]["value"]["documents"]))
+    prefix, suffix = text.split(json.dumps(_placeholder(envelope)["documents"]))
     write(prefix + "[")
     for index, (document, document_text) in enumerate(checked_documents(envelope, documents)):
         write(("," if index else "") + document_text)
@@ -209,67 +226,52 @@ def write_run_text(envelope: Record, documents: Iterable[Any] | None, write: Cal
     write("]" + suffix)
 
 
-def parse_run(raw: Mapping[str, Any] | str | bytes | os.PathLike[str]) -> Record:
+def parse_run(raw: RawRecord) -> JsonObject:
     """Validate a whole run record, documents included, and return its canonical value."""
     parts: list[str] = []
     write_run_text(*run_envelope(raw), parts.append)
-    return dict(json.loads("".join(parts)))
+    result: JsonObject = json.loads("".join(parts))
+    return result
 
 
-@contextmanager
-def _staged_file(directory: Path) -> Iterator[tuple[BinaryIO, Path]]:
-    fd, raw = tempfile.mkstemp(dir=directory, suffix=".tmp")
-    path = Path(raw)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            yield handle, path
-    finally:
-        path.unlink(missing_ok=True)
-
-
-def write_run_record_stream(
-    dst: Path | os.PathLike[str],
-    envelope: Mapping[str, Any],
-    documents: Iterable[Mapping[str, Any]] | None = None,
-) -> Path:
+def write_run_record_stream(dst: Path, envelope: Mapping[str, JsonValue], documents: Documents | None = None) -> Path:
     """Validate and atomically stream a multi-line ``daydream.run.v6`` JSONL record."""
     validated, resolved = run_envelope(envelope, documents)
     line1 = dict(validated)
     if resolved is not None:
-        line1["trajectories"] = {
-            **line1["trajectories"],
-            "value": {key: item for key, item in line1["trajectories"]["value"].items() if key != "documents"},
-        }
-    path = Path(os.fspath(dst))
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with _staged_file(path.parent) as (handle, staged):
-        handle.write((canonical_json(line1) + "\n").encode())
-        for _document, text in checked_documents(validated, resolved):
-            handle.write((text + "\n").encode())
-        handle.flush()
-        os.fsync(handle.fileno())
-        handle.close()
-        _publish_staged(path, staged, dir_fsync=True, mode=0o600)
-    return path
-
-
-def _fresh_destination(out_dir: Path | os.PathLike[str]) -> Path:
-    """An absolute, empty or absent destination whose ancestry holds no symlink or non-directory."""
-    dest = Path(os.fspath(out_dir)).expanduser().absolute()
+        section, payload = _trajectory(validated) or ({}, {})
+        line1["trajectories"] = {**section, "value": {key: item for key, item in payload.items() if key != "documents"}}
+    dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, raw = tempfile.mkstemp(dir=dst.parent, suffix=".tmp")
+    staged = Path(raw)
     try:
-        projection_path(dest)
-    except ArtifactVisibilityError:
-        raise StoreError("unsafe_storage_path") from None
-    if dest.parent == dest or any(
+        with os.fdopen(fd, "wb") as handle:
+            handle.write((canonical_json(line1) + "\n").encode())
+            for _document, text in checked_documents(validated, resolved):
+                handle.write((text + "\n").encode())
+            handle.flush()
+            os.fsync(handle.fileno())
+        _publish_staged(dst, staged, dir_fsync=True, mode=0o600)
+    finally:
+        staged.unlink(missing_ok=True)
+    return dst
+
+
+def _fresh_destination(out_dir: Path) -> Path:
+    """An absolute, empty or absent destination whose ancestry holds no symlink or non-directory."""
+    dest = out_dir.expanduser().absolute()
+    unsafe = dest.parent == dest or any(
         component.is_symlink() or (index and component.exists() and not component.is_dir())
         for index, component in enumerate((dest, *dest.parents))
-    ):
-        raise StoreError("unsafe_storage_path")
-    if not dest.parent.exists():
-        try:
+    )
+    try:
+        projection_path(dest)
+        if not unsafe and not dest.parent.exists():
             create_private_directory(dest.parent)
-        except ArtifactVisibilityError:
-            raise StoreError("unsafe_storage_path") from None
+    except ArtifactVisibilityError:
+        unsafe = True
+    if unsafe:
+        raise StoreError("unsafe_storage_path")
     if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
         raise ValueError("materialization destination is not empty")
     return dest
@@ -288,10 +290,7 @@ def _install(stage: Path, dest: Path) -> None:
     _fsync_directory(dest.parent)
 
 
-def materialize_run_directory(
-    source: os.PathLike[str] | Mapping[str, Any] | str | bytes,
-    out_dir: Path | os.PathLike[str],
-) -> Path:
+def materialize_run_directory(source: RawRecord, out_dir: Path) -> Path:
     """Materialize a run record's verified evidence documents into a fresh private ``out_dir``."""
     dest = _fresh_destination(out_dir)
     envelope, documents = run_envelope(source)
@@ -299,15 +298,16 @@ def materialize_run_directory(
         raise ValueError("run record has no trajectory documents")
     stage = Path(tempfile.mkdtemp(dir=dest.parent, prefix=f".{dest.name}.tmp-"))
     try:
-        run_id, forks = envelope["run_id"], siblings_directory(stage)
+        run_id, forks = str(envelope["run_id"]), siblings_directory(stage)
         for document, _text in checked_documents(envelope, documents):
-            if document["trajectory_id"] == run_id:
+            trajectory_id = str(document["trajectory_id"])
+            if trajectory_id == run_id:
                 target = run_document_path(stage)
             else:
                 forks.mkdir(mode=0o700, exist_ok=True)
-                target = sibling_document_path(stage, _fork_filename(document["trajectory_id"], run_id))
+                target = sibling_document_path(stage, _fork_filename(trajectory_id, run_id))
             with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
-                handle.write(document["evidence_jsonl"].encode("ascii"))
+                handle.write(str(document["evidence_jsonl"]).encode("ascii"))
                 os.fsync(handle.fileno())
         for directory in (forks, stage):
             if directory.exists():

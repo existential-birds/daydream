@@ -20,10 +20,11 @@ from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.json_utils import atomic_write_bytes, canonical_json
 from daydream.redaction import contains_blocking_secret
 from daydream.repo_config import StrictModel
-from daydream.run_record.model import RUN_SCHEMA_VERSION, Identity, Record, Sha256, StoreError
+from daydream.run_record.model import RUN_SCHEMA_VERSION, Identity, Sha256, StoreError
 from daydream.run_record.store import record_name
 from daydream.run_record.stream import parse_run
 from daydream_research.hub import DatasetHub, HfDatasetHub, HubConflict, HubError, _revision
+from daydream_research.run_shards import Record
 from daydream_research.store import LocalRecordStore, parse_observation, validate_record_targets
 
 MANIFEST_PATH = "manifest.json"

@@ -25,7 +25,6 @@ from daydream.run_record.model import (
     InvalidRecord,
     JsonObject,
     Omittable,
-    Record,
     Sha256,
     StoreError,
     invalid,
@@ -33,13 +32,13 @@ from daydream.run_record.model import (
 )
 from daydream.run_record.store import (
     DEFAULT_MAX_RECORD_BYTES,
-    RECORD_NAME,
     CommitResult,
     commit_run,
     record_name,
     store_lock,
 )
 from daydream.run_record.stream import parse_run
+from daydream_research.run_shards import RECORD_NAME, Record
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence

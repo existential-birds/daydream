@@ -177,9 +177,8 @@ def test_unsafe_storage_is_refused(tmp_path: Path, store: LocalRecordStore) -> N
     owned = SimpleNamespace(source=source, repo=source, root=tmp_path / "artifacts" / "root")
     with pytest.raises(ValueError, match="overlaps a run-owned namespace"):
         capture_run_record(
-            artifacts=cast("Any", owned),
-            artifact_session=cast("Any", None),
-            selected=None,
+            artifacts=cast("Any", SimpleNamespace(**vars(owned), trajectories=None)),
+            artifact_session=cast("Any", SimpleNamespace(owner=owned)),
             original_task=None,
             identity=None,
             outcome="success",

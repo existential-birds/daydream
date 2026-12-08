@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING
 
 from daydream import clock, ui
 from daydream.backends import (
@@ -25,7 +25,7 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.evidence.models import GENERIC_MODEL_LABELS, RequestContextRecord, TraceSink, UsageLedger
+from daydream.evidence.models import GENERIC_MODEL_LABELS, JsonObject, RequestContextRecord, TraceSink, UsageLedger
 from daydream.evidence.steps import (
     SUBSET_KEYS,
     diagnostic_record,
@@ -42,10 +42,12 @@ from daydream.evidence.steps import (
     valid_duration_ms,
     with_result,
 )
-from daydream.redaction import redact, redact_value
+from daydream.redaction import redact
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from pydantic import JsonValue
 
     from daydream.backends.lifecycle import AttemptLifecycle, LifecycleCollector
     from daydream.evidence.models import DaydreamPhase
@@ -63,13 +65,13 @@ class _Turn:
     model_name: str
     text: list[str] = field(default_factory=list)
     thinking: list[str] = field(default_factory=list)
-    tool_calls: list[dict[str, Any]] = field(default_factory=list)
-    results: list[dict[str, Any]] = field(default_factory=list)
-    metrics: dict[str, Any] | None = None
-    unmatched: list[str] = field(default_factory=list)
-    diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    tool_calls: list[JsonValue] = field(default_factory=list)
+    results: list[JsonValue] = field(default_factory=list)
+    metrics: JsonObject | None = None
+    unmatched: list[JsonValue] = field(default_factory=list)
+    diagnostics: list[JsonValue] = field(default_factory=list)
     duration_ms: float | None = None
-    generation: dict[str, Any] | None = None
+    generation: JsonObject | None = None
 
 
 @dataclass
@@ -94,7 +96,7 @@ class AttemptAccumulator:
     def __init__(self, recorder: EvidenceRecorder | None, phase: DaydreamPhase, sink: TraceSink,
                  invocation_id: str = "") -> None:
         self.recorder, self.phase, self.sink, self.invocation_id = recorder, phase, sink, invocation_id
-        self.steps: list[dict[str, Any]] = []
+        self.steps: list[JsonObject] = []
         self.usage = UsageLedger()
         self.started_at, self.ended_at = clock.now_iso(), ""
         self.stop_reason: str | None = None
@@ -109,7 +111,7 @@ class AttemptAccumulator:
         self.finish_reason: str | None = None
         self._turn: _Turn | None = None
         self._in_flight: dict[str, _InFlight] = {}
-        self._requests: list[tuple[dict[str, Any], RequestContextRecord | None]] = []
+        self._requests: list[tuple[JsonObject, RequestContextRecord | None]] = []
         self._metered: set[str] = set()
         self._step_ids = 0
         self._collector: LifecycleCollector | None = None
@@ -174,7 +176,7 @@ class AttemptAccumulator:
         """Reduce one backend event; recording failures warn and never interrupt the attempt."""
         self._guard(self._observe, event)
 
-    def _guard(self, handler: Any, event: object) -> None:  # noqa: ANN401 - one fail-open boundary
+    def _guard[E](self, handler: Callable[[E], None], event: E) -> None:
         try:
             handler(event)
         except Exception as exc:  # noqa: BLE001 - recording must never crash a run
@@ -182,35 +184,50 @@ class AttemptAccumulator:
 
     def _observe(self, event: AgentEvent) -> None:
         self._identity(event)
-        # Events without a reducer are identity-only.
-        if (reducer := self._REDUCERS.get(type(event))) is not None:
-            reducer(self, event)
+        match event:
+            case TextEvent(text=text):
+                self._open().text.append(text)
+            case ThinkingEvent(text=text):
+                self._open().thinking.append(text)
+            case DiagnosticEvent():
+                self._diagnostic(event)
+            case RequestEvent():
+                self._request(event)
+            case _:
+                self._observe_turn(event)
 
-    def _text(self, event: TextEvent) -> None:
-        self._open().text.append(event.text)
-
-    def _thinking(self, event: ThinkingEvent) -> None:
-        self._open().thinking.append(event.text)
+    def _observe_turn(self, event: AgentEvent) -> None:
+        """Usage, turn boundaries and tool pairing; other events are identity-only."""
+        match event:
+            case UsageEvent(scope="total"):
+                self._total(event)
+            case UsageEvent():
+                self._turn_usage(event)
+            case TurnEndEvent():
+                self._turn_end(event)
+            case ResultEvent():
+                self._result(event)
+            case ToolStartEvent():
+                self._tool_start(event)
+            case ToolResultEvent():
+                self._tool_result(event)
+            case _:
+                pass
 
     def _diagnostic(self, event: DiagnosticEvent) -> None:
         record = diagnostic_record(event)
         self._open().diagnostics.append(record)
         self.sink.diagnostic(event)
         if event.code == "pi_compaction" and self.recorder is not None:
-            # A diagnostic record's metadata is always an object; the host's invocation identity wins.
-            self.recorder.emit_phase_event(self.phase, "compaction",
-                                           metadata={**record["metadata"], "invocation_id": self.invocation_id})
+            # The host's invocation identity wins over the diagnostic's metadata.
+            metadata = record.get("metadata")
+            self.recorder.emit_phase_event(self.phase, "compaction", metadata={
+                **(metadata if isinstance(metadata, dict) else {}), "invocation_id": self.invocation_id})
 
     def _request(self, event: RequestEvent) -> None:
         self.request = event
         self._requests.append(request_context(event))
         self.sink.request(event)
-
-    def _usage(self, event: UsageEvent) -> None:
-        if event.scope == "total":
-            self._total(event)
-        else:
-            self._turn_usage(event)
 
     def _turn_end(self, event: TurnEndEvent) -> None:
         if (duration_ms := valid_duration_ms(event.duration_ms)) is not None:
@@ -257,11 +274,6 @@ class AttemptAccumulator:
         if redacted.changed:
             step["extra"] = merge_step_redaction(step.get("extra"), {"observation"}, failed=redacted.failed)
         self.steps[host.closed_index] = step
-
-    _REDUCERS: ClassVar[dict[type, Callable[[Any, Any], None]]] = {
-        TextEvent: _text, ThinkingEvent: _thinking, DiagnosticEvent: _diagnostic, RequestEvent: _request,
-        UsageEvent: _usage, TurnEndEvent: _turn_end, ResultEvent: _result, ToolStartEvent: _tool_start,
-        ToolResultEvent: _tool_result}
 
     # -- usage ------------------------------------------------------------------
 
@@ -318,14 +330,14 @@ class AttemptAccumulator:
         self._note_model(event.model_name)
         self._charge(residual)
 
-    def _fold_into_last_step(self, amend: Callable[[dict[str, Any] | None], dict[str, Any]],
+    def _fold_into_last_step(self, amend: Callable[[JsonObject | None], JsonObject],
                              model_name: str | None = None, *, mint: bool = True) -> None:
         """Amend the last closed agent step's metrics (Codex usage follows TurnEnd), or mint a turn when none exists."""
         index = next((index for index in range(len(self.steps) - 1, -1, -1) if self.steps[index]["source"] == "agent"
                       and self.steps[index].get("llm_call_count") != 0), None)
         if index is not None:
-            step = self.steps[index]
-            self.steps[index] = {**step, "metrics": amend(step.get("metrics")),
+            step, metrics = self.steps[index], self.steps[index].get("metrics")
+            self.steps[index] = {**step, "metrics": amend(metrics if isinstance(metrics, dict) else None),
                                  **({"model_name": model_name} if model_name else {})}
         elif mint:
             turn = self._open()
@@ -349,7 +361,7 @@ class AttemptAccumulator:
         self._step_ids += 1
         return self._step_ids
 
-    def _labels(self) -> dict[str, Any]:
+    def _labels(self) -> JsonObject:
         flow = "" if self.recorder is None else self.recorder.run_flow.value
         return {"daydream_phase": self.phase.value, "daydream_run_flow": flow}
 
@@ -359,7 +371,7 @@ class AttemptAccumulator:
             self._turn = _Turn(model_name="" if self.recorder is None else self.recorder.agent_model_name)
         return self._turn
 
-    def _materialize(self, turn: _Turn, step_id: int, **overrides: Any) -> dict[str, Any]:  # noqa: ANN401
+    def _materialize(self, turn: _Turn, step_id: int, **overrides: JsonValue) -> JsonObject:
         extra = {**self._labels(), **overrides}
         if turn.unmatched:
             extra["unmatched_tool_results"] = list(turn.unmatched)
@@ -372,11 +384,11 @@ class AttemptAccumulator:
         message = "".join(turn.text)
         reasoning = "\n".join(turn.thinking) if turn.thinking else None
         active = bool(message or reasoning is not None or turn.tool_calls or turn.metrics is not None)
-        step = {"step_id": step_id, "timestamp": clock.now_iso(), "source": "agent", "model_name": turn.model_name,
-                "message": message, "reasoning_content": reasoning,
-                "tool_calls": [dict(call) for call in turn.tool_calls] or None,
-                "observation": {"results": list(turn.results)} if turn.results else None,
-                "metrics": turn.metrics, "llm_call_count": 1 if active else 0, "extra": extra}
+        step: JsonObject = {
+            "step_id": step_id, "timestamp": clock.now_iso(), "source": "agent", "model_name": turn.model_name,
+            "message": message, "reasoning_content": reasoning, "tool_calls": list(turn.tool_calls) or None,
+            "observation": {"results": list(turn.results)} if turn.results else None,
+            "metrics": turn.metrics, "llm_call_count": 1 if active else 0, "extra": extra}
         return redact_step({key: value for key, value in step.items() if value is not None})
 
     def _close(self, boundary: str) -> None:
@@ -384,7 +396,7 @@ class AttemptAccumulator:
         turn, self._turn = self._turn, None
         if turn is None:
             return
-        overrides: dict[str, Any] = {"turn_boundary": boundary}
+        overrides: JsonObject = {"turn_boundary": boundary}
         if self.stop_reason is not None:
             overrides["stop_reason"] = self.stop_reason
         if self.error_subtype is not None:
@@ -394,7 +406,7 @@ class AttemptAccumulator:
             if host.turn is turn:
                 host.turn, host.closed_index = None, len(self.steps) - 1
 
-    def snapshot_steps(self, snapshot_step_id: int) -> list[dict[str, Any]]:
+    def snapshot_steps(self, snapshot_step_id: int) -> list[JsonValue]:
         """Materialize closed and open steps without changing either; in-flight calls read as interrupted."""
         steps = list(self.steps)
         if self._turn is not None:
@@ -402,23 +414,25 @@ class AttemptAccumulator:
         for host in reversed(self._in_flight.values()):
             index = -1 if host.turn is not None else host.closed_index
             steps[index] = with_result(steps[index], interrupted_result())
-        return steps
+        materialized: list[JsonValue] = [*steps]
+        return materialized
 
-    def summary(self, *, partial: bool = False) -> dict[str, Any]:
+    def summary(self, *, partial: bool = False) -> JsonObject:
         """Invocation identity, timing, lifecycle and requests."""
-        summary: dict[str, Any] = {
+        summary: JsonObject = {
             "trajectory_id": "" if self.recorder is None else self.recorder.trajectory_id,
             "invocation_id": self.invocation_id, "phase": self.phase.value, "started_at": self.started_at,
             "ended_at": None if partial else self.ended_at, "step_ids": [step["step_id"] for step in self.steps]}
         lifecycle = self._collector.snapshot() if partial and self._collector is not None else self._lifecycle
         if lifecycle is not None:
-            summary["backend_lifecycle"] = lifecycle.to_dict()
+            backend_lifecycle: JsonObject = {**lifecycle.to_dict()}
+            summary["backend_lifecycle"] = backend_lifecycle
         if self._host_dispatch is not None:
             summary["host_dispatch"] = dict(self._host_dispatch)
         if self._retry_failure_class is not None:
             summary["retry_failure_class"] = self._retry_failure_class
         if self._requests:
-            summary["requests"] = redact_value([entry for entry, _context in self._requests])
+            summary["requests"] = [*redact([entry for entry, _context in self._requests]).value]
         return summary
 
     def flush_request_contexts(self, *, blocking: bool = True) -> bool:
