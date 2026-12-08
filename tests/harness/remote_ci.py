@@ -1,9 +1,8 @@
 """Real-Git/Fake-GitHub harness for the remote-CI evidence paths.
 
-This module owns every fake-GitHub identity/evidence response the remote-CI tests
-need, plus the one pre-push-hook seeder that publishes them for the *pushed* SHA.
-``NoCIRemote`` is the fixture-facing convenience wrapper for "a push that lands
-and whose PR has no configured CI"; the cancellation test drives
+The real pre-push hook publishes the pushed SHA over a FIFO and blocks until a seeder thread
+has served that SHA's identity and evidence. ``NoCIRemote`` is the fixture-facing wrapper for
+"a push that lands and whose PR has no configured CI"; the cancellation test drives
 :func:`start_remote_ci_fake` directly.
 """
 
@@ -13,70 +12,44 @@ import os
 import re
 import select
 import shlex
-import threading
-from collections.abc import Callable
-from pathlib import Path
-from typing import NamedTuple
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import TYPE_CHECKING, NamedTuple
 
 import anyio
-import pytest
 
-from daydream import remote_ci
-from daydream.git.models import GitHubAuth
 from daydream.remote_ci import wait as remote_wait
-from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import git
 
-_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
 
-# The single fixture PR identity every remote-CI test serves.
+    import pytest
+
+    from daydream import remote_ci
+    from daydream.git.models import GitHubAuth
+    from tests.harness.fake_gh import FakeGh
+
+_SHA_LINE = re.compile(rb"(?m)^([0-9a-f]{40})$")
 PR_NUMBER = 7
 BASE_REPOSITORY = "base-user/project"
 HEAD_REPOSITORY = "fork-user/project"
 
 
 def _read_pushed_sha(sha_fd: int, stop_fd: int) -> str | None:
-    """Wait via select() until the pre-push hook writes a 40-char SHA or stop is signalled."""
-    buf = bytearray()
+    """Wait until the pre-push hook writes a full SHA line, or ``None`` once stop is signalled."""
+    received = b""
     while True:
         readable, _, _ = select.select([sha_fd, stop_fd], [], [])
-        if sha_fd in readable:
-            while True:
-                try:
-                    chunk = os.read(sha_fd, 256)
-                except BlockingIOError:
-                    break
-                if not chunk:
-                    return None
-                buf.extend(chunk)
-                while b"\n" in buf:
-                    line, _, rest = buf.partition(b"\n")
-                    buf[:] = rest
-                    candidate = line.decode("utf-8").strip()
-                    if _FULL_SHA_RE.fullmatch(candidate) is not None:
-                        return candidate
-        if stop_fd in readable:
+        if sha_fd not in readable:
             return None
-
-
-def write_pre_push_sha_hook(project: Path, *, sha_fifo: Path, ready_fifo: Path, marker: Path | None = None,) -> None:
-    """Install a pre-push hook that publishes the pushed SHA to *sha_fifo* and blocks on *ready_fifo*."""
-    hook = project / ".git" / "hooks" / "pre-push"
-    if hook.exists():
-        raise AssertionError(f"refusing to replace existing pre-push hook: {hook}")
-    marker_line = f"printf '%s\\n' ran > {shlex.quote(str(marker))}\n" if marker else ""
-    hook.write_text(
-        "#!/bin/sh\n"
-        "read local_ref local_sha remote_ref remote_sha\n"
-        f"{marker_line}"
-        f"printf '%s\\n' \"$local_sha\" > {shlex.quote(str(sha_fifo))}\n"
-        f"read _ < {shlex.quote(str(ready_fifo))}\n"
-    )
-    hook.chmod(0o755)
+        received += os.read(sha_fd, 4096)
+        if match := _SHA_LINE.search(received):
+            return match.group(1).decode()
 
 
 def seed_pr_identity(fake_gh: FakeGh, *, head_sha: str, branch: str = "feature") -> None:
-    """Publish P04 identity for *head_sha*: the selected base repository and its PR."""
+    """Publish the selected base repository and its PR naming ``head_sha``."""
     fake_gh.monkeypatch.setenv("GH_REPO", BASE_REPOSITORY)
     fake_gh.serve_pull(BASE_REPOSITORY, PR_NUMBER, head=(branch, head_sha), head_repo=HEAD_REPOSITORY)
 
@@ -90,27 +63,23 @@ def serve_no_ci_policy(fake_gh: FakeGh) -> None:
 
 
 def serve_no_ci_evidence(fake_gh: FakeGh, *, branch: str, head_sha: str) -> None:
-    """Publish the exact-SHA REST catalog proving PR 7 has no configured CI."""
+    """Publish the exact-SHA REST catalog proving the PR has no configured CI."""
+    head = {"ref": branch, "sha": head_sha, "repo": {"name": "project", "full_name": HEAD_REPOSITORY}}
     fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/pulls/{PR_NUMBER}", {
-            "number": PR_NUMBER, "html_url": f"https://github.com/{BASE_REPOSITORY}/pull/{PR_NUMBER}", "state": "open",
-            "base": {"ref": "main", "sha": "0" * 40, "repo": {"name": "project", "full_name": BASE_REPOSITORY}},
-            "head": {"ref": branch, "sha": head_sha, "repo": {"name": "project", "full_name": HEAD_REPOSITORY}},
-            "merge_commit_sha": None,
-        }
-    )
+        "number": PR_NUMBER, "html_url": f"https://github.com/{BASE_REPOSITORY}/pull/{PR_NUMBER}", "state": "open",
+        "base": {"ref": "main", "sha": "0" * 40, "repo": {"name": "project", "full_name": BASE_REPOSITORY}},
+        "head": head, "merge_commit_sha": None})
     serve_no_ci_policy(fake_gh)
-    fake_gh.set_response(
-        "GET", f"repos/{BASE_REPOSITORY}/commits/{head_sha}/check-runs?filter=latest&per_page=100&page=1",
-        {"total_count": 0, "check_runs": []},
-    )
-    fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/commits/{head_sha}/statuses?per_page=100&page=1", [])
+    commit = f"repos/{BASE_REPOSITORY}/commits/{head_sha}"
+    fake_gh.set_response("GET", f"{commit}/check-runs?filter=latest&per_page=100&page=1",
+                         {"total_count": 0, "check_runs": []})
+    fake_gh.set_response("GET", f"{commit}/statuses?per_page=100&page=1", [])
 
 
 class RemoteCISeeder(NamedTuple):
-    """A running seeder thread plus the state its owning test asserts on."""
+    """A running seeder plus the state its owning test asserts on."""
 
-    thread: threading.Thread
-    errors: list[BaseException]
+    future: Future[None]
     stop_w: int
     pushed_shas: list[str]
     fds: tuple[int, ...]
@@ -119,50 +88,51 @@ class RemoteCISeeder(NamedTuple):
 def start_remote_ci_fake(
     project: Path, fake_gh: FakeGh, hook_marker: Path, *, on_pushed: Callable[[str], None] | None = None,
 ) -> RemoteCISeeder:
-    """Let the real pre-push hook publish the new SHA to the external fake over POSIX FIFOs.
+    """Install a pre-push hook that hands the pushed SHA to a seeder thread over POSIX FIFOs.
 
     *on_pushed* seeds the caller's evidence for that SHA; without it the PR read
     blocks until cancelled (``fake_gh.blocked`` marks it in flight).
     """
-    sha_fifo = hook_marker.with_name(hook_marker.name + " sha.fifo")
-    ready_fifo = hook_marker.with_name(hook_marker.name + " ready.fifo")
-    os.mkfifo(sha_fifo, 0o600)
-    os.mkfifo(ready_fifo, 0o600)
-    sha_fd = os.open(sha_fifo, os.O_RDWR | os.O_NONBLOCK)
-    ready_fd = os.open(ready_fifo, os.O_RDWR)
+    sha_fifo, ready_fifo = (hook_marker.with_name(f"{hook_marker.name} {name}.fifo") for name in ("sha", "ready"))
+    for fifo in (sha_fifo, ready_fifo):
+        os.mkfifo(fifo, 0o600)
+    sha_fd, ready_fd = os.open(sha_fifo, os.O_RDWR | os.O_NONBLOCK), os.open(ready_fifo, os.O_RDWR)
     stop_r, stop_w = os.pipe()
-    write_pre_push_sha_hook(project, sha_fifo=sha_fifo, ready_fifo=ready_fifo, marker=hook_marker)
-    errors: list[BaseException] = []
+    hook = project / ".git" / "hooks" / "pre-push"
+    assert not hook.exists(), f"refusing to replace existing pre-push hook: {hook}"
+    hook.write_text("#!/bin/sh\nread local_ref local_sha remote_ref remote_sha\n"
+                    f"printf '%s\\n' ran > {shlex.quote(str(hook_marker))}\n"
+                    f"printf '%s\\n' \"$local_sha\" > {shlex.quote(str(sha_fifo))}\n"
+                    f"read _ < {shlex.quote(str(ready_fifo))}\n")
+    hook.chmod(0o755)
     pushed_shas: list[str] = []
 
     def seed() -> None:
         try:
-            sha = _read_pushed_sha(sha_fd, stop_r)
-            if sha is None:
+            if (sha := _read_pushed_sha(sha_fd, stop_r)) is None:
                 return
             pushed_shas.append(sha)
             if on_pushed is not None:
                 on_pushed(sha)
             else:
                 fake_gh.serve_blocking("GET", f"repos/{BASE_REPOSITORY}/pulls/{PR_NUMBER}")
-            os.write(ready_fd, b"ready\n")
-        except BaseException as exc:  # thread failures are re-raised by the test
-            errors.append(exc)
-            os.write(ready_fd, b"failed\n")
+        finally:
+            os.write(ready_fd, b"ready\n")  # never leave the hook blocked, even when seeding failed
 
-    thread = threading.Thread(target=seed, daemon=True)
-    thread.start()
-    return RemoteCISeeder(thread, errors, stop_w, pushed_shas, (sha_fd, ready_fd, stop_r))
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(seed)
+    executor.shutdown(wait=False)
+    return RemoteCISeeder(future, stop_w, pushed_shas, (sha_fd, ready_fd, stop_r))
 
 
 def finish_remote_ci_fake(seeder: RemoteCISeeder) -> None:
-    """Stop and join a seeder before its owning test releases fixture state."""
+    """Stop the seeder and re-raise its failure before its owning test releases fixture state."""
     os.close(seeder.stop_w)
-    seeder.thread.join(timeout=15)
-    for fd in seeder.fds:
-        os.close(fd)
-    assert not seeder.thread.is_alive(), "remote-CI seeding thread did not stop"
-    assert seeder.errors == []
+    try:
+        seeder.future.result(timeout=15)
+    finally:
+        for fd in seeder.fds:
+            os.close(fd)
 
 
 def _virtual_remote_ci_clock(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -172,15 +142,13 @@ def _virtual_remote_ci_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
     async def wait(target: remote_ci.RemoteCITarget, *, auth: GitHubAuth | None,
                    publish: Callable[[remote_ci.RemoteCIOutcome], None], **_: object) -> remote_ci.RemoteCIOutcome:
-        now = 0.0
+        now = [0.0]
 
         async def advance(delay: float) -> None:
-            nonlocal now
-            now += delay
+            now[0] += delay
             await anyio.sleep(0)
 
-        return await real_wait(target, auth=auth, publish=publish, limits=limits,
-                               clock=lambda: now, sleep=advance)
+        return await real_wait(target, auth=auth, publish=publish, limits=limits, clock=lambda: now[0], sleep=advance)
 
     monkeypatch.setattr(remote_wait, "wait", wait)
 
@@ -192,10 +160,8 @@ class NoCIRemote:
     base_repository = BASE_REPOSITORY
     head_repository = HEAD_REPOSITORY
 
-    def __init__(self, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,) -> None:
-        self._fake_gh = fake_gh
-        self._tmp_path = tmp_path
-        self._seeders: list[RemoteCISeeder] = []
+    def __init__(self, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        self._fake_gh, self._tmp_path, self._seeders = fake_gh, tmp_path, list[RemoteCISeeder]()
         _virtual_remote_ci_clock(monkeypatch)
 
     def connect(self, repo: Path, bare: Path, *, remote: str = "origin", pr_branch: str | None = None) -> None:
@@ -214,7 +180,7 @@ class NoCIRemote:
         self._seeders.append(start_remote_ci_fake(repo, self._fake_gh, marker, on_pushed=seed_pushed))
 
     def finish(self) -> None:
-        """Join each seeding thread and surface its failure in the owning test."""
+        """Join each seeder and surface its failure in the owning test."""
         for seeder in self._seeders:
             finish_remote_ci_fake(seeder)
             assert seeder.pushed_shas, "real push never reached the pre-push hook"

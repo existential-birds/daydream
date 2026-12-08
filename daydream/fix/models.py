@@ -1,14 +1,13 @@
-"""Typed fix-loop records: test commands and runs, fix verdicts, repair turns and push receipts.
+"""Typed fix-loop records: findings, test commands and runs, fix verdicts, repair turns and push receipts.
 
-Every record is a frozen Pydantic model; unions are discriminated by ``kind`` (or
-``verdict``) so callers ``match`` exhaustively. ``ExecutionKey`` is the one identity
-evidence reuse compares: a passing run is reused only when its key equals the target's.
+Unions are discriminated by ``kind`` so callers ``match`` exhaustively. ``ExecutionKey`` is the one
+identity evidence reuse compares: a passing run is reused only when its key equals the target's.
 """
 
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,8 +16,6 @@ if TYPE_CHECKING:
 
 
 class Frozen(BaseModel):
-    """A closed, immutable record."""
-
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
@@ -38,7 +35,6 @@ class FixArtifact(StrEnum):
 
 type CommandSource = Literal["cli", "config"]
 type UnresolvedReason = Literal["missing", "blank", "malformed", "empty-argv", "unavailable", "spawn-failed"]
-
 _REASONS: dict[str, str] = {
     "missing": "No canonical test command is configured",
     "blank": "The canonical test command is whitespace-only",
@@ -50,8 +46,6 @@ _REASONS: dict[str, str] = {
 
 
 class ResolvedCommand(Frozen):
-    """An executable argv and where it was configured."""
-
     kind: Literal["resolved"] = "resolved"
     argv: tuple[str, ...]
     source: CommandSource
@@ -75,11 +69,7 @@ type TestCommand = Annotated[ResolvedCommand | UnresolvedCommand, Field(discrimi
 
 
 class PackageFacts(Frozen):
-    """Runner, interpreter and configuration digest of the repository root package.
-
-    ``config_digest`` is ``None`` when a configuration input was unreadable, which
-    makes every execution under it non-reusable.
-    """
+    """Root package facts; a ``None`` digest (unreadable configuration) makes every run non-reusable."""
 
     runner: str | None
     interpreter: str | None
@@ -87,8 +77,6 @@ class PackageFacts(Frozen):
 
 
 class TestRecipe(Frozen):
-    """The command and package facts resolved once, at the accepted fix gate."""
-
     __test__ = False
     command: TestCommand
     package: PackageFacts
@@ -123,7 +111,7 @@ class TestPassed(Frozen):
 
 
 class TestFailed(Frozen):
-    """A host run that exited non-zero, timed out, or lost output; ``output`` is never persisted."""
+    """A non-zero, timed-out or truncated host run; ``output`` is never persisted."""
 
     __test__ = False
     kind: Literal["failed"] = "failed"
@@ -145,35 +133,43 @@ class TestBlocked(Frozen):
 type TestRun = Annotated[TestPassed | TestFailed | TestBlocked, Field(discriminator="kind")]
 
 
-class FixResolved(Frozen):
-    """The named defect is gone; ``path`` is the last file the fixer targeted."""
+class CheckResult(Frozen):
+    """One repository-declared check the host ran to substantiate a regression claim."""
 
-    verdict: Literal["resolved"] = "resolved"
+    command: tuple[str, ...]
+    passed: bool
+    exit_status: int
+    output: str
+
+
+class FixVerdict(Frozen):
+    """``wrong_target``/``regressed`` carry the named ``path``; ``resolved`` carries the last targeted one."""
+
+    verdict: Literal["resolved", "unresolved", "wrong_target", "regressed"]
     issue_id: int
     reason: str = ""
     path: str | None = None
+    checks: tuple[CheckResult, ...] = ()
+
+    @property
+    def actionable(self) -> bool:
+        return self.verdict != "resolved"
 
 
-class FixUnresolved(Frozen):
-    """The defect remains, or a check-only regression claim was refuted by passing checks."""
+class FixItem(BaseModel):
+    """One canonical finding as the fix loop reads it, plus the advisory verdicts attached to it."""
 
-    verdict: Literal["unresolved"] = "unresolved"
-    issue_id: int
-    reason: str = ""
-    check_evidence: dict[str, Any] | None = None
-
-
-class FixRetargeted(Frozen):
-    """The defect lives elsewhere (``wrong_target``) or the retained patch reintroduced it."""
-
-    verdict: Literal["wrong_target", "regressed"]
-    issue_id: int
-    reason: str = ""
-    path: str | None = None
-    check_evidence: dict[str, Any] | None = None
-
-
-type FixVerdict = Annotated[FixResolved | FixUnresolved | FixRetargeted, Field(discriminator="verdict")]
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    id: int
+    item_uid: str = Field(min_length=1)
+    description: str
+    file: str
+    line: int | None = None
+    evidence: str = ""
+    related_files: tuple[str, ...] | None = None
+    verifier_verdict: Literal["consistent", "contradicts", "uncertain"] | None = None
+    unverified_assumptions: tuple[str, ...] = ()
+    previous: FixVerdict | None = None
 
 
 class RepairRecord(Frozen):
@@ -192,29 +188,12 @@ class RepairRecord(Frozen):
     excerpt: str = ""
 
 
-class RepairTurnDone(Frozen):
-    """The turn ended on its own over a confined tree; the suite reruns against it."""
+class RepairTurn(Frozen):
+    """``done`` reruns the suite; ``budget_cut`` earns one bounded rerun; ``aborted`` (with ``reason``) never."""
 
-    kind: Literal["done"] = "done"
+    kind: Literal["done", "budget_cut", "aborted"]
     record: RepairRecord
-
-
-class RepairBudgetCut(Frozen):
-    """A host budget cut the turn short; its confined partial edits earn one bounded rerun."""
-
-    kind: Literal["budget_cut"] = "budget_cut"
-    record: RepairRecord
-
-
-class RepairAborted(Frozen):
-    """The host cannot vouch for the tree; no rerun, and no passing verdict."""
-
-    kind: Literal["aborted"] = "aborted"
-    record: RepairRecord
-    reason: str
-
-
-type RepairTurnResult = Annotated[RepairTurnDone | RepairBudgetCut | RepairAborted, Field(discriminator="kind")]
+    reason: str | None = None
 
 
 class PushReceipt(Frozen):

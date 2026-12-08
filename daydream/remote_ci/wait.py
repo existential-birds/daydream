@@ -40,6 +40,11 @@ class _Check(ci.Row):
     app_id: int | None = None
 
 
+class _Rule(ci.Row):
+    type: str
+    parameters: dict[str, object] | None = None
+
+
 class _RuleParameters(ci.Row):
     required_status_checks: tuple[_Check, ...] = ()
 
@@ -49,19 +54,22 @@ class _Classic(ci.Row):
     checks: tuple[_Check, ...] = ()
 
 
+class _Workflow(ci.Row):
+    state: str
+
+
 def branch_policy(rules: list[dict[str, object]], classic: object, workflows: list[dict[str, object]]) -> ci.Policy:
     """Union ruleset and classic requirements; a context pinned to any app is required only from those apps."""
-    params = [_RuleParameters.model_validate(rule.get("parameters"))
-              for rule in rules if rule.get("type") == "required_status_checks"]
+    params = [_RuleParameters.model_validate(rule.parameters) for rule in map(_Rule.model_validate, rules)
+              if rule.type == "required_status_checks"]
+    row = _Classic() if classic is None else _Classic.model_validate(classic)
     found = [(check.context, check.integration_id) for p in params for check in p.required_status_checks]
-    if classic is not None:
-        row = _Classic.model_validate(classic)
-        found += [(context, None) for context in row.contexts] + [(c.context, c.app_id) for c in row.checks]
+    found += [(context, None) for context in row.contexts] + [(check.context, check.app_id) for check in row.checks]
     pinned = {context for context, app in found if app is not None}
-    contexts = sorted({ci.RequiredContext(context=context, app_id=app) for context, app in found
-                       if app is not None or context not in pinned}, key=lambda r: (r.context, r.app_id or -1))
-    return ci.Policy(contexts=tuple(contexts),
-                  active_workflows=sum(row.get("state") == "active" for row in workflows))
+    contexts = {ci.RequiredContext(context=context, app_id=app) for context, app in found
+                if app is not None or context not in pinned}
+    return ci.Policy(contexts=tuple(sorted(contexts, key=lambda r: (r.context, r.app_id or -1))),
+                     active_workflows=sum(_Workflow.model_validate(row).state == "active" for row in workflows))
 
 
 @dataclass(frozen=True)
@@ -93,23 +101,16 @@ class _GitHub:
 
     async def observed(self, sha: str) -> tuple[ci.CIObservation, ...]:
         return ci.observations(await self.pages(f"commits/{sha}/check-runs?filter=latest", "check_runs"),
-                            await self.pages(f"commits/{sha}/statuses", None), sha=sha)
+                               await self.pages(f"commits/{sha}/statuses", None), sha=sha)
 
     async def poll(self) -> ci.Poll:
-        """The live PR and the pushed SHA's ci.observations; the merge commit's only when the head has none."""
+        """The live PR and the pushed SHA's observations; the merge commit's only when the head has none."""
         pull = ci.PullRow.model_validate(await self.client.aget(f"{self.base}/pulls/{self.target.pr_number}",
-                                                             budget=self.budget))
-        head = await self.observed(self.target.pushed_sha)
-        merge = pull.merge_commit_sha
+                                                                budget=self.budget))
+        head, merge = await self.observed(self.target.pushed_sha), pull.merge_commit_sha
         if head or merge is None or merge == self.target.pushed_sha:
             return ci.Poll(pull=pull, head=head)
         return ci.Poll(pull=pull, head=head, merge=await self.observed(merge))
-
-
-def _key(poll: ci.Poll) -> tuple[object, ...]:
-    """ci.Poll identity for stability: head/merge SHAs and each observation's state, not its prose."""
-    states = tuple((o.source, o.context, getattr(o, "app_id", None), o.raw_state) for o in (*poll.head, *poll.merge))
-    return poll.pull.head.sha, poll.pull.merge_commit_sha, states
 
 
 @dataclass
@@ -129,25 +130,28 @@ class _Waiter:
         self.publish(outcome)
         return outcome
 
-    def ended(self, status: str, reason: str, diagnostic: str | None = None) -> ci.RemoteCIOutcome:
-        return ci.make_outcome(status, reason, target=self.target, diagnostic=ci.diagnostic(diagnostic),
-                               evidence=None if self.outcome is None else self.outcome.evidence)
+    def ended(self, status: ci.CIStatus, reason: str, diagnostic: str | None = None) -> ci.RemoteCIOutcome:
+        """A terminal outcome that keeps the last complete poll's evidence."""
+        return ci.RemoteCIOutcome(status=status, reason=reason, target=self.target,
+                                  diagnostic=ci.diagnostic(diagnostic),
+                                  evidence=None if self.outcome is None else self.outcome.evidence)
 
     def judge(self, policy: ci.Policy, poll: ci.Poll) -> ci.RemoteCIOutcome:
-        key = _key(poll)
+        """Evaluate one poll; stability counts identical SHAs and observation states, not their prose."""
+        key = (poll.pull.head.sha, poll.pull.merge_commit_sha,
+               tuple((o.source, o.context, o.app_id, o.raw_state) for o in (*poll.head, *poll.merge)))
         self.stable, self.last = (self.stable + 1 if key == self.last else 1), key
         elapsed = max(0.0, self.clock() - self.started)
-        outcome = ci.evaluate(self.target, policy, poll, ci.Timing(
+        self.outcome = ci.evaluate(self.target, policy, poll, ci.Timing(
             discovery_s=self.limits.discovery_s, completion_s=self.limits.completion_s,
             stable_required=self.limits.stable_polls, elapsed_s=elapsed, stable_polls=self.stable))
-        if self.bound and poll.pull.head.sha != self.target.pushed_sha:
-            outcome = ci.make_outcome("superseded", "the pull request head changed after binding to the pushed commit",
-                                      target=self.target, evidence=outcome.evidence)
-        self.bound = self.bound or poll.pull.head.sha == self.target.pushed_sha
-        if outcome.status == "pending" and elapsed >= self.limits.completion_s:
-            self.outcome = outcome
+        at_head = poll.pull.head.sha == self.target.pushed_sha
+        if self.bound and not at_head:
+            return self.ended("superseded", "the pull request head changed after binding to the pushed commit")
+        self.bound = self.bound or at_head
+        if self.outcome.status == "pending" and elapsed >= self.limits.completion_s:
             return self.ended("timed_out", "remote CI did not settle before the completion deadline")
-        return outcome
+        return self.outcome
 
 
 async def wait(target: ci.RemoteCITarget, *, auth: GitHubAuth | None, publish: Callable[[ci.RemoteCIOutcome], None],
@@ -160,10 +164,7 @@ async def wait(target: ci.RemoteCITarget, *, auth: GitHubAuth | None, publish: C
         deadline=waiter.started + limits.completion_s, per_request_seconds=limits.request_s, monotonic=clock))
     try:
         policy = await github.policy()
-        while True:
-            outcome = waiter.emit(waiter.judge(policy, await github.poll()))
-            if outcome.status != "pending":
-                return outcome
+        while (outcome := waiter.emit(waiter.judge(policy, await github.poll()))).status == "pending":
             await sleep(min(limits.poll_s, max(0.0, waiter.started + limits.completion_s - clock())))
     except DeadlineExpired:
         return waiter.emit(waiter.ended("timed_out", "remote CI deadline expired before a terminal state"))
@@ -173,3 +174,4 @@ async def wait(target: ci.RemoteCITarget, *, auth: GitHubAuth | None, publish: C
         with anyio.CancelScope(shield=True):
             waiter.emit(waiter.ended("cancelled", "remote CI verification was interrupted"))
         raise
+    return outcome

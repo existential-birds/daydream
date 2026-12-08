@@ -8,24 +8,16 @@ suite proceeds, except an operator's explicit ignore when no repair touched the 
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import BaseModel, ValidationError
 
 from daydream import agent, clock, config, ui
 from daydream.evidence.models import DaydreamPhase
-from daydream.fix.confine import confine
+from daydream.fix.confine import FixFootprintEvent, confine
 from daydream.fix.dispatch import SCOPE_REQUEST_BEGIN, SCOPE_REQUEST_END, concise, scope_clause
-from daydream.fix.footprint import FixFootprintEvent
-from daydream.fix.models import (
-    RepairAborted,
-    RepairBudgetCut,
-    RepairRecord,
-    RepairTurnDone,
-    TestBlocked,
-    TestFailed,
-    TestPassed,
-)
+from daydream.fix.models import RepairRecord, RepairTurn, TestBlocked, TestFailed, TestPassed
 from daydream.fix.testing import recipe_prompt, run_suite, tail
 from daydream.generated_files import GENERATED_FILES_PROMPT_RULE
 from daydream.git.models import GitError
@@ -40,11 +32,28 @@ if TYPE_CHECKING:
 
     from daydream.backends import Backend
     from daydream.fix.confine import FixCycle
-    from daydream.fix.models import RepairTurnResult, TestRecipe, TestRun
+    from daydream.fix.models import FixItem, TestRecipe, TestRun
 
 type HealOutcome = Literal["passed", "ignored", "failed", "blocked"]
 type _Action = Literal["retry", "repair", "ignore", "abort"]
 _EXCERPT_CHARS = 2000
+
+
+class ScopeRequest(BaseModel):
+    """The one structured block a repair turn may end with to ask for more edit scope."""
+
+    paths: list[str]
+    evidence: dict[str, str] = {}
+
+    @classmethod
+    def parse(cls, output: str) -> ScopeRequest | None:
+        """Anything missing, unterminated or malformed requests nothing."""
+        _, begin, rest = output.partition(SCOPE_REQUEST_BEGIN)
+        body, end, _ = rest.partition(SCOPE_REQUEST_END)
+        try:
+            return cls.model_validate_json(body) if begin and end else None
+        except ValidationError:
+            return None
 
 
 @dataclass
@@ -53,7 +62,7 @@ class HealResult:
 
     outcome: HealOutcome = "failed"
     runs: list[TestRun] = field(default_factory=list)
-    repairs: list[RepairTurnResult] = field(default_factory=list)
+    repairs: list[RepairTurn] = field(default_factory=list)
 
 
 def _next_action(*, repaired: bool) -> _Action:
@@ -70,18 +79,13 @@ def _next_action(*, repaired: bool) -> _Action:
     return actions.get(choice, "abort")
 
 
-def scope_request(output: str) -> dict[str, Any] | None:
-    """The one structured block a turn may end with; anything unparseable requests nothing."""
-    if SCOPE_REQUEST_BEGIN not in output:
-        return None
-    body = output.split(SCOPE_REQUEST_BEGIN, 1)[1]
-    if SCOPE_REQUEST_END not in body:
-        return None
-    try:
-        payload = json.loads(body.split(SCOPE_REQUEST_END, 1)[0])
-    except ValueError:
-        return None
-    return payload if isinstance(payload, dict) and isinstance(payload.get("paths"), list) else None
+def classify_repair(record: RepairRecord, stop: StopRecord | None, confinement_error: str | None) -> RepairTurn:
+    """The host, not the turn, decides: only a clean end or a budget cut may rerun the suite."""
+    if confinement_error is not None:
+        return RepairTurn(kind="aborted", record=record, reason=f"confinement failed: {confinement_error}")
+    if stop is None or stop.code in BUDGET_REASON_CODES:
+        return RepairTurn(kind="done" if stop is None else "budget_cut", record=record)
+    return RepairTurn(kind="aborted", record=record, reason=f"turn stopped: {stop.code.value}")
 
 
 @dataclass
@@ -91,11 +95,10 @@ class Healer:
     cycle: FixCycle
     recipe: TestRecipe
     backend: Backend
-    items: list[dict[str, Any]]
+    items: list[FixItem]
     handoff: Path
     wall_s: float = config.DEFAULT_WALL_BUDGET_S
     result: HealResult = field(default_factory=HealResult)
-    continued: bool = False
 
     async def run(self) -> HealResult:
         """Test, then repair or retry until a pass, an ignore, a block, or an abort."""
@@ -111,10 +114,8 @@ class Healer:
                 ui.print_success(agent.console, "Tests passed")
                 return self._end("passed")
             action = await self._after_failure(run)
-            if action == "abort":
-                return self._abort(run)
-            if action == "ignore":
-                return self._end("ignored")
+            if action in ("abort", "ignore"):
+                return self._abort(run) if action == "abort" else self._end("ignored")
 
     async def _after_failure(self, run: TestFailed) -> _Action:
         """Choose and perform the next step; a repair the host cannot rerun against becomes an abort."""
@@ -126,22 +127,22 @@ class Healer:
         if action == "ignore" and self.result.repairs:
             ui.print_warning(agent.console, "A repaired tree proceeds only on a passing suite; aborting.")
             return "abort"
-        return await self._repair_and_rerun(run) if action == "repair" else action
+        return await self._repair(run) if action == "repair" else action
 
-    async def _repair_and_rerun(self, run: TestFailed) -> _Action:
+    async def _repair(self, run: TestFailed) -> _Action:
         turn = await self.repair(run)
+        cut_before = any(previous.kind == "budget_cut" for previous in self.result.repairs)
         self.result.repairs.append(turn)
-        match turn:
-            case RepairAborted():
+        match turn.kind, cut_before:
+            case "aborted", _:
                 ui.print_warning(agent.console, f"Repair turn aborted ({turn.reason}); not rerunning tests.")
                 return "abort"
-            case RepairBudgetCut() if self.continued:
+            case "budget_cut", True:
                 ui.print_warning(agent.console, "A second repair turn was cut short; its bounded rerun is spent.")
                 return "abort"
-            case RepairBudgetCut():
-                self.continued = True
+            case "budget_cut", _:
                 ui.print_info(agent.console, "Repair turn was cut short; validating its confined edits once.")
-            case RepairTurnDone():
+            case "done", _:
                 pass
         return "repair"
 
@@ -161,50 +162,48 @@ class Healer:
             agent.console.print(body, markup=False, highlight=False)
         return self._end("failed")
 
-    def _prompt(self, run: TestFailed, wall_s: float) -> str:
+    def _prompt(self, run: TestFailed) -> str:
         text, truncated = tail(run.output)
         dropped = f" (truncated to its last {text.count(chr(10)) + 1} lines)" if truncated else ""
-        files = sorted({item["file"] for item in self.items})
-        evidence = [str(item["evidence"]) for item in self.items if item.get("evidence")]
         allowed = self.cycle.footprint.run_allowed_paths
         prompt = (f"The tests failed. Here is the test output{dropped}:\n\n{text}\n\n"
-                  "Finding target files (not a diff of what changed):\n" + "".join(f"- {f}\n" for f in files)
-                  + "".join(f"Evidence exemplar: {value}\n" for value in evidence)
+                  "Finding target files (not a diff of what changed):\n"
+                  + "".join(f"- {name}\n" for name in sorted({item.file for item in self.items}))
+                  + "".join(f"Evidence exemplar: {item.evidence}\n" for item in self.items if item.evidence)
                   + "\nAnalyze the failures and fix them, starting with the files above."
                   + scope_clause(allowed, allowed)
-                  + f"\nTurn budget: {wall_s:g}s of wall clock; reaching it ends the turn mid-work and keeps the "
+                  + f"\nTurn budget: {self.wall_s:g}s of wall clock; reaching it ends the turn mid-work and keeps the "
                     "partial edits. Land the most likely root-cause fix first.\n\n"
                   + GENERATED_FILES_PROMPT_RULE + concise(self.backend))
         return recipe_prompt(prompt, self.recipe)
 
-    async def repair(self, run: TestFailed) -> RepairTurnResult:
+    async def repair(self, run: TestFailed) -> RepairTurn:
         """One bounded repair turn; the host, not the turn, decides what happened to the tree."""
-        git, started = GitRepo(self.cycle.work.repo), clock.monotonic()
+        repo, started = self.cycle.work.repo, clock.monotonic()
+        git = GitRepo(repo)
         base, before = git.stash_create() or git.head_sha(), self.cycle.tree_key()
-        wall_s = self.wall_s
         ui.print_info(agent.console, "Launching agent to fix test failures...")
         try:
-            outcome = await agent.run_agent(self.backend, self.cycle.work.repo, self._prompt(run, wall_s),
-                                            phase=DaydreamPhase.FIX, budget=BudgetLedger("test-repair", wall_s=wall_s))
+            outcome = await agent.run_agent(self.backend, repo, self._prompt(run), phase=DaydreamPhase.FIX,
+                                            budget=BudgetLedger("test-repair", wall_s=self.wall_s))
         except Exception:
             self._confine()
             raise
         output = outcome.output if isinstance(outcome.output, str) else ""
         diagnostics = [] if (error := self._confine()) is None else [f"confinement_failed: {error}"]
-        requested = self._widen(scope_request(output), diagnostics)
+        requested = self._widen(ScopeRequest.parse(output), diagnostics)
         try:
             changed = tuple(path for path in git.confined_changed_paths(base)
                             if path not in self.cycle.base.preexisting_untracked)
         except (GitError, OSError) as exc:
             changed, diagnostics = (), [*diagnostics, f"changed_paths_unavailable: {exc}"]
         stop = agent.stop_of(outcome)
-        record = RepairRecord(
+        return classify_repair(RepairRecord(
             turn=len(self.result.repairs) + 1, stop_code=None if stop is None else stop.code.value,
             backend=type(self.backend).__name__.removesuffix("Backend").lower(), model=self.backend.model,
             elapsed_s=clock.monotonic() - started, input_tree_key=before, output_tree_key=self.cycle.tree_key(),
             changed_paths=changed, requested_paths=requested, diagnostics=tuple(diagnostics),
-            excerpt=redact_text(tail(output)[0])[-_EXCERPT_CHARS:] if output.strip() else "")
-        return classify_repair(record, stop, error)
+            excerpt=redact_text(tail(output)[0])[-_EXCERPT_CHARS:] if output.strip() else ""), stop, error)
 
     def _confine(self) -> str | None:
         try:
@@ -213,58 +212,43 @@ class Healer:
             return f"{type(exc).__name__}: {exc}"
         return None
 
-    def _widen(self, request: dict[str, Any] | None, diagnostics: list[str]) -> tuple[str, ...]:
+    def _widen(self, request: ScopeRequest | None, diagnostics: list[str]) -> tuple[str, ...]:
         """Grant a turn's own evidenced scope request after confinement, for later turns only."""
         if request is None:
             return ()
-        evidence = request.get("evidence") if isinstance(request.get("evidence"), dict) else {}
-        repo, paths = self.cycle.work.repo, []
+        repo = self.cycle.work.repo
         try:
-            paths = sorted({canonicalize_repository_file_path(repo, value) for value in request["paths"]})
+            paths = sorted({canonicalize_repository_file_path(repo, value) for value in request.paths})
         except InvalidRepositoryFilePath as exc:
             diagnostics.append(f"scope_request_rejected: {exc}")
             return ()
         for path in paths:
-            note = evidence.get(path) if isinstance(evidence, dict) else None
+            note = request.evidence.get(path, "").strip()
             self.cycle.footprint.widen(repo, FixFootprintEvent(
                 action="approve_scope", path=path, origin="scope_request", phase="test_heal",
-                reason=redact_text(note)[-500:] if isinstance(note, str) and note.strip()
-                else "a repair turn requested this path from the failure it worked on"))
+                reason=redact_text(note)[-500:] if note else
+                "a repair turn requested this path from the failure it worked on"))
         return tuple(paths)
 
 
-def classify_repair(record: RepairRecord, stop: StopRecord | None, confinement_error: str | None) -> RepairTurnResult:
-    if confinement_error is not None:
-        return RepairAborted(record=record, reason=f"confinement failed: {confinement_error}")
-    if stop is None:
-        return RepairTurnDone(record=record)
-    if stop.code in BUDGET_REASON_CODES:
-        return RepairBudgetCut(record=record)
-    return RepairAborted(record=record, reason=f"turn stopped: {stop.code.value}")
-
-
-def handoff_markdown(cycle: FixCycle, run: TestFailed, repairs: list[RepairTurnResult]) -> str:
+def handoff_markdown(cycle: FixCycle, run: TestFailed, repairs: list[RepairTurn]) -> str:
     """A paste-ready handoff of verified facts only: no model prose, no private paths."""
     try:
         changed = GitRepo(cycle.work.repo).changed_paths("HEAD", untracked=True, runtime_artifacts=False)
     except GitError:
         changed = []
-    output, _ = tail(run.output)
-    lines = ["# Daydream handoff", "", "## Verified facts", "",
-             f"- The canonical test command `{' '.join(run.key.argv)}` did not pass ({run.outcome}); "
-             "the heal loop aborted.",
-             f"- {len(changed)} file(s) differ from HEAD in the working tree (git).", "",
-             "Tail of the failing test output:", "", "```", output, "```", "", "## Changed files", "",
-             *(f"- {path}" for path in changed or ["_(none detected)_"]), ""]
-    if repairs:
-        lines += ["## Test repair attempts (host record)", ""]
-        lines += [f"{turn.record.turn}. {turn.kind}: stop {turn.record.stop_code or '(none)'}, changed "
-                  f"{', '.join(turn.record.changed_paths) or '(none observed)'}"
-                  + (f"; diagnostics: {'; '.join(turn.record.diagnostics)}" if turn.record.diagnostics else "")
-                  for turn in repairs]
-        lines.append("")
-    lines += ["## Instructions for the next agent", "",
-              "The cause is UNKNOWN: derive it from evidence (read-only git and Read) before proposing anything. "
-              "Propose an idiomatic root-cause fix in the project's existing patterns; never stub assertions, skip "
-              "tests, or hardcode values to make a check pass.", ""]
-    return "\n".join(lines)
+    attempts = [f"{turn.record.turn}. {turn.kind}: stop {turn.record.stop_code or '(none)'}, changed "
+                f"{', '.join(turn.record.changed_paths) or '(none observed)'}"
+                + (f"; diagnostics: {'; '.join(turn.record.diagnostics)}" if turn.record.diagnostics else "")
+                for turn in repairs]
+    return "\n".join([
+        "# Daydream handoff", "", "## Verified facts", "",
+        f"- The canonical test command `{' '.join(run.key.argv)}` did not pass ({run.outcome}); the heal loop aborted.",
+        f"- {len(changed)} file(s) differ from HEAD in the working tree (git).", "",
+        "Tail of the failing test output:", "", "```", tail(run.output)[0], "```", "", "## Changed files", "",
+        *(f"- {path}" for path in changed or ["_(none detected)_"]), "",
+        *(["## Test repair attempts (host record)", "", *attempts, ""] if attempts else []),
+        "## Instructions for the next agent", "",
+        "The cause is UNKNOWN: derive it from evidence (read-only git and Read) before proposing anything. "
+        "Propose an idiomatic root-cause fix in the project's existing patterns; never stub assertions, skip "
+        "tests, or hardcode values to make a check pass.", ""])
