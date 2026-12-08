@@ -51,7 +51,7 @@ async def test_salvageable_text_requires_lists_in_required_array_slots(
 
     A rejected primary result is never logged; only the resolved fallback appears, once and redacted.
     """
-    schema = {"type": "object", "required": ["issues", "summary"],
+    schema: dict[str, JsonValue] = {"type": "object", "required": ["issues", "summary"],
               "properties": {"issues": {"type": "array"}, "summary": {"type": "string"}}}
 
     async def resolve(text: str, primary: JsonValue = None) -> object:

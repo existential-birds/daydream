@@ -568,7 +568,7 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
     # Fast rejection is asymmetric and opt-in; the #2004 evidence rows name every failed condition.
     gates = s1.GateThresholds(fast_reject_claims=True)
     assert plan.triages["c1"].reject_decision(gates) == tri.FastPath(DEFAULT_SYSTEM1_MODEL, 0.98, 0.05, 0.95)
-    evidence = plan.evidence(gates)
+    evidence: list[Any] = plan.evidence(gates)
     assert json.loads(json.dumps(evidence))[0] == {
         "uid": "c1", "revision": 1, "p_invalid": 0.98, "p_needs_repo_search": 0.05, "calibrated_severity": "low",
         "injection_flagged": False, "fallback": False, "decision": "fast_reject", "reasons": []}
@@ -576,7 +576,8 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
     assert {row["uid"]: (row["decision"], row["reasons"]) for row in evidence[1:]} == {
         "c2": ("escalate", ["below_threshold"]), "c3": ("escalate", far), "c4": ("escalate", far),
         "c5": ("escalate", ["injection_flagged", "p_missing"]), "c6": ("escalate", ["fallback", "p_missing"])}
-    assert plan.evidence(s1.GateThresholds())[0]["reasons"] == ["gate_disabled"]
+    disabled: list[Any] = plan.evidence(s1.GateThresholds())
+    assert disabled[0]["reasons"] == ["gate_disabled"]
     assert [plan.triages[uid].qualifies_for_fast_challenge(search_max=0.15) for uid in ("c2", "c3", "c5", "c6")] == [
         True, False, False, False]
     assert plan.duplicate_clusters == (("c3", "c4"),)

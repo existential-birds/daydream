@@ -53,6 +53,8 @@ from tests.harness.trajectory import make_recorder, read_trajectory
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from pydantic import JsonValue
+
 _SPAWN = "daydream.backends.driver.asyncio.create_subprocess_exec"
 _TERMINAL = {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}
 
@@ -181,7 +183,8 @@ async def test_codex_schema_output_comes_only_from_the_final_agent_message(
     tmp_path: Path, staged: bool, final_text: str,  # noqa: FBT001
 ) -> None:
     """A usage-only turn.completed leaves the final message as the result; an empty one never reuses planning JSON."""
-    schema = {"type": "object", "properties": {"issues": {"type": "array"}}, "required": ["issues"]}
+    schema: dict[str, JsonValue] = {"type": "object", "properties": {"issues": {"type": "array"}},
+                                   "required": ["issues"]}
     rows = _lines(
         {"type": "thread.started", "thread_id": "empty-final"},
         {"type": "item.completed", "item": {"type": "agent_message", "text": '{"issues": []}'}},

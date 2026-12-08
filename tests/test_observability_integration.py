@@ -44,9 +44,11 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
     from pathlib import Path
 
+    from pydantic import JsonValue
+
     from daydream.deep.review_state import DeepRun
 
-_SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
+_SCHEMA: dict[str, JsonValue] = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
 
 
 def _probe(monkeypatch: pytest.MonkeyPatch, *, budget: BudgetLedger | None = None, schema: bool = False) -> None:

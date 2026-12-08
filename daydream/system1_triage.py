@@ -153,9 +153,6 @@ def build_cross_assignment_state(
     }
 
 
-# --- Pre-challenge claim triage, duplicate clustering, and 2-tier arbiter routing ---
-
-
 @dataclass(frozen=True)
 class FastPath:
     """A gate's fast path is safe: the calibrated probability cleared its threshold."""
@@ -267,11 +264,10 @@ class ChallengeTriagePlan:
 
     def work_advisory_hints(self, claim_revisions: Mapping[str, int]) -> dict[str, JsonValue] | None:
         matching = {uid: t for uid, rev in claim_revisions.items() if (t := self.matching(uid, rev)) is not None}
-        severities: dict[str, JsonValue] = {uid: t.calibrated_severity for uid, t in matching.items()
-                                            if t.calibrated_severity is not None}
-        clusters: list[JsonValue] = [kept for c in self.duplicate_clusters
-                                     if len(kept := list[JsonValue](uid for uid in c if uid in matching)) >= 2]
-        hints: dict[str, JsonValue] = {"calibrated_severity": severities, "possible_duplicate_clusters": clusters}
+        severities = {uid: t.calibrated_severity for uid, t in matching.items() if t.calibrated_severity is not None}
+        clusters: list[JsonValue] = [[*kept] for c in self.duplicate_clusters
+                                     if len(kept := [uid for uid in c if uid in matching]) >= 2]
+        hints: dict[str, JsonValue] = {"calibrated_severity": {**severities}, "possible_duplicate_clusters": clusters}
         return {key: value for key, value in hints.items() if value} or None
 
     def evidence(self, gates: GateThresholds) -> list[JsonValue]:
@@ -340,9 +336,6 @@ async def prepare_challenge_triage(
                if (decided := usable(outcome)) is not None
                and (decided.noul("is_duplicate") or 0.0) >= CLAIM_DUPLICATE_THRESHOLD]
     return ChallengeTriagePlan(triages, _connected_clusters(matched), client.config.gates.local_challenge_search_max)
-
-
-# --- Cross-assignment boundary gating and focused coupled-pair ranking ---
 
 
 @dataclass(frozen=True)

@@ -13,7 +13,9 @@ from tests.harness.pi_replay import make_mock_process_from_fixture
 if TYPE_CHECKING:
     import pathlib
 
-_ISSUES_SCHEMA = {
+    from pydantic import JsonValue
+
+_ISSUES_SCHEMA: dict[str, JsonValue] = {
     "type": "object",
     "additionalProperties": False,
     "required": ["issues"],

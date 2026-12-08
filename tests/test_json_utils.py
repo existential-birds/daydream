@@ -4,7 +4,7 @@ import json
 from typing import Annotated, Literal
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue
 
 from daydream.json_utils import extract_json, extract_json_by_schema, validates_schema
 from daydream.output_schema import strict_model_schema
@@ -23,7 +23,7 @@ class _Answer(BaseModel):
     issues: list[_Issue]
 
 
-_ISSUES = {"type": "object", "required": ["issues"], "properties": {"issues": {"type": "array"}},
+_ISSUES: dict[str, JsonValue] = {"type": "object", "required": ["issues"], "properties": {"issues": {"type": "array"}},
            "additionalProperties": False}  # fmt: skip
 _SCHEMA = strict_model_schema(_Answer)
 _VALID = {"name": "ab", "count": 1, "kind": "a", "tags": [], "note": None, "issues": [{"id": 1}]}
