@@ -4,10 +4,13 @@ Real-path enforcement lives in deep_orchestrator/test_precision_budgets_and_tier
 
 from __future__ import annotations
 
-import pytest
+from typing import TYPE_CHECKING
 
 from daydream.file_group_budget import FileGroupBudget
 from tests.harness.fake_clock import FakeClock
+
+if TYPE_CHECKING:
+    import pytest
 
 
 def test_group_budget_precedence_and_deadline(
