@@ -7,8 +7,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from rich.console import Console
-
 from daydream.evidence.models import RUN_DOCUMENT_NAME, RUNS_DIRNAME
 from daydream.observability.config import ObservabilityConfig, ObservabilityError, resolve_observability_config
 from daydream.run_spec import (
@@ -101,15 +99,6 @@ def _resolve_cli_observability(parser: argparse.ArgumentParser, args: argparse.N
             destinations=args.trace_to, disabled=args.no_tracing, content=args.trace_content)
     except ObservabilityError as exc:
         parser.error(str(exc))
-
-
-def _dispatch_namespace(argv: list[str], subverbs: dict[str, Callable[[list[str]], int]], usage: str) -> int:
-    """Dispatch a sub-handler; a bare verb prints usage to stdout and an unknown one to stderr, both exiting 2."""
-    handler = subverbs.get(argv[0]) if argv else None
-    if handler is None:
-        Console(stderr=bool(argv)).print(usage)
-        return 2
-    return int(handler(argv[1:]))
 
 
 def spec_from_args(

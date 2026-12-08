@@ -40,8 +40,6 @@ from daydream.ui import create_console, print_error, print_info
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from daydream.evidence.journal import DocumentView
-
 
 def _summary_paths(path: Path) -> list[Path] | str:
     """Return the evidence documents under *path*, or why it names none."""
@@ -74,7 +72,7 @@ def summarize(path: Path) -> int:
     return 2 if FALLBACK_RUN_INFO in output else 0
 
 
-def _documents(paths: list[Path]) -> Iterator[DocumentView]:
+def _documents(paths: list[Path]) -> Iterator[dict[str, object]]:
     """Read each evidence document independently, skipping unreadable ones so the rest still count."""
     for path in paths:
         try:

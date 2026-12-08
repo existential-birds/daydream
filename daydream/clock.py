@@ -11,7 +11,6 @@ from datetime import UTC, datetime
 
 
 def monotonic() -> float:
-    """Return the current monotonic time in seconds."""
     return time.monotonic()
 
 
@@ -21,10 +20,10 @@ def parse_iso_timestamp(value: str) -> datetime:
 
 
 def now_iso_utc() -> str:
-    """Return the current UTC time as a second-precision ISO-8601 ``Z`` string."""
+    """The current UTC time as a second-precision ISO-8601 ``Z`` string."""
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def now_iso() -> str:
-    """Return current UTC time with microsecond precision and a trailing Z."""
+    """The current UTC time with microsecond precision and a trailing Z."""
     return datetime.now(UTC).isoformat(timespec="microseconds").removesuffix("+00:00") + "Z"
