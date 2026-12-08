@@ -83,8 +83,8 @@ backends without host tools are refused before source preparation. `local=True` 
 base-to-final-working change described below. Committed capture excludes working-tree
 edits, external diff drivers and text conversion; inert materialization supplies raw
 Git blobs even when the original checkout uses filters/EOL conversion. The request also
-takes `hosted_policy`, `immutable_input`/`immutable_bundle`, opt-in `change_summary` and
-`risk`, and [`operator_instructions`](#operator-instructions).
+takes `hosted_policy`, `immutable_input`/`immutable_bundle`, opt-in `change_summary`,
+`risk` and [`diagram`](#sequence-diagram), and [`operator_instructions`](#operator-instructions).
 
 Without a hosted policy, a request whose `spec.review.author` (a `FrozenAuthorDescription`)
 holds non-blank text supplies it as the historical `context` field. It is captured
@@ -230,11 +230,11 @@ Investigation work takes the profile's `strategies."discovery.generic_fallback"`
 `strategies.challenge`; neither can disable host obligations.
 
 The sealed `committed-review.json` is one
-[`SealedReview`](../daydream/committed_review_model.py) with `schema_version: 1`: `run_id`,
+[`SealedReview`](../daydream/committed_review_model.py) with `schema_version: 2`: `run_id`,
 the analyzed `subject`, `planned_work_id` (the SHA-256 of the subject and planned
 targets), `targets`, `decisions` by target id, `claims`, `findings`, `attempts`,
 `host_stops`, `terminal_result`, [`confidence`](#review-confidence), [`risk`](#review-risk),
-[`change_summary`](#change-summary), `settings` and `immutable_input`. Earlier result
+[`change_summary`](#change-summary), [`diagram`](#sequence-diagram), `settings` and `immutable_input`. Earlier result
 versions are refused, not converted. The run's artifact session stages the report, then
 atomically writes the sealed result and its [summary](#committed-review-summary); prior
 outputs survive publication failure, and output is refused once the review window,
@@ -383,6 +383,51 @@ summary even when coverage is incomplete. Unavailable reasons take precedence in
 `not_requested`, `incomplete_review` (cancellation or a source-integrity failure),
 `no_changes`, then `generation_failed`. Local reports render it as one escaped HTML block,
 with a line counting files beyond the 25.
+
+### Sequence diagram
+
+Every sealed result carries a required `diagram` union: `{"kind": "sequence", "mermaid",
+"generator"}` or `{"kind": "unavailable", "reason"}`. Generation is opt-in through
+`CommittedReviewRequest.diagram` (default `False`); the `deep` flow never requests it, so the
+committed-review program is its one generator. The sealed object carries only the
+host-rendered Mermaid text (at most 50,000 characters, Mermaid's default `maxTextSize` that
+GitHub enforces), not the grounded spec; `generator` is `{"id": "model", "version": 1, "model"}`.
+
+[`review_diagram.py`](../daydream/review_diagram.py) owns eligibility, grounding, the floor
+and rendering. A requested diagram is eligible when the head side changes at least 3 non-test
+files in an indexable language (Python, TypeScript, JavaScript, Go, Rust) across at least 2 top-level
+directories, with at least one changed file importing a changed file in another; the import graph
+does not resolve JavaScript imports, so a change whose only crossing import is in `.js` is not eligible. After the
+challenge and the other enrichments, one fresh read-only call on the `discovery` backend
+authors a typed spec from a host-token-framed packet of the captured change (the change
+summary's diff packet, the changed code files and their head-side line ranges,
+never PR title, body or author context) and the captured head tree, which it reads with
+read-only tools; hosted Pi uses its [submission grant](#hosted-operator-policy). Each call is
+charged to the review's ledger on its own carved allowance of 24 tool calls and 180 s. No
+System 1 call runs.
+
+The host grounds every element against the captured head tree through one `SourceReader`
+(regular UTF-8 blobs of the captured revision) and tree-sitter definitions: a participant's
+files must exist; a message's citation must exist at head, lie in its sender's files (an
+external entrypoint cites its receiver's handler); a call or self message must carry its
+symbol on the cited line (snapped within three lines), and a call into an internal participant
+must name a definition in its files, where only an unindexable file may prove it by token; a
+reply must follow its reversed call and cite a `return` line whose innermost enclosing
+definition is the function its symbol names (no snap); a block branch must cite a
+branch statement. When any element fails, one repair call receives the previous spec and the
+rejected elements with their reason codes. Ungrounded elements are then dropped; surviving
+messages, in order, are kept up to 40 while their participants fit within 10 (only participants a
+kept message uses are drawn); a block that does not wrap one run of consecutive messages,
+branch after branch, that no earlier block wraps renders flat; blocks are capped at 8; and the diagram is omitted when fewer than 3
+messages or 2 participants survive or no surviving message lies in a changed hunk. The host
+renders Mermaid from what survives, redacting credentials in labels, dropping Mermaid syntax and escaping HTML
+delimiters; the model never supplies Mermaid.
+
+Unavailable reasons take precedence in order: `not_requested`, `incomplete_review`
+(cancellation or a source-integrity failure), `not_eligible` (no model call), `ungrounded`
+(the floor failed after repair), then `generation_failed` (no usable answer, an exhausted
+ledger, a captured-storage read failure, Mermaid over the bound or any other stage failure). A diagram never fails the review
+or changes its coverage, findings or terminal result. Local reports render it in a `mermaid` block.
 
 ### Assignment policy and work
 
@@ -656,7 +701,7 @@ environment cannot supply hosted authority.
 | Backend | Native Pi |
 | Provider / model | Operator-selected nonblank strings supported by the isolated native configuration |
 | Native baseline | Official Pi 1.6.0 / Node 24.18.1 |
-| Model tools | Three exact read-only grants (policy `pi-read-only-v2`): incremental-batch review work uses `HOSTED_PI_TOOLS` (stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission); single-batch review work uses `HOSTED_PI_SINGLE_BATCH_TOOLS` (without `review_admit`); and host-tool-less submissions such as opt-in [change summaries](#change-summary) use `HOSTED_PI_SUBMISSION_TOOLS` (without `review_source` or `review_admit`). Hosted Pi enforces an exact match for each mode. |
+| Model tools | Three exact read-only grants (policy `pi-read-only-v2`): incremental-batch review work uses `HOSTED_PI_TOOLS` (stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission); single-batch review work uses `HOSTED_PI_SINGLE_BATCH_TOOLS` (without `review_admit`); and host-tool-less submissions such as opt-in [change summaries](#change-summary) and [diagrams](#sequence-diagram) use `HOSTED_PI_SUBMISSION_TOOLS` (without `review_source` or `review_admit`). Hosted Pi enforces an exact match for each mode. |
 | Source preparation | Explicit `trusted_prepared_source=True` operator attestation |
 
 Prepare `agent_dir` separately from target and ambient user configuration. Only

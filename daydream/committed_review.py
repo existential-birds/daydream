@@ -34,6 +34,7 @@ from daydream.json_utils import canonical_json
 from daydream.observability.config import resolve_observability_config
 from daydream.observability.spans import trace_run
 from daydream.repo_config import RepoConfig, load_repo_config
+from daydream.review_enrichments import RequestedOutputs
 from daydream.review_output import build_review_summary, write_committed_review_output
 from daydream.review_planning import (
     REVIEW_PHASES,
@@ -135,7 +136,7 @@ class HostedReviewPolicy:
 
 
 @dataclass(frozen=True)
-class CommittedReviewRequest:
+class CommittedReviewRequest(RequestedOutputs):
     """Select pinned committed or final working source; no edit or external posting authority."""
 
     source: Path
@@ -145,16 +146,15 @@ class CommittedReviewRequest:
     immutable_input: ImmutableReviewInput | None = None
     immutable_bundle: Path | None = None
     local: bool = False
-    change_summary: bool = False
-    risk: bool = False
     operator_instructions: str | None = field(default=None, repr=False)
 
 
 async def run_committed_review(request: CommittedReviewRequest) -> CommittedReviewResult:
     """Review selected local/committed source or a validated trusted immutable envelope in its own traced run."""
     started = clock.monotonic()
-    if any(type(flag) is not bool for flag in (request.local, request.change_summary, request.risk)):
-        raise ValueError("committed review local, change_summary and risk must be booleans")
+    if type(request.local) is not bool:
+        raise ValueError("committed review local must be a boolean")
+    request.requested()
     if request.local and (request.immutable_input is not None or request.hosted_policy is not None):
         raise ValueError("local captured review requires ordinary local source, without hosted/immutable authority")
     operator = validate_operator_instructions(request.operator_instructions)
@@ -355,7 +355,7 @@ class _Run:
             change=ReviewChange(diff_path, list(captured.files)),
             started=self.started, historical_context=historical, immutable_input=request.immutable_input,
             allowed_tools=None if hosted is None else HOSTED_PI_TOOLS,
-            requested=frozenset(name for name in ("change_summary", "risk") if getattr(request, name)),
+            requested=request.requested(),
             system1_env=None if hosted is None else hosted.environment, operator=self.operator))
         run_session = RunSession(spec=spec, repo=repo, work=work, profile=profile, backends=BackendPool(self.models),
                                  target=target, artifacts=session, owner=owner)

@@ -10,7 +10,9 @@ from __future__ import annotations
 import posixpath
 import re
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
+
+from pydantic import Field
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -27,6 +29,7 @@ _REPOSITORY_FILE_PATH = re.compile(rf"(?:\./)?{REPOSITORY_FILE_PATH_SEGMENTS}")
 _DIRECTORY_SCOPE = re.compile(rf"(?:\./)?{REPOSITORY_FILE_PATH_SEGMENTS}/?")
 # POSIX PATH_MAX (4096) is a byte budget; the lexical gates measure UTF-8 bytes.
 REPOSITORY_FILE_PATH_MAX_LENGTH = 4096
+type RepoPath = Annotated[str, Field(min_length=1, max_length=REPOSITORY_FILE_PATH_MAX_LENGTH)]
 _TEST_DIRECTORY_NAMES = {"__tests__", "spec", "specs", "test", "tests"}
 
 

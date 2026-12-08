@@ -70,6 +70,8 @@ def judge_answer(label: str, packet: dict[str, Any]) -> dict[str, Any]:
         return {"score": 3}
     if label == "risk":
         return {"level": "low"}
+    if label.startswith("diagram"):  # Tests script the proposal through a Reviewer hook.
+        return {"participants": [], "messages": [], "blocks": []}
     return {"overview": "Updates repository files.", "key_changes": ["Updated changed files."],
             "files": [{"path": row["path"], "description": f"Updated {row['path']} | check < 1."}
                       for row in packet["selected_files"]]}

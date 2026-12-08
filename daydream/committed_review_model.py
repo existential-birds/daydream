@@ -13,13 +13,13 @@ from typing import Annotated, Literal
 from pydantic import Field, JsonValue
 
 from daydream.repo_config import StrictModel
-from daydream.repository_paths import REPOSITORY_FILE_PATH_MAX_LENGTH
+from daydream.repository_paths import RepoPath
 from daydream.review_budget import StopRecord
+from daydream.review_diagram import DiagramResult
 from daydream.review_result import AnalyzedSubject, JsonObject, TerminalResult
 
 type Text = Annotated[str, Field(min_length=1, max_length=4096)]
 type Identifier = Annotated[str, Field(max_length=512)]
-type RepoPath = Annotated[str, Field(min_length=1, max_length=REPOSITORY_FILE_PATH_MAX_LENGTH)]
 type Reason = Annotated[str, Field(max_length=1024)]
 type Probability = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
 type Basis = Literal["supplied_diff", "source_inspection", "executed_check"]
@@ -387,7 +387,7 @@ type ChangeSummaryResult = Annotated[BuiltChangeSummary | UnavailableChangeSumma
 class SealedReview(StrictModel):
     """The one sealed committed-review record; ``subject.kind`` names what was reviewed."""
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     run_id: str
     subject: AnalyzedSubject
     planned_work_id: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -401,6 +401,7 @@ class SealedReview(StrictModel):
     confidence: ConfidenceResult
     risk: RiskResult
     change_summary: ChangeSummaryResult
+    diagram: DiagramResult
     settings: Settings
     immutable_input: JsonObject | None = None
 

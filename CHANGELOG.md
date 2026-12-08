@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **BREAKING — opt-in grounded sequence diagram in committed reviews:** `CommittedReviewRequest.diagram` (default
+  `False`) asks a committed review to seal one sequence diagram of the change, so a consumer that keeps only
+  `committed-review.json` can show it. After the challenge, at most two read-only calls on the `discovery` backend
+  (author and one repair, on the review's ledger with 24 tool calls and 180 s each; hosted Pi under
+  `HOSTED_PI_SUBMISSION_TOOLS`) propose a typed spec from the captured change and head tree. The host grounds every
+  element against the captured head tree, drops what it cannot prove, omits a diagram with fewer than 3 messages or 2
+  participants or no message in a changed hunk, and renders the Mermaid itself within 50,000 characters. The sealed
+  result requires a `diagram` object, `{"kind": "sequence", "mermaid", "generator"}` or `{"kind": "unavailable",
+  "reason"}` (`not_requested`, `not_eligible`, `ungrounded`, `incomplete_review`, `generation_failed`); a diagram
+  never fails the review. Sealed results move to `schema_version` 2 and summaries to `result_schema_version` 2;
+  version 1 is refused ([docs/runtime.md](docs/runtime.md#sequence-diagram),
+  [#2052](https://github.com/existential-birds/daydream/issues/2052)).
+
 ## [0.47.0] - 2026-12-08
 
 ### Changed

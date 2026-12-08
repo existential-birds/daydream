@@ -19,7 +19,7 @@ import httpx
 import pytest
 from rich.console import Console
 
-from daydream import committed_review, github_app
+from daydream import committed_review, github_app, review_diagram
 from daydream.backends import BackendCapabilities
 from daydream.backends.pi import PiBackend
 from daydream.backends.pi_hosted import (
@@ -54,6 +54,7 @@ from tests.harness.codex_lifecycle_cli import install_codex_lifecycle_cli
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, seed_feature_branch, write_and_stage
 from tests.harness.review_agent import Reviewer, assignment_of, install
+from tests.harness.stub_backend import judge_packet
 from tests.harness.trajectory import read_trajectory, root_trajectory
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
@@ -155,7 +156,7 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     install(monkeypatch, reviewer)
     description = "Draws\u2028line breaks: guard the divisor."
     result = await run_committed_review(request_for(repo, author=description, change_summary=True, risk=True,
-                                                    operator_instructions=GUIDANCE))
+                                                    diagram=True, operator_instructions=GUIDANCE))
     value = sealed_of(result)
     assert (result.complete, result.capture_state, reviewer.kinds(), value["decisions"]["logo.bin"]["status"]) == (
         True, "complete", ["discovery", "challenge", "confidence", "risk", "summary"], "host_binary")
@@ -166,6 +167,8 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     assert (finding["verdicts"][0]["attempt_id"] != finding["revised_by"], value["confidence"]["score"],
             value["confidence"]["scorer"]["id"]) == (True, 3, "model")
     assert (value["risk"]["level"], value["change_summary"]["total_files"]) == ("low", 3)
+    # Two root-module files are below the diagram's eligibility thresholds: no diagram call runs.
+    assert value["diagram"] == {"kind": "unavailable", "reason": "not_eligible"}
     assert "sk-secret" not in value["change_summary"]["overview"]
     assert ("by its exact path" in rejections[0], "HTML tags/comments" in rejections[1]) == (True, True)
     # Outputs: the sealed result, its report and the summary the result offers.
@@ -206,8 +209,9 @@ async def test_spent_wall_clock_refuses_challenge_at_the_host_ledger(
     terminal = value["terminal_result"]
     assert (terminal["analysis_state"], terminal["pipeline_state"], terminal["phases"]["challenge"]["reason_codes"]
             ) == ("incomplete", "failed", ["host_wall_budget_exhaustion"])
-    assert ([c["disposition"] for c in value["claims"]], value["findings"], value["risk"]) == (
-        ["unresolved"], [], {"kind": "unrated", "reason": "incomplete_coverage"})
+    assert ([c["disposition"] for c in value["claims"]], value["findings"], value["risk"], value["diagram"]) == (
+        ["unresolved"], [], {"kind": "unrated", "reason": "incomplete_coverage"},
+        {"kind": "unavailable", "reason": "not_requested"})
     assert (result.output_installed, result.output_error, (repo / ".review-output.md").exists()) == (True, None, True)
 
 
@@ -233,7 +237,7 @@ async def test_cancelled_challenge_installs_truthful_partial_output_then_propaga
     reviewer = Reviewer(hooks={"challenge": interrupt}, after={"discovery": replace_storage})
     install(monkeypatch, reviewer)
     with pytest.raises(asyncio.CancelledError) as raised:
-        await run_committed_review(request_for(repo, change_summary=True))
+        await run_committed_review(request_for(repo, change_summary=True, diagram=True))
     assert raised.value is cancellation
     # The capture whose storage ownership changed is retained, not removed through the link.
     root = reviewer.calls[0]["cwd"]
@@ -243,11 +247,106 @@ async def test_cancelled_challenge_installs_truthful_partial_output_then_propaga
     assert (terminal["pipeline_state"], terminal["analysis_state"], "interruption" in terminal["reason_codes"],
             terminal["targets"]["reviewed"]) == ("cancelled", "incomplete", True, 2)
     assert [outcome(e) for e in value["attempts"]] == [("discovery", True, None), ("challenge", False, "interruption")]
-    assert ([c["disposition"] for c in value["claims"]], value["change_summary"]) == (
-        ["unresolved"], {"kind": "unavailable", "reason": "incomplete_review"})
+    assert ([c["disposition"] for c in value["claims"]], value["change_summary"], value["diagram"]) == (
+        ["unresolved"], {"kind": "unavailable", "reason": "incomplete_review"},
+        {"kind": "unavailable", "reason": "incomplete_review"})
     assert {(s["kind"], s["stop"]["code"], s["cleanup_complete"]) for s in value["host_stops"]} == {
         ("cleanup", "backend_failure", False)}
     assert json.loads((repo / ".daydream/review-summary.json").read_text())["counts"]["findings"]["delivered"] == 0
+
+
+LAYERED = {"api/handlers.py": "from service.orders import place_order\n\n\ndef handle(request):\n"
+                               "    if request.valid:\n        return place_order(request.items)\n    return None\n",
+           "service/orders.py": "from store.db import save\n\n\ndef place_order(items):\n    total = len(items)\n"
+                                "    record = save(items, total)\n    return record\n",
+           "store/db.py": "def save(items, total):\n    return {'items': items, 'total': total}\n"}
+
+
+def _message(route: str, label: str, citation: str, symbol: str) -> dict[str, Any]:
+    (sender, receiver), file, line = route.split(">"), *citation.split(":")
+    return {"sender": sender, "receiver": receiver.lstrip("-"), "label": label,
+            "kind": "reply" if receiver.startswith("-") else "call",
+            "evidence": {"file": file, "line": int(line), "symbol": symbol}}
+
+
+GROUNDED: dict[str, Any] = {
+    "participants": [{"name": "Client", "kind": "external", "files": []},
+                     {"name": "API", "kind": "internal", "files": ["api/handlers.py"]},
+                     {"name": "Orders", "kind": "internal", "files": ["./service/orders.py"]},
+                     {"name": "Store", "kind": "internal", "files": ["store/db.py"]}],
+    "messages": [_message("Client>API", "POST /orders", "api/handlers.py:4", "handle"),
+                 _message("API>Orders", "place_order", "api/handlers.py:6", "place_order"),
+                 # Cited one line early: the host snaps it to the call.
+                 _message("Orders>Store", "save <rows>; then | commit", "service/orders.py:5", "save"),
+                 _message("Store>-Orders", "record", "store/db.py:2", "save")],
+    "blocks": [{"kind": "opt", "branches": [
+        {"condition": "valid request", "evidence": {"file": "api/handlers.py", "line": 5}, "messages": [1, 2, 3]}]}]}
+INVENTED = {**GROUNDED, "participants": [*GROUNDED["participants"],
+                                         {"name": "Cache", "kind": "internal", "files": ["cache/../../lru.py"]}],
+            "messages": [*GROUNDED["messages"], _message("API>Cache", "lookup", "api/handlers.py:6", "get")]}
+UNGROUNDED = {**GROUNDED, "messages": [{**m, "evidence": {**m["evidence"], "symbol": "invented"}}
+                                       for m in GROUNDED["messages"]]}
+
+
+@pytest.mark.parametrize(("hosted", "repaired"), [(False, GROUNDED), (True, GROUNDED), (False, UNGROUNDED)],
+                         ids=["grounded", "hosted", "ungrounded"])
+async def test_requested_diagram_grounds_one_repair_and_seals_host_rendered_mermaid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, *, hosted: bool,
+    repaired: dict[str, Any],
+) -> None:
+    """One author and one repair call read the captured change; only grounded elements reach the Mermaid."""
+    repo = tmp_path / "layered"
+    seed_feature_branch(repo, base=dict.fromkeys(LAYERED, "# placeholder\n"), feature=LAYERED)
+    reviewer = Reviewer(hooks={"diagram": lambda *_: INVENTED, "diagram-repair": lambda *_: repaired})
+    install(monkeypatch, reviewer)
+    monkeypatch.setattr(PiBackend, "validate_hosted_policy", _readiness)
+    request = (CommittedReviewRequest(repo, git(repo, "rev-parse", "main"), hosted_policy=operator_policy, diagram=True)
+               if hosted else request_for(repo, author=f"Draws it ({SENTINEL}).", diagram=True))
+    value = sealed_of(await run_committed_review(request))
+    author, repair = (call for call in reviewer.calls if call["kind"].startswith("diagram"))
+    assert ([call["kind"] for call in reviewer.calls], value["terminal_result"]["analysis_state"]) == (
+        ["discovery", "diagram", "diagram-repair"], "complete")
+    packet = judge_packet(repair["prompt"])[1]  # type: ignore[index]
+    assert (packet["previous_spec"], packet["rejected"], packet["changed_line_ranges"]["store/db.py"]) == (
+        INVENTED, [{"element": "participant", "ref": "Cache", "reason": "PARTICIPANT_FILE_MISSING"},
+                   {"element": "message", "ref": "4", "reason": "CALLEE_NOT_DEFINED_IN_TARGET"}], [[1, 2]])
+    for call in (author, repair):
+        assert (call["read_only"], call["cwd"], call["budget"].limit <= 24) == (True, reviewer.calls[0]["cwd"], True)
+        assert call["binding"].allowed_tools == (HOSTED_PI_SUBMISSION_TOOLS if hosted else None)
+        assert SENTINEL not in call["prompt"] + call["review_system_instructions"]
+    if repaired is UNGROUNDED:
+        assert value["diagram"] == {"kind": "unavailable", "reason": "ungrounded"}
+        return
+    assert (value["diagram"]["kind"], value["diagram"]["generator"]["id"]) == ("sequence", "model")
+    assert value["diagram"]["mermaid"] == "\n".join([
+        "sequenceDiagram", "    participant P1 as Client", "    participant P2 as API", "    participant P3 as Orders",
+        "    participant P4 as Store", "    P1->>P2: POST /orders", "    opt valid request",
+        "        P2->>P3: place_order", "        P3->>P4: save #lt;rows#gt; then commit", "        P4-->>P3: record",
+        "    end"])
+    report = (operator_policy.output_dir / "review-output.md" if hosted else repo / ".review-output.md").read_text()
+    assert f"## Sequence diagram\n\n```mermaid\n{value['diagram']['mermaid']}\n```" in report
+
+
+@pytest.mark.parametrize("failure", ["unanswered", "oversized"])
+async def test_a_failed_diagram_never_changes_the_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    """A diagram call that fails, or Mermaid over the bound, seals generation_failed beside an intact review."""
+    repo = tmp_path / "layered"
+    seed_feature_branch(repo, base=dict.fromkeys(LAYERED, "# placeholder\n"), feature=LAYERED)
+
+    def unanswered(*_: object) -> NoReturn:
+        raise RuntimeError("model stream ended")
+
+    reviewer = Reviewer(claimed=lambda file: file == "store/db.py",
+                        hooks={"diagram": unanswered if failure == "unanswered" else lambda *_: GROUNDED})
+    install(monkeypatch, reviewer)
+    monkeypatch.setattr(review_diagram, "DIAGRAM_MERMAID_MAX_CHARS", 10)
+    result = await run_committed_review(request_for(repo, diagram=True))
+    value = sealed_of(result)
+    assert (result.complete, reviewer.kinds(), len(value["findings"]), value["diagram"]) == (
+        True, ["discovery", "challenge", "confidence", "diagram"], 1,
+        {"kind": "unavailable", "reason": "generation_failed"})
 
 
 async def test_requests_without_review_authority_are_refused_before_source_preparation(

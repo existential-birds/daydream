@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from daydream.committed_review_model import ChallengeVerdict, SealedReview
     from daydream.review_admission import EvidenceContext
     from daydream.review_budget import BudgetLedger, StopRecord
+    from daydream.review_diagram import DiagramResult
     from daydream.review_result import AnalyzedSubject, JsonObject
     from daydream.review_stage_inputs import StageInputs
     from daydream.system1_triage import FastPath
@@ -148,6 +149,7 @@ class Review(ReviewTables):
         self.confidence: ConfidenceResult | None = None
         self.risk: RiskResult | None = None
         self.change_summary: ChangeSummaryResult | None = None
+        self.diagram: DiagramResult | None = None
         self.sealed = False
         self.provenance = ClaimProvenance()
         self.navigator = Navigator(self, historical or {})
