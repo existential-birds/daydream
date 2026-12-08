@@ -250,7 +250,7 @@ class AttemptLadder:
         if artifact_session_active():
             assert_model_cwd_clean(call.cwd)
         if call.sanctioned_inputs is not None:
-            call.sanctioned_inputs.revalidate(call.backend, call.cwd, call.request.read_only)
+            call.sanctioned_inputs.revalidate(call.backend, call.cwd, read_only=call.request.read_only)
         dispatched = clock.monotonic()
         if budget.deadline is not None and dispatched >= budget.deadline:
             call.close_authority()
