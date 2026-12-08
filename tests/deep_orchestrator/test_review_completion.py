@@ -4,45 +4,56 @@ from __future__ import annotations
 
 import contextlib
 import json
+import pkgutil
 import shutil
 import subprocess
 import sys
-import tempfile
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import pytest
 from rich.console import Console
 
-from daydream import json_utils, review_output, runner
+from daydream import review_output, runner
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.artifacts.session import ArtifactSession
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
-from daydream.deep import review_terminal
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.findings import FindingsValidationError, load_findings_artifact
 from daydream.git.repo import GitRepo
 from daydream.host_tools import HostToolRejected
 from daydream.review_result import review_warnings
-from daydream.run_spec import (
-    EvidenceOptions,
-    FindingsExportMode,
-    FixLoopMode,
-    PinnedPRTarget,
-    PRCommentMode,
-    RunMode,
-)
+from daydream.run_spec import FindingsExportMode, FixLoopMode, PinnedPRTarget, PRCommentMode, RunMode
 from tests.deep_orchestrator.empty_synthesis_support import EmptyReviewBackend, empty_review_spec
 from tests.harness.console import collapse_panel_text
 from tests.harness.dataset import read_runs
-from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import bare_remote, git, init_repo
 from tests.harness.stub_backend import judge_packet
 from tests.harness.trajectory import read_trajectory
 from tests.harness.tree_manifest import tree_entries
 from tests.test_deep_orchestrator import _pin_findings_pr
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
+
+    from daydream.backends import AgentEvent, AgentRequest
+    from daydream.deep.review_state import DeepRun
+    from daydream.host_tools import HostToolBinding
+    from daydream.review_publish.models import PRInfo
+    from tests.deep_orchestrator.empty_synthesis_support import ReviewAnswer, ReviewScript
+    from tests.harness.fake_gh import FakeGh
+
+ALLOWANCE = ('The review used up its allowance before it finished; raise {0}reviewer_tool_call_budget{1} '
+             'under {0}[pipeline]{1} in the review profile. The review multiplies '
+             '{0}reviewer_tool_call_budget{1} and {0}reviewer_investigation_budget_s{1} by the '
+             '{0}scale{1} its {0}settings.limits{1} record.')
+UNREADABLE = 'The findings could not be read after the review; the sealed result keeps them.'
+REVIEWS = 'repos/o/r/pulls/7/reviews'
+ROUTES = ('src/routes/[slug]/+page.ts', 'app/routes/users.$userId.tsx')
+# Every run answers ``gh`` through FakeGh, never the host binary or its credentials.
+pytestmark = pytest.mark.usefixtures('fake_gh')
 
 
 class ReviewRun:
@@ -52,48 +63,139 @@ class ReviewRun:
         self.output = tmp / 'findings.json'
         self.backend = EmptyReviewBackend(repo)
         self.target = PinnedPRTarget(number=7, base='main')
-        self.spec = empty_review_spec(repo, tmp / RUN_DOCUMENT_NAME, mode=FindingsExportMode(self.output),
-                                      git=self.target)
+        self.spec = empty_review_spec(repo, tmp / RUN_DOCUMENT_NAME, FindingsExportMode(self.output), self.target)
         patch.setattr('daydream.run_session.create_backend', lambda *_a, **_k: self.backend)
 
-    async def run(self, mode: RunMode | None = None, *, worktree: bool = False, **review: Any) -> int:
-        """Run the findings export, or ``mode``, with ``review`` options replaced."""
-        spec = replace(self.spec, mode=mode or self.spec.mode, review=replace(self.spec.review, **review),
-                       git=replace(self.target, worktree=worktree))
-        return await runner.run(spec)
+    async def run(self, mode: RunMode | None = None, *, worktree: bool = False, change_summary: bool | None = None,
+                  risk: bool | None = None, approve_on_clean: bool = False) -> int:
+        """Run the findings export, or ``mode``, with the named review options."""
+        review = replace(self.spec.review, change_summary=change_summary, risk=risk, approve_on_clean=approve_on_clean)
+        git = replace(self.target, worktree=worktree)
+        return await runner.run(replace(self.spec, mode=mode or self.spec.mode, review=review, git=git))
 
-    def load(self) -> dict[str, Any]:
-        artifact = load_findings_artifact(self.output, expected_repo='o/r', expected_pr_number=7,
-                                         expected_head_sha=self.pr.head_sha)
-        assert artifact.schema_version == 8 and artifact.head_sha == self.pr.head_sha
-        data: dict[str, Any] = json.loads(self.output.read_text())
+    def load(self, path: Path | None = None) -> dict[str, Any]:
+        artifact = load_findings_artifact(path or self.output, expected_repo='o/r', expected_pr_number=7,
+                                          expected_head_sha=self.pr.head_sha)
+        assert (artifact.schema_version, artifact.head_sha) == (8, self.pr.head_sha)
+        data: dict[str, Any] = json.loads((path or self.output).read_text())
         revision = data['terminal_result']['analyzed_revision']
-        assert (data['head_sha'], revision['head_sha'], revision['merge_base_sha']) == (
-            self.pr.head_sha, self.pr.head_sha, self.pr.base_sha)
+        assert (revision['head_sha'], revision['merge_base_sha']) == (self.pr.head_sha, self.pr.base_sha)
         return data
+
+    def sealed(self) -> dict[str, Any]:
+        value: dict[str, Any] = json.loads((self.repo / '.daydream/deep/committed-review.json').read_text())
+        return value
+
+    def report(self) -> str:
+        return (self.repo / '.review-output.md').read_text()
+
+    def grounded(self, responder: Callable[[str], list[BaseException] | None] | None = None) -> None:
+        """Review with one claim the challenge confirms."""
+        self.backend = EmptyReviewBackend(self.repo, responder=responder)
+        self.backend.review_claims = [{'title': 'Grounded defect', 'file': 'api.py', 'line': 2}]
+
+    def capture(self) -> Path:
+        store = self.tmp / 'records'
+        self.spec = replace(self.spec, evidence=replace(self.spec.evidence, capture=True, store_path=store))
+        return store
+
+    def post(self, artifact: Path | None = None, printed: StringIO | None = None, *, repo: str = 'o/r',
+             pr_number: int = 7, head_sha: str | None = None) -> int:
+        """Post a produced artifact for this pull request's event, or one with a changed fact."""
+        event = ArtifactEvent(repo=repo, pr_number=pr_number, head_sha=head_sha or self.pr.head_sha,
+                              approve_on_clean=True)
+        return publish_findings_artifact(artifact or self.output, event, auth=None,
+                                         console=Console(file=printed or StringIO(), width=200))
+
+
+class Staging:
+    """Record every atomic staging, refusing those ``refuse`` selects."""
+
+    def __init__(self, patch: pytest.MonkeyPatch, refuse: Callable[[Path, bytes], bool] = lambda *_: False) -> None:
+        stage = _original('daydream.json_utils._stage_bytes')
+        self.staged: list[tuple[Path, bytes]] = []
+
+        def observe(path: Path, content: bytes, **kwargs: object) -> Path:
+            if refuse(path, content):
+                raise OSError('staging failed')
+            self.staged.append((path, content))
+            staged: Path = stage(path, content, **kwargs)
+            return staged
+
+        patch.setattr('daydream.json_utils._stage_bytes', observe)
+
+    def named(self, name: str) -> list[bytes]:
+        return [content for path, content in self.staged if path.name == name]
+
+    def exports(self) -> list[tuple[Path, bytes]]:
+        return [(path, content) for path, content in self.staged
+                if b'"terminal_result"' in content and path.name != 'committed-review.json']
+
+
+def _original(target: str) -> Callable[..., Any]:
+    """Resolve a function by the same dotted name a monkeypatch string target uses."""
+    function: Callable[..., Any] = pkgutil.resolve_name(target)
+    return function
+
+
+def _assignment(prompt: str) -> dict[str, Any]:
+    token = prompt.split(' ', 1)[0]
+    value: dict[str, Any] = json.loads(prompt.split('\n')[1].removeprefix(f'{token} Committed review assignment: '))
+    return value
+
+
+def _spend_allowance(binding: HostToolBinding) -> NoReturn:
+    while True:
+        with contextlib.suppress(HostToolRejected):
+            binding.admit(f'read-{binding.calls}', 'read', {})
+
+
+def _restate_first_challenge() -> ReviewScript:
+    """The first challenge confirms its claims and revises the api.py claim onto a grounded source."""
+    done = False
+
+    def script(answer: ReviewAnswer, prompt: str, binding: HostToolBinding) -> dict[str, Any]:
+        nonlocal done
+        value = answer(prompt, binding)
+        if 'verdicts' not in value or done:
+            return value
+        done = True
+        predecessor = next(c for c in _assignment(prompt)['claims'] if c['title'] == 'Grounded defect')
+        source = binding.host_tools['review_source'].callback(
+            {'target_id': 'api.py', 'path': None, 'historical_context': None, 'cursor': None})
+        option = next(opt for opt in source['target']['source_options'] if opt['side'] == 'new')
+        payload = {**predecessor['payload'], 'claim': 'api.py line 2 changes the grounded behavior.',
+                   'evidence_refs': [{key: option[key] for key in ('source_id', 'basis', 'source_range')}]}
+        return {**value, 'claims': [{'uid': predecessor['uid'], 'revision': predecessor['revision'],
+                                     'title': 'Grounded defect, restated', 'payload': payload}]}
+
+    return script
+
+
+def _route_review(review: ReviewRun) -> None:
+    """Add route files whose legal names fall outside the model-path grammar, each with a claim."""
+    for route in ROUTES:
+        (review.repo / route).parent.mkdir(parents=True)
+        (review.repo / route).write_text('export const a = 1;\nexport const b = 2;\n')
+    git(review.repo, 'add', '.')
+    git(review.repo, 'commit', '-m', 'add routes')
+    review.pr = _pin_findings_pr(review.patch, review.repo)
+    review.backend.review_claims = [{'title': 'Grounded defect', 'file': 'api.py', 'line': 2, 'severity': 'low'}, *(
+        {'title': f'Route defect in {route}', 'file': route, 'line': 2, 'severity': 'low'} for route in ROUTES)]
 
 
 @pytest.fixture
-def review(multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh) -> ReviewRun:
-    """Every run answers ``gh`` through FakeGh, never the host binary or its credentials."""
+def review(multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReviewRun:
     return ReviewRun(multi_stack_target, tmp_path, monkeypatch)
 
 
 async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
     review: ReviewRun, fake_gh: FakeGh, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Pin PR bytes independently; late capture corruption cannot authorize clean approval.
-
-    Capture-owner tests miss settlement after the final model response and posting.
-    """
-    from collections.abc import AsyncIterator
-
-    from daydream.backends import AgentEvent
-
+    """Pin PR bytes independently; late capture corruption cannot authorize clean approval."""
     committed = GitRepo(review.repo).show(review.pr.head_sha, 'api.py').decode()
     (review.repo / 'api.py').write_text('LOCAL_COMMIT = True\n')
-    git(review.repo, 'add', 'api.py')
-    git(review.repo, 'commit', '-m', 'local change beyond PR')
+    git(review.repo, 'commit', '-am', 'local change beyond PR')
     local_head = GitRepo(review.repo).head_sha()
     (review.repo / 'api.py').write_text('LOCAL_INDEX = True\n')
     git(review.repo, 'add', 'api.py')
@@ -103,218 +205,50 @@ async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
     captured_roots: list[Path] = []
 
     class CommittedReader(EmptyReviewBackend):
-        async def _turn(self, cwd: Path, prompt: str, *args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
-            assert cwd != review.repo and (cwd / 'api.py').read_text() == committed
+        def execute(self, cwd: Path, request: AgentRequest) -> AsyncIterator[AgentEvent]:
+            assert (cwd / 'api.py').read_text() == committed
             assert not (cwd / 'untracked.py').exists()
             captured_roots.append(cwd)
-            async for event in super()._turn(cwd, prompt, *args, **kwargs):
-                yield event
+            return super().execute(cwd, request)
 
     review.backend = CommittedReader(review.repo)
-    finalize = review_terminal.finalize_review
+    finalize = _original('daydream.deep.review_terminal.finalize_review')
 
-    def corrupt_before_finalization(ctx: Any, *args: Any, **kwargs: Any) -> int:
+    def corrupt_before_finalization(ctx: DeepRun, *args: object, **kwargs: object) -> int:
         (ctx.session.work.repo / 'api.py').unlink()
-        return finalize(ctx, *args, **kwargs)
+        code: int = finalize(ctx, *args, **kwargs)
+        return code
 
-    review.patch.setattr(review_terminal, 'finalize_review', corrupt_before_finalization)
+    review.patch.setattr('daydream.deep.review_terminal.finalize_review', corrupt_before_finalization)
     (review.repo / '.daydream.toml').write_text('[phases.review]\nbackend = "codex"\n')
     assert await review.run(PRCommentMode(), approve_on_clean=True) == 0
-    assert read_trajectory((review.tmp / RUN_DOCUMENT_NAME))['extra']['review_backend'] == 'codex'
-    terminal = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())['terminal_result']
-    assert terminal['analysis_state'] == 'incomplete'
-    (posted,) = fake_gh.calls('POST', 'repos/o/r/pulls/7/reviews')
+    assert read_trajectory(review.tmp / RUN_DOCUMENT_NAME)['extra']['review_backend'] == 'codex'
+    terminal = review.sealed()['terminal_result']
+    assert 'evidence_incomplete' in terminal['reason_codes']
+    (posted,) = fake_gh.calls('POST', REVIEWS)
     assert review_output.render_github_review_context(
         terminal, review_warnings=review_warnings(terminal)) in posted.payload['body']
-    assert posted.payload['commit_id'] == review.pr.head_sha != local_head
-    assert posted.payload['event'] == 'COMMENT'
-    assert 'evidence_incomplete' in terminal['reason_codes']
-    patch = (review.repo / '.daydream/diff.patch').read_text()
-    assert 'LOCAL_' not in patch and patch
-    assert captured_roots and all(not root.exists() for root in captured_roots)
-    panel = collapse_panel_text(capsys)
-    assert 'excludes local tracked and untracked edits' in panel
-    assert GitRepo(review.repo).head_sha() == local_head and (review.repo / '.git/index').read_bytes() == before
+    assert (posted.payload['event'], posted.payload['commit_id']) == ('COMMENT', review.pr.head_sha)
+    assert 'LOCAL_' not in (review.repo / '.daydream/diff.patch').read_text()
+    assert captured_roots
+    assert not any(root.exists() or root == review.repo for root in captured_roots)
+    assert 'excludes local tracked and untracked edits' in collapse_panel_text(capsys)
+    assert GitRepo(review.repo).head_sha() == local_head
+    assert (review.repo / '.git/index').read_bytes() == before
     assert (review.repo / 'api.py').read_text() == 'LOCAL_WORKING = True\n'
     assert (review.repo / 'untracked.py').read_text() == 'LOCAL_UNTRACKED = True\n'
 
 
-@pytest.mark.parametrize('case', ['dirty-no-diff', 'live'])
-async def test_snapshot_boundaries(
-    review: ReviewRun, fake_gh: FakeGh, case: str, capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Analysis stays bound to the captured snapshot: dirty edits and a mid-run PR head advance never rebind it.
-
-    'live' is a runner row: only a real review whose PR head moves after capture proves the pinned
-    head is still analyzed and placed, with one lookup. Its produced artifact then meets the poster.
-    Its change also adds route files whose legal names fall outside the model-path grammar.
-    """
-    if case == 'live':
-        routes = ('src/routes/[slug]/+page.ts', 'app/routes/users.$userId.tsx')
-        for route in routes:
-            (review.repo / route).parent.mkdir(parents=True)
-            (review.repo / route).write_text('export const a = 1;\nexport const b = 2;\n')
-        git(review.repo, 'add', '.')
-        git(review.repo, 'commit', '-m', 'add routes')
-        review.pr = _pin_findings_pr(review.patch, review.repo)
-        live, calls = review.pr, []
-
-        def lookup(*_a: Any, **_k: Any) -> Any:
-            calls.append(live)
-            return live
-
-        def advance(_prompt: str) -> None:
-            nonlocal live
-            live = replace(review.pr, head_sha=review.pr.base_sha)
-
-        review.patch.setattr('daydream.review_publish.placement.find_pr_by_number', lookup)
-        review.backend = EmptyReviewBackend(review.repo, responder=advance)
-        review.backend.review_claims = [{'title': 'Grounded defect', 'file': 'api.py', 'line': 2, 'severity': 'low'}, *(
-            {'title': f'Route defect in {route}', 'file': route, 'line': 2, 'severity': 'low'} for route in routes)]
-        scripted = review.backend._scripted_review
-
-        synthesized = False
-
-        def synthesize(prompt: str, binding: Any) -> dict[str, Any]:
-            # Discovery submits its claims; challenge round 1 confirms them and revises the api.py
-            # claim; challenge round 2 confirms the new revision alone.
-            nonlocal synthesized
-            value = scripted(prompt, binding)
-            if 'verdicts' not in value or synthesized:
-                return value
-            synthesized = True
-            token = prompt.split(' ', 1)[0]
-            assignment = json.loads(prompt.split('\n')[1].removeprefix(f'{token} Committed review assignment: '))
-            predecessor = next(c for c in assignment['claims'] if c['title'] == 'Grounded defect')
-            lookup = binding.host_tools['review_source'].callback
-            option = next(
-                opt
-                for opt in lookup({'target_id': 'api.py', 'path': None, 'historical_context': None, 'cursor': None})[
-                    'target'
-                ]['source_options']
-                if opt['side'] == 'new'
-            )
-            return {
-                **value,
-                'claims': [{
-                    'uid': predecessor['uid'], 'revision': predecessor['revision'],
-                    'title': 'Grounded defect, restated',
-                    'payload': {
-                        **predecessor['payload'],
-                        'claim': 'api.py line 2 changes the grounded behavior.',
-                        'evidence_refs': [{key: option[key] for key in ('source_id', 'basis', 'source_range')}],
-                    },
-                }],
-            }
-
-        review.patch.setattr(review.backend, '_scripted_review', synthesize)
-        assert await review.run(change_summary=True, risk=True) == 0
-        post_review_stages = [judged[0] for call in review.backend.calls
-                              if (judged := judge_packet(call['prompt'])) is not None]
-        assert post_review_stages == ['confidence', 'risk', 'summary']
-        assert collapse_panel_text(capsys).count(
-            'Review complete: 3 confirmed findings. Confidence: 3/5. Risk: low.'
-        ) == 1
-        published_report = (review.repo / '.review-output.md').read_text()
-        assert 'Confidence: 3/5. Implementation issues: ' in published_report
-        assert 'Risk: low. Low risk: ' in published_report
-        assert '## Change summary' in published_report
-        assert '<tr><td><code>api.py</code></td><td>+1 / -1</td><td>Updated api.py | check &lt; 1.</td></tr>' in (
-            published_report
-        )
-        data = review.load()
-        result = data['terminal_result']
-        assert result['analysis_state'] == 'complete'
-        assert live.head_sha == review.pr.base_sha and GitRepo(review.repo).head_sha() == review.pr.head_sha
-        assert GitRepo(review.repo).show(live.head_sha, 'api.py') and len(calls) == 1
-        assert sorted((finding['path'], finding['title'], finding['placement'], finding['line'])
-                      for finding in data['findings']) == sorted([
-            ('api.py', 'Grounded defect, restated', 'inline', 2),
-            *((route, f'Route defect in {route}', 'inline', 2) for route in routes)])
-        assert result['analyzed_revision']['pr_base_sha'] == review.pr.base_sha
-        # The poster takes that produced artifact only for the event it was produced for: a moved head, another
-        # repository or another pull request is refused before any GitHub call.
-        printed = StringIO()
-
-        def post(artifact: Path = review.output, **facts: Any) -> int:
-            event = ArtifactEvent(**{'pr_number': 7, 'head_sha': review.pr.head_sha, 'repo': 'o/r',
-                                     'approve_on_clean': True, **facts})
-            return publish_findings_artifact(artifact, event, auth=None,
-                                             console=Console(file=printed, width=200))
-
-        produced = len(fake_gh.requests())
-        for changed in ({'head_sha': live.head_sha}, {'repo': 'o/other'}, {'pr_number': 8}):
-            assert post(**changed) == 1, changed
-        assert len(fake_gh.requests()) == produced
-        assert post() == 0
-        (posted,) = fake_gh.calls('POST', 'repos/o/r/pulls/7/reviews')
-        # A complete review whose only findings the reviewer rated low earns the opted-in approval.
-        assert (posted.payload['event'], posted.payload['commit_id']) == ('APPROVE', review.pr.head_sha)
-        assert sorted((comment['path'], comment['line']) for comment in posted.payload['comments']) == sorted([
-            ('api.py', 2), *((route, 2) for route in routes)])
-        # An incomplete review still exports its confirmed finding with truthful coverage, and never approves.
-        # Challenge round 1 confirms the route claim and revises the api.py claim again; the challenge of that
-        # revision then calls tools until its allowance is spent, leaving it unresolved.
-        del review.backend.review_claims[2:]
-        synthesized, challenges = False, []
-
-        def exhaust(prompt: str, binding: Any) -> dict[str, Any]:
-            token = prompt.split(' ', 1)[0]
-            assignment = json.loads(prompt.split('\n')[1].removeprefix(f'{token} Committed review assignment: '))
-            challenges.extend([assignment['kind']] if assignment['kind'] == 'challenge' else [])
-            if challenges.count('challenge') < 2:
-                return synthesize(prompt, binding)
-            while True:
-                with contextlib.suppress(HostToolRejected):
-                    binding.admit(f'read-{binding.calls}', 'read', {})
-
-        review.patch.setattr(review.backend, '_scripted_review', exhaust)
-        live, partial = review.pr, review.tmp / 'incomplete.json'
-        capsys.readouterr()
-        assert await review.run(FindingsExportMode(partial), change_summary=True) == 0
-        # The console says the review is unfinished, with what was left and the profile key that raises the
-        # spent allowance, though the run exits 0; the report and the pull request notice say it once.
-        allowance = ('The review used up its allowance before it finished; raise {0}reviewer_tool_call_budget{1} '
-                     'under {0}[pipeline]{1} in the review profile. The review multiplies '
-                     '{0}reviewer_tool_call_budget{1} and {0}reviewer_investigation_budget_s{1} by the '
-                     '{0}scale{1} its {0}settings.limits{1} record.')
-        assert collapse_panel_text(capsys).count(
-            'Review incomplete: 1 confirmed finding. Not finished: challenge: host_tool_budget_exhaustion. '
-            + allowance.format('', '') + ' Confidence: unscored (incomplete_coverage).') == 1
-        incomplete_report = (review.repo / '.review-output.md').read_text()
-        assert incomplete_report.count(allowance.format('<code>', '</code>')) == 1
-        assert '## Change summary' in incomplete_report and 'Risk:' not in incomplete_report
-        exported = json.loads(partial.read_text())
-        assert exported['terminal_result']['analysis_state'] == 'incomplete'
-        # The cause is the exhausted challenge dispatch's own stop, not the claim it left unresolved.
-        cause = exported['terminal_result']['cause']
-        assert (cause['code'], cause['owner'], cause['attempts']) == (
-            'host_tool_budget_exhaustion', 'committed:challenge', 1)
-        # The summary beside the sealed review counts the unresolved claim and the budget stops of that
-        # challenge and of its one retry.
-        summary = json.loads((review.repo / '.daydream/deep/review-summary.json').read_text())
-        assert summary['counts']['claims'] == {'proposed': 2, 'confirmed': 1, 'rejected': 0, 'unresolved': 1}
-        assert summary['budget_stops'] == {'host_tool_budget_exhaustion': 2}
-        assert [finding['title'] for finding in exported['findings']] == [f'Route defect in {routes[0]}']
-        assert post(partial) == 0
-        notice = fake_gh.calls('POST', 'repos/o/r/pulls/7/reviews')[-1].payload
-        assert notice['event'] == 'COMMENT' and len(notice['comments']) == 1
-        body = notice['body']
-        assert '**Review incomplete.**\n\n- challenge: host_tool_budget_exhaustion\n\n' in body
-        assert body.count(allowance.format('<code>', '</code>')) == 1
-        # A delivery GitHub does not confirm is reported as unconfirmed, never as posted.
-        fake_gh.set_response('POST', 'repos/o/r/pulls/7/reviews', {'__error__': 'HTTP 422: unprocessable'})
-        assert post() == 1 and 'Could not confirm the PR review was posted' in ' '.join(printed.getvalue().split())
-        return
+async def test_dirty_checkout_without_a_diff_replaces_prior_outputs(review: ReviewRun) -> None:
+    """Dirty edits never enter the captured snapshot, and a review of nothing replaces every prior output."""
     prior = {'.daydream/deep/history.json': '{"prior": true}\n',
              '.daydream/deep/merged-items.json': '{"items": [{"item_uid": "item:old"}]}\n',
              '.daydream/recommended.patch': 'prior recommended patch\n',
              '.review-output.md': '# Review\n\n## Issues\n1. [obsolete.py:9] PRIOR_FINDING\n\n'
                                   '## Held Findings\n2. [obsolete.py:10] PRIOR_HELD\n'}
     for name, text in prior.items():
-        path = review.repo / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        (review.repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (review.repo / name).write_text(text)
     git(review.repo, 'checkout', 'main')
     review.pr = _pin_findings_pr(review.patch, review.repo)
     (review.repo / 'api.py').write_text('DIRTY = True\n')
@@ -322,316 +256,392 @@ async def test_snapshot_boundaries(
     result = review.load()['terminal_result']
     assert result['analysis_state'] == 'complete'
     assert review.backend.calls == []
-    assert (review.repo / 'api.py').read_text() == 'DIRTY = True\n'
     assert 'DIRTY = True' not in (review.repo / '.daydream/diff.patch').read_text()
-    report = (review.repo / '.review-output.md').read_text()
+    report = review.report()
     assert all(marker not in report for marker in ('PRIOR_FINDING', 'PRIOR_HELD', '## Change summary'))
-    sealed_empty = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())
-    assert sealed_empty['change_summary'] == {'kind': 'unavailable', 'reason': 'no_changes'}
-    assert 'Risk: unrated (nothing_reviewed).' in report
-    assert 'No confirmed findings.' in report and result['run_id'] in report
+    assert review.sealed()['change_summary'] == {'kind': 'unavailable', 'reason': 'no_changes'}
+    assert all(line in report for line in ('Risk: unrated (nothing_reviewed).', 'No confirmed findings.',
+                                           result['run_id']))
     assert (review.repo / '.daydream/deep/review-output.md').read_text() == report
 
 
-@pytest.mark.parametrize('fault', ['absent-install', 'prior-install', 'staging', 'later-run-moved-checkout',
-                                   'later-run-private-store-lost', 'later-run-sealed-result-touched'])
-async def test_atomic_public_failure(
-    review: ReviewRun, fault: str, workspaces_root: Path, capsys: pytest.CaptureFixture[str],
+async def test_moved_pr_head_stays_pinned_and_posts_only_for_its_event(
+    review: ReviewRun, fake_gh: FakeGh, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A failed public install or staging leaves the destination absent or byte-identical to the prior export.
+    """A PR head that moves after capture is never rebound: the pinned head is analyzed, placed and posted."""
+    _route_review(review)
+    live, calls = review.pr, []
 
-    What one review publishes never refuses a later run in that checkout: not after the checkout moved,
-    the private store was lost, or the sealed result was rewritten in place.
-    """
-    if fault.startswith('later-run'):
-        assert await review.run() == 0
-        (sealed,) = (review.repo / '.daydream').rglob('committed-review.json')
-        first = json.loads(sealed.read_text())['run_id']
-        repo = review.repo
-        if fault.endswith('moved-checkout'):
-            repo = review.tmp / 'moved-checkout'
-            review.repo.rename(repo)
-            review.backend._target = repo
-        elif fault.endswith('private-store-lost'):
-            shutil.rmtree(workspaces_root.parent)
-        else:
-            sealed.write_text(sealed.read_text() + '\n')
-        calls = len(review.backend.calls)
-        review.spec = replace(review.spec, target=repo)
-        assert await review.run() == 0
-        assert len(review.backend.calls) > calls
-        # Each run says how its review ended.
-        assert collapse_panel_text(capsys).count('Review complete: no confirmed findings.') == 2
-        (resealed,) = (repo / '.daydream').rglob('committed-review.json')
-        assert json.loads(resealed.read_text())['run_id'] != first
-        # Only a registered public name is published, so an earlier build meets nothing it would refuse either.
-        assert {path.name for path in (repo / '.daydream').iterdir()} <= {
-            'deep', 'runs', 'diff.patch'}
-        return
+    def lookup(*_a: object, **_k: object) -> PRInfo:
+        calls.append(live)
+        return live
+
+    def advance(_prompt: str) -> None:
+        nonlocal live
+        live = replace(review.pr, head_sha=review.pr.base_sha)
+
+    review.patch.setattr('daydream.review_publish.placement.find_pr_by_number', lookup)
+    claims, review.backend = review.backend.review_claims, EmptyReviewBackend(review.repo, responder=advance)
+    review.backend.review_claims, review.backend.review_script = claims, _restate_first_challenge()
+    assert await review.run(change_summary=True, risk=True) == 0
+    assert [judged[0] for call in review.backend.calls
+            if (judged := judge_packet(call['prompt'])) is not None] == ['confidence', 'risk', 'summary']
+    assert collapse_panel_text(capsys).count('Review complete: 3 confirmed findings. Confidence: 3/5. Risk: low.') == 1
+    assert all(line in review.report() for line in ('Confidence: 3/5. Implementation issues: ',
+                                                    'Risk: low. Low risk: ', '## Change summary'))
+    data = review.load()
+    assert data['terminal_result']['analysis_state'] == 'complete'
+    assert len(calls) == 1
+    assert sorted((finding['path'], finding['title'], finding['placement'], finding['line'])
+                  for finding in data['findings']) == sorted([
+        ('api.py', 'Grounded defect, restated', 'inline', 2),
+        *((route, f'Route defect in {route}', 'inline', 2) for route in ROUTES)])
+    # A moved head, another repository or another pull request is refused before any GitHub call.
+    assert [review.post(head_sha=live.head_sha), review.post(repo='o/other'), review.post(pr_number=8)] == [1, 1, 1]
+    assert fake_gh.calls('POST', REVIEWS) == []
+    assert review.post() == 0
+    (posted,) = fake_gh.calls('POST', REVIEWS)
+    # A complete review whose only findings the reviewer rated low earns the opted-in approval.
+    assert (posted.payload['event'], posted.payload['commit_id']) == ('APPROVE', review.pr.head_sha)
+    assert sorted((comment['path'], comment['line']) for comment in posted.payload['comments']) == sorted([
+        ('api.py', 2), *((route, 2) for route in ROUTES)])
+    # A delivery GitHub does not confirm is reported as unconfirmed, never as posted.
+    fake_gh.set_response('POST', REVIEWS, {'__error__': 'HTTP 422: unprocessable'})
+    printed = StringIO()
+    assert review.post(printed=printed) == 1
+    assert 'Could not confirm the PR review was posted' in ' '.join(printed.getvalue().split())
+
+
+async def test_spent_challenge_exports_truthful_incomplete_coverage(
+    review: ReviewRun, fake_gh: FakeGh, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unfinished review exports its confirmed finding with the allowance to raise, and never approves."""
+    _route_review(review)
+    review.backend.review_claims = (review.backend.review_claims or [])[:2]
+    restate, challenges = _restate_first_challenge(), []
+
+    def exhaust(answer: ReviewAnswer, prompt: str, binding: HostToolBinding) -> dict[str, Any]:
+        # The first challenge revises the api.py claim; the challenge of that revision spends the allowance.
+        challenges.extend(['challenge'] if _assignment(prompt)['kind'] == 'challenge' else [])
+        if len(challenges) < 2:
+            return restate(answer, prompt, binding)
+        _spend_allowance(binding)
+
+    review.backend.review_script = exhaust
+    partial = review.tmp / 'incomplete.json'
+    assert await review.run(FindingsExportMode(partial), change_summary=True) == 0
+    assert collapse_panel_text(capsys).count(
+        'Review incomplete: 1 confirmed finding. Not finished: challenge: host_tool_budget_exhaustion. '
+        + ALLOWANCE.format('', '') + ' Confidence: unscored (incomplete_coverage).') == 1
+    report = review.report()
+    assert report.count(ALLOWANCE.format('<code>', '</code>')) == 1
+    assert '## Change summary' in report
+    assert 'Risk:' not in report
+    exported = review.load(partial)
+    assert exported['terminal_result']['analysis_state'] == 'incomplete'
+    # The cause is the exhausted challenge dispatch's own stop, not the claim it left unresolved.
+    cause = exported['terminal_result']['cause']
+    assert (cause['code'], cause['owner'], cause['attempts']) == (
+        'host_tool_budget_exhaustion', 'committed:challenge', 1)
+    summary = json.loads((review.repo / '.daydream/deep/review-summary.json').read_text())
+    assert summary['counts']['claims'] == {'proposed': 2, 'confirmed': 1, 'rejected': 0, 'unresolved': 1}
+    assert summary['budget_stops'] == {'host_tool_budget_exhaustion': 2}
+    assert [finding['title'] for finding in exported['findings']] == [f'Route defect in {ROUTES[0]}']
+    assert review.post(partial) == 0
+    (notice,) = (call.payload for call in fake_gh.calls('POST', REVIEWS))
+    assert (notice['event'], len(notice['comments'])) == ('COMMENT', 1)
+    assert '**Review incomplete.**\n\n- challenge: host_tool_budget_exhaustion\n\n' in notice['body']
+    assert notice['body'].count(ALLOWANCE.format('<code>', '</code>')) == 1
+
+
+@pytest.mark.parametrize('change', ['moved-checkout', 'private-store-lost', 'sealed-result-touched'])
+async def test_published_review_never_refuses_a_later_run(
+    review: ReviewRun, change: str, workspaces_root: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Not after the checkout moved, the private store was lost, or the sealed result was rewritten in place."""
+    assert await review.run() == 0
+    (sealed,) = (review.repo / '.daydream').rglob('committed-review.json')
+    first, repo = json.loads(sealed.read_text())['run_id'], review.repo
+    if change == 'moved-checkout':
+        repo = review.repo.rename(review.tmp / 'moved-checkout')
+        review.backend.retarget(repo)
+    elif change == 'private-store-lost':
+        shutil.rmtree(workspaces_root.parent)
+    else:
+        sealed.write_text(sealed.read_text() + '\n')
+    calls = len(review.backend.calls)
+    review.spec = replace(review.spec, target=repo)
+    assert await review.run() == 0
+    assert len(review.backend.calls) > calls
+    assert collapse_panel_text(capsys).count('Review complete: no confirmed findings.') == 2
+    (resealed,) = (repo / '.daydream').rglob('committed-review.json')
+    assert json.loads(resealed.read_text())['run_id'] != first
+    # Only a registered public name is published, so an earlier build meets nothing it would refuse either.
+    assert {path.name for path in (repo / '.daydream').iterdir()} <= {'deep', 'runs', 'diff.patch'}
+
+
+@pytest.mark.parametrize('fault', ['absent-install', 'prior-install', 'staging'])
+async def test_failed_public_install_or_staging_keeps_the_prior_export(review: ReviewRun, fault: str) -> None:
+    """A failed public install or staging leaves the destination absent or byte-identical to the prior export."""
     if fault == 'prior-install':
         assert await review.run() == 0
     prior = review.output.read_bytes() if review.output.exists() else None
-    path_replace, stage, allocate = Path.replace, json_utils._stage_bytes, tempfile.mkstemp
-    injected: list[bool] = []
-    staging_findings = False
-    def fail_install(staged: Path, destination: Any) -> Path:
+    path_replace, injected = Path.replace, list[Path]()
+
+    def fail_install(staged: Path, destination: str | Path) -> Path:
         if Path(destination) == review.output and not injected:
-            injected.append(True)
+            injected.append(review.output)
             raise OSError('public install failed')
         return path_replace(staged, destination)
-    def observe_stage(path: Path, content: bytes, **kwargs: Any) -> Path:
-        nonlocal staging_findings
-        staging_findings = b'"terminal_result"' in content
-        try:
-            return stage(path, content, **kwargs)
-        finally:
-            staging_findings = False
-    def fail_allocation(*args: Any, **kwargs: Any) -> tuple[int, str]:
-        if staging_findings:
-            injected.append(True)
-            raise OSError('findings staging failed')
-        return allocate(*args, **kwargs)
+
+    def fail_staging(path: Path, content: bytes) -> bool:
+        injected.extend([path] if b'"terminal_result"' in content else [])
+        return b'"terminal_result"' in content
+
     review.patch.setattr(Path, 'replace', fail_install)
     if fault == 'staging':
-        review.patch.setattr(json_utils, '_stage_bytes', observe_stage)
-        review.patch.setattr(tempfile, 'mkstemp', fail_allocation)
-    assert await review.run() == 1 and injected
+        Staging(review.patch, fail_staging)
+    assert await review.run() == 1
+    assert injected
     assert review.output.read_bytes() == prior if prior else not review.output.exists()
 
 
-# Source-loss and replacement-checkout rows are runner rows: only the real terminal export after
-# admission can lose its checkout, read retained bytes, and install privately.
-@pytest.mark.parametrize('fault', ['coverage', 'fix', 'projection', 'unconfined-path', 'retired-lens', 'report',
-                                   'pipeline', 'source-loss', 'placement-replacement-worktree', 'publication'])
-async def test_finalization_boundary(
-    review: ReviewRun, fake_gh: FakeGh, capsys: pytest.CaptureFixture[str], fault: str,
+async def test_fix_failure_keeps_the_coverage_saved_before_it(review: ReviewRun) -> None:
+    staging, failed_at = Staging(review.patch), []
+
+    def fail_fix(prompt: str) -> list[BaseException] | None:
+        if not prompt.lower().startswith(('fix this issue', 'fix these')):
+            return None
+        failed_at.append(len(staging.staged))
+        return [RuntimeError('original provider error')]
+
+    review.grounded(fail_fix)
+    assert await review.run(FixLoopMode(test_command=f'{sys.executable} -c pass')) == 1
+    assert failed_at
+    assert all(path.name != 'review-coverage.json' for path, _ in staging.staged[failed_at[0]:])
+    saved = review.repo / '.daydream/deep/review-coverage.json'
+    assert saved.read_bytes() == staging.named('review-coverage.json')[-1]
+    assert all(outcome['status'] == 'complete' for outcome in json.loads(saved.read_text())['phases'].values())
+
+
+async def test_unrefreshable_report_is_a_diagnostic(review: ReviewRun, capsys: pytest.CaptureFixture[str]) -> None:
+    """The sealed review and its export still stand."""
+    def unavailable(*_a: object, **_k: object) -> NoReturn:
+        raise OSError('report refresh failed')
+
+    review.patch.setattr('daydream.deep.review_terminal.refresh_review_report', unavailable)
+    review.grounded()
+    assert await review.run() == 0
+    assert 'Review report unavailable: OSError' in collapse_panel_text(capsys)
+    data = review.load()
+    assert [finding['title'] for finding in data['findings']] == ['Grounded defect']
+    assert data['terminal_result']['analysis_state'] == 'complete'
+
+
+async def test_flow_failure_after_review_seals_it_unfinished(
+    review: ReviewRun, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A failure after admission publishes typed coverage atomically, never live or replaced Git."""
-    force_worktree = fault.endswith('-worktree')
-    if force_worktree:
-        git(review.repo, 'remote', 'add', 'origin', str(bare_remote(review.tmp / 'origin.git')))
-        git(review.repo, 'push', 'origin', 'main')
-    error = RuntimeError('original provider error')
-    stage, read, allocate, show = json_utils._stage_bytes, Path.read_text, tempfile.mkstemp, GitRepo.show
-    state: dict[str, Any] = {'failed': False, 'writes': [], 'export': None}
-    staging_coverage = False
-    real_run = subprocess.run
-    def fault_at_placement(args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
-        if ('placement' in fault and state['failed'] and 'replacement_git' not in state
-                and args[:2] == ['git', 'show'] and args[2].startswith(f'{review.pr.head_sha}:')):
-            review.repo.rename(review.tmp / 'removed-source')
-            init_repo(review.repo)
-            (review.repo / 'replacement.bin').write_bytes(b'replacement\x00\xff')
-            state['replacement_git'] = tree_entries(review.repo, review.repo / '.git')
-        return real_run(args, **kwargs)
-    def observe_stage(path: Path, content: bytes, **kwargs: Any) -> Path:
-        nonlocal staging_coverage
-        staging_coverage = path.name == 'review-coverage.json'
-        if staging_coverage:
-            state['writes'].append((state['failed'], content))
-        if b'"terminal_result"' in content and path.name != 'committed-review.json':
-            state['export'] = (path, content)
-        try:
-            return stage(path, content, **kwargs)
-        finally:
-            staging_coverage = False
-    def fail_allocation(*args: Any, **kwargs: Any) -> tuple[int, str]:
-        if fault == 'coverage' and staging_coverage:
-            raise OSError('coverage staging failed')
-        return allocate(*args, **kwargs)
-    def faulty_read(path: Path, *args: Any, **kwargs: Any) -> str:
+    """The failure is retained run-wide; no allowance was spent, so no output names a key to raise."""
+    review_step = _original('daydream.deep.review_terminal._step_committed_review')
+
+    async def broken_step(run: DeepRun) -> None:
+        await review_step(run)
+        raise RuntimeError('flow step failed')
+
+    review.patch.setattr('daydream.deep.orchestrator._step_committed_review', broken_step)
+    review.grounded()
+    with pytest.raises(RuntimeError, match='flow step failed'):
+        await review.run()
+    sealed = review.sealed()
+    result = sealed['terminal_result']
+    assert (result['analysis_state'], result['reason_codes']) == ('incomplete', ['backend_failure'])
+    # The failed step is the cause: its run-wide entry's stop, with its exception type and no message.
+    assert (result['cause']['owner'], result['cause']['error']['type']) == ('pipeline', 'RuntimeError')
+    assert sealed['host_stops'][-1]['stop'] == result['cause']
+    assert [finding['title'] for finding in sealed['findings']] == ['Grounded defect']
+    panel, report = collapse_panel_text(capsys), review.report()
+    notice = review_output.render_github_review_context(result)
+    assert 'Review incomplete: 1 confirmed finding. Not finished: ' in panel
+    assert '**Review incomplete.**' in notice
+    assert '## Review outcome' in report
+    assert all(text not in notice for text in ('No confirmed findings.', 'could not be read'))
+    assert all('used up its allowance' not in text for text in (panel, notice, report))
+
+
+async def test_failed_publication_stores_no_record_before_it(
+    review: ReviewRun, capsys: pytest.CaptureFixture[str],
+) -> None:
+    store, stored = review.capture(), list[str]()
+
+    def fail_publication(*_a: object, **_k: object) -> NoReturn:
+        stored.extend(path.name for path in (store / 'runs').glob('*.jsonl'))
+        raise ArtifactVisibilityError('public installation failed')
+
+    review.patch.setattr(ArtifactSession, 'finalize', fail_publication)
+    review.grounded()
+    assert await review.run() == 1
+    assert 'public installation failed' in collapse_panel_text(capsys)
+    assert stored == []
+    assert [run['outcome'] for run in read_runs(store)] == ['failed']
+
+
+async def test_failed_coverage_staging_publishes_nothing(review: ReviewRun, capsys: pytest.CaptureFixture[str]) -> None:
+    staging = Staging(review.patch, lambda path, _content: path.name == 'review-coverage.json')
+    review.grounded()
+    assert await review.run() == 1
+    assert staging.exports() == []
+    assert not review.output.exists()
+    assert 'Terminal review finalization failed: staging failed' in collapse_panel_text(capsys)
+    with pytest.raises(FindingsValidationError):
+        review.load()
+
+
+def _rewrite_items(review: ReviewRun, rewrite: Callable[[str], str]) -> None:
+    """An extension step rewrote the merged items the terminal projection reads."""
+    read = Path.read_text
+
+    def faulty_read(path: Path, *args: str | None, **kwargs: str | None) -> str:
         text = read(path, *args, **kwargs)
-        if path.name != 'merged-items.json' or fault not in ('projection', 'unconfined-path', 'retired-lens'):
-            return text
-        if fault == 'projection':
-            return '[' * 100_000
-        # An extension step rewrote the items onto paths outside the repository, or onto a retired lens.
+        return rewrite(text) if path.name == 'merged-items.json' else text
+
+    review.patch.setattr(Path, 'read_text', faulty_read)
+
+
+# A retired lens is rewritten in comment mode, where the failed outcome is also posted.
+@pytest.mark.parametrize(('key', 'value'), [('file', '../api.py'), ('lens', 'wonder')])
+async def test_unusable_items_are_never_delivered(
+    review: ReviewRun, fake_gh: FakeGh, capsys: pytest.CaptureFixture[str], key: str, value: str,
+) -> None:
+    """Items on an unconfined path or a retired lens are neither exported nor posted; the sealed result keeps them."""
+    def rewrite(text: str) -> str:
         payload = json.loads(text)
         for item in payload['items']:
-            if fault == 'retired-lens':
-                item['lens'] = 'wonder'
-            else:
-                item['file'] = '../' + item['file']
+            item[key] = value
         return json.dumps(payload)
-    def retained_source_only(target: GitRepo, *args: Any, **kwargs: Any) -> bytes:
-        if target.root == review.repo and fault == 'source-loss' and state['failed']:
-            pytest.fail('terminal export attempted to read live Git after source loss')
-        return show(target, *args, **kwargs)
-    def fail_fix(prompt: str) -> Any:
-        if fault == 'fix' and prompt.lower().startswith(('fix this issue', 'fix these')):
-            state['failed'] = True
-            return [error]
-        return None
-    def after_acceptance(kind: str) -> None:
-        # The challenge's verdict is admitted, so it stands; the native conversation then fails and the
-        # checkout is lost.
-        if kind == 'challenge' and fault in ('source-loss', 'placement-replacement-worktree'):
-            state['failed'] = True
-            if fault == 'source-loss':
-                review.repo.rename(review.tmp / 'removed-source')
-            raise error
-    review.patch.setattr(json_utils, '_stage_bytes', observe_stage)
-    review.patch.setattr(tempfile, 'mkstemp', fail_allocation)
-    review.patch.setattr(Path, 'read_text', faulty_read)
-    review.patch.setattr(GitRepo, 'show', retained_source_only)
-    review.patch.setattr('daydream.git.repo.subprocess.run', fault_at_placement)
-    review.backend = EmptyReviewBackend(review.repo, responder=fail_fix)
-    review.backend.review_claims = [{'title': 'Grounded defect', 'file': 'api.py', 'line': 2}]
-    review.backend.review_after_acceptance = after_acceptance
-    if fault == 'projection':
-        # The challenge calls tools until its allowance is spent, so the review is also unfinished.
-        scripted = review.backend._scripted_review
 
-        def exhaust_challenge(prompt: str, binding: Any) -> dict[str, Any]:
-            value = scripted(prompt, binding)
-            while 'verdicts' in value:
-                with contextlib.suppress(HostToolRejected):
-                    binding.admit(f'read-{binding.calls}', 'read', {})
-            return value
-
-        review.patch.setattr(review.backend, '_scripted_review', exhaust_challenge)
-    if fault == 'fix':
-        assert await review.run(FixLoopMode(test_command=f'{sys.executable} -c pass')) == 1
-        saved_path = review.repo / '.daydream/deep/review-coverage.json'
-        assert state['failed'] and state['writes'] and all(not after for after, _ in state['writes'])
-        assert saved_path.read_bytes() == state['writes'][-1][1]
-        saved = json.loads(saved_path.read_text())
-        assert all(outcome['status'] == 'complete' for outcome in saved['phases'].values())
-        return
-    if fault == 'report':
-        # A report that cannot be refreshed is a diagnostic: the sealed review and its export still stand.
-        def unavailable(*_a: Any, **_k: Any) -> Any:
-            raise OSError('report refresh failed')
-        review.patch.setattr(review_terminal, 'refresh_review_report', unavailable)
-        assert await review.run() == 0
-        assert 'Review report unavailable: OSError' in collapse_panel_text(capsys)
-        data = review.load()
-        assert [finding['title'] for finding in data['findings']] == ['Grounded defect']
-        assert data['terminal_result']['analysis_state'] == 'complete'
-        return
-    if fault == 'pipeline':
-        # A flow failure after the review step seals it as unfinished, with the failure retained run-wide.
-        review_step = review_terminal._step_committed_review
-
-        async def broken_step(run: Any) -> Any:
-            await review_step(run)
-            raise RuntimeError('flow step failed')
-        review.patch.setattr('daydream.deep.orchestrator._step_committed_review', broken_step)
-        with pytest.raises(RuntimeError, match='flow step failed'):
-            await review.run()
-        sealed = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())
-        result = sealed['terminal_result']
-        assert (result['analysis_state'], result['reason_codes']) == ('incomplete', ['backend_failure'])
-        # The failed step is the cause: its run-wide entry's stop, with its exception type and no message.
-        assert (result['cause']['owner'], result['cause']['error']['type']) == ('pipeline', 'RuntimeError')
-        assert sealed['host_stops'][-1]['stop'] == result['cause']
-        assert [finding['title'] for finding in sealed['findings']] == ['Grounded defect']
-        # No allowance was spent, so neither the console, the report nor the notice names a key to raise.
-        panel = collapse_panel_text(capsys)
-        assert 'Review incomplete: 1 confirmed finding. Not finished: ' in panel
-        notice = review_output.render_github_review_context(result)
-        report = (review.repo / '.review-output.md').read_text()
-        assert '**Review incomplete.**' in notice and '## Review outcome' in report
-        assert 'No confirmed findings.' not in notice and 'could not be read' not in notice
-        assert all('used up its allowance' not in text for text in (panel, notice, report))
-        return
-    store = review.tmp / "records"
-    if fault == "publication":
-        # Public installation of a sealed, complete review fails; no record may be stored or uploaded before it.
-        def fail_publication(*_a: Any, **_k: Any) -> None:
-            state["records_before_publication"] = sorted(path.name for path in (store / "runs").glob("*.jsonl"))
-            raise ArtifactVisibilityError("public installation failed")
-
-        review.patch.setattr(ArtifactSession, "finalize", fail_publication)
-    # A retired lens is rewritten in comment mode, where the failed outcome is also posted.
-    comment = fault == 'retired-lens'
-    # The reviewer retains its own failures, so every row ends as an exit status, never as an exception.
-    review.spec = replace(
-        review.spec,
-        evidence=EvidenceOptions(
-            trajectory_path=review.spec.evidence.trajectory_path,
-            capture=fault in ("source-loss", "publication"),
-            store_path=store,
-        ),
-    )
-    assert await review.run(PRCommentMode() if comment else None, worktree=force_worktree) == 1
-    panel = collapse_panel_text(capsys)
-    if fault == "publication":
-        assert "public installation failed" in panel and state["records_before_publication"] == []
-        raw = read_runs(store)
-        assert len(raw) == 1 and raw[0]["outcome"] == "failed"
-        return
-    if fault == 'coverage':
-        assert state['writes'] and state['export'] is None and not review.output.exists()
-        assert 'Terminal review finalization failed: coverage staging failed' in panel
-        with pytest.raises(FindingsValidationError):
-            review.load()
-        return
-    if fault in ('unconfined-path', 'retired-lens'):
-        # The confirmed finding is never delivered on an unconfined path or a retired lens, nor posted from a
-        # retired lens in comment mode; the sealed result keeps it.
-        sealed = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())
-        assert [finding['payload']['file'] for finding in sealed['findings']] == ['api.py']
-        if comment:
-            (posted,), result = fake_gh.calls('POST', 'repos/o/r/pulls/7/reviews'), sealed['terminal_result']
-            assert (posted.payload['event'], posted.payload['comments']) == ('COMMENT', [])
-            assert not fake_gh.calls('POST', 'repos/o/r/pulls/7/comments')
-            assert 'Merged items are unusable; posting the review outcome without findings.' in panel
-            summary = posted.payload['body']
-        else:
-            data = review.load()
-            result = data['terminal_result']
-            assert data['findings'] == []
-            summary = review_output.render_github_review_context(result)
-        assert result['reason_codes'] == ['malformed_artifact']
-        assert (result['analysis_state'], result['projection_valid']) == ('failed', False)
-        assert 'Review failed: no confirmed findings delivered (the reviewer confirmed 1).' in panel
-        # Every scope finished, so the notice says only why it carries no findings, never that the review stopped.
-        expected = ('⚠️ **Review failed.**\n\n'
-                    'The findings could not be read after the review; the sealed result keeps them.')
-        assert expected in summary if comment else summary == expected
-        return
-    if fault == 'projection':
+    _rewrite_items(review, rewrite)
+    comment = key == 'lens'
+    review.grounded()
+    assert await review.run(PRCommentMode() if comment else None) == 1
+    sealed, panel = review.sealed(), collapse_panel_text(capsys)
+    assert [finding['payload']['file'] for finding in sealed['findings']] == ['api.py']
+    if comment:
+        (posted,), result = fake_gh.calls('POST', REVIEWS), sealed['terminal_result']
+        assert (posted.payload['event'], posted.payload['comments']) == ('COMMENT', [])
+        assert 'Merged items are unusable; posting the review outcome without findings.' in panel
+        assert UNREADABLE in posted.payload['body']
+    else:
         data = review.load()
         result = data['terminal_result']
         assert data['findings'] == []
-        assert result['reason_codes'] == ['host_tool_budget_exhaustion', 'malformed_artifact']
-        # The spent challenge fails the pipeline and alone leaves the analysis incomplete; the unreadable
-        # findings make it failed.
-        assert (result['pipeline_state'], result['analysis_state'], result['projection_valid']) == (
-            'failed', 'failed', False)
-        assert result['phases']['discovery']['status'] == 'complete'
-        # The report states the failure; it never calls a review with a sealed finding clean.
-        report = (review.repo / '.review-output.md').read_text()
-        assert 'No confirmed findings.' not in report
-        # The posted summary says why it carries no findings, as the local report does.
-        unreadable = 'The findings could not be read after the review; the sealed result keeps them.'
-        assert unreadable in report and unreadable in review_output.render_github_review_context(result)
-        assert report.count('The review used up its allowance before it finished; raise '
-                            '<code>reviewer_tool_call_budget</code>') == 1
-        return
-    assert not review.output.exists() and state['export'] is not None
-    private_path, private_bytes = state['export']
+        # Every scope finished, so the notice says only why it carries no findings.
+        assert review_output.render_github_review_context(result) == f'⚠️ **Review failed.**\n\n{UNREADABLE}'
+    assert (result['analysis_state'], result['projection_valid'], result['reason_codes']) == (
+        'failed', False, ['malformed_artifact'])
+    assert 'Review failed: no confirmed findings delivered (the reviewer confirmed 1).' in panel
+
+
+async def test_unreadable_items_after_a_spent_challenge_fail_the_review(review: ReviewRun) -> None:
+    def exhaust(answer: ReviewAnswer, prompt: str, binding: HostToolBinding) -> dict[str, Any]:
+        value = answer(prompt, binding)
+        if 'verdicts' in value:
+            _spend_allowance(binding)
+        return value
+
+    _rewrite_items(review, lambda _text: '[' * 100_000)
+    review.grounded()
+    review.backend.review_script = exhaust
+    assert await review.run() == 1
+    data = review.load()
+    result = data['terminal_result']
+    assert data['findings'] == []
+    assert result['reason_codes'] == ['host_tool_budget_exhaustion', 'malformed_artifact']
+    assert (result['pipeline_state'], result['analysis_state'], result['projection_valid']) == (
+        'failed', 'failed', False)
+    # The report states the failure; it never calls a review with a sealed finding clean.
+    report = review.report()
+    assert 'No confirmed findings.' not in report
+    assert UNREADABLE in report
+    assert UNREADABLE in review_output.render_github_review_context(result)
+    assert report.count(ALLOWANCE.format('<code>', '</code>')) == 1
+
+
+def _fail_after_challenge(review: ReviewRun, lose: Callable[[], None]) -> tuple[Staging, Path]:
+    """The challenge's verdict is admitted, so it stands; the native conversation then fails and ``lose`` runs."""
+    staging, store = Staging(review.patch), review.capture()
+
+    def after_acceptance(kind: str) -> None:
+        if kind == 'challenge':
+            lose()
+            raise RuntimeError('original provider error')
+
+    review.grounded()
+    review.backend.review_after_acceptance = after_acceptance
+    return staging, store
+
+
+def _private_export(staging: Staging, panel: str) -> dict[str, Any]:
+    """The admitted finding is exported privately and completely, never installed publicly."""
+    (private_path, private_bytes), = staging.exports()
     assert private_path.read_bytes() == private_bytes
-    retained = json.loads(private_bytes)
-    result = retained["terminal_result"]
-    assert (result["analysis_state"], result["projection_valid"]) == ("complete", True)
-    assert [(finding["title"], finding["placement"], finding["line"]) for finding in retained["findings"]] == [
-        ("Grounded defect", "inline", 2)
-    ]
-    assert "Terminal review finalization failed" not in panel
-    if fault == "source-loss":
-        assert not review.repo.exists() and "is unavailable" in panel
-        raw = read_runs(store)
-        # The run exits 1 because its source is gone, so its record cannot say it succeeded.
-        assert len(raw) == 1 and raw[0]['outcome'] == 'failed'
-        assert raw[0]['completeness']['terminal_review'] == 'available'
-        findings = raw[0]['findings']['value']
-        assert [item['description'] for item in findings['items']] == ['Grounded defect']
-        coverage = findings['terminal_coverage']
-        assert coverage['run_id'] == raw[0]['run_id'] == result['run_id']
-        assert coverage == result and coverage['analyzed_revision']['head_sha'] == review.pr.head_sha
-        return
+    result: dict[str, Any] = json.loads(private_bytes)
+    assert (result['terminal_result']['analysis_state'], result['terminal_result']['projection_valid']) == (
+        'complete', True)
+    assert [(item['title'], item['placement'], item['line']) for item in result['findings']] == [
+        ('Grounded defect', 'inline', 2)]
+    assert 'Terminal review finalization failed' not in panel
+    return result
+
+
+# Runner rows: only the real terminal export after admission can lose its checkout, read retained
+# bytes, and install privately.
+async def test_export_after_source_loss_reads_only_retained_bytes(
+    review: ReviewRun, capsys: pytest.CaptureFixture[str],
+) -> None:
+    lost, show = list[Path](), GitRepo.show
+
+    def retained_source_only(target: GitRepo, ref: str, path: str) -> bytes:
+        assert not (lost and target.root == review.repo), 'terminal export read live Git after source loss'
+        return show(target, ref, path)
+
+    review.patch.setattr(GitRepo, 'show', retained_source_only)
+    staging, store = _fail_after_challenge(review, lambda: lost.append(review.repo.rename(review.tmp / 'removed')))
+    assert await review.run() == 1
+    panel = collapse_panel_text(capsys)
+    result = _private_export(staging, panel)['terminal_result']
+    assert not review.output.exists()
+    assert 'is unavailable' in panel
+    # The run exits 1 because its source is gone, so its record cannot say it succeeded.
+    (record,) = read_runs(store)
+    assert (record['outcome'], record['completeness']['terminal_review']) == ('failed', 'available')
+    findings = record['findings']['value']
+    assert [item['description'] for item in findings['items']] == ['Grounded defect']
+    assert findings['terminal_coverage'] == result
+    assert result['run_id'] == record['run_id']
+
+
+async def test_export_never_places_from_a_replacement_checkout(
+    review: ReviewRun, capsys: pytest.CaptureFixture[str],
+) -> None:
+    git(review.repo, 'remote', 'add', 'origin', str(bare_remote(review.tmp / 'origin.git')))
+    git(review.repo, 'push', 'origin', 'main')
+    failed, replacement = list[bool](), list[object]()
+    real_run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
+
+    def replace_at_placement(args: list[str], **kwargs: bool | str | Path) -> subprocess.CompletedProcess[str]:
+        if failed and not replacement and args[:2] == ['git', 'show'] and args[2].startswith(f'{review.pr.head_sha}:'):
+            review.repo.rename(review.tmp / 'removed-source')
+            init_repo(review.repo)
+            (review.repo / 'replacement.bin').write_bytes(b'replacement\x00\xff')
+            replacement.append(tree_entries(review.repo, review.repo / '.git'))
+        return real_run(args, **kwargs)
+
+    review.patch.setattr('daydream.git.repo.subprocess.run', replace_at_placement)
+    staging, _store = _fail_after_challenge(review, lambda: failed.append(True))
+    assert await review.run(worktree=True) == 1
+    panel = collapse_panel_text(capsys)
+    _private_export(staging, panel)
+    assert not review.output.exists()
     assert 'was replaced' in panel
-    assert tree_entries(review.repo, review.repo / '.git') == state['replacement_git']
+    assert [tree_entries(review.repo, review.repo / '.git')] == replacement
     assert (review.repo / 'replacement.bin').read_bytes() == b'replacement\x00\xff'

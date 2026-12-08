@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -13,22 +12,16 @@ from daydream.run_spec import BranchTarget, RunSpec
 from tests.harness.git_helpers import git as _git, tracked_source_state
 from tests.harness.stub_backend import StubBackend
 
-
-@pytest.fixture(autouse=True)
-def _silence_runner_ui(silence_console: Callable[..., None]) -> None:
-    """Silence Rich panels emitted from the runner so test output stays clean."""
-    silence_console("daydream.runner")
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
 
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_local_review_pins_remote_preferred_base_without_upstream(
     repo_with_origin: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
 ) -> None:
-    """Capture must retain the diff resolver's remote-preferred default base for ``--branch``.
-
-    Resolver unit tests do not cover the runner taking the workspace's different
-    merge-base as its accepted source and expanding the actual review inventory.
-    """
+    """Capture keeps the diff resolver's remote-preferred default base for ``--branch``, not the local one."""
     repo = repo_with_origin
     original_base = _git(repo, "rev-parse", "main")
     _git(repo, "branch", "--unset-upstream", "main")
@@ -45,7 +38,7 @@ async def test_local_review_pins_remote_preferred_base_without_upstream(
     assert _git(repo, "rev-parse", "main") == original_base
     assert _git(repo, "rev-parse", "origin/main") == remote_tip
     backend = StubBackend(repo)
-    monkeypatch.setattr("daydream.run_session.create_backend", lambda *args, **kwargs: backend)
+    monkeypatch.setattr("daydream.run_session.create_backend", lambda *_args, **_kwargs: backend)
     before = tracked_source_state(repo)
     assert await runner.run(make_spec(repo, git=BranchTarget(branch="feature"))) == 0
 
