@@ -249,7 +249,7 @@ def step_id(step: JsonObject) -> int:
 
 
 class _View:
-    """One pass over a document's records; each record kind has one ``on_<kind>`` reducer."""
+    """One pass over a document's records; each record kind has one reducer."""
 
     def __init__(self, opened: OpenRecord) -> None:
         self.opened, self.model_name = opened, opened.agent_model_name
@@ -261,39 +261,62 @@ class _View:
         self.snapshot: SnapshotRecord | None = None
         self.finished_after_snapshot: set[str] = set()
 
-    def on_step(self, record: StepRecord) -> None:
+    def _step(self, record: StepRecord) -> None:
         self.steps[step_id(record.step)] = record.step
 
-    def on_model(self, record: ModelRecord) -> None:
+    def _model(self, record: ModelRecord) -> None:
         self.model_name = record.model_name
         self.steps = {key: {**step, "model_name": record.model_name} if step.get("source") == "agent"
                       and (step.get("model_name") or "") in GENERIC_MODEL_LABELS else step
                       for key, step in self.steps.items()}
 
-    def on_phase_event(self, record: PhaseRecord) -> None:
+    def _phase_event(self, record: PhaseRecord) -> None:
         self.phase_events.append(record.view())
 
-    def on_subtrajectory(self, record: SummaryRecord) -> None:
+    def _subtrajectory(self, record: SummaryRecord) -> None:
         self.summaries.append(record.summary)
         if self.snapshot is not None and isinstance(invocation := record.summary.get("invocation_id"), str):
             self.finished_after_snapshot.add(invocation)
 
-    def on_request_context(self, record: RequestContextRecord) -> None:
+    def _request_context(self, record: RequestContextRecord) -> None:
         context = record.model_dump(include={"context_sha256", "system_prompt_sha256", "tools_sha256",
                                              "system_prompt", "tools"})
         existing = self.contexts.setdefault(record.context_sha256, context)
         if record.extra and isinstance(existing, dict):
             existing["extra"] = _merge_context_flags(existing.get("extra"), record.extra)
 
-    def on_profile(self, record: ProfileRecord) -> None:
+    def _profile(self, record: ProfileRecord) -> None:
         self.profile = record.model_dump(include={"profile_schema_version", "profile_name", "profile_source_kind",
                                                   "profile_digest"})
 
-    def on_snapshot(self, record: SnapshotRecord) -> None:
+    def _snapshot(self, record: SnapshotRecord) -> None:
         self.snapshot, self.finished_after_snapshot = record, set()
 
-    def on_open(self, _record: OpenRecord) -> None:
-        raise ValueError("evidence document opens twice")
+    def reduce(self, record: EvidenceRecord) -> None:
+        match record:
+            case StepRecord():
+                self._step(record)
+            case ModelRecord():
+                self._model(record)
+            case PhaseRecord():
+                self._phase_event(record)
+            case SummaryRecord():
+                self._subtrajectory(record)
+            case _:
+                self._reduce_state(record)
+
+    def _reduce_state(self, record: EvidenceRecord) -> None:
+        match record:
+            case RequestContextRecord():
+                self._request_context(record)
+            case ProfileRecord():
+                self._profile(record)
+            case SnapshotRecord():
+                self._snapshot(record)
+            case OpenRecord():
+                raise ValueError("evidence document opens twice")
+            case _:
+                pass
 
     def _resume(self, snapshot: SnapshotRecord) -> None:
         """Fold in-flight invocations that never finished after the snapshot, then its live forks."""
@@ -336,8 +359,7 @@ def reduce_journal(contents: JournalContents) -> JsonObject:
         raise ValueError("evidence document has no open record")
     view = _View(opened)
     for record in contents.records[1:]:
-        if (reducer := getattr(view, f"on_{record.kind}", None)) is not None:
-            reducer(record)
+        view.reduce(record)
     seal, extra = contents.seal, dict(opened.extra)
     final_metrics = view.end(seal, extra)
     extra.update(view.profile)

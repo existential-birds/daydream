@@ -156,7 +156,7 @@ def export_run_directory(run_dir: Path) -> AtifExport:
     siblings = siblings_directory(run_dir)
     paths = sorted(siblings.glob(f"*{DOCUMENT_SUFFIX}")) if siblings.is_dir() else []
     views = [(RUN_DOCUMENT_NAME, root_view), *((path.name, read_document_view(path.read_bytes())) for path in paths)]
-    return _split(views, root_view["session_id"])
+    return _split(views, str(root_view["session_id"]))
 
 
 def export_run_record(run_record: Path) -> AtifExport:

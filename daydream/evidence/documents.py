@@ -208,17 +208,25 @@ class SignalFlushRegistry:
             self.publish(root, "partial", self._last_partial[1].cutoff_at, self._last_partial[1].documents)
             return
         cutoff = clock.now_iso()
+        live = self._snapshot(bodies, cutoff)
+        if live is not None:
+            self._last_partial = (state, self.publish(root, "partial", cutoff, live))
+
+    @staticmethod
+    def _snapshot(bodies: list[tuple[EvidenceRecorder, JsonObject | None]], cutoff: str,
+                  ) -> list[TrajectoryDocumentReference] | None:
+        """Append the cutoff snapshot to each document; ``None`` when the root (first) cannot take it."""
         live: list[TrajectoryDocumentReference] = []
-        for recorder, body in bodies:
+        for index, (recorder, body) in enumerate(bodies):
             appended = body is not None and recorder.journal.append(
                 SnapshotRecord.model_validate({"snapshot_at": cutoff, **body}), blocking=False)
-            if not appended and recorder is root:
-                return
+            if not appended and index == 0:
+                return None
             if appended:
                 recorder.journal.sync()
             if (reference := recorder.reference()).size:  # a child that accepted nothing has no document yet
                 live.append(reference)
-        self._last_partial = (state, self.publish(root, "partial", cutoff, live))
+        return live
 
 
 # Independently nested roots select their own run registry; signal flushes use the innermost.

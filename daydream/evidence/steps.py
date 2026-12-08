@@ -7,9 +7,10 @@ import hashlib
 import json
 import math
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING
 
+from daydream import clock
 from daydream.evidence.models import JsonObject, RequestContextRecord
 from daydream.json_utils import canonical_json
 from daydream.redaction import FAILED, RedactOutcome, redact
@@ -60,6 +61,42 @@ def _redact_tools(tools: object) -> RedactOutcome[JsonValue]:
     return RedactOutcome([{"_redaction": FAILED}], changed=True, failed=True) if outcome.failed else outcome
 
 
+@dataclass
+class Turn:
+    """The open assistant turn; it closes at TurnEnd, Result or invocation end."""
+
+    model_name: str
+    text: list[str] = field(default_factory=list)
+    thinking: list[str] = field(default_factory=list)
+    tool_calls: list[JsonValue] = field(default_factory=list)
+    results: list[JsonValue] = field(default_factory=list)
+    metrics: JsonObject | None = None
+    unmatched: list[JsonValue] = field(default_factory=list)
+    diagnostics: list[JsonValue] = field(default_factory=list)
+    duration_ms: float | None = None
+    generation: JsonObject | None = None
+
+    def step(self, step_id: int, extra: JsonObject) -> JsonObject:
+        """The redacted agent step this turn closes into; *extra* carries labels and boundary overrides."""
+        if self.unmatched:
+            extra["unmatched_tool_results"] = list(self.unmatched)
+        if self.diagnostics:
+            extra["backend_diagnostics"] = list(self.diagnostics)
+        if self.duration_ms is not None:
+            extra["generation_duration_ms"] = self.duration_ms
+        if self.generation is not None:
+            extra["generation"] = dict(self.generation)
+        message = "".join(self.text)
+        reasoning = "\n".join(self.thinking) if self.thinking else None
+        active = bool(message or reasoning is not None or self.tool_calls or self.metrics is not None)
+        step: JsonObject = {
+            "step_id": step_id, "timestamp": clock.now_iso(), "source": "agent", "model_name": self.model_name,
+            "message": message, "reasoning_content": reasoning, "tool_calls": list(self.tool_calls) or None,
+            "observation": {"results": list(self.results)} if self.results else None,
+            "metrics": self.metrics, "llm_call_count": 1 if active else 0, "extra": extra}
+        return redact_step({key: value for key, value in step.items() if value is not None})
+
+
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -73,7 +110,7 @@ def request_context(event: RequestEvent) -> tuple[JsonObject, RequestContextReco
     if event.system_prompt is None and event.tools is None:
         return entry, None
     prompt = redact(event.system_prompt)
-    tools = redact(None) if event.tools is None else _redact_tools(list(event.tools))
+    tools = redact(None) if event.tools is None else _redact_tools(event.tools)
     surfaces: list[JsonValue] = [name for name, outcome in (("system_prompt", prompt), ("tools", tools))
                                  if outcome.changed]
     flags: JsonObject = {"redacted": True, "redacted_surfaces": surfaces} if surfaces else {}
@@ -139,8 +176,10 @@ def _extra(metrics: Mapping[str, JsonValue] | None) -> JsonObject:
     return dict(extra) if isinstance(extra, dict) else {}
 
 
-def merge_metrics(existing: JsonObject, incoming: JsonObject) -> JsonObject:
+def merge_metrics(existing: JsonObject | None, incoming: JsonObject) -> JsonObject:
     """Sum billed metrics and token subsets; carry other extra fields forward."""
+    if existing is None:
+        return incoming
     merged = {key: value for key, value in existing.items() if key != "extra"}
     merged.update({key: _sum(existing.get(key), value) for key, value in incoming.items() if key != "extra"})
     if "extra" in existing or "extra" in incoming:

@@ -59,7 +59,7 @@ _LIFECYCLE_FIELDS = frozenset({"attempt", "backend", "elapsed_s", "lines", "last
                                "terminal_s", "stdout_eof", "returncode", "expired"})
 
 
-def _admit_observed_identity_list(values: object, *, max_chars: int) -> tuple[tuple[str, ...] | None, str | None]:
+def admit_observed_identity_list(values: object, *, max_chars: int) -> tuple[tuple[str, ...] | None, str | None]:
     """Ordered distinct bounded labels without controls, credentials or private paths; never a partial list."""
     if values is None:
         return None, None
@@ -322,20 +322,21 @@ class OtelTraceSink(TraceSink):
                                         **({} if event.cost_usd is None else {"cost_usd": event.cost_usd})}}
                               for event in attempt.message_usage] or None})
 
+    def _admitted(self, labels: object, max_chars: int) -> list[str] | None:
+        """Admit observed identity labels, recording a rejected list's code as a backend diagnostic."""
+        admitted, diagnostic = admit_observed_identity_list(labels, max_chars=max_chars)
+        if diagnostic is not None and self.scope.span is not None:
+            self.scope.span.add_event("daydream.backend_diagnostic", {"daydream.backend_diagnostic.code": diagnostic})
+        return list(admitted) if admitted else None
+
     def _identity(self, attempt: AttemptAccumulator) -> None:
-        models, model_diagnostic = _admit_observed_identity_list(attempt.models, max_chars=256)
-        providers, provider_diagnostic = _admit_observed_identity_list(attempt.providers, max_chars=128)
-        for diagnostic in (model_diagnostic, provider_diagnostic):
-            if diagnostic is not None and self.scope.span is not None:
-                self.scope.span.add_event("daydream.backend_diagnostic",
-                                          {"daydream.backend_diagnostic.code": diagnostic})
+        models, providers = self._admitted(attempt.models, 256), self._admitted(attempt.providers, 128)
         result, request = attempt.result, attempt.request
         # The scalar identities come from the admitted lists, so an unsafe label never crosses the boundary.
-        provider = providers[-1] if providers else None
+        provider = providers and providers[-1]
         self.scope.attrs({
-            "daydream.models": list(models) if models else None,
-            "daydream.providers": list(providers) if providers else None,
-            "gen_ai.response.model": models[-1] if models else None,
+            "daydream.models": models, "daydream.providers": providers,
+            "gen_ai.response.model": models and models[-1],
             "gen_ai.provider.name": provider, "gen_ai.system": provider,
             "gen_ai.conversation.id": (result and result.session_id) or (request and request.session_id),
             "gen_ai.response.finish_reasons": None if attempt.finish_reason is None else [attempt.finish_reason],

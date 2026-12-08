@@ -29,7 +29,7 @@ from daydream.json_utils import _fsync_directory, _publish_staged, canonical_jso
 from daydream.run_record.model import InvalidRecord, JsonObject, StoreError, TrajectoryChecks, invalid, validate_run
 
 type RawRecord = Mapping[str, JsonValue] | str | bytes | os.PathLike[str]
-type Documents = Iterable[JsonValue]
+type Documents = Iterable[object]
 
 
 def _bounded(size: int, limit: int | None) -> None:

@@ -55,32 +55,26 @@ _CREDENTIAL_PROVIDER_VARS = ("_OTEL_PYTHON_EXPORTER_OTLP_HTTP_TRACES_CREDENTIAL_
 
 @dataclass(frozen=True)
 class AckOk:
-    """Accepted; a zero-rejection partial success is accepted with a warning."""
-
     warning: bool = False
 
 
 @dataclass(frozen=True)
 class AckRejected:
-    """The collector rejected some spans: terminal, never retried."""
-
     rejected: int
 
 
 @dataclass(frozen=True)
 class AckRetryable:
-    """A transient refusal, retried inside the deadline after at least ``retry_after`` seconds."""
-
     retry_after: float | None = None
 
 
 @dataclass(frozen=True)
 class AckFailed:
-    """A terminal failure named by a fixed diagnostic that never reflects endpoint or payload text."""
-
     diagnostic: str
 
 
+#: Accepted (a zero-rejection partial success warns), partially rejected (terminal), a transient refusal
+#: retried inside the deadline, or a terminal failure named by a fixed diagnostic, never endpoint text.
 type AckOutcome = AckOk | AckRejected | AckRetryable | AckFailed
 
 
@@ -159,11 +153,7 @@ def _parsed_ack(media: str, body: bytes) -> AckOutcome:
 
 
 def classify_http_ack(status: int, content_type: str | None, body: bytes) -> AckOutcome:
-    """Classify a complete, bounded acknowledgment.
-
-    A 200 with an empty body succeeds; otherwise a protobuf response, or a JSON object with
-    ``success: true`` and no error, is required. Positive partial rejection is terminal;
-    zero-rejection partial success is accepted with a warning."""
+    """Classify a complete, bounded acknowledgment: an empty 200, a protobuf response, or JSON ``success: true``."""
     if status != 200:
         return _MALFORMED
     if not body:
@@ -209,18 +199,21 @@ class OtlpHttpExporter(SpanExporter):
         payload = encode_batch(spans)
         if len(payload) > MAX_ENCODE_BYTES:
             return self.ledger.record(AckFailed("OTLP_ENCODE_BOUND_EXCEEDED"))
-        body = gzip.compress(payload) if self.gzip_body else payload
+        outcome = self._deliver(gzip.compress(payload) if self.gzip_body else payload, deadline)
+        if isinstance(outcome, AckFailed) and "ACK" in outcome.diagnostic:
+            _logger.warning("Failed to export trace batch: %s", outcome.diagnostic)
+        return self.ledger.record(outcome)
+
+    def _deliver(self, body: bytes, deadline: float) -> AckOk | AckRejected | AckFailed:
+        """Send until a final outcome; exponential backoff, raised by Retry-After, stays inside the deadline."""
         attempt = 0
         while True:
             outcome = self._attempt(body, deadline, retried=attempt > 0)
             if not isinstance(outcome, AckRetryable):
-                if isinstance(outcome, AckFailed) and "ACK" in outcome.diagnostic:
-                    _logger.warning("Failed to export trace batch: %s", outcome.diagnostic)
-                return self.ledger.record(outcome)
-            # Exponential backoff, raised by Retry-After, stays inside the original deadline.
+                return outcome
             wait = max(_BACKOFF_S * 2 ** attempt, outcome.retry_after or 0.0)
             if time.monotonic() + wait >= deadline:
-                return self.ledger.record(AckFailed("OTLP_RETRY_BUDGET_EXHAUSTED"))
+                return AckFailed("OTLP_RETRY_BUDGET_EXHAUSTED")
             time.sleep(wait)
             attempt += 1
 
@@ -256,9 +249,7 @@ class OtlpHttpExporter(SpanExporter):
             chunks.append(chunk)
         return classify_http_ack(response.status_code, response.headers.get("Content-Type"), b"".join(chunks))
 
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        """Nothing is buffered here; flush success is not delivery acceptance."""
-        del timeout_millis
+    def force_flush(self, timeout_millis: int = 30000) -> bool:  # noqa: ARG002 - nothing is buffered here
         return True
 
     def shutdown(self) -> None:

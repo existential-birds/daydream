@@ -9,7 +9,7 @@ spans agree by construction. Recording failures never interrupt agent work.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from daydream import clock, ui
@@ -28,6 +28,7 @@ from daydream.backends import (
 from daydream.evidence.models import GENERIC_MODEL_LABELS, JsonObject, RequestContextRecord, TraceSink, UsageLedger
 from daydream.evidence.steps import (
     SUBSET_KEYS,
+    Turn,
     diagnostic_record,
     fold_subsets,
     interrupted_result,
@@ -58,27 +59,17 @@ _USAGE = (("prompt", "input_tokens"), ("completion", "output_tokens"), ("cached"
           ("reasoning", "reasoning_tokens"), ("cache_creation", "cache_creation_tokens"))
 
 
-@dataclass
-class _Turn:
-    """The open assistant turn; it closes at TurnEnd, Result or invocation end."""
-
-    model_name: str
-    text: list[str] = field(default_factory=list)
-    thinking: list[str] = field(default_factory=list)
-    tool_calls: list[JsonValue] = field(default_factory=list)
-    results: list[JsonValue] = field(default_factory=list)
-    metrics: JsonObject | None = None
-    unmatched: list[JsonValue] = field(default_factory=list)
-    diagnostics: list[JsonValue] = field(default_factory=list)
-    duration_ms: float | None = None
-    generation: JsonObject | None = None
+def _usage_values(event: UsageEvent) -> dict[str, float | None]:
+    """The ledger dimensions one usage event observed; unknown ones stay ``None``."""
+    values: dict[str, float | None] = {name: getattr(event.usage, key) for name, key in _USAGE}
+    return values | {"cost": event.cost_usd}
 
 
 @dataclass
 class _InFlight:
     """A started tool: its open turn, or the index of the step that turn closed into."""
 
-    turn: _Turn | None
+    turn: Turn | None
     span: object
     started_at: str  # host timestamp of the start event
     started_ns: int  # monotonic clock at start: the fallback duration
@@ -109,7 +100,7 @@ class AttemptAccumulator:
         self.models: list[str] = []
         self.providers: list[str] = []
         self.finish_reason: str | None = None
-        self._turn: _Turn | None = None
+        self._turn: Turn | None = None
         self._in_flight: dict[str, _InFlight] = {}
         self._requests: list[tuple[JsonObject, RequestContextRecord | None]] = []
         self._metered: set[str] = set()
@@ -291,30 +282,35 @@ class AttemptAccumulator:
             return
         self._metered.add(event.message_id)
         self.message_usage.append(event)
-        values = {name: getattr(event.usage, key) for name, key in _USAGE} | {"cost": event.cost_usd}
+        values = _usage_values(event)
         incoming = step_metrics({key: values[key] for key in ("prompt", "completion", "cached", "cost")},
                                 event.usage.reasoning_tokens, event.usage.cache_creation_tokens)
         target = self._turn if self._turn is not None or self.steps else self._open()
         if target is not None:
-            target.metrics = incoming if target.metrics is None else merge_metrics(target.metrics, incoming)
+            target.metrics = merge_metrics(target.metrics, incoming)
         else:
-            self._fold_into_last_step(lambda metrics: incoming if metrics is None else merge_metrics(metrics, incoming),
-                                      event.model_name)
+            self._fold_into_last_step(lambda metrics: merge_metrics(metrics, incoming), event.model_name)
         self._note_model(event.model_name)
         self._charge(values)
 
     def _total(self, event: UsageEvent) -> None:
         """Charge the positive residual of the total over this attempt's charges; unknown dimensions stay absent."""
         self.total = event
-        observed = {name: getattr(event.usage, key) for name, key in _USAGE} | {"cost": event.cost_usd}
+        observed = _usage_values(event)
         residual = {name: None if value is None else max(0, value - (getattr(self.usage, name) or 0))
                     for name, value in observed.items()}
-        billed = {key: residual[key] for key in ("prompt", "completion", "cached", "cost")}
-        delta = step_metrics(billed)
         # A subset's whole total counts until a turn metered it; afterwards only a positive excess does.
-        subsets = {key: observed[name] if getattr(self.usage, name) is None else residual[name] or None
-                   for key, name in zip(SUBSET_KEYS, ("reasoning", "cache_creation"), strict=True)}
-        turn = self._turn
+        counted = {name: observed[name] if getattr(self.usage, name) is None else residual[name] or None
+                   for name in ("reasoning", "cache_creation")}
+        subsets = {key: None if value is None else int(value)
+                   for key, value in zip(SUBSET_KEYS, counted.values(), strict=True)}
+        self._place_total(event, {key: residual[key] for key in ("prompt", "completion", "cached", "cost")}, subsets)
+        self._note_model(event.model_name)
+        self._charge(residual)
+
+    def _place_total(self, event: UsageEvent, billed: dict[str, float | None], subsets: dict[str, int | None]) -> None:
+        """Put a total's billed residual and token subsets on the open turn, a minted turn or the last step."""
+        delta, turn = step_metrics(billed), self._turn
         if turn is not None and turn.metrics is not None:
             metrics = merge_metrics(turn.metrics, delta) if any(billed.values()) else dict(turn.metrics)
             if metrics.get("cost_usd") is None and event.cost_usd is not None:
@@ -327,8 +323,6 @@ class AttemptAccumulator:
                 self._fold_into_last_step(lambda metrics: fold_subsets(metrics, unplaced), mint=False)
         elif positive := {key: value for key, value in subsets.items() if value}:
             self._fold_into_last_step(lambda metrics: fold_subsets(metrics, positive))
-        self._note_model(event.model_name)
-        self._charge(residual)
 
     def _fold_into_last_step(self, amend: Callable[[JsonObject | None], JsonObject],
                              model_name: str | None = None, *, mint: bool = True) -> None:
@@ -365,31 +359,14 @@ class AttemptAccumulator:
         flow = "" if self.recorder is None else self.recorder.run_flow.value
         return {"daydream_phase": self.phase.value, "daydream_run_flow": flow}
 
-    def _open(self) -> _Turn:
+    def _open(self) -> Turn:
         """The open turn, opened on its first event."""
         if self._turn is None:
-            self._turn = _Turn(model_name="" if self.recorder is None else self.recorder.agent_model_name)
+            self._turn = Turn(model_name="" if self.recorder is None else self.recorder.agent_model_name)
         return self._turn
 
-    def _materialize(self, turn: _Turn, step_id: int, **overrides: JsonValue) -> JsonObject:
-        extra = {**self._labels(), **overrides}
-        if turn.unmatched:
-            extra["unmatched_tool_results"] = list(turn.unmatched)
-        if turn.diagnostics:
-            extra["backend_diagnostics"] = list(turn.diagnostics)
-        if turn.duration_ms is not None:
-            extra["generation_duration_ms"] = turn.duration_ms
-        if turn.generation is not None:
-            extra["generation"] = dict(turn.generation)
-        message = "".join(turn.text)
-        reasoning = "\n".join(turn.thinking) if turn.thinking else None
-        active = bool(message or reasoning is not None or turn.tool_calls or turn.metrics is not None)
-        step: JsonObject = {
-            "step_id": step_id, "timestamp": clock.now_iso(), "source": "agent", "model_name": turn.model_name,
-            "message": message, "reasoning_content": reasoning, "tool_calls": list(turn.tool_calls) or None,
-            "observation": {"results": list(turn.results)} if turn.results else None,
-            "metrics": turn.metrics, "llm_call_count": 1 if active else 0, "extra": extra}
-        return redact_step({key: value for key, value in step.items() if value is not None})
+    def _materialize(self, turn: Turn, step_id: int, **overrides: JsonValue) -> JsonObject:
+        return turn.step(step_id, {**self._labels(), **overrides})
 
     def _close(self, boundary: str) -> None:
         """Redact and append the open turn; in-flight tools retarget to the closed step."""

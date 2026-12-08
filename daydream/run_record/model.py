@@ -332,7 +332,7 @@ class TrajectoryChecks:
         self.summaries: list[list[JsonObject]] = []
         self._known: dict[str, tuple[JsonObject, bool]] = {}
 
-    def admit(self, document: JsonValue) -> str:
+    def admit(self, document: object) -> str:
         """Check one document and return its canonical text."""
         with invalid("RunRecord"):
             if not isinstance(document, dict):
