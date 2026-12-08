@@ -65,6 +65,12 @@ _SEEN_CONTEXTS_LOCK = threading.RLock()
 _SEEN_CONTEXTS_BY_RECORDER: dict[int, tuple[weakref.ref[Any], set[str]]] = {}
 
 
+def _is_context_seen(recorder: Any, context_key: str) -> bool:
+    with _SEEN_CONTEXTS_LOCK:
+        entry = _SEEN_CONTEXTS_BY_RECORDER.get(id(recorder))
+        return entry is not None and entry[0]() is recorder and context_key in entry[1]
+
+
 def _mark_context_seen(recorder: Any, context_key: str) -> bool:
     """Return True once per distinct *context_key* for this *recorder* instance."""
     rec_id = id(recorder)
@@ -158,14 +164,8 @@ class _CostDelta:
 # ``Invocation.finish()`` for tool calls still in flight. Never formatted with
 # tool data, so it is redaction-stable.
 INCOMPLETE_CALL_CONTENT = "[interrupted: call did not complete before invocation ended]"
-
-
 _UNSUPPORTED_DIAGNOSTIC_KEY = "[UNSUPPORTED_DIAGNOSTIC_KEY]"
-
-
 _UNSUPPORTED_DIAGNOSTIC_VALUE = "[UNSUPPORTED_DIAGNOSTIC_VALUE]"
-
-
 _DIAGNOSTIC_REDACTION_FAILED = {
     "code": "diagnostic_redaction_failed",
     "message": "[DIAGNOSTIC_REDACTION_FAILED]",
@@ -206,7 +206,8 @@ def _normalize_diagnostic_record(event: "DiagnosticEvent") -> dict[str, Any]:
 
 
 def _result_extra(event: ToolResultEvent) -> dict[str, Any]:
-    """Project supplied scalar outcome metadata; never copy tool text or arguments."""
+    """Project outcome metadata and compact details (redacted at step materialization);
+    never copy result content or call args."""
     extra: dict[str, Any] = {"is_error": event.is_error}
     if event.exit_code is not None:
         extra["exit_code"] = event.exit_code
@@ -218,6 +219,8 @@ def _result_extra(event: ToolResultEvent) -> dict[str, Any]:
         extra["cancelled"] = True
     if event.truncated:
         extra["truncated"] = True
+    if event.details:
+        extra["details"] = dict(event.details)
     return extra
 
 
@@ -270,7 +273,9 @@ class Invocation:
     _host_dispatch: dict[str, int | str] | None = None
     # The recorded FailureClass of the failed attempt this attempt retries.
     _retry_failure_class: str | None = None
-    _requests: list[dict[str, Any]] = field(default_factory=list)
+    _request_records: list[tuple[dict[str, Any], tuple[str, dict[str, Any]] | None, str | None]] = field(
+        default_factory=list
+    )
     _metered_message_ids: set[str] = field(default_factory=set)
 
     def summary(self, *, partial: bool = False) -> dict[str, Any]:
@@ -296,8 +301,8 @@ class Invocation:
             summary["host_dispatch"] = dict(self._host_dispatch)
         if self._retry_failure_class is not None:
             summary["retry_failure_class"] = self._retry_failure_class
-        if self._requests:
-            summary["requests"] = redact_value(self._requests)
+        if self._request_records:
+            summary["requests"] = redact_value([entry for entry, _, _ in self._request_records])
         return summary
 
     def record_host_dispatch(self, dispatch: dict[str, int | str]) -> None:
@@ -463,76 +468,64 @@ class Invocation:
                 }
             self.steps[index] = updated_step
 
+    def flush_request_contexts(self, *, blocking: bool = True) -> bool:
+        """Persist deduplicated pending request contexts before finish or partial snapshot."""
+        for index, (entry, pending, source) in enumerate(self._request_records):
+            if pending is None:
+                continue
+            context_key, body = pending
+            if not _is_context_seen(self.recorder, context_key):
+                attrs = {"daydream.trajectory.id": self.recorder.trajectory_id,
+                         "daydream.invocation.id": self.invocation_id,
+                         "daydream.request.context_sha256": body["context_sha256"]}
+                recorded = self.recorder._record(REQUEST_CONTEXT_EVENT, body, attrs, blocking=blocking)
+                if not recorded and not blocking:
+                    return False
+                _mark_context_seen(self.recorder, context_key)
+            self._request_records[index] = (entry, None, source)
+        return True
+
     @_dispatch.register
     def _observe_request(self, event: RequestEvent) -> None:
-        # request_entry records only metadata and post-redaction digests (never raw prompt/tool text);
-        # daydream.request.context persists redacted system_prompt/tools. No env, credential, or native
-        # settings file contents are recorded.
+        # request_entry keeps metadata/digests; pending_context holds redacted prompt/tools until flush.
         backend = {PiRequestConfig: 'pi', CodexRequestConfig: 'codex', ClaudeRequestConfig: 'claude',
                    AntigravityRequestConfig: 'antigravity'}.get(type(event.config))
         request_entry: dict[str, Any] = {
-            "backend": backend,
-            "model": event.model_name,
-            "provider": event.provider_name,
-            "reasoning_effort": event.reasoning_effort,
-            "controls": request_config_controls(event.config),
+            "backend": backend, "model": event.model_name, "provider": event.provider_name,
+            "reasoning_effort": event.reasoning_effort, "controls": request_config_controls(event.config),
         }
+        pending_context: tuple[str, dict[str, Any]] | None = None
         if event.system_prompt is not None or event.tools is not None:
-            redacted_ctx = redact_request_context(event.system_prompt, event.tools)
-            system_prompt_sha256 = (
-                hashlib.sha256(redacted_ctx.system_prompt.encode("utf-8")).hexdigest()
-                if redacted_ctx.system_prompt is not None
-                else None
-            )
-            tools_sha256 = (
-                hashlib.sha256(canonical_json(redacted_ctx.tools).encode("utf-8")).hexdigest()
-                if redacted_ctx.tools is not None
-                else None
-            )
-            context_sha256 = hashlib.sha256(
-                canonical_json({
-                    "system_prompt": redacted_ctx.system_prompt,
-                    "tools": redacted_ctx.tools,
-                }).encode("utf-8")
-            ).hexdigest()
-            request_entry["context_sha256"] = context_sha256
-            request_entry["system_prompt_sha256"] = system_prompt_sha256
-            request_entry["tools_sha256"] = tools_sha256
-            if redacted_ctx.redacted:
-                request_entry["redacted"] = True
-                request_entry["redacted_surfaces"] = list(redacted_ctx.redacted_surfaces)
-                if redacted_ctx.redaction_failed:
-                    request_entry["redaction_failed"] = True
-            context_key = (
-                f"{context_sha256}:{int(redacted_ctx.redacted)}:"
-                f"{','.join(redacted_ctx.redacted_surfaces)}:{int(redacted_ctx.redaction_failed)}"
-            )
-            if _mark_context_seen(self.recorder, context_key):
-                body: dict[str, Any] = {
-                    "context_sha256": context_sha256,
-                    "system_prompt_sha256": system_prompt_sha256,
-                    "tools_sha256": tools_sha256,
-                    "system_prompt": redacted_ctx.system_prompt,
-                    "tools": redacted_ctx.tools,
-                }
-                if redacted_ctx.redacted:
-                    extra: dict[str, Any] = {
-                        "redacted": True,
-                        "redacted_surfaces": list(redacted_ctx.redacted_surfaces),
-                    }
-                    if redacted_ctx.redaction_failed:
-                        extra["redaction_failed"] = True
-                    body["extra"] = extra
-                self.recorder._record(
-                    REQUEST_CONTEXT_EVENT,
-                    body,
-                    {
-                        "daydream.trajectory.id": self.recorder.trajectory_id,
-                        "daydream.invocation.id": self.invocation_id,
-                        "daydream.request.context_sha256": context_sha256,
-                    },
-                )
-        self._requests.append(request_entry)
+            redacted = redact_request_context(event.system_prompt, event.tools)
+            prompt_sha = (hashlib.sha256(redacted.system_prompt.encode("utf-8")).hexdigest()
+                          if redacted.system_prompt is not None else None)
+            tools_sha = (hashlib.sha256(canonical_json(redacted.tools).encode("utf-8")).hexdigest()
+                         if redacted.tools is not None else None)
+            ctx_sha = hashlib.sha256(canonical_json(
+                {"system_prompt": redacted.system_prompt, "tools": redacted.tools}
+            ).encode("utf-8")).hexdigest()
+            request_entry.update(context_sha256=ctx_sha, system_prompt_sha256=prompt_sha, tools_sha256=tools_sha)
+            body: dict[str, Any] = {"context_sha256": ctx_sha, "system_prompt_sha256": prompt_sha,
+                                    "tools_sha256": tools_sha, "system_prompt": redacted.system_prompt,
+                                    "tools": redacted.tools}
+            if redacted.redacted:
+                flags: dict[str, Any] = {"redacted": True, "redacted_surfaces": list(redacted.redacted_surfaces)}
+                if redacted.redaction_failed:
+                    flags["redaction_failed"] = True
+                request_entry.update(flags)
+                body["extra"] = dict(flags)
+            surfaces_key = ",".join(redacted.redacted_surfaces)
+            key = f"{ctx_sha}:{int(redacted.redacted)}:{surfaces_key}:{int(redacted.redaction_failed)}"
+            pending_context = (key, body)
+        record = (request_entry, pending_context, event.system_prompt_source)
+        if (
+            event.system_prompt_source == "native"
+            and self._request_records
+            and self._request_records[-1][2] == "configured"
+        ):
+            self._request_records[-1] = record
+            return
+        self._request_records.append(record)
 
     @_dispatch.register
     def _observe_metrics(self, event: MetricsEvent) -> None:
@@ -623,17 +616,20 @@ class Invocation:
         }
         if d["_backend_diagnostics"]:
             extra["backend_diagnostics"] = list(d["_backend_diagnostics"])
+        message = "".join(d["_text_chunks"])
+        reasoning = "\n".join(d["_thinking_chunks"]) if d["_thinking_chunks"] else None
+        has_llm_activity = bool(message or reasoning is not None or d["_tool_calls"] or d["_metrics"] is not None)
         step: Step = {
             "step_id": step_id,
             "timestamp": timeutil.now_iso(),
             "source": "agent",
             "model_name": d["_model_name"],
-            "message": "".join(d["_text_chunks"]),
-            "reasoning_content": "\n".join(d["_thinking_chunks"]) if d["_thinking_chunks"] else None,
+            "message": message,
+            "reasoning_content": reasoning,
             "tool_calls": [dict(call) for call in d["_tool_calls"]] or None,
             "observation": {"results": list(d["_observation_results"])} if d["_observation_results"] else None,
             "metrics": d["_metrics"],
-            "llm_call_count": 1,
+            "llm_call_count": 1 if has_llm_activity else 0,
             "extra": extra,
         }
         return redact_step({key: value for key, value in step.items() if value is not None})
@@ -674,7 +670,7 @@ class Invocation:
         and the equality between summed step usage and final usage."""
         for idx in range(len(self.steps) - 1, -1, -1):
             step = self.steps[idx]
-            if step["source"] != "agent":
+            if step["source"] != "agent" or step.get("llm_call_count") == 0:
                 continue
             metrics = incoming if step.get("metrics") is None else _merge_metrics(step["metrics"], incoming)
             updated = {**step, "metrics": metrics}
@@ -733,6 +729,7 @@ class Invocation:
 
         On every terminal path, drain generation drafts exactly once at their sealed
         historical ends and close billing ownership."""
+        self.flush_request_contexts()
         self._close_open_step("invocation_end")
         self._emit_incomplete_call_markers()
         self._generation_ledger.finalize()

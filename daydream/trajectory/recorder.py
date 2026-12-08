@@ -336,13 +336,14 @@ class EvidenceRecorder:
         for event_name, body, attributes in pending:
             writer.append(event_name, body, attributes)
 
-    def _record(self, event_name: str, body: Any, attributes: dict[str, Any] | None = None) -> None:
-        self._recorded += 1
+    def _record(self, event_name: str, body: Any, attributes: dict[str, Any] | None = None, *,
+                blocking: bool = True) -> bool:
         if self._writer is None:
-            # Identity recorded before the run enters (its profile) follows the open record.
             self._pending.append((event_name, body, attributes))
-            return
-        self._writer.append(event_name, body, attributes)
+        elif not self._writer.append(event_name, body, attributes, blocking=blocking):
+            return False
+        self._recorded += 1
+        return True
 
     @property
     def _journal(self) -> JournalWriter:
@@ -630,9 +631,10 @@ class EvidenceRecorder:
     def _snapshot_body(self) -> dict[str, Any] | None:
         """In-flight invocations, dispatches and child forks; ``None`` when they cannot be captured."""
         try:
-            next_id = self._step_id_counter + 1
-            active: list[dict[str, Any]] = []
+            next_id, active = self._step_id_counter + 1, []
             for invocation in self._active_invocations:
+                if not invocation.flush_request_contexts(blocking=False):
+                    return None
                 active.append({"summary": invocation.summary(partial=True),
                                "steps": invocation.snapshot_steps(snapshot_step_id=next_id)})
                 if invocation._open_step_dict is not None:
@@ -645,10 +647,8 @@ class EvidenceRecorder:
                 **({"fork_id": child.trajectory_id, "dispatch_id": child.trajectory_id.rsplit(":fork:", 1)[0]}
                    if ":fork:" in child.trajectory_id else {}),
             } for child in registry._active.values() if child.parent is self]
-            body = redact_value({
-                "active_invocations": active, "active_dispatches": self._partial_dispatch_summaries(),
-                "active_forks": forks, "final_metrics": self.usage.final_metrics(self._step_count),
-            })
+            body = redact_value({"active_invocations": active, "active_dispatches": self._partial_dispatch_summaries(),
+                                 "active_forks": forks, "final_metrics": self.usage.final_metrics(self._step_count)})
             if not isinstance(body, dict):
                 raise TypeError("snapshot redaction returned a non-object")
             return body
