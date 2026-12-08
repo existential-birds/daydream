@@ -11,17 +11,17 @@ import copy
 import hashlib
 import json
 import logging
-from collections.abc import Sequence
-from dataclasses import dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-import jsonschema
+from pydantic import BeforeValidator, Field, JsonValue, TypeAdapter, ValidationError, model_validator
 
+from daydream.committed_review_model import head_line
 from daydream.git.models import RepoId
-from daydream.immutable_review import IMMUTABLE_REVIEW_INPUT_SCHEMA, validate_immutable_input
-from daydream.json_utils import atomic_write_bytes, validate_json_schema
-from daydream.output_schema import strict_object
+from daydream.immutable_review import validate_immutable_input
+from daydream.json_utils import atomic_write_bytes
+from daydream.repo_config import StrictModel
+from daydream.review_output import ReviewContext
 from daydream.review_publish.models import (
     FindingPlacement,
     PRInfo,
@@ -30,184 +30,199 @@ from daydream.review_publish.models import (
     placement_from_entry,
 )
 from daydream.review_publish.placement import place_findings
-from daydream.review_result import validate_terminal_result
+from daydream.review_result import TerminalResult, validate_terminal_result
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping, Sequence
+    from pathlib import Path
+
     from daydream.committed_review_model import Claim, SealedReview
     from daydream.git.repo import GitRepo
-    from daydream.review_result import AnalyzedSubject
 
 FINDINGS_SCHEMA_VERSION = 8
 IMMUTABLE_FINDINGS_SCHEMA_VERSION = 9
-
 MAX_ARTIFACT_BYTES = 1_048_576
-MAX_RAW_ARTIFACT_BYTES = MAX_ARTIFACT_BYTES
+# Verification artifacts dropped first to fit the cap; the test verdict goes last.
+_KEEP_PRIORITY = {"test-verdict.json": 2, "remote-ci-verdict.json": 1}
+_PLACEMENT_ORDER = ("inline", "file", "body")
 
-
-def _enforce_max_artifact_bytes(size: int, limit: int = MAX_ARTIFACT_BYTES) -> None:
-    if size > limit:
-        raise FindingsValidationError(
-            f"artifact size check failed: {size} bytes exceeds the {limit}-byte cap"
-        )
-
-_FINDING_PROPERTIES = {
-    'fingerprint': {'type': 'string', 'pattern': '^[0-9a-f]{64}$'},
-    **{name: {'type': 'string'} for name in ('path', 'title', 'body')},
-    'line': {'type': ['integer', 'null']}, 'placement': {'enum': ['inline', 'file', 'body']},
-    **{name: {'type': ['string', 'null']} for name in ('severity', 'confidence')},
-}
-FINDINGS_SCHEMA: dict[str, Any] = strict_object({
-    'schema_version': {'const': FINDINGS_SCHEMA_VERSION}, 'repo': {'type': 'string'},
-    'pr_number': {'type': 'integer'}, 'head_sha': {'type': 'string'},
-    'run_info': {'type': ['string', 'null']},
-    'review_warnings': {'type': 'array', 'items': {'type': 'string'}},
-    'findings': {'type': 'array', 'items': strict_object(_FINDING_PROPERTIES)},
-    # Typed by validate_terminal_result and ReviewContext in _validate_artifact.
-    'terminal_result': {'type': 'object'},
-    'review_context': {'type': 'object'},
-})
-FINDINGS_SCHEMA['required'].remove('review_context')
-IMMUTABLE_FINDINGS_SCHEMA = copy.deepcopy(FINDINGS_SCHEMA)
-IMMUTABLE_FINDINGS_SCHEMA['properties'].update({
-    'schema_version': {'const': IMMUTABLE_FINDINGS_SCHEMA_VERSION},
-    'immutable_input': IMMUTABLE_REVIEW_INPUT_SCHEMA,
-})
-IMMUTABLE_FINDINGS_SCHEMA['required'].append('immutable_input')
-
-
-def _validate_immutable_binding(data: dict[str, Any], revision: AnalyzedSubject) -> None:
-    """Keep captured PR provenance distinct from the locally analyzed revision."""
-    immutable = data['immutable_input']
-    validate_immutable_input(immutable)
-    provenance, materialization = immutable['provenance'], immutable['materialization']
-    for outer, captured in (('repo', 'repository'), ('pr_number', 'pr_number'), ('head_sha', 'head_sha')):
-        if data[outer] != provenance[captured]:
-            raise ValueError(f'findings {outer} differs from captured provenance')
-    for analyzed, local in (('head_sha', 'head_sha'), ('merge_base_sha', 'comparison_base_sha'),
-                            ('diff_key', 'review_diff_key')):
-        if getattr(revision, analyzed) != materialization[local]:
-            raise ValueError(f'findings analyzed {analyzed} differs from immutable materialization')
-
-
-def _validate_artifact(data: Any) -> None:
-    """Validate the current envelope and its coverage semantics."""
-    version = data.get("schema_version") if isinstance(data, dict) else None
-    if type(version) is not int or version not in (FINDINGS_SCHEMA_VERSION, IMMUTABLE_FINDINGS_SCHEMA_VERSION):
-        raise FindingsValidationError(f"artifact failed schema validation: unsupported schema version {version!r}")
-    try:
-        validate_json_schema(data, IMMUTABLE_FINDINGS_SCHEMA if version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
-                            else FINDINGS_SCHEMA)
-        immutable = version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
-        terminal = validate_terminal_result(data["terminal_result"],
-                                            expected_head_sha=None if immutable else data["head_sha"])
-        if terminal.analyzed_revision.kind in {'local', 'worktree'}:
-            raise ValueError('working-tree findings cannot be relabeled as a committed PR artifact')
-        if immutable:
-            _validate_immutable_binding(data, terminal.analyzed_revision)
-        if not terminal.projection_valid and data["findings"]:
-            raise ValueError("untrustworthy projection must not contain findings")
-        if 'review_context' in data:
-            from daydream.review_output import ReviewContext
-
-            ReviewContext.model_validate(data['review_context'], strict=False)
-
-    except (jsonschema.ValidationError, ValueError) as exc:
-        message = exc.message if isinstance(exc, jsonschema.ValidationError) else str(exc).splitlines()[0]
-        raise FindingsValidationError(f"artifact failed schema validation: {message}") from exc
+Artifact = dict[str, object]
+JsonObject = dict[str, JsonValue]
 
 
 class FindingsValidationError(Exception):
     """Artifact read/write size, parse, schema or event-binding validation failed."""
 
 
-@dataclass
-class FindingsArtifact:
+class _Entry(StrictModel):
+    fingerprint: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    path: str
+    title: str
+    body: str
+    line: int | None
+    placement: Literal["inline", "file", "body"]
+    severity: str | None
+    confidence: str | None
+
+
+_ENTRIES = TypeAdapter(list[_Entry])
+
+
+def _placements(entries: object) -> tuple[FindingPlacement, ...]:
+    return tuple(placement_from_entry(entry.model_dump()) for entry in _ENTRIES.validate_python(entries))
+
+
+class FindingsArtifact(StrictModel):
     """Event-bound findings for the privileged poster.
 
-    review_warnings block approval/stale resolution but permit surviving findings.
+    review_warnings block approval/stale resolution but permit surviving findings. The terminal
+    result and review context are typed by their owners; immutable input is required exactly
+    by schema 9 and binds captured provenance apart from the locally analyzed revision.
     """
 
+    schema_version: Literal[8, 9]
     repo: str
     pr_number: int
     head_sha: str
     run_info: str | None
-    findings: tuple[FindingPlacement, ...]
-    terminal_result: dict[str, Any]
-    review_warnings: tuple[str, ...] = ()
-    schema_version: int = FINDINGS_SCHEMA_VERSION
-    review_context: dict[str, Any] | None = None
-    immutable_input: dict[str, Any] | None = None
+    review_warnings: Annotated[tuple[str, ...], Field(strict=False)]
+    findings: Annotated[tuple[FindingPlacement, ...], BeforeValidator(_placements)]
+    terminal_result: JsonObject
+    review_context: JsonObject | None = None
+    immutable_input: JsonObject | None = None
+
+    @property
+    def terminal(self) -> TerminalResult:
+        return validate_terminal_result(self.terminal_result)
 
     @property
     def analysis_complete(self) -> bool:
         """Only explicit validated code review evidence establishes completeness."""
-        return bool(self.terminal_result["analysis_state"] == "complete")
+        return self.terminal.analysis_state == "complete"
 
     @property
     def coverage_notice(self) -> tuple[str, ...]:
         """Render typed incomplete/failed coverage for review notices."""
-        if self.analysis_complete:
-            return ()
-        state = self.terminal_result["analysis_state"]
-        reasons = ", ".join(self.terminal_result["reason_codes"])
-        return (f"Review analysis is {state}; required coverage was not completed ({reasons}).",)
+        state, reasons = self.terminal.analysis_state, ", ".join(self.terminal.reason_codes)
+        return (
+            ()
+            if state == "complete"
+            else (f"Review analysis is {state}; required coverage was not completed ({reasons}).",)
+        )
+
+    @model_validator(mode="after")
+    def _coverage_semantics(self) -> Self:
+        immutable = self.schema_version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
+        terminal = validate_terminal_result(
+            self.terminal_result, expected_head_sha=None if immutable else self.head_sha
+        )
+        if terminal.analyzed_revision.kind in {"local", "worktree"}:
+            raise ValueError("working-tree findings cannot be relabeled as a committed PR artifact")
+        if immutable != (self.immutable_input is not None):
+            raise ValueError("immutable input is required exactly by the immutable schema version")
+        if self.immutable_input is not None:
+            self._check_immutable_binding(terminal)
+        if not terminal.projection_valid and self.findings:
+            raise ValueError("untrustworthy projection must not contain findings")
+        if self.review_context is not None:
+            ReviewContext.model_validate(self.review_context, strict=False)
+        return self
+
+    def _check_immutable_binding(self, terminal: TerminalResult) -> None:
+        immutable = validate_immutable_input(self.immutable_input)
+        provenance, local, revision = immutable["provenance"], immutable["materialization"], terminal.analyzed_revision
+        captured = (provenance["repository"], provenance["pr_number"], provenance["head_sha"])
+        if (self.repo, self.pr_number, self.head_sha) != captured:
+            raise ValueError("findings identity differs from captured provenance")
+        materialized = (local["head_sha"], local["comparison_base_sha"], local["review_diff_key"])
+        if (revision.head_sha, revision.merge_base_sha, revision.diff_key) != materialized:
+            raise ValueError("findings analyzed revision differs from immutable materialization")
 
 
-def build_findings_artifact(
-    git: GitRepo,
-    pr: PRInfo,
-    findings: Sequence[ReviewFinding],
-    *,
-    run_info: str | None,
-    review_warnings: tuple[str, ...] = (),
-    review_context: dict[str, Any] | None = None,
-    terminal_result: dict[str, Any],
-    snapshot_diff: str,
-    frozen_only: bool = False,
-    immutable_input: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+@dataclass(frozen=True)
+class Handoff:
+    """What the analysis hands over besides placed findings; ``frozen_only`` forbids live Git reads."""
+
+    terminal_result: JsonObject
+    snapshot_diff: str
+    run_info: str | None = None
+    review_warnings: tuple[str, ...] = ()
+    review_context: JsonObject | None = None
+    immutable_input: JsonObject | None = None
+    frozen_only: bool = False
+
+
+def _validate_artifact(data: object) -> FindingsArtifact:
+    """Validate the current envelope and its coverage semantics."""
+    version = data.get("schema_version") if isinstance(data, dict) else None
+    if type(version) is not int or version not in (FINDINGS_SCHEMA_VERSION, IMMUTABLE_FINDINGS_SCHEMA_VERSION):
+        raise FindingsValidationError(f"artifact failed schema validation: unsupported schema version {version!r}")
+    try:
+        return FindingsArtifact.model_validate(data)
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        location = ".".join(str(part) for part in error["loc"])
+        raise FindingsValidationError(f"artifact failed schema validation: {location}: {error['msg']}") from exc
+
+
+def build_findings_artifact(git: GitRepo, pr: PRInfo, findings: Sequence[ReviewFinding], handoff: Handoff) -> Artifact:
     """Place findings against the captured diff in ``git`` and produce the handoff artifact.
 
     Inline findings retain their posted lines; file/body findings have line=None. Immutable
     callers pass the prepared source's repository and the validated input; placement reads
     its local commits while the envelope keeps the captured identity.
     """
-    if frozen_only and (
-            hashlib.sha256(snapshot_diff.encode()).hexdigest() != terminal_result['analyzed_revision']['diff_key']):
-        raise FindingsValidationError('frozen findings placement requires the bound snapshot diff')
-    artifact: dict[str, Any] = {
-        "schema_version": IMMUTABLE_FINDINGS_SCHEMA_VERSION if immutable_input is not None else FINDINGS_SCHEMA_VERSION,
-        "repo": pr.slug, "pr_number": pr.number, "head_sha": pr.head_sha, "run_info": run_info,
-        "findings": [], "review_warnings": list(review_warnings),
-        "terminal_result": copy.deepcopy(terminal_result),
-        **({"review_context": copy.deepcopy(review_context)} if review_context is not None else {}),
-        **({"immutable_input": copy.deepcopy(immutable_input)} if immutable_input is not None else {}),
-    }
+    diff_key = hashlib.sha256(handoff.snapshot_diff.encode()).hexdigest()
+    if handoff.frozen_only and diff_key != validate_terminal_result(handoff.terminal_result).analyzed_revision.diff_key:
+        raise FindingsValidationError("frozen findings placement requires the bound snapshot diff")
+    immutable = handoff.immutable_input
+    version = FINDINGS_SCHEMA_VERSION if immutable is None else IMMUTABLE_FINDINGS_SCHEMA_VERSION
+    artifact: Artifact = {"schema_version": version, "repo": pr.slug, "pr_number": pr.number, "head_sha": pr.head_sha}
+    # asdict deep-copies; optional context and immutable input appear only when present.
+    copied = {key: value for key, value in asdict(handoff).items() if key not in {"snapshot_diff", "frozen_only"}}
+    artifact |= {key: value for key, value in copied.items() if value is not None or key == "run_info"}
     head_sha = pr.head_sha
-    if immutable_input is not None:
-        _validate_artifact(artifact)
-        head_sha = immutable_input['materialization']['head_sha']
-    placements = place_findings(git, head_sha, findings, diff=snapshot_diff, frozen_only=frozen_only)
-    artifact['findings'] = [placement_entry(placement) for placement in _ordered(placements)]
+    if immutable is not None:
+        _validate_artifact(artifact | {"findings": []})
+        head_sha = validate_immutable_input(immutable)["materialization"]["head_sha"]
+    placements = place_findings(git, head_sha, findings, diff=handoff.snapshot_diff, frozen_only=handoff.frozen_only)
+    artifact["findings"] = [placement_entry(placement) for placement in _ordered(placements)]
     return artifact
 
 
 def _ordered(placements: Sequence[FindingPlacement]) -> list[FindingPlacement]:
     """Inline, then file, then body placements, each in finding order."""
-    return sorted(placements, key=lambda placement: ("inline", "file", "body").index(placement.kind))
+    return sorted(placements, key=lambda placement: _PLACEMENT_ORDER.index(placement.kind))
 
 
-def committed_finding_item(claim: Claim) -> dict[str, Any]:
-    """Project one confirmed committed claim onto a canonical item, inventing no confidence or lens."""
+def committed_finding_item(claim: Claim) -> dict[str, object]:
+    """Project one confirmed claim onto a canonical item at its head line, inventing no confidence or lens.
+
+    Every consumer reads the line as a head line, so a location only the old side has carries none."""
     payload = claim.payload
-    rationale = "\n\n".join([payload.claim, f"**Trigger:** {payload.trigger}",
-                             f"**Consequence:** {payload.consequence}", f"**Supporting grounds:** {payload.grounds}"])
-    return {"id": claim.id, "uid": claim.uid, "item_uid": claim.item_uid, "source_uids": [claim.uid],
-            "file": payload.file, "line": payload.line, "description": claim.title, "rationale": rationale,
-            "severity": payload.severity}
+    rationale = (
+        f"{payload.claim}\n\n**Trigger:** {payload.trigger}\n\n**Consequence:** {payload.consequence}"
+        f"\n\n**Supporting grounds:** {payload.grounds}"
+    )
+    return {
+        "id": claim.id,
+        "uid": claim.uid,
+        "item_uid": claim.item_uid,
+        "source_uids": [claim.uid],
+        "file": payload.file,
+        "line": head_line(claim),
+        "description": claim.title,
+        "rationale": rationale,
+        "severity": payload.severity,
+    }
 
 
-def build_committed_findings_artifact(git: GitRepo, sealed: SealedReview, *, snapshot_diff: str) -> dict[str, Any]:
+def _committed_findings(sealed: SealedReview) -> list[ReviewFinding]:
+    """Confirmed claims as findings; committed claims always cite a file."""
+    return [finding for claim in sealed.findings if (finding := ReviewFinding.from_item(committed_finding_item(claim)))]
+
+
+def build_committed_findings_artifact(git: GitRepo, sealed: SealedReview, *, snapshot_diff: str) -> Artifact:
     """Project a sealed immutable review through placement in the prepared source ``git``.
 
     Unresolved concerns and native diagnostics remain in the paired committed result;
@@ -218,88 +233,108 @@ def build_committed_findings_artifact(git: GitRepo, sealed: SealedReview, *, sna
         raise FindingsValidationError("committed findings require an immutable result")
     if hashlib.sha256(snapshot_diff.encode()).hexdigest() != sealed.subject.diff_key:
         raise FindingsValidationError("committed findings differ from the captured review diff")
-    original = immutable["provenance"]
+    original = validate_immutable_input(immutable)["provenance"]
     repo = RepoId.require(original["repository"])
-    pr = PRInfo(original["pr_number"], original["head_sha"], original["comparison_base_sha"],
-                "", "", repo.owner, repo.name, "")
-    return build_findings_artifact(
-        git, pr, _committed_findings(sealed), run_info=f"Committed review {sealed.run_id}",
-        terminal_result=sealed.terminal_result.model_dump(mode="json"), snapshot_diff=snapshot_diff,
-        immutable_input=immutable)
+    pr = PRInfo(original["pr_number"], original["head_sha"], original["comparison_base_sha"], "", "",
+                repo.owner, repo.name, "")  # fmt: skip
+    terminal = sealed.terminal_result.model_dump(mode="json")
+    handoff = Handoff(terminal, snapshot_diff, run_info=f"Committed review {sealed.run_id}", immutable_input=immutable)
+    return build_findings_artifact(git, pr, _committed_findings(sealed), handoff)
 
 
-def _committed_findings(sealed: SealedReview) -> list[ReviewFinding]:
-    """Confirmed claims as findings; placement reads head lines, so an old-side-only location carries none."""
-    from daydream.committed_review_model import head_line
-
-    findings = []
-    for claim in sealed.findings:
-        finding = ReviewFinding.from_item({**committed_finding_item(claim), "line": head_line(claim)})
-        assert finding is not None, "committed claims always cite a file"
-        findings.append(finding)
-    return findings
-
-
-def classify_committed_findings(git: GitRepo, sealed: SealedReview, *, snapshot_diff: str) -> list[dict[str, Any]]:
+def classify_committed_findings(git: GitRepo, sealed: SealedReview, *, snapshot_diff: str) -> list[Artifact]:
     """Project confirmed committed findings onto placed canonical items in ``git``'s analyzed head."""
     placements = place_findings(git, sealed.subject.head_sha, _committed_findings(sealed), diff=snapshot_diff)
-    return [{"item_uid": placement.finding.item_uid, "source_uids": list(placement.finding.source_uids),
-             **placement_entry(placement)} for placement in _ordered(placements)]
+    return [
+        {"item_uid": p.finding.item_uid, "source_uids": list(p.finding.source_uids), **placement_entry(p)}
+        for p in _ordered(placements)
+    ]
 
 
-def write_findings_artifact(path: Path, artifact: dict[str, Any]) -> None:
-    """Write UTF-8 JSON with parent creation, enforcing the cap on exact output bytes.
+def _payload(artifact: object) -> bytes:
+    """Use the exact published encoding for both capacity checks and final bytes."""
+    return (json.dumps(artifact, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
-    Over the cap, the writer drops optional parts in a fixed order, each only while still over: its
-    review context (trimmed, then whole), then warnings. Findings and coverage always stay.
-    """
+
+def _enforce_cap(size: int) -> None:
+    if size > (cap := MAX_ARTIFACT_BYTES):
+        raise FindingsValidationError(f"artifact size check failed: {size} bytes exceeds the {cap}-byte cap")
+
+
+def _smaller_contexts(context: JsonObject) -> Iterator[JsonObject]:
+    """Successively smaller review contexts: the author's prose, then verification artifacts one by one."""
+    context = copy.deepcopy(context)
+    if context.get("author_reported") is not None:
+        context["author_reported"] = None
+        yield context
+    verification = context["verification"]
+    assert isinstance(verification, dict), "validated by ReviewContext"
+    while isinstance(value := verification["value"], dict) and value:
+        name = min(value, key=lambda key: (_KEEP_PRIORITY.get(key, 0), key))
+        omitted = verification.setdefault("omitted_artifacts", [])
+        assert isinstance(omitted, list)
+        if name not in omitted:
+            if len(omitted) == 16:
+                return
+            omitted.append(name)
+        value.pop(name)
+        verification.update(value=value or None, status="failed")
+        yield context
+
+
+def _fitted_payload(artifact: Artifact) -> bytes:
+    """Fit the cap by dropping optional parts in order, each only while still over: the review context
+    (trimmed, then whole), then warnings. Findings and coverage always stay."""
+    payload = _payload(artifact)
+    if len(payload) <= MAX_ARTIFACT_BYTES:
+        return payload
+    core = {key: value for key, value in artifact.items() if key != "review_context"}
+    dropped = ["review context"] if "review_context" in artifact else []
+    if core["review_warnings"] and len(_payload(core)) > MAX_ARTIFACT_BYTES:
+        core["review_warnings"] = []
+        dropped.append("review warnings")
+    payload = _payload(core)
+    _enforce_cap(len(payload))
+    logging.getLogger(__name__).warning("Optional %s omitted to fit the findings artifact budget", ", ".join(dropped))
+    context = artifact.get("review_context")
+    if dropped == ["review context"] and isinstance(context, dict):
+        for smaller in _smaller_contexts(context):
+            if len(fitted := _payload({**core, "review_context": smaller})) <= MAX_ARTIFACT_BYTES:
+                return fitted
+    return payload
+
+
+def write_findings_artifact(path: Path, artifact: Artifact) -> None:
+    """Validate and atomically write UTF-8 JSON, enforcing the cap on exact output bytes."""
     try:
         _validate_artifact(artifact)
-        payload = _artifact_payload(artifact)
-        if len(payload) > MAX_ARTIFACT_BYTES:
-            core = {key: value for key, value in artifact.items() if key != 'review_context'}
-            dropped = ['review context'] if 'review_context' in artifact else []
-            if core['review_warnings'] and len(_artifact_payload(core)) > MAX_ARTIFACT_BYTES:
-                core['review_warnings'] = []
-                dropped.append('review warnings')
-            core_payload = _artifact_payload(core)
-            _enforce_max_artifact_bytes(len(core_payload))
-            if dropped != ['review context']:
-                payload = core_payload
-            else:
-                fitted = {**core, 'review_context': copy.deepcopy(artifact['review_context'])}
-                context = fitted['review_context']
-                while len(payload) > MAX_ARTIFACT_BYTES:
-                    verification = context['verification']
-                    if context['author_reported'] is not None:
-                        context['author_reported'] = None
-                    elif verification['value']:
-                        priority = {'test-verdict.json': 2, 'remote-ci-verdict.json': 1}
-                        name = min(verification['value'], key=lambda key: (priority.get(key, 0), key))
-                        omitted = verification.setdefault('omitted_artifacts', [])
-                        if name not in omitted:
-                            if len(omitted) == 16:
-                                payload = core_payload
-                                break
-                            omitted.append(name)
-                        verification['value'].pop(name)
-                        verification['value'] = verification['value'] or None
-                        verification['status'] = 'failed'
-                    else:
-                        payload = core_payload
-                        break
-                    payload = _artifact_payload(fitted)
-            logging.getLogger(__name__).warning('Optional %s omitted to fit the findings artifact budget',
-                                                ', '.join(dropped))
-        _enforce_max_artifact_bytes(len(payload))
-        atomic_write_bytes(path, payload)
+        atomic_write_bytes(path, _fitted_payload(artifact))
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         raise FindingsValidationError(f"artifact write failed: {path}: {exc}") from exc
 
 
-def _artifact_payload(artifact: dict[str, Any]) -> bytes:
-    """Use the exact published encoding for both capacity checks and final bytes."""
-    return (json.dumps(artifact, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+def _read_capped(path: Path) -> object:
+    """Check size before reading, bound the read itself, then decode and parse."""
+    try:
+        _enforce_cap(path.stat().st_size)
+        with path.open("rb", buffering=0) as stream:
+            captured = stream.read(MAX_ARTIFACT_BYTES + 1)
+        _enforce_cap(len(captured))
+        raw = captured.decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise FindingsValidationError(f"artifact read failed: {path}: {exc}") from exc
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise FindingsValidationError(f"artifact JSON parse failed: {exc}") from exc
+
+
+def _check_bindings(declared: Mapping[str, object], expected: dict[str, object]) -> None:
+    for name, value in expected.items():
+        if value is None:
+            raise FindingsValidationError(f"immutable artifact requires independently trusted {name}")
+        if declared[name] != value:
+            raise FindingsValidationError(f"artifact {name} {declared[name]!r} does not match trusted {name} {value!r}")
 
 
 def load_findings_artifact(
@@ -308,72 +343,27 @@ def load_findings_artifact(
     expected_repo: str,
     expected_pr_number: int,
     expected_head_sha: str,
-    expected_run_id: str | None = None,
     expected_base_sha: str | None = None,
     expected_comparison_sha: str | None = None,
 ) -> FindingsArtifact:
     """Validate untrusted output against event facts before privileged posting.
 
-    Check size before reading, then JSON, schema and independently trusted identity.
     Immutable artifacts additionally require requested base and comparison facts;
     their captured provenance never supplies publisher authority.
     """
+    data = _read_capped(path)
+    artifact = _validate_artifact(data)
     try:
-        size = path.stat().st_size
-        _enforce_max_artifact_bytes(size, MAX_RAW_ARTIFACT_BYTES)
-        with path.open('rb', buffering=0) as stream:
-            captured = stream.read(MAX_RAW_ARTIFACT_BYTES + 1)
-        _enforce_max_artifact_bytes(len(captured), MAX_RAW_ARTIFACT_BYTES)
-        raw = captured.decode('utf-8')
-    except (OSError, UnicodeError) as exc:
-        raise FindingsValidationError(f"artifact read failed: {path}: {exc}") from exc
-
-    try:
-        data = json.loads(raw)
+        _enforce_cap(len(_payload(data)))
     except (ValueError, RecursionError) as exc:
-        raise FindingsValidationError(f"artifact JSON parse failed: {exc}") from exc
-
-    _validate_artifact(data)
-    try:
-        _enforce_max_artifact_bytes(len(_artifact_payload(data)))
-    except (ValueError, TypeError, RecursionError) as exc:
-        raise FindingsValidationError(f'artifact size encoding failed: {exc}') from exc
-
-    if data['schema_version'] == IMMUTABLE_FINDINGS_SCHEMA_VERSION and (
-        type(expected_pr_number) is not int or expected_pr_number <= 0
-    ):
-        raise FindingsValidationError('immutable publisher requires an exact positive trusted PR number')
-
-    for field_name, expected in (
-        ("repo", expected_repo),
-        ("pr_number", expected_pr_number),
-        ("head_sha", expected_head_sha),
-    ):
-        declared = data[field_name]
-        if declared != expected:
-            raise FindingsValidationError(
-                f"artifact {field_name} {declared!r} does not match event-derived {field_name} {expected!r}"
-            )
-
-    if data['schema_version'] == IMMUTABLE_FINDINGS_SCHEMA_VERSION:
-        provenance = data['immutable_input']['provenance']
-        for field_name, expected_binding in (('requested_base_sha', expected_base_sha),
-                                             ('comparison_base_sha', expected_comparison_sha)):
-            if expected_binding is None:
-                raise FindingsValidationError(f'immutable artifact requires independently trusted {field_name}')
-            if provenance[field_name] != expected_binding:
-                raise FindingsValidationError(
-                    f'artifact {field_name} {provenance[field_name]!r} does not match trusted '
-                    f'{field_name} {expected_binding!r}'
-                )
-
-    if expected_run_id is not None:
-        declared = data["terminal_result"].get("run_id")
-        if declared != expected_run_id:
-            raise FindingsValidationError(
-                f"artifact run_id {declared!r} does not match expected run_id {expected_run_id!r}"
-            )
-
-    return FindingsArtifact(**{**data, 'findings': tuple(placement_from_entry(entry) for entry in data['findings']),
-                               'review_warnings': tuple(data['review_warnings'])})
-
+        raise FindingsValidationError(f"artifact size encoding failed: {exc}") from exc
+    declared = {"repo": artifact.repo, "pr_number": artifact.pr_number, "head_sha": artifact.head_sha}
+    _check_bindings(declared, {"repo": expected_repo, "pr_number": expected_pr_number, "head_sha": expected_head_sha})
+    if artifact.immutable_input is not None:
+        if type(expected_pr_number) is not int or expected_pr_number <= 0:
+            raise FindingsValidationError("immutable publisher requires an exact positive trusted PR number")
+        _check_bindings(
+            validate_immutable_input(artifact.immutable_input)["provenance"],
+            {"requested_base_sha": expected_base_sha, "comparison_base_sha": expected_comparison_sha},
+        )
+    return artifact

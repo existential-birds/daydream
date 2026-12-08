@@ -1,4 +1,4 @@
-"""Shared atomic JSON/byte writers and tolerant model-output JSON extraction."""
+"""Shared atomic JSON/byte writers and tolerant, schema-aware model-output JSON extraction."""
 
 from __future__ import annotations
 
@@ -7,37 +7,20 @@ import os
 import re
 import tempfile
 import threading
+from collections.abc import Callable, Iterator
 from contextlib import suppress
-from dataclasses import asdict, dataclass
-from functools import lru_cache
-from itertools import islice
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import cast
 
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import best_match
-from jsonschema.protocols import Validator
-from jsonschema.validators import validator_for
+JsonSchema = dict[str, object]
+"""A strict structured-output schema, as ``output_schema.strict_model_schema`` renders it."""
 
-
-@lru_cache(maxsize=64)
-def _compiled_validator(schema_json: str) -> Validator:
-    """Compile a JSON schema once; schema sites are a small fixed set."""
-    schema = json.loads(schema_json)
-    validator_class = validator_for(schema)
-    validator_class.check_schema(schema)
-    return validator_class(schema)
-
-
-def validate_json_schema(value: Any, schema: Any) -> None:
-    """``jsonschema.validate`` with the same error selection, minus per-call schema checks."""
-    error = best_match(_compiled_validator(json.dumps(schema)).iter_errors(value))
-    if error is not None:
-        raise error
+_UMASK_LOCK = threading.Lock()
 
 
 def _fsync_directory(path: Path) -> None:
-    """Fsync the parent directory to persist a published rename."""
+    """Fsync a directory to persist a published rename."""
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -45,197 +28,175 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def _fsync_file(path: Path) -> None:
-    """Fsync file content before publication."""
-    with open(path, "rb", buffering=0) as f:
-        os.fsync(f.fileno())
-
-
-# Serialises the read-modify-restore fallback in ``_read_umask`` on platforms
-# that do not expose the umask without mutating it.
-_UMASK_LOCK = threading.Lock()
-
-
-def _read_umask() -> int:
-    """Read umask through /proc when available; otherwise serialize read/restore calls.
-
-    The fallback briefly changes the process umask, so its lock prevents concurrent
-    readers of this helper from leaving a corrupted value."""
-    try:
-        with open("/proc/self/status", "rb") as status:
-            for line in status:
-                if line.startswith(b"Umask:"):
-                    return int(line.split()[1], 8)
-    except (OSError, ValueError):
-        pass
+def umask_derived_mode() -> int:
+    """Return 0o666 & ~umask; /proc avoids the serialized read-and-restore fallback."""
+    with suppress(OSError, ValueError, StopIteration):
+        status = Path("/proc/self/status").read_bytes().splitlines()
+        return 0o666 & ~int(next(line for line in status if line.startswith(b"Umask:")).split()[1], 8)
     with _UMASK_LOCK:
         current = os.umask(0)
         os.umask(current)
-    return current
-
-
-def umask_derived_mode() -> int:
-    """Return 0o666 & ~umask; unlike a fixed mode, this respects restrictive user settings."""
-    return 0o666 & ~_read_umask()
-
-
-def _stage_bytes(path: Path, content: bytes, *, fsync: bool, mode: int | None) -> Path:
-    """Write ``content`` to a sibling temp for ``path`` and return the temp path."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(content)
-            f.flush()
-            if fsync:
-                os.fsync(f.fileno())
-        if mode is not None:
-            os.chmod(tmp, mode)
-        return Path(tmp)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(tmp)
-        raise
+    return 0o666 & ~current
 
 
 def _publish_staged(path: Path, tmp: Path, *, dir_fsync: bool, mode: int | None) -> None:
-    """Rename a staged temp into ``path``; remove it if the rename fails."""
+    """Rename a staged temp into ``path``; remove it if publication fails."""
     try:
-        os.replace(tmp, path)
+        tmp.replace(path)
         if mode is not None:
-            os.chmod(path, mode)
+            path.chmod(mode)
         if dir_fsync:
             _fsync_directory(path.parent)
     except BaseException:
-        with suppress(OSError):
-            os.unlink(tmp)
+        tmp.unlink(missing_ok=True)
         raise
 
 
+def _stage_bytes(path: Path, content: bytes, *, fsync: bool, mode: int | None) -> Path:
+    """Write ``content`` to a fresh sibling temp of ``path``, creating parents, and return the temp."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            if fsync:
+                os.fsync(stream.fileno())
+        if mode is not None:
+            tmp.chmod(mode)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
 def atomic_write_bytes(
-    path: Path,
-    content: bytes,
-    *,
-    fsync: bool = True,
-    dir_fsync: bool = False,
-    mode: int | None = None,
+    path: Path, content: bytes, *, fsync: bool = True, dir_fsync: bool = False, mode: int | None = None
 ) -> None:
     """Publish bytes through an exclusive sibling temp and atomic rename.
 
-    Create parents and clean failed temps best-effort. fsync flushes staged bytes;
-    mode chmods both temp and final path; dir_fsync persists the parent rename."""
-    tmp = _stage_bytes(path, content, fsync=fsync, mode=mode)
-    _publish_staged(path, tmp, dir_fsync=dir_fsync, mode=mode)
+    fsync flushes staged bytes; mode chmods both temp and final path; dir_fsync persists the rename."""
+    _publish_staged(path, _stage_bytes(path, content, fsync=fsync, mode=mode), dir_fsync=dir_fsync, mode=mode)
 
 
 def atomic_write_json(
     path: Path,
-    data: Any,
+    data: object,
     *,
-    indent: int = 2,
     sort_keys: bool = False,
-    default: Callable[[Any], Any] | None = None,
+    default: Callable[[object], object] | None = None,
     trailing_newline: bool = False,
-    fsync: bool = True,
-    dir_fsync: bool = False,
-    mode: int | None = None,
 ) -> None:
-    """Serialize JSON, optionally add a newline, and publish via atomic_write_bytes."""
-    text = json.dumps(data, indent=indent, sort_keys=sort_keys, default=default)
-    if trailing_newline:
-        text += "\n"
-    atomic_write_bytes(path, text.encode("utf-8"), fsync=fsync, dir_fsync=dir_fsync, mode=mode)
+    """Serialize indented JSON, optionally add a newline, and publish via atomic_write_bytes."""
+    text = json.dumps(data, indent=2, sort_keys=sort_keys, default=default) + ("\n" if trailing_newline else "")
+    atomic_write_bytes(path, text.encode("utf-8"))
 
 
-def canonical_json(payload: Any) -> str:
+def canonical_json(payload: object) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def read_json_object(path: Path) -> dict[str, Any]:
-    """Read an object; absent, unreadable, undecodable, malformed, or non-object data yields {}."""
+def read_json_object(path: Path) -> dict[str, object]:
+    """Read an object; absent, unreadable, undecodable or non-object data yields {}."""
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return {}
     return loaded if isinstance(loaded, dict) else {}
 
 
 def string_list(value: object) -> list[str]:
     """Return the non-empty strings in *value*, or ``[]`` when it is not a list."""
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, str) and item]
+    return [item for item in value if isinstance(item, str) and item] if isinstance(value, list) else []
 
 
-def extract_json(text: str) -> Any:
-    """Decode stripped/fence-unwrapped JSON, else return the largest valid object/array.
+# --- Strict-schema validation over the keyword subset ``strict_model_schema`` emits. ---
 
-    The largest span favors structured output over incidental prose brackets such as
-    metadata["sender"]. Clean JSON scalars are accepted; no parseable span yields None."""
-    candidates = _json_candidates(text)
-    if not candidates:
-        return None
-    return _largest_span(candidates)[1]
-
-
-def validates_schema(value: Any, schema: dict[str, Any]) -> bool:
-    """Return whether ``value`` validates against ``schema`` (the strict full gate)."""
-    return not any(Draft202012Validator(schema).iter_errors(value))
+_TYPES: dict[str, Callable[[object], bool]] = {
+    "object": lambda v: isinstance(v, dict),
+    "array": lambda v: isinstance(v, list),
+    "string": lambda v: isinstance(v, str),
+    "boolean": lambda v: isinstance(v, bool),
+    "null": lambda v: v is None,
+    "number": lambda v: isinstance(v, int | float) and not isinstance(v, bool),
+    "integer": lambda v: (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, float) and v.is_integer()),
+}
 
 
-@dataclass(frozen=True)
-class SchemaRejection:
-    """Bounded validator metadata whose path belongs to the host schema, never output."""
-
-    category: str
-    schema_path: str
-    error_count: int
-    candidate_count: int = 1
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+def _same(value: object, candidate: object) -> bool:
+    return value == candidate and isinstance(value, bool) == isinstance(candidate, bool)
 
 
-def schema_rejection(value: Any, schema: dict[str, Any], *, candidate_count: int = 1) -> SchemaRejection | None:
-    """Only a complete object candidate can qualify for a fresh strict-schema attempt."""
-    if not isinstance(value, dict):
-        return None
-    errors = list(islice(Draft202012Validator(schema).iter_errors(value), 128))
-    if not errors:
-        return None
-    first = errors[0]
-    # absolute_schema_path has only host schema keys/indices; json_path may contain unknown output property names.
-    path = '/'.join(str(part) for part in first.absolute_schema_path)
-    return SchemaRejection(str(first.validator), path[:512], min(len(errors), 128), min(candidate_count, 128))
+def _leaf(applies: str | None, ok: Callable[[object, object], bool]) -> Callable[[object, object], bool]:
+    return lambda value, rule: (applies is not None and not _TYPES[applies](value)) or ok(value, rule)
+
+
+def _items(value: object, rule: object) -> bool:
+    return not isinstance(value, list) or all(validates_schema(item, cast("JsonSchema", rule)) for item in value)
+
+
+_CHECKS: dict[str, Callable[[object, object], bool]] = {
+    "type": _leaf(None, lambda v, r: any(_TYPES[str(t)](v) for t in (r if isinstance(r, list) else [r]))),
+    "enum": _leaf(None, lambda v, r: any(_same(v, c) for c in cast("list[object]", r))),
+    "const": _leaf(None, _same),
+    "pattern": _leaf("string", lambda v, r: re.search(cast("str", r), cast("str", v)) is not None),
+    "minLength": _leaf("string", lambda v, r: len(cast("str", v)) >= cast("int", r)),
+    "maxLength": _leaf("string", lambda v, r: len(cast("str", v)) <= cast("int", r)),
+    "minItems": _leaf("array", lambda v, r: len(cast("list[object]", v)) >= cast("int", r)),
+    "maxItems": _leaf("array", lambda v, r: len(cast("list[object]", v)) <= cast("int", r)),
+    "minimum": _leaf("number", lambda v, r: cast("float", v) >= cast("float", r)),
+    "maximum": _leaf("number", lambda v, r: cast("float", v) <= cast("float", r)),
+    "exclusiveMinimum": _leaf("number", lambda v, r: cast("float", v) > cast("float", r)),
+    "exclusiveMaximum": _leaf("number", lambda v, r: cast("float", v) < cast("float", r)),
+    "multipleOf": _leaf("number", lambda v, r: cast("float", v) % cast("float", r) == 0),
+    "anyOf": lambda v, r: any(validates_schema(v, branch) for branch in cast("list[JsonSchema]", r)),
+    "items": _items,
+    # Annotations, and object keywords that ``_valid_object`` checks once per object.
+    **dict.fromkeys(
+        ("properties", "required", "additionalProperties", "title", "description", "default", "format"),
+        lambda _v, _r: True,
+    ),
+}
+
+
+def _valid_object(value: dict[str, object], schema: JsonSchema) -> bool:
+    properties = cast("dict[str, JsonSchema]", schema.get("properties", {}))
+    if not set(cast("list[str]", schema.get("required", []))) <= value.keys():
+        return False
+    extra = schema.get("additionalProperties", True)
+    rules = ((properties.get(name, extra), child) for name, child in value.items())
+    return all(
+        rule is not False and (not isinstance(rule, dict) or validates_schema(child, rule)) for rule, child in rules
+    )
+
+
+def validates_schema(value: object, schema: JsonSchema) -> bool:
+    """Return whether ``value`` validates against ``schema`` (the strict full gate).
+
+    An unsupported schema keyword fails closed with ``ValueError``."""
+    if unsupported := schema.keys() - _CHECKS.keys():
+        raise ValueError(f"unsupported output schema keyword {sorted(unsupported)[0]!r}")
+    if not all(_CHECKS[key](value, rule) for key, rule in schema.items()):
+        return False
+    return not isinstance(value, dict) or _valid_object(value, schema)
 
 
 @dataclass(frozen=True)
 class SchemaAwareSelection:
-    """One schema-aware extraction decision plus a content-free rejection trace.
+    """One schema-aware extraction decision: the selected candidate (None when nothing was accepted)
+    and the number of decoded spans considered."""
 
-    ``value`` is the selected candidate, or None when nothing was accepted.
-    ``candidate_count`` counts every decoded span the scan enumerated. On rejection,
-    ``rejected_type`` is the largest candidate's Python type name and
-    ``rejected_reason`` is the first schema error as ``"<validator> at <json_path>"`` —
-    never the jsonschema message, which embeds candidate content.
-    """
-
-    value: Any | None
+    value: object
     candidate_count: int
-    rejected_type: str | None
-    rejected_reason: str | None
-    rejection: SchemaRejection | None = None
-    schema_retry_eligible: bool = False
-    syntax_error: dict[str, int] | None = None
+
+
+Candidate = tuple[int, object, int]
+"""``(start, value, span length)`` of one decodable JSON span."""
 
 
 def _strip_json_fences(text: str) -> str:
-    """Strip surrounding whitespace and markdown code fences.
-
-    The candidate-set precondition for ``_json_candidates``: the opening fence
-    line (which may carry a language tag like ``json``) and the closing fence
-    line are dropped, leaving the payload.
-    """
+    """Strip whitespace and a surrounding markdown fence (with any language tag)."""
     cleaned = text.strip()
     if not cleaned.startswith("```"):
         return cleaned
@@ -245,152 +206,114 @@ def _strip_json_fences(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _json_candidates(text: str) -> list[tuple[int, Any, int]]:
-    """Enumerate every decodable JSON value in *text* as ``(start, value, span_len)``.
-
-    The single source of truth for the candidate set behind both ``extract_json``
-    and ``extract_json_by_schema``: the whole fence-stripped text when it parses,
-    then every decodable ``{``/``[`` span, including spans nested inside a root
-    that failed to decode. Duplicates are collapsed, so a whole text that parses
-    and also matches a zero-offset scan yields one candidate, not two.
-    """
-    if not text or not text.strip():
-        return []
-
-    cleaned = _strip_json_fences(text)
-    candidates: list[tuple[int, Any, int]] = []
-    try:
-        candidates.append((0, json.loads(cleaned), len(cleaned)))
-    except ValueError:
-        pass
-
+def _spans(cleaned: str, opener: str) -> Iterator[Candidate]:
+    """Every decodable span starting at ``opener``; a parsed span's smaller children are skipped."""
     decoder = json.JSONDecoder()
-    for start_char in ("{", "["):
-        scan_from = 0
-        while True:
-            start_idx = cleaned.find(start_char, scan_from)
-            if start_idx == -1:
-                break
-            try:
-                parsed, end_idx = decoder.raw_decode(cleaned, start_idx)
-            except ValueError:
-                # Invalid or unbalanced: a nested span may still be valid JSON.
-                scan_from = start_idx + 1
-                continue
-            if (start_idx, parsed, end_idx - start_idx) not in candidates:
-                candidates.append((start_idx, parsed, end_idx - start_idx))
-            # A parsed span's nested children can only be smaller, so skipping
-            # past it never drops the winner and keeps well-formed scans near-linear.
-            scan_from = end_idx
+    start = cleaned.find(opener)
+    while start != -1:
+        try:
+            parsed, end = decoder.raw_decode(cleaned, start)
+        except ValueError:
+            end = start + 1  # Invalid or unbalanced: a nested span may still be valid JSON.
+        else:
+            yield start, parsed, end - start
+        start = cleaned.find(opener, end)
+
+
+def _json_candidates(text: str) -> list[Candidate]:
+    """The whole fence-stripped text when it parses, then every ``{``/``[`` span, deduplicated."""
+    cleaned = _strip_json_fences(text)
+    if not cleaned:
+        return []
+    candidates: list[Candidate] = []
+    with suppress(ValueError):
+        candidates.append((0, json.loads(cleaned), len(cleaned)))
+    for opener in "{[":
+        candidates.extend(span for span in _spans(cleaned, opener) if span not in candidates)
     return candidates
 
 
-def _largest_span(candidates: list[tuple[int, Any, int]]) -> tuple[int, Any, int]:
-    """Pick the longest candidate; a length tie goes to the earlier enumeration slot.
-
-    ``_json_candidates`` emits object spans before array spans and each family in
-    document order, so ``max``'s first-wins rule reproduces the long-standing
-    preference for a structured object over an equal-length array (``prefix [1]
-    then { }`` decodes to ``{}``) without either selector restating the rule."""
+def _largest_span(candidates: list[Candidate]) -> Candidate:
+    """The longest candidate; a tie goes to the earlier slot, so objects beat equal arrays."""
     return max(candidates, key=lambda item: item[2])
 
 
+def extract_json(text: str) -> object:
+    """Decode stripped/fence-unwrapped JSON, else return the largest valid object/array, else None.
+
+    The largest span favors structured output over incidental prose brackets such as metadata["sender"]."""
+    candidates = _json_candidates(text)
+    return _largest_span(candidates)[1] if candidates else None
+
+
+Accept = Callable[[object, JsonSchema], bool]
+
+
 def extract_json_by_schema(
-    text: str,
-    *,
-    schema: dict[str, Any],
-    accept: Callable[[Any, dict[str, Any]], bool],
-    require_complete_root: bool = False,
+    text: str, *, schema: JsonSchema, accept: Accept, require_complete_root: bool = False
 ) -> SchemaAwareSelection:
     """Return the *last* candidate in document order that ``accept`` admits.
 
-    Candidates come from ``_json_candidates`` — the same enumeration
-    ``extract_json`` uses. Selection is schema-driven rather than size-driven, so
-    a trailing empty result outranks a larger incidental object. A whole text
-    that parses but is rejected falls through to the scan.
+    Selection is schema-driven rather than size-driven, so a trailing empty result outranks
+    a larger incidental object. ``require_complete_root`` admits only complete outer spans.
     """
     if require_complete_root:
         return _complete_envelope(text, schema, accept)
     candidates = _json_candidates(text)
-    if not candidates:
-        return SchemaAwareSelection(None, 0, None, None)
-
-    for _, value, _ in reversed(sorted(candidates, key=lambda item: item[0])):
+    for _, value, _ in sorted(candidates, key=lambda item: item[0], reverse=True):
         if accept(value, schema):
-            return SchemaAwareSelection(value, len(candidates), None, None)
-
-    # Nothing accepted: trace the largest span with content-free rejection evidence.
-    largest = _largest_span(candidates)
-    reason = None
-    for error in Draft202012Validator(schema).iter_errors(largest[1]):
-        reason = f"{error.validator} at {error.json_path}"
-        break
-    rejection = schema_rejection(largest[1], schema, candidate_count=len(candidates))
-    try:
-        whole = json.loads(_strip_json_fences(text))
-    except (ValueError, TypeError):
-        rejection = None
-    else:
-        if not isinstance(whole, dict):
-            rejection = None
-    return SchemaAwareSelection(None, len(candidates), type(largest[1]).__name__, reason, rejection)
+            return SchemaAwareSelection(value, len(candidates))
+    return SchemaAwareSelection(None, len(candidates))
 
 
-def _complete_envelope(
-    text: str, schema: dict[str, Any], accept: Callable[[Any, dict[str, Any]], bool],
-) -> SchemaAwareSelection:
-    """Consume complete outer spans; malformed packaging never exposes descendants."""
+_OPENING_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n")
+_CLOSING_FENCE = re.compile(r"```[ \t]*(?:\r?\n|$)")
+_STRUCTURE = re.compile(r"```|[{}\[\]]")
+_MAX_ROOTS = 128
+
+
+def _scan_roots(text: str) -> tuple[list[object], bool]:
+    """Decode complete outer spans; report whether the packaging around them was well formed."""
     decoder = json.JSONDecoder()
-    opening_fence = re.compile(r'```(?:json)?[ \t]*\r?\n')
-    closing_fence = re.compile(r'```[ \t]*(?:\r?\n|$)')
-    roots: list[Any] = []
+    roots: list[object] = []
     cursor, fenced = 0, False
-    while cursor < len(text):
-        if text.startswith('```', cursor):
-            fence = (closing_fence if fenced else opening_fence).match(text, cursor)
-            if fence is None:
-                break
-            fenced = not fenced
-            cursor = fence.end()
-        elif text[cursor] in '{[':
-            if len(roots) >= 128:
-                break
-            try:
-                root, end = decoder.raw_decode(text, cursor)
-            except (ValueError, RecursionError):
-                break
-            roots.append(root)
-            cursor = end
-        elif text[cursor] in '}]':
-            break
-        else:
-            cursor += 1
-    if cursor < len(text) or fenced:
-        return SchemaAwareSelection(None, len(roots), None, None, syntax_error={
-            'position': cursor, 'line': text.count('\n', 0, cursor) + 1,
-            'column': cursor - text.rfind('\n', 0, cursor),
-        })
-    accepted = []
-    invalid_outputs = []
-    fields = set(schema.get('properties', {})) | set(schema.get('required', []))
+    while (token := _STRUCTURE.search(text, cursor)) is not None:
+        cursor = token.start()
+        fence = (_CLOSING_FENCE if fenced else _OPENING_FENCE).match(text, cursor)
+        if fence is not None:
+            fenced, cursor = not fenced, fence.end()
+            continue
+        if token.group() in {"```", "]", "}"} or len(roots) >= _MAX_ROOTS:
+            return roots, False
+        try:
+            root, cursor = decoder.raw_decode(text, cursor)
+        except ValueError, RecursionError:
+            return roots, False
+        roots.append(root)
+    return roots, not fenced
+
+
+def _admitted_roots(roots: list[object], schema: JsonSchema, accept: Accept) -> tuple[list[object], bool]:
+    """Accepted roots (or a lone wrapper's child) and whether any schema-shaped root was rejected."""
+    fields = set(cast("dict[str, object]", schema.get("properties", {}))) | set(
+        cast("list[str]", schema.get("required", []))
+    )
+    accepted: list[object] = []
+    invalid = False
     for root in roots:
         if accept(root, schema):
             accepted.append(root)
         elif isinstance(root, dict) and fields.intersection(root):
-            invalid_outputs.append(root)
-        elif isinstance(root, dict) and not fields.intersection(root) and len(root) == 1:
-            child = next(iter(root.values()))
-            if accept(child, schema):
-                accepted.append(child)
-    if len(accepted) == 1 and not invalid_outputs:
-        return SchemaAwareSelection(accepted[0], len(roots), None, None)
-    if len(roots) == 1 and not accepted and isinstance(roots[0], dict) and (
-        invalid_outputs or not any(isinstance(child, (dict, list)) for child in roots[0].values())
-    ):
-        # Missing-field objects retain schema retry; unrelated container envelopes cannot qualify.
-        root = roots[0]
-        rejection = schema_rejection(root, schema)
-        reason = f'{rejection.category} at {rejection.schema_path}' if rejection else None
-        eligible = rejection is not None and not any(accept(child, schema) for child in root.values())
-        return SchemaAwareSelection(None, 1, type(root).__name__, reason, rejection, eligible)
-    return SchemaAwareSelection(None, len(roots), None, None)
+            invalid = True
+        elif isinstance(root, dict) and len(root) == 1 and accept(child := next(iter(root.values())), schema):
+            accepted.append(child)
+    return accepted, invalid
+
+
+def _complete_envelope(text: str, schema: JsonSchema, accept: Accept) -> SchemaAwareSelection:
+    """Consume complete outer spans; malformed packaging never exposes descendants."""
+    roots, well_formed = _scan_roots(text)
+    if not well_formed:
+        return SchemaAwareSelection(None, len(roots))
+    accepted, invalid = _admitted_roots(roots, schema, accept)
+    return SchemaAwareSelection(accepted[0] if len(accepted) == 1 and not invalid else None, len(roots))
