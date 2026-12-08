@@ -2,19 +2,22 @@
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from daydream import agent_retry
+from daydream import retry
 from daydream.agent import run_agent
-from daydream.backends import Backend
-from daydream.backends._subprocess import StreamStalledError
+from daydream.backends import Backend, BackendExecutionInput
+from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.runtime import trace_run
+from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase
@@ -76,7 +79,7 @@ async def test_retry_delay_honours_valid_hints_and_caps_jitter(
     """One retry waits a valid server hint in full, otherwise jitter within the cap."""
     fake = FakeClock(monotonic_value=0.0).install(monkeypatch)
     slept = patch_retry_sleep(monkeypatch, fake)
-    monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", sampler)
+    monkeypatch.setattr("daydream.retry.sample_retry_delay", sampler)
     backend = ScriptedBackend(events=[error], retry_attempts=1, retry_base_delay_s=30.0, retry_max_delay_s=60.0)
     with pytest.raises(type(error)):
         await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
@@ -84,7 +87,7 @@ async def test_retry_delay_honours_valid_hints_and_caps_jitter(
     assert backend.call_count == 2
     monkeypatch.undo()
     # The real sampler is full jitter within the cap, and a nonpositive cap never sleeps.
-    assert agent_retry._sample_retry_delay(0.0) == 0.0 and 0.0 <= agent_retry._sample_retry_delay(1.0) <= 1.0
+    assert retry.sample_retry_delay(0.0) == 0.0 and 0.0 <= retry.sample_retry_delay(1.0) <= 1.0
 
 async def test_contradictory_retry_budgets_refuse_before_any_dispatch(tmp_path: Path) -> None:
     backend = ScriptedBackend(
@@ -110,11 +113,9 @@ async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
         spawned.append(1)
         return make_mock_process(list(_ERROR_LINES))
 
-    monkeypatch.setattr("daydream.backends._transport.asyncio.create_subprocess_exec", _spawn)
-    backend = PiBackend(model="glm-5.2")
-    backend.retry_attempts = 1
-    backend.retry_base_delay_s = 1.0
-    backend.retry_max_delay_s = 4.0
+    monkeypatch.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", _spawn)
+    backend = PiBackend(model="glm-5.2", execution_input=replace(
+        BackendExecutionInput.from_environment(os.environ, backend="pi"), retry_policy=RetryPolicy(1, 1.0, 4.0)))
     ledger = BudgetLedger("fix", wall_s=5.0)
     exporter = InMemorySpanExporter()
     async with trace_run(ObservabilityConfig(destinations=("memory",)), {"memory": lambda _: exporter},
@@ -131,12 +132,12 @@ async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
     assert ledger.stopped == StopRecord(
         ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "fix", bound="fix", limit=5.0, spent=0.0, attempts=1,
         error={"type": "PiError", "failure_class": "RATE_LIMIT", "category": "RATE_LIMIT", "status": 429,
-               "retryable": True}, progress={"idle_s": None, "active_tools": 0, "generation_open": False})
+               "retryable": True}, progress={"idle_s": 0.0, "active_tools": 0})
     assert {key: value for key, value in (agent_span.attributes or {}).items()
             if key.startswith("daydream.stop.")} == ledger.stopped.attributes()
     assert len(spawned) == 1  # no further attempt dispatched after the stop
     assert (failure.value.status, failure.value.retry_after) == (429, 12.0)  # the header outranks message text
-    assert failure.value.category == "RATE_LIMIT" and failure.value.retryable is True
+    assert failure.value.category == "RATE_LIMIT"
     assert slept == []  # no shortened wait in place of the hint
     assert [notice for notice in notices if notice.startswith("[retry]")] == []
 

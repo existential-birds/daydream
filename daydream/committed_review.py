@@ -39,7 +39,6 @@ from daydream.committed_review_model import (
     CHANGE_SUMMARY_KEY_CHANGES_SCHEMA,
     CHANGE_SUMMARY_MAX_FILES,
     CHANGE_SUMMARY_OVERVIEW_MAX_CHARS,
-    CHANGE_SUMMARY_RECEIPT_SCHEMA,
     COMMITTED_BATCH_OUTPUT_BYTES,
     COMMITTED_RESULT_SCHEMA,
     COMMITTED_SUBMISSION_MAX_BYTES,
@@ -71,7 +70,6 @@ from daydream.committed_review_model import (
     is_host_decided_part,
     planned_work_id,
     rated_risk,
-    receipt_schema,
     reference_covers,
     scored_confidence,
     shard_scope_id,
@@ -116,6 +114,7 @@ from daydream.hosted_review import (
     HOSTED_PI_TOOLS,
     HostedReviewPolicy,
     UnsupportedHostedPolicy,
+    hosted_thinking,
 )
 from daydream.hunk_index import write_hunk_index
 from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput
@@ -1298,7 +1297,7 @@ def host_tools_refusal(kind: str, name: str) -> str:
 def bind_native_context(settings: dict[str, Any], kind: str, phase: str, name: str, backend: Any,
                          source: Path) -> None:
     """Refuse a backend without host tools, else record its opaque native configuration identity."""
-    if not getattr(backend, "supports_host_tools", False):
+    if not backend.capabilities.host_tools:
         raise ValueError(host_tools_refusal(kind, name))
     settings["native_contexts"][kind] = {"backend": name, **backend.bind_review_context(source), "phase": phase}
 
@@ -1574,7 +1573,7 @@ async def _run_committed_review(
         hosted_input = hosted.execution_input(source)
         repo = RepoConfig()
         spec = RunSpec(models=ModelChoice(backend=hosted.backend, model=hosted.model,
-                                          reasoning_effort=hosted_input.pi_thinking or "high"))
+                                          reasoning_effort=hosted_thinking(hosted_input)))
         profile = ResolvedProfile(deepcopy(hosted.profile.profile), "operator")
     pinned = spec.github.slug if isinstance(spec.github, PinnedRepo) else None
     target = GitHubTarget(repo=pinned, pr_number=spec.pinned_pr)
@@ -2458,19 +2457,19 @@ class _Schedule:
         instructions = f"{_SUMMARY_INSTRUCTIONS}\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"
         try:
             async with phase_scope(DaydreamPhase.REVIEW, stage="committed-summary"):
-                _, _, stop = await agent.run_agent(
+                outcome = await agent.run_agent(
                     backend,
                     review.inputs.work.repo,
                     _summary_prompt(packet, token),
                     phase=DaydreamPhase.REVIEW,
                     output_schema=schema,
-                    result_schema=CHANGE_SUMMARY_RECEIPT_SCHEMA,
                     read_only=True,
                     persist_session=False,
                     budget=budget,
                     review_system_instructions=instructions,
                     host_tools=binding,
                 )
+                stop = agent.stop_of(outcome)
         except Exception as exc:  # noqa: BLE001 -- summary failures never raise or fail the review
             logger.warning("Review change summary failed (%s): %s", type(exc).__name__, exc)
             return
@@ -2505,7 +2504,7 @@ class _Schedule:
         budget = self.ledger.carve(ledger_name, limit=4, deadline=clock.monotonic() + 120.0)
         try:
             async with phase_scope(DaydreamPhase.CHALLENGE, stage=stage):
-                output, _, stop = await agent.run_agent(
+                outcome = await agent.run_agent(
                     backend,
                     self.review.inputs.work.repo,
                     prompt,
@@ -2516,6 +2515,7 @@ class _Schedule:
                     persist_session=False,
                     budget=budget,
                 )
+                output, stop = outcome.output, agent.stop_of(outcome)
         except Exception as exc:  # noqa: BLE001 -- judge failures never raise or fail the review
             logger.warning("Review %s model judge failed (%s): %s", label, type(exc).__name__, exc)
             return None
@@ -2811,13 +2811,12 @@ class _Schedule:
             phase = DaydreamPhase.CHALLENGE if kind == "challenge" else DaydreamPhase.REVIEW
             # Each work item is its own phase interval, so its invocation's time is attributed to its phase.
             async with phase_scope(phase, stage=f"committed-{kind.replace('_', '-')}"):
-                _, _, stop = await agent.run_agent(
+                outcome = await agent.run_agent(
                     backend,
                     repo,
                     prompt,
                     phase=phase,
                     output_schema=schema,
-                    result_schema=receipt_schema(kind),
                     read_only=True,
                     persist_session=False,
                     budget=budget,
@@ -2826,6 +2825,7 @@ class _Schedule:
                     host_tools=binding,
                     recorded_system_prompt=None if operator is None else operator.recorded,
                 )
+                stop = agent.stop_of(outcome)
             settled = stop is None and binding.native_settled
             if stop is None and not binding.accepted:
                 stop = budget.stop(ReasonCode.MISSING_OUTPUT)

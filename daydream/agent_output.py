@@ -2,43 +2,58 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 from daydream.json_utils import (
     SchemaAwareSelection,
-    SchemaRejection,
     extract_json,
     extract_json_by_schema,
     schema_rejection,
     validates_schema,
 )
 
+if TYPE_CHECKING:
+    from daydream.backends import ContinuationToken
+    from daydream.review_budget import StopRecord
 
-class StructuredOutputFailure(str):
-    """Text fallback carrying the host's rejected structured-output witness.
 
-    ``detail`` is an optional, already content-free diagnostic fragment: the
-    selected candidate's Python type name and its first schema error as
-    ``"<validator> at <json_path>"``. It never carries candidate content, so it
-    stays safe through the redaction/bounding path that surfaces it.
+@dataclass(frozen=True)
+class Completed:
+    """The turn ended on its own with this resolved result (text when no schema applies)."""
+
+    output: Any
+    continuation: ContinuationToken | None = None
+
+
+@dataclass(frozen=True)
+class InvalidStructuredOutput:
+    """A required structured result the host could not accept; ``output`` is the final text.
+
+    ``detail`` is content-free: the rejected candidate's type and first schema error location.
     """
 
-    reason: str
-    detail: str | None
-    rejection: SchemaRejection | None
-    schema_retry_eligible: bool
-    syntax_error: dict[str, int] | None
+    output: str
+    reason: Literal["malformed_output", "missing_output"]
+    detail: str | None = None
+    continuation: ContinuationToken | None = None
 
-    def __new__(cls, text: str, reason: str, detail: str | None = None, *,
-        rejection: SchemaRejection | None = None, schema_retry_eligible: bool = False,
-        syntax_error: dict[str, int] | None = None) -> "StructuredOutputFailure":
-        value = super().__new__(cls, text)
-        value.reason = reason
-        value.detail = detail
-        value.rejection = rejection
-        value.schema_retry_eligible = schema_retry_eligible
-        value.syntax_error = syntax_error
-        return value
+
+@dataclass(frozen=True)
+class Stopped:
+    """A host limit, veto or interruption ended the turn; ``output`` is the partial result."""
+
+    stop: StopRecord
+    output: Any = ""
+    continuation: ContinuationToken | None = None
+
+
+type AgentOutcome = Completed | InvalidStructuredOutput | Stopped
+
+
+def stop_of(outcome: AgentOutcome) -> StopRecord | None:
+    """The outcome's stop, or None when the turn ended on its own."""
+    return outcome.stop if isinstance(outcome, Stopped) else None
 
 
 def _select_by_schema(text: str, schema: dict[str, Any], *, require_full_schema: bool) -> SchemaAwareSelection:
@@ -81,81 +96,63 @@ def _salvageable(value: Any, schema: dict[str, Any]) -> bool:
     return True
 
 
+def _rejection_detail(structured_result: Any, selection: SchemaAwareSelection | None,
+                      output_schema: dict[str, Any]) -> str | None:
+    """Content-free trace: never candidate content or a jsonschema message, which can embed it."""
+    rejection = (schema_rejection(structured_result, output_schema) if structured_result is not None
+                 else selection.rejection if selection is not None else None)
+    if rejection is not None:
+        return (f"schema {rejection.category} at {rejection.schema_path}; "
+                f"{rejection.error_count} error(s); {rejection.candidate_count} candidate(s)")
+    if selection is not None and selection.rejected_type is not None:
+        return (f"candidate type {selection.rejected_type} failed {selection.rejected_reason}"
+                f"; {selection.candidate_count} candidate(s)")
+    return None
+
+
+def _select_text(raw: str, schema: dict[str, Any], *, validate: bool, staged: bool,
+                 require_full_schema: bool) -> tuple[Any, SchemaAwareSelection | None]:
+    """Select JSON from final text: the last candidate the caller's own gate admits.
+
+    A caller that opts out of validation has a vacuous gate, so it keeps largest-span
+    extraction rather than degenerating to the innermost span. A staged (committed)
+    dispatch admits only a complete root that fully validates.
+    """
+    if not validate:
+        return extract_json(raw), None
+    selection = (extract_json_by_schema(raw, schema=schema, accept=validates_schema, require_complete_root=True)
+                 if staged else _select_by_schema(raw, schema, require_full_schema=require_full_schema))
+    return selection.value, selection
+
+
+def _usable(value: Any, schema: dict[str, Any], *, validate: bool, strict: bool) -> bool:
+    return not validate or (validates_schema(value, schema) if strict else _salvageable(value, schema))
+
+
 def resolve_output(
     structured_result: Any, raw: str, *, native_output: bool, text_overflow: bool,
     output_schema: dict[str, Any] | None, validate_structured_output: bool, require_full_schema: bool,
     staged: bool,
-) -> Any:
-    """Resolve native authority or final text using the caller's existing validation policy."""
-    def _usable(value: Any) -> bool:
-        """Accept explicit validation opt-out or a downstream-salvageable value."""
-        return not validate_structured_output or (
-            output_schema is not None and (
-                validates_schema(value, output_schema) if require_full_schema or native_output
-                else _salvageable(value, output_schema)
-            )
-        )
+) -> Completed | InvalidStructuredOutput:
+    """Resolve native authority or final text using the caller's existing validation policy.
 
-    if output_schema is not None and structured_result is not None and _usable(structured_result):
-        return structured_result
+    Native submissions and staged native payloads are authoritative: their rejection
+    forbids salvaging text from the same invocation.
+    """
+    if output_schema is None:
+        return Completed(raw)
+    strict, validate = require_full_schema or native_output, validate_structured_output
+    if structured_result is not None and _usable(structured_result, output_schema, validate=validate, strict=strict):
+        return Completed(structured_result)
     selection: SchemaAwareSelection | None = None
-    if output_schema is not None:
-        # Fallback: robust extraction (prose-wrapped JSON, markdown fences) when
-        # structured output failed. Selection is schema-driven rather than
-        # size-driven — the last candidate this same gate admits wins — so
-        # incidental prose JSON ahead of a real answer (e.g. a trailing
-        # `{"issues": []}` after a bracket list) resolves to the answer, never to
-        # the largest span. The selected value must still pass the same
-        # salvage-tolerant gate as the success path (see _salvageable) — and, under
-        # the last-admitted-wins rule, a fully schema-valid candidate outranks any
-        # merely salvageable one (see _select_by_schema).
-        #
-        # The selector discriminates only when that gate discriminates. A caller
-        # that opts out via validate_structured_output=False has a vacuous gate,
-        # where "last admitted candidate" degenerates to the innermost span and
-        # would hand back a nested record instead of the intended object; those
-        # callers keep largest-span extraction. Everything else narrows to the
-        # last candidate its own gate admits, which never widens what is
-        # accepted.
-        # Staged native output is authoritative; rejection forbids salvaging text fragments from the same invocation.
-        if not native_output and raw.strip() and not text_overflow and not (
-            staged and structured_result is not None):
-            selected: Any = None
-            if validate_structured_output:
-                selection = (extract_json_by_schema(raw, schema=output_schema, accept=validates_schema,
-                                                    require_complete_root=True)
-                             if staged else
-                             _select_by_schema(raw, output_schema, require_full_schema=require_full_schema))
-                selected = selection.value
-            else:
-                selected = extract_json(raw)
-            if selected is not None and _usable(selected):
-                return selected
-    if output_schema is not None and (require_full_schema or native_output):
-        reason = ("malformed_output" if structured_result is not None or raw.strip() or text_overflow
-                  else "missing_output")
-        # Content-free rejection trace: the selected candidate's Python type name,
-        # its first schema error as "<validator> at <json_path>" (never the
-        # jsonschema message, which embeds candidate content), and how many spans
-        # the scan enumerated. Nothing here can inject model-authored text.
-        reject_detail: str | None = None
-        if reason == "malformed_output" and selection is not None and selection.rejected_type is not None:
-            reject_detail = (f"candidate type {selection.rejected_type} failed {selection.rejected_reason}"
-                             f"; {selection.candidate_count} candidate(s)")
-        rejection = (schema_rejection(structured_result, output_schema) if structured_result is not None else
-                     selection.rejection if selection is not None else None)
-        if rejection is not None:
-            reject_detail = (f"schema {rejection.category} at {rejection.schema_path}; "
-                             f"{rejection.error_count} error(s); {rejection.candidate_count} candidate(s)")
-        eligible = not native_output and (
-            rejection is not None
-            if structured_result is not None else selection.schema_retry_eligible if selection is not None else False
-        )
-        # A committed dispatch's rejected native payload is final: it is reported, never retried.
-        if staged and structured_result is not None:
-            eligible = False
-        failure = StructuredOutputFailure(raw, reason, reject_detail, rejection=rejection,
-                                          schema_retry_eligible=eligible,
-                                          syntax_error=selection.syntax_error if selection is not None else None)
-        return failure
-    return raw
+    # Native output, overflowed text and a staged turn that submitted natively never fall back to prose.
+    if not (native_output or text_overflow or not raw.strip() or (staged and structured_result is not None)):
+        selected, selection = _select_text(raw, output_schema, validate=validate, staged=staged,
+                                           require_full_schema=require_full_schema)
+        if selected is not None and _usable(selected, output_schema, validate=validate, strict=strict):
+            return Completed(selected)
+    if not strict:
+        return Completed(raw)
+    missing = structured_result is None and not raw.strip() and not text_overflow
+    return InvalidStructuredOutput(raw, "missing_output" if missing else "malformed_output",
+                                   None if missing else _rejection_detail(structured_result, selection, output_schema))

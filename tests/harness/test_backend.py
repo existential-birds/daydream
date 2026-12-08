@@ -18,11 +18,8 @@ from daydream.backends import Backend
 _SHARED_HARNESS_BACKENDS = (
     ("ScriptedBackend", "tests.harness.backend", "ScriptedBackend"),
     ("StubBackend", "tests.harness.stub_backend", "StubBackend"),
-    # Most ImproveStubBackend specializations inherit execute through the
-    # pre hook. Rendezvous wraps the stream lifetime for cancellation,
-    # so its separate protocol declaration also needs signature coverage.
+    # Specializations override the recorded turn, never execute itself.
     ("ImproveStubBackend", "tests.harness.improve_backend", "ImproveStubBackend"),
-    ("RendezvousImproveBackend", "tests.harness.improve_backend", "RendezvousImproveBackend"),
 )
 
 
@@ -39,10 +36,8 @@ def test_shared_harness_backends_satisfy_the_backend_protocol_signature() -> Non
     for label, module_name, class_name in _SHARED_HARNESS_BACKENDS:
         fake = getattr(import_module(module_name), class_name)
         declared = _params(fake.execute)
-        # A fake that declares host tools takes the two keywords run_agent passes with a binding.
-        capability = {"review_instructions", "host_tools"} if getattr(fake, "supports_host_tools", False) else set()
-        missing = [name for name in (*expected, *capability) if name not in declared]
-        extra = [name for name in declared if name not in expected and name not in capability]
+        missing = [name for name in expected if name not in declared]
+        extra = [name for name in declared if name not in expected]
         drift = [name for name in expected if name in declared and declared[name] != expected[name]]
         order = [name for name in declared if name in expected]
         assert order == [name for name in expected if name in declared], (

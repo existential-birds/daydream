@@ -14,29 +14,26 @@ import asyncio
 import json
 import math
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Set
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import anyio
 from jsonschema import Draft202012Validator
 
-from daydream import clock
+from daydream import clock, host_tool_state as state
 from daydream.redaction import redact_structured_text
 from daydream.review_budget import BudgetLedger
 
-if TYPE_CHECKING:
-    from daydream.host_tools_server import PiHostToolServer
-
-_MAX_FRAME_BYTES = 256 * 1024
-_MAX_ARGUMENT_BYTES = 128 * 1024
+MAX_FRAME_BYTES = 256 * 1024
+MAX_ARGUMENT_BYTES = 128 * 1024
 _MAX_RESULT_BYTES = 128 * 1024
 _MAX_REJECTION_BYTES = 1024
 _MAX_ITEMS = 32768
 _MAX_DEPTH = 64
 _CALLBACK_TIMEOUT_S = 3.0
-_SETUP_TIMEOUT_S = 5.0
-_CLEANUP_TIMEOUT_S = 2.0
+SETUP_TIMEOUT_S = 5.0
+CLEANUP_TIMEOUT_S = 2.0
 NATIVE_SUBMIT = "structured_output"
 # Conservative byte/token ratio for preflight only; providers tokenize differently.
 BYTES_PER_TOKEN_ESTIMATE = 3
@@ -220,15 +217,13 @@ class HostToolBinding:
         # A slow check an endpoint may run off its loop before a mutating callback; ``validated``
         # is true only inside the callback that directly follows a successful run.
         self.validate, self.validated = validate, False
-        self.authority_open = self.native_settled = self.cleanup_complete = False
-        self.closed = False
-        self.fatal_error: HostToolFatal | None = None
+        self.state: state.BindingState[HostToolFatal] = state.Closed()
+        self.native_settled = self.cleanup_complete = False
         self._accept = accept
-        self._allowed_tools = frozenset(allowed_tools) if allowed_tools is not None else None
-        self._schema: dict[str, Any] | None = None
-        self._session_active = self._cleanup_failed = self._acceptance_started = self._final_charged = False
-        self._accepted_result: dict[str, Any] | None = None
-        self._accepted_identity: tuple[str, str] | None = None
+        self.allowed_tools = frozenset(allowed_tools) if allowed_tools is not None else None
+        # Set only through configure_schema and restrict.
+        self.schema: dict[str, Any] | None = None
+        self._session_active = self._cleanup_failed = self._final_charged = False
         self._admitted: set[str] = set()
         self._pending: dict[str, str] = {}
         self._late_cleanup: set[asyncio.Task[None]] = set()
@@ -250,24 +245,28 @@ class HostToolBinding:
 
     @property
     def accepted(self) -> bool:
-        return self._accepted_result is not None
+        return state.acceptance(self.state) is not None
 
     @property
     def accepted_result(self) -> dict[str, Any] | None:
-        return self._accepted_result
+        return None if (accepted := state.acceptance(self.state)) is None else accepted.result
 
     @property
     def possibly_accepted(self) -> bool:
-        """Unexpected callback failures cannot authorize replay of a mutation."""
-        return self._acceptance_started
+        return state.possibly_accepted(self.state)
 
     @property
-    def schema(self) -> dict[str, Any] | None:
-        return self._schema
+    def authority_open(self) -> bool:
+        return state.authority_open(self.state)
 
     @property
-    def allowed_tools(self) -> frozenset[str] | None:
-        return self._allowed_tools
+    def closed(self) -> bool:
+        """Permanently revoked: accepted, failed or finally closed."""
+        return state.permanently_closed(self.state)
+
+    @property
+    def fatal_error(self) -> HostToolFatal | None:
+        return self.state.error if isinstance(self.state, state.Failed) else None
 
     @property
     def remaining_tool_calls(self) -> int | None:
@@ -277,12 +276,12 @@ class HostToolBinding:
         """Bind readiness and native argument validation to the model-facing schema."""
         if self._session_active or self.possibly_accepted:
             raise ValueError("cannot change an active host submission schema")
-        self._schema = json.loads(json.dumps(schema, ensure_ascii=False, allow_nan=False))
+        self.schema = json.loads(json.dumps(schema, ensure_ascii=False, allow_nan=False))
 
     def restrict(self, *, allowed_tools: Set[str]) -> None:
         """Narrow the granted tools; a grant is never widened."""
-        self._allowed_tools = (frozenset(allowed_tools) if self._allowed_tools is None
-                               else self._allowed_tools & allowed_tools)
+        self.allowed_tools = (frozenset(allowed_tools) if self.allowed_tools is None
+                               else self.allowed_tools & allowed_tools)
 
     def _check_open(self, *, preacceptance: bool | None = None) -> None:
         if self.fatal_error is not None:
@@ -290,7 +289,7 @@ class HostToolBinding:
         if clock.monotonic() >= self.deadline:
             raise self._fatal("Host-tool absolute deadline expired", code="deadline_expired",
                               preacceptance=preacceptance)
-        if self.closed or not self.authority_open:
+        if not self.authority_open:
             raise self._fatal("Host-tool authority is closed", code="authority_closed", preacceptance=preacceptance)
 
     def ensure_open(self) -> None:
@@ -299,10 +298,10 @@ class HostToolBinding:
 
     def fail(self, error: HostToolFatal) -> HostToolFatal:
         """Retain the first terminal host condition and synchronously revoke authority."""
-        if self.fatal_error is None:
-            self.fatal_error = error
-        self.close_authority()
-        return self.fatal_error
+        self.state = failed = state.failed(self.state, error)
+        self._pending.clear()
+        self._host_pending.clear()
+        return failed.error
 
     def _fatal(self, message: str, *, code: HostToolFailureCode,
                preacceptance: bool | None = None) -> HostToolFatal:
@@ -339,8 +338,8 @@ class HostToolBinding:
         except (TypeError, ValueError, UnicodeError, RecursionError):
             raise self._reject("Invalid structured_output arguments; submit a JSON object "
                                "with valid UTF-8 text") from None
-        if byte_count > _MAX_ARGUMENT_BYTES:
-            raise self._reject(f"The entire structured_output argument object exceeds {_MAX_ARGUMENT_BYTES} UTF-8 "
+        if byte_count > MAX_ARGUMENT_BYTES:
+            raise self._reject(f"The entire structured_output argument object exceeds {MAX_ARGUMENT_BYTES} UTF-8 "
                                "bytes; reduce the submitted arguments before retrying")
         return encoded
 
@@ -384,7 +383,7 @@ class HostToolBinding:
                 "Tool-call allocation exhausted; no further native calls are authorized",
                 preacceptance=not self.possibly_accepted))
         self._final_charged = name == NATIVE_SUBMIT
-        if self._allowed_tools is not None and name not in self._allowed_tools:
+        if self.allowed_tools is not None and name not in self.allowed_tools:
             raise self._reject("This tool is not granted by the operator's read-only policy; use only granted tools",
                                code="permission_denied")
         if malformed:
@@ -396,7 +395,7 @@ class HostToolBinding:
             if terminal is not True:
                 raise self._reject("Submit structured_output alone in a completed native generation")
             key = self._arguments_key(arguments)
-            if schema_error := _submission_schema_error(arguments, self._schema):
+            if schema_error := _submission_schema_error(arguments, self.schema):
                 raise self._reject(schema_error)
             self._pending[call_id] = key
 
@@ -413,43 +412,28 @@ class HostToolBinding:
 
     def submit(self, call_id: Any, arguments: Any) -> dict[str, Any]:
         """Synchronously accept once, immediately after the final authority/deadline check."""
-        if self._accepted_identity is None:
+        acceptance = state.acceptance(self.state)
+        if acceptance is None:
             self._check_open()
         # Until it matches an admitted final call, a submission has charged no start of its own.
         self._final_charged = False
         key = self._arguments_key(arguments)
-        if self._accepted_identity == (call_id, key):
-            assert self._accepted_result is not None
-            return self._accepted_result
+        if acceptance is not None and acceptance.identity == (call_id, key):
+            return acceptance.result
         self._check_open()
         if self.possibly_accepted:
             raise self._fatal("This invocation has already entered terminal acceptance", code="native_correlation")
         if not isinstance(call_id, str) or self._pending.pop(call_id, None) != key:
             raise self._fatal("Host callback has no matching completed native terminal call", code="native_correlation")
         self._final_charged = True
-        if schema_error := _submission_schema_error(arguments, self._schema):
+        if schema_error := _submission_schema_error(arguments, self.schema):
             raise self._reject(schema_error)
         # All payload/identity checks precede this final synchronous boundary.
         # There is deliberately no await or detached thread between the check
         # and domain installation. The callback must preflight its result before
         # changing state; uncertain unexpected failures prohibit automatic replay.
         self._check_open()
-        self._acceptance_started = True
-        try:
-            result: object = self._accept(arguments)
-        except HostToolRejected as exc:
-            self._acceptance_started = False
-            raise self._reject(str(exc), code=exc.code) from exc
-        except HostToolFatal as exc:
-            if exc.preacceptance:
-                self._acceptance_started = False
-            raise self.fail(exc)
-        except Exception as exc:
-            raise self.fail(HostToolFatal("Host acceptance callback failed unexpectedly", code="callback_failed",
-                                          preacceptance=False)) from exc
-        except BaseException:
-            self.close_authority()
-            raise
+        result = self._run_acceptance(arguments)
         try:
             encoded = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
             if not isinstance(result, dict) or len(encoded.encode("utf-8", errors="strict")) > _MAX_RESULT_BYTES:
@@ -458,10 +442,28 @@ class HostToolBinding:
         except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
             raise self.fail(HostToolFatal("Host acceptance returned an invalid canonical result", code="invalid_result",
                                           preacceptance=False)) from exc
-        self._accepted_result = admitted
-        self._accepted_identity = (call_id, key)
+        self.state = state.Accepted(admitted, (call_id, key))
         self._pending.clear()
         return admitted
+
+    def _run_acceptance(self, arguments: Any) -> object:
+        """Run the callback once: a refusal reopens authority; anything uncertain prohibits replay."""
+        self.state = state.Accepting()
+        try:
+            return self._accept(arguments)
+        except HostToolRejected as exc:
+            self.state = state.refused(self.state)
+            raise self._reject(str(exc), code=exc.code) from exc
+        except HostToolFatal as exc:
+            if exc.preacceptance:
+                self.state = state.refused(self.state)
+            raise self.fail(exc)
+        except Exception as exc:
+            raise self.fail(HostToolFatal("Host acceptance callback failed unexpectedly", code="callback_failed",
+                                          preacceptance=False)) from exc
+        except BaseException:
+            self.close_authority()
+            raise
 
     def capacity(self) -> dict[str, Any]:
         """Current host ledger, distinct from any dispatch-time snapshot in instructions."""
@@ -547,12 +549,6 @@ class HostToolBinding:
                     "with larger native limits or adjust native compaction settings.", code="native_capacity")
         return evidence
 
-    def session(self) -> AbstractAsyncContextManager[PiHostToolServer]:
-        """Open one attempt's Pi loopback endpoint."""
-        from daydream.host_tools_server import PiHostToolServer
-
-        return self.attempt(PiHostToolServer)
-
     @asynccontextmanager
     async def attempt[E: HostToolEndpoint](self, endpoint: Callable[[HostToolBinding], E]) -> AsyncIterator[E]:
         """Open one attempt's endpoint; unaccepted retries keep the ledger and its deadline."""
@@ -572,21 +568,21 @@ class HostToolBinding:
         server = endpoint(self)
         try:
             try:
-                async with asyncio.timeout(min(_SETUP_TIMEOUT_S, max(0, self.deadline - clock.monotonic()))):
+                async with asyncio.timeout(min(SETUP_TIMEOUT_S, max(0, self.deadline - clock.monotonic()))):
                     await server.start()
             except TimeoutError as exc:
                 if clock.monotonic() >= self.deadline:
                     raise self._fatal("Host-tool absolute deadline expired during native setup",
                                       code="deadline_expired") from exc
                 raise
-            self.authority_open = True
+            self.state = state.Open()
             self._check_open()
             yield server
         finally:
             self.close_attempt()
             with anyio.CancelScope(shield=True):
                 try:
-                    async with asyncio.timeout(_CLEANUP_TIMEOUT_S):
+                    async with asyncio.timeout(CLEANUP_TIMEOUT_S):
                         await server.close()
                         await asyncio.gather(*self._late_cleanup, return_exceptions=True)
                 except TimeoutError:
@@ -607,7 +603,7 @@ class HostToolBinding:
             joined = False
             try:
                 with anyio.CancelScope(shield=True):
-                    async with asyncio.timeout(_CLEANUP_TIMEOUT_S):
+                    async with asyncio.timeout(CLEANUP_TIMEOUT_S):
                         await cleanup(await asyncio.shield(task))
                         joined = True
             except Exception:
@@ -641,12 +637,14 @@ class HostToolBinding:
 
     def close_authority(self) -> None:
         """Permanently revoke the capability before joining native resources."""
-        self.closed = True
-        self.close_attempt()
+        self._revoke(state.Closed(final=True))
 
     def close_attempt(self) -> None:
         """Revoke this transport; a permitted live retry keeps the ledger."""
-        self.authority_open = False
+        self._revoke(state.Closed())
+
+    def _revoke(self, closed: state.Closed) -> None:
+        self.state = state.revoked(self.state, closed)
         self._pending.clear()
         self._host_pending.clear()
 

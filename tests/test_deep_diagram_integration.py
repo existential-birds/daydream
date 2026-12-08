@@ -17,11 +17,11 @@ from typing import Any, cast
 
 import pytest
 
-from daydream.agent import run_agent
+from daydream.agent import Completed, Stopped, run_agent
 from daydream.artifacts.models import PublicCheckoutTarget
 from daydream.artifacts.session import artifact_dir_for, open_artifact_session
 from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
-from daydream.backends import InputTransport
+from daydream.backends import ContinuationToken, InputTransport
 from daydream.deep import diagram_steps as deep
 from daydream.deep.diagram_grounding import RepoSymbols
 from daydream.deep.diagram_prompts import _candidate_roots_block, _files_by_module_block
@@ -208,10 +208,13 @@ async def test_diagram_phase_outcome_and_dispatch_interval_when_one_author_fails
 # --- Issue #1123: inline host artifacts for disposable-clone author turns ----
 
 
+_TOKEN = ContinuationToken("fake", {})
+
+
 def _recording_agent(prompts: list[str]) -> Any:
     async def _fake_run_agent(backend: Any, cwd: Any, prompt: str, **kwargs: Any) -> Any:
         prompts.append(prompt)
-        return {"participants": []}, None, None
+        return Completed({"participants": []}, None)
     return _fake_run_agent
 
 def _clone_test_eligibility() -> Any:
@@ -251,7 +254,7 @@ async def test_disposable_clone_flowchart_repairs_a_stray_root_once_and_fails_a_
             if forbidden in prompt:
                 raise AssertionError(f"prompt references {forbidden} — clone cannot read it")
         prompts.append(prompt)
-        return stray, object(), budget[0]
+        return Completed(stray, _TOKEN) if budget[0] is None else Stopped(budget[0], stray, _TOKEN)
 
     monkeypatch.setattr(deep, "run_agent", _fake_run_agent)
     ctx = _clone_test_ctx(tmp_path)
@@ -352,8 +355,8 @@ async def test_author_inputs_stay_private_shared_and_fail_closed(
         seen.append(kwargs.get("sanctioned_inputs"))
         if len(seen) == 1:
             # First turn grounds nothing, so the repair turn runs.
-            return {"participants": [{"name": "Ghost", "kind": "internal", "files": ["nope.py"]}]}, object(), None
-        return {"participants": []}, object(), None
+            return Completed({"participants": [{"name": "Ghost", "kind": "internal", "files": ["nope.py"]}]}, _TOKEN)
+        return Completed({"participants": []}, _TOKEN)
 
     monkeypatch.setattr(deep, "run_agent", _fake_run_agent)
     clone = SimpleNamespace(input_transport=InputTransport.INLINE_WHEN_READ_ONLY, model="fake")

@@ -31,13 +31,14 @@ import anyio
 import pytest
 
 from daydream.backends import (
-    AUDIT_ROOT_ISOLATION,
     AgentEvent,
+    AgentRequest,
     InputTransport,
     ResultEvent,
     TextEvent,
 )
 from daydream.config import AUDIT_CATEGORIES
+from tests.harness.backend import harness_capabilities, turn_arguments
 
 # The per-category audit prompt heading, shared by the base dispatch and the
 # ProductionPath recon/audit short-circuit so the two cannot drift.
@@ -211,7 +212,6 @@ class ImproveStubBackend:
     def __init__(
         self, target: Path, *, n_findings: int | None = None, fanout_concurrency: int = 4,
     ) -> None:
-        self.audit_root_isolation: str | None = None
         self.audit_root: Path | None = None
         self.audit_outward_symlinks: frozenset[Path] = frozenset()
         self._n_findings = n_findings
@@ -254,7 +254,12 @@ class ImproveStubBackend:
             }
         )
 
-    async def execute(
+    capabilities = property(harness_capabilities)
+
+    def execute(self, cwd: Path, request: AgentRequest) -> AsyncIterator[AgentEvent]:
+        return self._turn(cwd, request.prompt, **turn_arguments(request))
+
+    async def _turn(
         self, cwd: Path, prompt: str, output_schema: Any = None, continuation: Any = None,
         read_only: bool = False, persist_session: bool = True,
     ) -> AsyncIterator[AgentEvent]:
@@ -607,7 +612,7 @@ class RendezvousImproveBackend(ImproveStubBackend):
         self.completion_order: dict[str, list[int]] = {phase: [] for phase in self.phase_sizes}
         self.low_confidence_tail = False
 
-    async def execute(
+    async def _turn(
         self, cwd: Path, prompt: str, output_schema: Any = None, continuation: Any = None,
         read_only: bool = False, persist_session: bool = True,
     ) -> AsyncIterator[AgentEvent]:
@@ -618,7 +623,7 @@ class RendezvousImproveBackend(ImproveStubBackend):
         phase = ("audit" if "read-only improve audit specialist" in prompt
             else "vet" if "You are the improve vet." in prompt else None)
         if phase is None:
-            async for event in super().execute(cwd, prompt, **turn_kwargs):
+            async for event in super()._turn(cwd, prompt, **turn_kwargs):
                 yield event
             return
         rank = self.entered[phase]
@@ -643,7 +648,7 @@ class RendezvousImproveBackend(ImproveStubBackend):
                     await self.finished[phase][wave_start - self.expected_concurrency].wait()
                 for later in range(wave_end - 1, rank, -1):
                     await self.finished[phase][later].wait()
-            async for event in super().execute(cwd, prompt, **turn_kwargs):
+            async for event in super()._turn(cwd, prompt, **turn_kwargs):
                 if isinstance(event, ResultEvent) and isinstance(event.structured_output, dict):
                     if phase == "audit":
                         findings = event.structured_output["findings"]
@@ -686,7 +691,6 @@ def install_capable_improve_backend(monkeypatch: pytest.MonkeyPatch, backend: _I
         audit_root = kwargs.get("audit_root")
         backend.audit_root = audit_root
         backend.audit_outward_symlinks = kwargs.get("audit_outward_symlinks", frozenset())
-        backend.audit_root_isolation = (AUDIT_ROOT_ISOLATION if audit_root is not None else None)
         backend.input_transport = InputTransport.EXACT_PATHS if audit_root is None else InputTransport.INLINE
         return backend
 

@@ -14,8 +14,9 @@ import anyio
 import httpx
 import pytest
 
-from daydream import agent, committed_review, first_message_context
-from daydream.backends import BackendExecutionInput
+from daydream import committed_review, first_message_context
+from daydream.agent import Completed
+from daydream.backends import BackendCapabilities, BackendExecutionInput
 from daydream.committed_review import CommittedReviewRequest, bind_optional_fast_backends, run_committed_review
 from daydream.committed_review_model import (
     HOST_SYSTEM1_CHALLENGE_WORK_ID,
@@ -43,6 +44,7 @@ from daydream.eval.system1_calibration import (
     run_shadow_calibration,
 )
 from daydream.first_message_context import extract_claim_enclosing_source, preinlined_claim_blocks
+from daydream.host_tools import HostToolEndpoint
 from daydream.hosted_review import UnsupportedHostedPolicy
 from daydream.hunk_index import write_hunk_index
 from daydream.improve import audit as improve_audit
@@ -115,6 +117,7 @@ from daydream.trajectory import (
     default_trajectory_path,
 )
 from daydream.workspace import AuditWorkspace, WorkContext
+from tests.harness.backend import scripted_agent
 from tests.harness.dataset import run_record
 from tests.harness.fake_clock import ControlledCancelScopes, FakeClock
 from tests.harness.git_helpers import git, seed_feature_branch, work_context
@@ -313,7 +316,7 @@ def _scripted_review_agent(
             submitted: dict[str, Any] = binding.submit(call_id, payload)
             return submitted
 
-        async with binding.session():
+        async with binding.attempt(HostToolEndpoint):
             if work["kind"] == "challenge":
                 if challenge_fn is not None:
                     verdicts, claim_updates = challenge_fn(assignment["claims"], lookup)
@@ -1670,7 +1673,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     monkeypatch.delenv("DAYDREAM_SYSTEM1_ENABLED", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     dispatches_off, exec_off = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_off, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_off))
     cfg = RunSpec(models=ModelChoice(backend="pi", model="pi-full"),
                   review=ReviewOptions(author=FrozenAuthorDescription(head_sha, secret_author_prose)))
     # Repository policy routes only the review phase to its own model beneath the file-global one.
@@ -1798,7 +1801,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         return verdicts, updates
 
     dispatches_on, exec_on = _scripted_review_agent(propose_claims_fn=_make_claims, challenge_fn=_challenge_handler)
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_on, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_on))
     res_on = await run_committed_review(CommittedReviewRequest(
         repo, base_sha, spec=cfg, operator_instructions=operator_guidance,
     ))
@@ -1873,7 +1876,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     dispatches_rej, exec_rej = _scripted_review_agent(
         propose_claims_fn=lambda refs: _make_claims(refs, only_nit=True),
     )
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_rej, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_rej))
     res_rej = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
     val_rej = res_rej.to_dict()
     validate_committed_result(val_rej)
@@ -1925,7 +1928,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     dispatches_rev, exec_rev = _scripted_review_agent(
         propose_claims_fn=_propose_local_only, challenge_fn=_revise_then_confirm,
     )
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_rev, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_rev))
     res_rev = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
     val_rev = res_rev.to_dict()
     validate_committed_result(val_rev)
@@ -1951,7 +1954,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
             # The first two claims cite the same file and line, so only the first block fits its own size.
             monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", first_size)
         dispatches_plain, exec_plain = _scripted_review_agent(propose_claims_fn=_make_claims)
-        monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_plain, console=agent.console))
+        monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_plain))
         res_plain = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
         assert res_plain.complete and res_plain.summary is not None
         assert res_plain.summary["counts"]["claims"]["unresolved"] == 0
@@ -2042,7 +2045,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
     #     (including null cached_tokens/cost_usd when omitted), no reviewer-model scorer calls.
     _patch_s1(monkeypatch, _scorer_handler(score=2.5, risk_choice="high", injection=0.02))
     dispatches_s1, exec_s1 = _scripted_review_agent(propose_claims_fn=_two_severity_claims)
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_s1, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_s1))
     res_s1 = await run_committed_review(CommittedReviewRequest(
         repo, base_sha, spec=cfg, risk=True, operator_instructions=operator_guidance,
     ))
@@ -2102,7 +2105,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         confidence_result=({"score": 1}, None, None),
         risk_result=({"level": "critical"}, None, None),
     )
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_fb, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_fb))
     res_fb = await run_committed_review(CommittedReviewRequest(
         repo, base_sha, spec=cfg, risk=True, operator_instructions=operator_guidance,
     ))
@@ -2139,7 +2142,7 @@ async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end
         confidence_exc=RuntimeError("judge crashed"),
         risk_exc=UnsupportedHostedPolicy("risk judge refused"),
     )
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_fail, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_fail))
     res_fail = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg, risk=True))
     val_fail = res_fail.to_dict()
     validate_committed_result(val_fail)
@@ -2220,7 +2223,7 @@ async def test_committed_review_system1_decomposed_modes_and_cross_focus(
     monkeypatch.setenv("DAYDREAM_SYSTEM1_FAST_REVIEW_MODEL", "pi-fast-tier")
     monkeypatch.setenv("DAYDREAM_SYSTEM1_FAST_REVIEW_EFFORT", "low")
     dispatches_m1, exec_m1 = _scripted_review_agent(defer_first_discovery=True)
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_m1, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_m1))
     res_m1 = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
     val_m1 = res_m1.to_dict()
     validate_committed_result(val_m1)
@@ -2263,7 +2266,7 @@ async def test_committed_review_system1_decomposed_modes_and_cross_focus(
     monkeypatch.delenv("DAYDREAM_SYSTEM1_FAST_REVIEW_MODEL", raising=False)
     monkeypatch.delenv("DAYDREAM_SYSTEM1_FAST_REVIEW_EFFORT", raising=False)
     dispatches_m2, exec_m2 = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_m2, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_m2))
     res_m2 = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
     val_m2 = res_m2.to_dict()
     validate_committed_result(val_m2)
@@ -2292,7 +2295,7 @@ async def test_committed_review_system1_decomposed_modes_and_cross_focus(
     monkeypatch.delenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL", raising=False)
     _patch_s1(monkeypatch, _s1_503)
     dispatches_fail, exec_fail = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_fail, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_fail))
     res_fail = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
     val_fail = res_fail.to_dict()
     validate_committed_result(val_fail)
@@ -2330,7 +2333,7 @@ async def test_committed_review_system1_zero_work_fast_paths(
         ),
     )
     dispatches_docs, exec_docs = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_docs, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_docs))
     res_docs = await run_committed_review(CommittedReviewRequest(
         docs_repo, docs_base, spec=RunSpec(models=ModelChoice(backend="pi")),
     ))
@@ -2365,7 +2368,7 @@ async def test_committed_review_system1_zero_work_fast_paths(
 
     _patch_s1(monkeypatch, dec_handler)
     dispatches_dec, exec_dec = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_dec, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_dec))
     cfg = RunSpec(models=ModelChoice(backend="pi"), review=ReviewOptions(
         profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)))
     res_dec = await run_committed_review(CommittedReviewRequest(repo_dec, dec_base, spec=cfg))
@@ -2394,7 +2397,7 @@ async def test_committed_review_system1_zero_work_fast_paths(
     seed_feature_branch(repo_js, base=base_js, feature=feat_js)
     js_base = git(repo_js, "rev-parse", "main")
     dispatches_js, exec_js = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=exec_js, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_js))
     res_js = await run_committed_review(CommittedReviewRequest(repo_js, js_base, spec=cfg))
     val_js = res_js.to_dict()
     validate_committed_result(val_js)
@@ -2548,15 +2551,15 @@ async def test_improve_vet_system1_triage_ordering_prefilter_and_isolation(
     improve_dir.mkdir()
     vet_prompts: list[str] = []
 
-    async def fake_run_agent(_backend: Any, _cwd: Path, prompt: str, **_kwargs: Any) -> tuple[Any, None, None]:
+    async def fake_run_agent(_backend: Any, _cwd: Path, prompt: str, **_kwargs: Any) -> Completed:
         vet_prompts.append(prompt)
-        return {
+        return Completed({
             "verdicts": [
                 {"vet_id": 1, "keep": False, "reason": "Injected noise"},
                 {"vet_id": 2, "keep": True, "reason": "Confirmed zero division"},
                 {"vet_id": 3, "keep": False, "reason": "No defect"},
             ],
-        }, None, None
+        }, None)
 
     monkeypatch.setenv("DAYDREAM_SYSTEM1_ENABLED", "1")
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
@@ -2566,7 +2569,7 @@ async def test_improve_vet_system1_triage_ordering_prefilter_and_isolation(
     audit_ws = AuditWorkspace(repo=repo.resolve(), outward_symlinks=frozenset())
 
     monkeypatch.setattr("daydream.run_session.create_backend",
-                        lambda *_a, **_kw: SimpleNamespace(fanout_concurrency=2))
+                        lambda *_a, **_kw: SimpleNamespace(capabilities=BackendCapabilities(fanout_concurrency=2)))
 
     def _vet_run(run_id: str, out_dir: Path, findings: list[dict[str, Any]]) -> ImproveRun:
         out_dir.mkdir(exist_ok=True)

@@ -1,7 +1,7 @@
 """Pin shared failure classification; test_agent_retry covers its production consumer."""
 from __future__ import annotations
 
-from daydream.retry_policy import (
+from daydream.retry import (
     FailureClass,
     classify_failure,
     decode_retry_seconds,

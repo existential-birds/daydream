@@ -340,14 +340,14 @@ async def _run_setup_investigator(
 
     try:
         async with maybe_fork(recorder, "setup-investigator"):
-            result, _, _ = await agent.run_agent(
+            result = (await agent.run_agent(
                 backend,
                 work.repo,
                 prompt,
                 output_schema=SETUP_INVESTIGATOR_SCHEMA,
                 phase=DaydreamPhase.TEST,
                 read_only=True,
-            )
+            )).output
     except Exception:  # the diagnostic and its recorder fork are best-effort
         _logger.debug("setup-investigator failed", exc_info=True)
         return None
@@ -573,11 +573,7 @@ async def phase_test_and_heal(
             pre_untracked_contents = {}
             snapshot_captured = False
         wall_budget_s = _repair_turn_wall_budget_s(
-            config,
-            repo=work.repo,
-            job_id=job_id,
-            artifact_session=artifact_session,
-            allow_standalone=allow_standalone,
+            config, repo=work.repo, job_id=job_id, artifact_session=artifact_session, allow_standalone=allow_standalone,
         )
         fix_prompt = _compose_repair_prompt(
             _build_fix_prompt(
@@ -591,10 +587,11 @@ async def phase_test_and_heal(
         input_tree_key = capture_tree_key()
         started = clock.monotonic()
         try:
-            partial_output, continuation_token, stop = await agent.run_agent(
+            outcome = await agent.run_agent(
                 repair_instance, work.repo, fix_prompt, phase=DaydreamPhase.FIX,
                 budget=BudgetLedger("test-repair", wall_s=wall_budget_s),
             )
+            partial_output, continuation_token, stop = outcome.output, outcome.continuation, agent.stop_of(outcome)
         except Exception as exc:
             # A turn that died still left a tree behind, so the checkpoint is
             # captured and confinement runs on this path too. The original error

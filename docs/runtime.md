@@ -314,7 +314,7 @@ recorded is `null`, never `0`; without a recorder every evidence-derived value i
 | `counts.claims` | Claims `proposed`, then by disposition: `confirmed`, `rejected` (by the challenge) and `unresolved` |
 | `counts.findings` | Sealed `confirmed` findings and the items `delivered`; a [`Hooks.filter_findings`](extensions.md#hooks) that rewrites the `deep` flow's items can make them differ, and a run that is cancelled or raises (such as an unsupported hosted policy) delivers none |
 | `budget_stops` | Count by host exhaustion code of the sealed execution stops, refused dispatches included |
-| `retries` | `total` retried attempts and their count `by_reason`, the recorded [`FailureClass`](../daydream/retry_policy.py) that admitted each |
+| `retries` | `total` retried attempts and their count `by_reason`, the recorded [`FailureClass`](../daydream/retry.py) that admitted each |
 | `phases.review`, `phases.arbiter` | The `[phases.review]` (discovery, follow-up, cross-assignment) and `[phases.arbiter]` (challenge) work: config-resolved `backend`, `model` and `reasoning_effort`; `prompt_tokens`, `cached_tokens`, `completion_tokens` and `cost_usd`; and `wall_seconds`, the union of the phase's intervals |
 
 Phase usage comes from each evidence document's per-phase [usage share](observability.md#committed-review-evidence)
@@ -862,7 +862,7 @@ checks, and the one each dispatch starts with, run one at a time under one lock,
 several at once take longer than the same number in a row. A lookup is not checked. A
 final submission rejected on its reserved start and refunded has still paid for one
 such check, so an assignment can pay for up to 32 of them beyond its charged starts.
-Claude's in-process endpoint and direct callers keep the first order, on the loop, and
+Direct binding callers keep the first order, on the loop, and
 wait for no lock; so does keeping a rejected final batch when its work closes, one
 check on the loop per closing work that remembers such a batch.
 
@@ -1283,18 +1283,16 @@ stream that ends before it settles is still a retryable truncation. Attempt
 closure revokes its endpoint before cleanup; only an unaccepted, nonfatal binding
 with completed cleanup may open another attempt. Explicit capability closure is
 permanent. A retired endpoint cannot revoke or mutate a later attempt. The
-binding owns the first terminal failure and cannot reopen after it. `/admit` and
-`/submit` enforce readiness, correlation, authority, deadline and cumulative
-capacity with the same recovery semantics. Frames, arguments, results,
+binding owns the first terminal failure and cannot reopen after it. Pi's `/admit`
+(native starts) and `/call` (host tools, `structured_output` included) enforce readiness,
+correlation, authority, deadline and cumulative capacity with the same recovery semantics. Frames, arguments, results,
 items, request concurrency and cleanup are bounded; overflow rejects whole payloads.
 Frame, readiness and admission I/O keep their short transport allowance. Terminal
 source validation and submission use the original assignment deadline. A committed
 review's whole-capture check runs on a worker thread before the synchronous admission
 ([order](#captured-local-source)), so concurrent assignments' three-second control
-requests are still answered. Native Pi
-queries its remaining allowance through the authenticated status endpoint and
-subtracts the full round-trip time, without sharing clock origins or renewing
-authority. Lost receipts still prohibit replay and retain incomplete coverage.
+requests are still answered. Host tool results report current capacity; there is no
+separate status endpoint. Lost receipts still prohibit replay and retain incomplete coverage.
 Every real native tool start counts, including failed submissions, with no separate
 eight-call ceiling or hidden nested tool execution.
 
@@ -1314,14 +1312,17 @@ so a denied start never reduces later reserves. Codex and Antigravity deny their
 but the tools they run themselves have already run when they are observed
 ([Codex host tools](#codex-host-tools), [Antigravity host tools](#antigravity-host-tools)).
 
-A binding may also declare charged nonterminal host tools (`HostTool`). Pi registers
-them in the existing extension with `executionMode: "sequential"`, so the supported Pi
+A binding may also declare charged nonterminal host tools (`HostTool`). Every adapter
+serves them from one shared loopback endpoint (`backends/host_endpoint.py`): MCP over
+streamable HTTP at `/mcp` for Claude and Codex, and three JSON routes for Pi's single
+extension (`pi_extension.ts`). Pi registers
+them with `executionMode: "sequential"`, so the supported Pi
 version runs every tool call of a generation that calls one in order, stock reads
 included: one host request is open at a time, the endpoint's bound of three connections
 is never reached, and no request waits behind a host callback past its transport
-allowance. `/admit` charges each start, and `/call` serves
-that admitted identity exactly once under the same readiness, authority, deadline
-and correlation rules. Read-only tools never mutate domain state; mutating tools
+allowance. `/call` charges and serves each host call exactly once under its native
+identity, and `/admit` charges every other native start, under the same readiness,
+authority, deadline and correlation rules. Read-only tools never mutate domain state; mutating tools
 install at the same synchronous boundary as acceptance, and their unexpected
 failures are indeterminate. Their results carry exact frozen bytes as a separate
 text block and report current capacity. `/ready` exact-matches the declared
@@ -1344,8 +1345,9 @@ Enforcement works without recording or tracing. See
 
 ### Claude host tools
 
-Claude serves the same binding through the Agent SDK on both client startup routes.
-Each attempt gets a fresh in-process SDK MCP server named `daydream` with
+Claude serves the same binding through the Agent SDK's public client. Each attempt gets
+a fresh instance of the shared loopback MCP endpoint, registered as the HTTP server
+`daydream` with a per-attempt bearer header and loopback exempted from proxies. It offers
 `review_source`, `review_admit` and `structured_output` at their exact bound schemas
 (`mcp__daydream__<tool>` to the model), loaded directly with results inline up to the
 host result bound. Native tools are `Read`, `Grep`, `Glob` and `Bash`; strict MCP
@@ -1364,10 +1366,11 @@ under the same platform bound as Codex's; the first message reaches the CLI on s
   `native_readiness`; if the ledger deadline passes first, it fails `deadline_expired`.
   The server builds its tools from the bound schemas, so the CLI exposes no separate
   schema to compare.
-- Admission: a PreToolUse hook admits and charges every hooked native start before it
-  runs; the MCP handler serves only the start whose `claudecode/toolUseId` metadata
-  matches, else `native_correlation`. A raising SDK hook fails open, so hooks and the
-  handler never raise: rejections become denials or tool errors that reach the model.
+- Admission: one `ToolPolicy` decides every native start in a PreToolUse hook, which
+  admits and charges it before it runs; the MCP handler charges and serves each host call
+  under a host-assigned identity, as on Codex. A raising SDK hook fails open, so hooks and the
+  handler never raise: rejections, and malformed hook payloads, become denials or tool
+  errors that reach the model.
   A start the CLI refuses before PreToolUse (an unoffered tool or its own input
   validation) is admitted when its tool result arrives, so it is charged once like any start.
 - Terminal rule: the CLI runs a generation's first tool before later blocks arrive, so

@@ -36,7 +36,7 @@ _FIX_CONCISE_STYLE = (
 
 def _backend_concise_fix_prompts(backend: Backend) -> bool:
     """Return the backend's concise-fix-prompt flag, defaulting to False."""
-    return bool(getattr(backend, "concise_fix_prompts", False))
+    return backend.capabilities.concise_fix_prompts
 
 
 def _build_fix_style_suffix(concise_fix_prompts: bool) -> str:
@@ -351,12 +351,13 @@ async def phase_fix(
         prompt = append_extended_facts(prompt, recipe)
 
     # Scale the per-finding wall allowance; the shared group deadline still bounds the whole call.
-    _, _, stop = await agent.run_agent(
+    outcome = await agent.run_agent(
         backend, work.repo, prompt,
         phase=DaydreamPhase.FIX,
         budget=BudgetLedger("fix", wall_s=phase_config.DEFAULT_WALL_BUDGET_S * count, deadline=deadline),
         progress_callback=_console_progress_callback(console_lock),
     )
+    stop = agent.stop_of(outcome)
     if count > 1 and stop is not None:
         raise RuntimeError(
             f"Batched fix turn budget exhausted ({stop.code}); "

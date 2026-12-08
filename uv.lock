@@ -6,6 +6,12 @@ resolution-markers = [
     "python_full_version < '3.15'",
 ]
 
+[manifest]
+members = [
+    "daydream",
+    "daydream-backend-antigravity",
+]
+
 [[package]]
 name = "actionlint-py"
 version = "1.7.12.25"
@@ -404,6 +410,7 @@ hub = [
 dev = [
     { name = "actionlint-py" },
     { name = "complexipy" },
+    { name = "daydream-backend-antigravity" },
     { name = "grpc-stubs" },
     { name = "grpcio" },
     { name = "import-linter" },
@@ -450,6 +457,7 @@ provides-extras = ["hub"]
 dev = [
     { name = "actionlint-py", specifier = "==1.7.12.25" },
     { name = "complexipy", specifier = ">=9.0.0" },
+    { name = "daydream-backend-antigravity", editable = "packages/daydream-backend-antigravity" },
     { name = "grpc-stubs", specifier = ">=1.53" },
     { name = "grpcio", specifier = ">=1.85.4" },
     { name = "import-linter", specifier = ">=2.0" },
@@ -466,6 +474,17 @@ dev = [
     { name = "types-pyyaml", specifier = ">=6.0.12.20261113" },
     { name = "vulture", specifier = ">=2.13" },
 ]
+
+[[package]]
+name = "daydream-backend-antigravity"
+version = "0.1.0"
+source = { editable = "packages/daydream-backend-antigravity" }
+dependencies = [
+    { name = "daydream" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "daydream", editable = "." }]
 
 [[package]]
 name = "execnet"

@@ -125,8 +125,8 @@ class _ExtraEditBackend(_StubBackend):
         self._text = text
         self._append = append
 
-    async def execute(self, cwd: Path, prompt: str, *args: Any, **kwargs: Any,) -> AsyncIterator[AgentEvent]:
-        async for event in super().execute(cwd, prompt, *args, **kwargs):
+    async def _turn(self, cwd: Path, prompt: str, *args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
+        async for event in super()._turn(cwd, prompt, *args, **kwargs):
             yield event
         if prompt.lower().startswith(("fix this issue", "fix these")):
             extra = cwd / self._extra.relative_to(self._target)

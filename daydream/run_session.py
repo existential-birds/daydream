@@ -15,7 +15,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, assert_never
 
 from daydream import git_ops, github_app
-from daydream.backends import Backend, BackendExecutionInput, create_backend, is_adapter_instance
+from daydream.backends import Backend, BackendExecutionInput, create_backend
 from daydream.git_ops import GitError
 from daydream.github_app import GitHubExecutionInput
 from daydream.review_profile import Pipeline, ResolvedProfile, build_default_profile
@@ -195,7 +195,7 @@ class RunSession:
     def backend_for(self, phase: str) -> Backend:
         """The cached backend for ``phase``; a Pi backend reviewing captured bytes reads that source."""
         backend = self.backends.get(phase, cwd=self.work.repo, audit=self.audit_workspace)
-        if self.work.captured_source is not None and is_adapter_instance(backend, "PiBackend"):
+        if self.work.captured_source is not None and backend.capabilities.captured_source_reads:
             backend.bind_review_context(self.work.source)
         return backend
 

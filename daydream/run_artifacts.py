@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -18,7 +19,7 @@ from daydream.artifacts.models import (
     TrajectoryOutputRoute,
 )
 from daydream.artifacts.session import ArtifactSession
-from daydream.backends import BackendExecutionInput
+from daydream.backends import BackendExecutionInput, PiSettings
 from daydream.config import DEFAULT_PI_MODEL
 from daydream.observability.runtime import associate_run_trajectory
 from daydream.run_bundle import write_run_bundle
@@ -223,9 +224,12 @@ def capture_manifest_run_identity(
     if flow_kind not in (DaydreamRunFlow.DIAGRAM, DaydreamRunFlow.IMPROVE):
         review_backend, review_model = models.backend("review"), models.model("review")
         if review_model is None and review_backend == "pi":
-            from daydream.backends.pi import _configured_pi_model
+            from daydream.backends.pi import configured_pi_model
 
-            review_model = _configured_pi_model(session.work.repo, execution_input=execution_input) or DEFAULT_PI_MODEL
+            execution = execution_input or BackendExecutionInput.from_environment(os.environ, backend="pi")
+            settings = execution.settings
+            agent_dir = settings.agent_dir if isinstance(settings, PiSettings) else None
+            review_model = configured_pi_model(session.work.repo, agent_dir) or DEFAULT_PI_MODEL
     profile = session.profile
     return ManifestRunIdentity(
         backend=models.default_backend(),

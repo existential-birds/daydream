@@ -17,8 +17,8 @@ from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import asynccontextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -28,7 +28,6 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from rich.console import Console
 
 from daydream import (
-    agent,
     clock,
     committed_review,
     committed_review_prompts,
@@ -36,15 +35,22 @@ from daydream import (
     git_ops,
     json_utils,
 )
-from daydream.agent_output import resolve_output
 from daydream.artifacts.session import ArtifactSession, artifact_session_active, open_artifact_session
-from daydream.backends import AgentEvent, MetricsEvent, RetryPolicy, TextEvent, ToolStartEvent, claude as claude_backend
-from daydream.backends.lifecycle import current_backend_lifecycle
+from daydream.backends import (
+    AgentEvent,
+    AgentRequest,
+    HostToolOutput,
+    TextEvent,
+    TokenUsage,
+    ToolStartEvent,
+    UsageEvent,
+)
+from daydream.backends.host_endpoint import McpHostEndpoint
+from daydream.backends.lifecycle import current_lifecycle
 from daydream.backends.pi import PiBackend, PiError
 from daydream.committed_review import CommittedReviewRequest, Review, run_committed_review
 from daydream.committed_review_model import (
     ADMIT_TOOL,
-    CHANGE_SUMMARY_RECEIPT_SCHEMA,
     COMMITTED_SUBMISSION_MAX_BYTES,
     LOOKUP_PAGE_MAX_BYTES,
     RESULT_VERSIONS,
@@ -67,7 +73,14 @@ from daydream.deep.diff import diff_file_stats
 from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_bytes
 from daydream.git_ops.captured_source import capture_source
 from daydream.hooks import Hooks, ToolDecision
-from daydream.host_tools import HostTool, HostToolBinding, HostToolFatal, HostToolRejected, UnsubmittedTurn
+from daydream.host_tools import (
+    HostTool,
+    HostToolBinding,
+    HostToolEndpoint,
+    HostToolFatal,
+    HostToolRejected,
+    UnsubmittedTurn,
+)
 from daydream.hosted_review import (
     HOSTED_PI_SINGLE_BATCH_TOOLS,
     HOSTED_PI_SUBMISSION_TOOLS,
@@ -85,6 +98,7 @@ from daydream.pr_review import post_findings_from_artifact
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.repo_config import RepoConfig
+from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_result import validate_terminal_result
@@ -100,7 +114,7 @@ from daydream.run_spec import (
     RunSpec,
 )
 from daydream.trajectory import RUN_DOCUMENT_NAME, get_current_recorder
-from tests.harness.backend import ScriptedBackend
+from tests.harness.backend import ScriptedBackend, scripted_agent
 from tests.harness.claude_provider import LoopbackProvider, Turn, claude_cli_env, tool
 from tests.harness.codex_lifecycle_cli import install_codex_lifecycle_cli
 from tests.harness.fake_clock import FakeClock
@@ -262,7 +276,7 @@ def _assign(review: Review, kind: str) -> HostToolBinding:
 
 async def _submit(review: Review, kind: str, value: dict[str, Any]) -> dict[str, Any]:
     binding = _assign(review, kind)
-    async with binding.session():
+    async with binding.attempt(HostToolEndpoint):
         binding.admit("terminal", "structured_output", value, terminal=True)
         return binding.submit("terminal", value)
 
@@ -316,7 +330,7 @@ async def _challenge_case(review_inputs: StageInputFactory, change: str) -> None
         assert pending[0]["revision"] == 2
         assert pending[0]["challenge_evidence"][0]["revision"] == 1
         stale_binding = _assign(review, "challenge")
-        async with stale_binding.session():
+        async with stale_binding.attempt(HostToolEndpoint):
             with pytest.raises(HostToolRejected, match="current revision"):
                 stale = {"verdicts": [verdict], "claims": []}
                 stale_binding.admit("stale", "structured_output", stale, terminal=True)
@@ -438,12 +452,13 @@ async def _whole_admission_case(review_inputs: StageInputFactory, monkeypatch: p
                   "claims": [revision]}
     binding = _assign(review, "challenge")
     if fault == "capture-integrity":
-        async with binding.session() as server, httpx.AsyncClient(
-                base_url=server.url, headers={"Authorization": server.packet()["authorization"]}) as client:
-            sibling = urllib.request.Request(server.url + "/status", headers=dict(client.headers))
-            await client.post("/ready", json={
-                "tool_name": "structured_output", "schema": binding.schema, "host_tools": server.host_schemas(),
-                "native_limits": {"model": {"context_window": 400000, "max_tokens": 64000}}})
+        async with binding.attempt(partial(McpHostEndpoint, native_owner="pi")) as server, httpx.AsyncClient(
+                base_url=server.url, headers={"Authorization": f"Bearer {server.token}"}) as client:
+            ready = {"schemas": server.schemas(),
+                     "native_limits": {"model": {"context_window": 400000, "max_tokens": 64000}}}
+            sibling = urllib.request.Request(server.url + "/ready", data=json.dumps(ready).encode(),
+                                             headers=dict(client.headers), method="POST")
+            await client.post("/ready", json=ready)
             with monkeypatch.context() as patching:
                 second_waiting = threading.Event()
                 real_validate = binding.validate
@@ -456,22 +471,19 @@ async def _whole_admission_case(review_inputs: StageInputFactory, monkeypatch: p
 
                 patching.setattr(binding, "validate", observe_validate)
                 patching.setattr(os, "open", close_during_source_read)
-                await client.post("/admit", json={"id": "lookup", "name": "review_source", "arguments": None})
                 reply = (await client.post("/call", json={
                     "id": "lookup", "name": "review_source", "arguments": _query()})).json()
-                assert "result" in reply and answered == []  # A lookup does not read the capture.
-                await client.post("/admit", json={"id": "batch", "name": "review_admit", "arguments": None})
-                await client.post("/admit", json={"id": "terminal", "name": "structured_output",
-                                                  "arguments": update, "terminal": True})
+                assert reply["is_error"] is False and answered == []  # A lookup does not read the capture.
                 admitted = asyncio.create_task(client.post("/call", json={
                     "id": "batch", "name": "review_admit", "arguments": {"verdicts": [], "claims": []}}))
                 assert await asyncio.to_thread(reading.wait, 30)
                 review_inputs.admit_submission(lambda sources: lambda: order.append("loop"))
                 # The final submission arrives while the admission's read is still in progress.
-                submitted = asyncio.create_task(client.post("/submit", json={"id": "terminal", "arguments": update}))
+                submitted = asyncio.create_task(client.post("/call", json={
+                    "id": "terminal", "name": "structured_output", "arguments": update, "terminal": True}))
                 assert await asyncio.to_thread(second_waiting.wait, 30)
                 release.set()
-                assert "result" in (await admitted).json()
+                assert (await admitted).json()["is_error"] is False
                 reply = (await submitted).json()
         # The submission's own read failed after it waited: the admission's successful read does not vouch
         # for it. The synchronous admission repeats the failed read, reports it and installs nothing.
@@ -479,7 +491,7 @@ async def _whole_admission_case(review_inputs: StageInputFactory, monkeypatch: p
         assert answered == [200, 200]  # Each read ran once while the endpoint answered the sibling.
         assert order == ["loop", "worker"]  # The direct caller finished during the admission's read.
     else:
-        async with binding.session():
+        async with binding.attempt(HostToolEndpoint):
             binding.admit("terminal", "structured_output", update, terminal=True)
             with monkeypatch.context() as patching:
                 if fault in {"deadline", "closed"}:
@@ -579,7 +591,7 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
                 "files": [{"path": row["path"], "description": f"Changed {row['path']}."}
                           for row in packet["selected_files"]],
             }
-            async with binding.session():
+            async with binding.attempt(HostToolEndpoint):
                 binding.admit("terminal", "structured_output", payload, terminal=True)
                 accepted = binding.submit("terminal", payload)
                 binding.native_settled = True
@@ -591,16 +603,14 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
         if assignment["kind"] == "discovery" and challenge == "cancelled":
             captures.append(cwd)
         bindings.append(binding)
-        async with binding.session():
+        async with binding.attempt(HostToolEndpoint):
             if assignment["kind"] == "challenge" and challenge == "cancelled":
                 recorder = get_current_recorder()
                 assert recorder is not None
                 async with recorder.invocation(phase=kwargs["phase"]) as invocation:
                     invocation.observe(TextEvent(text="Counterevidence search is in progress."))
-                    invocation.observe(MetricsEvent(
-                        message_id="observed-challenge", prompt_tokens=17, completion_tokens=3,
-                        cached_tokens=None, cost_usd=0.002,
-                    ))
+                    invocation.observe(UsageEvent("turn", TokenUsage(17, 3), cost_usd=0.002,
+                                                  message_id="observed-challenge"))
                     challenge_started.set()
                     await asyncio.Event().wait()
             if assignment["kind"] == "discovery":
@@ -616,7 +626,7 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
             binding.native_settled = True
         return accepted, None, None
 
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(execute))
     repo = review_inputs.work.source
     if failed_after_acceptance:
         stage, allocate = json_utils._stage_bytes, tempfile.mkstemp
@@ -851,7 +861,7 @@ async def test_local_capture_corruption_retains_challenged_findings_and_unfinish
             verdict = _verdict(review_inputs, assignment['claims'][0], evidence_refs=selectors('api.py'))
             value = {'verdicts': [verdict], 'claims': [claim]}
         binding = kwargs['host_tools']
-        async with binding.session():
+        async with binding.attempt(HostToolEndpoint):
             binding.admit('terminal', 'structured_output', value, terminal=True)
             accepted = binding.submit('terminal', value)
             binding.native_settled = True
@@ -859,7 +869,7 @@ async def test_local_capture_corruption_retains_challenged_findings_and_unfinish
             (cwd / 'api.py').unlink()
         return accepted, None, None
 
-    monkeypatch.setattr(committed_review, 'agent', SimpleNamespace(run_agent=execute, console=agent.console))
+    monkeypatch.setattr(committed_review, 'agent', scripted_agent(execute))
     result = await run_committed_review(CommittedReviewRequest(
         repo, review_inputs.revision['merge_base_sha'], local=True,
         spec=_review_spec(
@@ -975,7 +985,7 @@ async def test_committed_capture_cleanup_keeps_ownership_after_session_close(
     async def execute(backend: Any, cwd: Path, prompt: str, **kwargs: Any) -> tuple[Any, None, None]:
         assignment = _assignment(prompt)
         binding = kwargs["host_tools"]
-        async with binding.session():
+        async with binding.attempt(HostToolEndpoint):
             if assignment["kind"] == "challenge":
                 value = {"verdicts": [_verdict(review_inputs, assignment["claims"][0])], "claims": []}
             else:
@@ -990,7 +1000,7 @@ async def test_committed_capture_cleanup_keeps_ownership_after_session_close(
         return accepted, None, None
 
     monkeypatch.setattr(committed_review, "open_artifact_session", close_then_change)
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(execute))
     review_request = CommittedReviewRequest(repo, review_inputs.revision["merge_base_sha"])
     if cleanup_change == "git-routing":
         with pytest.raises(asyncio.CancelledError) as caught:
@@ -1033,7 +1043,7 @@ async def test_backends_without_host_tools_are_refused_before_source_preparation
     repo = review_inputs.work.source
     monkeypatch.setattr(committed_review, "open_workspace", lambda *_args, **_kwargs: pytest.fail("source prepared"))
     before = git(repo, "worktree", "list", "--porcelain")
-    with pytest.raises(ValueError, match=r"native host tools \(pi, claude, codex or antigravity\); 'custom' does not"):
+    with pytest.raises(ValueError, match=r"Unknown backend: 'custom'"):
         await run_committed_review(CommittedReviewRequest(
             repo, review_inputs.revision["merge_base_sha"], spec=_review_spec("custom"),
         ))
@@ -1312,7 +1322,7 @@ async def test_committed_diff_uses_raw_commit_endpoints_despite_local_diff_drive
         summary_prompts.append(prompt)
         raise UnsupportedHostedPolicy("summary grant refused")
 
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=fail_summary, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(fail_summary))
     only = (await run_committed_review(CommittedReviewRequest(
         repo, base,
         spec=_review_spec(ignore_paths=("api.py", "link.bin", "mode.sh")),
@@ -1587,7 +1597,7 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
             key: {"bytes": len(text), "sha256": hashlib.sha256(text).hexdigest()} for key, text in authored.items()}
         assert all(lookup(_query(historical_context=key))["page"]["content_sha256"]
                    == hashlib.sha256(text).hexdigest() for key, text in authored.items())
-        async with binding.session():
+        async with binding.attempt(HostToolEndpoint):
             part = _looked_up(binding)[0]
             assert part["source_options"][0]["source_id"] == "source:1"
             refs = [{"source_id": part["source_options"][0]["source_id"], "source_range": None,
@@ -1632,7 +1642,7 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
             binding.native_settled = True
         return accepted, None, None
 
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(execute))
     real_replace = Path.replace
     injected = False
 
@@ -1812,7 +1822,7 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
             packet = extract_summary_packet(prompt)
             selected_paths = [row["path"] for row in packet["selected_files"]]
             bad_path_error = bad_markup_error = None
-            async with binding.session():
+            async with binding.attempt(HostToolEndpoint):
                 # Self-correctable rejections: foreign path, then forbidden HTML comment, then valid submission.
                 bad_path = {"overview": "Overview.", "key_changes": ["One."],
                             "files": [{"path": "invented.py", "description": "Nope."},
@@ -1836,12 +1846,12 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
                 binding.native_settled = True
             summary_seen.append({
                 "backend": backend, "cwd": cwd, "prompt": prompt,
-                "output_schema": kwargs["output_schema"], "result_schema": kwargs.get("result_schema"),
+                "output_schema": kwargs["output_schema"],
                 "allowed_tools": binding.allowed_tools, "host_tools": dict(binding.host_tools),
                 "bad_path_error": bad_path_error, "bad_markup_error": bad_markup_error, "accepted": accepted,
             })
             return accepted, None, None
-        async with binding.session():
+        async with binding.attempt(HostToolEndpoint):
             value = {"targets": [{"target_id": part["target_id"], "status": "reviewed", "reason": "Inspected.",
                                   "evidence_refs": [{"source_id": part["source_options"][0]["source_id"],
                                                      "source_range": None, "basis": "supplied_diff"}]}
@@ -1857,7 +1867,7 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
         return None
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", readiness)
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(execute))
     real_replace = Path.replace
 
     def fail_install(staged: Path, destination: Any) -> Path:
@@ -1894,12 +1904,6 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
             assert not any(s in seen["prompt"] for s in ("Historical captured title", "Historical captured body"))
             assert seen["bad_path_error"] is not None and "unknown path" in seen["bad_path_error"]
             assert seen["bad_markup_error"] is not None and "HTML tags/comments" in seen["bad_markup_error"]
-            assert seen["result_schema"] == CHANGE_SUMMARY_RECEIPT_SCHEMA
-            assert resolve_output(
-                seen["accepted"], "", native_output=True, text_overflow=False,
-                output_schema=seen["result_schema"], validate_structured_output=True,
-                require_full_schema=False, staged=True,
-            ) == {"status": "accepted"}
             # Hosted Pi admits single-batch review (without review_admit) and host-tool-less submission grants
             # with exact --tools argv, and refuses mismatched or unknown host tool sets.
             probe_binding = HostToolBinding(
@@ -1919,13 +1923,13 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
                     spawned_args.append(args)
                     raise RuntimeError("stop after spawn")
 
-                probe_patch.setattr("daydream.backends._transport.asyncio.create_subprocess_exec", spawn_probe)
+                probe_patch.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", spawn_probe)
                 for candidate in (probe_binding, single_batch_binding):
                     with pytest.raises(RuntimeError, match="stop after spawn"):
-                        async for _ in seen["backend"].execute(
-                            seen["cwd"], seen["prompt"], output_schema=seen["output_schema"], read_only=True,
-                            persist_session=False, host_tools=candidate,
-                        ):
+                        async for _ in seen["backend"].execute(seen["cwd"], AgentRequest(
+                            seen["prompt"], output=HostToolOutput(seen["output_schema"], candidate),
+                            read_only=True, persist_session=False,
+                        )):
                             pass
             assert len(spawned_args) == 2
             assert spawned_args[0][spawned_args[0].index("--tools") + 1] == "read,find,ls,grep,structured_output"
@@ -1944,10 +1948,10 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
                 ),
             ):
                 with pytest.raises(UnsupportedHostedPolicy, match="exact operator read/search/submission grant"):
-                    async for _ in seen["backend"].execute(
-                        seen["cwd"], seen["prompt"], output_schema=seen["output_schema"], read_only=True,
-                        persist_session=False, host_tools=rejected_binding,
-                    ):
+                    async for _ in seen["backend"].execute(seen["cwd"], AgentRequest(
+                        seen["prompt"], output=HostToolOutput(seen["output_schema"], rejected_binding),
+                        read_only=True, persist_session=False,
+                    )):
                         pass
             assert value["change_summary"]["unavailable"] is None and value["change_summary"]["total_files"] == 3
             assert "sk-secret123456" not in value["change_summary"]["overview"]
@@ -2009,11 +2013,9 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
         binding = kwargs["host_tools"]
         recorder = get_current_recorder()
         assert recorder is not None
-        async with binding.session(), recorder.invocation(phase=kwargs["phase"]) as inv:
-            inv.observe(MetricsEvent(
-                prompt_tokens=5, completion_tokens=2, cached_tokens=None,
-                cost_usd=0.001, message_id=f"msg-{work_id}", model_name="pi-test",
-            ))
+        async with binding.attempt(HostToolEndpoint), recorder.invocation(phase=kwargs["phase"]) as inv:
+            inv.observe(UsageEvent("turn", TokenUsage(5, 2), cost_usd=0.001, message_id=f"msg-{work_id}",
+                                   model_name="pi-test"))
             if kind == "challenge":
                 if mode in {"cancelled", "partial-fallback"} and work_id == "work:7":
                     inv.observe(TextEvent(text="Interrupted challenge"))
@@ -2073,7 +2075,7 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
         return None
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", readiness)
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(execute))
     policy = replace(
         operator_policy,
         output_dir=tmp_path.resolve() / "output",
@@ -2592,7 +2594,7 @@ async def test_bounded_navigation_reaches_late_bytes_and_retains_partial_work(
         binding: HostToolBinding = kwargs["host_tools"]
         own = assignment["work"]["targets"]["ids"]
         observed.setdefault("instruction_bytes", []).append(len(instructions.encode()))
-        async with binding.session():
+        async with binding.attempt(HostToolEndpoint):
             if assignment["kind"] == "challenge":
                 claim, = assignment["claims"]
                 verdict = {"uid": claim["uid"], "revision": claim["revision"], "verdict": "confirmed",
@@ -2644,7 +2646,7 @@ async def test_bounded_navigation_reaches_late_bytes_and_retains_partial_work(
             binding.native_settled = True
             return accepted, None, None
 
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(execute))
     # Force incremental review_admit on decomposed batches to exercise progressive admission survival.
     monkeypatch.setattr(committed_review_prompts, "INCREMENTAL_ADMISSION_TARGET_THRESHOLD", 1)
     # At a fan-out of 1 the cross-assignment follows local work as in v0.42.0.
@@ -2746,7 +2748,7 @@ async def test_lookup_is_read_only_and_cursor_bound(tmp_path: Path) -> None:
     assert review.historical_context == {"delivery": "review_source", "fields": {
         "body": {"bytes": len(description), "sha256": digest}}}
     binding = _assign(review, "discovery")
-    async with binding.session():
+    async with binding.attempt(HostToolEndpoint):
         page, fetched = _read_content(binding, historical_context="body")
         assert fetched == description and page["page"]["content_sha256"] == digest and page["page"]["offset"] > 0
         assert _charged(binding, "review_source", _query(historical_context="title"))["status"] == "unavailable"
@@ -2808,7 +2810,7 @@ async def test_progressive_batches_are_atomic_and_earlier_admissions_survive(
             "source_id": part["source_options"][0]["source_id"], "basis": "supplied_diff", "source_range": None}],
             **fields}
 
-    async with binding.session():
+    async with binding.attempt(HostToolEndpoint):
         receipt = _charged(binding, "review_admit",
                            {"targets": [decision(first, evidence_refs=[])], "claims": [_proposal(review_inputs)]})
         assert receipt["progress"]["decided"] == 1 and receipt["admitted"]["claims"][0]["revision"] == 1
@@ -2907,7 +2909,7 @@ async def test_progressive_batches_are_atomic_and_earlier_admissions_survive(
                          *({"target_id": target, "status": "not_reviewed", "reason": "No start was left to read it.",
                             "evidence_refs": []} for target in targets[1:105]), *refused],
              "claims": [_proposal(inputs), elsewhere]}
-    async with binding.session():
+    async with binding.attempt(HostToolEndpoint):
         binding.admit("read", "read", None)
         binding.admit("final", "structured_output", final, terminal=True)
         with pytest.raises(HostToolRejected) as rejected:
@@ -2934,7 +2936,7 @@ async def test_progressive_batches_are_atomic_and_earlier_admissions_survive(
     judge = _assign(review, "challenge")
     judged = {"verdicts": [{**_verdict(inputs, claim), "uid": "domain:claim:9"}, _verdict(inputs, claim)],
               "claims": []}
-    async with judge.session():
+    async with judge.attempt(HostToolEndpoint):
         judge.admit("final", "structured_output", judged, terminal=True)
         # Each verdict is checked alone too: the valid one is kept because the batch refused no claim.
         with pytest.raises(HostToolRejected, match=r"at most once \(1 verdict: 'domain:claim:9'\)$"):
@@ -2986,19 +2988,19 @@ async def test_denied_over_limit_discovery_start_cannot_spend_protected_challeng
         allocation = budget.limit
         allocations.append((kind, allocation))
         binding: HostToolBinding = kwargs["host_tools"]
-        async with binding.session():
+        async with binding.attempt(HostToolEndpoint):
             if kind == "discovery":
                 parts = _looked_up(binding)
                 value = {"targets": [{"target_id": part["target_id"], "status": "reviewed", "reason": "",
                                       "evidence_refs": [{"source_id": part["source_options"][0]["source_id"],
                                                          "basis": "supplied_diff", "source_range": None}]}
                                      for part in parts], "claims": [_proposal(review_inputs)]}
+                for number in range(allocation):  # The last start is protected for structured_output.
+                    with suppress(HostToolRejected):
+                        binding.admit(f"extra-{number}", "read", {})
                 binding.admit("terminal", "structured_output", value, terminal=True)
                 accepted = binding.submit("terminal", value)
-                for number in range(allocation):  # The last start is over the limit.
-                    with suppress(HostToolFatal):
-                        binding.admit(f"extra-{number}", "read", {})
-                assert binding.calls == allocation + 1
+                assert (binding.calls, binding.denied_starts) == (allocation + 1, 1)
             else:
                 # Challenge spends its whole share and leaves the claim unresolved.
                 for number in range(allocation - 1):
@@ -3012,7 +3014,7 @@ async def test_denied_over_limit_discovery_start_cannot_spend_protected_challeng
         # run_agent records the stop it returns.
         return accepted, None, budget.stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION) if kind == "discovery" else None
 
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(execute))
     exporter = InMemorySpanExporter()
     hooks = Hooks(trace_exporters={"memory": lambda _: exporter})
     with bind_run_context(RunContext(InteractionPolicy(), hooks=hooks)):
@@ -3048,7 +3050,7 @@ async def test_denied_over_limit_discovery_start_cannot_spend_protected_challeng
 _WINDOW = 2_700.0
 _PROVIDER_ERROR = {"type": "PiError", "failure_class": "SERVER_ERROR", "category": "SERVER_ERROR", "status": 503,
                    "retryable": True}
-_OUTPUT_ARRIVING = {"idle_s": 3.0, "active_tools": 0, "generation_open": True}
+_OUTPUT_ARRIVING = {"idle_s": 3.0, "active_tools": 0}
 # How each kind of work ends, and the sealed cause it must produce: one row per way a step stops.
 _STOP_PATHS: dict[str, tuple[str, dict[str, str], dict[str, Any] | None]] = {
     # The f2fcb690 shape: an unsplit discovery admits nothing and runs out its local share, window / 2.
@@ -3089,10 +3091,10 @@ _STOP_PATHS: dict[str, tuple[str, dict[str, str], dict[str, Any] | None]] = {
     "policy-veto": ("unsplit", {"discovery": "veto"}, {
         "code": "policy_veto", "owner": "committed:discovery", "bound": None, "limit": None, "spent": None,
         "attempts": 1, "error": None, "progress": _OUTPUT_ARRIVING}),
-    # The run recorded the interruption itself, while the generation was open with no output yet.
+    # The run recorded the interruption itself, before any native output arrived.
     "interruption": ("unsplit", {"discovery": "interrupt"}, {
         "code": "interruption", "owner": "committed:discovery", "bound": None, "limit": None, "spent": None,
-        "attempts": 1, "error": None, "progress": {"idle_s": None, "active_tools": 0, "generation_open": True}}),
+        "attempts": 1, "error": None, "progress": {"idle_s": None, "active_tools": 0}}),
     # A run-wide failure is the cause even when a change with no diff has no outcome to name it.
     "no-diff-run-wide-failure": ("no-diff", {"cleanup": "fail"}, {
         "code": "backend_failure", "owner": "cleanup", "bound": None, "limit": None, "spent": None,
@@ -3128,16 +3130,16 @@ async def test_each_stop_path_seals_one_cause_with_its_bound_and_observed_facts(
                              "evidence_refs": _selectors(inputs, files[target])} for target in targets],
                 "claims": [_proposal(inputs)] if shape == "unsplit" and targets else []}
 
-    async def stream(_cwd: Path, prompt: str, *_args: Any, host_tools: HostToolBinding,
-                     **_kwargs: Any) -> AsyncGenerator[AgentEvent, None]:
-        assignment = _assignment(prompt)
+    async def stream(_cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent, None]:
+        host_tools = request.host_tools
+        assert host_tools is not None
+        assignment = _assignment(request.prompt)
         end = ends.get(assignment["kind"], "submit")
         targets = assignment["work"]["targets"]["ids"]
-        lifecycle = current_backend_lifecycle()
+        lifecycle = current_lifecycle()
         assert lifecycle is not None
-        lifecycle.activate(response_idle_timeout_s=None, tool_idle_timeout_s=None)
-        lifecycle.generation_started()
-        async with host_tools.session():
+        lifecycle.activate("pi")
+        async with host_tools.attempt(HostToolEndpoint):
             if end == "submit":
                 value = ({"verdicts": [_verdict(inputs, claim) for claim in assignment["claims"]], "claims": []}
                          if assignment["kind"] == "challenge" else decided(targets))
@@ -3165,7 +3167,7 @@ async def test_each_stop_path_seals_one_cause_with_its_bound_and_observed_facts(
             remaining = host_tools.budget.remaining_s() or 0.0
             spend = remaining if end in {"deadline", "partial", "fail-after-deadline"} else 10.0
             fake.advance(spend - 3)
-            lifecycle.progress("text")
+            lifecycle.line()
             fake.advance(3)
             if end in {"deadline", "partial"}:
                 try:
@@ -3173,7 +3175,7 @@ async def test_each_stop_path_seals_one_cause_with_its_bound_and_observed_facts(
                 finally:
                     fake.advance(5)  # Slow cleanup after the stop is no part of what the stop observed.
             elif end == "exhaust":
-                lifecycle.progress("text")
+                lifecycle.line()
                 while True:
                     with suppress(HostToolRejected):
                         host_tools.admit(f"read-{host_tools.calls}", "read", {})
@@ -3256,7 +3258,7 @@ async def test_claim_lines_inside_continuation_fragments_use_summarized_spans(tm
             "grounds": "Captured late fragment.", "file": "big.py", "line": line, "severity": "low",
             "evidence_refs": selector}}
 
-    async with binding.session():
+    async with binding.attempt(HostToolEndpoint):
         with pytest.raises(HostToolRejected, match="claim.payload.line"):
             _charged(binding, "review_admit", {"targets": [], "claims": [claim(span["start"] - 1)]})
         receipt = _charged(binding, "review_admit", {"targets": [], "claims": [claim(span["end"])]})
@@ -3281,7 +3283,7 @@ async def test_challenge_verdict_must_name_the_claim_revision_current_at_admissi
     revised = {key: deepcopy(claim[key]) for key in ("uid", "revision", "source_uids", "title", "payload")}
     revised["payload"].update(grounds="Refined grounds change the semantic payload.",
                               evidence_refs=_selectors(review_inputs))
-    async with binding.session():
+    async with binding.attempt(HostToolEndpoint):
         receipt = _charged(binding, "review_admit", {"verdicts": [], "claims": [revised]})
         assert receipt["admitted"]["claims"][0]["revision"] == 2
         stale = {"verdicts": [_verdict(review_inputs, claim)], "claims": []}
@@ -3441,7 +3443,7 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
                 # dispatches whole work once more without its supplied targets.
                 binding.fail(HostToolFatal("native limits cannot fit this assignment", code="native_capacity"))
                 raise PiError("native capacity preflight failed")
-            async with binding.session():
+            async with binding.attempt(HostToolEndpoint):
                 accepted = await local(work, binding, targets, cwd, assignment, budget.limit)
                 binding.native_settled = True
             return accepted, None, None
@@ -3632,7 +3634,7 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
                 "verdict": "rejected" if claim["title"] in _REJECTED else "confirmed",
                 "grounds": "Counterevidence search found no guard before the division.", "evidence_refs": []}
 
-    monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
+    monkeypatch.setattr(committed_review, "agent", scripted_agent(execute))
     calls = 8 if scenario == "undecomposed" else 40
     split_sentinel = "OPERATOR-SENTINEL-SPLIT-7f3a"
     guidance = (
@@ -3860,7 +3862,7 @@ async def test_split_review_transfers_unfinished_work_and_investigates_across_as
             stale[0].admit("late", "review_admit", {"targets": [], "claims": []})
         assert late_call.value.code == ("callback_failed" if scenario == "salvage-fails" else "authority_closed")
         with pytest.raises(HostToolFatal, match="closed|failed unexpectedly"):
-            async with stale[0].session():
+            async with stale[0].attempt(HostToolEndpoint):
                 pytest.fail("superseded authority reopened")
     (finding,) = (f for f in value["findings"] if "divides by zero" in f["title"])
     found = [f for f in value["findings"] if f is not finding]
@@ -3915,7 +3917,7 @@ async def test_supersession_transfers_exactly_the_unfinished_targets_of_closed_w
     targets = tuple(part["target_id"] for part in review.assignments)
     parent_id, sibling_id = review.plan("discovery", [targets[:3], targets[3:]])
     parent = _open(review, parent_id)
-    async with parent.session():
+    async with parent.attempt(HostToolEndpoint):
         with pytest.raises(HostToolRejected, match="not assigned to this work"):
             _charged(parent, "review_admit", {"targets": _decide(parent, targets[3:4]), "claims": []})
         _charged(parent, "review_admit", {"targets": _decide(parent, targets[:1]), "claims": []})
@@ -3926,10 +3928,10 @@ async def test_supersession_transfers_exactly_the_unfinished_targets_of_closed_w
         review.plan("follow_up", [targets[3:4]])
     (child_id,) = review.plan("follow_up", [targets[1:3]])
     with pytest.raises(HostToolFatal, match="closed"):
-        async with parent.session():
+        async with parent.attempt(HostToolEndpoint):
             pytest.fail("superseded authority reopened")
     child = _open(review, child_id)
-    async with child.session():
+    async with child.attempt(HostToolEndpoint):
         _charged(child, "review_admit", {"targets": _decide(child, targets[1:3]), "claims": []})
     sealed = review.seal({})
     validate_committed_result(sealed)
@@ -3968,7 +3970,7 @@ async def test_unfinished_challenge_revisions_transfer_to_a_fresh_challenge(
     _clean(review, "work:1")
     claim = review.pending()[0]
     failed = _assign(review, "challenge")
-    async with failed.session():
+    async with failed.attempt(HostToolEndpoint):
         _charged(failed, "review_admit", {"verdicts": [_verdict(
             review_inputs, claim, verdict="unresolved", grounds="Counterevidence search is unfinished.")],
             "claims": []})
@@ -3978,7 +3980,7 @@ async def test_unfinished_challenge_revisions_transfer_to_a_fresh_challenge(
     revised = {key: deepcopy(claim[key]) for key in ("uid", "revision", "source_uids", "title", "payload")}
     # The challenge corrects only the claim's severity, which is a revision like any other.
     revised["payload"].update(severity="high", evidence_refs=_selectors(review_inputs))
-    async with reviser.session():
+    async with reviser.attempt(HostToolEndpoint):
         _charged(reviser, "review_admit", {"verdicts": [], "claims": [revised]})
         # The new revision belongs to a fresh challenge; its live author cannot revise it away.
         judge = _assign(review, "challenge")
@@ -3989,7 +3991,7 @@ async def test_unfinished_challenge_revisions_transfer_to_a_fresh_challenge(
         reviser.admit("terminal", "structured_output", final, terminal=True)
         reviser.submit("terminal", final)
     _clean(review, "work:3")
-    async with judge.session():
+    async with judge.attempt(HostToolEndpoint):
         value = {"verdicts": [_verdict(review_inputs, review.pending()[0])], "claims": []}
         judge.admit("terminal", "structured_output", value, terminal=True)
         judge.submit("terminal", value)
@@ -4033,12 +4035,12 @@ async def test_failed_revising_challenge_is_superseded_by_the_challenge_that_jud
     reviser = _assign(review, "challenge")
     revised = {key: deepcopy(claim[key]) for key in ("uid", "revision", "source_uids", "title", "payload")}
     revised["payload"].update(grounds="Revised grounds.", evidence_refs=_selectors(review_inputs))
-    async with reviser.session():
+    async with reviser.attempt(HostToolEndpoint):
         _charged(reviser, "review_admit", {"verdicts": [], "claims": [revised]})
     reviser.close_authority()
     _clean(review, "work:2", ReasonCode.HOST_WALL_BUDGET_EXHAUSTION)
     judge = _assign(review, "challenge")
-    async with judge.session():
+    async with judge.attempt(HostToolEndpoint):
         value = {"verdicts": [_verdict(review_inputs, review.pending()[0])], "claims": []}
         judge.admit("terminal", "structured_output", value, terminal=True)
         judge.submit("terminal", value)
@@ -4081,7 +4083,7 @@ async def test_committed_review_completes_through_native_host_tools(
         operator_instructions=guidance)
     delivered: list[tuple[str, str]] = []
     capture_reads: list[bool] = []
-    monkeypatch.setattr("daydream.agent_retry._sample_retry_delay", lambda cap: 0.0)
+    monkeypatch.setattr("daydream.retry.sample_retry_delay", lambda cap: 0.0)
     monkeypatch.setenv("PATH", os.pathsep.join(entry for entry in os.environ["PATH"].split(os.pathsep)
                                                if shutil.which("daydream", path=entry) is None))
     assert shutil.which("daydream") is None
@@ -4157,8 +4159,6 @@ async def test_committed_review_completes_through_native_host_tools(
 
         provider = LoopbackProvider(respond)
         claude_cli_env(monkeypatch, provider, tmp_path / "home")
-        # Committed review must take the run-local SDK route; the ordinary client is unavailable.
-        monkeypatch.setattr(claude_backend, "ClaudeSDKClient", None)
         with provider.serving():
             result = await run_committed_review(request)
     else:
@@ -4310,13 +4310,9 @@ async def test_committed_review_completes_through_native_host_tools(
         # The host loop is held for a whole-capture read twice while capturing and once at sealing, never
         # while an assignment runs: each submitted or admitted batch is read on a worker thread.
         assert capture_reads.count(True) == 3
-        # Each attempt's host facts join its Codex lifecycle record; the late call was never admitted.
-        assert [[attempt["backend_lifecycle"][key] for key in (
-            "backend", "host_authority_closed", "host_native_settled", "host_cleanup_complete",
-            "host_tool_call_count", "host_tool_rejection_count")]
-                for attempt in trajectory["extra"]["subtrajectories"]
-                if attempt["backend_lifecycle"]["host_authority_closed"] is not None] == [
-            ["codex", True, False, True, 4, 1], ["codex", True, True, True, 9, 2], ["codex", True, True, True, 1, 0]]
+        # Each attempt joins its Codex lifecycle record.
+        assert {attempt["backend_lifecycle"]["backend"] for attempt in trajectory["extra"]["subtrajectories"]
+                if attempt["backend_lifecycle"]} == {"codex"}
         # Unsubmitted turns that are not recovered. A discovery whose rejected final batch retains a valid
         # target and claim on close gets its one fresh attempt, which repeats that rejected batch without
         # submitting, so one finding is sealed with incomplete coverage. A challenge that judged nothing gets

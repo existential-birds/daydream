@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from daydream.backends import MetricsEvent, PiRequestConfig, RequestEvent
+from daydream.backends import RequestControls, RequestEvent, TokenUsage, UsageEvent
 from daydream.dataset import portable_evidence_document, write_run_record_stream
 from daydream.trajectory import (
     DaydreamPhase,
@@ -40,10 +40,9 @@ async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
                         prompt="p",
                         system_prompt="sys TOKEN=sk-harbor-prompt-secret",
                         tools=[{"name": "read", "description": "Read", "parameters": {"type": "object"}}],
-                        config=PiRequestConfig(read_only=True),
+                        controls=RequestControls(backend="pi", read_only=True),
                     ))
-                    invocation.observe(MetricsEvent(prompt_tokens=10, completion_tokens=2, cached_tokens=None,
-                                                    cost_usd=None, message_id="m", model_name="model-a"))
+                    invocation.observe(UsageEvent("turn", TokenUsage(10, 2), message_id="m", model_name="model-a"))
                     observe_text_and_result(invocation, "child review OPENAI_API_KEY=sk-harbor-step-secret")
                     with monkeypatch.context() as patcher:
                         patcher.setattr("daydream.redaction._redact_plain", _fail_text_policy)
@@ -124,8 +123,7 @@ async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
             async with dispatch_scope(partial_rec, phase=DaydreamPhase.REVIEW, descriptors=["a"]) as p_dispatch:
                 async with partial_rec.fork("a", dispatch=p_dispatch) as p_child:
                     async with p_child.invocation(phase=DaydreamPhase.REVIEW) as p_inv:
-                        p_inv.observe(MetricsEvent(prompt_tokens=7, completion_tokens=3, cached_tokens=None,
-                                                   cost_usd=None, message_id="m2", model_name="model-b"))
+                        p_inv.observe(UsageEvent("turn", TokenUsage(7, 3), message_id="m2", model_name="model-b"))
                         observe_text_and_result(p_inv, "partial child")
                 raise RuntimeError("interrupted")
     snap = snapshots[-1]

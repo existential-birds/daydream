@@ -12,14 +12,15 @@ from daydream import runner
 from daydream.agent import run_agent
 from daydream.artifacts.session import artifact_dir_for
 from daydream.backends import (
-    CostEvent,
-    MetricsEvent,
+    RequestControls,
     RequestEvent,
     ResultEvent,
     TextEvent,
     ThinkingEvent,
+    TokenUsage,
     ToolResultEvent,
     ToolStartEvent,
+    UsageEvent,
 )
 from daydream.deep.review_state import DeepRun
 from daydream.run_spec import FixLoopMode, RunSpec
@@ -38,9 +39,9 @@ _SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "requ
 
 async def _trace_probe(run: DeepRun) -> int:
     session = run.session
-    output, _, _ = await run_agent(
+    output = (await run_agent(
         session.backend_for("review"), session.work.repo, _PROMPT, phase=DaydreamPhase.REVIEW, output_schema=_SCHEMA,
-    )
+    )).output
     result_path = artifact_dir_for(
         session.work.repo, session=session.artifacts, allow_standalone=False,
     ) / "observability-result.json"
@@ -50,17 +51,15 @@ async def _trace_probe(run: DeepRun) -> int:
 
 def _backend(*, responder: Responder | None = None) -> ScriptedBackend:
     return ScriptedBackend(events=[
-        RequestEvent(prompt=_PROMPT, system_prompt=_SYSTEM, output_schema=_SCHEMA,
-                     model_name="observed-model", provider_name="observed-provider"),
+        RequestEvent(prompt=_PROMPT, controls=RequestControls(backend="scripted"), system_prompt=_SYSTEM,
+                     output_schema=_SCHEMA, model_name="observed-model", provider_name="observed-provider"),
         ThinkingEvent(text="Inspect the sample's return value."),
         ToolStartEvent(id="call-one", name="read_file", input={"path": "sample.py", "api_key": _SECRET}),
         ToolResultEvent(id="call-one", output=f"return 'safe'; credential={_SECRET}", is_error=False),
-        TextEvent(text=_REPLY), MetricsEvent(message_id="message-one", prompt_tokens=100, completion_tokens=12,
-                     cached_tokens=20, cache_creation_tokens=5, cost_usd=0.004,
-                     model_name="observed-model", provider_name="observed-provider"),
-        CostEvent(cost_usd=0.004, input_tokens=100, output_tokens=12, cached_tokens=20,
-                  cache_creation_tokens=5, model_name="observed-model", provider_name="observed-provider",
-                  measurement_source="terminal"),
+        TextEvent(text=_REPLY), UsageEvent("turn", TokenUsage(100, 12, 20, 5), cost_usd=0.004,
+                     message_id="message-one", model_name="observed-model", provider_name="observed-provider"),
+        UsageEvent("total", TokenUsage(100, 12, 20, 5), cost_usd=0.004, cost_source="reported",
+                   model_name="observed-model", provider_name="observed-provider"),
         ResultEvent(structured_output={"answer": "safe"}, continuation=None, model_name="observed-model",
                     provider_name="observed-provider", session_id="native-session-one", finish_reason="stop"),
     ], responder=responder)
@@ -88,8 +87,10 @@ async def test_runner_redacts_encoded_and_decoded_url_credentials_despite_malfor
     monkeypatch.setenv("BROKEN_API_URL", "https://[malformed-ipv6")
     install_review_probe(monkeypatch, "trace-probe", _trace_probe)
     install_backend(ScriptedBackend(events=[
-        RequestEvent(exposed_text), ToolStartEvent("credential-probe", "Read", {"note": exposed_text}),
-        ToolResultEvent("credential-probe", exposed_text, False), TextEvent(exposed_text), CostEvent(0.005, 20, 4),
+        RequestEvent(exposed_text, RequestControls(backend="scripted")),
+        ToolStartEvent("credential-probe", "Read", {"note": exposed_text}),
+        ToolResultEvent("credential-probe", exposed_text, False), TextEvent(exposed_text),
+        UsageEvent("total", TokenUsage(20, 4), cost_usd=0.005),
         ResultEvent({"answer": "safe"}, None),
     ]))
     with otlp_collector() as receiver:

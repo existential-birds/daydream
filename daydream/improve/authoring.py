@@ -9,7 +9,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from daydream.agent import _ToolSupervisorFailure, run_agent
+from daydream.agent import run_agent, stop_of
+from daydream.agent_stream import ToolSupervisorFailure
 from daydream.improve.assemble import assemble_plan
 from daydream.improve.plan_contract import AssemblyIssue, render_issue
 from daydream.improve.plan_diagnostics import (
@@ -52,11 +53,12 @@ async def _generate_once(
     async with phase_scope(DaydreamPhase.PLAN_WRITE):
         # The assembler, rather than run_agent, owns fail-closed schema validation
         # and exposes invalid structured output to the single repair pass.
-        output, _, aborted_reason = await run_agent(
+        outcome = await run_agent(
             backend, run.audit_repo, prompt, phase=DaydreamPhase.PLAN_WRITE,
             output_schema=PLAN_AUTHOR_SCHEMA, read_only=True, persist_session=False,
             validate_structured_output=False,
         )
+        output, aborted_reason = outcome.output, stop_of(outcome)
     return output, aborted_reason
 
 
@@ -70,7 +72,7 @@ async def _generate_with_crash_retry(
     """
     try:
         return await _generate_once(run, backend, prompt)
-    except _ToolSupervisorFailure:
+    except ToolSupervisorFailure:
         raise
     except Exception as exc:
         if getattr(exc, "retryable", False):

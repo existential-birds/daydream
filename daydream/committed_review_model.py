@@ -15,9 +15,9 @@ from typing import Any
 import jsonschema
 
 from daydream import committed_review_prompts as _prompts
-from daydream.backends import has_unicode_controls
 from daydream.deep.diff import assignment_file_sets, diff_file_churn_key
-from daydream.host_tools import _MAX_ARGUMENT_BYTES
+from daydream.diagnostics import has_unicode_controls
+from daydream.host_tools import MAX_ARGUMENT_BYTES
 from daydream.immutable_review import IMMUTABLE_REVIEW_INPUT_SCHEMA, validate_immutable_input
 from daydream.json_utils import canonical_json, validate_json_schema
 from daydream.operator_instructions import is_valid_operator_instructions_descriptor
@@ -39,7 +39,7 @@ _TEXT = {"type": "string", "minLength": 1, "maxLength": 4096}
 _ID = {"type": "string", "maxLength": 512}
 _TARGET_ID = {"type": "string", "maxLength": REPOSITORY_FILE_PATH_MAX_LENGTH}
 _NULLABLE_SELECTOR = {"type": ["string", "null"], "maxLength": 4096}
-COMMITTED_SUBMISSION_MAX_BYTES = _MAX_ARGUMENT_BYTES
+COMMITTED_SUBMISSION_MAX_BYTES = MAX_ARGUMENT_BYTES
 COMMITTED_BATCH_OUTPUT_BYTES = 32 * 1024
 # Reasons stay small enough that a full shard of worst-case decisions fits the 256 KiB scope bound.
 COMMITTED_REASON_MAX_CHARS = 1024
@@ -94,22 +94,6 @@ def assignment_schema(kind: str, *, selectors: bool) -> dict[str, Any]:
     return strict_object({
         "targets" if kind == "discovery" else "verdicts": _array(strict_object(fields)),
         "claims": _array(_claim_schema(selectors=selectors)),
-    })
-
-
-def receipt_schema(kind: str) -> dict[str, Any]:
-    """Compact canonical answer to one admitted batch; Review alone retains whole state."""
-    count = {"type": "integer", "minimum": 0}
-    return strict_object({
-        "assignment": {"const": kind},
-        "work_id": _ID,
-        "final": {"type": "boolean"},
-        "admitted": strict_object({"decisions": count, "claims": _array(strict_object({
-            "uid": _ID, "revision": {"type": "integer", "minimum": 1}, "title": _TEXT}))}),
-        "progress": strict_object({
-            "decided": count, "total": count, "remaining": count,
-            "next_undecided": _array(_TARGET_ID, 8), "pending_challenge": count,
-        }),
     })
 
 
@@ -428,7 +412,6 @@ CHANGE_SUMMARY_KEY_CHANGES_SCHEMA: dict[str, Any] = {
     "maxItems": CHANGE_SUMMARY_MAX_BULLETS,
     "items": {"type": "string", "minLength": 1, "maxLength": CHANGE_SUMMARY_BULLET_MAX_CHARS},
 }
-CHANGE_SUMMARY_RECEIPT_SCHEMA = strict_object({"status": {"const": "accepted"}})
 _SUMMARY_FILE_SCHEMA = strict_object({
     "path": _TARGET_ID,
     "added_lines": {"type": "integer", "minimum": 0},

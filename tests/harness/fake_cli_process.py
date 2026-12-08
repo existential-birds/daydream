@@ -72,6 +72,9 @@ class _FakePipeTransport:
         self.closed = True
         self._proc._release_pipes()
 
+    def get_pipe_transport(self, _fd: int) -> None:
+        """Pipes close only with the whole transport."""
+
 
 class _ObservedStdout(asyncio.StreamReader):
     """Expose when a real reader has consumed its script and waits for more bytes."""
@@ -203,31 +206,22 @@ def install_fake_cli_process(
         spawner.procs.append(proc)
         return proc
 
-    monkeypatch.setattr("daydream.backends._transport.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", fake_exec)
     return spawner
 
 
-class _TimeoutStdout:
-    """Minimal readline double that expires immediately inside ``readline_with_idle_timeout``."""
-
-    async def readline(self) -> bytes:
-        raise TimeoutError
-
-
 def patch_stall_when_blocked(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
-    """Trigger ``StreamStalledError`` through ``readline_with_idle_timeout`` once fake stdout drains."""
-    from daydream.backends._subprocess import readline_with_idle_timeout
+    """Raise the driver's ``StreamStalledError`` once fake stdout drains while a read window is set."""
+    from daydream.backends.driver import CliProcess, StreamStalledError
 
     seen_timeouts: list[float | None] = []
 
-    async def deterministic_readline(
-        stdout: asyncio.StreamReader, *, cli: str, timeout_s: float | None,
-    ) -> bytes:
+    async def deterministic_readline(self: CliProcess, stdout: Any, timeout_s: float | None) -> bytes:
         seen_timeouts.append(timeout_s)
         if timeout_s is not None and isinstance(stdout, _ObservedStdout) and not stdout._buffer and not stdout.at_eof():
             stdout.blocked.set()
-            return await readline_with_idle_timeout(cast(Any, _TimeoutStdout()), cli=cli, timeout_s=timeout_s)
-        return await stdout.readline()
+            raise StreamStalledError(self.cli, timeout_s)
+        return cast(bytes, await stdout.readline())
 
-    monkeypatch.setattr("daydream.backends._transport.readline_with_idle_timeout", deterministic_readline)
+    monkeypatch.setattr(CliProcess, "_readline", deterministic_readline)
     return seen_timeouts

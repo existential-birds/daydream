@@ -7,13 +7,20 @@ the operator's preparation responsibility.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+import json
+import stat
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
-from daydream.backends import BackendExecutionInput
+from daydream.backends import AgentRequest, BackendExecutionInput, PiSettings
 from daydream.review_profile import ResolvedProfile
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Mapping
+    from pathlib import Path
+
+    from daydream.host_tools import HostToolBinding
 
 HOSTED_PI_TOOLS = frozenset({"read", "find", "ls", "grep", "review_source", "review_admit", "structured_output"})
 # Narrower read-only review grant when incremental review_admit batching is not active.
@@ -37,6 +44,72 @@ def hosted_pi_expected_tools(host_tool_names: Collection[str]) -> frozenset[str]
     if expected is None:
         raise UnsupportedHostedPolicy("Hosted Pi requires the exact operator read/search/submission grant")
     return expected
+
+
+_LOADER_OVERRIDES = ("NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "BASH_ENV", "ENV")
+_RESOURCES = ("extensions", "skills", "prompts", "themes", ".pi", ".agents", "SYSTEM.md", "APPEND_SYSTEM.md")
+
+
+def hosted_thinking(execution: BackendExecutionInput) -> str:
+    """The hosted Pi thinking level, ``high`` unless the operator environment selects one."""
+    settings = execution.settings
+    return (settings.thinking if isinstance(settings, PiSettings) else None) or "high"
+
+
+def check_hosted_resources(agent_dir: Path) -> None:
+    """Reject package resolution inputs before Pi's resource loader can run them.
+
+    Pi resolves configured packages before applying --no-extensions, so an isolated,
+    resource-free operator directory is required besides the CLI's native switches.
+    """
+    try:
+        for name in ("settings.json", "models.json", "auth.json"):
+            path = agent_dir / name
+            if path.is_symlink() or (path.exists() and not stat.S_ISREG(path.lstat().st_mode)):
+                raise UnsupportedHostedPolicy("Hosted Pi requires regular operator-owned configuration/authentication "
+                                              f"files; {name} cannot be a link or special file")
+        settings_path = agent_dir / "settings.json"
+        settings = json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.exists() else {}
+        if not isinstance(settings, dict) or any(settings.get(name) for name in (
+                "packages", "extensions", "skills", "prompts", "themes")):
+            raise UnsupportedHostedPolicy(
+                "Hosted Pi requires operator settings without packages, extensions, skills, prompts or themes")
+        for name in _RESOURCES:
+            if (agent_dir / name).exists() or (agent_dir / name).is_symlink():
+                raise UnsupportedHostedPolicy(
+                    f"Hosted Pi requires an isolated resource-free operator directory; remove {name}")
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise UnsupportedHostedPolicy("Hosted Pi operator settings could not be validated") from exc
+
+
+def hosted_agent_dir(settings: PiSettings, environment: Mapping[str, str], model: str | None, source: Path) -> Path:
+    """The validated isolated operator directory, disjoint from the reviewed source."""
+    agent_dir = settings.agent_dir
+    if (agent_dir is None or not agent_dir.is_absolute()
+            or any(not isinstance(value, str) or not value.strip() for value in (settings.provider, model))):
+        raise UnsupportedHostedPolicy(
+            "Hosted Pi requires an explicit isolated agent directory and nonblank provider/model strings")
+    agent_dir = agent_dir.resolve(strict=True)
+    if agent_dir.is_relative_to(source) or source.is_relative_to(agent_dir):
+        raise UnsupportedHostedPolicy("Hosted Pi operator configuration and source must be disjoint")
+    if any(environment.get(name) for name in _LOADER_OVERRIDES):
+        raise UnsupportedHostedPolicy("Hosted Pi environment must not contain executable loader overrides")
+    check_hosted_resources(agent_dir)
+    return agent_dir
+
+
+def check_hosted_request(request: AgentRequest, *, bound: bool) -> HostToolBinding:
+    """A fresh, nonpersistent read-only invocation with bound native submission and the exact grant."""
+    binding = request.host_tools
+    if (not request.read_only or request.persist_session or binding is None
+            or request.continuation is not None or not bound):
+        raise UnsupportedHostedPolicy(
+            "Hosted Pi requires a fresh, nonpersistent read-only invocation with bound native host submission")
+    expected = hosted_pi_expected_tools(binding.host_tools)
+    binding.restrict(allowed_tools=expected)
+    if binding.allowed_tools != expected:
+        raise UnsupportedHostedPolicy("Hosted Pi requires the exact operator read/search/submission grant")
+    return binding
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -96,6 +169,6 @@ class HostedReviewPolicy:
             raise UnsupportedHostedPolicy("Hosted review requires an explicitly resolved operator profile")
         environment = dict(self.environment)
         environment.update(HOME=str(self.agent_dir), PI_CODING_AGENT_DIR=str(self.agent_dir), PI_PROVIDER=self.provider)
-        return replace(
-            BackendExecutionInput.from_environment(environment, backend="pi"), pi_hosted_read_only=True,
-        )
+        execution = BackendExecutionInput.from_environment(environment, backend="pi")
+        assert isinstance(execution.settings, PiSettings)
+        return replace(execution, settings=replace(execution.settings, hosted_read_only=True))

@@ -44,9 +44,10 @@ async def test_log_mode_emission_redacts_sentinels_on_agent_path(
         ], model="mock-model",
     )
     with bind_run_context(RunContext(InteractionPolicy(log_mode=True))):
-        result, _, _ = await run_agent(
+        outcome = await run_agent(
             backend, tmp_path, "scan", phase=DaydreamPhase.REVIEW, output_schema={"type": "object"},
         )
+        result = outcome.output
     assert result == payload          # returned object is raw/unchanged
     out = capsys.readouterr().out
     assert "[REDACTED_API_KEY]" in out  # markers present
@@ -61,10 +62,11 @@ async def test_log_presents_only_resolved_result_once(tmp_path: Path, capsys: py
     backend = ScriptedBackend(events=[TextEvent(text=json.dumps(payload)),
                                       ResultEvent(structured_output=primary, continuation=None)])
     with bind_run_context(RunContext(InteractionPolicy(log_mode=True))):
-        result, _, _ = await run_agent(
+        outcome = await run_agent(
             backend, tmp_path, "review", phase=DaydreamPhase.REVIEW,
             output_schema={"type": "object", "required": ["issues"], "properties": {"issues": {"type": "array"}}},
         )
+        result = outcome.output
     assert result == payload
     output = capsys.readouterr().out
     assert output.count("[result]") == 1 and "[result] {\"issues\": [" in output
@@ -77,9 +79,11 @@ async def test_salvageable_text_requires_lists_in_required_array_slots(tmp_path:
     schema = {"type": "object", "required": ["issues", "summary"],
               "properties": {"issues": {"type": "array"}, "summary": {"type": "string"}}}
     salvageable = '{"issues": [], "summary": 5}'
-    result, _, _ = await run_agent(_scripted([TextEvent(text=salvageable)]), tmp_path, "review",
+    outcome = await run_agent(_scripted([TextEvent(text=salvageable)]), tmp_path, "review",
                                    phase=DaydreamPhase.REVIEW, output_schema=schema)
+    result = outcome.output
     assert result == {"issues": [], "summary": 5}
-    result, _, _ = await run_agent(_scripted([TextEvent(text='{"issues": "none", "summary": "ok"}')]), tmp_path,
+    outcome = await run_agent(_scripted([TextEvent(text='{"issues": "none", "summary": "ok"}')]), tmp_path,
                                    "review", phase=DaydreamPhase.REVIEW, output_schema=schema)
+    result = outcome.output
     assert result == '{"issues": "none", "summary": "ok"}'  # unsalvageable prose stays raw text, never an object

@@ -1,4 +1,4 @@
-"""Codex JSONL must produce one MetricsEvent per turn.completed with empty message_id because no
+"""Codex JSONL must produce one turn UsageEvent per turn.completed with empty message_id because no
 per-message identity is available. Recorded evidence must reduce to steps that export as valid ATIF and
 preserve reasoning, item-ID tool correlation, per-step usage, and cached input tokens.
 """
@@ -6,15 +6,18 @@ preserve reasoning, item-ID tool correlation, per-step usage, and cached input t
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
+from daydream.backends import BackendExecutionInput
 from daydream.backends.codex import CodexBackend
 from daydream.trajectory import RUN_DOCUMENT_NAME, DaydreamPhase, EvidenceRecorder
 from tests.harness.codex_replay import make_mock_process_from_fixture
+from tests.harness.process_replay import make_request
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 
@@ -30,16 +33,17 @@ async def _drive_codex_through_recorder(
         tmp_path, path=tmp_path / RUN_DOCUMENT_NAME,
         agent_model_name="codex-test-model", session_id="00000000-0000-0000-0000-000000000155",
     )
-    backend = CodexBackend(model="codex-test-model")
+    backend = CodexBackend("codex-test-model",
+                           execution_input=BackendExecutionInput.from_environment(os.environ, backend="codex"))
     events: list[Any] = []
     async with recorder:
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
             mock_proc = make_mock_process_from_fixture(fixture)
             with patch(
-                "daydream.backends._transport.asyncio.create_subprocess_exec",
+                "daydream.backends.driver.asyncio.create_subprocess_exec",
                 return_value=mock_proc,
             ):
-                async for event in backend.execute(tmp_path, "review"):
+                async for event in backend.execute(tmp_path, make_request("review")):
                     inv.observe(event)
                     events.append(event)
     return events, recorder

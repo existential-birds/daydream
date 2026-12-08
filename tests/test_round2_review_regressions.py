@@ -15,11 +15,12 @@ async def test_pi_backend_honors_structured_output_opt_out(tmp_path: pathlib.Pat
     from tests.harness.pi_replay import make_mock_process_from_fixture
 
     process = make_mock_process_from_fixture('issue1445_empty_results.jsonl')
-    with patch('daydream.backends._transport.asyncio.create_subprocess_exec', return_value=process):
-        result, _, reason = await agent_module.run_agent(
+    with patch('daydream.backends.driver.asyncio.create_subprocess_exec', return_value=process):
+        outcome = await agent_module.run_agent(
             PiBackend(model='glm-5.2'), tmp_path, 'Parse', phase=DaydreamPhase.REVIEW,
             output_schema=result_array_schema('issues', {'id': {'type': 'integer'}}),
             validate_structured_output=False,
         )
+        result, reason = outcome.output, agent_module.stop_of(outcome)
     assert reason is None
     assert result == ['module', 'moduleVersion', 'surface']

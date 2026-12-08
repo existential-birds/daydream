@@ -18,7 +18,7 @@ from daydream.clock import parse_iso_timestamp
 from daydream.committed_review_model import RESULT_VERSIONS
 from daydream.json_utils import validate_json_schema
 from daydream.output_schema import strict_object
-from daydream.retry_policy import FailureClass
+from daydream.retry import FailureClass
 from daydream.review_budget import BUDGET_REASON_CODES
 from daydream.review_result import TERMINAL_RESULT_SCHEMA
 from daydream.trajectory.types import DaydreamPhase, LifecycleStatus

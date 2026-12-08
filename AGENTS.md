@@ -104,9 +104,9 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `runner.py`, `run_session.py`, `run_artifacts.py` | Workspace/identity resolution and mode dispatch, the resolved `RunSession` and backend pool, recorder lifecycle |
 | `hooks.py` | The one customization seam: frozen `Hooks` passed to `runner.run` |
 | `deep/`, `improve/` | Orchestrators calling their steps in order; typed run state in `deep/review_state.py` and the Improve orchestrator |
-| `agent.py`, `agent_output.py`, `agent_retry.py` | Backend lifecycle/budgets, host result selection/validation, retry policy |
+| `agent.py`, `agent_attempt.py`, `agent_output.py`, `retry.py` | `run_agent` and its attempt ladder, the `AgentOutcome` union and result selection, the one retry policy |
 | `committed_review*` | Explicit committed-review request/result, semantic claim revisions, mandatory fresh challenge and sealed output |
-| `backends/` | Native transport and the common `Backend` / `AgentEvent` contract |
+| `backends/`, `packages/daydream-backend-*` | The common `Backend` / `AgentRequest` / `AgentEvent` contract, the one `SubprocessJsonlDriver`, the shared loopback host endpoint and `ToolPolicy`; out-of-tree adapters register under the `daydream.backends` entry-point group |
 | `trajectory/`, `observability/` | Local OpenTelemetry evidence, usage billing ownership, and per-run tracing |
 | `artifacts/`, `workspace.py` | Private workspace root and lock, run sessions, parking/publication/retention, and operational worktrees |
 | `git_ops/` | Single Git/GitHub subprocess boundary |
@@ -183,6 +183,7 @@ and the relevant contracts below.
   usage twice. Postterminal expiry prohibits replay of a possibly completed mutation.
 - Preserve Claude's dangerous-command/background-Bash guards for ordinary turns
   and its deny-by-default snapshot-root guard for Improve, which permits no Bash.
+  Every guard is one declarative `ToolPolicy` (`backends/policy.py`) evaluated to `Allow | Deny`.
   Host tools add only exact `mcp__daydream__*` names to the read-only guard, never a
   wildcard. SDK hooks fail open, so every hook returns a decision and never raises
   ([Claude host tools](docs/runtime.md#claude-host-tools)).
@@ -193,13 +194,13 @@ and the relevant contracts below.
   required, authenticated and approved for its own tools only, its secret out of argv and
   prompts and blanked in the shell environment, and the user's proxy exemptions intact.
   Codex-owned tools cannot be denied before they run; keep charging them after acceptance ([Codex host tools](docs/runtime.md#codex-host-tools)).
-- Antigravity never runs `agy`'s default agent: every invocation selects its own agent file and
-  deny-by-default hook from a private per-run directory. The guard never silently allows (it denies
+- Antigravity (the `daydream-backend-antigravity` workspace package) never runs `agy`'s default agent:
+  every invocation selects its own agent file and deny-by-default hook from a private per-run directory. The guard never silently allows (it denies
   or exits non-zero), and the host-tool bearer exists only in that directory
   ([Antigravity host tools](docs/runtime.md#antigravity-host-tools)).
 - No turn limits; bound invocations with the host ledger's absolute deadline and tool
   limit ([budget ledger](docs/runtime.md#budget-ledger)). Read defaults from
-  `config.py` and `retry_policy_from_environment` in `backends/__init__.py`.
+  `config.py` and `retry_policy_from_environment` in `retry.py`.
 - Adapters emit native events; `agent_output.py` selects final-turn output and the
   committed-review program admits review results through host tools. Retain
   raw events as evidence. Report transport gaps only from public evidence; never
@@ -213,7 +214,7 @@ rules in these owners rather than expanding this file with defaults and inventor
 | Change | Required reference |
 |--------|--------------------|
 | Run modes, step order, hooks, configuration | [Customization and flow contract](docs/extensions.md), [repository policy](daydream/repo_config.py); defaults in `config.py`, precedence in `run_spec.ModelPolicy` |
-| Review program, host tools, budgets/retries | [Committed review](docs/runtime.md#committed-review-requestresult), [review assignments](daydream/review_stage_inputs.py), [budget ledger](docs/runtime.md#budget-ledger), [retry policy](daydream/agent_retry.py) |
+| Review program, host tools, budgets/retries | [Committed review](docs/runtime.md#committed-review-requestresult), [review assignments](daydream/review_stage_inputs.py), [budget ledger](docs/runtime.md#budget-ledger), [retry policy](daydream/retry.py) |
 | Finding identity | [Finding identity](docs/extensions.md#finding-identity), [built-in flow steps](docs/extensions.md#built-in-flows-and-steps); `deep/records.py` owns item identity |
 | Fix, verify, test, commit, remote CI | [Flow gates](docs/extensions.md#built-in-flows-and-steps), [validation contracts](docs/runtime.md#validation-and-repair), [repair jobs](docs/extensions.md#repair-jobs-test-step) |
 | Artifacts, sanctioned inputs, recovery | [Working artifact paths](docs/extensions.md#working-artifact-paths), [artifact contracts](docs/runtime.md#artifacts-and-recovery), [terminal findings](docs/runtime.md#terminal-review-findings-contract) |

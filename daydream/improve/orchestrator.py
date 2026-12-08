@@ -9,11 +9,10 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, assert_never
 
 from daydream.agent import console
-from daydream.backends import AUDIT_ROOT_ISOLATION, AuditIsolationError, AuditIsolationReason
+from daydream.backends import AuditIsolationError, AuditIsolationReason
 from daydream.config import EFFORT_TIERS
 from daydream.improve.artifacts import improve_dir
 from daydream.improve.audit import _step_audit, _step_vet
@@ -31,6 +30,8 @@ from daydream.ui import print_error, print_info
 from daydream.workspace import open_audit_workspace
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from daydream.backends import Backend
     from daydream.run_artifacts import _RunArtifacts
     from daydream.run_session import RunSession
@@ -70,15 +71,11 @@ def _unborn_refusal(mode: ImproveMode) -> str | None:
 
 def _isolation_gap(backend: Backend, expected_root: Path) -> AuditIsolationReason | None:
     """Name how a backend fails to confine its tools to the audit root, if it does."""
-    marker = object()
-    capability = getattr(backend, "audit_root_isolation", marker)
-    if capability is marker:
+    bound_root = backend.capabilities.audit_root
+    if bound_root is None:
         return "missing_capability"
-    if capability != AUDIT_ROOT_ISOLATION:
-        return "wrong_capability"
-    bound_root = getattr(backend, "audit_root", None)
     try:
-        resolved = bound_root.resolve(strict=True) if isinstance(bound_root, Path) else None
+        resolved = bound_root.resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
         resolved = None
     return None if resolved == expected_root else "wrong_root"

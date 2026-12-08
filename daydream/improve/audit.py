@@ -233,7 +233,7 @@ async def _run_audit_assignments(
                                     backend, repo, {"primary_manifest": descriptors[current.group.name]},
                                     read_only=True,
                                 )
-                                output, _, _ = await run_agent(
+                                output = (await run_agent(
                                     backend,
                                     repo,
                                     task_prompt,
@@ -242,7 +242,7 @@ async def _run_audit_assignments(
                                     read_only=True,
                                     persist_session=False,
                                     sanctioned_inputs=inputs,
-                                )
+                                )).output
                                 raw_findings = (
                                     output.get("findings", [])
                                     if isinstance(output, dict)
@@ -604,7 +604,7 @@ async def _step_vet(run: ImproveRun) -> Stop | None:
                                 recorder, descriptor, dispatch=dispatch
                             ):
                                 try:
-                                    output, _, _ = await run_agent(
+                                    output = (await run_agent(
                                         backend,
                                         repo,
                                         task_prompt,
@@ -612,7 +612,7 @@ async def _step_vet(run: ImproveRun) -> Stop | None:
                                         output_schema=output_schema,
                                         read_only=True,
                                         persist_session=False,
-                                    )
+                                    )).output
                                 except Exception:  # noqa: BLE001 - no verdict fails closed
                                     output = {}
                                     failed_slots.add(slot)

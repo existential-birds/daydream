@@ -13,21 +13,22 @@ import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from daydream import runner
-from daydream.agent import run_agent
+from daydream.agent import Stopped, run_agent
 from daydream.backends import (
     AgentEvent,
-    CostEvent,
+    AgentRequest,
+    BackendCapabilities,
     DiagnosticEvent,
-    GenerationEndEvent,
-    GenerationStartEvent,
-    MetricsEvent,
+    InputTransport,
+    RequestControls,
     RequestEvent,
     ResultEvent,
-    TextChoicePart,
     TextEvent,
-    ToolCallChoicePart,
+    TokenUsage,
     ToolResultEvent,
     ToolStartEvent,
+    TurnEndEvent,
+    UsageEvent,
 )
 from daydream.dataset import LocalRecordStore
 from daydream.deep.review_state import DeepRun
@@ -48,10 +49,12 @@ def _probe(monkeypatch: pytest.MonkeyPatch, *, budget: BudgetLedger | None = Non
     """Run one review agent turn and write its output and stop code to the run's public result file."""
     async def probe(run: DeepRun) -> int:
         session = run.session
-        output, _, aborted = await run_agent(
+        outcome = await run_agent(
             session.backend_for("review"), session.work.repo, "inspect sample", phase=DaydreamPhase.REVIEW,
             budget=budget,
         )
+        aborted = outcome.stop if isinstance(outcome, Stopped) else None
+        output = outcome.output
         assert session.artifacts is not None
         (session.artifacts.daydream_dir / "trace-failure-result.json").write_text(
             json.dumps({"output": output, "aborted": aborted and aborted.code}))
@@ -73,19 +76,23 @@ class _NoCancelBackend:
     """Backend stub for tests that never exercise cancellation."""
 
     model = "lifecycle-model"
+    input_transport = InputTransport.EXACT_PATHS
+    capabilities = BackendCapabilities()
 
 
 class _ActiveToolBackend:
     model = "active-tool-model"
+    input_transport = InputTransport.EXACT_PATHS
+    capabilities = BackendCapabilities()
 
     def __init__(self) -> None:
         self.finished = False
 
-    async def execute(self, _cwd: Path, prompt: str, *_args: Any, **_kwargs: Any) -> AsyncGenerator[AgentEvent]:
+    async def execute(self, _cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
         try:
-            yield RequestEvent(prompt)
+            yield RequestEvent(request.prompt, RequestControls(backend="scripted"))
             yield TextEvent("partial response before interruption")
-            yield CostEvent(0.005, 5, 1)
+            yield UsageEvent("total", TokenUsage(5, 1), cost_usd=0.005)
             yield ToolStartEvent("open-tool", "Write", {"path": "protected.py"})
             await anyio.sleep_forever()
         finally:
@@ -170,45 +177,6 @@ async def test_runner_partial_outcome_preserves_the_budget_stop_record(
     assert attributes(attempt)["gen_ai.usage.cost"] == 0.005
     assert attributes(root)["daydream.exit_code"] == 1
 
-# ============================================================================
-# Step 3 lifecycle matrix (plan §808): late/missing/duplicate/contradictory
-# authoritative metrics, zero-generation totals, exact allocation, residual
-# totals, pending caps, tool error after a sealed generation, and resume with
-# a native conversation distinct from the Daydream session — all through the
-# production runner and the real OTLP wire. Billing-owner semantics mirror the
-# T2 ledger unit tests (tests/test_trajectory_generation_lifecycle.py) but are
-# proven here at the runner/wire boundary, per plan §781/§808.
-# ============================================================================
-
-
-def _gen_start(generation_id: str) -> GenerationStartEvent:
-    return GenerationStartEvent(generation_id=generation_id, observed_at_unix_ns=1_778_000_000_000_000_000)
-
-
-def _gen_end(
-    generation_id: str, text: str, *, native_started_at_unix_ms: int | None = 1_778_000_000_000,
-    ended_at_unix_ns: int = 1_778_000_000_500_000_000, response_id: str | None = None,
-) -> GenerationEndEvent:
-    return GenerationEndEvent(
-        generation_id=generation_id, native_started_at_unix_ms=native_started_at_unix_ms,
-        ended_at_unix_ns=ended_at_unix_ns, end_source="host_observed_message_end",
-        choice_parts=(TextChoicePart(text=text), ToolCallChoicePart(call_id=f"{generation_id}-call",
-                                                                   name="Read", arguments={"path": "src/x.py"})),
-        response_id=response_id, model_name="gen-model", provider_name="gen-provider", finish_reason="stop",
-    )
-
-
-def _read_subtrajectory(repo: Path) -> dict[str, Any]:
-    paths = list((repo / ".daydream/runs").glob("*/evidence.otlp.jsonl"))
-    assert len(paths) == 1, f"expected exactly one trajectory, found {paths}"
-    trajectory = read_trajectory(paths[0])
-    subs = trajectory["extra"]["subtrajectories"]
-    assert len(subs) == 1
-    lifecycle = subs[0]["generation_lifecycle"]
-    assert isinstance(lifecycle, dict)
-    return lifecycle
-
-
 async def _run_lifecycle_flow(
     repo: Path, make_spec: Callable[..., RunSpec], install_backend: Callable[[object], object],
     monkeypatch: pytest.MonkeyPatch, backend: object,
@@ -221,33 +189,30 @@ async def _run_lifecycle_flow(
     return collector
 
 
-class _ExactAllocationBackend(_NoCancelBackend):
-    """Two complete generations, late per-generation usage restated once, terminal total."""
+class _UsageBackend(_NoCancelBackend):
+    """Two turns, one restating its message usage, then a twice-restated authoritative total."""
 
-    async def execute(self, _cwd: Path, prompt: str, *_args: Any, **_kwargs: Any) -> AsyncGenerator[AgentEvent]:
-        yield RequestEvent(prompt)
+    async def execute(self, _cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
+        yield RequestEvent(request.prompt, RequestControls(backend="scripted"))
         yield DiagnosticEvent("parser_gap", "unparsed native line", {"line": 3})
-        yield _gen_start("gen-a")
-        yield _gen_end("gen-a", "first sealed choice", response_id="resp-alpha")
-        yield MetricsEvent("gen-a", 100, 20, None, 0.002, reasoning_tokens=5, generation_id="gen-a")
-        yield MetricsEvent("gen-a", 100, 20, None, 0.002, reasoning_tokens=5, generation_id="gen-a")
-        yield ToolStartEvent("gen-a-call", "Read", {"path": "src/x.py"})
-        yield ToolResultEvent("gen-a-call", "tool output", False)
-        yield _gen_start("gen-b")
-        yield _gen_end("gen-b", "second sealed choice", response_id="resp-beta")
-        yield MetricsEvent("gen-b", 50, 10, None, 0.001, reasoning_tokens=2, generation_id="gen-b")
-        yield CostEvent(0.003, 150, 30, measurement_source="terminal")
-        yield CostEvent(0.003, 150, 30, measurement_source="terminal")
+        yield UsageEvent("turn", TokenUsage(100, 20, reasoning_tokens=5), cost_usd=0.002, message_id="msg-a")
+        yield UsageEvent("turn", TokenUsage(100, 20, reasoning_tokens=5), cost_usd=0.002, message_id="msg-a")
+        yield ToolStartEvent("msg-a-call", "Read", {"path": "src/x.py"})
+        yield ToolResultEvent("msg-a-call", "tool output", False)
+        yield TurnEndEvent("msg-a", duration_ms=500.0)
+        yield UsageEvent("turn", TokenUsage(50, 10, reasoning_tokens=2), cost_usd=0.001, message_id="msg-b")
+        yield UsageEvent("total", TokenUsage(150, 30), cost_usd=0.003)
+        yield UsageEvent("total", TokenUsage(150, 30), cost_usd=0.003)
         yield TextEvent("final answer")
         yield ResultEvent(None, None)
 
 @pytest.mark.usefixtures("fake_gh")
-async def test_runner_exact_allocation_bills_children_and_chain_matches_wire(
+async def test_runner_usage_reconciles_once_and_local_trace_matches_wire(
     feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
     install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch, workspaces_root: Path,
 ) -> None:
-    backend = _ExactAllocationBackend()
-    collector = await _run_lifecycle_flow(feature_branch_repo, make_spec, install_backend, monkeypatch, backend)
+    collector = await _run_lifecycle_flow(feature_branch_repo, make_spec, install_backend, monkeypatch,
+                                          _UsageBackend())
     local_trace, = workspaces_root.glob("*/runs/*/otel-trace.jsonl")
     local = [span for line in local_trace.read_text().splitlines() for resource in json.loads(line)["resourceSpans"]
              for scope in resource["scopeSpans"] for span in scope["spans"]]
@@ -262,34 +227,10 @@ async def test_runner_exact_allocation_bills_children_and_chain_matches_wire(
         hexed(span, "spanId"): (hexed(span, "traceId"), hexed(span, "parentSpanId"), span["name"], attributes(span))
         for span in collector.spans
     }
-    lifecycle = _read_subtrajectory(feature_branch_repo)
-    assert lifecycle["billing_owner"] == "generation_children"
-    assert lifecycle["diagnostics"] == []
-    assert lifecycle["authoritative_total"] == {"input_tokens": 150, "output_tokens": 30, "cost_usd": 0.003}
-    assert {draft["generation_id"]: draft["billed"] for draft in lifecycle["drafts"]} == {
-        "gen-a": True, "gen-b": True,
-    }
     spans = collector.spans
-    gens = {attributes(span)["daydream.generation.id"]: span for span in _kind(spans, "generation")}
-    assert set(gens) == {"gen-a", "gen-b"}
     attempt = _kind(spans, "attempt")[0]
-    for generation_id, (input_tokens, output_tokens, cost) in {
-        "gen-a": (100, 20, 0.002), "gen-b": (50, 10, 0.001),
-    }.items():
-        meta = attributes(gens[generation_id])
-        assert gens[generation_id]["status"]["code"] == "STATUS_CODE_OK"
-        assert meta["daydream.generation.billed"] is True
-        assert meta["gen_ai.response.id"] == {"gen-a": "resp-alpha", "gen-b": "resp-beta"}[generation_id]
-        assert meta["gen_ai.response.model"] == "gen-model"
-        assert meta["gen_ai.usage.input_tokens"] == input_tokens
-        assert meta["gen_ai.usage.output_tokens"] == output_tokens
-        assert meta["gen_ai.usage.cost"] == pytest.approx(cost)
-        assert meta["gen_ai.usage.reasoning.output_tokens"] == {"gen-a": 5, "gen-b": 2}[generation_id]
-        # One SDK end at the sealed historical end, never the host receipt.
-        assert int(gens[generation_id]["endTimeUnixNano"]) == 1_778_000_000_500_000_000
     billed = attributes(attempt)
-    assert billed["daydream.billing.owner"] == "generation_children"
-    assert gens["gen-a"]["parentSpanId"] == attempt["spanId"]
+    assert billed["daydream.turn_duration_ms"] == [500.0]
     (path,) = (feature_branch_repo / ".daydream/runs").glob("*/evidence.otlp.jsonl")
     trajectory = read_trajectory(path)
     (diagnostic,) = [event for event in attempt["events"] if event["name"] == "daydream.backend_diagnostic"]
@@ -302,58 +243,7 @@ async def test_runner_exact_allocation_bills_children_and_chain_matches_wire(
     final = trajectory["final_metrics"]
     assert (final["total_prompt_tokens"], final["total_completion_tokens"], final["total_cost_usd"]) == (
         billed["gen_ai.usage.input_tokens"], billed["gen_ai.usage.output_tokens"], billed["gen_ai.usage.cost"],
-    ) == (150, 30, 0.003)
+    ) == (150, 30, pytest.approx(0.003))
     root, = _kind(spans, "run")
     assert {key: attributes(root)[f"daydream.{key}"] for key in ("pr_repo", "pr_number")} == {
         key: trajectory["extra"][key] for key in ("pr_repo", "pr_number")} == {"pr_repo": "octo/sample", "pr_number": 7}
-
-
-class _LateMissingMetricsBackend(_NoCancelBackend):
-    """Terminal total without any per-generation usage: partial evidence."""
-
-    async def execute(self, _cwd: Path, prompt: str, *_args: Any, **_kwargs: Any) -> AsyncGenerator[AgentEvent]:
-        yield RequestEvent(prompt)
-        yield _gen_start("gen-late")
-        yield _gen_end("gen-late", "choice arrived, usage never did")
-        yield _gen_start("gen-bool")
-        yield _gen_end("gen-bool", "bool start", native_started_at_unix_ms=True)
-        yield _gen_start("gen-missing")
-        yield _gen_end("gen-missing", "missing start", native_started_at_unix_ms=None)
-        yield _gen_start("gen-reversed")
-        yield _gen_end("gen-reversed", "reversed start", native_started_at_unix_ms=1_778_000_001_000)
-        yield CostEvent(0.02, 200, 40, measurement_source="terminal")
-        yield TextEvent("answer")
-        yield ResultEvent(None, None)
-
-@pytest.mark.usefixtures("fake_gh")
-async def test_runner_late_missing_metrics_bill_chain_children_stay_custom(
-    feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
-    install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    collector = await _run_lifecycle_flow(
-        feature_branch_repo, make_spec, install_backend, monkeypatch, _LateMissingMetricsBackend(),
-    )
-    lifecycle = _read_subtrajectory(feature_branch_repo)
-    assert lifecycle["billing_owner"] == "structural_attempt"
-    assert {draft["generation_id"]: (draft["native_started_at_unix_ns"], draft["duration_ns"], draft["start_fallback"])
-            for draft in lifecycle["drafts"]} == {
-        "gen-late": (1_778_000_000_000_000_000, 500_000_000, None),
-        "gen-bool": (None, None, "invalid"), "gen-missing": (None, None, "missing"),
-        "gen-reversed": (None, None, "reversed"),
-    }
-    assert all(draft["billed"] is False and "usage" not in draft for draft in lifecycle["drafts"])
-    spans = collector.spans
-    generations = {attributes(span)["daydream.generation.id"]: span for span in _kind(spans, "generation")}
-    assert set(generations) == {"gen-late", "gen-bool", "gen-missing", "gen-reversed"}
-    generation = generations["gen-late"]
-    meta = attributes(generation)
-    assert meta["daydream.generation.billed"] is False
-    assert "gen_ai.response.id" not in meta  # standard alias withheld unbilled
-    assert "gen_ai.usage.input_tokens" not in meta  # usage never invented
-    assert "gen_ai.usage.output_tokens" not in meta
-    assert "gen_ai.usage.cost" not in meta
-    assert meta["daydream.generation.choice_parts"]  # custom evidence retained
-    billed = attributes(_kind(spans, "attempt")[0])
-    assert billed["daydream.billing.owner"] == "structural_attempt"
-    assert billed["gen_ai.usage.input_tokens"] == 200
-    assert billed["gen_ai.usage.cost"] == pytest.approx(0.02)

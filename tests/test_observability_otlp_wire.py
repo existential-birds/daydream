@@ -93,7 +93,7 @@ def test_wire_preserves_identity_order_and_fields_for_all_destinations(monkeypat
         attributes={
             "discarded": 0,
             "daydream.span.kind": "attempt",
-            "daydream.billing.owner": "structural_attempt",
+            "daydream.attempt": 1,
             "gen_ai.usage.input_tokens": 100,
         },
     )
@@ -139,7 +139,7 @@ def test_wire_preserves_identity_order_and_fields_for_all_destinations(monkeypat
     remote = _span(name="remote-child", span_id=0x6666666666666666, parent=remote_parent, sampled=False)
     sampled = _span(name="sampled-remote", span_id=0x7777777777777777, parent=remote_parent)
     # The destination receives one actual span population, including observed-zero and missing
-    # usage on structural scopes. Native billing aliases must follow the resolved owner per span.
+    # usage on structural scopes. Native billing aliases belong to attempt spans only.
     mapping: list[ReadableSpan] = []
     zero_usage = {
         "gen_ai.usage.input_tokens": 0,
@@ -171,9 +171,7 @@ def test_wire_preserves_identity_order_and_fields_for_all_destinations(monkeypat
                         }
                     )
                 if kind == "attempt":
-                    scope_attributes.update(
-                        {"daydream.billing.owner": "structural_attempt", "daydream.agent.role": "root"}
-                    )
+                    scope_attributes["daydream.agent.role"] = "root"
                 mapping.append(
                     _span(
                         name=f"{kind}-{session_present}-{usage_known}",
@@ -184,48 +182,6 @@ def test_wire_preserves_identity_order_and_fields_for_all_destinations(monkeypat
                 )
     mapping.extend(
         (
-            _span(
-                name="generation-attempt",
-                span_id=_SPAN_ID + 0x200,
-                attributes={
-                    **identity,
-                    "daydream.span.kind": "attempt",
-                    "daydream.billing.owner": "generation_children",
-                    "gen_ai.usage.input_tokens": 100,
-                },
-            ),
-            _span(
-                name="billed-generation",
-                span_id=_SPAN_ID + 0x201,
-                attributes={
-                    **identity,
-                    "daydream.span.kind": "generation",
-                    "daydream.generation.billed": True,
-                    "gen_ai.usage.input_tokens": 60,
-                    "gen_ai.usage.output_tokens": 10,
-                    "gen_ai.usage.cost": 0.05,
-                },
-            ),
-            _span(
-                name="unbilled-generation",
-                span_id=_SPAN_ID + 0x202,
-                attributes={
-                    **identity,
-                    "daydream.span.kind": "generation",
-                    "daydream.generation.billed": False,
-                    "gen_ai.usage.input_tokens": 60,
-                },
-            ),
-            _span(
-                name="owner-none",
-                span_id=_SPAN_ID + 0x203,
-                attributes={
-                    **identity,
-                    "daydream.span.kind": "attempt",
-                    "daydream.billing.owner": "none",
-                    "gen_ai.usage.input_tokens": 100,
-                },
-            ),
             _span(
                 name="pressure-two",
                 span_id=_SPAN_ID + 0x204,
@@ -239,7 +195,7 @@ def test_wire_preserves_identity_order_and_fields_for_all_destinations(monkeypat
     before = [dict(span.attributes or {}) for span in originals]
     for vendor in _VENDORS:
         batch = _vendor_wire(monkeypatch, vendor, list(originals))
-        assert len(batch) == 29
+        assert len(batch) == 25
         wires, mapped = batch[:4], batch[4:]
         assert [wire["name"] for wire in wires] == ["root", "local-child", "remote-child", "sampled-remote"]
         assert [_hex_id(wire["spanId"]) for wire in wires] == [
@@ -335,30 +291,6 @@ def test_wire_preserves_identity_order_and_fields_for_all_destinations(monkeypat
                 assert native.get("langsmith.metadata.ls_agent_type") == (
                     source["daydream.agent.role"] if kind_name == "agent" else None
                 )
-        special = {wire["name"]: attributes(wire) for wire in mapped[20:]}
         assert mapped[-1]["droppedAttributesCount"] == 2
-        if vendor in {"honeyhive", "langsmith"}:
-            usage_key = "honeyhive_metadata.prompt_tokens" if vendor == "honeyhive" else "langsmith.usage_metadata"
-            assert all(
-                usage_key not in special[name] for name in ("generation-attempt", "unbilled-generation", "owner-none")
-            )
-            if vendor == "honeyhive":
-                assert special["billed-generation"]["honeyhive_event_type"] == "model"
-                assert special["billed-generation"]["honeyhive_metadata.prompt_tokens"] == 60
-                assert special["billed-generation"]["honeyhive_metadata.cost"] == 0.05
-                assert special["generation-attempt"]["honeyhive_event_type"] == "chain"
-            else:
-                assert special["billed-generation"]["langsmith.span.kind"] == "llm"
-                assert special["unbilled-generation"]["langsmith.span.kind"] == "llm"
-                assert json.loads(special["billed-generation"]["langsmith.usage_metadata"]) == {
-                    "input_tokens": 60,
-                    "output_tokens": 10,
-                    "total_cost": 0.05,
-                }
-                assert (
-                    special["generation-attempt"]["langsmith.span.kind"]
-                    == special["owner-none"]["langsmith.span.kind"]
-                    == "chain"
-                )
         assert [dict(span.attributes or {}) for span in originals] == before
         assert attrs.dropped == events.dropped == links.dropped == 1

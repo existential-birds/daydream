@@ -1,147 +1,5 @@
 [
   {
-    "path": "daydream/agent.py",
-    "file_name": "agent.py",
-    "functions": [
-      {
-        "name": "run_agent",
-        "complexity": 33
-      },
-      {
-        "name": "_run_agent",
-        "complexity": 248
-      }
-    ]
-  },
-  {
-    "path": "daydream/agent_output.py",
-    "file_name": "agent_output.py",
-    "functions": [
-      {
-        "name": "resolve_output",
-        "complexity": 51
-      }
-    ]
-  },
-  {
-    "path": "daydream/backends/__init__.py",
-    "file_name": "__init__.py",
-    "functions": [
-      {
-        "name": "_admit_json_value",
-        "complexity": 24
-      }
-    ]
-  },
-  {
-    "path": "daydream/backends/_subprocess.py",
-    "file_name": "_subprocess.py",
-    "functions": [
-      {
-        "name": "_close_process_io",
-        "complexity": 17
-      }
-    ]
-  },
-  {
-    "path": "daydream/backends/_transport.py",
-    "file_name": "_transport.py",
-    "functions": [
-      {
-        "name": "CliTransport::lines",
-        "complexity": 26
-      }
-    ]
-  },
-  {
-    "path": "daydream/backends/antigravity.py",
-    "file_name": "antigravity.py",
-    "functions": [
-      {
-        "name": "AntigravityBackend::_execute",
-        "complexity": 253
-      }
-    ]
-  },
-  {
-    "path": "daydream/backends/antigravity_guard.py",
-    "file_name": "antigravity_guard.py",
-    "functions": [
-      {
-        "name": "_decide",
-        "complexity": 33
-      }
-    ]
-  },
-  {
-    "path": "daydream/backends/claude.py",
-    "file_name": "claude.py",
-    "functions": [
-      {
-        "name": "_is_read_only_command",
-        "complexity": 16
-      },
-      {
-        "name": "_RunLocalSubprocessCLITransport::_find_cli",
-        "complexity": 18
-      },
-      {
-        "name": "_build_audit_root_guard",
-        "complexity": 46
-      },
-      {
-        "name": "ClaudeBackend::execute",
-        "complexity": 167
-      }
-    ]
-  },
-  {
-    "path": "daydream/backends/codex.py",
-    "file_name": "codex.py",
-    "functions": [
-      {
-        "name": "_file_change_events",
-        "complexity": 36
-      },
-      {
-        "name": "CodexBackend::_execute",
-        "complexity": 349
-      }
-    ]
-  },
-  {
-    "path": "daydream/backends/lifecycle.py",
-    "file_name": "lifecycle.py",
-    "functions": [
-      {
-        "name": "BackendLifecycleSnapshot::__post_init__",
-        "complexity": 24
-      }
-    ]
-  },
-  {
-    "path": "daydream/backends/pi.py",
-    "file_name": "pi.py",
-    "functions": [
-      {
-        "name": "PiBackend::bind_review_context",
-        "complexity": 18
-      },
-      {
-        "name": "PiBackend::_require_native_version",
-        "complexity": 23
-      },
-      {
-        "name": "_pi_compaction_metadata",
-        "complexity": 28
-      },
-      {
-        "name": "PiBackend::execute",
-        "complexity": 700
-      }
-    ]
-  },
-  {
     "path": "daydream/bot_setup.py",
     "file_name": "bot_setup.py",
     "functions": [
@@ -223,7 +81,7 @@
       },
       {
         "name": "_run_committed_review",
-        "complexity": 78
+        "complexity": 77
       },
       {
         "name": "Review::open",
@@ -802,16 +660,6 @@
     ]
   },
   {
-    "path": "daydream/host_tools_server.py",
-    "file_name": "host_tools_server.py",
-    "functions": [
-      {
-        "name": "PiHostToolServer::_request",
-        "complexity": 53
-      }
-    ]
-  },
-  {
     "path": "daydream/hunk_index.py",
     "file_name": "hunk_index.py",
     "functions": [
@@ -1086,16 +934,8 @@
         "complexity": 17
       },
       {
-        "name": "AttemptObserver::_seal_generation",
-        "complexity": 19
-      },
-      {
-        "name": "AttemptObserver::_end_generations",
-        "complexity": 25
-      },
-      {
         "name": "AttemptObserver::finish",
-        "complexity": 29
+        "complexity": 24
       }
     ]
   },
@@ -1558,20 +1398,6 @@
       {
         "name": "sessions_from_snapshot",
         "complexity": 69
-      }
-    ]
-  },
-  {
-    "path": "daydream/trajectory/invocation.py",
-    "file_name": "invocation.py",
-    "functions": [
-      {
-        "name": "Invocation::_observe_metrics",
-        "complexity": 18
-      },
-      {
-        "name": "Invocation::_fold_cost_event",
-        "complexity": 20
       }
     ]
   },

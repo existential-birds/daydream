@@ -10,7 +10,7 @@ import pytest
 
 import daydream.pr_run_info as provider
 from daydream.artifacts.session import ArtifactSession
-from daydream.backends import MetricsEvent
+from daydream.backends import TokenUsage, UsageEvent
 from daydream.pr_comment_renderer import FALLBACK_NOTE
 from daydream.pr_run_info import (
     LiveRunInfoSource,
@@ -52,8 +52,8 @@ def _recorder(tmp_path: Path, session_id: str = "run-info", *, model: str = "gpt
     async def record() -> None:
         async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as invocation:
             invocation.observe_user_step("review")
-            invocation.observe(MetricsEvent(prompt_tokens=prompt_tokens, completion_tokens=10, cached_tokens=20,
-                                            cost_usd=cost_usd, message_id="m1", model_name=model))
+            invocation.observe(UsageEvent("turn", TokenUsage(prompt_tokens, 10, 20), cost_usd=cost_usd,
+                                          message_id="m1", model_name=model))
             observe_text_and_result(invocation, "done")
 
     anyio.run(record)

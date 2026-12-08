@@ -10,8 +10,9 @@ import anyio
 import pytest
 
 from daydream import git_ops, run_session as run_session_module
-from daydream.backends import AUDIT_ROOT_ISOLATION, AgentEvent, AuditIsolationError, Backend, ResultEvent, TextEvent
+from daydream.backends import AgentEvent, AuditIsolationError, Backend, BackendCapabilities, ResultEvent, TextEvent
 from daydream.backends.claude import ClaudeBackend
+from daydream.backends.policy import Deny, evaluate_tool_call
 from daydream.config import AUDIT_CATEGORIES, EFFORT_TIERS, PHASE_DEFAULT_MODELS, VET_BATCH_MAX_FINDINGS
 from daydream.deep.detection import StackAssignment
 from daydream.git_ops import GitError, head_sha
@@ -281,7 +282,7 @@ class _UnbornAuditBackend(ImproveStubBackend):
         self.public_evidence = target / ".daydream/runs/earlier/evidence"
         self.public_visible: bool | None = None
 
-    async def execute(self, cwd: Any, prompt: str, *args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
+    async def _turn(self, cwd: Any, prompt: str, *args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
         if not self.audit_paths:
             # The models work only in the snapshot, so the checkout's public tree stays where its user sees it.
             self.public_visible = self.public_evidence.is_file()
@@ -296,7 +297,7 @@ class _UnbornAuditBackend(ImproveStubBackend):
             )
         elif cwd not in self.audit_paths:
             self.audit_paths.append(cwd)
-        async for event in super().execute(cwd, prompt, *args, **kwargs):
+        async for event in super()._turn(cwd, prompt, *args, **kwargs):
             yield event
 
 class _SymlinkGuardBackend(ImproveStubBackend):
@@ -308,22 +309,18 @@ class _SymlinkGuardBackend(ImproveStubBackend):
         self.glob_denied: bool | None = None
         self.external_enumeration_attempted = False
 
-    async def execute(self, cwd: Any, prompt: str, *args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
+    async def _turn(self, cwd: Any, prompt: str, *args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
         if cwd not in self.audit_paths:
             self.audit_paths.append(cwd)
         if self.glob_denied is None:
             backend = ClaudeBackend(model="opus", audit_root=cwd, audit_outward_symlinks=self.audit_outward_symlinks,)
-            guard = backend._audit_root_guard  # noqa: SLF001 - security boundary
-            assert guard is not None
-            decision = cast(dict[str, Any], await guard(
-                cast(Any, {"tool_name": "Glob", "tool_input": {"path": "sub", "pattern": "loop/escape/*"},}), None,
-                {"signal": None},
-            ))
-            self.glob_denied = (decision.get("hookSpecificOutput", {}).get("permissionDecision") == "deny")
+            assert backend.audit_policy is not None
+            decision = evaluate_tool_call(backend.audit_policy, "Glob", {"path": "sub", "pattern": "loop/escape/*"})
+            self.glob_denied = isinstance(decision, Deny)
             if not self.glob_denied:
                 self.external_enumeration_attempted = True
                 list((cwd / "sub" / "loop" / "escape").iterdir())
-        async for event in super().execute(cwd, prompt, *args, **kwargs):
+        async for event in super()._turn(cwd, prompt, *args, **kwargs):
             yield event
 
 def _make_unborn_improve_repo(tmp_path: Path) -> Path:
@@ -444,17 +441,13 @@ async def test_unborn_commit_anchored_improve_modes_fail_before_backend(
     assert git_ops.is_unborn_head(repo)
 
 def test_improve_backend_preflight_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing or wrong audit capability, or a backend bound to another root, rejects recon."""
+    """A missing audit capability, or a backend bound to another root, rejects recon."""
     source, audit, other = tmp_path / "source", tmp_path / "audit", tmp_path / "other"
     for path in (source, audit, other):
         path.mkdir()
     session = _improve_run(source, audit_repo=audit).session
-    for capability, bound_root, reason in ((None, audit, "missing_capability"),
-                                           ("wrong-token", audit, "wrong_capability"),
-                                           (AUDIT_ROOT_ISOLATION, other, "wrong_root")):
-        backend = SimpleNamespace(model="mock", audit_root=bound_root)
-        if capability is not None:
-            backend.audit_root_isolation = capability
+    for bound_root, reason in ((None, "missing_capability"), (other, "wrong_root")):
+        backend = SimpleNamespace(model="mock", capabilities=BackendCapabilities(audit_root=bound_root))
         monkeypatch.setattr(run_session_module, "create_backend", lambda *_a, backend=backend, **_kw: backend)
         session.backends = session.backends.fresh()
         with pytest.raises(AuditIsolationError) as exc_info:

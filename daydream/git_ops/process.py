@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any, Iterator, Literal, overload
 from urllib.parse import urlparse
 
-from daydream.backends._subprocess import terminate_process
 from daydream.git_ops.auth import INHERIT_GITHUB_AUTH, GitHubAuth
 from daydream.git_ops.models import (
     GitError,
@@ -26,6 +25,7 @@ from daydream.git_ops.models import (
     GraphQLUnavailableError,
     RateLimitError,
 )
+from daydream.process_teardown import terminate_process
 from daydream.redaction import redact_text
 
 _logger = logging.getLogger(__name__)

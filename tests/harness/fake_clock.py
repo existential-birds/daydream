@@ -81,5 +81,5 @@ def patch_retry_sleep(monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> list
         delays.append(delay)
         clock.advance(delay)
 
-    monkeypatch.setattr("daydream.agent.anyio.sleep", _sleeper)
+    monkeypatch.setattr("daydream.agent_attempt.anyio.sleep", _sleeper)
     return delays

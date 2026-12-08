@@ -1,204 +1,57 @@
-"""Backend protocol, normalized events, and construction.
+"""Backend protocol, typed requests, normalized events, settings and construction.
 
-Events carry host UTC timestamps at yield time. RequestEvent records only exposed
-request facts; MetricsEvent owns turn usage, CostEvent owns invocation totals,
-and TurnEndEvent closes a recorder step. Generation events describe provider
-boundaries using host-local correlators. A terminal ResultEvent may precede an
-exception, so its presence does not imply successful execution.
+Events carry host UTC timestamps at yield time. ``UsageEvent`` carries either one
+turn's usage or the invocation's authoritative total; ``TurnEndEvent`` closes a
+recorder step. A terminal ``ResultEvent`` may precede an exception, so its presence
+does not imply success.
 
-This common package imports no native adapter. Runs load the adapters they can
-select at start through ``load_adapters``, so a broken SDK fails before any work;
-``create_backend`` loads only the selected adapter. Adapter classes are imported
-from their own modules (``daydream.backends.claude`` and so on), never from here.
-Consumers that only need to recognize an adapter object use ``is_adapter_instance``,
-which never imports an adapter. tests/test_backend_lifecycle.py proves the module
-graph in a fresh interpreter.
+This package imports no native adapter. Runs load the adapters they can select at
+start through ``load_adapters``, so a broken SDK fails before any work;
+``create_backend`` loads only the selected adapter. Claude, Codex and Pi are built in;
+other adapters register a ``daydream.backends`` entry point naming their class.
+tests/test_backend_lifecycle.py proves the module graph in a fresh interpreter.
 """
 
 from __future__ import annotations
 
 import importlib
 import logging
-import math
-import re
-import sys
-import unicodedata
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
-from dataclasses import dataclass, field, fields
+import os
+from collections.abc import AsyncIterator, Iterable
+from dataclasses import dataclass, field
 from enum import StrEnum
-from functools import partial
-from pathlib import Path
+from importlib.metadata import entry_points
 from types import MappingProxyType
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Literal,
-    Protocol,
-    TypeGuard,
-    get_args,
-    get_origin,
-    get_type_hints,
-    overload,
-)
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from daydream.backends.settings import (
+    DEFAULT_CODEX_STREAM_IDLE_TIMEOUT_S as DEFAULT_CODEX_STREAM_IDLE_TIMEOUT_S,
+    DEFAULT_PI_RESPONSE_IDLE_TIMEOUT_S as DEFAULT_PI_RESPONSE_IDLE_TIMEOUT_S,
+    DEFAULT_STREAM_IDLE_TIMEOUT_S as DEFAULT_STREAM_IDLE_TIMEOUT_S,
+    STREAM_IDLE_TIMEOUT_ENV as STREAM_IDLE_TIMEOUT_ENV,
+    BackendExecutionInput as BackendExecutionInput,
+    BackendSettings as BackendSettings,
+    CodexSettings as CodexSettings,
+    CommonSettings as CommonSettings,
+    PiSettings as PiSettings,
+    fanout_concurrency_from_environment as fanout_concurrency_from_environment,
+)
 from daydream.clock import now_iso
-from daydream.prompts.grounding import READ_ONLY_BASH_ALLOWLIST
-from daydream.redaction import redact_structured_text
+from daydream.retry import RetryPolicy
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from daydream.host_tools import HostToolBinding
 
 logger = logging.getLogger(__name__)
 
-@dataclass(frozen=True)
-class RetryPolicy:
-    """Complete retry settings owned by one constructed backend."""
-
-    attempts: int
-    base_delay_s: float
-    max_delay_s: float
-
-
-def _parsed_nonnegative_int(
-    environment: Mapping[str, str], name: str, default: int
-) -> int:
-    raw = environment.get(name)
-    if raw is None:
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        logger.warning("%s=%r is not a valid integer; using default %d", name, raw, default)
-        return default
-    if value < 0:
-        logger.warning("%s=%r is negative; using default %d", name, raw, default)
-        return default
-    return value
-
-
-def _parsed_nonnegative_float(
-    environment: Mapping[str, str], name: str, default: float
-) -> float:
-    raw = environment.get(name)
-    if raw is None:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        logger.warning("%s=%r is not a valid float; using default %g", name, raw, default)
-        return default
-    if not math.isfinite(value):
-        logger.warning("%s=%r is not finite; using default %g", name, raw, default)
-        return default
-    if value < 0:
-        logger.warning("%s=%r is negative; using default %g", name, raw, default)
-        return default
-    return value
-
-
-def _parsed_positive_int(
-    environment: Mapping[str, str], name: str, default: int
-) -> int:
-    value = _parsed_nonnegative_int(environment, name, default)
-    if value == 0:
-        logger.warning("%s must be positive; using default %d", name, default)
-        return default
-    return value
-
-
-def retry_policy_from_environment(environment: Mapping[str, str], *, backend: str) -> RetryPolicy:
-    """Read the operator's retry attempt count; delays are fixed per backend."""
-    return RetryPolicy(
-        attempts=_parsed_nonnegative_int(environment, "DAYDREAM_PI_RETRY_ATTEMPTS", 20),
-        base_delay_s=10.0 if backend == "pi" else 2.0,
-        max_delay_s=120.0,
-    )
-
-
-def fanout_concurrency_from_environment(environment: Mapping[str, str], default: int) -> int:
-    """Read the positive endpoint concurrency hint; warn and use *default* if malformed."""
-    return _parsed_positive_int(environment, "DAYDREAM_FANOUT_CONCURRENCY", default)
-
-
-@dataclass(frozen=True)
-class BackendExecutionInput:
-    """Run-owned native process settings for one backend kind.
-
-    The complete environment is copied into an immutable private mapping.
-    Native transports receive a fresh mutable copy for each invocation.
-    """
-
-    _environment: Mapping[str, str] = field(repr=False, compare=False)
-    retry_policy: RetryPolicy
-    fanout_concurrency: int
-    pi_provider: str | None
-    pi_thinking: str | None
-    pi_agent_dir: Path | None
-    stream_idle_timeout_s: float | None
-    pi_response_idle_timeout_s: float | None
-    # Codex 0.162.1 can await two sequential 45s native shutdown fallbacks after
-    # public completion. Retain 5s host headroom; this is a policy, not a native bound.
-    # docs/observability.md documents the pinned evidence and unbounded unsubscribe.
-    codex_terminal_drain_timeout_s: float = 95.0
-    codex_process_reap_timeout_s: float = 5.0
-    codex_cleanup_timeout_s: float = 10.0
-    pi_hosted_read_only: bool = False
-    # Frozen embedded reviews retain the operator's Pi defaults in another cwd.
-    pi_settings: Mapping[str, str] | None = field(default=None, kw_only=True, repr=False, hash=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "_environment", MappingProxyType(dict(self._environment)))
-        if self.pi_settings is not None:
-            object.__setattr__(self, "pi_settings", MappingProxyType(dict(self.pi_settings)))
-        for allowance in (self.codex_terminal_drain_timeout_s, self.codex_process_reap_timeout_s,
-                          self.codex_cleanup_timeout_s):
-            if type(allowance) not in {int, float} or not math.isfinite(allowance) or allowance <= 0:
-                raise ValueError("Codex lifecycle allowances must be finite and positive")
-
-    @classmethod
-    def from_environment(
-        cls, environment: Mapping[str, str], *, backend: str
-    ) -> BackendExecutionInput:
-        """Parse one complete environment without consulting process globals."""
-        from daydream.backends._subprocess import (
-            DEFAULT_CODEX_STREAM_IDLE_TIMEOUT_S,
-            DEFAULT_PI_RESPONSE_IDLE_TIMEOUT_S,
-            DEFAULT_STREAM_IDLE_TIMEOUT_S,
-        )
-
-        if backend not in {"pi", "codex", "claude", "antigravity"}:
-            raise ValueError(f"unsupported backend for execution input: {backend!r}")
-
-        copied = dict(environment)
-        idle = _parsed_nonnegative_float(
-            copied, "DAYDREAM_STREAM_IDLE_TIMEOUT_S",
-            DEFAULT_CODEX_STREAM_IDLE_TIMEOUT_S if backend == "codex" else DEFAULT_STREAM_IDLE_TIMEOUT_S
-        )
-        response_idle = _parsed_nonnegative_float(
-            copied,
-            "DAYDREAM_STREAM_IDLE_TIMEOUT_S",
-            DEFAULT_PI_RESPONSE_IDLE_TIMEOUT_S,
-        )
-        home = copied.get("HOME")
-        agent_dir_raw = copied.get("PI_CODING_AGENT_DIR")
-        pi_agent_dir = Path(agent_dir_raw) if agent_dir_raw else Path(home) / ".pi" / "agent" if home else None
-
-        return cls(
-            copied,
-            retry_policy_from_environment(copied, backend=backend),
-            # Antigravity runs on subscription quotas.
-            fanout_concurrency_from_environment(copied, {"pi": 10, "antigravity": 2}.get(backend, 8)),
-            copied.get("PI_PROVIDER") or None,
-            copied.get("PI_THINKING") or None,
-            pi_agent_dir,
-            None if idle == 0 else idle,
-            None if response_idle == 0 else response_idle,
-        )
-
-    def child_environment(self) -> dict[str, str]:
-        """Return a fresh complete environment for one native transport."""
-        return dict(self._environment)
-
-# host-side capability sentinel, not an external contract: Anthropic's hook
-# token is spelled "PreToolUse" (see claude.py); do not version this literal.
-AUDIT_ROOT_ISOLATION = "claude-pretooluse"
+_BUILTIN_ADAPTERS = MappingProxyType({
+    "claude": "daydream.backends.claude:ClaudeBackend",
+    "codex": "daydream.backends.codex:CodexBackend",
+    "pi": "daydream.backends.pi:PiBackend",
+})
+ENTRY_POINT_GROUP = "daydream.backends"
 
 
 class InputTransport(StrEnum):
@@ -210,372 +63,131 @@ class InputTransport(StrEnum):
     INLINE = "inline"  # strict audit-root confinement admits no host paths
 
 
-AuditIsolationReason = Literal[
-    "unsupported_backend",
-    "missing_capability",
-    "wrong_capability",
-    "wrong_root",
-]
+AuditIsolationReason = Literal["unsupported_backend", "missing_capability", "wrong_root"]
 
 
 class AuditIsolationError(RuntimeError):
     """A backend cannot satisfy the requested improve audit boundary."""
 
-    def __init__(
-        self,
-        backend_name: str,
-        reason: AuditIsolationReason,
-        *,
-        phase: str | None = None,
-    ) -> None:
+    def __init__(self, backend_name: str, reason: AuditIsolationReason, *, phase: str | None = None) -> None:
         super().__init__(f"{backend_name}: {reason}")
         self.backend_name = backend_name
         self.reason = reason
         self.phase = phase
 
 
-if TYPE_CHECKING:
-    from daydream.backends.pi import PiBackend
-
-
-#
-# The helpers below admit only the exact typed representations the P18 plan's
-# Effective Configuration Admission Contract allows: closed bool/int64/finite
-# float admission with bool-not-int strictness, bounded identity labels that
-# reject Unicode controls/bidi characters, redaction-changed values and known
-# private paths while allowing ordinary model namespace slashes, and ordered
-# identity lists capped at 16 entries with whole-list overflow omission.
-#
-# Every unsafe value is *omitted* (falls back to None) with a fixed diagnostic
-# code — never truncated into a false identity and never echoed back.
-
-EvidenceSource = Literal["configured", "host_generated", "native"]
-
-#: Closed measurement provenance for usage records (P18 Task 1): which
-#: protocol boundary supplied the numbers. ``None`` means a legacy record
-#: emitted before this contract (source not assessed, never a claim).
-MeasurementSource = Literal["message_end", "turn_end", "terminal", "session", "synthesized"]
-
-#: Closed cost provenance: native reported cost versus host-synthesized
-#: estimate from a price table (plan: distinguish ``reported`` vs ``estimated``).
-CostSource = Literal["reported", "estimated"]
-
-#: Closed recursive JSON value type for tool-call arguments (plan Task 1).
-JsonValue = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
-
-_MAX_MODEL_NAME_CHARS = 256
-_MAX_PROVIDER_NAME_CHARS = 128
-_MAX_TOOL_NAME_CHARS = 128
-_MAX_ORDERED_IDENTITY_ENTRIES = 16
-_INT64_MAX = 2**63 - 1
-#: Largest native Unix-millisecond timestamp that survives exact ns conversion.
-_MAX_NATIVE_UNIX_MS = _INT64_MAX // 1_000_000
-
-# Fixed diagnostic codes (bounded, low-cardinality — no free-form backend text).
-_DIAG_BOOL_TYPE = "config_bool_type_rejected"
-_DIAG_INT_TYPE = "config_int_type_rejected"
-_DIAG_INT_RANGE = "config_int_range_rejected"
-_DIAG_FLOAT_TYPE = "config_float_type_rejected"
-_DIAG_FLOAT_NOT_FINITE = "config_float_not_finite"
-_DIAG_LITERAL = "config_mode_not_admitted"
-_DIAG_IDENTITY_UNSAFE_CHARS = "config_identity_unsafe_characters"
-_DIAG_IDENTITY_REDACTED = "config_identity_redaction_changed"
-_DIAG_IDENTITY_PRIVATE_PATH = "config_identity_private_path"
-_DIAG_IDENTITY_TOO_LONG = "config_identity_too_long"
-_DIAG_LIST_MEMBER_UNSAFE = "config_list_member_unsafe"
-_DIAG_LIST_OVERFLOW = "config_list_overflow"
-_DIAG_JSON_VALUE = "config_json_value_rejected"
-_DIAG_TIMESTAMP_TYPE = "config_timestamp_type_rejected"
-_DIAG_TIMESTAMP_RANGE = "config_timestamp_range_rejected"
-
-# Reject controls, format/bidi characters (Cf includes LRM/RLM and the bidi
-# isolates/overrides), and non-ASCII line/paragraph separators.
-_CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
-
-# POSIX + Windows absolute-path spellings, and the drive/UNC prefixes that
-# reveal a host filesystem location. Model namespace slashes (``org/model``,
-# ``provider//model``) never match because they are not absolute.
-_WINDOWS_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:[\\/]")
+_DEFAULT_RETRY = RetryPolicy(attempts=20, base_delay_s=2.0, max_delay_s=120.0)
 
 
 @dataclass(frozen=True)
-class EvidenceDiagnostic:
-    """One fixed-shape admission diagnostic (code + bounded detail)."""
+class BackendCapabilities:
+    """What one constructed backend accepts beyond the common request.
 
-    code: str
-    detail: str = ""
-
-
-def has_unicode_controls(value: str) -> bool:
-    """Reject C0/C1 controls and bidi/line-separator format characters."""
-    return any(unicodedata.category(ch) in _CONTROL_CATEGORIES for ch in value)
-
-
-def _is_private_path(value: str) -> bool:
-    """Identify absolute or home-anchored paths; relative model namespaces remain valid."""
-    if not value:
-        return False
-    if value.startswith(("/", "\\\\")) or _WINDOWS_DRIVE_PREFIX.match(value):
-        return True
-    if value.startswith("~"):
-        return True
-    return value.startswith(("home/", "Users/"))
-
-
-def _admit_identity_label(
-    value: Any,
-    *,
-    max_chars: int,
-    context: str,
-) -> tuple[str | None, EvidenceDiagnostic | None]:
-    """Admit a nonempty bounded label without controls, credentials, or private paths.
-
-    Returns the unchanged value or a fixed diagnostic; never truncates an identity.
+    ``review_instructions``: system instructions without host tools. ``search_guidance``:
+    the read-only search guidance for a profile without a shell (None uses the shared
+    shell guidance). ``captured_source_reads``: bind a captured review's original source
+    so stock tools read the capture. ``audit_root``: tool-layer confinement to one exact
+    Improve snapshot, not an OS sandbox.
     """
-    if not isinstance(value, str) or not value:
-        return None, EvidenceDiagnostic(_DIAG_IDENTITY_UNSAFE_CHARS, context)
-    if len(value) > max_chars:
-        return None, EvidenceDiagnostic(_DIAG_IDENTITY_TOO_LONG, context)
-    if has_unicode_controls(value):
-        return None, EvidenceDiagnostic(_DIAG_IDENTITY_UNSAFE_CHARS, context)
-    if redact_structured_text(value) != value:
-        return None, EvidenceDiagnostic(_DIAG_IDENTITY_REDACTED, context)
-    if _is_private_path(value):
-        return None, EvidenceDiagnostic(_DIAG_IDENTITY_PRIVATE_PATH, context)
-    return value, None
 
-
-def _admit_runtime_tool_name(value: Any) -> tuple[str | None, EvidenceDiagnostic | None]:
-    """Admit a runtime tool name: ASCII ``[A-Za-z][A-Za-z0-9_.:-]{0,127}``."""
-    admitted, diagnostic = _admit_identity_label(value, max_chars=_MAX_TOOL_NAME_CHARS, context="tool_name")
-    if admitted is None:
-        return None, diagnostic
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}", admitted):
-        return None, EvidenceDiagnostic(_DIAG_IDENTITY_UNSAFE_CHARS, "tool_name")
-    return admitted, None
-
-
-def _admit_native_unix_ms(value: Any) -> tuple[int | None, EvidenceDiagnostic | None]:
-    """Admit an exact nonnegative int whose nanosecond conversion fits int64.
-
-    None is absence; malformed values yield diagnostics without coercion or clamping.
-    """
-    if value is None:
-        return None, None
-    if type(value) is not int:
-        return None, EvidenceDiagnostic(_DIAG_TIMESTAMP_TYPE, "native_unix_ms")
-    if not 0 <= value <= _MAX_NATIVE_UNIX_MS:
-        return None, EvidenceDiagnostic(_DIAG_TIMESTAMP_RANGE, "native_unix_ms")
-    return value, None
-
-
-def unix_ms_to_ns(ms: int) -> int:
-    """Convert native Unix milliseconds to nanoseconds by exact multiplication."""
-    return ms * 1_000_000
-
-
-def _admit_json_value(value: Any, depth: int = 0) -> tuple[Any, EvidenceDiagnostic | None]:
-    """Copy JSON-compatible values, rejecting nonfinite floats and unsafe dictionary keys.
-
-    Nesting beyond 64 levels and non-JSON types produce a fixed diagnostic.
-    """
-    if depth > 64:
-        return None, EvidenceDiagnostic(_DIAG_JSON_VALUE, "json_depth")
-    if value is None or isinstance(value, bool) or isinstance(value, str):
-        return value, None
-    if isinstance(value, float):
-        if math.isfinite(value):
-            return value, None
-        return None, EvidenceDiagnostic(_DIAG_JSON_VALUE, "json_float_not_finite")
-    if isinstance(value, int):
-        return value, None
-    if isinstance(value, list):
-        admitted: list[Any] = []
-        for item in value:
-            item_value, item_diagnostic = _admit_json_value(item, depth + 1)
-            if item_diagnostic is not None:
-                return None, item_diagnostic
-            admitted.append(item_value)
-        return admitted, None
-    if isinstance(value, dict):
-        admitted_map: dict[str, Any] = {}
-        for key, item in value.items():
-            if not isinstance(key, str) or has_unicode_controls(key):
-                return None, EvidenceDiagnostic(_DIAG_JSON_VALUE, "json_key")
-            item_value, item_diagnostic = _admit_json_value(item, depth + 1)
-            if item_diagnostic is not None:
-                return None, item_diagnostic
-            admitted_map[key] = item_value
-        return admitted_map, None
-    return None, EvidenceDiagnostic(_DIAG_JSON_VALUE, "json_type")
-
-
-def _require_bool(value: Any, field: str) -> None:
-    """Reject a non-``bool`` value at construction."""
-    if value is None or type(value) is bool:
-        return
-    raise ValueError(f"{field}: {_DIAG_BOOL_TYPE}")
-
-
-def _require_nonnegative_int(value: Any, field: str) -> None:
-    """Reject a non-``int`` or out-of-range value at construction."""
-    if value is None:
-        return
-    if type(value) is not int:
-        raise ValueError(f"{field}: {_DIAG_INT_TYPE}")
-    if not 0 <= value <= _INT64_MAX:
-        raise ValueError(f"{field}: {_DIAG_INT_RANGE}")
-
-
-def _require_finite_float(value: Any, field: str) -> None:
-    """Reject a non-finite or non-numeric value at construction."""
-    if value is None:
-        return
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field}: {_DIAG_FLOAT_TYPE}")
-    if not math.isfinite(float(value)):
-        raise ValueError(f"{field}: {_DIAG_FLOAT_NOT_FINITE}")
-
-
-def _require_literal(value: Any, field: str, *, allowed: tuple[str, ...]) -> None:
-    """Reject a value outside ``allowed`` at construction."""
-    if value is None or value in allowed:
-        return
-    raise ValueError(f"{field}: {_DIAG_LITERAL}")
+    host_tools: bool = False
+    review_instructions: bool = False
+    search_guidance: str | None = None
+    captured_source_reads: bool = False
+    concise_fix_prompts: bool = False
+    fanout_concurrency: int = 4
+    retry: RetryPolicy = _DEFAULT_RETRY
+    audit_root: Path | None = None
 
 
 @dataclass(frozen=True)
-class EffectiveRequestConfig:
-    """Effective request controls: None means absent, never an inferred default.
+class ContinuationToken:
+    """Opaque token for multi-turn interactions."""
 
-    Construction rejects malformed controls using the built-in field declarations;
-    adapters instead omit unsafe runtime evidence and emit fixed diagnostics.
+    backend: str
+    data: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class TextOutput:
+    """Free assistant text."""
+
+
+@dataclass(frozen=True)
+class JsonOutput:
+    """One JSON result from native structured output or final text; ``validate=False`` validates downstream."""
+
+    schema: dict[str, Any]
+    validate: bool = True
+
+
+@dataclass(frozen=True)
+class HostToolOutput:
+    """The host-accepted ``structured_output`` submission is the only result; prose never becomes it."""
+
+    schema: dict[str, Any]
+    binding: HostToolBinding
+
+
+type OutputMode = TextOutput | JsonOutput | HostToolOutput
+
+
+@dataclass(frozen=True)
+class AgentRequest:
+    """One backend invocation.
+
+    ``read_only`` selects a non-mutating tool profile; ``persist_session=False`` requests
+    no resumable session. ``instructions`` are system instructions, served only with host
+    tools or by backends declaring ``review_instructions``. ``deadline`` (absolute
+    monotonic) and ``tool_call_budget`` state allowances the host enforces anyway.
     """
 
-    temperature: float | None = None
+    prompt: str
+    output: OutputMode = TextOutput()
+    continuation: ContinuationToken | None = None
+    read_only: bool = False
+    persist_session: bool = True
+    instructions: str | None = None
+    deadline: float | None = None
+    tool_call_budget: int | None = None
+
+    @property
+    def schema(self) -> dict[str, Any] | None:
+        return None if isinstance(self.output, TextOutput) else self.output.schema
+
+    @property
+    def host_tools(self) -> HostToolBinding | None:
+        return self.output.binding if isinstance(self.output, HostToolOutput) else None
+
+
+@dataclass(frozen=True)
+class RequestControls:
+    """Effective request controls recorded as evidence; None means absent, never inferred."""
+
+    backend: str
     read_only: bool | None = None
     persist_session: bool | None = None
-    continuation_mode: Literal["fresh", "resume", "fork"] | None = None
-    model_mode: Literal["single", "multi_or_dynamic"] | None = None
-
-    def __post_init__(self) -> None:
-        checks = next(_CONFIG_CHECKS[base] for base in type(self).__mro__ if base in _CONFIG_CHECKS)
-        for name, check in checks:
-            check(getattr(self, name), name)
-
-
-@dataclass(frozen=True)
-class ClaudeRequestConfig(EffectiveRequestConfig):
-    """Claude effective controls; paths, environment, prompts, and credentials stay absent."""
-
-    permission_mode: Literal["bypassPermissions"] | None = None
-    tools_count: int | None = field(default=None, kw_only=True)
-    allowed_tools_count: int | None = None
-    allowed_tools_present: bool | None = None
-    audit_tools_count: int | None = None
-    audit_tools_present: bool | None = None
-    setting_sources_present: bool | None = None
-    native_output_format: bool | None = None
-    buffer_limit_bytes: int | None = None
-    hooks_enabled: bool | None = None
-
-
-@dataclass(frozen=True)
-class CodexRequestConfig(EffectiveRequestConfig):
-    """Codex-only effective controls (bounded values; paths/stdin/env absent)."""
-
-    sandbox_mode: Literal["read-only", "danger-full-access"] | None = None
-    experimental_json: bool | None = None
-    native_output_schema: bool | None = None
-    read_only_isolation: bool | None = None
-
-
-@dataclass(frozen=True)
-class AntigravityRequestConfig(EffectiveRequestConfig):
-    """Antigravity effective controls; paths, prompts, the bearer and environment stay absent."""
-
-    tools_count: int | None = None
-    native_output_schema: bool | None = None
-    host_mcp: bool | None = None
-    dedicated_home: bool | None = None
-
-
-@dataclass(frozen=True)
-class PiRequestConfig(EffectiveRequestConfig):
-    """Pi-only effective controls (bounded values; system/prompt content absent)."""
-
-    selected_tools_count: int | None = None
-    selected_tools_present: bool | None = None
-    no_skills: bool | None = None
-    schema_emulated: bool | None = None
-    no_extensions: bool | None = field(default=None, kw_only=True)
-
-
-_ConfigCheck = Callable[[Any, str], None]
-
-
-def _config_checks(schema: type[EffectiveRequestConfig]) -> tuple[tuple[str, _ConfigCheck], ...]:
-    """Compile closed-field validators once from their declared types.
-
-    Custom subclasses keep their own fields; admission checks only the nearest
-    built-in config. Telemetry separately rejects unknown concrete config types.
-    """
-    hints = get_type_hints(schema)
-    scalar_checks: dict[Any, _ConfigCheck] = {
-        bool: _require_bool, int: _require_nonnegative_int, float: _require_finite_float,
-    }
-    checks: list[tuple[str, _ConfigCheck]] = []
-    for config_field in fields(schema):
-        (value_type,) = (part for part in get_args(hints[config_field.name]) if part is not type(None))
-        check = (
-            partial(_require_literal, allowed=get_args(value_type))
-            if get_origin(value_type) is Literal else scalar_checks[value_type]
-        )
-        checks.append((config_field.name, check))
-    return tuple(checks)
-
-
-_CONFIG_CHECKS = {
-    schema: _config_checks(schema)
-    for schema in (
-        EffectiveRequestConfig, ClaudeRequestConfig, CodexRequestConfig, AntigravityRequestConfig, PiRequestConfig,
-    )
-}
-
-
-def request_config_controls(config: EffectiveRequestConfig) -> dict[str, Any]:
-    """Project exact built-in controls; custom subclasses may contain secrets.
-
-    Persistence and export owners must still redact their complete evidence.
-    """
-    return {name: getattr(config, name) for name, _check in _CONFIG_CHECKS.get(type(config), ())}
+    resumed: bool | None = None
+    tool_count: int | None = None
+    native_schema: bool | None = None
+    host_tools: bool | None = None
+    isolation: Literal["clone", "audit_root", "run_directory"] | None = None
 
 
 @dataclass
 class RequestEvent:
-    """Effective Daydream request, after adapter transformations.
-
-    ``system_prompt`` records the system text sent by Daydream or observed natively
-    from the backend (``system_prompt_source="native"``); ``run_agent`` may replace
-    it with a recorded form before observers see it.
-    """
+    """Effective request after adapter transformations; observers may see a recorded system prompt."""
 
     prompt: str
+    controls: RequestControls
     system_prompt: str | None = None
     model_name: str | None = None
     provider_name: str | None = None
     session_id: str | None = None
     reasoning_effort: str | None = None
     output_schema: dict[str, Any] | None = None
-    timestamp: str = field(default_factory=now_iso)
-    # Appended fields preserve positional construction through timestamp.
-    config: EffectiveRequestConfig = field(default_factory=EffectiveRequestConfig)
-    model_source: EvidenceSource | None = None
-    provider_source: EvidenceSource | None = None
-    session_source: EvidenceSource | None = None
-    timestamp_source: Literal["host_observed", "native"] = "host_observed"
     tools: list[dict[str, Any]] | None = None
-    system_prompt_source: EvidenceSource | None = None
+    timestamp: str = field(default_factory=now_iso)
 
 
 @dataclass
@@ -602,7 +214,6 @@ class ToolStartEvent:
     name: str
     input: dict[str, Any]
     timestamp: str = field(default_factory=now_iso)
-    input_incomplete: bool = False
 
 
 @dataclass
@@ -613,10 +224,8 @@ class ToolResultEvent:
     output: str
     is_error: bool
     timestamp: str = field(default_factory=now_iso)
-    # Optional metadata follows the original positional fields.
     exit_code: int | None = None
     status: str | None = None
-    duration_ms: float | None = None
     cancelled: bool = False
     truncated: bool = False
     details: dict[str, Any] = field(default_factory=dict)
@@ -633,193 +242,61 @@ class DiagnosticEvent:
 
 
 @dataclass(frozen=True)
-class ModelUsageTotals:
-    """Selected native per-model billing, with cache subsets of total input."""
+class TokenUsage:
+    """Token counts: cache reads/writes are subsets of input, reasoning a subset of output."""
 
-    model_name: str
-    provider_name: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
     cached_tokens: int | None = None
     cache_creation_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+
+@dataclass
+class UsageEvent:
+    """One turn's usage or the invocation's authoritative total; None means unavailable.
+
+    ``cost_source`` distinguishes provider totals from host price-table estimates.
+    ``models`` attributes a total per native model; it is never extra billing.
+    """
+
+    scope: Literal["turn", "total"]
+    usage: TokenUsage
     cost_usd: float | None = None
-
-
-@dataclass
-class CostEvent:
-    """Invocation billing totals; None means unavailable.
-
-    Cache reads/writes are subsets of total input, and reasoning tokens are a subset
-    of output. model_usage contains per-model attribution, not extra billing.
-    Native model identity upgrades generic recorder labels. cost_source distinguishes
-    provider totals from host price-table estimates; absent provenance makes no claim.
-    """
-
-    cost_usd: float | None
-    input_tokens: int | None
-    output_tokens: int | None
-    cached_tokens: int | None = None
-    reasoning_tokens: int | None = None
+    cost_source: Literal["reported", "estimated"] | None = None
     model_name: str | None = None
-    timestamp: str = field(default_factory=now_iso)
     provider_name: str | None = None
-    cache_creation_tokens: int | None = None
-    model_usage: dict[str, ModelUsageTotals] | None = None
-    # Missing provenance means unassessed, never an inferred source.
-    measurement_source: MeasurementSource | None = None
-    generation_id: str | None = None
-    cost_source: CostSource | None = None
-
-
-@dataclass
-class MetricsEvent:
-    """Turn usage correlated by message_id; Codex uses an empty id and invocation scope.
-
-    Cache reads/writes are subsets of prompt tokens, and reasoning is a subset of
-    completion tokens. Native duration/start and model/provider identities are optional.
-    Measurement/cost provenance distinguishes native observations from estimates.
-    """
-
-    message_id: str
-    prompt_tokens: int
-    completion_tokens: int
-    cached_tokens: int | None
-    cost_usd: float | None
-    reasoning_tokens: int | None = None
-    model_name: str | None = None
+    message_id: str = ""
+    models: dict[str, TokenUsage] | None = None
     timestamp: str = field(default_factory=now_iso)
-    usage_scope: Literal["message", "invocation"] = "message"
-    provider_name: str | None = None
-    cache_creation_tokens: int | None = None
-    duration_ms: float | None = None
-    started_at: str | None = None
-    # Missing provenance means unassessed.
-    measurement_source: MeasurementSource | None = None
-    generation_id: str | None = None
 
 
 @dataclass
 class TurnEndEvent:
-    """Close one assistant step; message_id is empty when the backend exposes none."""
+    """Close one assistant step; message_id is empty when the backend exposes none.
+
+    ``duration_ms`` is the host-observed generation interval when the backend exposes one.
+    """
 
     message_id: str = ""
     timestamp: str = field(default_factory=now_iso)
-    # Preserve positional construction of message_id and timestamp.
     finish_reason: str | None = None
     model_name: str | None = None
     provider_name: str | None = None
-    message_id_source: EvidenceSource | None = None
-    model_source: EvidenceSource | None = None
-    provider_source: EvidenceSource | None = None
-    timestamp_source: Literal["host_observed", "native"] = "host_observed"
-
-
-#
-# Provider-generation evidence, frozen per the plan's Task 1 shape. Only Pi
-# currently exposes a real generation boundary (assistant message_start /
-# message_end); the other three backends stay structural and emit none of
-# these events. Correlation is host invocation-local: a generation ID never
-# claims provider identity, and a late native response ID attaches to the
-# matching end without ever replacing the correlator.
-
-
-@dataclass(frozen=True)
-class TextChoicePart:
-    """Ordered provider-choice text part (sealed at generation end)."""
-
-    kind: Literal["text"] = "text"
-    text: str = ""
-
-
-@dataclass(frozen=True)
-class ReasoningChoicePart:
-    """Ordered provider-choice reasoning part (sealed at generation end)."""
-
-    kind: Literal["reasoning"] = "reasoning"
-    text: str = ""
-
-
-@dataclass(frozen=True)
-class ToolCallChoicePart:
-    """Sealed provider tool choice with admitted name and JSON arguments; never coerced."""
-
-    call_id: str
-    name: str
-    arguments: JsonValue
-    kind: Literal["tool_call"] = "tool_call"
-
-    def __post_init__(self) -> None:
-        call_id: object = self.call_id
-        if not isinstance(call_id, str) or not call_id:
-            raise ValueError("tool_call choice part requires a non-empty call_id")
-        name_admitted, diagnostic = _admit_runtime_tool_name(self.name)
-        if name_admitted is None or diagnostic is not None:
-            raise ValueError(f"tool_call choice part name rejected: {diagnostic.code if diagnostic else 'unsafe'}")
-        arguments_admitted, arguments_diagnostic = _admit_json_value(self.arguments)
-        if arguments_admitted is None and arguments_diagnostic is not None:
-            raise ValueError(f"tool_call choice part arguments rejected: {arguments_diagnostic.code}")
-
-
-AssistantChoicePart = TextChoicePart | ReasoningChoicePart | ToolCallChoicePart
-
-
-@dataclass
-class GenerationStartEvent:
-    """Host receipt of a provider generation boundary, correlated by a host-local UUID.
-
-    The timestamp is not a claimed provider start. boundary_complete=False marks
-    synthetic/missing boundaries so consumers cannot infer a complete start/end pair.
-    """
-
-    generation_id: str
-    observed_at_unix_ns: int
-    boundary_complete: bool = True
-    timestamp: str = field(default_factory=now_iso)
-
-
-@dataclass
-class GenerationEndEvent:
-    """Seal ordered provider choice parts and generation lifecycle evidence.
-
-    The optional native start is validated Unix milliseconds; end time is host receipt
-    unless end_source says otherwise. Later tool execution links by call id and never
-    authors or duplicates choice parts. Provider response_id does not replace generation_id.
-    """
-
-    generation_id: str
-    native_started_at_unix_ms: int | None
-    ended_at_unix_ns: int
-    end_source: Literal["host_observed_message_end", "native", "fallback"]
-    choice_parts: tuple[AssistantChoicePart, ...] = ()
-    response_id: str | None = None
-    model_name: str | None = None
-    provider_name: str | None = None
-    finish_reason: str | None = None
-    boundary_complete: bool = True
-    timestamp: str = field(default_factory=now_iso)
-
-
-@dataclass
-class ContinuationToken:
-    """Opaque token for multi-turn interactions."""
-
-    backend: str
-    data: dict[str, Any]
+    duration_ms: float | None = None
 
 
 @dataclass
 class ResultEvent:
     """Terminal metadata; a failed backend may emit it before raising.
 
-    structured_output carries only transport/native payloads, never JSON selected from assistant prose.
-    The host resolves final assistant text and validates output; opt-out callers validate downstream.
-    session_id is independent of continuation requests.
+    structured_output carries only transport/native payloads, never JSON selected from
+    assistant prose; the host resolves final text and validates output.
     """
 
     structured_output: Any | None
     continuation: ContinuationToken | None
     timestamp: str = field(default_factory=now_iso)
-    # Preserve timestamp as the third positional argument.
     model_name: str | None = None
     provider_name: str | None = None
     session_id: str | None = None
@@ -828,29 +305,12 @@ class ResultEvent:
     duration_api_ms: float | None = None
 
 
-AgentEvent = (
-    RequestEvent
-    | TextEvent
-    | ThinkingEvent
-    | ToolStartEvent
-    | ToolResultEvent
-    | DiagnosticEvent
-    | CostEvent
-    | MetricsEvent
-    | TurnEndEvent
-    | GenerationStartEvent
-    | GenerationEndEvent
-    | ResultEvent
-)
+type AgentEvent = (RequestEvent | TextEvent | ThinkingEvent | ToolStartEvent | ToolResultEvent
+                   | DiagnosticEvent | UsageEvent | TurnEndEvent | ResultEvent)
 
 
 class AgentEventStream(AsyncIterator[AgentEvent], Protocol):
-    """Closable event stream owned by one backend invocation.
-
-    Closing the stream must release only the resources created by the matching
-    :meth:`Backend.execute` call. It must not interrupt other streams returned
-    by the same backend instance.
-    """
+    """Closable event stream owned by one invocation; closing releases only its own resources."""
 
     async def aclose(self) -> None:
         """Close this invocation and release its resources."""
@@ -860,196 +320,71 @@ class AgentEventStream(AsyncIterator[AgentEvent], Protocol):
 class Backend(Protocol):
     """Yield normalized events from execute; keep invocation resources independent.
 
-    Optional capabilities (read via getattr):
-    - fanout_concurrency: scheduling hint, default 4; capped by the workflow.
-    - concise_fix_prompts: suppress verbose fix reasoning, default False.
-    - audit_root_isolation/audit_root: tool-layer confinement to an exact Improve
-      snapshot. Callers require AUDIT_ROOT_ISOLATION and canonical root equality;
-      this does not claim an OS sandbox.
-    - supports_budget_preamble: accepts the ledger's absolute deadline and
-      tool_call_budget so the backend's own system prompt can state this turn's
-      real allowances rather than its module defaults. The host enforces the
-      ledger either way.
-    - supports_host_tools: accepts an explicit invocation-local HostToolBinding
-      and, with it, review_instructions as system instructions; the accepted host
-      submission is the only result. Absence means unsupported; callers only forward
-      the optional argument when requested. Binding state never belongs to a cached
-      backend instance.
-    - reasoning_effort: native level fixed at construction; None defers to the driver.
-      Backend instances are cached by kind, model, effort, and audit root.
+    Instances are cached by kind, model, effort and audit root, so invocation state
+    such as a host-tool binding never belongs to an instance.
     """
 
     model: str
     input_transport: InputTransport
+    capabilities: BackendCapabilities
 
-    def execute(
-        self,
-        cwd: Path,
-        prompt: str,
-        output_schema: dict[str, Any] | None = None,
-        continuation: ContinuationToken | None = None,
-        read_only: bool = False,
-        persist_session: bool = True,
-    ) -> AgentEventStream:
-        """Yield events while owning this invocation's stream resources.
+    def execute(self, cwd: Path, request: AgentRequest) -> AgentEventStream:
+        """Yield events while owning this invocation's stream resources."""
+        ...
 
-        read_only enables a non-mutating tool profile. Codex additionally clones Git
-        worktree roots, including staged/tracked/nonignored files but no source remote,
-        so Git metadata changes affect the disposable clone. Its filesystem sandbox alone
-        does not protect Git refs. The source path is excluded from argv/stdin/env/cwd;
-        an independently discovered source path remains a limitation. Non-root cwd values
-        use the sandbox in place. Callers explicitly choose read-only diagnostic/recon
-        work; mutating phases retain the default.
-
-        persist_session=False requests no resumable session; stateless backends ignore it.
-        """
+    def bind_review_context(self, original_source: Path) -> dict[str, object]:
+        """Opaque identity of the native selection, without credentials or environment."""
         ...
 
     async def cancel(self) -> None:
-        """Cancel every active invocation on this backend.
-
-        This backend-wide operation is reserved for process shutdown. Callers
-        ending one invocation must close the corresponding AgentEventStream.
-        """
+        """Cancel every active invocation; reserved for process shutdown."""
         ...
 
 
-def effective_fanout_concurrency(workflow_ceiling: int, backend: object) -> int:
+def effective_fanout_concurrency(workflow_ceiling: int, backend: Backend) -> int:
     """Combine a positive workflow ceiling with a backend scheduling hint."""
-    hint = getattr(backend, "fanout_concurrency", 4)
-    if not isinstance(hint, int) or isinstance(hint, bool) or hint <= 0:
-        hint = 4
-    return min(workflow_ceiling, hint)
+    return min(workflow_ceiling, max(1, backend.capabilities.fanout_concurrency))
 
 
-def create_backend(
-    name: str,
-    model: str | None = None,
-    *,
-    cwd: Path | None = None,
-    reasoning_effort: str | None = None,
-    audit_root: Path | None = None,
-    audit_outward_symlinks: frozenset[Path] = frozenset(),
-    execution_input: BackendExecutionInput | None = None,
-) -> Backend:
-    """Construct a backend with explicit model, effort, and execution settings.
-
-    Claude/Codex apply built-in models; Pi resolves its configured model before its
-    fallback; Antigravity leaves an unset model to agy's own configuration. Effort uses
-    each driver's native control. Only Claude supports an exact audit_root with lexical
-    outward-symlink restrictions. Unknown names raise ValueError.
-    """
-    from daydream.config import DEFAULT_CLAUDE_MODEL, DEFAULT_CODEX_MODEL
-
-    if name == "claude":
-        from daydream.backends.claude import ClaudeBackend
-
-        return ClaudeBackend(
-            model=model or DEFAULT_CLAUDE_MODEL,
-            reasoning_effort=reasoning_effort,
-            audit_root=audit_root,
-            audit_outward_symlinks=audit_outward_symlinks,
-            execution_input=execution_input,
-        )
-    if audit_root is not None and name in {"codex", "pi", "antigravity"}:
-        raise AuditIsolationError(name, "unsupported_backend")
-    if name == "codex":
-        from daydream.backends.codex import CodexBackend
-
-        return CodexBackend(
-            model=model or DEFAULT_CODEX_MODEL,
-            reasoning_effort=reasoning_effort,
-            execution_input=execution_input,
-        )
-    if name == "antigravity":
-        from daydream.backends.antigravity import AntigravityBackend
-
-        return AntigravityBackend(model=model, reasoning_effort=reasoning_effort, execution_input=execution_input)
-    if name == "pi":
-        from daydream.backends.pi import PiBackend
-
-        return PiBackend(
-            model=model,
-            cwd=cwd,
-            reasoning_effort=reasoning_effort,
-            execution_input=execution_input,
-        )
-    raise ValueError(f"Unknown backend: {name!r}. Expected 'claude', 'codex', 'pi', or 'antigravity'.")
-
-
-_ADAPTER_MODULES = frozenset({"antigravity", "claude", "codex", "pi"})
-# Adapter classes consumers recognize without importing their adapter module.
-_RECOGNIZED_ADAPTER_CLASSES: Mapping[str, str] = MappingProxyType({
-    "AntigravityBackend": "antigravity",
-    "CodexLifecycleError": "codex",
-    "PiBackend": "pi",
-})
+def _adapter_target(name: str) -> str:
+    if name in _BUILTIN_ADAPTERS:
+        return _BUILTIN_ADAPTERS[name]
+    for entry in entry_points(group=ENTRY_POINT_GROUP, name=name):
+        return entry.value
+    known = ", ".join(sorted({*_BUILTIN_ADAPTERS, *entry_points(group=ENTRY_POINT_GROUP).names}))
+    raise ValueError(f"Unknown backend: {name!r}. Expected one of: {known}.")
 
 
 def load_adapters(names: Iterable[str]) -> None:
     """Import the named adapters now; unknown names are left to create_backend's diagnostics."""
-    for name in sorted(set(names) & _ADAPTER_MODULES):
-        importlib.import_module(f"{__name__}.{name}")
+    for name in sorted(set(names)):
+        try:
+            target = _adapter_target(name)
+        except ValueError:
+            continue
+        importlib.import_module(target.partition(":")[0])
 
 
-@overload
-def is_adapter_instance(value: object, class_name: Literal["PiBackend"]) -> TypeGuard[PiBackend]: ...
+def create_backend(
+    name: str, model: str | None = None, *, cwd: Path | None = None, reasoning_effort: str | None = None,
+    audit_root: Path | None = None, audit_outward_symlinks: frozenset[Path] = frozenset(),
+    execution_input: BackendExecutionInput | None = None,
+) -> Backend:
+    """Construct the named adapter with explicit model, effort and execution settings.
 
-
-@overload
-def is_adapter_instance(
-    value: object, class_name: Literal["AntigravityBackend", "CodexLifecycleError"],
-) -> bool: ...
-
-
-def is_adapter_instance(value: object, class_name: str) -> bool:
-    """Return isinstance(value, adapter class) without importing the adapter.
-
-    An adapter object cannot exist before its module loads, so an unloaded
-    adapter matches nothing; subclasses match exactly as with isinstance.
+    Each adapter applies its own default model. Only Claude supports an exact
+    ``audit_root`` with lexical outward-symlink restrictions; Pi resolves its configured
+    model from ``cwd``. Unknown names raise ValueError.
     """
-    module = sys.modules.get(f"{__name__}.{_RECOGNIZED_ADAPTER_CLASSES[class_name]}")
-    return module is not None and isinstance(value, getattr(module, class_name))
-
-
-__all__ = [
-    "AUDIT_ROOT_ISOLATION",
-    "AgentEvent",
-    "AgentEventStream",
-    "AntigravityRequestConfig",
-    "AuditIsolationError",
-    "Backend",
-    "BackendExecutionInput",
-    "ClaudeRequestConfig",
-    "CodexRequestConfig",
-    "ContinuationToken",
-    "CostEvent",
-    "DiagnosticEvent",
-    "GenerationEndEvent",
-    "GenerationStartEvent",
-    "InputTransport",
-    "JsonValue",
-    "MetricsEvent",
-    "ModelUsageTotals",
-    "PiRequestConfig",
-    "READ_ONLY_BASH_ALLOWLIST",
-    "ReasoningChoicePart",
-    "RequestEvent",
-    "RetryPolicy",
-    "ResultEvent",
-    "TextChoicePart",
-    "TextEvent",
-    "ThinkingEvent",
-    "ToolCallChoicePart",
-    "ToolResultEvent",
-    "ToolStartEvent",
-    "TurnEndEvent",
-    "create_backend",
-    "effective_fanout_concurrency",
-    "fanout_concurrency_from_environment",
-    "has_unicode_controls",
-    "is_adapter_instance",
-    "load_adapters",
-    "retry_policy_from_environment",
-    "unix_ms_to_ns",
-]
+    if audit_root is not None and name != "claude":
+        raise AuditIsolationError(name, "unsupported_backend")
+    module, _, attribute = _adapter_target(name).partition(":")
+    adapter = getattr(importlib.import_module(module), attribute)
+    execution = execution_input or BackendExecutionInput.from_environment(os.environ, backend=name)
+    options: dict[str, Any] = {"reasoning_effort": reasoning_effort, "execution_input": execution}
+    if name == "claude":
+        options.update(audit_root=audit_root, audit_outward_symlinks=audit_outward_symlinks)
+    elif name == "pi":
+        options["cwd"] = cwd
+    backend: Backend = adapter(model, **options)
+    return backend

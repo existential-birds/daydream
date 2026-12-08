@@ -6,11 +6,10 @@ import hashlib
 import json
 import tempfile
 from pathlib import Path
-from typing import Any, cast
 
 import pytest
 
-from daydream.backends.claude import _build_audit_root_guard
+from daydream.backends.policy import Allow, ToolPolicy, evaluate_tool_call
 from daydream.improve import manifests
 from daydream.improve.partition import Partition, PartitionGroup
 
@@ -37,8 +36,8 @@ async def test_primary_manifest_round_trip_and_rerun_replace_without_stale_point
         with tempfile.TemporaryDirectory(dir=repo) as inputs:
             descriptor = manifests.prepare_primary_manifest(repo, artifacts, Path(inputs), group)
             target = repo / descriptor["path"]
-            guard = cast(Any, _build_audit_root_guard(repo.resolve(), frozenset()))
-            assert await guard({"tool_name": "Read", "tool_input": {"file_path": str(target)}}, None, None) == {}
+            policy = ToolPolicy(audit_root=str(repo.resolve()))
+            assert evaluate_tool_call(policy, "Read", {"file_path": str(target)}) == Allow()
             raw = target.read_bytes()
             assert hashlib.sha256(raw).hexdigest() == descriptor["sha256"]
             assert descriptor["file_count"] == file_count
@@ -46,9 +45,9 @@ async def test_primary_manifest_round_trip_and_rerun_replace_without_stale_point
             # Native Read's offset/limit operate on lines; every page must
             # be independently accessible without one unbounded JSON line.
             for offset in range(1, descriptor["line_count"] + 1, 32):
-                assert await guard({"tool_name": "Read", "tool_input": {
+                assert evaluate_tool_call(policy, "Read", {
                     "file_path": str(target), "offset": offset, "limit": 32,
-                }}, None, None) == {}
+                }) == Allow()
             assert json.loads(raw) == {"primary_files": list(paths)}
         assert not target.exists()
         assert json.loads(durable.read_text()) == {"primary_files": list(paths)}

@@ -17,14 +17,14 @@ from rich.text import Text
 
 from daydream.backends import (
     AgentEvent,
-    CostEvent,
-    MetricsEvent,
     TextEvent,
     ThinkingEvent,
     ToolResultEvent,
     ToolStartEvent,
+    UsageEvent,
 )
 from daydream.redaction import redact_structured_text, redact_value
+from daydream.shell_display import display_shell_command
 from daydream.ui.console import print_warning
 
 if TYPE_CHECKING:
@@ -72,8 +72,6 @@ def tool_summary(name: str, args: dict[str, Any]) -> str:
             continue
         if name == "shell" and key == "command":
             # Codex wraps commands for replay; display the unwrapped, cd-stripped form.
-            from daydream.backends.codex import display_shell_command  # noqa: PLC0415 - adapters stay lazy
-
             value = redact_structured_text(display_shell_command(args[key]))
         return value[:_SUMMARY_MAX_CHARS]
     return ""
@@ -213,9 +211,9 @@ class AgentDisplay:
             name = self._tools.pop(event.id, "unknown")
             status = "ERROR" if event.is_error else "result"
             _print_log(f"[tool:{name} {status}] {_first_line(event.output)}")
-        elif isinstance(event, MetricsEvent):
-            _print_log(f"[metrics] prompt={event.prompt_tokens} completion={event.completion_tokens}")
-        elif isinstance(event, CostEvent):
+        elif isinstance(event, UsageEvent) and event.scope == "turn":
+            _print_log(f"[metrics] prompt={event.usage.input_tokens} completion={event.usage.output_tokens}")
+        elif isinstance(event, UsageEvent):
             cost = f"${event.cost_usd:.4f}" if event.cost_usd is not None else "unknown"
             _print_log(f"[cost] {cost}")
 
@@ -235,7 +233,7 @@ class AgentDisplay:
             self._update_status(console)
             if not sink.quiet and event.output.strip():
                 console.print(_result_text(event.output, is_error=event.is_error))
-        elif isinstance(event, CostEvent) and event.cost_usd:
+        elif isinstance(event, UsageEvent) and event.scope == "total" and event.cost_usd:
             console.print(Text.assemble(("💰 ", "#8BE9FD"), (f"${event.cost_usd:.4f}", "dim")))
 
     def _update_status(self, console: Console) -> None:
