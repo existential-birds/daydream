@@ -25,6 +25,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **trajectory evidence deduplication:** Promote lightweight non-null per-generation metadata
+  (`generation_id`, `duration_ns`, `finish_reason`, `response_id`, `provider_name`,
+  `native_started_at_unix_ns`, `ended_at_unix_ns`) onto `daydream.transcript.step` under
+  `extra.generation`; omit duplicated `choice_parts` from serialized `generation_lifecycle.drafts`
+  while preserving the 512-draft / 10 MiB pending bounds and billing ownership semantics; stop
+  re-embedding child `generation_lifecycle` blobs inside parent fork `daydream.subtrajectory`
+  wrappers (forks retain their own complete lifecycle in their sibling document); and store the
+  full `extra.immutable_input` envelope once on the root `daydream.evidence.open` record while
+  forks store a compact digest reference (`{"ref": "root", "envelope_sha256", "schema_version"}`).
+  `LocalRecordStore`, `parse_run`, `read_document_view`, ATIF export, and the trace-analysis
+  `measure` helper remain backward-compatible with existing v0.44.0/v0.45.0 `daydream.run.v5`
+  shards ([#2079](https://github.com/existential-birds/daydream/issues/2079)).
 - **BREAKING — UI & redaction:** Collapse `daydream/ui/` into `__init__.py`, `console.py` and `stream.py` (one `DisplaySink = LogSink | CallbackSink | LiveSink` renderer on Rich `Status`/`Syntax`/`Markdown`), drop the `pyfiglet` dependency and the shutdown panel, and unify secret redaction in `daydream/redaction.py` behind one `RedactOutcome` walker that also owns environment-literal scrubbing and the dataset egress gate (`credential_patterns.py` and `secret_scan.py` are removed). Pi scrubs its `auth.json` credential literals from every stdout line before parsing instead of re-parsing the stream, and the attribution diff for smart-quote normalization passes `--no-ext-diff --no-textconv --no-color` ([#2061](https://github.com/existential-birds/daydream/issues/2061)).
 - **committed review:** Surface bounded JSON-escaped previews of PR `historical_context` (`title`, `context`,
   `body`, capped at 4 KiB JSON-escaped bytes on a host-token-framed first-message line, never in system

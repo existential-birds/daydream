@@ -44,13 +44,21 @@ with a `daydream.evidence.seq` attribute and, while tracing is active, the curre
 trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encoding;
 [the document view](../daydream/trajectory/view.py) owns record names and reduction.
 
-- **Records.** `daydream.evidence.open` (run, document and backend identity),
+- **Records.** `daydream.evidence.open` (run, document and backend identity; when an
+  immutable input is present, the root carries the full `extra.immutable_input` envelope
+  once and forks record a compact digest reference `{"ref": "root", "envelope_sha256", "schema_version"}`),
   `daydream.transcript.step` (one finished, redacted transcript step: messages,
-  reasoning, tool calls with their results, usage, diagnostics, `extra.turn_boundary`;
+  reasoning, tool calls with their results, usage, diagnostics, `extra.turn_boundary`,
+  and lightweight non-null per-generation metadata under `extra.generation` —
+  `generation_id`, `duration_ns`, `finish_reason`, `response_id`, `provider_name`,
+  `native_started_at_unix_ns`, `ended_at_unix_ns`;
   diagnostic-only agent steps with no model text, reasoning, tool calls, or usage emit
   `llm_call_count: 0`),
   `daydream.agent.model`, `daydream.phase_event`, `daydream.subtrajectory`
-  (invocation and fork summaries, including generation billing and backend lifecycle),
+  (invocation and fork summaries, including generation billing and backend lifecycle;
+  sealed `generation_lifecycle.drafts` omit duplicated `choice_parts`, and parent fork
+  wrappers carry compact child invocation metadata without re-embedding child
+  `generation_lifecycle` blobs that already live on each fork's sibling document),
   `daydream.profile`, `daydream.evidence.snapshot` (a signal flush's in-flight work) and
   `daydream.evidence.seal`. GenAI attributes (`gen_ai.response.model`,
   `gen_ai.usage.*`) name usage where a convention covers it; the record body keeps

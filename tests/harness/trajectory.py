@@ -175,7 +175,11 @@ def assert_dispatch_children(target_dir: Path, dispatch: dict[str, Any], phase: 
         assert summary["sibling_trajectory_ref"] == ref["trajectory_path"]
         assert summary["fork_id"] == ref["trajectory_id"]
         assert summary["phase"] == phase
-        assert summary["invocations"] == child["extra"]["subtrajectories"]
+        expected_invocations = [
+            {key: value for key, value in entry.items() if key != "generation_lifecycle"}
+            for entry in child["extra"]["subtrajectories"]
+        ]
+        assert summary["invocations"] == expected_invocations
         assert len(summary["invocations"]) == 1
         invocation = summary["invocations"][0]
         assert invocation["phase"] == phase

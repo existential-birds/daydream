@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import hashlib
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING
 
 import anyio
 
 from daydream import clock, ui
+from daydream.json_utils import canonical_json
 from daydream.trajectory.context import _RECORDER_VAR
 from daydream.trajectory.invocation import Invocation
 from daydream.trajectory.lifecycle import DispatchHandle, ForkIdentity, _CompletedFork
@@ -18,6 +20,22 @@ if TYPE_CHECKING:
     from daydream.trajectory.recorder import EvidenceRecorder
 
 _console = ui.create_console()
+
+
+def fork_immutable_input_ref(immutable_input: Mapping[str, object] | None) -> dict[str, object] | None:
+    """Return a compact root-digest reference for a fork's ``extra.immutable_input``."""
+    if immutable_input is None:
+        return None
+    if immutable_input.get("ref") == "root" and isinstance(immutable_input.get("envelope_sha256"), str):
+        return dict(immutable_input)
+    ref: dict[str, object] = {
+        "ref": "root",
+        "envelope_sha256": hashlib.sha256(canonical_json(immutable_input).encode("utf-8")).hexdigest(),
+    }
+    schema_version = immutable_input.get("schema_version")
+    if isinstance(schema_version, int) and not isinstance(schema_version, bool):
+        ref["schema_version"] = schema_version
+    return ref
 
 
 @asynccontextmanager
@@ -76,7 +94,7 @@ async def fork_scope(
         session_id=parent.session_id,
         pr_number=parent.pr_number,
         pr_repo=parent.pr_repo,
-        immutable_input=parent.immutable_input,
+        immutable_input=fork_immutable_input_ref(parent.immutable_input),
         backend_name=parent.backend_name,
         review_backend_name=parent.review_backend_name,
         fix_backend_name=parent.fix_backend_name,

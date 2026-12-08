@@ -504,6 +504,62 @@ class TraceCliTests(unittest.TestCase):
                 self.assertIn(bad_flags[0], bad.stderr)
         self.cli("measure", "--slow-turn-s", "0", ok=False)
 
+    def test_measure_recovers_reasoning_and_tool_calls_from_step_when_choice_parts_absent(self):
+        # Deduplicated drafts (#2079) omit choice_parts; measure joins step.extra.generation.generation_id.
+        dedup_doc = {
+            "trajectory_id": "dedup-root",
+            "session_id": "run-dedup",
+            "steps": [
+                {"step_id": 1, "source": "agent", "reasoning_content": "careful " * 10,
+                 "tool_calls": [
+                     {"tool_call_id": "tc1", "function_name": "read", "arguments": {"path": "a.py"}},
+                     {"tool_call_id": "tc2", "function_name": "grep", "arguments": {"pattern": "foo"}},
+                 ],
+                 "extra": {"daydream_phase": "review",
+                           "generation": {"generation_id": "g-step-reason", "duration_ns": 42_000_000_000}}},
+                {"step_id": 2, "source": "agent", "message": "plain answer",
+                 "extra": {"daydream_phase": "review",
+                           "generation": {"generation_id": "g-step-plain", "duration_ns": 31_000_000_000}}},
+            ],
+            "extra": {
+                "subtrajectories": [{
+                    "trajectory_id": "dedup-root",
+                    "invocation_id": "inv-dedup",
+                    "phase": "review",
+                    "step_ids": [1, 2],
+                    "generation_lifecycle": {
+                        "drafts": [
+                            {"generation_id": "g-step-reason", "duration_ns": 42_000_000_000, "model_name": "m",
+                             "finish_reason": "tool_calls", "usage": {"output_tokens": 300, "cost_usd": 0.15}},
+                            {"generation_id": "g-step-plain", "duration_ns": 31_000_000_000, "model_name": "m",
+                             "finish_reason": "stop", "usage": {"output_tokens": 50, "cost_usd": 0.02}},
+                            {"generation_id": "g-unmatched", "duration_ns": 35_000_000_000, "model_name": "m",
+                             "finish_reason": "stop", "usage": {"output_tokens": 40, "cost_usd": 0.01}},
+                        ],
+                    },
+                }],
+            },
+            "final_metrics": {"total_cost_usd": 0.18},
+        }
+        rec = {"schema_version": "daydream.run.v5", "run_id": "run-dedup", "outcome": "success",
+               "trajectories": {"status": "available", "value": {
+                   "root_trajectory_id": "dedup-root", "documents": [dedup_doc]}},
+               "completeness": {"trajectory": "complete"}}
+        self.save(rec)
+        slow = self.cli("measure", "--slow-turn-s", "30")["slow_reasoning_turns"]
+        self.assertEqual(slow["slow_turn_count"], 3)
+        self.assertEqual(slow["slow_reasoning_turn_count"], 1)
+        by_gen = {item["generation_id"]: item for item in slow["items"]}
+        self.assertEqual(by_gen["g-step-reason"]["reasoning_chars"], 80)
+        self.assertEqual(by_gen["g-step-reason"]["tool_calls"], 2)
+        self.assertTrue(by_gen["g-step-reason"]["has_reasoning"])
+        self.assertEqual(by_gen["g-step-plain"]["reasoning_chars"], 0)
+        self.assertEqual(by_gen["g-step-plain"]["tool_calls"], 0)
+        self.assertFalse(by_gen["g-step-plain"]["has_reasoning"])
+        self.assertIsNone(by_gen["g-unmatched"]["reasoning_chars"])
+        self.assertIsNone(by_gen["g-unmatched"]["tool_calls"])
+        self.assertFalse(by_gen["g-unmatched"]["has_reasoning"])
+
 
 if __name__ == "__main__":
     unittest.main()

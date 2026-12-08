@@ -434,6 +434,46 @@ def _slow_summary(items, *, threshold_s, total_timed, timing_unavailable, max_du
     }
 
 
+def _steps_by_generation_id(doc_steps):
+    mapping = {}
+    for step in doc_steps:
+        if not isinstance(step, dict):
+            continue
+        extra = step.get("extra")
+        gen = extra.get("generation") if isinstance(extra, dict) else None
+        gen_id = gen.get("generation_id") if isinstance(gen, dict) else None
+        if isinstance(gen_id, str) and gen_id:
+            mapping[gen_id] = step
+    return mapping
+
+
+def _draft_output_counts(draft, steps_by_gen_id):
+    parts = draft.get("choice_parts")
+    if isinstance(parts, list) and parts:
+        reasoning_chars = 0
+        tool_calls = 0
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            part_kind = part.get("kind") or part.get("type")
+            if part_kind in _REASONING_PART_TYPES:
+                text = part.get("text") or part.get("thinking")
+                if isinstance(text, str):
+                    reasoning_chars += len(text)
+            elif part_kind in _TOOL_PART_TYPES:
+                tool_calls += 1
+        return reasoning_chars, tool_calls
+    gen_id = draft.get("generation_id")
+    matched = steps_by_gen_id.get(gen_id) if isinstance(gen_id, str) and gen_id else None
+    if matched is None:
+        return None, None
+    reasoning = matched.get("reasoning_content")
+    reasoning_chars = len(reasoning) if isinstance(reasoning, str) else 0
+    calls = matched.get("tool_calls")
+    tool_calls = len(calls) if isinstance(calls, list) else 0
+    return reasoning_chars, tool_calls
+
+
 def _slow_reasoning_turns(trace, *, doc_filter=None, phase_filter=None, threshold_s=30.0):
     items = []
     total_timed = 0
@@ -461,6 +501,12 @@ def _slow_reasoning_turns(trace, *, doc_filter=None, phase_filter=None, threshol
             inv_timed = 0
             matched_iv = _match_interval(intervals, inv, inv_phase)
             stage = _stage_of_event(inv) or (matched_iv.get("stage") if matched_iv is not None else None)
+            inv_steps = (
+                [steps_by_id[sid] for sid in inv["step_ids"] if sid in steps_by_id]
+                if isinstance(inv.get("step_ids"), list)
+                else (doc.get("steps") or [])
+            )
+            steps_by_gen_id = _steps_by_generation_id(inv_steps)
             for gi, draft in enumerate(drafts):
                 if not isinstance(draft, dict):
                     continue
@@ -475,23 +521,7 @@ def _slow_reasoning_turns(trace, *, doc_filter=None, phase_filter=None, threshol
                     continue
                 usage = draft.get("usage") if isinstance(draft.get("usage"), dict) else {}
                 reasoning_tokens = _int(usage.get("reasoning_tokens"))
-                parts = draft.get("choice_parts")
-                if isinstance(parts, list) and parts:
-                    reasoning_chars = 0
-                    tool_calls = 0
-                    for part in parts:
-                        if not isinstance(part, dict):
-                            continue
-                        part_kind = part.get("kind") or part.get("type")
-                        if part_kind in _REASONING_PART_TYPES:
-                            text = part.get("text") or part.get("thinking")
-                            if isinstance(text, str):
-                                reasoning_chars += len(text)
-                        elif part_kind in _TOOL_PART_TYPES:
-                            tool_calls += 1
-                else:
-                    reasoning_chars = None
-                    tool_calls = None
+                reasoning_chars, tool_calls = _draft_output_counts(draft, steps_by_gen_id)
                 items.append({
                     "run_id": trace["run_id"],
                     "doc": di,
