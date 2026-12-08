@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.46.0] - 2026-12-08
+
 ### Added
 
 - **RL-mining telemetry & cloud identity:** Add strictly validated `ProducerProvenanceOverride`
@@ -51,26 +53,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`TextOutput | JsonOutput | HostToolOutput`) and backends declare `BackendCapabilities` instead of being probed.
   `run_agent` returns `AgentOutcome = Completed | InvalidStructuredOutput | Stopped` (its `result_schema`
   parameter and `StructuredOutputFailure` are removed), retry lives in `daydream/retry.py`, and usage is one
-  `UsageEvent` with `TokenUsage` (the Generation events are retired, so new evidence records neither
-  `generation_lifecycle` nor per-step `extra.generation`; readers still accept older shards that carry them). One loopback endpoint
+  `UsageEvent` with `TokenUsage` (the legacy Generation events and `generation_lifecycle` are retired;
+  readers still accept older shards that carry them, and per-step `extra.generation` is populated from
+  `TurnEndEvent` per `#2080`). One loopback endpoint
   (`backends/host_endpoint.py`) serves host tools to Claude, Codex and Pi (`host_tools_server.py` and Claude's
   private SDK patches are removed; Pi has one 140-line extension), one declarative `ToolPolicy` decides native
   tool calls, and `HostToolBinding` state is a `BindingState` union. Antigravity moves to the
   `daydream-backend-antigravity` uv workspace package, registered under the `daydream.backends` entry-point
   group; the core wheel no longer ships its guard
   ([#2062](https://github.com/existential-birds/daydream/issues/2062)).
-- **trajectory evidence deduplication:** Promote lightweight non-null per-generation metadata
-  (`generation_id`, `duration_ns`, `finish_reason`, `response_id`, `provider_name`,
-  `native_started_at_unix_ns`, `ended_at_unix_ns`) onto `daydream.transcript.step` under
-  `extra.generation`; omit duplicated `choice_parts` from serialized `generation_lifecycle.drafts`
-  while preserving the 512-draft / 10 MiB pending bounds and billing ownership semantics; stop
-  re-embedding child `generation_lifecycle` blobs inside parent fork `daydream.subtrajectory`
-  wrappers (forks retain their own complete lifecycle in their sibling document); and store the
-  full `extra.immutable_input` envelope once on the root `daydream.evidence.open` record while
-  forks store a compact digest reference (`{"ref": "root", "envelope_sha256", "schema_version"}`).
+- **trajectory evidence deduplication:** Store the full `extra.immutable_input` envelope once on the
+  root `daydream.evidence.open` record while forks store a compact digest reference
+  (`{"ref": "root", "envelope_sha256", "schema_version"}`), and record lightweight per-generation
+  metadata directly on `daydream.transcript.step` under `extra.generation` (now populated from
+  `TurnEndEvent` after `#2062` retired `generation_lifecycle` emission and extended by `#2080`).
   `LocalRecordStore`, `parse_run`, `read_document_view`, ATIF export, and the trace-analysis
   `measure` helper remain backward-compatible with existing v0.44.0/v0.45.0 `daydream.run.v5`
-  shards ([#2079](https://github.com/existential-birds/daydream/issues/2079)).
+  shards (including legacy `generation_lifecycle` records)
+  ([#2079](https://github.com/existential-birds/daydream/issues/2079)).
 - **BREAKING — Git, GitHub & review publication:** Replace `daydream/git_ops/` with `daydream/git/`:
   explicit `GitRepo(root, env=...)` (no hidden `ContextVar` environment, no barrel re-exports, one
   `ls-tree`/`ls-files` parser), one `IsolatedRepo` snapshot engine for committed, local-tree and bundle
@@ -192,10 +192,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `details` metadata in `observation.results[].extra.details`—dropping empty `details: {}`,
   `structuredContent`, accepted `structured_output` payloads, and duplicated `truncation.content`
   bodies on truncated `read` calls; capture Pi's full assembled wire system prompt via
-  `pi_diagnostics.ts` (`agent_start`) and native `role: "system"` fallback, superseding the
+  `pi_extension.ts` (`agent_start`) and native `role: "system"` fallback, superseding the
   pre-spawn prompt in `daydream.request.context` and reconciling `host_dispatch.system_utf8_bytes`;
-  and emit `llm_call_count: 0` on diagnostic-only terminal steps (such as `pi_host_tools_lifecycle`)
-  so downstream training projections do not treat them as empty trainable assistant turns
+  and emit `llm_call_count: 0` on diagnostic-only terminal steps so downstream training projections
+  do not treat them as empty trainable assistant turns
   ([#2077](https://github.com/existential-birds/daydream/issues/2077)).
 - **redaction:** Preserve Daydream's ephemeral anti-prompt-injection host delimiter framing
   (`This dispatch's host token: <nonce>`) and non-literal code expressions (function/method calls
@@ -4033,7 +4033,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.45.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.46.0...HEAD
+[0.46.0]: https://github.com/existential-birds/daydream/compare/v0.45.0...v0.46.0
 [0.45.0]: https://github.com/existential-birds/daydream/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/existential-birds/daydream/compare/v0.43.0...v0.44.0
 [0.43.0]: https://github.com/existential-birds/daydream/compare/v0.42.0...v0.43.0
