@@ -32,8 +32,7 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.backends.codex import CodexBackend, CodexError
-from daydream.disposable_checkout import isolated_child_environment
+from daydream.backends.codex import CodexBackend, CodexError, isolated_child_environment
 from daydream.evidence.models import DaydreamPhase
 from daydream.fix.verify import Claim
 from daydream.git.models import GitError
@@ -567,7 +566,7 @@ def test_isolated_child_environment_drops_source_handles_and_probes_its_own_git(
 ) -> None:
     """Darwin (issue #1122): each environment probes xcrun with its own PATH after its source handles are
     dropped; a failed probe or a non-executable target leaves PATH unchanged. Elsewhere xcrun never runs."""
-    monkeypatch.setattr("daydream.disposable_checkout.sys.platform", "darwin")
+    monkeypatch.setattr("daydream.backends.codex.sys.platform", "darwin")
     first, first_git_dir, first_log = _install_xcrun(tmp_path, label="first")
     second, second_git_dir, _ = _install_xcrun(tmp_path, label="second")
     leaked = dict.fromkeys(("PWD", "OLDPWD", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"), "/leak")
@@ -579,10 +578,10 @@ def test_isolated_child_environment_drops_source_handles_and_probes_its_own_git(
     failed, _, failed_log = _install_xcrun(tmp_path, label="failed", exit_code=1)
     assert (isolated_child_environment(failed)["PATH"], failed_log.exists()) == (failed["PATH"], True)
     missing = subprocess.CompletedProcess(args=[], returncode=0, stdout="/nonexistent/xx/git\n", stderr="")
-    monkeypatch.setattr("daydream.disposable_checkout.subprocess.run", lambda *_a, **_k: missing)
+    monkeypatch.setattr("daydream.backends.codex.subprocess.run", lambda *_a, **_k: missing)
     assert isolated_child_environment(first)["PATH"] == first["PATH"]
-    monkeypatch.setattr("daydream.disposable_checkout.sys.platform", "linux")
-    monkeypatch.setattr("daydream.disposable_checkout.subprocess.run",
+    monkeypatch.setattr("daydream.backends.codex.sys.platform", "linux")
+    monkeypatch.setattr("daydream.backends.codex.subprocess.run",
                         lambda *_a, **_k: _raise(AssertionError("xcrun invoked on non-Darwin")))
     assert isolated_child_environment({**first, **leaked}) == first
 

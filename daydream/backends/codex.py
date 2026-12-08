@@ -6,15 +6,30 @@ terminal-drain allowance is fixed once; any later expiry is non-retryable, so a
 possibly completed mutation is never replayed. Read-only turns at a worktree root run
 in a disposable checkout; host tools are served from this attempt's loopback MCP
 server, registered through additive ``-c`` overrides and the child environment only.
+
+A disposable checkout is a standalone clone of HEAD, index, tracked and nonignored untracked files,
+without a source remote, shared by concurrent invocations of one cwd; it is path hiding, not a
+filesystem sandbox. Its child environment drops paths back to the source (``PWD`` and Git
+redirects) and, on Darwin, prepends real git so a sandbox never runs the xcrun shim.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import AsyncExitStack, aclosing
+import logging
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+import anyio
 
 from daydream.backends import (
     AgentEvent,
@@ -32,17 +47,101 @@ from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint, exempt
 from daydream.backends.lifecycle import current_lifecycle
 from daydream.backends.wire import private_file
 from daydream.config import DEFAULT_CODEX_MODEL
-from daydream.disposable_checkout import DisposableCheckouts, isolated_child_environment, rebind_source_paths
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
+from daydream.git.worktree_state import writable_copy
+from daydream.prompts import grounding
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
-    from pathlib import Path
+    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 
 __all__ = ["CodexBackend", "CodexError", "CodexLifecycleError"]
 # The child reads this attempt's callback secret from its environment, never from argv or a prompt.
 _HOST_TOKEN_ENV = "DAYDREAM_HOST_TOOLS_TOKEN"
+_logger = logging.getLogger(__name__)
+# Variables that would give an isolated child a handle on the caller's repository.
+_SOURCE_HANDLES = ("PWD", "OLDPWD", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                   "GIT_COMMON_DIR", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_PREFIX")
+# A hung xcrun must fail open, never wedge the process.
+_XCRUN_TIMEOUT_S = 5
+
+
+def _real_git_dir(environment: Mapping[str, str]) -> str | None:
+    """One bounded ``xcrun --find git`` probe; any failure leaves PATH unchanged."""
+    try:
+        proc = subprocess.run(["xcrun", "--find", "git"], capture_output=True, text=True, check=False,
+                              timeout=_XCRUN_TIMEOUT_S, env=dict(environment))
+    except (OSError, subprocess.SubprocessError) as exc:
+        _logger.warning("could not resolve real git via 'xcrun --find git' (%s); leaving child PATH unchanged", exc)
+        return None
+    git_path = proc.stdout.strip()
+    if proc.returncode != 0 or not git_path or not Path(git_path).is_file() or not os.access(git_path, os.X_OK):
+        _logger.warning("could not resolve real git via 'xcrun --find git' (exit %s, target %r); leaving child "
+                        "PATH unchanged", proc.returncode, git_path)
+        return None
+    return str(Path(git_path).parent)
+
+
+def isolated_child_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """A child environment for a checkout, without handles back to the source repository."""
+    child = {name: value for name, value in environment.items() if name not in _SOURCE_HANDLES}
+    if sys.platform == "darwin" and "PATH" in child and (real_git := _real_git_dir(child)):
+        child["PATH"] = real_git + os.pathsep + child["PATH"]
+    return child
+
+
+def rebind_source_paths(text: str, source: Path, checkout: Path) -> str:
+    """Replace every spelling of *source* at a path boundary, keeping the search helper's command.
+
+    The helper's interpreter may live in an ignored environment under the source, which the checkout lacks.
+    """
+    helper = grounding.DAYDREAM_SEARCH_COMMAND
+    parts = text.split(helper)
+    for candidate in {str(source), str(source.resolve())}:
+        pattern = re.escape(candidate).replace("/", "/+") + r"(?![\w.-])"
+        parts = [re.sub(pattern, str(checkout), part) for part in parts]
+    return helper.join(parts)
+
+
+@dataclass
+class _Checkout:
+    path: Path
+    temp_dir: tempfile.TemporaryDirectory[str]
+    refs: int = 0
+
+
+class DisposableCheckouts:
+    """Reference-count one checkout per concurrent cwd; the last holder deletes it, so later calls rebuild."""
+
+    def __init__(self, prefix: str) -> None:
+        self._prefix = prefix
+        self._lock = asyncio.Lock()
+        self._checkouts: dict[Path, _Checkout] = {}
+
+    @asynccontextmanager
+    async def hold(self, cwd: Path) -> AsyncIterator[Path]:
+        """The shared checkout of the worktree root *cwd*; raises GitError, OSError or shutil.Error."""
+        async with self._lock:
+            checkout = self._checkouts.get(cwd)
+            if checkout is None:
+                temp_dir = tempfile.TemporaryDirectory(prefix=self._prefix)
+                try:
+                    snapshot = await asyncio.to_thread(writable_copy, cwd, Path(temp_dir.name) / "repo",
+                                                       include_untracked=True)
+                except BaseException:
+                    temp_dir.cleanup()
+                    raise
+                checkout = self._checkouts[cwd] = _Checkout(snapshot.repo, temp_dir)
+            checkout.refs += 1
+        try:
+            yield checkout.path
+        finally:
+            with anyio.CancelScope(shield=True):
+                async with self._lock:
+                    checkout.refs -= 1
+                    if checkout.refs <= 0:
+                        self._checkouts.pop(cwd, None)
+                        checkout.temp_dir.cleanup()
 
 
 class CodexBackend:
