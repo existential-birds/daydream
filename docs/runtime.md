@@ -1296,7 +1296,7 @@ same to this build's `deep/` files. A run deletes an earlier build's
 `.daydream/review-cache/` directory, which this build never reads. Everything else an
 earlier build wrote is left as it is: earlier runs' records stay, and so do an earlier
 build's `.daydream/exploration/` output and `~/.daydream/archive/` directory, which this
-build never reads. Dataset stores, findings artifacts and repair checkpoints keep their own
+build never reads. Dataset stores and findings artifacts keep their own
 [refuse-or-read rules](#artifacts-and-recovery).
 
 Findings carry head-side lines only. A finding whose location exists only on the old
@@ -1322,13 +1322,28 @@ Missing/invalid commands stop before VERIFY/FIX/TEST, repair, or commit. Manifes
 suggestions and model prose cannot authorize execution. Required suite declarations
 refer to that command; a focused test cannot satisfy the canonical gate.
 
-Evidence reuse requires matching command, cwd, runner, interpreter, configuration,
-tree, and revision. Crossing a commit also requires strict post-commit validation.
-Reuse never replaces hooks, strict post-hook checks, or the exact push receipt.
-Local tests, push verification, and exact-SHA remote CI are separate outcomes.
-Only completed repair jobs authorize green results or commits; preserve their
-captured policy, consumed budget, authorized-tree checkpoints, and prior evidence.
-See [repair jobs](extensions.md#repair-jobs-test-step).
+Test runs are typed `TestRun = TestPassed | TestFailed | TestBlocked` and keyed by one frozen
+`ExecutionKey` (session, argv, package facts, tree key, HEAD). Passing evidence is reused only
+when its key equals the gate's target field for field and its output tree equals its input
+tree; otherwise the suite runs for real. Only a validated passing suite on the confined,
+stabilized retained tree authorizes commit. `TreeGuard` stages that tree once and proves after
+every commit and pre-push hook that the commit, index and worktree still hold exactly it; reuse
+never replaces hooks or the exact push receipt. Local tests, push verification and exact-SHA
+remote CI are separate outcomes. See [repair turns](extensions.md#repair-turns-test-step).
+
+The fix loop's session-bound evidence in `.daydream/deep/` is `fix-footprint.json` (the
+authorized footprint and every restore, approval and staging event), `fix-outcomes.json`
+(verdicts by item uid, advisory recommendations, group failures, the recommended capture and
+any stabilization failure), `test-verdict.json`, `push-verdict.json`, `remote-ci-verdict.json`
+and, after an aborted heal, `handoff.md`; `recommended.patch` sits beside `deep/`.
+
+Remote CI ([`daydream/remote_ci/`](../daydream/remote_ci/)) reads branch protection, active
+rulesets and the workflow inventory once, then polls the pull request and the pushed SHA's
+check runs and statuses as Pydantic REST rows. Each complete poll is a
+`RemoteCIOutcome = CIPending | CIPassed | CINoCI | CIFailed | CIMissingOrTimedOut |
+CIUnavailableOrAborted`, recorded in `remote-ci-verdict.json`. Required contexts pinned to an
+app match only that app's check runs; with no required contexts every reported observation
+must finish; no CI is concluded only after discovery and stable polls with no active workflow.
 
 ## Artifacts and recovery
 

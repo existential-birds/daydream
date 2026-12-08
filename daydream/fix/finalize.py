@@ -211,7 +211,7 @@ def _target(run: FixRun, receipt: PushReceipt) -> RemoteCITarget:
                           pushed_sha=receipt.sha)
 
 
-def _report(outcome: RemoteCIOutcome) -> None:
+def report_ci(outcome: RemoteCIOutcome) -> None:
     """Render only normalized GitHub evidence."""
     console, evidence = agent.console, outcome.evidence
     ui.print_info(console, f"Remote CI result: {outcome.status} — {outcome.reason}")
@@ -262,7 +262,7 @@ async def _remote_ci(run: FixRun) -> int | None:
         return 1
     if interrupted is not None:
         raise interrupted
-    _report(outcome)
+    report_ci(outcome)
     return None if outcome.status in ("passed", "no_ci") else 1
 
 

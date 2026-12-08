@@ -7,7 +7,7 @@ from typing import Any
 import anyio
 import pytest
 
-from daydream.fix.finalize import _report
+from daydream.fix.finalize import report_ci
 from daydream.remote_ci import (
     CheckRunObs,
     CIObservation,
@@ -22,7 +22,7 @@ from daydream.remote_ci import (
     evaluate,
     observations,
 )
-from daydream.remote_ci.wait import Limits, _policy, wait
+from daydream.remote_ci.wait import Limits, branch_policy, wait
 from tests.harness.fake_gh import FakeGh
 
 PUSHED = "1" * 40
@@ -135,7 +135,7 @@ def test_app_pinned_contexts_and_merge_fallback_bind_the_right_evidence(monkeypa
     printed: list[str] = []
     for name in ("print_info", "print_warning", "print_success"):
         monkeypatch.setattr(f"daydream.fix.finalize.ui.{name}", lambda _c, message: printed.append(message))
-    _report(outcome)
+    report_ci(outcome)
     assert printed == ["Remote CI result: missing — required CI was not reported", "Missing CI: Build (app 10)"]
 
 
@@ -145,10 +145,10 @@ def test_policy_unions_rulesets_and_classic_protection_with_pinned_apps_winning(
                  {"context": "Build", "integration_id": 10}, {"context": "Docs"}]}}]
     classic = {"strict": True, "contexts": ["Build", "Lint"], "checks": [{"context": "Lint", "app_id": None}]}
     workflows: list[dict[str, object]] = [{"id": 1, "state": "active"}, {"id": 2, "state": "disabled_manually"}]
-    assert _policy(rules, classic, workflows) == Policy(contexts=(
+    assert branch_policy(rules, classic, workflows) == Policy(contexts=(
         RequiredContext(context="Build", app_id=10), RequiredContext(context="Docs"), RequiredContext(context="Lint")),
         active_workflows=1)
-    assert _policy([], None, []) == Policy()
+    assert branch_policy([], None, []) == Policy()
 
 
 class _Clock:

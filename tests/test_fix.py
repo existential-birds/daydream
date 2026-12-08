@@ -17,7 +17,7 @@ from daydream.fix import commit_push as cp
 from daydream.fix.confine import FixCycle, enforce_footprint, restore_generated
 from daydream.fix.dispatch import group_items
 from daydream.fix.footprint import AuthorizedFixFootprint, FixFootprintEvent
-from daydream.fix.heal import Healer, _classify
+from daydream.fix.heal import Healer, classify_repair
 from daydream.fix.models import (
     ExecutionKey,
     FixArtifact,
@@ -363,13 +363,13 @@ async def test_heal_loop_bounds_repairs_and_only_passes_on_a_green_suite(
 def test_repair_classification_lets_only_budget_cuts_continue() -> None:
     """The host, not the model, decides: confinement failures and non-budget stops abort."""
     record = _record()
-    assert isinstance(_classify(record, None, None), RepairTurnDone)
+    assert isinstance(classify_repair(record, None, None), RepairTurnDone)
     for code in (ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION):
-        assert isinstance(_classify(record, StopRecord(code=code, owner="test-repair"), None), RepairBudgetCut)
+        assert isinstance(classify_repair(record, StopRecord(code=code, owner="test-repair"), None), RepairBudgetCut)
     other = next(code for code in ReasonCode if code not in {
         ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION})
-    assert isinstance(_classify(record, StopRecord(code=other, owner="test-repair"), None), RepairAborted)
-    aborted = _classify(record, None, "GitError: restore failed")
+    assert isinstance(classify_repair(record, StopRecord(code=other, owner="test-repair"), None), RepairAborted)
+    aborted = classify_repair(record, None, "GitError: restore failed")
     assert isinstance(aborted, RepairAborted)
     assert "confinement failed" in aborted.reason
 

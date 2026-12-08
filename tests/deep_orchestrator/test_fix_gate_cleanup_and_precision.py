@@ -49,7 +49,7 @@ async def test_cleanup_removes_the_review_report_only_when_enabled(
     """Explicit cleanup flags win; otherwise the run policy decides, and unattended runs keep the report."""
     from dataclasses import replace
 
-    from daydream.deep.orchestrator import _perform_cleanup
+    from daydream.deep.orchestrator import perform_cleanup
     from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
     from daydream.run_spec import FixLoopMode, Presentation
     from tests.harness.git_helpers import commit, git, init_repo, work_context
@@ -67,7 +67,7 @@ async def test_cleanup_removes_the_review_report_only_when_enabled(
         report.write_text("review\n")
         ctx.session = replace(ctx.session, spec=replace(ctx.session.spec, presentation=Presentation(cleanup=cleanup)))
         with bind_run_context(RunContext(InteractionPolicy(assume=assume, interactive=False))):
-            await _perform_cleanup(ctx)
+            await perform_cleanup(ctx)
         assert report.exists() is kept, (cleanup, assume)
 
 

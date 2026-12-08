@@ -201,7 +201,7 @@ class Healer:
             elapsed_s=clock.monotonic() - started, input_tree_key=before, output_tree_key=self.cycle.tree_key(),
             changed_paths=changed, requested_paths=requested, diagnostics=tuple(diagnostics),
             excerpt=redact_text(tail(output)[0])[-_EXCERPT_CHARS:] if output.strip() else "")
-        return _classify(record, stop, error)
+        return classify_repair(record, stop, error)
 
     def _confine(self) -> str | None:
         try:
@@ -230,7 +230,7 @@ class Healer:
         return tuple(paths)
 
 
-def _classify(record: RepairRecord, stop: StopRecord | None, confinement_error: str | None) -> RepairTurnResult:
+def classify_repair(record: RepairRecord, stop: StopRecord | None, confinement_error: str | None) -> RepairTurnResult:
     if confinement_error is not None:
         return RepairAborted(record=record, reason=f"confinement failed: {confinement_error}")
     if stop is None:

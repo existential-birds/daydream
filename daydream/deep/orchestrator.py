@@ -323,11 +323,11 @@ async def _execute_review(run: DeepRun) -> int:
     exit_code = _finish_review(run, exit_code)
     # Cleanup follows every success, including a declined gate; failures and findings exports keep evidence.
     if exit_code == 0 and run.input.findings_out is None:
-        await _perform_cleanup(run)
+        await perform_cleanup(run)
     return exit_code
 
 
-async def _perform_cleanup(run: DeepRun) -> None:
+async def perform_cleanup(run: DeepRun) -> None:
     """Remove review output on successful exits when cleanup is enabled.
 
     Explicit flags win; otherwise --yes accepts, unattended runs retain it, and interactive runs prompt.

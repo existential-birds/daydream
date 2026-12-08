@@ -49,7 +49,7 @@ class _Classic(ci.Row):
     checks: tuple[_Check, ...] = ()
 
 
-def _policy(rules: list[dict[str, object]], classic: object, workflows: list[dict[str, object]]) -> ci.Policy:
+def branch_policy(rules: list[dict[str, object]], classic: object, workflows: list[dict[str, object]]) -> ci.Policy:
     """Union ruleset and classic requirements; a context pinned to any app is required only from those apps."""
     params = [_RuleParameters.model_validate(rule.get("parameters"))
               for rule in rules if rule.get("type") == "required_status_checks"]
@@ -89,7 +89,7 @@ class _GitHub:
             if exc.status != 404:
                 raise
             classic = None
-        return _policy(rules, classic, await self.pages("actions/workflows", "workflows"))
+        return branch_policy(rules, classic, await self.pages("actions/workflows", "workflows"))
 
     async def observed(self, sha: str) -> tuple[ci.CIObservation, ...]:
         return ci.observations(await self.pages(f"commits/{sha}/check-runs?filter=latest", "check_runs"),

@@ -93,7 +93,7 @@ every model phase because it needs the snapshot-root tool boundary.
 ```text
 cli.py / commands/ → RunSpec → runner.run(spec, hooks) → deep/orchestrator.run_review
                                                     → improve/orchestrator.run_improve
-orchestrator steps → phases/ → agent.run_agent() → Backend.execute()
+orchestrator steps → fix/ (fix loop) → agent.run_agent() → Backend.execute()
 ```
 
 These boundaries matter across subsystems; module docstrings carry finer detail:
@@ -104,6 +104,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `runner.py`, `run_session.py`, `run_artifacts.py` | Workspace/identity resolution and mode dispatch, the resolved `RunSession` and backend pool, recorder lifecycle |
 | `hooks.py` | The one customization seam: frozen `Hooks` passed to `runner.run` |
 | `deep/`, `improve/` | Orchestrators calling their steps in order; typed run state in `deep/review_state.py` and the Improve orchestrator |
+| `fix/`, `remote_ci/` | The fix loop behind the fix gate (`fix/loop.py`), confinement, test-and-heal, `commit_push` with one `TreeGuard`; exact-SHA remote CI as typed observations and outcomes. `fix/` never imports `deep/` |
 | `agent.py`, `agent_attempt.py`, `agent_output.py`, `retry.py` | `run_agent` and its attempt ladder, the `AgentOutcome` union and result selection, the one retry policy |
 | `committed_review*`, `review_*.py`, `system1*.py` | Explicit committed-review request/result and its typed records; `review_engine` state with `review_admission` (semantic claim revisions, mandatory fresh challenge), `review_scheduler` flat attempts, `review_enrichments` judges, `review_seal` and `review_output`; optional advisory System 1 behind `review_system1_hooks` |
 | `backends/`, `packages/daydream-backend-*` | The common `Backend` / `AgentRequest` / `AgentEvent` contract, the one `SubprocessJsonlDriver`, the shared loopback host endpoint and `ToolPolicy`; out-of-tree adapters register under the `daydream.backends` entry-point group |
@@ -132,7 +133,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
   callers retain flow-owned PR discovery. Review publication is REST-only, so it survives a
   refused GraphQL endpoint.
 - Call agents through `agent.run_agent()`, never directly through a backend/SDK
-  from phases. Fan-out uses parallel calls under
+  from steps. Fan-out uses parallel calls under
   `anyio.CapacityLimiter(effective_fanout_concurrency(ceiling, backend))` and
   `evidence.lifecycle.fork_scope` for sibling evidence documents, not SDK `agents=`.
 - Before changing `committed_review*`, read [its runtime contract](docs/runtime.md#committed-review-requestresult)
@@ -214,7 +215,7 @@ rules in these owners rather than expanding this file with defaults and inventor
 | Run modes, step order, hooks, configuration | [Customization and flow contract](docs/extensions.md), [repository policy](daydream/repo_config.py); defaults in `config.py`, precedence in `run_spec.ModelPolicy` |
 | Review program, host tools, budgets/retries | [Committed review](docs/runtime.md#committed-review-requestresult), [review assignments](daydream/review_stage_inputs.py), [budget ledger](docs/runtime.md#budget-ledger), [retry policy](daydream/retry.py) |
 | Finding identity | [Finding identity](docs/extensions.md#finding-identity), [built-in flow steps](docs/extensions.md#built-in-flows-and-steps); `deep/records.py` owns item identity |
-| Fix, verify, test, commit, remote CI | [Flow gates](docs/extensions.md#built-in-flows-and-steps), [validation contracts](docs/runtime.md#validation-and-repair), [repair jobs](docs/extensions.md#repair-jobs-test-step) |
+| Fix, verify, test, commit, remote CI | [Flow gates](docs/extensions.md#built-in-flows-and-steps), [validation contracts](docs/runtime.md#validation-and-repair), [repair turns](docs/extensions.md#repair-turns-test-step) |
 | Artifacts, sanctioned inputs, recovery | [Working artifact paths](docs/extensions.md#working-artifact-paths), [artifact contracts](docs/runtime.md#artifacts-and-recovery), [terminal findings](docs/runtime.md#terminal-review-findings-contract) |
 | Tracing, timing, billing | [Observability](docs/observability.md); tracing is operator-controlled and owns a per-run provider, never a global provider or `Traceloop.init()` |
 | Improve audit/plans | [Improve implementation](daydream/improve/), [Improve flow](docs/extensions.md#improve); `services.py` owns service discovery |
