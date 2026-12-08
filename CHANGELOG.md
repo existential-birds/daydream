@@ -62,6 +62,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `git_ops.daydream_commits`, `git_ops.worktree_move` and the `GH_PR_*_FIELDS` re-exports), shrinking
   the Ruff, complexipy, architecture and import-linter baselines ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
 
+### Fixed
+
+- **remote CI:** A PR with no configured CI could be reported `missing` at the discovery deadline when
+  float rounding of the elapsed time fell one ulp short of the deadline; the deadline verdict now counts
+  the full span ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
+
 ## [0.45.0] - 2026-12-07
 
 ### Added

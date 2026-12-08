@@ -335,8 +335,10 @@ def _deadline_verdict(
     registered: bool,
     limits: RemoteCILimits,
 ) -> RemoteCIVerdict:
+    # The caller's absolute deadline has passed; float rounding of its elapsed time must not leave it short.
+    span = limits.completion_seconds if registered else limits.discovery_seconds
     verdict = evaluate_remote_ci(
-        snapshot, elapsed=elapsed, stable_polls=stable_polls, limits=limits
+        snapshot, elapsed=max(elapsed, span), stable_polls=stable_polls, limits=limits
     )
     if verdict.status != "pending":
         return verdict
