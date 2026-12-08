@@ -55,12 +55,9 @@ def test_ref_remote_and_base_queries_fail_closed(tmp_path: Path, git_repo: Path)
     """Dash-leading or missing refs never reach Git as options, PR bases resolve only from agreeing remotes,
     remote reads and upstream merge bases follow configuration, and failed enumeration never reads as empty."""
     repo = GitRepo(git_repo)
-    assert repo.ref_exists("-not-a-ref") is False
-    assert repo.ref_exists("--exec=evil") is False
-    assert repo.is_ancestor("missing") is False
-    assert repo.is_ancestor("-not-a-ref") is False
-    assert repo.merge_base("-no-such-ref") is None
-    assert repo.merge_base("main", "-no-such-ref") is None
+    assert (repo.ref_exists("-not-a-ref"), repo.ref_exists("--exec=evil"), repo.is_ancestor("missing"),
+            repo.is_ancestor("-not-a-ref"), repo.merge_base("-no-such-ref"), repo.merge_base("main", "-no-such")) == (
+        False, False, False, False, None, None)
     for head in ("HEAD", "f" * 40):
         with pytest.raises(GitError, match="exact PR head"):
             repo.resolve_pr_merge_base([], "refs/heads/main", head)
@@ -78,11 +75,9 @@ def test_ref_remote_and_base_queries_fail_closed(tmp_path: Path, git_repo: Path)
     with pytest.raises(GitError, match="fetch/align the base remote"):
         repo.resolve_pr_merge_base(["refs/remotes/one/main", "refs/remotes/absent/main", "refs/remotes/two/main"],
                                    "refs/heads/main", head)
-    assert repo.remote_urls() == {}
-    assert repo.remote_url() is None
+    assert (repo.remote_urls(), repo.remote_url()) == ({}, None)
     git(git_repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
-    assert repo.remote_url() == "https://github.com/acme/widgets.git"
-    assert repo.remote_url("absent") is None
+    assert (repo.remote_url(), repo.remote_url("absent")) == ("https://github.com/acme/widgets.git", None)
     # A base whose upstream is ahead measures the feature against that upstream, not the stale local branch.
     upstream = git(git_repo, "commit-tree", git(git_repo, "rev-parse", "HEAD^{tree}"), "-p", head, "-m", "upstream")
     git(git_repo, "update-ref", "refs/remotes/origin/main", upstream)
@@ -132,11 +127,9 @@ def test_feature_history_diff_and_publication_follow_the_same_commit_window(tmp_
     common = commit(path, "shared baseline")
     git(path, "push", "origin", "main")
     repo.create_branch("feat/slash-name")
-    assert repo.upstream_ahead_count("feat/slash-name") == 0
-    assert not repo.branch_exists("absent")
-    assert repo.sha(git(path, "rev-parse", "HEAD^{tree}")) is None
-    assert repo.log_shas("main", "HEAD") == []
-    assert repo.log_shas("main", "absent") is None
+    assert (repo.upstream_ahead_count("feat/slash-name"), repo.branch_exists("absent"),
+            repo.sha(git(path, "rev-parse", "HEAD^{tree}")), repo.log_shas("main", "HEAD"),
+            repo.log_shas("main", "absent")) == (0, False, None, [], None)
     feature = original.copy()
     feature[14] = "line 15 FEAT"
     write_and_stage(path, "shared.txt", "\n".join(feature) + "\n")
@@ -153,9 +146,8 @@ def test_feature_history_diff_and_publication_follow_the_same_commit_window(tmp_
     write_and_stage(path, "shared.txt", "\n".join(main) + "\n")
     commit(path, "advance main")
     git(path, "checkout", "feat/slash-name")
-    assert repo.merge_base("main") == common
-    assert repo.is_ancestor(common, tip)
-    assert not repo.is_ancestor(tip, common)
+    assert (repo.merge_base("main"), repo.is_ancestor(common, tip), repo.is_ancestor(tip, common)) == (
+        common, True, False)
     direct = repo.diff("main..HEAD", paths=["shared.txt"])
     assert "-line 15 MAIN" in direct
     assert "+line 15 FEAT" in direct

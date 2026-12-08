@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 import pytest
 from rich.console import Console
@@ -27,6 +27,7 @@ from daydream.review_publish.models import (
     PublishFailed,
     ReviewFinding,
     ReviewRenderers,
+    SummaryContext,
     SummaryOnly,
     extract_anchors,
     parse_finding_markers,
@@ -39,19 +40,21 @@ from daydream.review_publish.publish import (
     review_body,
 )
 from daydream.severity import Severity
-from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import git as _git
 from tests.harness.review_profile import sample_pr
 from tests.harness.review_result import terminal_result
+
+if TYPE_CHECKING:
+    from tests.harness.fake_gh import FakeGh
 
 SNAP = Path(__file__).parent / "fixtures" / "comment_snapshots"
 _RUN_INFO = "- **Cost:** $0.10\n- **Reviewed commit:** [`forged`](https://example.invalid)"
 
 
-def _finding(path: str = "a.py", line: int | None = 1, title: str = "t", body: str = "b", **extra: Any,
+def _finding(path: str = "a.py", line: int | None = 1, title: str = "t", body: str = "b", **fields: object,
              ) -> ReviewFinding:
-    return ReviewFinding(path=path, line=line, title=title, body=body, fingerprint=extra.pop("fingerprint", "f" * 64),
-                         **extra)
+    return ReviewFinding.model_validate({"path": path, "line": line, "title": title, "body": body,
+                                         "fingerprint": "f" * 64, **fields})
 
 
 def _body(pr: PRInfo, placements: tuple[SummaryOnly, ...] = (), *, renderers: ReviewRenderers,
@@ -75,7 +78,7 @@ def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
     note = (SummaryOnly(finding=_finding("b.py", None, "File note", "desc", confidence="MEDIUM",
                                          severity=Severity.LOW, fingerprint="b" * 64)),)
 
-    def collapsible(ctx: Any) -> str:
+    def collapsible(ctx: SummaryContext) -> str:
         rows = [f"<details><summary>{f.finding.path} — {f.finding.title}</summary>\n{f.body_block}\n</details>"
                 for f in ctx.findings]
         return "**Custom Summary**\n\n" + "\n".join(rows)
@@ -88,10 +91,10 @@ def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
     assert "forged" not in body  # only validated PR identity names the reviewed commit
     assert body.rstrip().endswith("</sub>")
 
-    def boom_finding(finding: Any, ctx: Any) -> str:
+    def boom_finding(*_args: object) -> str:
         raise RuntimeError("boom")
 
-    def boom_summary(ctx: Any) -> str:
+    def boom_summary(_ctx: SummaryContext) -> str:
         raise RuntimeError("kaboom")
 
     inline = InlineComment(finding=_finding("a.py", 3, "T", "B rationale", severity=Severity.HIGH,
@@ -101,7 +104,8 @@ def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
         summary_body = _body(pr, note, renderers=ReviewRenderers(summary=boom_summary), run_info=_RUN_INFO)
     assert finding_body == (SNAP / "inline.md").read_text()
     assert summary_body == _body(pr, note, renderers=DEFAULT_RENDERERS, run_info=_RUN_INFO)
-    assert "boom" in caplog.text and "kaboom" in caplog.text
+    assert "kaboom" in caplog.text
+    assert "boom" in caplog.text.replace("kaboom", "")
 
 
 def test_review_body_keeps_warning_display_bounded(pr: PRInfo) -> None:
@@ -143,7 +147,7 @@ def _feature_pr(repo: Path, fake_gh: FakeGh, *, slug: str = "o/r", head_owner: s
     return base, head
 
 
-def test_pr_lookup_binds_fork_identity_to_the_upstream_base(git_repo: Path, fake_gh: FakeGh, pr: PRInfo) -> None:
+def test_pr_lookup_binds_fork_identity_to_the_upstream_base(git_repo: Path, fake_gh: FakeGh) -> None:
     """Both lookup routes agree; a fork PR posts to the base repository but links its own commits.
 
     Base-remote matching never echoes remote credentials, and lookup failures are hard errors.
@@ -156,11 +160,13 @@ def test_pr_lookup_binds_fork_identity_to_the_upstream_base(git_repo: Path, fake
     client = GitHubClient(None)
     with pytest.raises(GitError) as excinfo:
         placement.find_pr_by_number(git_repo, 7, client=client)
-    assert "top-secret" not in str(excinfo.value) and "token=private" not in str(excinfo.value)
+    assert "top-secret" not in str(excinfo.value)
+    assert "token=private" not in str(excinfo.value)
 
     _git(git_repo, "update-ref", "refs/remotes/upstream/main", base)
     by_number = placement.find_pr_by_number(git_repo, 7, client=client)
-    assert by_number is not None and placement.find_open_pr(git_repo, client=client) == by_number
+    assert by_number is not None
+    assert placement.find_open_pr(git_repo, client=client) == by_number
     assert (by_number.owner, by_number.repo, by_number.head_repo) == ("acme", "widgets", "forky/r")
     assert (by_number.base_sha, by_number.head_sha, by_number.pr_base_sha) == (base, head, base)
     body = _body(by_number, renderers=DEFAULT_RENDERERS)
@@ -256,29 +262,25 @@ async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: Fa
     low = _finding("feature.py", 1, "t", "value = 1", severity=Severity.LOW)
     console = Console(file=StringIO())
 
-    def publish(**fields: Any) -> tuple[object, dict[str, Any] | None]:
-        """The outcome and the review write it sent, if any."""
+    def publish(review: SealedReview) -> tuple[str, str | None, list[str]]:
+        """The outcome kind and the event and comment paths of the review write it sent, if any."""
         sent = len(fake_gh.calls("POST", "repos/o/r/pulls/7/reviews"))
-        result = publish_sealed_review(replace(SealedReview(findings=(low,), run_info=_RUN_INFO), **fields), target,
-                                       auth=None, console=console)
-        written = fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")[sent:]
-        return result, written[0].payload if written else None
+        result = publish_sealed_review(review, target, auth=None, console=console)
+        written = [call.payload for call in fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")[sent:]]
+        return result.kind, *((written[0]["event"], [c["path"] for c in written[0]["comments"]]) if written
+                              else (None, []))
 
-    for complete in (False, True):
-        result, review = publish(approve_on_clean=True, complete=complete)
-        assert isinstance(result, PostedReview) and review is not None
-        assert review["event"] == ("APPROVE" if complete else "COMMENT")
-        assert [comment["path"] for comment in review["comments"]] == ["feature.py"]
-    result, review = publish(findings=(low.model_copy(update={"severity": Severity.MEDIUM}),), approve_on_clean=True)
-    assert isinstance(result, PostedReview) and review is not None and review["event"] == "COMMENT"
+    sealed = SealedReview(findings=(low,), run_info=_RUN_INFO, approve_on_clean=True)
     # Unusable merged items never post findings; a failed review posts its sealed outcome findings-free.
     outcome = f"⚠️ **Review failed.**\n\n{UNREADABLE_FINDINGS_LINE}"
-    result, review = publish(findings_readable=False, complete=False, approve_on_clean=True)
-    assert isinstance(result, NothingToPost) and review is None
-    result, review = publish(findings_readable=False, complete=False, approve_on_clean=True, review_summary=outcome)
-    assert isinstance(result, PostedReview) and review is not None
-    assert (review["comments"], review["event"]) == ([], "COMMENT")
-    assert outcome in review["body"]
+    unreadable = replace(sealed, findings_readable=False, complete=False)
+    assert [publish(review) for review in (
+        replace(sealed, complete=False), sealed,
+        replace(sealed, findings=(low.model_copy(update={"severity": Severity.MEDIUM}),)),
+        unreadable, replace(unreadable, review_summary=outcome),
+    )] == [("posted", "COMMENT", ["feature.py"]), ("posted", "APPROVE", ["feature.py"]),
+           ("posted", "COMMENT", ["feature.py"]), ("nothing", None, []), ("posted", "COMMENT", [])]
+    assert outcome in fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")[-1].payload["body"]
     printed = StringIO()
     assert isinstance(publish_sealed_review(SealedReview(findings=(low,), run_info=""), replace(target, pr_number=8),
                                             auth=None, console=Console(file=printed, width=300)), NoPullRequest)
@@ -315,7 +317,8 @@ async def test_pinned_publication_revalidates_and_places_the_captured_comparison
             auth=None, console=Console(file=printed, width=300, color_system=None))
         written = fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")[sent:]
         if movement:
-            assert isinstance(result, PublishFailed) and not written, movement
+            assert isinstance(result, PublishFailed), movement
+            assert not written, movement
         else:
             assert isinstance(result, PostedReview)
             (review,) = written
@@ -340,7 +343,7 @@ async def test_complete_pinned_comment_review_supersedes_its_unfinished_notice(
     target = LiveTarget(git=GitRepo(git_repo), publication_dir=git_repo, pinned=pinned,
                         snapshot_diff=GitRepo(git_repo).diff(base, head), author="octocat")
 
-    def publish(complete: bool) -> object:
+    def publish(*, complete: bool) -> object:
         return publish_sealed_review(SealedReview(findings=(), run_info=_RUN_INFO, complete=complete), target,
                                      auth=None, console=Console(file=StringIO()))
 
@@ -348,7 +351,7 @@ async def test_complete_pinned_comment_review_supersedes_its_unfinished_notice(
     assert not fake_gh.calls("GET", "repos/o/r/pulls/7/reviews")
     assert isinstance(publish(complete=True), PostedReview)
     (post,) = fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")
-    assert post.payload["event"] == "COMMENT" and post.payload["commit_id"] == head
+    assert (post.payload["event"], post.payload["commit_id"]) == ("COMMENT", head)
     assert f"✅ **Review complete.** No findings in the complete review of `{head[:7]}`" in post.payload["body"]
 
 

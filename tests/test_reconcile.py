@@ -1,7 +1,7 @@
 """Tests for prior-finding inventory, partition, and stale resolution in `daydream/reconcile.py`."""
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from rich.console import Console
@@ -14,7 +14,10 @@ from daydream.reconcile import (
     partition,
 )
 from daydream.review_publish.models import finding_marker
-from tests.harness.fake_gh import FakeGh, thread
+from tests.harness.fake_gh import thread
+
+if TYPE_CHECKING:
+    from tests.harness.fake_gh import FakeGh
 
 _CLIENT = GitHubClient(bearer="test-token")
 
@@ -50,7 +53,7 @@ def test_known_bot_inventory_partitions_paginated_authorized_and_forged_markers(
     assert prior == {a: "C_VIEWER", c: None, b: "C_BOT", d: None, e: None}
     assert list(prior) == [a, c, b, d, e]
     plan = partition(current=[a, c, "9" * 64], prior=prior)
-    assert plan.new == ["9" * 64] and plan.matched == {a, c}
+    assert (plan.new, plan.matched) == (["9" * 64], {a, c})
     assert plan.stale == {b: "C_BOT"}
     pages = fake_gh.calls("POST", "graphql")
     assert [page.payload["variables"] for page in pages] == [
