@@ -107,11 +107,8 @@ class _Scan:
     def run(self, files: list[str]) -> None:
         result, deadline = self.result, time.monotonic() + _SCAN_SECONDS
         for name in files:
-            if time.monotonic() >= deadline:
-                result["incomplete"].append("scan time limit")
-                return
-            if len(result["visited_files"]) >= _MAX_FILES or result["bytes_read"] >= _MAX_TOTAL_BYTES:
-                result["incomplete"].append("file/total byte limit")
+            if (limit := self._limit(deadline)) is not None:
+                result["incomplete"].append(limit)
                 return
             data = _read(self.cwd, name, min(_MAX_FILE_BYTES, _MAX_TOTAL_BYTES - result["bytes_read"]))
             if data is None:
@@ -124,6 +121,13 @@ class _Scan:
             chunk = data[:_MAX_FILE_BYTES]
             if b"\x00" not in chunk and not self._collect(name, chunk):
                 return
+
+    def _limit(self, deadline: float) -> str | None:
+        if time.monotonic() >= deadline:
+            return "scan time limit"
+        if len(self.result["visited_files"]) >= _MAX_FILES or self.result["bytes_read"] >= _MAX_TOTAL_BYTES:
+            return "file/total byte limit"
+        return None
 
     def _collect(self, name: str, data: bytes) -> bool:
         """Record matching lines; False once the match or output budget is spent."""

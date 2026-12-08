@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from daydream.deep.review_state import DeepMode, DeepRun, ImportGraph, ReviewInput
 from daydream.observability.spans import step_scope
@@ -35,7 +35,7 @@ PASSING_TEST_COMMAND = f"{sys.executable} -c pass"
 
 def make_spec(
     target: Path | str | None = None, mode: RunMode | None = None,
-    **overrides: object,
+    **overrides: Any,  # noqa: ANN401 - forwarded to dataclasses.replace, which types each field
 ) -> RunSpec:
     """An unattended request that assumes "yes" and keeps its output; ``overrides`` replace RunSpec fields."""
     selected = mode if mode is not None else LocalReviewMode()

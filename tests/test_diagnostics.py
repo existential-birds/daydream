@@ -7,18 +7,15 @@ policy so a fatal path cannot initialize logging, Rich, or telemetry.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import pytest
 
 from daydream.diagnostics import format_verbose_exception, sanitize_verbose_message
 from daydream.git.models import GitError
 
-if TYPE_CHECKING:
-    import pytest
-
 
 def _raise_implicit_chain() -> None:
     try:
-        {}["implicit-inner"]
+        raise KeyError("implicit-inner")  # noqa: TRY301 - the handled exception becomes implicit context
     except KeyError:
         raise ValueError("implicit-outer: https://svc-user:svc-pa55@example.com with svc-ghp-abc "  # noqa: B904 - the implicit context chain is under test
                          "from /var/tmp/svc-ghp-abc/key")
@@ -31,10 +28,9 @@ def test_verbose_diagnostic_preserves_structure_within_privacy_and_size_bounds(
     canary = "ghp_" + "A" * 16
     hidden_local = canary  # noqa: F841 - traceback locals must stay private
     environ = {"GITHUB_TOKEN": "svc-ghp-abc", "API_ENDPOINT_URL": "https://svc-user:svc-pa55@example.com"}
-    try:
+    with pytest.raises(ValueError, match="implicit-outer") as raised:
         _raise_implicit_chain()
-    except ValueError as exc:
-        captured = exc
+    captured = raised.value
     captured.add_note("operator hint: check disk space")
     out = format_verbose_exception(captured, environ=environ)
     assert "occurred while handling the following" in out

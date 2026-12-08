@@ -218,7 +218,6 @@ def finalize_run_artifacts(
     outcomes.bundle = "not attempted" if dump else outcomes.bundle
     progress("Freezing run evidence")
     snapshot, selected, dropped = _freeze(run_artifacts, selected)
-    action: Literal["publish", "rollback"] = "rollback" if selected is None else "publish"
 
     def collect(*, ok: bool) -> None:
         if capture:
@@ -226,17 +225,26 @@ def finalize_run_artifacts(
             _capture_dataset(run_artifacts, snapshot, selected, session, (outcome, dropped), progress)
 
     try:
-        if dump and selected is not None:
-            _bundle_dump(run_artifacts, snapshot, selected, progress)
-        progress("Restoring run outputs" if selected is None else "Publishing run outputs")
-        outcomes.publication = "failed"
-        artifacts.finalize(snapshot, action=action)
-        outcomes.publication = "restored prior outputs" if selected is None else "installed"
+        _publish(run_artifacts, snapshot, selected, progress, dump=dump)
     except Exception:
         collect(ok=False)
         raise
     collect(ok=successful)
     return outcomes
+
+
+def _publish(
+    run_artifacts: RunArtifacts, snapshot: ArtifactTreeSnapshot, selected: RunWriteSnapshot | None,
+    progress: Callable[[str], None], *, dump: bool,
+) -> None:
+    """Assemble any dump, then install the produced outputs or restore the prior ones."""
+    outcomes = run_artifacts.outcomes
+    if dump and selected is not None:
+        _bundle_dump(run_artifacts, snapshot, selected, progress)
+    progress("Restoring run outputs" if selected is None else "Publishing run outputs")
+    outcomes.publication = "failed"
+    run_artifacts.session.finalize(snapshot, action="rollback" if selected is None else "publish")
+    outcomes.publication = "restored prior outputs" if selected is None else "installed"
 
 
 def _freeze(
