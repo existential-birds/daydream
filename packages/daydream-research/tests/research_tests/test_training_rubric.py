@@ -29,7 +29,7 @@ def _res(disp: PerFindingDisposition) -> PerFindingResolution:
     )
 
 
-MERGED = PRMergeSignal(True, "2026-01-01T00:00:00Z", state="merged", author_login="author")
+MERGED = PRMergeSignal(merged=True, merged_at="2026-01-01T00:00:00Z", state="merged", author_login="author")
 FIX = FixAppliedSignal("unknown", 0, 0, ("c1",))
 COMMENTS = CommentResolutionSignal(1, 1, 0)
 

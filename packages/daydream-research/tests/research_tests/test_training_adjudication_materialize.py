@@ -17,6 +17,6 @@ def test_materialize_dry_run_and_unknown_snapshot_leave_no_outputs(tmp_path: Pat
     out = tmp_path / "out"
     assert SnapshotLedger(store, snapshot_id(store)).materialize(out, dry_run=True)["record_count"] == 2
     assert not out.exists()
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="unknown_snapshot"):
         SnapshotLedger(store, "a" * 64).materialize(out)
     assert not out.exists()

@@ -1,8 +1,12 @@
 """Real CLI annotation history and disposable queue behavior over records."""
 
 import json
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
+from daydream_research.training import models
+from daydream_research.training.adjudication.queue import build_queue
+from daydream_research.training.models import record_finding_id
 from daydream_research.training.record_evidence import sessions_from_snapshot
 
 from research_tests.harness.adjudication import (
@@ -64,20 +68,43 @@ def test_cli_label_writes_durable_judgments_and_show_drains(tmp_path: Path, caps
     } == {"accepted"}
 
 
+def _assert_replayed_pinned_and_exported(
+    store: LocalRecordStore, tmp_path: Path, records: list[dict[str, Any]], before: object,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Materialization replays byte-identically, honors a valid-time pin, exports, and never mutates the store."""
+    out, state = tmp_path / "materialized", tmp_path / "state"
+    replay = tmp_path / "replay"
+    assert command(store, "materialize", "--out-dir", str(replay)) == 0
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == {p.name: p.read_bytes() for p in replay.iterdir()}
+    cutoff = "2026-10-05T00:00:00Z"
+    pinned = tmp_path / "pinned-valid-time"
+    assert command(store, "materialize", "--out-dir", str(pinned), pin=snapshot_id(store, valid_before=cutoff)) == 0
+    pinned_rows = [json.loads(line) for line in (pinned / "annotations.jsonl").read_text().splitlines()]
+    assert pinned_rows == [{**row, "as_of": cutoff} for row in records]
+    assert command(store, "harvest-snapshot", "--materialize-dir", str(out)) == 0
+    assert command(store, "export", "--state-dir", str(state), "--out", str(tmp_path / "export.jsonl")) == 0
+    exported = [json.loads(line) for line in (tmp_path / "export.jsonl").read_text().splitlines()]
+    assert sorted((row["record_id"], row["reply_captures"][0]["text"]) for row in exported) == sorted(
+        (row["record_id"], "context") for row in records)
+    assert (store.read_records(), (store.root / "index.db").exists()) == (before, False)
+    materialized = {path.name: path.read_bytes() for path in out.iterdir()}
+    append_replies(store)
+    assert command(store, "harvest-snapshot", "--materialize-dir", str(out)) == 1
+    assert "annotation evidence changed" in capsys.readouterr().out
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == materialized
+
+
 def test_cli_complete_population_report_export_materialize(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """One immutable population owns reporting, canonical identity, export and temporal pins.
 
     Reducing only prebuilt dictionaries misses a lost finding, model-only promotion, serializer
     provenance drift or mutation of the source store by one of the disposable CLI views.
     """
-    from daydream_research.training import models
-    from daydream_research.training.models import record_finding_id
-
     store = record_store(tmp_path / "records", ("unanswered", "ambiguous", "ambiguous", "unanswered", "missing"))
     assert command(store, "report") == 0
     initial_report = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert initial_report["outcome_coverage"] == {"adjudicated": 0}
-    assert initial_report["silver_task_only_count"] == 5
+    assert (initial_report["outcome_coverage"], initial_report["silver_task_only_count"]) == ({"adjudicated": 0}, 5)
     store.append_observation(judgment(store))
     store.append_observation(judgment(store, "rejected", item_index=1))
     store.append_observation(judgment(store, item_index=2, role="model-suggested", author="model"))
@@ -85,15 +112,12 @@ def test_cli_complete_population_report_export_materialize(tmp_path: Path, capsy
     assert command(store, "build", "--state-dir", str(state)) == 0
     assert command(store, "report") == 0
     report = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert report["outcome_coverage"] == {"adjudicated": 2}
-    assert report["silver_task_only_count"] == 3
-    assert report["class_balance"] == {"accepted": 1, "rejected": 1}
-    assert report["unresolved"] == 0
-    assert report["inter_rater"] == {"items": 0, "agreeing": 0}
+    assert {key: report[key] for key in ("outcome_coverage", "silver_task_only_count", "class_balance", "unresolved",
+                                         "inter_rater", "strata")} == {
+        "outcome_coverage": {"adjudicated": 2}, "silver_task_only_count": 3,
+        "class_balance": {"accepted": 1, "rejected": 1}, "unresolved": 0,
+        "inter_rater": {"items": 0, "agreeing": 0}, "strata": [{"profile": "pr_review", "count": 5}]}
     assert report["admission_gate"]["class_balance_ok"] is True
-    assert report["strata"] == [{"profile": "pr_review", "count": 5}]
-    from daydream_research.training.adjudication.queue import build_queue
-
     sessions = sessions_from_snapshot(store.read_snapshot(snapshot_id(store)))
     open_queue = build_queue(sessions)
     complete_queue = build_queue(sessions, include_decisive=True)
@@ -101,14 +125,13 @@ def test_cli_complete_population_report_export_materialize(tmp_path: Path, capsy
                          for session in reversed(sessions)]
     assert build_queue(reversed_sessions) == open_queue
     assert {item["item_uid"] for item in open_queue} == {"item:2", "item:3", "item:4"}
-    assert {item["item_uid"] for item in complete_queue} == {"item:0", "item:1", "item:2", "item:3", "item:4"}
+    assert sorted((str(item["item_uid"]), item["status"]) for item in complete_queue) == [
+        (f"item:{index}", "open") for index in range(5)]
     assert [item["record_id"] for item in complete_queue] == sorted(str(item["record_id"]) for item in complete_queue)
-    assert all(item["status"] == "open" for item in complete_queue)
     before = store.read_records()
     out = tmp_path / "materialized"
     assert command(store, "materialize", "--out-dir", str(out)) == 0
     records = [json.loads(line) for line in (out / "annotations.jsonl").read_text().splitlines()]
-    assert len(records) == 5
     assert {row["item_uid"]: row["disposition"] for row in records} == {
         "item:0": "accepted",
         "item:1": "rejected",
@@ -121,36 +144,14 @@ def test_cli_complete_population_report_export_materialize(tmp_path: Path, capsy
     )
     automatic = {row["item_uid"]: row for row in before["observations"] if row["role"] == "automatic"}
     for row in records:
-        assert row["session_id"] == row["trajectory_id"] == row["segment_id"] == "run-1"
-        assert row["profile"]["profile_name"] == "pr_review"
-        assert row["evidence_digest"] == automatic[row["item_uid"]]["evidence_digest"]
-        assert row["classifier_version"] == models.REPLY_CLASSIFIER_VERSION
-        assert row["schema_version"] == f"annotation-snapshot/{models.ANNOTATION_SNAPSHOT_SCHEMA_VERSION}"
-        assert row["evidence_observed_at"] == "2100-01-01T00:00:00Z"
-        assert "as_of" not in row
-        assert row["reply_captures"][0]["text"] == "context"
-        assert row["resolutions"][0]["reply_captures"] == row["reply_captures"]
-    replay = tmp_path / "replay"
-    assert command(store, "materialize", "--out-dir", str(replay)) == 0
-    assert {p.name: p.read_bytes() for p in out.iterdir()} == {p.name: p.read_bytes() for p in replay.iterdir()}
-    cutoff = "2026-10-05T00:00:00Z"
-    pinned = tmp_path / "pinned-valid-time"
-    assert command(store, "materialize", "--out-dir", str(pinned), pin=snapshot_id(store, valid_before=cutoff)) == 0
-    pinned_rows = [json.loads(line) for line in (pinned / "annotations.jsonl").read_text().splitlines()]
-    assert pinned_rows == [{**row, "as_of": cutoff} for row in records]
-    assert command(store, "harvest-snapshot", "--materialize-dir", str(out)) == 0
-    assert command(store, "export", "--state-dir", str(state), "--out", str(tmp_path / "export.jsonl")) == 0
-    exported = [json.loads(line) for line in (tmp_path / "export.jsonl").read_text().splitlines()]
-    assert len(exported) == 5
-    assert {row["record_id"] for row in exported} == {row["record_id"] for row in records}
-    assert all(row["reply_captures"][0]["text"] == "context" for row in exported)
-    assert store.read_records() == before
-    assert not (store.root / "index.db").exists()
-    materialized = {path.name: path.read_bytes() for path in out.iterdir()}
-    append_replies(store)
-    assert command(store, "harvest-snapshot", "--materialize-dir", str(out)) == 1
-    assert "annotation evidence changed" in capsys.readouterr().out
-    assert {path.name: path.read_bytes() for path in out.iterdir()} == materialized
+        assert (row["session_id"], row["trajectory_id"], row["segment_id"], row["profile"]["profile_name"],
+                row["evidence_digest"], row["classifier_version"], row["schema_version"],
+                row["evidence_observed_at"], "as_of" in row, row["reply_captures"][0]["text"],
+                row["resolutions"][0]["reply_captures"]) == (
+            "run-1", "run-1", "run-1", "pr_review", automatic[row["item_uid"]]["evidence_digest"],
+            models.REPLY_CLASSIFIER_VERSION, f"annotation-snapshot/{models.ANNOTATION_SNAPSHOT_SCHEMA_VERSION}",
+            "2100-01-01T00:00:00Z", False, "context", row["reply_captures"])
+    _assert_replayed_pinned_and_exported(store, tmp_path, records, before, capsys)
 
 
 def test_cli_retains_source_bound_correction_after_human_judgment(tmp_path: Path) -> None:
@@ -178,8 +179,6 @@ def test_cli_conflicting_raters_resolve_only_with_adjudicator(
     Rater chronology, conflict eligibility and adjudicator authority must survive the store/CLI
     join; direct reducer fixtures do not exercise that identity and digest binding.
     """
-    from dataclasses import replace
-
     store = record_store(tmp_path / "records", ("unanswered",))
     automatic = store.read_snapshot(snapshot_id(store))
     assert effective_judgment(automatic, "run-1", "item:0")["role"] == "automatic"
@@ -189,10 +188,8 @@ def test_cli_conflicting_raters_resolve_only_with_adjudicator(
     store.append_observation(judgment(store, "rejected", author="bob", observed_at="2026-10-05T11:00:00.500000+00:00"))
     conflicted = store.read_snapshot(snapshot_id(store))
     effective = effective_judgment(conflicted, "run-1", "item:0")
-    assert effective["labeler"] == "bob"
-    assert effective["disposition"] == "rejected"
-    assert effective["conflict"] is True
-    assert effective["gold_eligible"] is False
+    assert (effective["labeler"], effective["disposition"], effective["conflict"], effective["gold_eligible"]) == (
+        "bob", "rejected", True, False)
     reversed_history = replace(conflicted, eligible_observations=tuple(reversed(conflicted.eligible_observations)))
     assert effective_judgment(reversed_history, "run-1", "item:0") == effective
     assert sessions_from_snapshot(conflicted)[0]["resolutions"][0]["disposition"] == "ambiguous"
@@ -208,10 +205,8 @@ def test_cli_conflicting_raters_resolve_only_with_adjudicator(
     store.append_observation(judgment(store, "rejected", author="dave", observed_at="2026-10-05T12:00:00Z"))
     resolved = store.read_snapshot(snapshot_id(store))
     verdict = effective_judgment(resolved, "run-1", "item:0")
-    assert verdict["labeler"] == "carol"
-    assert verdict["disposition"] == "accepted"
-    assert verdict["conflict"] is False
-    assert verdict["gold_eligible"] is True
+    assert (verdict["labeler"], verdict["disposition"], verdict["conflict"], verdict["gold_eligible"]) == (
+        "carol", "accepted", False, True)
     assert command(store, "report", "--conflicts") == 0
     assert capsys.readouterr().out == ""
     assert command(store, "report") == 0

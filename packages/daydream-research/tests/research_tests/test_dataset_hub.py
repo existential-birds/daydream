@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from daydream_research import dataset_hub as api
+from daydream_research.hub import MANIFEST_PATH
 from daydream_research.store import LocalRecordStore
 
 from daydream.run_record.model import StoreError
@@ -24,6 +25,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 TEST_REPO = "test-user/private-trajectories"
+
+
+def _pinned(status: api.UploadStatus) -> str:
+    assert status.revision is not None
+    return status.revision
+
 SECRET = "-----BEGIN PRIVATE KEY-----\nprivate-sensitive-body\n-----END PRIVATE KEY-----"
 
 
@@ -44,8 +51,8 @@ def test_offline_queue_retry_download_and_immutable_history(
     result = publisher.upload()
     assert (result.queued, result.published, result.failed) == (0, 2, 0)
     assert (list(publisher.queue.glob("*.jsonl")), publisher.status(), len(hub.commits)) == ([], result, 1)
-    tree = hub.trees[result.revision]
-    manifest = json.loads(tree[api.MANIFEST_PATH])
+    tree = hub.trees[_pinned(result)]
+    manifest = json.loads(tree[MANIFEST_PATH])
     assert (manifest["schema_version"], manifest["record_schemas"]) == (
         "daydream.hub.v3", {"runs": ["daydream.run.v6"], "observations": ["daydream.observation.v4"]})
     for kind, (shard,) in manifest["shards"].items():
@@ -53,7 +60,7 @@ def test_offline_queue_retry_download_and_immutable_history(
         digest = hashlib.sha256(data).hexdigest()
         assert (shard["path"], shard["sha256"], shard["count"], shard["bytes"]) == (
             f"{kind}/{digest}.jsonl", digest, 1, len(data))
-    downloaded = api.download_snapshot(TEST_REPO, result.revision, tmp_path / "download", backend=hub)
+    downloaded = api.download_snapshot(TEST_REPO, _pinned(result), tmp_path / "download", backend=hub)
     before, source = read_records(downloaded), read_records(store)
     assert (before.runs, before.observations) == (source.runs, source.observations)
     assert effective_judgment(before, "run-1", "item:1")["disposition"] == "accepted"
@@ -67,10 +74,10 @@ def test_offline_queue_retry_download_and_immutable_history(
     assert (later.published, len(hub.commits)) == (4, 2)
     again = publisher.upload()
     assert (again.revision, again.error, again.published, len(hub.commits)) == (later.revision, None, 4, 2)
-    assert set(hub.reads) == {api.MANIFEST_PATH}
-    leaked = api.download_snapshot(TEST_REPO, later.revision, tmp_path / "leaked", backend=hub)
+    assert set(hub.reads) == {MANIFEST_PATH}
+    leaked = api.download_snapshot(TEST_REPO, _pinned(later), tmp_path / "leaked", backend=hub)
     assert len(read_records(leaked).runs) == 2
-    old = api.download_snapshot(TEST_REPO, result.revision, tmp_path / "old", backend=hub)
+    old = api.download_snapshot(TEST_REPO, _pinned(result), tmp_path / "old", backend=hub)
     assert read_records(old).observations == before.observations
 
 
@@ -114,7 +121,7 @@ def test_rejected_records_are_skipped_with_safe_errors(tmp_path: Path, fault: st
         1 + len(refused), 1, 1 + len(refused), None)
     assert result.skipped == (api.SkippedRecord(
         "observations", hashlib.sha256(b"judgment-1").hexdigest(), "unknown_run_reference"), *refused)
-    manifest = json.loads(hub.trees[hub.revision][api.MANIFEST_PATH])
+    manifest = json.loads(hub.trees[hub.revision][MANIFEST_PATH])
     assert [record["identity"] for kind in ("runs", "observations") for shard_entry in manifest["shards"][kind]
             for record in shard_entry["records"]] == ["kept"]
     assert publisher.upload().skipped == result.skipped
@@ -152,12 +159,12 @@ def test_bounded_publication_keeps_whole_records_and_never_resends_published_ide
     empty = hub.revision
     result = api.DatasetUploader(store, TEST_REPO, backend=hub, max_shard_records=2, max_shard_bytes=bound,
                                  max_commit_bytes=bound).upload()
-    manifest = json.loads(hub.trees[result.revision][api.MANIFEST_PATH])
+    manifest = json.loads(hub.trees[_pinned(result)][MANIFEST_PATH])
     assert sorted(shard["count"] for shard in manifest["shards"]["runs"]) == [1, 1, 2, 2]
     assert result.published == 6
     assert len(hub.commits) == 4
     for parent, child in itertools.pairwise([empty, *hub.commits]):
-        added = set(hub.trees[child]) - set(hub.trees[parent]) - {api.MANIFEST_PATH}
+        added = set(hub.trees[child]) - set(hub.trees[parent]) - {MANIFEST_PATH}
         assert 0 < sum(len(hub.trees[child][path]) for path in added) <= bound
     rival = LocalRecordStore(tmp_path / "rival")
     rival.commit_run(run_record("run-0", outcome="failed"))
@@ -195,8 +202,8 @@ def _published_pin(
     if orphan:
         store.append_observation(observation())
     result = api.DatasetUploader(store, TEST_REPO, backend=hub).upload()
-    tree = dict(hub.trees[result.revision])
-    manifest = json.loads(tree[api.MANIFEST_PATH])
+    tree = dict(hub.trees[_pinned(result)])
+    manifest = json.loads(tree[MANIFEST_PATH])
     return hub, tree, manifest, manifest["shards"]["runs"][0]
 
 
@@ -204,7 +211,7 @@ def _assert_download_refused(
     root: Path, hub: FakeDatasetHub, tree: dict[str, bytes], manifest: dict[str, Any], code: str, *,
     drop: str | None = None,
 ) -> None:
-    tree[api.MANIFEST_PATH] = json.dumps(manifest).encode()
+    tree[MANIFEST_PATH] = json.dumps(manifest).encode()
     revision = hub.commit(TEST_REPO, tree, hub.revision)
     if drop is not None:
         hub.trees[revision].pop(drop)
@@ -283,7 +290,7 @@ def test_download_refuses_unrelated_destination_data(tmp_path: Path) -> None:
     destination.commit_run(run_record("unrelated"))
     result = api.DatasetUploader(source, TEST_REPO, backend=hub).upload()
     with pytest.raises(StoreError, match="download_destination_conflict"):
-        api.download_snapshot(TEST_REPO, result.revision, destination.root, backend=hub)
+        api.download_snapshot(TEST_REPO, _pinned(result), destination.root, backend=hub)
     assert [record["run_id"] for record in read_records(destination).runs] == ["unrelated"]
 
 
@@ -305,7 +312,7 @@ def test_download_rejects_concurrent_destination_capture_before_pinning_source(
 
     monkeypatch.setattr(LocalRecordStore, "commit_run", capture_during_install)
     with pytest.raises(StoreError, match="download_destination_conflict"):
-        api.download_snapshot(TEST_REPO, result.revision, destination, backend=hub)
+        api.download_snapshot(TEST_REPO, _pinned(result), destination, backend=hub)
     assert not (destination / "source.json").exists()
 
 
@@ -318,9 +325,9 @@ def test_supported_publication_refuses_historical_manifests_without_rewriting_hi
     store.commit_run(run_record())
     publisher = api.DatasetUploader(store, TEST_REPO, backend=hub)
     published = publisher.upload()
-    previous = json.loads(hub.trees[published.revision][api.MANIFEST_PATH])
+    previous = json.loads(hub.trees[_pinned(published)][MANIFEST_PATH])
     previous["schema_version"] = version
-    old_pin = hub.commit(TEST_REPO, {api.MANIFEST_PATH: json.dumps(previous).encode()}, hub.revision)
+    old_pin = hub.commit(TEST_REPO, {MANIFEST_PATH: json.dumps(previous).encode()}, hub.revision)
     before = dict(hub.trees[old_pin])
     with pytest.raises(StoreError):
         api.download_snapshot(TEST_REPO, old_pin, tmp_path / "old", backend=hub)

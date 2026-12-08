@@ -104,8 +104,6 @@ def judgment(
     role: str = "rater",
     item_index: int = 0,
     observed_at: str = "2026-10-05T10:00:00Z",
-    valid_at: str = "2026-10-04T11:00:00Z",
-    **overrides: object,
 ) -> dict[str, Any]:
     run = store.read_records()["runs"][0]
     item = run["findings"]["value"]["items"][item_index]
@@ -119,7 +117,7 @@ def judgment(
         role=role,
         author=author,
         observed_at=observed_at,
-        valid_at=valid_at,
+        valid_at="2026-10-04T11:00:00Z",
         item_uid=item["item_uid"],
         semantic_evidence=automatic["semantic_evidence"],
         evidence_digest=automatic["evidence_digest"],
@@ -130,7 +128,6 @@ def judgment(
             "rationale": "reproduced",
             "record_id": record_finding_id(run["run_id"], run["run_id"], run["run_id"], item["item_uid"]),
         },
-        **overrides,
     )
 
 
