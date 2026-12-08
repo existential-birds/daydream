@@ -6,9 +6,9 @@ typed phase outcomes a review seals do.
 from __future__ import annotations
 
 from dataclasses import dataclass, field as dataclass_field
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import Field, TypeAdapter
+from pydantic import Field, JsonValue, TypeAdapter
 
 from daydream.repo_config import StrictModel
 from daydream.review_budget import ReasonCode, StopRecord
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 type Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 type Identity = Annotated[str, Field(min_length=1, max_length=512)]
+type JsonObject = dict[str, JsonValue]
 
 
 @dataclass(frozen=True)
@@ -29,10 +30,10 @@ class FinalizedReview:
     delivers it, and ``{}`` when a direct caller supplies none.
     """
 
-    terminal_result: dict[str, Any]
-    items: list[dict[str, Any]]
-    usage: dict[str, Any] = dataclass_field(default_factory=dict)
-    summary: dict[str, Any] = dataclass_field(default_factory=dict)
+    terminal_result: JsonObject
+    items: list[JsonObject]
+    usage: JsonObject = dataclass_field(default_factory=dict)
+    summary: JsonObject = dataclass_field(default_factory=dict)
 
 
 class _Subject(StrictModel):
@@ -82,10 +83,9 @@ def analyzed_subject(kind: Literal["committed", "immutable", "local", "worktree"
                                      **({"source_id": source_id} if kind == "local" else {})})
 
 
-def capture_revision(subject: _Subject) -> dict[str, Any]:
+def capture_revision(subject: _Subject) -> JsonObject:
     """The dataset's ``analyzed_revision`` record of a subject: its identities without the subject kind."""
-    revision: dict[str, Any] = subject.model_dump(mode="json", exclude={"kind"}, exclude_none=True)
-    return revision
+    return subject.model_dump(mode="json", exclude={"kind"}, exclude_none=True)
 
 
 def source_revision(subject: _Subject, side: str) -> str:
@@ -116,7 +116,7 @@ class TerminalResult(StrictModel):
     targets: dict[str, int]
 
 
-def validate_terminal_result(data: Any, *, expected_head_sha: str | None = None) -> TerminalResult:
+def validate_terminal_result(data: object, *, expected_head_sha: str | None = None) -> TerminalResult:
     """Parse a stored terminal result; a head differing from the outer artifact's is refused."""
     result = TerminalResult.model_validate(data, strict=False)
     if expected_head_sha is not None and result.analyzed_revision.head_sha != expected_head_sha:
@@ -124,12 +124,13 @@ def validate_terminal_result(data: Any, *, expected_head_sha: str | None = None)
     return result
 
 
-def review_warnings(terminal: Mapping[str, Any] | None) -> tuple[str, ...]:
+def review_warnings(terminal: TerminalResult | Mapping[str, object] | None) -> tuple[str, ...]:
     """Name each unfinished phase of a sealed terminal result by its reason codes."""
-    if not terminal:
+    if terminal is None:
         return ()
-    return tuple(f"{name}: {', '.join(outcome['reason_codes'])}"
-                 for name, outcome in sorted(terminal["phases"].items()) if outcome["status"] != "complete")
+    result = terminal if isinstance(terminal, TerminalResult) else validate_terminal_result(terminal)
+    return tuple(f"{name}: {', '.join(outcome.reason_codes)}"
+                 for name, outcome in sorted(result.phases.items()) if outcome.status != "complete")
 
 
 def render_review_warnings(warnings: tuple[str, ...]) -> str:

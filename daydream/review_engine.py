@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from daydream.committed_review_model import (
     ADMIT_TOOL,
@@ -32,7 +32,6 @@ from daydream.committed_review_model import (
     SourceRef,
     System1SkippedDecision,
     TargetDecision,
-    delivered,
 )
 from daydream.committed_review_prompts import oversized_submission_message
 from daydream.committed_review_telemetry import ClaimProvenance
@@ -48,8 +47,10 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
     from pathlib import Path
 
+    from pydantic import JsonValue
+
     from daydream.review_budget import BudgetLedger, StopRecord
-    from daydream.review_result import AnalyzedSubject
+    from daydream.review_result import AnalyzedSubject, JsonObject
     from daydream.review_stage_inputs import StageInputs
     from daydream.system1_triage import FastPath
 
@@ -87,7 +88,7 @@ class Review(ReviewTables):
         self.log: list[AttemptRecord | HostStop] = []
         self.owners: dict[str, str] = {}
         self.calibrated: dict[tuple[str, int], str] = {}
-        self.cross_noop: dict[str, Any] | None = None
+        self.cross_noop: JsonObject | None = None
         self.allowed_tools: frozenset[str] | None = None
         self.confidence: ConfidenceResult | None = None
         self.risk: RiskResult | None = None
@@ -144,7 +145,7 @@ class Review(ReviewTables):
                                   evidence_refs=claim.payload.evidence_refs)
         self.claims[uid] = claim.model_copy(update={"disposition": "rejected", "verdicts": [*claim.verdicts, verdict]})
 
-    def record_cross_noop(self, meta: dict[str, Any]) -> None:
+    def record_cross_noop(self, meta: JsonObject) -> None:
         """Host System 1 verified decoupled batches: cross_assignment is complete without a dispatch."""
         if self.undecided() or any(a.kind == "cross_assignment" for a in self.attempts.values()):
             raise ValueError("cross_assignment can be skipped only after every local target is decided")
@@ -152,8 +153,8 @@ class Review(ReviewTables):
 
     # Admission ---------------------------------------------------------------------------------
 
-    def open(self, attempt_id: str, *, budget: BudgetLedger, reserves: dict[str, Any] | None,
-             incremental: bool) -> tuple[HostToolBinding, dict[str, Any]]:
+    def open(self, attempt_id: str, *, budget: BudgetLedger, reserves: Mapping[str, float] | None,
+             incremental: bool) -> tuple[HostToolBinding, JsonObject]:
         """The single native capability of one planned attempt, with charged host navigation."""
         attempt = self.attempts[attempt_id]
         if self.sealed or attempt.binding is not None:
@@ -173,7 +174,7 @@ class Review(ReviewTables):
         attempt.binding = binding
         return binding, schema
 
-    def _admit(self, attempt: Attempt, value: dict[str, Any], *, final: bool) -> dict[str, Any]:
+    def _admit(self, attempt: Attempt, value: JsonObject, *, final: bool) -> JsonObject:
         assert attempt.binding is not None
         attempt.binding.ensure_open()
         if len(canonical_json(value).encode()) > SUBMISSION_MAX_BYTES:
@@ -191,7 +192,7 @@ class Review(ReviewTables):
             raise HostToolFatal("Captured review input is unavailable", code="input_unavailable") from exc
         return self._install(attempt, batch, final=final)
 
-    def _install(self, attempt: Attempt, batch: Batch, *, final: bool) -> dict[str, Any]:
+    def _install(self, attempt: Attempt, batch: Batch, *, final: bool) -> JsonObject:
         """Install a validated batch with no await or I/O between its last checks and the state change."""
         assert attempt.binding is not None
         attempt.binding.ensure_open()
@@ -222,7 +223,7 @@ class Review(ReviewTables):
                 "admitted": {"decisions": len(batch.decisions) or len(batch.verdicts),
                              "claims": [{"uid": uid, "revision": claims[uid].revision} for uid in revised]},
                 "progress": {"decided": len(attempt.targets) - len(undecided), "total": len(attempt.targets),
-                             "next_undecided": undecided[:8], "pending_challenge": len(self.pending())}}
+                             "next_undecided": [*undecided[:8]], "pending_challenge": len(self.pending())}}
 
     def close(self, attempt_id: str) -> None:
         """Close one attempt's authority for good; whatever it left unfinished is released."""
@@ -248,7 +249,7 @@ class Review(ReviewTables):
     # Projections -------------------------------------------------------------------------------
 
     def findings(self) -> list[Claim]:
-        return delivered(list(self.claims.values()))
+        return [claim for claim in self.claims.values() if claim.disposition == "confirmed"]
 
     def stopped(self, attempt_id: str) -> StopRecord | None:
         return next((entry.stop for entry in self.log
@@ -260,23 +261,24 @@ class Review(ReviewTables):
                                           not in COVERED_STATUSES for t in self.targets)
                     or any(entry.stop is not None for entry in self.log if isinstance(entry, HostStop)))
 
-    def summaries(self, claims: Iterable[Claim], limit: int = 16 * 1024) -> list[dict[str, Any]]:
+    def summaries(self, claims: Iterable[Claim], limit: int = 16 * 1024) -> list[JsonValue]:
         """One page of claim summaries, without their text."""
-        page: list[dict[str, Any]] = []
+        page: list[JsonValue] = []
         size = 2
         for claim in claims:
-            row = {"uid": claim.uid, "revision": claim.revision, "title": claim.title, "file": claim.payload.file,
-                   "line": claim.payload.line, "disposition": claim.disposition}
+            row: JsonObject = {"uid": claim.uid, "revision": claim.revision, "title": claim.title,
+                               "file": claim.payload.file, "line": claim.payload.line,
+                               "disposition": claim.disposition}
             size += len(canonical_json(row).encode()) + 1
             if page and size > limit:
                 break
             page.append(row)
         return page
 
-    def context(self, attempt_id: str) -> dict[str, Any]:
+    def context(self, attempt_id: str) -> JsonObject:
         """Bounded host context for one dispatch: its responsibilities and, by kind, retained conclusions."""
         attempt = self.attempts[attempt_id]
-        context: dict[str, Any] = {"attempt_id": attempt_id, "kind": attempt.kind,
+        context: JsonObject = {"attempt_id": attempt_id, "kind": attempt.kind,
                                    "targets": {"total": len(attempt.targets), "ids": list(attempt.targets[:256])}}
         if attempt.kind == "cross_assignment":
             summaries = self.summaries(self.claims.values())
@@ -288,12 +290,12 @@ class Review(ReviewTables):
             context["other_pending"] = {"claims": summaries, "omitted": len(others) - len(summaries)}
         return context
 
-    def admitted(self, attempt_id: str) -> dict[str, Any]:
+    def admitted(self, attempt_id: str) -> JsonObject:
         """What earlier tries of one attempt installed, as its retry's first message shows it."""
         attempt = self.attempts[attempt_id]
-        return {"undecided_targets": [t for t in attempt.targets if t not in self.decisions][:256],
+        return {"undecided_targets": [*[t for t in attempt.targets if t not in self.decisions][:256]],
                 "claims": self.summaries(self.claims[uid] for uid in dict.fromkeys(attempt.admitted_claims)),
-                "verdicts": sorted(attempt.judged)}
+                "verdicts": [*sorted(attempt.judged)]}
 
     def planned_work_id(self) -> str:
         identity = {"subject": self.subject.model_dump(mode="json"),

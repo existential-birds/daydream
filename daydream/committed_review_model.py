@@ -7,24 +7,15 @@ models (``strict_model_schema``), never hand-written.
 from __future__ import annotations
 
 import json
-import re
-from collections import Counter
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, JsonValue
 
-from daydream.committed_review_prompts import (
-    EVIDENCE_REFS_CLAIM_DESC,
-    EVIDENCE_REFS_TARGET_DESC,
-    EVIDENCE_REFS_VERDICT_DESC,
-)
-from daydream.diagnostics import has_unicode_controls
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import REPOSITORY_FILE_PATH_MAX_LENGTH
 from daydream.review_budget import StopRecord
-from daydream.review_result import AnalyzedSubject, TerminalResult
-from daydream.severity import Severity
+from daydream.review_result import AnalyzedSubject, JsonObject, TerminalResult
 
 type Text = Annotated[str, Field(min_length=1, max_length=4096)]
 type Identifier = Annotated[str, Field(max_length=512)]
@@ -34,7 +25,7 @@ type Probability = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
 type Basis = Literal["supplied_diff", "source_inspection", "executed_check"]
 type InspectedBasis = Literal["source_inspection", "executed_check"]
 type Side = Literal["old", "new"]
-type SeverityLevel = Literal["high", "medium", "low"]
+type Settings = dict[str, JsonValue]
 MAX_REFS = 4
 MAX_BATCH_ITEMS = 128
 ADMIT_TOOL = "review_admit"
@@ -44,6 +35,18 @@ INVESTIGATION_KINDS = frozenset({"discovery", "follow_up", "cross_assignment"})
 type AttemptKind = Literal["discovery", "follow_up", "cross_assignment", "challenge"]
 
 
+
+def section(settings: Settings, key: str) -> JsonObject:
+    """One nested object of the recorded settings, created empty when absent."""
+    value = settings.setdefault(key, {})
+    assert isinstance(value, dict), key
+    return value
+
+
+_REFS_RULE = ("MUST include at least one assigned source_id copied verbatim from source_options (via review_source); "
+              "supporting path selectors alone are rejected.")
+
+
 class LineRange(StrictModel):
     start: Annotated[int, Field(ge=1)]
     end: Annotated[int, Field(ge=1)]
@@ -51,8 +54,8 @@ class LineRange(StrictModel):
     def contains(self, other: LineRange) -> bool:
         return self.start <= other.start <= other.end <= self.end
 
-
-# Model-facing selectors ------------------------------------------------------------------------
+    def covers(self, line: int) -> bool:
+        return self.start <= line <= self.end
 
 
 class AssignedSelector(StrictModel):
@@ -73,8 +76,6 @@ class SupportingSelector(StrictModel):
 
 
 type Selectors = Annotated[list[AssignedSelector | SupportingSelector], Field(max_length=MAX_REFS)]
-
-# Canonical references --------------------------------------------------------------------------
 
 
 class AssignedRef(StrictModel):
@@ -101,8 +102,6 @@ class SupportingRef(StrictModel):
 
 type SourceRef = Annotated[AssignedRef | SupportingRef, Field(discriminator="role")]
 type Refs = Annotated[list[SourceRef], Field(max_length=MAX_REFS)]
-
-# Targets and decisions -------------------------------------------------------------------------
 
 
 class _Target(StrictModel):
@@ -166,17 +165,17 @@ type TargetDecision = Annotated[
     Field(discriminator="status"),
 ]
 COVERED_STATUSES = frozenset({"reviewed", "host_binary", "system1_skipped"})
-HOST_STATUSES = frozenset({"host_binary", "system1_skipped"})
+HOST_STATUSES = ("host_binary", "system1_skipped")
 
 
 class TargetSubmission(StrictModel):
     target_id: RepoPath
     status: Literal["reviewed", "not_reviewed"]
     reason: Reason
-    evidence_refs: Annotated[Selectors, Field(description=EVIDENCE_REFS_TARGET_DESC)]
-
-
-# Claims and verdicts ---------------------------------------------------------------------------
+    evidence_refs: Annotated[Selectors, Field(description=(
+        "Use [] on a reviewed target to record up to four of its assigned sources, or [] on not_reviewed. "
+        "Whenever non-empty on a reviewed target, MUST include at least one of that target's own assigned "
+        "source_ids copied verbatim from source_options; supporting path selectors alone are rejected."))]
 
 
 class _Payload(StrictModel):
@@ -186,11 +185,12 @@ class _Payload(StrictModel):
     grounds: Text
     file: Text
     line: Annotated[int, Field(ge=1)] | None
-    severity: SeverityLevel
+    severity: Literal["high", "medium", "low"]
 
 
 class PayloadSubmission(_Payload):
-    evidence_refs: Annotated[Selectors, Field(min_length=1, description=EVIDENCE_REFS_CLAIM_DESC)]
+    evidence_refs: Annotated[Selectors, Field(min_length=1, description=(
+        f"Required non-empty (1 to 4 selectors): {_REFS_RULE}"))]
 
 
 class ClaimPayload(_Payload):
@@ -206,13 +206,17 @@ class ClaimSubmission(StrictModel):
     payload: PayloadSubmission
 
 
+type Verdict = Literal["confirmed", "rejected", "duplicate", "unresolved"]
+
+
 class VerdictSubmission(StrictModel):
     uid: Identifier
     revision: Annotated[int, Field(ge=1)]
-    verdict: Literal["confirmed", "rejected", "duplicate", "unresolved"]
+    verdict: Verdict
     duplicate_of: Identifier | None
     grounds: Text
-    evidence_refs: Annotated[Selectors, Field(description=EVIDENCE_REFS_VERDICT_DESC)]
+    evidence_refs: Annotated[Selectors, Field(description=(
+        f"Use [] to inherit the judged claim's evidence. Whenever non-empty (1 to 4 selectors), {_REFS_RULE}"))]
 
 
 class _Verdict(StrictModel):
@@ -245,7 +249,6 @@ class UnresolvedVerdict(_Verdict):
 type ChallengeVerdict = Annotated[
     ConfirmedVerdict | RejectedVerdict | DuplicateVerdict | UnresolvedVerdict, Field(discriminator="verdict"),
 ]
-type Disposition = Literal["confirmed", "rejected", "duplicate", "unresolved"]
 
 
 class Claim(StrictModel):
@@ -257,7 +260,7 @@ class Claim(StrictModel):
     revision: int
     title: Text
     payload: ClaimPayload
-    disposition: Disposition = "unresolved"
+    disposition: Verdict = "unresolved"
     attempt_id: str
     revised_by: str
     verdicts: list[ChallengeVerdict] = Field(default_factory=list)
@@ -266,6 +269,9 @@ class Claim(StrictModel):
         """A current-revision verdict matching the disposition, from a context that did not author it."""
         return any(v.revision == self.revision and v.verdict == self.disposition and v.attempt_id != self.revised_by
                    for v in self.verdicts)
+
+    def host_judged(self) -> bool:
+        return any(v.attempt_id == HOST_SYSTEM1_ATTEMPT for v in self.verdicts)
 
 
 class DiscoverySubmission(StrictModel):
@@ -283,9 +289,6 @@ class LookupRequest(StrictModel):
     path: Annotated[str, Field(max_length=4096)] | None
     historical_context: Literal["title", "body", "context"] | None
     cursor: Annotated[str, Field(max_length=256)] | None
-
-
-# Attempts --------------------------------------------------------------------------------------
 
 
 class AttemptRecord(StrictModel):
@@ -311,9 +314,6 @@ class HostStop(StrictModel):
     cleanup_complete: bool = True
 
 
-# Sealed enrichments ----------------------------------------------------------------------------
-
-
 class Scorer(StrictModel):
     id: Literal["system1", "model"]
     version: Literal[1] = 1
@@ -332,9 +332,12 @@ class UnscoredConfidence(StrictModel):
     reason: Literal["incomplete_coverage", "nothing_reviewed", "scorer_unavailable", "scorer_failed"]
 
 
+type RiskLevel = Literal["low", "medium", "high", "critical"]
+
+
 class RatedRisk(StrictModel):
     kind: Literal["rated"] = "rated"
-    level: Literal["low", "medium", "high", "critical"]
+    level: RiskLevel
     rationale: Annotated[str, Field(min_length=1, max_length=240)]
     scorer: Scorer
 
@@ -346,20 +349,9 @@ class UnratedRisk(StrictModel):
 
 
 CHANGE_SUMMARY_MAX_FILES = 25
-_SUMMARY_MARKUP = re.compile(r"--!?>|```|~~~|!\[|\][(:]|<[A-Za-z/!?]")
-
-
-def summary_text_error(value: str, max_chars: int) -> str | None:
-    """Why *value* is not single-line plain text within *max_chars*, or ``None``."""
-    if not value.strip():
-        return "must not be blank"
-    if len(value) > max_chars:
-        return f"exceeds {max_chars} characters"
-    if has_unicode_controls(value):
-        return "must be single-line plain text without control or bidi characters"
-    if _SUMMARY_MARKUP.search(value):
-        return "must be plain text without HTML tags/comments, code fences, or Markdown links/images"
-    return None
+type Description = Annotated[str, Field(min_length=1, max_length=200)]
+type Bullet = Annotated[str, Field(min_length=1, max_length=240)]
+type Overview = Annotated[str, Field(min_length=1, max_length=600)]
 
 
 class SummaryFile(StrictModel):
@@ -367,14 +359,13 @@ class SummaryFile(StrictModel):
     added_lines: Annotated[int, Field(ge=0)]
     removed_lines: Annotated[int, Field(ge=0)]
     binary: bool
-    description: Annotated[str, Field(min_length=1, max_length=200)]
+    description: Description
 
 
 class BuiltChangeSummary(StrictModel):
     kind: Literal["built"] = "built"
-    overview: Annotated[str, Field(min_length=1, max_length=600)]
-    key_changes: Annotated[list[Annotated[str, Field(min_length=1, max_length=240)]],
-                           Field(min_length=1, max_length=8)]
+    overview: Overview
+    key_changes: Annotated[list[Bullet], Field(min_length=1, max_length=8)]
     files: Annotated[list[SummaryFile], Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_FILES)]
     total_files: Annotated[int, Field(ge=1)]
     generator: Scorer
@@ -422,30 +413,6 @@ REVIEW_RISK_CRITERIA: dict[str, str] = {
 }
 
 
-def scored_confidence(score: int, findings: list[Claim], scorer: Scorer) -> ScoredConfidence:
-    """A score with its host-composed rationale."""
-    if score == 5:
-        return ScoredConfidence(score=5, rationale="Complete review with no findings.", scorer=scorer)
-    counts = Counter[str](finding.payload.severity for finding in findings)
-    breakdown = ", ".join(f"{counts[level]} {level}" for level in Severity if counts[level])
-    label = REVIEW_CONFIDENCE_CRITERIA[score].split(":", 1)[0]
-    total = len(findings)
-    return ScoredConfidence(score=score, scorer=scorer,
-                            rationale=f"{label}: {total} finding{'' if total == 1 else 's'} to resolve ({breakdown}).")
-
-
-def rated_risk(level: Literal["low", "medium", "high", "critical"], stats: tuple[int, int, int],
-               scorer: Scorer) -> RatedRisk:
-    """A risk level with its host-composed rationale from ``(files, added, removed)``."""
-    files, added, removed = stats
-    summary = REVIEW_RISK_CRITERIA[level].split(" (", 1)[0]
-    return RatedRisk(level=level, scorer=scorer,
-                     rationale=f"{summary} ({files} file{'' if files == 1 else 's'}, +{added}/-{removed} lines).")
-
-
-# The sealed result -----------------------------------------------------------------------------
-
-
 class SealedReview(StrictModel):
     """The one sealed committed-review record; ``subject.kind`` names what was reviewed."""
 
@@ -463,17 +430,11 @@ class SealedReview(StrictModel):
     confidence: ConfidenceResult
     risk: RiskResult
     change_summary: ChangeSummaryResult
-    settings: dict[str, Any]
-    immutable_input: dict[str, Any] | None = None
+    settings: Settings
+    immutable_input: JsonObject | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        value: dict[str, Any] = self.model_dump(mode="json")
-        return value
-
-
-def delivered(claims: list[Claim]) -> list[Claim]:
-    """Confirmed claims: a duplicate, rejected or unresolved claim is never delivered."""
-    return [claim for claim in claims if claim.disposition == "confirmed"]
+    def to_dict(self) -> JsonObject:
+        return self.model_dump(mode="json")
 
 
 @dataclass(frozen=True)
@@ -489,22 +450,25 @@ class CommittedReviewResult:
     capture_state: str
     delivery_state: str = "not_requested"
     output_error: str | None = None
-    summary: dict[str, Any] | None = None
+    summary: JsonObject | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        value: dict[str, Any] = json.loads(self.json_text)
+    def to_dict(self) -> JsonObject:
+        value: JsonObject = json.loads(self.json_text)
         return value
 
     @property
+    def sealed(self) -> SealedReview:
+        return SealedReview.model_validate_json(self.json_text, strict=False)
+
+    @property
     def complete(self) -> bool:
-        return self.output_installed and self.to_dict()["terminal_result"]["analysis_state"] == "complete"
+        return self.output_installed and self.sealed.terminal_result.analysis_state == "complete"
 
 
 def head_line(claim: Claim) -> int | None:
     """The claim's line as a head line: only when a new-side reference of its file covers it."""
     line = claim.payload.line
-    if line is None:
-        return None
-    covered = any(ref.side == "new" and ref.path == claim.payload.file and ref.source_range is not None
-                  and ref.source_range.start <= line <= ref.source_range.end for ref in claim.payload.evidence_refs)
+    covered = line is not None and any(
+        ref.side == "new" and ref.path == claim.payload.file and ref.source_range is not None
+        and ref.source_range.covers(line) for ref in claim.payload.evidence_refs)
     return line if covered else None
