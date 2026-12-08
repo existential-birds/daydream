@@ -304,15 +304,20 @@ class GitHubClient:
             value = await self.aget(path, budget=budget, params={"per_page": limits.per_page, "page": page})
             items, total = _page_rows(value, envelope, path, limits)
             rows.extend(items)
-            if total is not None and len(rows) > total:
-                raise GitError(f"GitHub {path} returned an invalid page shape")
-            if total is not None and len(rows) == total:
-                return rows
-            if len(items) < limits.per_page:
-                if total is not None:
-                    raise GitError(f"GitHub {path} returned an incomplete page")
+            if _listing_ended(len(rows), total, path, short_page=len(items) < limits.per_page):
                 return rows
         raise GitError(f"GitHub {path} exceeded pagination limit")
+
+
+def _listing_ended(collected: int, total: int | None, path: str, *, short_page: bool) -> bool:
+    """Whether a bounded listing ended: at its declared total, or at a short page when it declares none."""
+    if total is None:
+        return short_page
+    if collected > total:
+        raise GitError(f"GitHub {path} returned an invalid page shape")
+    if collected < total and short_page:
+        raise GitError(f"GitHub {path} returned an incomplete page")
+    return collected == total
 
 
 def _validate[T](adapter: TypeAdapter[T], value: object, message: str) -> T:

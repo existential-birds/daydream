@@ -295,6 +295,16 @@ def _refuse_tracked_artifacts(git: GitRepo, *revisions: str) -> None:
         raise GitError("captured source contains tracked generated Daydream artifacts")
 
 
+def _capture_once(source: Path, destination: Path, base_sha: str, head_sha: str, scope: Sequence[str], *,
+                  local: bool) -> IsolatedRepo:
+    git = _init(destination, head_sha)
+    _copy_objects(source_git_dir(source)[1], destination / ".git")
+    _require_commits(git, base_sha, head_sha)
+    _refuse_tracked_artifacts(git, base_sha, head_sha)
+    revision = _local_revision(git, source, head_sha) if local else head_sha
+    return _accept(git, base_sha, head_sha, revision, exclude=scope)
+
+
 def capture_source(source: Path, destination: Path, *, base_sha: str, head_sha: str, local: bool,
                    exclude: Sequence[str] = ()) -> IsolatedRepo:
     """Capture pinned committed bytes, or a stable net base-to-working-tree change, into fresh storage."""
@@ -306,12 +316,7 @@ def capture_source(source: Path, destination: Path, *, base_sha: str, head_sha: 
     scope = sorted({path.rstrip("/") for path in exclude})
     for attempt in range(3):
         try:
-            git = _init(destination, head_sha)
-            _copy_objects(source_git_dir(source)[1], destination / ".git")
-            _require_commits(git, base_sha, head_sha)
-            _refuse_tracked_artifacts(git, base_sha, head_sha)
-            revision = _local_revision(git, source, head_sha) if local else head_sha
-            return _accept(git, base_sha, head_sha, revision, exclude=scope)
+            return _capture_once(source, destination, base_sha, head_sha, scope, local=local)
         except _Unstable as exc:
             shutil.rmtree(destination)
             if attempt == 2:

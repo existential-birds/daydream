@@ -361,14 +361,7 @@ def writable_copy(source: Path, destination: Path, *, include_untracked: bool) -
             destination.mkdir(parents=True)
             copy.run("init", "--quiet", f"--initial-branch={user.symbolic_head(strict=True)}", check="init failed")
         else:
-            user.run("clone", "--quiet", "--no-local", "--no-checkout", str(source), str(destination),
-                     timeout=300, check="snapshot clone failed")
-            copy.checkout_detach(user.head_sha())
-            for remote in copy.read("remote").split():
-                copy.run("remote", "remove", remote, check="snapshot remote removal failed")
-            copy.update_refs(dict(line.split() for line in user.read(
-                "for-each-ref", "refs/heads", "--format=%(refname) %(objectname)").splitlines()))
-            paths += [e.path for e in user.entries("ls-tree", "-r", "HEAD")]
+            paths += _clone_commit(user, copy)
         if copy.read("config", "--get-all", "remote.origin.url") or (destination / ".git/objects/info/alternates"
                                                                        ).exists():
             raise SnapshotPreparationError("snapshot retains alternates or remotes")
@@ -381,6 +374,18 @@ def writable_copy(source: Path, destination: Path, *, include_untracked: bool) -
     outward = frozenset(destination / rel for rel in set(paths) if (destination / rel).is_symlink()
                         and not (destination / rel).resolve().is_relative_to(destination))
     return IndependentSnapshot(destination, outward)
+
+
+def _clone_commit(user: GitRepo, copy: GitRepo) -> list[str]:
+    """Clone HEAD and every local branch without remotes; returns the committed paths."""
+    user.run("clone", "--quiet", "--no-local", "--no-checkout", str(user.root), str(copy.root),
+             timeout=300, check="snapshot clone failed")
+    copy.checkout_detach(user.head_sha())
+    for remote in copy.read("remote").split():
+        copy.run("remote", "remove", remote, check="snapshot remote removal failed")
+    copy.update_refs(dict(line.split() for line in user.read(
+        "for-each-ref", "refs/heads", "--format=%(refname) %(objectname)").splitlines()))
+    return [e.path for e in user.entries("ls-tree", "-r", "HEAD")]
 
 
 def _copy_leaf(source: Path, destination: Path, rel: str) -> None:

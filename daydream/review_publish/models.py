@@ -369,15 +369,15 @@ class SummaryContext:
 
 def default_render_finding(finding: ReviewFinding, ctx: FindingRenderContext) -> str:
     """The finding's human block; the host adds identity markers and the footer."""
-    emoji = _SEVERITY_EMOJI.get(finding.severity or "", "")
-    bold = ctx.placement != "inline" or bool(finding.title)
-    header = f"{emoji + ' ' if emoji else ''}**{finding.title}**" if bold else ""
-    tags = " · ".join(bit for bit in (finding.severity and f"severity: `{finding.severity}`",
-                                      finding.confidence and f"confidence: `{finding.confidence}`") if bit)
-    header = f"{header} | {tags}" if header and tags else header or tags
+    emoji = _SEVERITY_EMOJI.get(finding.severity or "")
+    tags = " · ".join(f"{name}: `{value}`" for name, value in (("severity", finding.severity),
+                                                                ("confidence", finding.confidence)) if value)
+    bold = ctx.placement != "inline" or finding.title
+    title = (f"{emoji} " if emoji else "") + f"**{finding.title}**" if bold else ""
+    header = " | ".join(filter(None, (title, tags)))
     if ctx.placement == "summary":
         return header + (f"\n\n{finding.body}\n" if finding.body else "")
-    return "\n\n".join(part for part in (header, finding.body) if part)
+    return "\n\n".join(filter(None, (header, finding.body)))
 
 
 def default_render_summary(ctx: SummaryContext) -> str:
