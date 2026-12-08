@@ -1,3 +1,1 @@
-"""
-Prompt templates for the Daydream code review agent.
-"""
+"""Prompt boundaries shared by every model phase."""

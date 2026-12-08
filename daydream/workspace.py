@@ -13,9 +13,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from daydream.agent import console
-from daydream.artifacts.models import ArtifactVisibilityError, PrivateWorkspaceOwner
-from daydream.artifacts.workspace_owner import (
+from daydream.artifacts.storage import (
+    ArtifactVisibilityError,
     CodeWorkspace,
+    PrivateWorkspaceOwner,
     operational_worktree_root,
     remove_operational_worktree,
     resolve_private_workspace_owner,

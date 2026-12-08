@@ -20,9 +20,12 @@ from typing import TYPE_CHECKING, Literal
 import anyio
 
 from daydream import agent, clock
-from daydream.artifacts.models import ArtifactVisibilityError, HostedOutputDir, PublicCheckoutTarget
-from daydream.artifacts.session import open_artifact_session
-from daydream.artifacts.workspace_owner import operational_worktree_root, resolve_private_workspace_owner
+from daydream.artifacts.session import HostedOutputDir, PublicCheckoutTarget, open_artifact_session
+from daydream.artifacts.storage import (
+    ArtifactVisibilityError,
+    operational_worktree_root,
+    resolve_private_workspace_owner,
+)
 from daydream.backends import BackendExecutionInput
 from daydream.committed_review_model import CommittedReviewResult, SealedReview
 from daydream.committed_review_prompts import (
@@ -69,8 +72,8 @@ from daydream.run_spec import (
 from daydream.workspace import WorkContext, WorkspaceRequest, open_workspace
 
 if TYPE_CHECKING:
-    from daydream.artifacts.models import ArtifactTreeSnapshot, PrivateWorkspaceOwner
-    from daydream.artifacts.session import ArtifactSession
+    from daydream.artifacts.session import ArtifactSession, ArtifactTreeSnapshot
+    from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.backends import Backend
     from daydream.committed_review_model import Settings
     from daydream.evidence.recorder import EvidenceRecorder

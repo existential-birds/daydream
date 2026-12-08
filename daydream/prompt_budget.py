@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from daydream.artifacts.models import ArtifactVisibilityError
+from daydream.artifacts.storage import ArtifactVisibilityError
 from daydream.backends import Backend, InputTransport
 
 if TYPE_CHECKING:

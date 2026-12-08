@@ -14,7 +14,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from daydream.agent import console
-from daydream.artifacts.workspace_owner import operational_worktree_root
+from daydream.artifacts.storage import operational_worktree_root
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from daydream import github_app
-    from daydream.artifacts.models import PrivateWorkspaceOwner
+    from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.review_publish.models import PRInfo
     from daydream.run_session import GitHubTarget
     from daydream.workspace import WorkContext

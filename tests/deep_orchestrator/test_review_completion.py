@@ -17,33 +17,34 @@ import pytest
 from rich.console import Console
 
 from daydream import review_output, runner
-from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.artifacts.session import ArtifactSession
+from daydream.artifacts.storage import ArtifactVisibilityError
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.findings import FindingsValidationError, load_findings_artifact
 from daydream.git.repo import GitRepo
 from daydream.host_tools import HostToolRejected
 from daydream.review_result import review_warnings
-from daydream.run_spec import FindingsExportMode, FixLoopMode, PinnedPRTarget, PRCommentMode, RunMode
-from tests.deep_orchestrator.empty_synthesis_support import EmptyReviewBackend, empty_review_spec
+from daydream.run_spec import EvidenceOptions, FindingsExportMode, FixLoopMode, PinnedPRTarget, PRCommentMode, RunMode
 from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import bare_remote, git, init_repo, tree_entries
 from tests.harness.review_agent import assignment_of, lookup
-from tests.harness.specs import collapse_panel_text
-from tests.harness.stub_backend import judge_packet
+from tests.harness.specs import collapse_panel_text, make_spec
+from tests.harness.stub_backend import StubBackend, judge_packet
 from tests.harness.trajectory import read_trajectory
 from tests.test_deep_orchestrator import _pin_findings_pr
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Iterable
 
     from daydream.backends import AgentEvent, AgentRequest
     from daydream.deep.review_state import DeepRun
     from daydream.host_tools import HostToolBinding
     from daydream.review_publish.models import PRInfo
-    from tests.deep_orchestrator.empty_synthesis_support import ReviewAnswer, ReviewScript
     from tests.harness.fake_gh import FakeGitHubClient
+
+    ReviewAnswer = Callable[[str, HostToolBinding], dict[str, Any]]
+    ReviewScript = Callable[[ReviewAnswer, str, HostToolBinding], dict[str, Any]]
 
 ALLOWANCE = ('The review used up its allowance before it finished; raise {0}reviewer_tool_call_budget{1} '
              'under {0}[pipeline]{1} in the review profile. The review multiplies '
@@ -56,6 +57,35 @@ ROUTES = ('src/routes/[slug]/+page.ts', 'app/routes/users.$userId.tsx')
 pytestmark = pytest.mark.usefixtures('fake_gh')
 
 
+class EmptyReviewBackend(StubBackend):
+    """Propose no claim unless a test scripts one; ``responder`` may act on or fail any prompt, and
+    ``review_script`` may replace the scripted committed-review answer or act on its binding."""
+
+    def __init__(self, target: Path, *,
+                 responder: Callable[[str], Iterable[AgentEvent | BaseException] | None] | None = None) -> None:
+        super().__init__(target)
+        self.review_claims, self.responder = [], responder
+        self.review_script: ReviewScript | None = None
+
+    def retarget(self, target: Path) -> None:
+        self._target = target
+
+    def _scripted_review(self, prompt: str, binding: HostToolBinding) -> dict[str, Any]:
+        answer = super()._scripted_review
+        return answer(prompt, binding) if self.review_script is None else self.review_script(answer, prompt, binding)
+
+    def execute(self, cwd: Path, request: AgentRequest) -> AsyncIterator[AgentEvent]:
+        events = None if self.responder is None else self.responder(request.prompt)
+        return super().execute(cwd, request) if events is None else self._respond(request.prompt, events)
+
+    async def _respond(self, prompt: str, events: Iterable[AgentEvent | BaseException]) -> AsyncIterator[AgentEvent]:
+        self.calls.append({"prompt": prompt, "model": self.model})
+        for event in events:
+            if isinstance(event, BaseException):
+                raise event
+            yield event
+
+
 class ReviewRun:
     def __init__(self, repo: Path, tmp: Path, patch: pytest.MonkeyPatch) -> None:
         self.repo, self.tmp, self.patch = repo, tmp, patch
@@ -63,7 +93,8 @@ class ReviewRun:
         self.output = tmp / 'findings.json'
         self.backend = EmptyReviewBackend(repo)
         self.target = PinnedPRTarget(number=7, base='main')
-        self.spec = empty_review_spec(repo, tmp / RUN_DOCUMENT_NAME, FindingsExportMode(self.output), self.target)
+        self.spec = make_spec(repo, FindingsExportMode(self.output), git=self.target,
+                              evidence=EvidenceOptions(trajectory_path=tmp / RUN_DOCUMENT_NAME))
         patch.setattr('daydream.run_session.create_backend', lambda *_a, **_k: self.backend)
 
     async def run(self, mode: RunMode | None = None, *, worktree: bool = False, change_summary: bool | None = None,
@@ -434,13 +465,13 @@ async def test_flow_failure_after_review_seals_it_unfinished(
     review: ReviewRun, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The failure is retained run-wide; no allowance was spent, so no output names a key to raise."""
-    review_step = _original('daydream.deep.review_terminal._step_committed_review')
+    review_step = _original('daydream.deep.review_terminal.step_committed_review')
 
     async def broken_step(run: DeepRun) -> None:
         await review_step(run)
         raise RuntimeError('flow step failed')
 
-    review.patch.setattr('daydream.deep.orchestrator._step_committed_review', broken_step)
+    review.patch.setattr('daydream.deep.orchestrator.step_committed_review', broken_step)
     review.grounded()
     with pytest.raises(RuntimeError, match='flow step failed'):
         await review.run()

@@ -1,4 +1,4 @@
-"""Finalize one review result inside the recorder, before artifact publication."""
+"""Plan, dispatch, seal and publish one review inside the recorder, before artifact publication."""
 
 from __future__ import annotations
 
@@ -12,13 +12,18 @@ from pydantic import AfterValidator, ConfigDict, Field, JsonValue, TypeAdapter, 
 
 from daydream import review_planning
 from daydream.agent import console
-from daydream.artifacts.models import ArtifactSourceUnavailableError
 from daydream.artifacts.session import review_output_path_for
+from daydream.artifacts.storage import ArtifactSourceUnavailableError
 from daydream.committed_review import bounded_author_description, fit_author_context
-from daydream.deep.artifacts import DeepArtifact
-from daydream.deep.render import insert_change_summary_section, insert_review_context, render_report
-from daydream.deep.report_context import REPORT_CONTEXT, collect_report_context, retain_author_context
-from daydream.deep.review_state import DeepRun, TerminalReview
+from daydream.deep.report import (
+    REPORT_CONTEXT,
+    collect_report_context,
+    render_report,
+    render_review_context,
+    replace_section,
+    retain_author_context,
+)
+from daydream.deep.review_state import DeepArtifact, DeepRun, TerminalReview
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder, root_usage
@@ -45,13 +50,24 @@ from daydream.review_output import (
     build_review_summary,
     confidence_sentence,
     render_change_summary_section,
+    render_github_review_context,
+    render_review_run_id,
     risk_sentence,
     write_committed_review_output,
 )
-from daydream.review_publish.models import PRInfo, ReviewFinding, render_run_info
+from daydream.review_publish import publish
+from daydream.review_publish.models import (
+    DEFAULT_RENDERERS,
+    NoPullRequest,
+    PRInfo,
+    PublishFailed,
+    ReviewFinding,
+    render_run_info,
+)
 from daydream.review_result import FinalizedReview, render_review_warnings, review_warnings, validate_terminal_result
 from daydream.review_scheduler import ReviewChange, ReviewPlan
 from daydream.run_context import current_run_context, resolve_run_context
+from daydream.run_session import Stop
 from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:
@@ -126,16 +142,15 @@ def refresh_review_report(ctx: DeepRun, *, no_diff: bool = False) -> ReviewConte
     if existing.startswith("⚠️ **Review incomplete.** ") and "# Review\n" in existing:
         existing = "# Review\n" + existing.partition("# Review\n")[2]
     if terminal.change_summary is not None:
-        existing = insert_change_summary_section(existing, render_change_summary_section(terminal.change_summary))
+        summary = render_change_summary_section(terminal.change_summary)
+        existing = replace_section(existing, "## Change summary", summary)
     if warning := render_review_warnings(review_warnings(result)):
         existing = warning + "\n\n" + existing
-    rendered = insert_review_context(
-        existing, context, result, findings_count=len(items), confidence=terminal.confidence, risk=terminal.risk
-    ).encode("utf-8")
+    rendered = replace_section(existing, "## Review outcome", render_review_context(
+        context, result, findings_count=len(items), confidence=terminal.confidence, risk=terminal.risk)).encode()
     session = ctx.session
-    output = review_output_path_for(
-        session.work.repo, session=session.artifacts, allow_standalone=session.allow_standalone_artifacts
-    )
+    output = review_output_path_for(session.work.repo, session=session.artifacts,
+                                    allow_standalone=session.allow_standalone_artifacts)
     for report in {deep_report, output}:
         atomic_write_bytes(report, rendered)
     return context
@@ -145,11 +160,8 @@ def _open_pr_description(ctx: DeepRun, pr_number: int) -> tuple[str | None, str 
     """The open PR's own body and head, when it is open at the analyzed head."""
     work, slug = ctx.session.work, ctx.session.target.repo
     try:
-        view = (
-            None
-            if slug is None
-            else pull_request(GitHubClient(ctx.session.github.auth), RepoId.require(slug), pr_number)
-        )
+        view = None if slug is None else pull_request(GitHubClient(ctx.session.github.auth), RepoId.require(slug),
+                                                      pr_number)
     except GitError as exc:
         print_warning(console, f"Could not load PR #{pr_number} description ({exc}); "
                                "continuing without PR description context")  # fmt: skip
@@ -171,19 +183,16 @@ def _author_description(ctx: DeepRun) -> str | None:
     """The author's description of the analyzed head: embedder-frozen text, else the open PR's own body."""
     frozen = bounded_author_description(ctx.session.spec.review.author)
     pr_number, head = ctx.session.target.pr_number, ctx.session.work.head_sha
+    description: str | None = None
     if frozen is not None:
-        description: str | None = frozen.for_head(head)
+        description = frozen.for_head(head)
     elif pr_number is not None:
         description, head = _open_pr_description(ctx, pr_number)
-    else:
-        description = None
-    ctx.review.author_context_unavailable = True
     try:
         retain_author_context(ctx.input.dd, description, head)
     except (OSError, ValueError, TypeError, RecursionError) as exc:
+        ctx.review.author_context_unavailable = True
         print_warning(console, f"Author report context unavailable: {type(exc).__name__}")
-    else:
-        ctx.review.author_context_unavailable = False
     return description if description and description.strip() else None
 
 
@@ -198,14 +207,11 @@ async def plan_committed_review(ctx: DeepRun, *, run_id: str, subject: AnalyzedS
     for kind, phase in review_planning.REVIEW_PHASES:
         backends[kind] = reviewers.backend_for(phase)
         review_planning.bind_native_context(
-            settings, kind, phase, session.models.backend(phase), backends[kind], session.work.source
-        )
+            settings, kind, phase, session.models.backend(phase), backends[kind], session.work.source)
     await review_planning.bind_optional_fast_backends(session.models, settings, backends, session.work.source)
-    requested = frozenset(
-        name for name, on in (("change_summary", session.change_summary), ("risk", session.risk)) if on
-    )
-    graph = ctx.input.graph
-    change = ReviewChange(ctx.input.diff_path, list(ctx.input.changed_files), (graph.edges, graph.complete),
+    requested = frozenset(name for name, on in (("change_summary", session.change_summary), ("risk", session.risk))
+                          if on)
+    change = ReviewChange(ctx.input.diff_path, list(ctx.input.changed_files), ctx.input.graph,
                           session.work.reviewed_worktree)  # fmt: skip
     # Captured untrusted author context: never authoritative over a claim.
     plan = ReviewPlan(run_id=run_id, subject=subject, started=started, requested=requested, change=change,
@@ -213,7 +219,7 @@ async def plan_committed_review(ctx: DeepRun, *, run_id: str, subject: AnalyzedS
     ctx.review.program = await review_planning.plan_review(session.profile, session.work, backends, settings, plan)
 
 
-async def _step_committed_review(ctx: DeepRun) -> None:
+async def step_committed_review(ctx: DeepRun) -> None:
     """Dispatch the planned review; its confirmed findings become the canonical items, even when it ends early."""
     program = ctx.review.program
     assert program is not None, "the review is planned before its step runs"
@@ -239,22 +245,20 @@ def _print_outcome(sealed: SealedReview, delivered: int) -> None:
     result, confirmed = sealed.terminal_result, len(sealed.findings)
     outcome = (f"Review {result.analysis_state}: {delivered or 'no'} confirmed finding{'' if delivered == 1 else 's'}"
                + ("." if delivered == confirmed else f" delivered (the reviewer confirmed {confirmed})."))  # fmt: skip
-    risk_note = risk_sentence(sealed.risk, detail=False)
-    notes = " ".join(filter(None, (confidence_sentence(sealed.confidence, detail=False), risk_note)))
+    notes = " ".join(filter(None, (confidence_sentence(sealed.confidence, detail=False),
+                                   risk_sentence(sealed.risk, detail=False))))
     if result.analysis_state == "complete":
         print_info(console, f"{outcome} {notes}")
         return
     reasons = [str(code) for code in result.reason_codes]
     unfinished = "; ".join(review_warnings(result.model_dump(mode="json"))) or ", ".join(reasons)
     allowance = allowance_sentence(reasons, str)
-    print_warning(
-        console, f"{outcome} Not finished: {unfinished}." + (f" {allowance}" if allowance else "") + f" {notes}"
-    )
+    print_warning(console, f"{outcome} Not finished: {unfinished}." + (f" {allowance}" if allowance else "")
+                  + f" {notes}")
 
 
-def _seal(
-    ctx: DeepRun, program: ReviewProgram, pipeline_state: str, stop: StopRecord | None
-) -> tuple[SealedReview, list[dict[str, JsonValue]]]:
+def _seal(ctx: DeepRun, program: ReviewProgram, pipeline_state: str,
+          stop: StopRecord | None) -> tuple[SealedReview, list[dict[str, JsonValue]]]:
     """Seal coverage once; a failed pipeline is run-wide unfinished evidence, and unusable items fail analysis."""
     if pipeline_state == "failed":
         program.fail(stop or StopRecord(code=ReasonCode.UNEXPECTED_ANALYSIS_FAILURE, owner="pipeline"))
@@ -304,7 +308,6 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
     except (OSError, ValueError, TypeError, RecursionError, ArtifactSourceUnavailableError) as exc:
         ctx.review.report_diagnostic = f"Review report unavailable: {type(exc).__name__}"
         print_warning(console, ctx.review.report_diagnostic)
-        ctx.review.report_context = None
     failed = int(result["analysis_state"] == "failed")
     return failed if ctx.input.findings_out is None or not handed_over else _export_findings(ctx, items) or failed
 
@@ -338,19 +341,54 @@ def findings_from_items(items: Sequence[Mapping[str, object]]) -> list[ReviewFin
     return [finding for item in items if (finding := ReviewFinding.from_item(item)) is not None]
 
 
-def write_findings_for(
-    git: GitRepo, out_path: Path, findings: list[ReviewFinding], *, captured_pr: PRInfo, handoff: Handoff
-) -> int:
-    """Write the artifact for the PR identity the caller captured at run start; return the exit code.
+def write_findings_for(git: GitRepo, out_path: Path, findings: list[ReviewFinding], *, captured_pr: PRInfo,
+                       handoff: Handoff) -> int:
+    """Write the artifact for the PR identity captured at run start; return the exit code.
 
-    The writer never resolves a target itself, so an artifact always declares the commit its
-    analysis read. Empty findings still produce an artifact so Phase B can clear stale comments.
+    An artifact always declares the commit its analysis read; empty findings still produce one so
+    Phase B can clear stale comments.
     """
-    artifact = build_findings_artifact(git, captured_pr, findings, handoff)
     try:
-        write_findings_artifact(out_path, artifact)
+        write_findings_artifact(out_path, build_findings_artifact(git, captured_pr, findings, handoff))
     except FindingsValidationError as exc:
         print_error(console, "Findings Artifact", str(exc))
         return 1
     print_success(console, "Findings artifact prepared.")
     return 0
+
+
+async def step_post_review(ctx: DeepRun) -> Stop | None:
+    """Offer to post in loop mode; ``--comment`` auto-posts.
+
+    In comment mode posting is the run's deliverable, so a missing PR or a failed GitHub
+    submission ends the run with exit code 1 instead of the default flow's warn-and-continue
+    (#8). Report-only review mode never resolves a PR or posts.
+    """
+    if ctx.review.planned and not ctx.review.sealed:
+        finalize_review(ctx, "completed")
+    # A review without usable evidence still publishes its truthful notice, then fails the run.
+    failed = ctx.review.analysis_failed
+    if ctx.input.mode == "review":
+        return Stop(1) if failed else None
+    run, terminal, pinned = resolve_run_context(), ctx.review.terminal, ctx.input.analyzed_pr
+    assert terminal is not None, "post-review runs after the review is sealed"
+    result, work, comment = terminal.result, ctx.session.work, ctx.input.mode == "comment"
+    if comment and pinned is None:
+        print_warning(console, "Committed PR target was not captured; rerun the review before posting.")
+        return Stop(1)
+    warnings = review_warnings(result)
+    review = publish.SealedReview(
+        findings=tuple(findings_from_items(terminal.items)),
+        run_info=render_run_info(root_usage()) + "\n\n" + render_review_run_id(result),
+        renderers=run.hooks.comment_renderer or DEFAULT_RENDERERS, complete=result["analysis_state"] == "complete",
+        findings_readable=result["projection_valid"] is True, approve_on_clean=ctx.session.spec.review.approve_on_clean,
+        review_warnings=warnings, review_summary=render_github_review_context(result, review_warnings=warnings))
+    # Loop mode asks before posting to the branch's PR; comment mode posts to the captured PR without asking.
+    target = publish.LiveTarget(git=review_git(work), publication_dir=work.repo, pr_number=ctx.session.target.pr_number,
+                                author=run.github_identity.login,
+                                confirm=partial(run.confirm, safe_default=False, default="n", console=console))
+    if comment:
+        target = replace(target, publication_dir=work.source, pinned=pinned, snapshot_diff=ctx.input.snapshot_diff,
+                         confirm=None)
+    outcome = publish.publish_sealed_review(review, target, auth=ctx.session.github.auth, console=console)
+    return Stop(1) if failed or (comment and isinstance(outcome, NoPullRequest | PublishFailed)) else None

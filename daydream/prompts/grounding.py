@@ -70,33 +70,11 @@ READ_ONLY_PI_SEARCH_GUIDANCE = NO_SHELL_SEARCH_GUIDANCE.format(
     ),
 )
 
-# Shared read-only Bash families; shell controls are rejected separately.
-# Claude enforces this list and inspection prompts render the same list.
+# Shared read-only Bash families; shell controls are rejected separately. Claude enforces this list
+# and inspection prompts render the same list.
 READ_ONLY_BASH_ALLOWLIST: tuple[str, ...] = (
-    "ls",
-    "cat",
-    "git status",
-    "git ls-files",
-    DAYDREAM_SEARCH_COMMAND,
-    "git log",
-    "git show",
-    "git blame",
-    "git diff",
-)
+    "ls", "cat", "git status", "git ls-files", DAYDREAM_SEARCH_COMMAND, "git log", "git show", "git blame", "git diff")
 
 
 def render_bash_allowlist() -> str:
-    """Render the backend-enforced read-only Bash allowlist identically for every prompt."""
     return ", ".join(f"`{cmd}`" for cmd in READ_ONLY_BASH_ALLOWLIST)
-
-
-__all__ = [
-    "CWD_GROUNDING_INSTRUCTION",
-    "DAYDREAM_SEARCH_COMMAND",
-    "NO_SHELL_SEARCH_GUIDANCE",
-    "READ_ONLY_BASH_ALLOWLIST",
-    "READ_ONLY_PI_SEARCH_GUIDANCE",
-    "REPOSITORY_SEARCH_GUIDANCE",
-    "UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY",
-    "render_bash_allowlist",
-]

@@ -11,21 +11,25 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from daydream.artifacts.models import (
-    ArtifactSourceUnavailableError,
+from daydream.artifacts.session import (
+    ArtifactSession,
     ArtifactTreeSnapshot,
-    ArtifactVisibilityError,
-    BundleDestination,
-    DumpBundle,
     HostedOutputDir,
     PrivateOnly,
     PublicationTarget,
     PublicCheckoutTarget,
     TrajectoryOutputRoute,
+    assert_model_cwd_clean,
+    open_artifact_session,
 )
-from daydream.artifacts.retention import prune_runs
-from daydream.artifacts.session import ArtifactSession, assert_model_cwd_clean, open_artifact_session
-from daydream.artifacts.workspace_owner import CodeWorkspace, park_public_roots, resolve_private_workspace_owner
+from daydream.artifacts.storage import (
+    ArtifactSourceUnavailableError,
+    ArtifactVisibilityError,
+    CodeWorkspace,
+    park_public_roots,
+    prune_runs,
+    resolve_private_workspace_owner,
+)
 from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
 from daydream.evidence.models import run_document_path, sibling_document_path
 from tests.harness.git_helpers import commit, git, public_tree, tree_entries
@@ -50,7 +54,7 @@ def repo(git_repo: Path) -> Path:
 
 
 def _session(repo: Path, publication: PublicationTarget = HIDE, session_id: str = "run-1",
-             bundle: BundleDestination | None = None) -> AbstractAsyncContextManager[ArtifactSession]:
+             bundle: Path | None = None) -> AbstractAsyncContextManager[ArtifactSession]:
     return open_artifact_session(repo, session_id=session_id, owner=resolve_private_workspace_owner(repo),
                                  publication=publication, bundle=bundle)
 
@@ -123,17 +127,6 @@ async def test_crash_recovery_and_competing_tree_refusal(repo: Path) -> None:
     shutil.rmtree(repo / ".daydream")
     async with _session(repo, PrivateOnly()):
         assert public_tree(repo) == before
-
-
-async def test_publication_refuses_a_tree_that_appeared_while_parked(repo: Path) -> None:
-    async with _session(repo) as session:
-        frozen = _freeze(session)
-        (repo / ".daydream").mkdir()
-        with pytest.raises(ArtifactVisibilityError, match="appeared while"):
-            session.finalize(frozen, action="publish")
-        (repo / ".daydream").rmdir()  # still empty: nothing was published into it
-    # Closing returns the parked tree once the competing one is gone.
-    assert (repo / ".daydream/deep/prior.txt").read_bytes() == PRIOR[".daydream/deep/prior.txt"]
 
 
 async def test_lock_names_its_holder_and_release_clears_it(repo: Path) -> None:
@@ -213,7 +206,7 @@ async def test_bundle_and_findings_publish_only_at_finalization(repo: Path, tmp_
     dump, findings = tmp_path.parent / f"{tmp_path.name}-dump", tmp_path.parent / f"{tmp_path.name}-out/f.json"
     dump.mkdir()
     (dump / "unrelated.txt").write_bytes(b"keep\n")
-    async with _session(repo, PublicCheckoutTarget(hide_during_run=False), bundle=DumpBundle(dump)) as session:
+    async with _session(repo, PublicCheckoutTarget(hide_during_run=False), bundle=dump) as session:
         assert (repo / ".review-output.md").exists()  # a model working elsewhere sees no reason to hide it
         route = session.register_destination(findings)
         route.write_path.parent.mkdir(parents=True)

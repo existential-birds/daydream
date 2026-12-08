@@ -12,45 +12,22 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import anyio
 from rich.console import Console
 
-from daydream.artifacts import fs, retention
-from daydream.artifacts.models import (
+from daydream.artifacts import storage as fs
+from daydream.artifacts.storage import (
     DAYDREAM,
     PUBLIC_ROOTS,
     REVIEW_OUTPUT,
-    ActiveState,
-    ArtifactTreeSnapshot,
     ArtifactVisibilityError,
-    BundleDestination,
-    ClosedState,
-    DumpBundle,
-    FinalizeAction,
-    FinalizedState,
-    FrozenState,
-    HostedOutputDir,
-    NoBundle,
-    OutputLabel,
-    PrivateOnly,
-    PrivateWorkspaceOwner,
-    PublicationTarget,
-    PublicCheckoutTarget,
-    RoutedDestination,
-    SessionState,
-    TrajectoryOutputRoute,
-)
-from daydream.artifacts.workspace_owner import (
     CodeWorkspace,
-    acquire_workspace_lock,
-    park_public_roots,
-    release_workspace_lock,
-    unpark_public_roots,
-    validate_private_workspace_owner,
+    PrivateWorkspaceOwner,
 )
 from daydream.config import DEFAULT_RETAINED_RUNS
 from daydream.evidence.documents import TrajectoryDocumentIntegrityError
@@ -68,25 +45,89 @@ if TYPE_CHECKING:
 _SESSION: ContextVar[ArtifactSession | None] = ContextVar("daydream_artifact_session", default=None)
 
 
+class OutputLabel(StrEnum):
+    """Closed classes of operator-requested output registered before model execution."""
+
+    EXPLICIT_TRAJECTORY = "explicit_trajectory"
+    EXPLICIT_TRAJECTORY_PARTIAL = "explicit_trajectory_partial"
+    FINDINGS_OUTPUT = "findings_output"
+
+
+@dataclass(frozen=True)
+class RoutedDestination:
+    """One registered output: the run writes ``write_path``; ``live`` outputs are written in place."""
+
+    label: OutputLabel
+    requested: Path
+    write_path: Path
+    live: bool = False
+
+
+@dataclass(frozen=True)
+class TrajectoryOutputRoute:
+    """The run's private evidence directory and its paired root outputs; only an explicit pair gets copies."""
+
+    run_dir: Path
+    full: RoutedDestination
+    partial: RoutedDestination
+    explicit: bool = False
+
+
+@dataclass(frozen=True)
+class ArtifactTreeSnapshot:
+    """A run tree frozen in place; ``trajectories`` holds the documents freeze retained (``None``: no recorder)."""
+
+    session_id: str
+    root: Path
+    destinations: tuple[RoutedDestination, ...]
+    trajectories: RunWriteSnapshot | None = None
+
+
+@dataclass(frozen=True)
+class PublicCheckoutTarget:
+    """Publish ``.daydream/`` and ``.review-output.md`` into the checkout, parking them while a model works there."""
+
+    hide_during_run: bool
+
+
+@dataclass(frozen=True)
+class HostedOutputDir:
+    """Deliver only registered outputs, under one initially absent hosted directory."""
+
+    path: Path
+
+
+@dataclass(frozen=True)
+class PrivateOnly:
+    """Keep every output private; publish only registered explicit outputs."""
+
+
+type PublicationTarget = PublicCheckoutTarget | HostedOutputDir | PrivateOnly
+type FinalizeAction = Literal["publish", "rollback"]
+
+
 def _warn(message: str) -> None:
     print_warning(Console(stderr=True), message)
 
 
 class ArtifactSession:
-    """Held workspace lock and strict live-path router for one run."""
+    """Held workspace lock and strict live-path router for one run; ``bundle`` receives ``--dump-artifacts``.
 
-    def __init__(
-        self, repo: Path, owner: PrivateWorkspaceOwner, session_id: str,
-        publication: PublicationTarget, bundle: BundleDestination,
-    ) -> None:
+    ``state`` moves active -> frozen (evidence checked, only bundling and finalization remain)
+    -> finalized (published or rolled back) -> closed (lock released).
+    """
+
+    def __init__(self, repo: Path, owner: PrivateWorkspaceOwner, session_id: str,
+                 publication: PublicationTarget, bundle: Path | None, source_git: GitRepo | None) -> None:
         self.owner, self.source, self.session_id = owner, owner.source, session_id
-        self.source_git = GitRepo(owner.source)
+        self.source_git = source_git or GitRepo(owner.source)
         self.publication, self.bundle = publication, bundle
         self.source_code, self.code_workspace = CodeWorkspace(owner.source), CodeWorkspace(repo)
         self.repo = fs.absolute_lexical(repo)
         self.run_root = owner.runs / session_id
         self.daydream_dir, self.review_output = self.run_root / DAYDREAM, self.run_root / REVIEW_OUTPUT
-        self.state: SessionState = ActiveState()
+        self.state: Literal["active", "frozen", "finalized", "closed"] = "active"
+        self._frozen: ArtifactTreeSnapshot | None = None
         self._destinations: list[RoutedDestination] = []
         self._claimed: list[Path] = []
         self._trajectory: TrajectoryOutputRoute | None = None
@@ -97,36 +138,29 @@ class ArtifactSession:
         return tuple(self._destinations)
 
     def _open(self) -> None:
-        try:
-            collisions = self.source_git.tracked_path_collisions(*RUNTIME_ARTIFACTS)
-        except GitError as exc:
-            raise ArtifactVisibilityError("could not validate artifact Git ownership") from exc
-        if collisions:
+        if self._tracked(*RUNTIME_ARTIFACTS):
             raise ArtifactVisibilityError("tracked artifact collision blocks the run")
-        if isinstance(self.bundle, DumpBundle):
-            self._claimed.append(self._admit(self.bundle.path, leaf="directory"))
-        self._lock = acquire_workspace_lock(self.owner, self.session_id)
+        if self.bundle is not None:
+            self._claimed.append(self._admit(self.bundle, leaf="directory"))
+        self._lock = fs.acquire_workspace_lock(self.owner, self.session_id)
         try:
-            unpark_public_roots(self.owner)
-            fs.refuse_symlinks(self.source / DAYDREAM, leaf="directory")
-            fs.refuse_symlinks(self.source / REVIEW_OUTPUT, leaf="file")
-            self._create_run_root()
-            self._prepare_target()
+            self._prepare()
         except BaseException:
-            release_workspace_lock(self._lock)
+            fs.release_workspace_lock(self._lock)
             self._lock = None
             raise
 
-    def _create_run_root(self) -> None:
+    def _prepare(self) -> None:
+        fs.unpark_public_roots(self.owner)
+        fs.refuse_symlinks(self.source / DAYDREAM, leaf="directory")
+        fs.refuse_symlinks(self.source / REVIEW_OUTPUT, leaf="file")
         fs.create_private_directory(self.owner.runs)
         if os.path.lexists(self.run_root) or os.path.lexists(self.source / DAYDREAM / "runs" / self.session_id):
             raise ArtifactVisibilityError("artifact session id already exists")
         fs.create_private_directory(self.daydream_dir)
-
-    def _prepare_target(self) -> None:
         match self.publication:
             case PublicCheckoutTarget(hide_during_run=True):
-                park_public_roots(self.owner)
+                fs.park_public_roots(self.owner)
             case HostedOutputDir(path=path):
                 fs.refuse_symlinks(path, leaf="directory")
                 try:
@@ -136,11 +170,18 @@ class ArtifactSession:
             case PublicCheckoutTarget() | PrivateOnly():
                 pass
 
+    def _tracked(self, *paths: str) -> bool:
+        try:
+            return bool(self.source_git.tracked_path_collisions(*paths))
+        except GitError as exc:
+            raise ArtifactVisibilityError("could not validate artifact Git ownership") from exc
+
     def _require_active(self) -> None:
-        if not isinstance(self.state, ActiveState):
+        if self.state != "active":
             raise ArtifactVisibilityError("artifact session is frozen and no longer writable")
 
-    def _route_repo(self, repo: Path) -> None:
+    def route_repo(self, repo: Path) -> None:
+        """Admit *repo* as this active session's checkout."""
         self._require_active()
         if fs.absolute_lexical(repo) != self.repo:
             raise ArtifactVisibilityError("requested repo does not match active artifact session")
@@ -152,20 +193,13 @@ class ArtifactSession:
             raise ArtifactVisibilityError("artifact destination must be absolute")
         declared = fs.projection_path(fs.absolute_lexical(requested))
         fs.refuse_symlinks(declared, leaf=leaf)
-        protected = [
-            self.owner.root, self.owner.git_common_dir, *(self.source / name for name in (".git", *PUBLIC_ROOTS)),
-        ]
-        if self.repo != self.source:
-            protected.append(self.repo)
-        if declared == self.source or any(fs.overlaps(declared, path) for path in (*protected, *self._claimed)):
+        protected = [self.owner.root, self.owner.git_common_dir, *self._claimed,
+                     *(self.source / name for name in (".git", *PUBLIC_ROOTS)),
+                     *([self.repo] if self.repo != self.source else [])]
+        if declared == self.source or any(fs.overlaps(declared, path) for path in protected):
             raise ArtifactVisibilityError(f"artifact destination {declared} overlaps protected storage or an output")
-        if self.source in declared.parents:
-            try:
-                tracked = self.source_git.tracked_path_collisions(declared.relative_to(self.source).as_posix())
-            except GitError as exc:
-                raise ArtifactVisibilityError("could not validate artifact destination ownership") from exc
-            if tracked:
-                raise ArtifactVisibilityError("tracked artifact destination collision")
+        if self.source in declared.parents and self._tracked(declared.relative_to(self.source).as_posix()):
+            raise ArtifactVisibilityError("tracked artifact destination collision")
         return declared
 
     def _explicit(self, declared: Path, label: OutputLabel, *, live: bool) -> RoutedDestination:
@@ -194,33 +228,30 @@ class ArtifactSession:
         if declared.is_relative_to(self.daydream_dir):
             # Inside the run's own .daydream tree, publication carries the pair with the rest.
             fs.refuse_symlinks(declared, leaf="file")
-            full = RoutedDestination(OutputLabel.EXPLICIT_TRAJECTORY, declared, declared)
-            partial_path = partial_document_path(declared)
-            pair = full, RoutedDestination(OutputLabel.EXPLICIT_TRAJECTORY_PARTIAL, partial_path, partial_path)
+            partial = partial_document_path(declared)
+            pair = (RoutedDestination(OutputLabel.EXPLICIT_TRAJECTORY, declared, declared),
+                    RoutedDestination(OutputLabel.EXPLICIT_TRAJECTORY_PARTIAL, partial, partial))
         else:
-            full_path = self._admit(declared, leaf="file")
-            partial_path = self._admit(partial_document_path(full_path), leaf="file")
-            live = self.source not in full_path.parents
-            pair = (self._explicit(full_path, OutputLabel.EXPLICIT_TRAJECTORY, live=live),
-                    self._explicit(partial_path, OutputLabel.EXPLICIT_TRAJECTORY_PARTIAL, live=live))
-        route = TrajectoryOutputRoute(run_dir, *pair, explicit=pair[0].write_path != root_document)
-        self._trajectory = route
-        return route
+            full = self._admit(declared, leaf="file")
+            partial = self._admit(partial_document_path(full), leaf="file")
+            live = self.source not in full.parents
+            pair = (self._explicit(full, OutputLabel.EXPLICIT_TRAJECTORY, live=live),
+                    self._explicit(partial, OutputLabel.EXPLICIT_TRAJECTORY_PARTIAL, live=live))
+        self._trajectory = TrajectoryOutputRoute(run_dir, *pair, explicit=pair[0].write_path != root_document)
+        return self._trajectory
 
-    def write_trajectory_document(
-        self, route: TrajectoryOutputRoute, document: TrajectoryDocumentReference,
-        status: Literal["complete", "partial"],
-    ) -> None:
+    def write_trajectory_document(self, route: TrajectoryOutputRoute, document: TrajectoryDocumentReference,
+                                  status: Literal["complete", "partial"]) -> None:
         """Atomically replace one explicit trajectory output with the root document's accepted prefix."""
         self._require_active()
         if route is not self._trajectory or not route.explicit or document.trajectory_id != self.session_id:
             raise ArtifactVisibilityError("trajectory output route identity mismatch")
-        selected = route.full if status == "complete" else route.partial
-        fs.write_private_bytes(selected.write_path, document.read_bytes())
+        fs.write_private_bytes((route.full if status == "complete" else route.partial).write_path,
+                               document.read_bytes())
 
     def write_review_input(self, repo: Path, relative: Path, text: str) -> Path:
         """Atomically generate a host-named review input inside the owning session."""
-        self._route_repo(repo)
+        self.route_repo(repo)
         if relative.is_absolute() or not relative.parts or ".." in relative.parts:
             raise ArtifactVisibilityError("review input name is unsafe")
         path = self.daydream_dir / "deep" / "stage-inputs" / relative
@@ -260,35 +291,33 @@ class ArtifactSession:
         return self._freeze(None)
 
     def _freeze(self, trajectories: RunWriteSnapshot | None) -> ArtifactTreeSnapshot:
-        snapshot = ArtifactTreeSnapshot(self.session_id, self.run_root, self.destinations, trajectories)
-        self.state = FrozenState(snapshot)
-        return snapshot
+        self._frozen = ArtifactTreeSnapshot(self.session_id, self.run_root, self.destinations, trajectories)
+        self.state = "frozen"
+        return self._frozen
 
     def _require_frozen(self, snapshot: ArtifactTreeSnapshot) -> None:
-        if not (isinstance(self.state, FrozenState) and self.state.snapshot is snapshot):
+        if self.state != "frozen" or self._frozen is not snapshot:
             raise ArtifactVisibilityError("artifact session is not ready for frozen finalization")
 
     def bundle_stage(self, snapshot: ArtifactTreeSnapshot) -> Path:
         """Create the private stage the run bundle is assembled in; finalization merges it."""
         self._require_frozen(snapshot)
-        if not isinstance(self.bundle, DumpBundle):
+        if self.bundle is None:
             raise ArtifactVisibilityError("no run bundle destination was registered")
-        stage = self.run_root / "bundle"
-        stage.mkdir(mode=0o700)
+        (stage := self.run_root / "bundle").mkdir(mode=0o700)
         return stage
 
     def finalize(self, snapshot: ArtifactTreeSnapshot, *, action: FinalizeAction) -> None:
         """Return any parked tree, then publish every output or (``rollback``) leave them untouched."""
         self._require_frozen(snapshot)
-        # Never install into a missing or replaced checkout.
-        self.source_code.validate()
-        unpark_public_roots(self.owner)
+        self.source_code.validate()  # never install into a missing or replaced checkout
+        fs.unpark_public_roots(self.owner)
         if action == "publish":
             try:
                 self._publish()
             except OSError as exc:
                 raise ArtifactVisibilityError(f"artifact publication failed ({type(exc).__name__})") from exc
-        self.state = FinalizedState(action)
+        self.state = "finalized"
 
     def _publish(self) -> None:
         if isinstance(self.publication, PublicCheckoutTarget):
@@ -301,50 +330,43 @@ class ArtifactSession:
         for route in self._destinations:
             if not route.live and route.write_path.is_file():
                 fs.publish_file(route.write_path, route.requested)
-        stage = self.run_root / "bundle"
-        if isinstance(self.bundle, DumpBundle) and stage.is_dir():
-            fs.overlay_tree(stage, self.bundle.path)
-
-    def _retain(self, retained: int) -> None:
-        public = isinstance(self.publication, PublicCheckoutTarget)
-        for runs in (self.owner.runs, *([self.source / DAYDREAM / "runs"] if public else [])):
-            if retention.prune_runs(runs, current=self.session_id, retained=retained):
-                _warn(f"Some finished run directories under {runs} could not be cleaned; they were left in place.")
+        if self.bundle is not None and (self.run_root / "bundle").is_dir():
+            fs.overlay_tree(self.run_root / "bundle", self.bundle)
 
     def close(self, retained_runs: int) -> None:
         """Roll back an unfinalized run, bound finished runs under the still-held lock, then release it."""
         try:
-            if not isinstance(self.state, FinalizedState | ClosedState):
+            if self.state in ("active", "frozen"):
                 self.source_code.validate()
-                unpark_public_roots(self.owner)
-            self._retain(retained_runs)
+                fs.unpark_public_roots(self.owner)
+            public = isinstance(self.publication, PublicCheckoutTarget)
+            for runs in (self.owner.runs, *([self.source / DAYDREAM / "runs"] if public else [])):
+                if fs.prune_runs(runs, current=self.session_id, retained=retained_runs):
+                    _warn(f"Some finished run directories under {runs} could not be cleaned; they were left in place.")
         finally:
-            self.state = ClosedState()
+            self.state = "closed"
             if self._lock is not None:
-                release_workspace_lock(self._lock)
+                fs.release_workspace_lock(self._lock)
                 self._lock = None
 
 
-def _open_session(
-    checkout: Path | IsolatedRepo, session_id: str, owner: PrivateWorkspaceOwner,
-    publication: PublicationTarget, bundle: BundleDestination,
-) -> ArtifactSession:
+def _open_session(checkout: Path | IsolatedRepo, session_id: str, owner: PrivateWorkspaceOwner,
+                  publication: PublicationTarget, bundle: Path | None) -> ArtifactSession:
     if not session_id or session_id in (".", "..") or any(char in session_id for char in "\0/\\"):
         raise ArtifactVisibilityError("artifact session id is invalid")
     source_git = None
     if isinstance(checkout, Path):
-        validate_private_workspace_owner(owner, source=owner.source, repo=checkout)
+        fs.validate_private_workspace_owner(owner, source=owner.source, repo=checkout)
         repo = checkout
     else:
         repo = checkout.root
         # A prepared immutable tree is its owner's source; every other capture lives in the owner's worktrees.
         source_git = checkout.git if repo == owner.source else None
-        validate_private_workspace_owner(owner, source=owner.source, git=source_git)
+        fs.validate_private_workspace_owner(owner, source=owner.source, git=source_git)
         if source_git is None and not repo.is_relative_to(owner.worktrees):
             raise ArtifactVisibilityError("captured review source is outside its private workspace owner")
         checkout.validate()
-    session = ArtifactSession(repo, owner, session_id, publication, bundle)
-    session.source_git = source_git or session.source_git
+    session = ArtifactSession(repo, owner, session_id, publication, bundle, source_git)
     session._open()  # noqa: SLF001 - the opener owns the session's lock lifecycle
     return session
 
@@ -352,13 +374,11 @@ def _open_session(
 @asynccontextmanager
 async def open_artifact_session(
     checkout: Path | IsolatedRepo, *, session_id: str, owner: PrivateWorkspaceOwner,
-    publication: PublicationTarget, bundle: BundleDestination | None = None,
-    retained_runs: int = DEFAULT_RETAINED_RUNS,
+    publication: PublicationTarget, bundle: Path | None = None, retained_runs: int = DEFAULT_RETAINED_RUNS,
 ) -> AsyncIterator[ArtifactSession]:
     """Open one run's artifact session for models working in *checkout*, holding its lock until it closes."""
     with anyio.CancelScope(shield=True):
-        session = await anyio.to_thread.run_sync(
-            _open_session, checkout, session_id, owner, publication, NoBundle() if bundle is None else bundle)
+        session = await anyio.to_thread.run_sync(_open_session, checkout, session_id, owner, publication, bundle)
     token = _SESSION.set(session)
     try:
         yield session
@@ -376,29 +396,23 @@ async def open_artifact_session(
         _SESSION.reset(token)
 
 
-def _routing_session(repo: Path, session: ArtifactSession | None, *, allow_standalone: bool) -> ArtifactSession | None:
-    """Admit one session under the shared strict or standalone routing policy."""
+def artifact_dir_for(repo: Path, *, session: ArtifactSession | None = None, allow_standalone: bool = False,
+                     name: str = DAYDREAM) -> Path:
+    """Routed ``.daydream`` (or ``name=REVIEW_OUTPUT``) path: the session's private tree, or (affirmed
+    standalone, with no task-bound session) ``repo/<name>``."""
+    if session is None and not allow_standalone:
+        raise ArtifactVisibilityError("an explicit artifact session is required for strict artifact routing")
+    session = session or _SESSION.get()
     if session is None:
-        if not allow_standalone:
-            raise ArtifactVisibilityError("an explicit artifact session is required for strict artifact routing")
-        session = _SESSION.get()
-    if session is not None:
-        session._route_repo(repo)  # noqa: SLF001 - module-owned routing policy
-    return session
+        return repo / name
+    session.route_repo(repo)
+    return session.run_root / name
 
 
-def artifact_dir_for(repo: Path, *, session: ArtifactSession | None = None, allow_standalone: bool = False) -> Path:
-    """Routed ``.daydream`` path: the session's private tree, or (affirmed standalone) ``repo/.daydream``."""
-    session = _routing_session(repo, session, allow_standalone=allow_standalone)
-    return repo / DAYDREAM if session is None else session.daydream_dir
-
-
-def review_output_path_for(
-    repo: Path, *, session: ArtifactSession | None = None, allow_standalone: bool = False,
-) -> Path:
+def review_output_path_for(repo: Path, *, session: ArtifactSession | None = None,
+                           allow_standalone: bool = False) -> Path:
     """Routed ``.review-output.md`` path for *repo* (see :func:`artifact_dir_for`)."""
-    session = _routing_session(repo, session, allow_standalone=allow_standalone)
-    return repo / REVIEW_OUTPUT if session is None else session.review_output
+    return artifact_dir_for(repo, session=session, allow_standalone=allow_standalone, name=REVIEW_OUTPUT)
 
 
 def artifact_session_active() -> bool:
@@ -410,7 +424,7 @@ def assert_model_cwd_clean(cwd: Path) -> None:
     """Refuse a model cwd holding generated roots or overlapping a live external output."""
     declared = fs.absolute_lexical(cwd)
     session = _SESSION.get()
-    routes = () if session is None else session.destinations
+    routes = session.destinations if session else ()
     if any(route.live and fs.overlaps(declared, route.requested) for route in routes):
         raise ArtifactVisibilityError("model cwd overlaps a live external artifact destination")
     if any(os.path.lexists(declared / name) for name in PUBLIC_ROOTS):

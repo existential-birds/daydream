@@ -1,2 +1,2 @@
-"""Run artifact storage: ``models`` vocabulary, ``workspace_owner`` root and lock, ``fs`` atomic
-publication, ``session`` lifecycle and ``retention`` pruning."""
+"""Run artifact storage: ``storage`` (private root, lock, parking, atomic publication, retention) and
+``session`` (one run's routing, freeze and finalization)."""

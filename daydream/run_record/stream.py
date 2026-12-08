@@ -26,8 +26,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue
 
-from daydream.artifacts.fs import create_private_directory, projection_path
-from daydream.artifacts.models import ArtifactVisibilityError
+from daydream.artifacts.storage import ArtifactVisibilityError, create_private_directory, projection_path
 from daydream.evidence.models import DOCUMENT_SUFFIX, run_document_path, sibling_document_path, siblings_directory
 from daydream.json_utils import _fsync_directory, _publish_staged, canonical_json
 from daydream.run_record.model import (

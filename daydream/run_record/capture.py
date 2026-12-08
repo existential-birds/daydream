@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Literal, get_args
 from urllib.parse import urlparse
 
 import daydream
-from daydream.artifacts.models import ArtifactTreeSnapshot, ArtifactVisibilityError
+from daydream.artifacts.storage import ArtifactVisibilityError
 from daydream.clock import now_iso_utc
 from daydream.diff_parser import changed_files
 from daydream.evidence.models import plain_json
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from daydream.artifacts.session import ArtifactSession
+    from daydream.artifacts.session import ArtifactSession, ArtifactTreeSnapshot
     from daydream.committed_review_model import SealedReview
     from daydream.committed_review_telemetry import ClaimProvenance
     from daydream.evidence.documents import RunWriteSnapshot

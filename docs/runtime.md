@@ -1346,10 +1346,9 @@ must finish; no CI is concluded only after discovery and stable polls with no ac
 
 ## Artifacts and recovery
 
-[`daydream/artifacts/`](../daydream/artifacts/) owns run artifacts: `models.py` (vocabulary
-and session states), `workspace_owner.py` (private root, lock, parking, checkout guards),
-`session.py` (routing, freeze, finalization), `fs.py` (no-follow checks and atomic
-publication) and `retention.py`.
+[`daydream/artifacts/`](../daydream/artifacts/) owns run artifacts: `storage.py` (vocabulary,
+private root, lock, parking, checkout guards, no-follow checks, atomic publication and
+retention) and `session.py` (routes, publication targets, routing, freeze, finalization).
 
 Each checkout owns one private root, `~/.daydream/workspaces/<sha256(source, git common
 dir)>/`, holding `runs/`, operational `worktrees/`, the `parked` record and
