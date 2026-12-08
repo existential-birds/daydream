@@ -8,12 +8,15 @@ import hashlib
 import os
 import stat
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
-from typing import Mapping, assert_never
+from typing import TYPE_CHECKING, assert_never
 
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.backends import Backend, InputTransport
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 # Upper bound for the aggregate bytes of sanctioned inputs inlined into one prompt.
 SANCTIONED_INLINE_INPUT_AGGREGATE_MAX_BYTES = 12_288
@@ -37,7 +40,7 @@ class SanctionedInputUnavailable(ArtifactVisibilityError):
     """A declared model input could not be captured without widening access."""
 
 
-class SanctionedInputTransport(str, Enum):
+class SanctionedInputTransport(StrEnum):
     """How one immutable sanctioned-input set reaches a backend on one call."""
 
     EXACT_PATHS = "exact_paths"
@@ -126,7 +129,7 @@ class PreparedSanctionedInputs:
             text = text.replace(common_parent, "sanctioned artifact storage")
         return text
 
-    def revalidate(self, backend: Backend, cwd: Path, read_only: bool) -> None:
+    def revalidate(self, backend: Backend, cwd: Path, *, read_only: bool) -> None:
         """Fail closed if call identity, transport, or any captured file revision changed.
 
         Capture already streamed and hashed each bounded revision, so an unchanged
@@ -192,7 +195,7 @@ def _stream(fd: int, label: str, max_bytes: int, over_limit: str, *, keep_text: 
 
 def _capture(label: str, path: Path, max_bytes: int, over_limit: str, *, keep_text: bool) -> tuple[_Identity, str]:
     """Capture one no-follow regular file; fstat before/after the read binds one immutable revision."""
-    lexical = Path(os.path.abspath(path))
+    lexical = Path(os.path.abspath(path))  # noqa: PTH100 -- lexical: Path.resolve() would follow symlinks
     try:
         fd = os.open(lexical, _OPEN_FLAGS)
     except OSError as exc:

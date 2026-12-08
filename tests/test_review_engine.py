@@ -19,13 +19,13 @@ from daydream.committed_review_model import (
     RatedRisk,
     Scorer,
     SummaryFile,
-    scored_confidence,
 )
 from daydream.git.snapshot import capture_source
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
 from daydream.repo_config import RepoConfig
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.review_engine import Review
+from daydream.review_enrichments import scored_confidence
 from daydream.review_output import (
     build_review_summary,
     findings_line,
@@ -44,7 +44,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from daydream.committed_review_model import Claim
+    from daydream.committed_review_model import Claim, Settings
+    from daydream.review_navigation import Navigator
 
 BASE: dict[str, str | bytes] = {"api.py": "VALUE = 1\nOTHER = 1\n", "caller.py": "TOTAL = 10 / 1\n",
                                 "logo.bin": b"\x00\xff\x02"}
@@ -315,6 +316,26 @@ async def test_capacity_authority_and_input_integrity_end_admission(
     assert binding.fatal_error is fatal.value
 
 
+def _lookup(nav: Navigator, **selector: str | None) -> dict[str, Any]:
+    page: dict[str, Any] = nav.lookup(_query(**selector))
+    return page
+
+
+def _pages(nav: Navigator, first: dict[str, Any], **selector: str) -> list[dict[str, Any]]:
+    pages = [first]
+    while pages[-1]["next_cursor"] is not None:
+        pages.append(_lookup(nav, **selector, cursor=pages[-1]["next_cursor"]))
+    return pages
+
+
+def _read_all(nav: Navigator, **selector: str) -> tuple[dict[str, Any], bytes]:
+    """Every page of one selection, each checked against its own digest, and the reassembled bytes."""
+    pages = _pages(nav, _lookup(nav, **selector), **selector)
+    chunks = [p["content"].encode() for p in pages]
+    assert all(hashlib.sha256(c).hexdigest() == p["page"]["sha256"] for c, p in zip(chunks, pages, strict=True))
+    return pages[0], b"".join(chunks)
+
+
 async def test_navigation_pages_exact_bytes_and_never_mutates_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -330,34 +351,17 @@ async def test_navigation_pages_exact_bytes_and_never_mutates_review(
     assert nav.descriptor == {"delivery": "review_source", "fields": {
         key: {"bytes": len(text.encode()), "sha256": hashlib.sha256(text.encode()).hexdigest()}
         for key, text in (("title", "Fix ☃"), ("context", "Captured intent."))}}
-    catalog, listed = nav.catalog(), list[str]()
-    page = catalog
-    while True:
-        listed.extend(entry["target_id"] for entry in page["entries"])
-        if page["next_cursor"] is None:
-            break
-        page = nav.lookup(_query(cursor=page["next_cursor"]))
+    catalog: dict[str, Any] = nav.catalog()
+    listed = [entry["target_id"] for page in _pages(nav, catalog) for entry in page["entries"]]
     assert (catalog["status"], catalog["total_files"], listed) == ("partial", 7, list(review.targets))
-
-    def read_all(**selector: str) -> tuple[dict[str, Any], bytes]:
-        first = nav.lookup(_query(**selector))
-        pages, page = [first], first
-        while page["next_cursor"] is not None:
-            page = nav.lookup(_query(**selector, cursor=page["next_cursor"]))
-            pages.append(page)
-        chunks = [p["content"].encode() for p in pages]
-        assert all(hashlib.sha256(c).hexdigest() == p["page"]["sha256"] for c, p in zip(chunks, pages, strict=True))
-        return first, b"".join(chunks)
-
-    first, content = read_all(target_id="wide.py")
+    first, content = _read_all(nav, target_id="wide.py")
     assert content == review.inputs.diffs["wide.py"].encode()
-    assert first["status"] == "partial"
-    assert first["page"]["content_sha256"] == hashlib.sha256(content).hexdigest()
+    assert (first["status"], first["page"]["content_sha256"]) == ("partial", hashlib.sha256(content).hexdigest())
     assert (first["target"]["file"], first["target"]["decided"]) == ("wide.py", None)
-    assert read_all(historical_context="title")[1] == "Fix ☃".encode()
-    assert nav.lookup(_query(path="wide.py"))["entries"][0]["target_id"] == "wide.py"
+    assert _read_all(nav, historical_context="title")[1] == "Fix ☃".encode()
+    assert _lookup(nav, path="wide.py")["entries"][0]["target_id"] == "wide.py"
     for selector in ({"target_id": "$(touch pwned)"}, {"path": "unchanged.py"}, {"historical_context": "body"}):
-        assert nav.lookup(_query(**selector))["status"] == "unavailable"
+        assert _lookup(nav, **selector)["status"] == "unavailable"
     with pytest.raises(HostToolRejected, match="at most one"):
         nav.lookup(_query(target_id="wide.py", path="wide.py"))
     with pytest.raises(HostToolRejected, match="same query"):
@@ -367,9 +371,7 @@ async def test_navigation_pages_exact_bytes_and_never_mutates_review(
     for cursor in (f"c1.{digest}.{len(content) + 1}", f"c1.{digest}.{inside}"):  # past the end; mid-character
         with pytest.raises(HostToolRejected, match="outside the selected content"):
             nav.lookup(_query(target_id="wide.py", cursor=cursor))
-    assert review.decisions == {}
-    assert review.owners == {}
-    assert review.claims == {}
+    assert (len(review.decisions), len(review.owners), len(review.claims)) == (0, 0, 0)
     assert not (review.root / "pwned").exists()
 
 
@@ -380,12 +382,8 @@ def _stop(code: ReasonCode, owner: str = "committed:discovery") -> StopRecord:
 @pytest.mark.parametrize("outcome", ["complete", "incomplete", "failed", "host-only", "no-diff"])
 async def test_seal_derives_truthful_coverage_from_typed_evidence(tmp_path: Path, outcome: str) -> None:
     """Sealing names unfinished work by reason code and keeps admitted findings whatever the outcome."""
-    if outcome == "no-diff":
-        review = _make_review(tmp_path, files=[])
-    elif outcome == "host-only":
-        review = _make_review(tmp_path, files=["logo.bin"])
-    else:
-        review = _make_review(tmp_path, files=["api.py", "caller.py"] if outcome == "failed" else None)
+    files = {"no-diff": [], "host-only": ["logo.bin"], "failed": ["api.py", "caller.py"]}.get(outcome)
+    review = _make_review(tmp_path, files=files)
     requested = frozenset({"risk", "change_summary"})
     if outcome in {"complete", "incomplete"}:
         (uid,) = await _discover(review, _claim(review))
@@ -431,7 +429,7 @@ async def test_seal_derives_truthful_coverage_from_typed_evidence(tmp_path: Path
 
 async def test_seal_requires_an_accepted_cross_assignment_and_a_valid_projection(review: Review) -> None:
     await _discover(review)
-    decomposed = {"assignment_policy": {"decomposed": True}}
+    decomposed: Settings = {"assignment_policy": {"decomposed": True}}
     sealed = seal(review, decomposed, projection_valid=False, requested=frozenset(), immutable_input=None)
     terminal = sealed.terminal_result
     assert terminal.phases["cross_assignment"].reason_codes == ["evidence_incomplete"]

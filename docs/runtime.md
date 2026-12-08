@@ -716,7 +716,7 @@ other-harness/CLI integration boundaries still apply.
 `CommittedReviewRequest.operator_instructions` (`repr=False`, default `None`) accepts optional
 operator-configured review focus guidance on any committed-review request (with no CLI option,
 no config-file key, and no field on `RunSpec`, `RepoConfig`, `ImmutableReviewInput`, or `ReviewProfile`).
-[`operator_instructions`](../daydream/operator_instructions.py) validates the input at the top of
+[`operator_instructions`](../daydream/committed_review_prompts.py) validates the input at the top of
 `run_committed_review` before tracing, source preparation, or any model call:
 
 - `None` counts as absent. Non-strings, inputs exceeding `OPERATOR_INSTRUCTIONS_MAX_CHARS`

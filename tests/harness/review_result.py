@@ -1,9 +1,11 @@
 """Current review-result and findings fixtures shared by unit and consumer tests."""
-from collections.abc import Iterable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from daydream.findings import FINDINGS_SCHEMA_VERSION
 from daydream.review_result import analyzed_subject, validate_terminal_result
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 def terminal_result(state: str = "complete", *, head_sha: str = "h" * 40, run_id: str = "run-1",
@@ -20,8 +22,9 @@ def terminal_result(state: str = "complete", *, head_sha: str = "h" * 40, run_id
     }).model_dump(mode="json")
 
 
-def findings_artifact(findings: Iterable[dict[str, Any]] = (), **fields: Any) -> dict[str, Any]:
-    artifact = {"schema_version": FINDINGS_SCHEMA_VERSION, "repo": "o/r", "pr_number": 7, "head_sha": "h" * 40,
-                "findings": list(findings), "run_info": None, "review_warnings": [], **fields}
+def findings_artifact(findings: Iterable[dict[str, Any]] = (), **fields: object) -> dict[str, Any]:
+    artifact: dict[str, Any] = {"schema_version": FINDINGS_SCHEMA_VERSION, "repo": "o/r", "pr_number": 7,
+                                "head_sha": "h" * 40, "findings": list(findings), "run_info": None,
+                                "review_warnings": [], **fields}
     artifact.setdefault("terminal_result", terminal_result(head_sha=artifact["head_sha"]))
     return artifact

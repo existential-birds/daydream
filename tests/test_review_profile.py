@@ -31,7 +31,8 @@ def test_invalid_profiles_fail_closed_naming_field_and_source() -> None:
         with pytest.raises(rp.ProfileError) as error:
             _profile(body, source=source)
         assert error.value.source == source
-        assert source in str(error.value) and named in str(error.value)
+        assert source in str(error.value)
+        assert named in str(error.value)
     # Host invariants are unoverridable at the top level or inside a profile table.
     for field in ("backend", "model", "effort", "trust_mode", "egress",
                   "harbor_judge_model", "skill_name", "findings_schema",

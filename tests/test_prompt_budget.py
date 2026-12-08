@@ -1,9 +1,13 @@
 """Tests for the dependency-neutral prompt-size policy."""
 
-from pathlib import Path
+
+from typing import TYPE_CHECKING
 
 from daydream.backends.pi import PiBackend
 from daydream.prompt_budget import DiffPointerInput, prepare_sanctioned_inputs
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_pi_diff_reference_falls_back_to_a_pointer(tmp_path: Path) -> None:

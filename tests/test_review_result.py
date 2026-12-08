@@ -1,7 +1,6 @@
 """Strict terminal-result parsing, unfinished-phase warnings and exception classification."""
 import copy
-from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from pydantic import ValidationError
@@ -9,6 +8,9 @@ from pydantic import ValidationError
 from daydream.review_budget import ReasonCode, StopRecord, reason_for_exception
 from daydream.review_result import render_review_warnings, review_warnings, validate_terminal_result
 from tests.harness.review_result import terminal_result
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def test_terminal_result_is_strict_and_bound_to_the_outer_head() -> None:
@@ -38,12 +40,13 @@ def test_only_unfinished_phases_become_review_warnings() -> None:
     warnings = review_warnings(terminal_result("incomplete"))
     assert warnings == ("discovery: backend_failure",)
     rendered = render_review_warnings(warnings)
-    assert rendered.startswith("⚠️ **Review incomplete.**") and rendered.endswith("- discovery: backend_failure")
+    assert rendered.startswith("⚠️ **Review incomplete.**")
+    assert rendered.endswith("- discovery: backend_failure")
 
 
 def test_exception_classification_uses_host_attributes() -> None:
     class ProviderError(RuntimeError):
-        reason_code: Any = "provider-specific-error"
+        reason_code: str | None = "provider-specific-error"
 
     error = ProviderError("invalid api key")
     assert reason_for_exception(error) == ReasonCode.BACKEND_FAILURE
@@ -58,4 +61,5 @@ def test_exception_classification_uses_host_attributes() -> None:
     # A value outside its bounded vocabulary is not recorded, so no free text reaches the result.
     error.category, error.status = "invalid api key sk-123", 99  # type: ignore[attr-defined]
     facts = StopRecord.of(error, "pipeline").error
-    assert facts is not None and (facts["category"], facts["status"]) == (None, None)
+    assert facts is not None
+    assert (facts["category"], facts["status"]) == (None, None)

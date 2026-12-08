@@ -5,14 +5,13 @@ Precedence: explicit_path > DAYDREAM_REVIEW_PROFILE env > repo-committed
 sources fail naming their source, never falling through.
 """
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from daydream import review_profile as rp
 
 
-def _write_profile(tmp_path: Path, name: Any, content: Any) -> Any:
+def _write_profile(tmp_path: Path, name: str, content: str) -> Path:
     p = tmp_path / f"{name}.toml"
     p.write_text(f'''schema_version = 1
 name = "{name}"
@@ -26,7 +25,8 @@ def test_precedence_and_repo_confinement(tmp_path: Path, monkeypatch: pytest.Mon
     repo = _write_profile(tmp_path, "repo", "R")
     # Supply the repository root to admit confined absolute paths.
     resolved = rp.resolve_profile(repo_path=str(repo), repo_root=tmp_path)
-    assert resolved.profile.name == "repo" and resolved.source_kind == "repo"
+    assert resolved.profile.name == "repo"
+    assert resolved.source_kind == "repo"
     # An escaping repository value would expose host profile text to the model.
     for escaping in (Path("../evil.toml"), Path("/etc/host-marker.toml")):
         with pytest.raises(rp.ProfileError) as e:
@@ -34,7 +34,8 @@ def test_precedence_and_repo_confinement(tmp_path: Path, monkeypatch: pytest.Mon
         assert "escape" in str(e.value).lower()
     monkeypatch.setenv("DAYDREAM_REVIEW_PROFILE", str(user))
     resolved = rp.resolve_profile(repo_path=str(repo))  # no explicit path
-    assert resolved.profile.name == "user" and resolved.source_kind == "env"
+    assert resolved.profile.name == "user"
+    assert resolved.source_kind == "env"
     # An explicit path beats the environment, and an invalid one fails at its source without falling back.
     explicit = rp.resolve_profile(explicit_path=str(repo), repo_path=str(repo))
     assert explicit.profile.name == "repo"

@@ -1,12 +1,11 @@
 """Seal a review once: every target's decision, phase outcomes, the terminal result and the enrichments."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 from daydream.committed_review_model import (
     COVERED_STATUSES,
     HOST_STATUSES,
-    HOST_SYSTEM1_ATTEMPT,
     AttemptRecord,
     ChangeSummaryResult,
     ConfidenceResult,
@@ -22,7 +21,9 @@ from daydream.review_budget import ReasonCode, StopRecord
 from daydream.review_result import PhaseOutcome, TerminalResult
 
 if TYPE_CHECKING:
+    from daydream.committed_review_model import Settings
     from daydream.review_engine import Review
+    from daydream.review_result import JsonObject
 
 UNDECIDED_REASON = "unsubmitted: no admitted decision before this review ended; unfinished"
 _PHASE_KINDS = {"discovery": ("discovery", "follow_up", "cross_assignment"), "cross_assignment": ("cross_assignment",),
@@ -51,10 +52,9 @@ def _phases(review: Review, *, decomposed: bool, global_stops: list[StopRecord])
         phases["cross_assignment"] = PhaseOutcome(status="complete", noop=True)
     upstream = [stop for name, outcome in phases.items() if outcome.status != "complete"
                 for stop in review.phase_stops(_PHASE_KINDS[name])]
-    settled = all(claim.judged_fresh() or any(v.attempt_id == HOST_SYSTEM1_ATTEMPT for v in claim.verdicts)
+    settled = all(claim.judged_fresh() or claim.host_judged()
                   for claim in review.claims.values() if claim.disposition != "unresolved")
-    challenged = "challenge" in review.executed() or all(
-        any(v.attempt_id == HOST_SYSTEM1_ATTEMPT for v in claim.verdicts) for claim in review.claims.values())
+    challenged = "challenge" in review.executed() or all(claim.host_judged() for claim in review.claims.values())
     upstream_complete = all(outcome.status == "complete" for outcome in phases.values())
     phases["challenge"] = _outcome(
         complete=upstream_complete and not review.pending() and settled and challenged and not global_stops,
@@ -62,9 +62,8 @@ def _phases(review: Review, *, decomposed: bool, global_stops: list[StopRecord])
     return phases
 
 
-def seal(review: Review, settings: dict[str, Any], *, projection_valid: bool, requested: frozenset[str],
-         immutable_input: dict[str, Any] | None) -> SealedReview:
-    """Called after native contexts and host callbacks have quiesced; current evidence decides completion."""
+def _close(review: Review) -> list[StopRecord]:
+    """Close every attempt's authority for good, record undecided targets, and return the run-wide stops."""
     if review.sealed:
         raise ValueError("Review is already sealed")
     for attempt in review.attempts.values():
@@ -78,7 +77,15 @@ def seal(review: Review, settings: dict[str, Any], *, projection_valid: bool, re
     if review.targets and not review.investigated() and not global_stops and any(
             d.status not in HOST_STATUSES for d in review.decisions.values()):
         global_stops.append(StopRecord(code=ReasonCode.EVIDENCE_INCOMPLETE, owner="investigation"))
-    phases = _phases(review, decomposed=bool((settings.get("assignment_policy") or {}).get("decomposed")),
+    return global_stops
+
+
+def seal(review: Review, settings: Settings, *, projection_valid: bool, requested: frozenset[str],
+         immutable_input: JsonObject | None) -> SealedReview:
+    """Called after native contexts and host callbacks have quiesced; current evidence decides completion."""
+    global_stops = _close(review)
+    policy = settings.get("assignment_policy")
+    phases = _phases(review, decomposed=isinstance(policy, dict) and policy.get("decomposed") is True,
                      global_stops=global_stops)
     unfinished = any(outcome.status != "complete" for outcome in phases.values())
     stops = [entry.stop for entry in review.log if entry.stop is not None]
