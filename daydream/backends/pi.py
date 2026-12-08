@@ -1,11 +1,10 @@
 """Translate ``pi --mode json`` (@earendil-works/pi-coding-agent) into AgentEvent on the shared driver.
 
-Ordinary calls respect Pi's project/global defaultModel; without one, DEFAULT_PI_MODEL with
-the nous provider. Explicit model, PI_PROVIDER, PI_API_KEY and PI_THINKING remain overrides.
-Provider endpoints and credentials belong to Pi's registry and auth files. Bound reviews let
-Pi resolve native defaults in the original configuration context while its stock tools read
-the captured source. One packaged extension (``pi_extension.ts``) serves structured output,
-host tools, captured-source reads and response diagnostics; the host stays the authority.
+Ordinary calls respect Pi's project/global defaultModel, else DEFAULT_PI_MODEL with the nous provider;
+explicit model, PI_PROVIDER, PI_API_KEY and PI_THINKING override. Provider endpoints and credentials
+belong to Pi's registry and auth files. Bound reviews let Pi resolve native defaults in the original
+configuration context while its stock tools read the captured source. The packaged ``pi_extension.ts``
+serves structured output, host tools, captured-source reads and wire diagnostics; the host stays the authority.
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ from importlib.resources import as_file, files
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
-from pydantic import JsonValue, StringConstraints, ValidationError
+from pydantic import JsonValue, StringConstraints, TypeAdapter, ValidationError
 
 from daydream import clock, host_tools as host_policy
 from daydream.backends import (
@@ -38,7 +37,7 @@ from daydream.backends import (
     RequestEvent,
 )
 from daydream.backends._pi_codec import PiError, PiPlan, PiStream
-from daydream.backends.driver import SubprocessJsonlDriver, selection_identity
+from daydream.backends.driver import SpawnSpec, SubprocessJsonlDriver, selection_identity
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.backends.lifecycle import current_lifecycle
 from daydream.backends.pi_hosted import (
@@ -49,22 +48,23 @@ from daydream.backends.pi_hosted import (
 )
 from daydream.backends.wire import Soft, Wire, private_file
 from daydream.config import DEFAULT_PI_MODEL
-from daydream.host_tools import HostToolBinding, UnsubmittedTurn
+from daydream.host_tools import UnsubmittedTurn
 from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE
 from daydream.redaction import is_credential_field
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-__all__ = ["PiBackend", "PiError", "configured_pi_model", "native_auth_literals", "render_pi_preamble"]
+__all__ = ["PiBackend", "PiError", "configured_pi_model"]
 logger = logging.getLogger(__name__)
 _READ_ONLY_TOOLS = ("read", "find", "ls", "grep")
 _DEFAULT_PROVIDER = "nous"
+_HOSTED_FLAGS = ("--no-approve", "--no-mcp", "--no-prompt-templates", "--no-themes")
 _API_KEY_ENV = {"openrouter": "OPENROUTER_API_KEY", "zai": "ZAI_API_KEY", "nous": "NOUS_API_KEY"}
-_SUBMIT_DESCRIPTION = "Submit the final result. Call this tool alone as your final action."
+_AUTH = TypeAdapter(dict[str, Soft[dict[object, JsonValue]]])
 _PREAMBLE = """\
 You are an efficient coding agent.
-{allowance}
+Attempt dispatch-time snapshot: effective wall allowance is {wall}; {calls}
 Each call must resolve a specific unanswered question; the allowance is a ceiling, not a target.
 
 WORK STRATEGY:
@@ -99,47 +99,50 @@ def configured_pi_model(cwd: Path, agent_dir: Path | None) -> str | None:
     return model
 
 
-def native_auth_literals(agent_dir: Path) -> frozenset[str]:
-    """Pi's native credentials and their JSON-escaped spellings, scrubbed from every stdout line.
-
-    Pi refreshes auth.json itself, so each invocation harvests it again.
-    """
+def _auth_literals(agent_dir: Path) -> frozenset[str]:
+    """Pi's native credentials, harvested per invocation, plus each JSON-escaped spelling a JSONL line can add."""
     try:
-        auth = json.loads((agent_dir / "auth.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
+        auth = _AUTH.validate_json((agent_dir / "auth.json").read_bytes())
+    except (OSError, ValidationError):
         return frozenset()
-    entries = [entry for entry in auth.values() if isinstance(entry, dict)] if isinstance(auth, dict) else []
-    secrets = [value for entry in entries for key, value in entry.items()
-               if isinstance(value, str) and value.strip() and is_credential_field(key, entry)]
-    literals: set[str] = set()
-    for _ in range(4):  # raw, then each JSON string nesting a JSONL line can add
-        literals.update(secrets)
-        secrets = [json.dumps(secret)[1:-1] for secret in secrets]
+    secrets = {value for entry in auth.values() if entry for key, value in entry.items()
+               if isinstance(value, str) and value.strip() and is_credential_field(key, entry)}
+    literals = set(secrets)
+    for _ in range(3):
+        secrets = {json.dumps(secret)[1:-1] for secret in secrets}
+        literals |= secrets
     return frozenset(literals)
 
 
-def render_pi_preamble(wall_budget_s: float | None, tool_call_budget: int | None) -> str:
-    """The preamble stating the invocation's actual allowances; an uncapped turn is never called strict."""
-    wall = "unbounded" if wall_budget_s is None else f"{float(wall_budget_s):g} seconds"
-    calls = ("tool-call allocation is uncapped. Every call must earn the time it spends." if tool_call_budget is None
-             else f"tool-call allocation is {int(tool_call_budget)} calls. Each call counts, including failed calls, "
-             "parallel batch members and structured submissions. Reserve one call for structured_output when "
-             "native submission is required.")
-    return _PREAMBLE.format(allowance=f"Attempt dispatch-time snapshot: effective wall allowance is {wall}; {calls}")
+def _texts(request: AgentRequest, *, native: bool) -> tuple[str, str]:
+    """The appended system prompt stating the actual allowances (an uncapped turn is never strict) and the prompt."""
+    wall = "unbounded" if request.deadline is None else f"{max(0.0, request.deadline - clock.monotonic()):g} seconds"
+    budget = request.tool_call_budget
+    calls = ("tool-call allocation is uncapped. Every call must earn the time it spends." if budget is None
+             else f"tool-call allocation is {budget} calls. Each call counts, including failed calls, parallel batch "
+             "members and structured submissions. Reserve one call for structured_output when native submission is "
+             "required.")
+    system = _PREAMBLE.format(wall=wall, calls=calls)
+    if request.instructions:
+        system += "\n\nBOUNDED REPOSITORY REVIEW:\n" + request.instructions + _REVIEW_SCOPE
+    if native:
+        return system, (f"{request.prompt}\n\nSubmit the final result using structured_output alone as your "
+                        "final action.")
+    if request.schema is None:
+        return system, request.prompt
+    return system, (f"{request.prompt}\n\nRespond with ONLY a single valid JSON object matching this JSON schema. Do "
+                    "not include any prose, explanations, or markdown fences outside the JSON.\n"
+                    + json.dumps(request.schema))
 
 
-def _schema_instruction(prompt: str, schema: dict[str, JsonValue]) -> str:
-    """Prose serialization text, unless a host stage contract already states this exact schema."""
-    start = prompt.find("Host review stage:\n")
-    if start >= 0:
-        try:
-            stage, _ = json.JSONDecoder().raw_decode(prompt[start + len("Host review stage:\n"):].lstrip())
-            if isinstance(stage, dict) and (stage.get("response_contract") or {}).get("schema") == schema:
-                return ""
-        except (ValueError, TypeError, AttributeError):
-            pass
-    return ("\n\nRespond with ONLY a single valid JSON object matching this JSON schema. Do not include any prose, "
-            "explanations, or markdown fences outside the JSON.\n" + json.dumps(schema))
+def _session(request: AgentRequest) -> tuple[str | None, str | None]:
+    """The resumed native session, if any, and the session this invocation uses (None: no session)."""
+    if not request.persist_session:
+        return None, None
+    token = request.continuation
+    stored = token.data.get("session_id") if token is not None and token.backend == "pi" else None
+    resume = stored if isinstance(stored, str) else None
+    return resume, resume or str(uuid.uuid4())
 
 
 def _digest(path: Path) -> str | None:
@@ -156,39 +159,6 @@ class _ReviewContext:
     provider: str | None
     thinking: str | None
     inputs: tuple[tuple[Path, str | None], ...]
-
-    def identity(self) -> dict[str, object]:
-        return selection_identity(*((str(path), digest) for path, digest in self.inputs))
-
-
-def _native_output(request: AgentRequest) -> bool:
-    """Whether the result is a native structured_output submission rather than prose."""
-    output = request.output
-    return isinstance(output, HostToolOutput) or (isinstance(output, JsonOutput) and output.validate)
-
-
-def _texts(request: AgentRequest, *, native: bool) -> tuple[str, str]:
-    """The appended system prompt and the user prompt."""
-    wall = None if request.deadline is None else max(0.0, request.deadline - clock.monotonic())
-    system = render_pi_preamble(wall, request.tool_call_budget)
-    if request.instructions:
-        system += "\n\nBOUNDED REPOSITORY REVIEW:\n" + request.instructions + _REVIEW_SCOPE
-    prompt = request.prompt
-    if native:
-        prompt += "\n\nSubmit the final result using structured_output alone as your final action."
-    elif request.schema is not None:
-        prompt += _schema_instruction(prompt, request.schema)
-    return system, prompt
-
-
-def _session(request: AgentRequest) -> tuple[str | None, str | None]:
-    """The resumed native session, if any, and the session this invocation uses (None: no session)."""
-    if not request.persist_session:
-        return None, None
-    token = request.continuation
-    stored = token.data.get("session_id") if token is not None and token.backend == "pi" else None
-    resume = stored if isinstance(stored, str) else None
-    return resume, resume or str(uuid.uuid4())
 
 
 class PiBackend:
@@ -215,37 +185,33 @@ class PiBackend:
     def bind_review_context(self, original_source: Path) -> dict[str, object]:
         """Bind native configuration context without resolving its model selection.
 
-        Pi starts in the original project; stock tools and context files bind to the
-        captured source. Configuration drift requires a new run; authentication stays live.
+        Pi starts in the original project; stock tools and context files bind to the captured
+        source. Configuration drift requires a new run; authentication stays live.
         """
-        if self._context is not None:
-            self._check_context()
-            return self._context.identity()
-        environment, settings = self._execution.child_environment(), self._settings
-        source = original_source.resolve(strict=True)
-        agent_dir = settings.agent_dir or Path(environment.get("HOME", str(Path.home()))) / ".pi/agent"
-        thinking = self.reasoning_effort or settings.thinking
-        if settings.hosted_read_only:
-            # Native settings/resource discovery never sees the reviewed project.
-            agent_dir = source = hosted_agent_dir(settings, environment, self._model_override, source)
-            inputs = tuple(agent_dir / name for name in ("settings.json", "models.json"))
-        else:
-            agent_dir = agent_dir if agent_dir.is_absolute() else source / agent_dir
-            inputs = (source / ".pi/settings.json", *(agent_dir / name
-                                                       for name in ("settings.json", "models.json", "trust.json")))
-        self._context = _ReviewContext(source, agent_dir, settings.provider, thinking,
-                                       tuple((path, _digest(path)) for path in inputs))
-        self.model = self._model_override or "pi-native"
-        return self._context.identity()
+        if self._context is None:
+            environment, settings = self._execution.child_environment(), self._settings
+            source = original_source.resolve(strict=True)
+            agent_dir = settings.agent_dir or Path(environment.get("HOME", str(Path.home()))) / ".pi/agent"
+            if settings.hosted_read_only:  # native settings/resource discovery never sees the reviewed project
+                agent_dir = source = hosted_agent_dir(settings, environment, self._model_override, source)
+                inputs = [agent_dir / name for name in ("settings.json", "models.json")]
+            else:
+                agent_dir = source / agent_dir  # an absolute agent directory stays itself
+                inputs = [source / ".pi/settings.json",
+                          *(agent_dir / name for name in ("settings.json", "models.json", "trust.json"))]
+            self._context = _ReviewContext(source, agent_dir, settings.provider,
+                                           self.reasoning_effort or settings.thinking,
+                                           tuple((path, _digest(path)) for path in inputs))
+            self.model = self._model_override or "pi-native"
+        self._check_context()
+        return selection_identity(*((str(path), digest) for path, digest in self._context.inputs))
 
     def _check_context(self) -> None:
-        context = self._context
-        if context is None:
-            return
-        if self._settings.hosted_read_only:
+        context, hosted = self._context, self._settings.hosted_read_only
+        if context is not None and hosted:
             check_hosted_resources(context.agent_dir)
-        if any(_digest(path) != digest for path, digest in context.inputs):
-            if self._settings.hosted_read_only:
+        if context is not None and any(_digest(path) != digest for path, digest in context.inputs):
+            if hosted:
                 raise UnsupportedHostedPolicy("Hosted Pi operator configuration changed after review binding")
             raise PiError("Pi configuration changed after review binding; start a new run", category="AUTH_CONFIG")
 
@@ -254,23 +220,21 @@ class PiBackend:
         if not self._settings.hosted_read_only or self._context is None:
             raise UnsupportedHostedPolicy("Hosted Pi preflight requires an operator-bound review context")
         self._check_context()
-        await self._require_versions(self._context.source, self._execution.child_environment(),
-                                     clock.monotonic() + host_policy.SETUP_TIMEOUT_S)
+        await self._require_versions(clock.monotonic() + host_policy.SETUP_TIMEOUT_S, self._context.source)
 
-    async def _require_versions(self, cwd: Path, env: dict[str, str], deadline: float) -> None:
+    async def _require_versions(self, deadline: float, cwd: Path) -> None:
         """Pin the fail-closed extension loader (and Node, when hosted) before host authority is used."""
-        hosted = self._settings.hosted_read_only
+        hosted, env = self._settings.hosted_read_only, self._execution.child_environment()
         for command, expected in [*([("node", "v24.18.1")] if hosted else []), ("pi", "1.6.0")]:
-            observed = await self._mismatch(command, expected, env, cwd=cwd, deadline=deadline)
-            if observed is None:
-                continue
+            observed = await self._mismatch(command, expected, env, cwd, deadline)
             message = f"`{command} --version` reported {observed}; expected {expected}"
-            if hosted:
+            if observed is not None and hosted:
                 raise UnsupportedHostedPolicy(
                     f"Hosted read-only policy requires official Pi 1.6.0 / Node 24.18.1; {message}")
-            raise PiError(f"Native host tools require Pi 1.6.0; {message}", category="HOST_TOOLS")
+            if observed is not None:
+                raise PiError(f"Native host tools require Pi 1.6.0; {message}", category="HOST_TOOLS")
 
-    async def _mismatch(self, command: str, expected: str, env: dict[str, str], *, cwd: Path,
+    async def _mismatch(self, command: str, expected: str, env: dict[str, str], cwd: Path,
                         deadline: float) -> str | None:
         """What ``command --version`` reported, unless exactly *expected*."""
         timeout = max(0.0, min(host_policy.SETUP_TIMEOUT_S, deadline - clock.monotonic()))
@@ -286,18 +250,17 @@ class PiBackend:
         """Model/provider/thinking argv and the selected provider and thinking level."""
         context = self._context
         provider, thinking = (context.provider, context.thinking) if context else self._native_selection(cwd)
-        argv = ["--model", self.model] if self._model_override or (context is None and not self._configured) else []
-        argv += [*(["--provider", provider] if provider else []), *(["--thinking", thinking] if thinking else [])]
-        return argv, provider, thinking
+        explicit = self._model_override or (context is None and not self._configured)
+        return [*(["--model", self.model] if explicit else []), *(["--provider", provider] if provider else []),
+                *(["--thinking", thinking] if thinking else [])], provider, thinking
 
     def _native_selection(self, cwd: Path) -> tuple[str | None, str | None]:
         """Re-read Pi's configured model at execution; the default model brings the default provider."""
-        settings = self._settings
         if self._model_override is None:
-            self._configured = configured_pi_model(cwd, settings.agent_dir)
+            self._configured = configured_pi_model(cwd, self._settings.agent_dir)
             self.model = self._configured or DEFAULT_PI_MODEL
-        return settings.provider or (None if self._configured else _DEFAULT_PROVIDER), (
-            self.reasoning_effort or settings.thinking)
+        provider = self._settings.provider or (None if self._configured else _DEFAULT_PROVIDER)
+        return provider, self.reasoning_effort or self._settings.thinking
 
     def _environment(self, provider: str | None) -> dict[str, str]:
         env = self._execution.child_environment()
@@ -305,66 +268,32 @@ class PiBackend:
         api_key = env.pop("PI_API_KEY", None)
         if self._context is not None:
             env["PI_CODING_AGENT_DIR"] = str(self._context.agent_dir)
-        if api_key:
-            selected = provider or (_DEFAULT_PROVIDER if self._context else None)
-            name = _API_KEY_ENV.get(selected.casefold()) if selected else None
-            if name is None:
-                logger.warning("PI_API_KEY could not be mapped to a native credential environment variable for "
-                               "provider %r and is being ignored. Set the provider's native credential variable "
-                               "directly.", selected)
-            else:
-                env[name] = api_key
+            provider = provider or _DEFAULT_PROVIDER
+        name = _API_KEY_ENV.get((provider or "").casefold())
+        if api_key and name is None:
+            logger.warning("PI_API_KEY could not be mapped to a native credential environment variable for provider "
+                           "%r and is being ignored. Set the provider's native credential variable directly.", provider)
+        elif api_key and name is not None:
+            env[name] = api_key
         return env
 
     def _packet(self, cwd: Path, request: AgentRequest, endpoint: McpHostEndpoint | None,
                 provider: str | None) -> dict[str, object]:
         """The extension's private packet: served schemas, host transport and source/hosted policy."""
-        schema = request.schema
         packet: dict[str, object] = {}
         if endpoint is not None:
-            schemas = endpoint.schemas()
+            schemas, allowed = endpoint.schemas(), endpoint.binding.allowed_tools
             packet.update(schemas=schemas, descriptions={name: endpoint.description(name) for name in schemas},
-                          host={"url": endpoint.url, "authorization": "Bearer " + endpoint.token})
-            if endpoint.binding.allowed_tools is not None:
-                packet["allowed_tools"] = sorted(endpoint.binding.allowed_tools)
-        elif isinstance(request.output, JsonOutput) and request.output.validate and schema is not None:
-            packet.update(schemas={"structured_output": schema},
-                          descriptions={"structured_output": _SUBMIT_DESCRIPTION})
+                          host={"url": endpoint.url, "authorization": "Bearer " + endpoint.token},
+                          **({} if allowed is None else {"allowed_tools": sorted(allowed)}))
+        elif isinstance(request.output, JsonOutput) and request.output.validate and request.schema is not None:
+            packet.update(schemas={"structured_output": request.schema}, descriptions={
+                "structured_output": "Submit the final result. Call this tool alone as your final action."})
         if self._context is not None:
             packet["source_root"] = str(cwd)
         if self._settings.hosted_read_only:
             packet.update(hosted_read_only=True, hosted_model={"provider": provider, "id": self.model})
         return packet
-
-    def _plan(self, cwd: Path, request: AgentRequest, endpoint: McpHostEndpoint | None,
-              stack: AsyncExitStack) -> PiPlan:
-        native = _native_output(request)
-        selection, provider, thinking = self._selection(cwd)
-        system, prompt = _texts(request, native=native)
-        tools = [*_READ_ONLY_TOOLS, *(sorted(request.host_tools.host_tools) if request.host_tools else ()),
-                 *(["structured_output"] if native else [])]
-        resume, session = _session(request)
-        packet = self._packet(cwd, request, endpoint, provider)
-        env = self._environment(provider)
-        private = partial(private_file, stack, prefix="daydream-pi-", suffix=".txt")
-        env["DAYDREAM_PI_PACKET"] = str(private(json.dumps(packet, ensure_ascii=False)))
-        extension = stack.enter_context(as_file(files("daydream.backends").joinpath("pi_extension.ts")))
-        hosted = ["--no-approve", "--no-mcp", "--no-prompt-templates", "--no-themes"]
-        argv = ["pi", "--mode", "json", *(hosted if self._settings.hosted_read_only else []), *selection,
-                *(["--no-context-files"] if self._context else []), "--append-system-prompt", str(private(system)),
-                *self._scope(request, tools, session, native=native), "--extension", str(extension),
-                f"@{private(prompt)}"]
-        controls = RequestControls("pi", read_only=request.read_only, persist_session=request.persist_session,
-                                   resumed=resume is not None, tool_count=len(tools) if request.read_only else None,
-                                   native_schema=None if request.schema is None else native,
-                                   host_tools=request.host_tools is not None)
-        event = RequestEvent(prompt=prompt, controls=controls, system_prompt=system,
-                             model_name=self._model_override if self._context else self.model, provider_name=provider,
-                             session_id=session, reasoning_effort=thinking, output_schema=request.schema)
-        process_cwd = self._context.source if self._context is not None else cwd
-        agent_dir = env.get("PI_CODING_AGENT_DIR") or str(self._settings.agent_dir or Path.home() / ".pi/agent")
-        literals = native_auth_literals(process_cwd / agent_dir)
-        return PiPlan(argv, env, process_cwd, prompt, system, packet, event, literals, native)
 
     def _scope(self, request: AgentRequest, tools: list[str], session: str | None, *, native: bool) -> list[str]:
         """Tool, session, skill and extension switches."""
@@ -373,45 +302,65 @@ class PiBackend:
                 *(["--session-id", session] if session else ["--no-session"]), "--no-skills",
                 *(["--no-extensions"] if read_only and (native or self._context) else [])]
 
+    def _stream(self, cwd: Path, request: AgentRequest, endpoint: McpHostEndpoint | None,
+                stack: AsyncExitStack) -> PiStream:
+        context, hosted = self._context, self._settings.hosted_read_only
+        native = isinstance(request.output, HostToolOutput) or (
+            isinstance(request.output, JsonOutput) and request.output.validate)
+        selection, provider, thinking = self._selection(cwd)
+        system, prompt = _texts(request, native=native)
+        tools = [*_READ_ONLY_TOOLS, *sorted(request.host_tools.host_tools if request.host_tools else ()),
+                 *(["structured_output"] if native else [])]
+        resume, session = _session(request)
+        env = self._environment(provider)
+        private = partial(private_file, stack, prefix="daydream-pi-", suffix=".txt")
+        env["DAYDREAM_PI_PACKET"] = str(private(json.dumps(self._packet(cwd, request, endpoint, provider),
+                                                           ensure_ascii=False)))
+        extension = stack.enter_context(as_file(files("daydream.backends").joinpath("pi_extension.ts")))
+        argv = ["pi", "--mode", "json", *(_HOSTED_FLAGS if hosted else []), *selection,
+                *(["--no-context-files"] if context else []), "--append-system-prompt", str(private(system)),
+                *self._scope(request, tools, session, native=native), "--extension", str(extension),
+                f"@{private(prompt)}"]
+        controls = RequestControls("pi", read_only=request.read_only, persist_session=request.persist_session,
+                                   resumed=resume is not None, tool_count=len(tools) if request.read_only else None,
+                                   native_schema=None if request.schema is None else native,
+                                   host_tools=request.host_tools is not None)
+        event = RequestEvent(prompt=prompt, controls=controls, system_prompt=system,
+                             model_name=self._model_override if context else self.model, provider_name=provider,
+                             session_id=session, reasoning_effort=thinking, output_schema=request.schema)
+        process_cwd = context.source if context is not None else cwd
+        agent_dir = env.get("PI_CODING_AGENT_DIR") or str(self._settings.agent_dir or Path.home() / ".pi/agent")
+        plan = PiPlan(SpawnSpec(argv, env, process_cwd, merge_stderr=True), event,
+                      _auth_literals(process_cwd / agent_dir), native, hosted,
+                      (self._settings.response_idle_timeout_s, self._execution.stream_idle_timeout_s))
+        return PiStream(plan, request, endpoint)
+
     async def execute(self, cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
         """Yield Pi events; a turn error raises PiError and stdout silence a retryable StreamStalledError."""
-        lifecycle = current_lifecycle()
+        lifecycle, binding = current_lifecycle(), request.host_tools
         if lifecycle is not None:
             lifecycle.activate("pi")
-        binding = request.host_tools
         if self._settings.hosted_read_only:
             check_hosted_request(request, bound=self._context is not None)
         self._check_context()
         async with AsyncExitStack() as stack:
-            endpoint = await self._open_host(cwd, request, stack) if binding is not None else None
-            plan = self._plan(cwd, request, endpoint, stack)
+            endpoint = None
             if binding is not None:
-                binding.prompt_bytes = len(plan.system_prompt.encode()) + len(plan.prompt.encode())
-            yield plan.request
+                assert isinstance(request.output, HostToolOutput)
+                binding.configure_schema(request.output.schema)
+                endpoint = await stack.enter_async_context(
+                    binding.attempt(lambda b: McpHostEndpoint(b, native_owner="Pi")))
+                await self._require_versions(binding.deadline, self._context.source if self._context else cwd)
+            stream = self._stream(cwd, request, endpoint, stack)
+            if binding is not None:
+                binding.prompt_bytes = len(f"{stream.event.system_prompt}{stream.event.prompt}".encode())
+            yield stream.event
             self._check_context()
-            stream = PiStream(plan, request, self._settings, idle_s=self._execution.stream_idle_timeout_s,
-                               endpoint=endpoint)
             async for event in self._driver.run(stream):
                 yield event
-        if binding is not None:
-            self._require_settled_host(binding)
-
-    async def _open_host(self, cwd: Path, request: AgentRequest, stack: AsyncExitStack) -> McpHostEndpoint:
-        binding = request.host_tools
-        assert binding is not None
-        assert isinstance(request.output, HostToolOutput)
-        binding.configure_schema(request.output.schema)
-        endpoint = await stack.enter_async_context(binding.attempt(lambda b: McpHostEndpoint(b, native_owner="Pi")))
-        source = self._context.source if self._context is not None else cwd
-        await self._require_versions(source, self._execution.child_environment(), binding.deadline)
-        return endpoint
-
-    @staticmethod
-    def _require_settled_host(binding: HostToolBinding) -> None:
-        if not binding.cleanup_complete:
-            raise PiError("Native host endpoint cleanup did not complete", category="STREAM_TRUNCATION",
-                          retryable=True)
-        if not binding.accepted:
+        if binding is not None and not binding.cleanup_complete:
+            raise PiError("Native host endpoint cleanup did not complete", category="STREAM_TRUNCATION", retryable=True)
+        if binding is not None and not binding.accepted:
             # A settled turn that neither submitted nor failed: one fresh retry, then missing_output.
             raise UnsubmittedTurn("Pi completed its turn without an accepted structured_output submission")
 
