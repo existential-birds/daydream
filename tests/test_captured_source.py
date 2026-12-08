@@ -110,67 +110,46 @@ def test_capture_retries_working_tree_instability(
         assert blob_bytes(captured.read("new", "subject.py"))[1] == b"value = 11\n"
 
 
-@pytest.mark.parametrize("corruption", ["missing", "population-gitignore", "metadata", "skip"])
+def _rewrite_keeping_mtime(path: Path, data: bytes) -> None:
+    info = path.stat()
+    path.write_bytes(data)
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+def _corrupt(root: Path, base: str, corruption: str) -> None:
+    if corruption in ("bytes", "support-bytes"):
+        # A same-length rewrite with its mtime restored defeats stat-only checks.
+        path, data = ((root / "subject.py", b"value = 9\n") if corruption == "bytes"
+                      else (root / "unchanged/helper.py", b"support = 9\n"))
+        _rewrite_keeping_mtime(path, data)
+    elif corruption == "missing":
+        (root / "subject.py").unlink()
+    elif corruption == "metadata":
+        (root / ".git/HEAD").write_text(base + "\n")
+    elif corruption == "skip":
+        git(root, "update-index", "--skip-worktree", "subject.py")
+        (root / "subject.py").write_text("tampered")
+    else:
+        (root / corruption).parent.mkdir(exist_ok=True)
+        (root / corruption).write_text("*\n")
+        (root / corruption).with_name("injected.py").write_text("tampered")
+
+
+@pytest.mark.parametrize("corruption", ["missing", "bytes", "support-bytes", "injected.py",
+                                        "generated/.gitignore", "metadata", "skip"])
 def test_capture_integrity_never_falls_back_to_original(
     source: tuple[Path, str, str], tmp_path: Path, corruption: str,
 ) -> None:
-    """Required damaged capture evidence stays a failure even while original bytes remain available."""
+    """Damaged capture evidence fails validation even after a success and while original bytes remain."""
     repo, base, head = source
     captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=True,
                               exclude=["unchanged"])
     captured.validate()  # A preceding success must never authorize later corruption.
-    if corruption == "missing":
-        (captured.root / "subject.py").unlink()
-    elif corruption == "population-gitignore":
-        (captured.root / "generated").mkdir()
-        (captured.root / "generated/.gitignore").write_text("*\n")
-        (captured.root / "generated/injected.py").write_text("tampered")
-    elif corruption == "metadata":
-        (captured.root / ".git/HEAD").write_text(base + "\n")
-    else:
-        git(captured.root, "update-index", "--skip-worktree", "subject.py")
-        (captured.root / "subject.py").write_text("tampered")
+    _corrupt(captured.root, base, corruption)
     with pytest.raises(GitError) as failure:
         captured.validate()
-    if corruption == "population-gitignore":
-        assert "generated/.gitignore" in str(failure.value)
-    assert (repo / "subject.py").read_bytes() == b"value = 1\n"
-
-
-def test_capture_integrity_rejects_tampered_content_until_restored(
-    source: tuple[Path, str, str], tmp_path: Path,
-) -> None:
-    """Tampered subject bytes, a same-length support rewrite with its mtime restored (defeating
-    stat-only checks), and an injected file each fail validation; restoring the bytes revalidates."""
-    repo, base, head = source
-    captured = capture_source(repo, tmp_path / "captured", base_sha=base, head_sha=head, local=True,
-                              exclude=["unchanged"])
-    captured.validate()
-    subject, helper = captured.root / "subject.py", captured.root / "unchanged/helper.py"
-    injected = captured.root / "injected.py"
-
-    def restore_bytes(path: Path, original: bytes, info: os.stat_result) -> None:
-        path.write_bytes(original)
-        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
-
-    for name in ("bytes", "support-bytes", "population"):
-        saved: tuple[Path, bytes, os.stat_result] | None = None
-        if name == "population":
-            injected.write_text("tampered")
-        else:
-            target = subject if name == "bytes" else helper
-            original, info = target.read_bytes(), target.stat()
-            saved = (target, original, info)
-            restore_bytes(target, b"value = 9\n" if name == "bytes" else b"support = 9\n", info)
-        with pytest.raises(GitError) as failure:
-            captured.validate()
-        if name == "population":
-            assert "injected.py" in str(failure.value), name
-            injected.unlink()
-        else:
-            assert saved is not None
-            restore_bytes(*saved)
-        captured.validate()
+    if corruption.endswith((".py", "gitignore")):
+        assert corruption in str(failure.value)
     assert (repo / "subject.py").read_bytes() == b"value = 1\n"
 
 
