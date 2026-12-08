@@ -7,7 +7,8 @@ without an artifact session is a standalone run that writes the public checkout,
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from types import MappingProxyType
+from typing import TYPE_CHECKING, assert_never
 
 from daydream import github_app
 from daydream.backends import Backend, BackendExecutionInput, create_backend
@@ -16,7 +17,17 @@ from daydream.git.models import GitError, RepoId
 from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
 from daydream.review_profile import ResolvedProfile, build_default_profile
-from daydream.run_spec import DiscoverRepo, FixLoopMode, FlowMode, ModelPolicy, PinnedRepo, PRCommentMode, RunSpec
+from daydream.run_spec import (
+    DiscoverRepo,
+    FindingsExportMode,
+    FixLoopMode,
+    FlowMode,
+    LocalReviewMode,
+    ModelPolicy,
+    PinnedRepo,
+    PRCommentMode,
+    RunSpec,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -34,6 +45,10 @@ class BackendInputs:
 
     default: BackendExecutionInput
     by_backend: Mapping[str, BackendExecutionInput | None] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Snapshot the caller's mapping read-only: later caller mutation never changes a run's inputs."""
+        object.__setattr__(self, "by_backend", MappingProxyType(dict(self.by_backend)))
 
     def for_backend(self, name: str) -> BackendExecutionInput | None:
         return self.by_backend.get(name, self.default)
@@ -86,9 +101,15 @@ class GitHubTarget:
 
 def posts_to_github(spec: RunSpec, repo: RepoConfig) -> bool:
     """Whether the run may write to GitHub, which decides whether an App session mints a token."""
-    if isinstance(spec.mode, FlowMode):
-        return spec.mode.posts_to_github(repo)
-    return isinstance(spec.mode, PRCommentMode | FixLoopMode)
+    match spec.mode:
+        case FlowMode():
+            return spec.mode.posts_to_github(repo)
+        case PRCommentMode() | FixLoopMode():
+            return True
+        case LocalReviewMode() | FindingsExportMode():
+            return False
+        case unreachable:  # a new mode must decide explicitly
+            assert_never(unreachable)
 
 
 def resolve_github_session(

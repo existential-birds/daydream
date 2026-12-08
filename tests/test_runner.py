@@ -267,7 +267,9 @@ async def test_runner_injected_execution_reaches_a_real_review_with_one_backend_
               "ANTHROPIC_API_KEY": "factory-owned-private-key", "DAYDREAM_PI_RETRY_ATTEMPTS": "0"}
     backend_input = BackendExecutionInput.from_environment(source, backend=backend_name)
     github_input = GitHubExecutionInput(EnvTokenAuth(token="execution-token"))
-    execution = runner.RunnerExecutionInput(BackendInputs(backend_input), github_input)
+    overrides: dict[str, BackendExecutionInput | None] = {}
+    execution = runner.RunnerExecutionInput(BackendInputs(backend_input, overrides), github_input)
+    overrides[backend_name] = None  # Caller mutation after construction never changes the run's inputs.
     created: list[tuple[StubBackend, object]] = []
     fake_gh.set_response("GET", "user", {"login": login})
 
