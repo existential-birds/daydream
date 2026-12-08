@@ -46,17 +46,16 @@ PRIOR = {".daydream/deep/prior.txt": b"prior deep\n", ".daydream/runs/earlier/ev
 
 @pytest.fixture
 def repo(git_repo: Path) -> Path:
-    """A checkout holding an earlier run's public tree."""
     for relative, content in PRIOR.items():
         (git_repo / relative).parent.mkdir(parents=True, exist_ok=True)
         (git_repo / relative).write_bytes(content)
     return git_repo
 
 
-def _session(repo: Path, publication: PublicationTarget = HIDE, session_id: str = "run-1",
-             bundle: Path | None = None) -> AbstractAsyncContextManager[ArtifactSession]:
+def _session(repo: Path, publication: PublicationTarget = HIDE,
+             session_id: str = "run-1") -> AbstractAsyncContextManager[ArtifactSession]:
     return open_artifact_session(repo, session_id=session_id, owner=resolve_private_workspace_owner(repo),
-                                 publication=publication, bundle=bundle)
+                                 publication=publication)
 
 
 def _document(path: Path, trajectory_id: str, session_id: str) -> TrajectoryDocumentReference:
@@ -200,23 +199,6 @@ async def test_hosted_output_dir_isolates_publication(repo: Path, tmp_path: Path
     with pytest.raises(ArtifactVisibilityError, match="initially absent"):
         async with _session(repo, HostedOutputDir(output), session_id="run-2"):
             pass
-
-
-async def test_bundle_and_findings_publish_only_at_finalization(repo: Path, tmp_path: Path) -> None:
-    dump, findings = tmp_path.parent / f"{tmp_path.name}-dump", tmp_path.parent / f"{tmp_path.name}-out/f.json"
-    dump.mkdir()
-    (dump / "unrelated.txt").write_bytes(b"keep\n")
-    async with _session(repo, PublicCheckoutTarget(hide_during_run=False), bundle=dump) as session:
-        assert (repo / ".review-output.md").exists()  # a model working elsewhere sees no reason to hide it
-        route = session.register_destination(findings)
-        route.write_path.parent.mkdir(parents=True)
-        route.write_path.write_bytes(b"{}\n")
-        frozen = _freeze(session)
-        (session.bundle_stage(frozen) / "bundle.txt").write_bytes(b"x")
-        assert not any(path.exists() for path in (findings, dump / "bundle.txt"))
-        session.finalize(frozen, action="publish")
-    assert findings.read_bytes() == b"{}\n"
-    assert {path.name: path.read_bytes() for path in dump.iterdir()} == {"unrelated.txt": b"keep\n", "bundle.txt": b"x"}
 
 
 async def test_freeze_checks_prefixes_in_place(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:

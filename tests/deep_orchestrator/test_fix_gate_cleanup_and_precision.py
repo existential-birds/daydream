@@ -14,10 +14,11 @@ from daydream.deep.orchestrator import perform_cleanup
 from daydream.git.models import GitTimeoutError
 from daydream.git.repo import GitRepo
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
-from daydream.run_spec import FixLoopMode, Presentation
-from tests.harness.git_helpers import commit, git, init_repo, work_context
+from daydream.run_spec import FixLoopMode, Interactive, Presentation
+from daydream.runner import run
+from tests.harness.git_helpers import repo_with_main, work_context
 from tests.harness.specs import make_deep_run, make_session, make_spec
-from tests.test_deep_orchestrator import _force_interactive, _install_stub_backend, _run_deep, _silence
+from tests.harness.stub_backend import force_interactive, install_stub_backend, silence
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -32,23 +33,17 @@ def test_closed_stdin_resolves_a_gate_prompt_to_its_safe_default(monkeypatch: py
         if isinstance(answer, BaseException):
             raise answer
         return answer
-
     monkeypatch.setattr("builtins.input", scripted_input)
-    output = StringIO()
-    console = Console(file=output, width=200)
-    context = resolve_run_context()
-    choices = [context.choice("Apply fixes?", default="n", safe_default="n", console=console) for _ in range(3)]
+    console = Console(file=(output := StringIO()), width=200)
+    choices = [resolve_run_context().choice("Apply fixes?", default="n", safe_default="n", console=console)
+               for _ in range(3)]
     assert choices == ["n", "n", "y"]
     assert "stdin closed (EOF)" in output.getvalue()
 
 
 async def test_cleanup_removes_the_review_report_only_when_enabled(tmp_path: Path) -> None:
     """Explicit cleanup flags win; otherwise the run policy decides, and unattended runs keep the report."""
-    repo = tmp_path / "cleanup"
-    init_repo(repo)
-    (repo / "a.py").write_text("A = 1\n")
-    git(repo, "add", "a.py")
-    commit(repo, "base")
+    repo = repo_with_main(tmp_path, "cleanup")
     ctx = make_deep_run(make_session(work_context(repo, run_id="session-current"),
                                      spec=make_spec(repo, FixLoopMode())))
     report = ctx.session.work.repo / REVIEW_OUTPUT_FILE
@@ -64,17 +59,15 @@ async def test_cleanup_removes_the_review_report_only_when_enabled(tmp_path: Pat
 async def test_deep_run_reports_persistent_git_timeout_distinctly(
     multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _silence(monkeypatch)
-    _force_interactive(monkeypatch)
-    _install_stub_backend(monkeypatch, multi_stack_target)
+    silence(monkeypatch)
+    force_interactive(monkeypatch)
+    install_stub_backend(monkeypatch, multi_stack_target)
 
     def always_timeout(*_args: object, **_kwargs: object) -> str:
         raise GitTimeoutError("git diff main...HEAD timed out after 30s (3 attempts)")
-
     monkeypatch.setattr(GitRepo, "diff", always_timeout)
     errors: list[str] = []
     monkeypatch.setattr("daydream.deep.orchestrator.print_error", lambda _c, title, *_a: errors.append(title))
-    assert await _run_deep(multi_stack_target) == 1
-    # The timeout-specific title, never the misleading base-branch error.
+    assert await run(make_spec(multi_stack_target, FixLoopMode(), interaction=Interactive())) == 1
     assert "Git Timeout" in errors
     assert "Git Error" not in errors

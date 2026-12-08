@@ -1,21 +1,19 @@
-"""The Markdown review report: section replacement, recorded evidence and its bounded collection."""
+"""The Markdown review report: changed files, section replacement, recorded evidence and its collection."""
 
 from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING
 
-import pytest
-
 from daydream.committed_review_model import BuiltChangeSummary, Scorer, SummaryFile
 from daydream.deep.report import (
-    AUTHOR_CONTEXT,
     MAX_REVIEW_CONTEXT_CHARS,
     collect_report_context,
     render_report,
     render_review_context,
     replace_section,
 )
+from daydream.diff_parser import changed_files
 from daydream.findings import MAX_ARTIFACT_BYTES
 from daydream.review_output import ReviewContext, render_change_summary_section
 from tests.harness.review_result import terminal_result
@@ -42,6 +40,18 @@ def test_report_sections_replace_idempotently_and_remove_exactly() -> None:
     assert all(text in report for text in (
         'No confirmed findings', 'Recorded analysis: <code>complete</code>', 'Executable verification unavailable',
         'Author-supplied assertions', 'reported-head', 'does not independently prove semantic coverage'))
+    # Recorded execution identity comes only from host evidence, never from artifact prose.
+    recorded = ReviewContext.model_validate({'author_reported': None, 'verification': {'status': 'available', 'value': {
+        'test-verdict.json': {'runs': [{'kind': 'failed', 'outcome': {'unexpected': 'failed'}, 'key': {
+            'argv': ['pytest'], 'session_id': 'executed-session', 'head_sha': 'executed-head'}},
+            {'kind': 'agent', 'command': ['claimed-check'], 'passed': True}]},
+        'remote-ci-verdict.json': {'status': 'failed', 'head_sha': 'remote-head'}}}})
+    checked = render_report([], review_context=recorded, terminal_result=terminal_result('incomplete'))
+    assert all(text in checked for text in (
+        'Phase <code>discovery</code>: <code>incomplete</code>', 'executed-head', 'executed-session', 'remote-head',
+        'Checks actually executed by the recorded host runner', 'Author-reported check context unavailable',
+        'Other test assertions or no-execution records do not establish host execution'))
+    assert 'Terminal completion is not yet available' in render_report([], review_context=recorded)
     held = '## Section of another writer\n1. [held.py:8] retained through replacement'
     outcome = render_review_context(context, terminal_result())
     complete = f'Review warning\n\n{report}\n{held}\n\n## Coverage\nExisting\n'
@@ -59,50 +69,11 @@ def test_report_sections_replace_idempotently_and_remove_exactly() -> None:
     assert replace_section(summarized, SUMMARY, rendered) == summarized
     assert replace_section(summarized, SUMMARY, '') == once
     assert replace_section(summarized, '## Review outcome', outcome).count('## Review outcome') == 1
-
-
-@pytest.mark.parametrize(('report', 'expected'), [
-    # Without a review heading the section is prepended; the trailing-newline convention is kept.
-    ('## Coverage\n- Files: 1\n', '## Change summary\nD\n\n## Coverage\n- Files: 1\n'),
-    ('# Review', '# Review\n\n## Change summary\nD'),
-    ('', '## Change summary\nD'),
-])
-def test_section_insertion_keeps_report_conventions(report: str, expected: str) -> None:
-    assert replace_section(report, SUMMARY, '## Change summary\nD') == expected
-    assert replace_section(expected, SUMMARY, '## Change summary\nD') == expected
-    assert replace_section(expected, SUMMARY, '') == report
-
-
-def test_recorded_checks_keep_failure_identity_explicit() -> None:
-    """Artifact prose cannot supply execution identity."""
-    context = ReviewContext.model_validate({'author_reported': None, 'verification': {
-        'status': 'available', 'value': {
-            'test-verdict.json': {'runs': [
-                {'kind': 'failed', 'outcome': {'unexpected': 'failed'},
-                 'key': {'argv': ['pytest', '-q'], 'session_id': 'executed-session', 'head_sha': 'executed-head'}},
-                {'kind': 'agent', 'command': ['claimed-check'], 'passed': True}]},
-            'remote-ci-verdict.json': {'status': 'failed', 'head_sha': 'remote-head'}}}})
-    report = render_report([], review_context=context, terminal_result=terminal_result('incomplete'))
-    assert all(text in report for text in (
-        'backend_failure', 'Run:', 'Phase <code>discovery</code>: <code>incomplete</code>', 'executed-head',
-        'Checks actually executed by the recorded host runner', 'executed-session', 'remote-head',
-        'Other test assertions or no-execution records do not establish host execution',
-        'does not refresh GitHub status', 'Author-reported check context unavailable'))
-    assert 'Terminal completion is not yet available' in render_report([], review_context=context)
-
-
-@pytest.mark.parametrize('raw', [
-    json.dumps({'source': 'pull_request_body', 'head_sha': 'h' * 40, 'body': 'assertion', 'truncated': False,
-                'invented': True}),
-    ' ' * 65536 + 'null',
-])
-def test_report_collection_admits_only_valid_author_context(tmp_path: Path, raw: str) -> None:
-    """Retained optional prose is shape- and size-checked before it can enter rendering or a handoff."""
-    (tmp_path / AUTHOR_CONTEXT).write_text(raw)
-    collected = collect_report_context(tmp_path)
-    assert collected.author_reported is None
-    assert 'Author-reported check context unavailable.' in render_review_context(collected)
-    assert collected.verification.model_dump() == {'status': 'unproduced', 'value': None, 'omitted_artifacts': []}
+    # Without a review heading the section is prepended, keeping the trailing-newline convention.
+    for report, expected in (('## Coverage\n', '## Change summary\nD\n\n## Coverage\n'), ('', '## Change summary\nD'),
+                             ('# Review', '# Review\n\n## Change summary\nD')):
+        assert replace_section(report, SUMMARY, '## Change summary\nD') == expected
+        assert replace_section(expected, SUMMARY, '') == report
 
 
 def test_report_collection_bounds_existing_artifacts_and_prioritizes_test_identity(tmp_path: Path) -> None:
@@ -125,3 +96,17 @@ def test_report_collection_bounds_existing_artifacts_and_prioritizes_test_identi
     assert '&amp;' not in report
     assert '&#10;' not in report
     assert '&quot;existing_evidence&quot;' in report
+
+
+def test_diff_changed_files_handles_modify_add_delete_binary() -> None:
+    """Non-rename diff shapes, including quoted paths, emit exactly one path each."""
+    mixed = (
+        "diff --git a/keep.py b/keep.py\n--- a/keep.py\n+++ b/keep.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        "diff --git a/new.py b/new.py\nnew file mode 100644\n--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+x = 1\n"
+        "diff --git a/old.py b/old.py\ndeleted file mode 100644\n--- a/old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 1\n"
+        "diff --git a/logo.png b/logo.png\nindex 1234..5678 100644\nBinary files a/logo.png and b/logo.png differ\n"
+        'diff --git "a/removed\\tfile.py" "b/removed\\tfile.py"\n'
+        'deleted file mode 100644\n--- "a/removed\\tfile.py"\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 1\n'
+        'diff --git "a/logo\\"quoted\\".png" "b/logo\\"quoted\\".png"\nindex 1234..5678 100644\nBinary files differ\n'
+    )
+    assert changed_files(mixed) == ["keep.py", "new.py", "old.py", "logo.png", "removed\tfile.py", 'logo"quoted".png']

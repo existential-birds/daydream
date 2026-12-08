@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import shutil
 import stat
 import sys
 from pathlib import Path
@@ -12,9 +13,10 @@ from typing import Any
 
 import pytest
 
+from daydream.file_group_budget import FileGroupBudget
 from daydream.fix import finalize as cp
-from daydream.fix.confine import FixCycle, FixFootprintEvent, confine
-from daydream.fix.dispatch import group_items
+from daydream.fix.confine import AuthorizedFixFootprint, FixCycle, FixFootprintEvent, confine
+from daydream.fix.dispatch import FixIsolationRound
 from daydream.fix.heal import Healer, classify_repair
 from daydream.fix.models import (
     ExecutionKey,
@@ -39,7 +41,8 @@ from daydream.repo_config import TestConfig
 from daydream.repository_paths import InvalidRepositoryFilePath
 from daydream.review_budget import ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from tests.harness.git_helpers import commit, git, init_repo, work_context, write_and_stage
+from tests.harness.fake_clock import FakeClock
+from tests.harness.git_helpers import bare_remote, commit, git, init_repo, work_context, write_and_stage
 
 _FACTS = PackageFacts(runner=None, interpreter=None, config_digest="d" * 64)
 
@@ -54,10 +57,7 @@ def _item(uid: str, file: str, *related: str, number: int = 1) -> FixItem:
 
 
 def _seed(repo: Path, files: dict[str, bytes]) -> None:
-    for name, content in files.items():
-        (repo / name).parent.mkdir(parents=True, exist_ok=True)
-        (repo / name).write_bytes(content)
-    git(repo, "add", ".")
+    write_and_stage(repo, dict[str, str | bytes](files))
     commit(repo, "seed")
 
 
@@ -68,10 +68,8 @@ def _hook(repo: Path, name: str, body: str) -> None:
 
 
 def _feature_remote(repo: Path, tmp_path: Path) -> Path:
-    remote = tmp_path / "remote.git"
-    git(tmp_path, "init", "--bare", "-q", str(remote))
     git(repo, "checkout", "-q", "-b", "feature")
-    return remote
+    return bare_remote(tmp_path / "remote.git")
 
 
 def _cycle(repo: Path, reviewed: set[str], items: list[FixItem] | None = None) -> FixCycle:
@@ -175,7 +173,6 @@ def test_enforce_footprint_restores_outside_edits_and_protected_untracked_state_
     (git_repo / "outside.txt").write_bytes(b"unrelated\n")
     residual = git_repo / "odd\n$(ignored).txt"
     residual.write_bytes(b"remove me")
-
     assert confine(cycle, phase="fix", round_number=1)
     assert (git_repo / "allowed.txt").read_bytes() == b"authorized\n"
     assert (scratch.read_bytes(), stat.S_IMODE(scratch.stat().st_mode)) == (b"\x00user-bytes\xff", 0o640)
@@ -203,7 +200,6 @@ def test_restore_generated_restores_existing_output_and_manifests_but_approves_n
     (git_repo / "migrations/0002_new.sql").write_bytes(b"-- new migration\n")
     (git_repo / ".daydream").mkdir()
     (git_repo / ".daydream/scratch.sql").write_bytes(b"-- private\n")
-
     assert confine(cycle, phase="test_heal", round_number=None)
     assert [event.path for event in cycle.footprint.events if event.action == "restore"] == [
         "Cargo.lock", "Cargo.toml", "migrations/0001_init.sql", "src/client.py"]
@@ -266,12 +262,48 @@ def test_gitlinks_dirty_ones_are_untouchable_and_a_moved_pre_run_checkout_is_res
     assert any(event.path == "dependency" and "gitlink" in event.reason for event in cycle.footprint.events)
 
 
-def test_group_items_unions_overlapping_footprints_transitively_in_severity_order(git_repo: Path) -> None:
-    """Items sharing any authorized path, directly or through a chain, are fixed by one writer."""
-    _seed(git_repo, dict.fromkeys(("a.py", "b.py", "c.py", "d.py"), b"x\n"))
-    items = [_item("1", "a.py"), _item("2", "d.py"), _item("3", "c.py", "b.py"), _item("4", "b.py", "a.py")]
-    groups = group_items(items, _cycle(git_repo, set(), items).footprint)
-    assert [[item.item_uid for item in group] for group in groups] == [["1", "3", "4"], ["2"]]
+def test_isolation_round_undoes_parent_writes_through_any_path_type_then_imports_only_the_assigned_fix(
+    multi_stack_target: Path, tmp_path: Path,
+) -> None:
+    """Parent writes through symlinks, modes, ignored owner files and the index are undone; an owner-deleted
+    tracked directory stays deleted; only the assigned retained fix is imported."""
+    target, outside = multi_stack_target, tmp_path / "external.txt"
+    _seed(target, {"pkg/owner.py": b"owner source\n", ".gitignore": b"owner.env\nhidden.py\n", "gone/removed.py": b"x"})
+    shutil.rmtree(target / "gone")
+    (target / "owner.env").write_bytes(b"private ignored owner bytes\x00")
+    outside.write_text("external owner content\n")
+    (target / "owner-link").symlink_to(outside)
+    originals = {name: (target / name).read_bytes() for name in ("README.md", "api.py")}
+    (target / "README.md").write_text("owner staged edit\n")
+    git(target, "add", "README.md")
+    (target / "README.md").write_bytes(originals["README.md"])
+    index_before = worktree_state.snapshot_raw_index(target)
+    item = _item("item:1", "App.tsx")
+    footprint = AuthorizedFixFootprint.build(target, {"api.py", "App.tsx", "README.md"}, [item])
+    with FixIsolationRound(work_context(target, run_id="isolation"), footprint) as isolation:
+        sibling, baseline = isolation.create_group(frozenset({"App.tsx"}))
+        (sibling.repo / "App.tsx").write_text("// retained assigned fix\n")
+        (sibling.repo / "api.py").write_text("unassigned sibling write\n")
+        isolation.retain_group(sibling.repo, frozenset({"App.tsx"}), baseline)
+        (target / "README.md").unlink()
+        (target / "README.md").symlink_to(outside)
+        shutil.rmtree(target / "pkg")
+        (target / "pkg").symlink_to(tmp_path)
+        (target / "api.py").write_text("hidden unauthorized write\n")
+        (target / "api.py").chmod(0o600)
+        (target / "owner.env").write_text("overwritten ignored owner file\n")
+        (target / "hidden.py").write_text("new ignored source\n")
+        git(target, "add", "App.tsx")
+    assert worktree_state.snapshot_raw_index(target) == index_before
+    assert {name: (target / name).read_bytes() for name in originals} == originals
+    assert stat.S_IMODE((target / "api.py").stat().st_mode) == 0o644
+    assert (target / "pkg/owner.py").read_text() == "owner source\n"
+    assert (target / "owner.env").read_bytes() == b"private ignored owner bytes\x00"
+    assert not (target / "hidden.py").exists()
+    assert not (target / "gone").exists()
+    assert ((target / "owner-link").is_symlink(), outside.read_text()) == (True, "external owner content\n")
+    assert (target / "App.tsx").read_text() == "// retained assigned fix\n"
+    assert {event.path for event in isolation.footprint.events if event.reason.startswith("discarded")} == {"api.py"}
 
 
 def _failed(output: str = "1 failed") -> TestFailed:
@@ -313,7 +345,6 @@ async def test_heal_loop_bounds_repairs_and_only_passes_on_a_green_suite(
 
     async def repair(_self: Healer, _run: TestFailed) -> object:
         return next(scripted_turns)
-
     monkeypatch.setattr("daydream.fix.heal.run_suite", suite)
     monkeypatch.setattr(Healer, "repair", repair)
     monkeypatch.setattr("daydream.run_context._prompt_user", lambda *_args: next(replies))
@@ -328,6 +359,17 @@ async def test_heal_loop_bounds_repairs_and_only_passes_on_a_green_suite(
     if outcome == "failed":
         assert "the heal loop aborted" in handoff.read_text()
         assert handoff.read_text().count("changed a.py") == len(turns)
+
+
+def test_group_budget_items_outrank_wall_time_and_deadline_tracks_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    budget = FileGroupBudget(max_wall_seconds=0.0, max_serial_items=1)
+    budget.record_item()
+    assert budget.check() == "group_serial_item_limit"
+    fake = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
+    budget = FileGroupBudget(max_wall_seconds=600.0, max_serial_items=6)
+    assert (budget.deadline, budget.remaining(), budget.check()) == (1_600.0, 600.0, None)
+    fake.advance(601.0)
+    assert (budget.check(), budget.remaining()) == ("group_wall_budget_exceeded", 0.0)
 
 
 def test_repair_classification_lets_only_budget_cuts_continue() -> None:
@@ -360,7 +402,6 @@ async def test_fix_verdicts_default_to_unresolved_and_check_claims_need_declared
 
     async def ask(*_args: object, **_kwargs: object) -> object:
         return SimpleNamespace(output=next(replies))
-
     monkeypatch.setattr("daydream.fix.verify.agent.run_agent", ask)
     items = [FixItem(id=number, item_uid=f"u{number}", file="a.py", description=f"d{number}") for number in (1, 2, 3)]
     backend: Any = object()
