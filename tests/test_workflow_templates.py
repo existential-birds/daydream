@@ -16,7 +16,7 @@ import yaml
 
 from daydream import config
 from daydream.templates import render_workflow
-from tests.harness.workflows import job_steps, load_workflow, workflow_triggers
+from tests.harness.github import job_steps, load_workflow, workflow_triggers
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES_DIR = _REPO_ROOT / "daydream" / "templates" / "workflows"

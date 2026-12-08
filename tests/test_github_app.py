@@ -20,7 +20,7 @@ from daydream.github_app import (
     resolve_credentials,
     resolve_run_identity,
 )
-from tests.harness.rsa import generate_rsa_pem
+from tests.harness.github import generate_rsa_pem
 
 if TYPE_CHECKING:
     from pathlib import Path

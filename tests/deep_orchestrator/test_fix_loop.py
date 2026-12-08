@@ -17,10 +17,9 @@ from daydream.fix.models import FixItem, FixVerdict
 from daydream.git.models import GitError
 from daydream.run_spec import FixLoopMode, Interactive, PinnedPRTarget, PinnedRepo
 from daydream.runner import run
-from tests.harness.execution import host_test_command
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import git
-from tests.harness.specs import make_spec
+from tests.harness.specs import host_test_command, make_spec
 from tests.test_deep_orchestrator import (
     Mute,
     _add_bare_remote,

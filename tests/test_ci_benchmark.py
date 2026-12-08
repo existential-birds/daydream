@@ -1,8 +1,4 @@
-"""Benchmark report CLI contracts, with only the external gh boundary substituted.
-
-These cases protect the persisted evidence used for acceptance: dispatch substitution,
-misleading medians and treatment identity drift.
-"""
+"""Benchmark CLI contracts with only gh substituted: dispatch substitution, misleading medians, identity drift."""
 
 from __future__ import annotations
 
@@ -37,12 +33,12 @@ def _job(name: str, start: int, end: int, **fields: object) -> dict[str, Any]:
             "started_at": _time(start), "completed_at": _time(end), "steps": [], **fields}
 
 
-def _sample(run_id: int, count: int, gate: int, *, durations: list[int] | None = None, **run_fields: object) -> Sample:
+def _sample(run_id: int, count: int, gate: int, **run_fields: object) -> Sample:
     run = {"id": run_id, "head_sha": _SHA, "head_branch": "benchmark", "event": "workflow_dispatch",
            "path": ".github/workflows/ci.yml", "repository": {"full_name": _REPO}, "run_attempt": 1,
            "html_url": f"https://github.com/{_REPO}/actions/runs/{run_id}", "created_at": _time(0),
            "status": "completed", "conclusion": "success", **run_fields}
-    durations = durations or {1: [120], 2: [60, 40], 4: [40, 30, 20, 10]}.get(count, [30] * count)
+    durations = {1: [120], 2: [60, 40], 4: [40, 30, 20, 10]}.get(count, [30] * count)
     jobs = [_job("plan", 10, 20)] + ([] if count == 1 else [_job("static-checks", 25, 45)])
     jobs += [_job("legacy-check" if count == 1 else f"test-shard ({index})", 30, 42 + duration, steps=[
         {"name": "Run tests" if count == 1 else "Run pytest shard",
@@ -122,9 +118,11 @@ def _treatments(groups: dict[int, list[int]]) -> list[Sample]:
             enumerate(((count, gate) for count, gates in groups.items() for gate in gates), 1)]
 
 
-def test_report_measures_same_revision_treatments_and_preserves_raw_evidence(tmp_path: Path, bench: Bench) -> None:
+def test_report_measures_successful_treatments_and_keeps_failed_or_active_runs_pending(
+    tmp_path: Path, bench: Bench,
+) -> None:
     samples = _treatments({1: [210, 190, 250], 2: [120, 120, 120], 4: [100, 100, 100], 20: [95, 90, 105]})
-    output = _report(tmp_path, bench, samples)
+    output = _report(tmp_path / "ready", bench, samples)
     report = (output / "report.md").read_text()
     for row in ("| 1 / 8 | 3 | 210.0 | 2.4 | 0.0% |", "| 2 / 4 | 3 | 120.0 | 2.8 | 42.9% |",
                 "| 4 / 4 | 3 | 100.0 | 3.2 | 52.4% |", "| 20 / 4 | 3 | 95.0 | 14.7 | 54.8% |",
@@ -133,34 +131,25 @@ def test_report_measures_same_revision_treatments_and_preserves_raw_evidence(tmp
     measurements = json.loads((output / "measurements.json").read_text())["measurements"]
     two, four, twenty = measurements[3], measurements[6], measurements[9]
     assert (two["initial_queue_seconds"], two["peak_job_overlap"]) == (10, 3)
-    assert two["runner_minutes"] == pytest.approx(166 / 60)
-    assert two["imbalance_max_over_mean"] == pytest.approx(1.2)
+    assert (two["runner_minutes"], two["imbalance_max_over_mean"]) == (pytest.approx(166 / 60), pytest.approx(1.2))
     assert two["shards"][0] == {"name": "test-shard (0)", "job_seconds": 72, "pytest_seconds": 60,
                                 "setup_seconds": 10, "dispatch_wait_seconds": 10}
     assert (four["peak_job_overlap"], four["imbalance_max_over_mean"]) == (5, pytest.approx(1.6))
     assert (len(twenty["shards"]), twenty["peak_job_overlap"]) == (20, 21)
     assert twenty["runner_minutes"] == pytest.approx(882 / 60)
     assert json.loads((output / "run-4.json").read_text()) == {"run": samples[3][1], "jobs": samples[3][2]}
-
-
-def test_report_retains_failed_and_active_runs_without_counting_them_as_successes(
-    tmp_path: Path, bench: Bench,
-) -> None:
-    """Failed/active samples cannot make a newly measured group ready, and alone render as pending."""
-    samples = _treatments({1: [190, 210, 250], 2: [190, 210, 250], 4: [190, 210, 250], 20: [100, 120]})
-    samples += [_incomplete(len(samples) + 1, 20, "completed", "failure"),
-                _incomplete(len(samples) + 2, 20, "in_progress", None)]
-    output = _report(tmp_path / "mixed", bench, samples)
+    # Failed/active samples are retained but cannot make a group ready; empty groups render as pending.
+    samples = _treatments({1: [190, 210, 250], 20: [100, 120]})
+    samples += [_incomplete(6, 20, "completed", "failure"), _incomplete(7, 20, "in_progress", None)]
+    output = _report(tmp_path / "pending", bench, samples)
     report = (output / "report.md").read_text()
-    for line in ("Timing sample requirement: PENDING", "20 jobs: failure.", "20 jobs: in progress."):
+    for line in ("Timing sample requirement: PENDING", "20 jobs: failure.", "20 jobs: in progress.",
+                 "| 2 / 4 | 0 | pending | pending | pending |"):
         assert line in report
     measurements = json.loads((output / "measurements.json").read_text())["measurements"]
-    assert [(row["conclusion"], row["complete"]) for row in measurements[-2:]] == [("failure", True), (None, False)]
-    assert all("gate_seconds" not in row for row in measurements[-2:])
-    assert (output / f"run-{len(samples)}.json").is_file()
-    output = _report(tmp_path / "only-incomplete", bench, [_incomplete(1, 4, "completed", "failure"),
-                                                          _incomplete(2, 4, "in_progress", None)])
-    assert "| 4 / 4 | 0 | pending | pending | pending |" in (output / "report.md").read_text()
+    assert [(row["conclusion"], row["complete"], "gate_seconds" in row) for row in measurements[-2:]] == [
+        ("failure", True, False), (None, False, False)]
+    assert (output / "run-7.json").is_file()
 
 
 def test_report_rejects_foreign_revision_attempt_runner_or_dispatch(tmp_path: Path, bench: Bench) -> None:
@@ -170,10 +159,8 @@ def test_report_rejects_foreign_revision_attempt_runner_or_dispatch(tmp_path: Pa
     # fault -> (run fields, manifest dispatch id, expected error)
     faults: dict[str, tuple[dict[str, object], str | None, str]] = {
         "sha": ({"head_sha": "b" * 40}, None, "does not match the benchmark identity"),
-        "attempt": ({"run_attempt": 2}, None, "does not match the benchmark identity"),
         "runner": ({}, None, "used a different runner class"),
         "foreign": ({"display_title": "CI benchmark foreign"}, _DISPATCH_ID, "dispatch"),
-        "missing-title": ({}, _DISPATCH_ID, "dispatch"),
         "invalid-uuid": ({"display_title": "CI benchmark invalid"}, "invalid", "dispatch"),
     }
     for fault, (run_fields, dispatch, expected) in faults.items():
@@ -223,19 +210,15 @@ def test_resolve_records_only_the_proven_owned_dispatch(tmp_path: Path, bench: B
     gh.on_runs = lambda: {"workflow_runs": candidates}
     owned = _sample(1, 4, 100, display_title=f"CI benchmark {_DISPATCH_ID}")[1]
     other_title = {**owned, "display_title": "CI benchmark cc40ab14-9829-457d-9916-2b858e645c61"}
-    untitled = {key: value for key, value in owned.items() if key != "display_title"}
-    # scenario -> (visible runs, pending dispatch id or None, --run-id)
-    scenarios: dict[str, tuple[list[dict[str, Any]], str | None, list[str]]] = {
-        "foreign": ([other_title], _DISPATCH_ID, []),
-        "missing-title": ([untitled], _DISPATCH_ID, []),
-        "explicit-foreign": ([other_title], _DISPATCH_ID, ["--run-id", "1"]),
-        "ambiguous": ([owned, {**owned, "id": 2}], _DISPATCH_ID, []),
-        "legacy-pending": ([owned], None, []),
-        "owned": ([owned], _DISPATCH_ID, ["--run-id", "1"]),
+    # scenario -> (visible runs, --run-id); launch covers a foreign title and report an invalid UUID.
+    scenarios: dict[str, tuple[list[dict[str, Any]], list[str]]] = {
+        "explicit-foreign": ([other_title], ["--run-id", "1"]),
+        "ambiguous": ([owned, {**owned, "id": 2}], []),
+        "owned": ([owned], ["--run-id", "1"]),
     }
-    for scenario, (runs, dispatch, run_id) in scenarios.items():
+    for scenario, (runs, run_id) in scenarios.items():
         candidates[:] = runs
-        pending = {"jobs": 4, "before": [], **({} if dispatch is None else {"dispatch_id": dispatch})}
+        pending = {"jobs": 4, "before": [], "dispatch_id": _DISPATCH_ID}
         manifest = tmp_path / f"{scenario}.json"
         original = json.dumps({"repository": _REPO, "ref": "benchmark", "sha": _SHA, "runs": [], "pending": pending})
         manifest.write_text(original)

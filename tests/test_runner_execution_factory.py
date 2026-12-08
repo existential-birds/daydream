@@ -24,14 +24,14 @@ if TYPE_CHECKING:
 
 
 async def test_runner_injected_execution_reaches_a_real_review_with_one_backend_per_phase(
-    deep_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
+    feature_branch_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
     fake_gh: FakeGh,
 ) -> None:
     """An injected execution input owns every created backend and GitHub call, bypassing ambient App env.
 
     A phase's backend is created once and reused by every turn; the private key never reaches the trajectory.
     """
-    repo = deep_target
+    repo = feature_branch_repo
     backend_name, login = "claude", "execution-owner"
     source = {
         "PATH": os.environ["PATH"], "HOME": str(tmp_path / "execution-home"),

@@ -12,8 +12,7 @@ import pytest
 from daydream.git.models import GitError, SnapshotPreparationError
 from daydream.git.repo import GitRepo, clone
 from daydream.git.worktree_state import snapshot_index, writable_copy
-from tests.conftest import _make_repo_with_main
-from tests.harness.git_helpers import bare_remote, commit, git, init_repo, write_and_stage
+from tests.harness.git_helpers import bare_remote, commit, git, init_repo, repo_with_main, write_and_stage
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -102,7 +101,7 @@ def test_ref_remote_and_base_queries_fail_closed(tmp_path: Path, git_repo: Path)
 
 def test_update_refs_rejects_injectable_ref_names_before_shell_out(tmp_path: Path) -> None:
     """Invalid refs and OIDs never inject extra update-ref stdin commands; one bad ref aborts the batch."""
-    repo = GitRepo(_make_repo_with_main(tmp_path, name="update_refs_inject"))
+    repo = GitRepo(repo_with_main(tmp_path, name="update_refs_inject"))
     oid = repo.head_sha()
     good = {f"refs/heads/{name}": oid for name in ("unlock", "release/9.9", "topic.LOCK")}
     repo.update_refs(good)
@@ -119,7 +118,7 @@ def test_update_refs_rejects_injectable_ref_names_before_shell_out(tmp_path: Pat
 
 def test_feature_history_diff_and_publication_follow_the_same_commit_window(tmp_path: Path) -> None:
     """A real branch advances through empty, divergent and published states with one diff decoding."""
-    path = _make_repo_with_main(tmp_path)
+    path = repo_with_main(tmp_path)
     repo = GitRepo(path)
     git(path, "remote", "add", "origin", str(bare_remote(tmp_path / "remote.git")))
     original = [f"line {n}" for n in range(1, 31)]

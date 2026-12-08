@@ -1,8 +1,4 @@
-"""Execute real hooks in real Git worktrees with recording PATH shims.
-
-Pre-commit must lint staged Python bytes and raw paths, skip an empty scope,
-and propagate lint failure. Pre-push must scrub inherited Git environment
-so its gate cannot mutate the pushing worktree. Shims avoid external tools, Docker, and network."""
+"""Real hooks in real Git worktrees, with recording PATH shims in place of external tools."""
 
 from __future__ import annotations
 
@@ -14,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from tests.harness.git_helpers import git as _git
+from tests.harness.git_helpers import write_and_stage
 
 if TYPE_CHECKING:
     import pytest
@@ -50,16 +46,10 @@ def _run_with_shims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: li
     return proc, records
 
 
-def _stage_file(worktree: Path, relpath: str, content: str) -> None:
-    (worktree / relpath).parent.mkdir(parents=True, exist_ok=True)
-    (worktree / relpath).write_text(content, encoding="utf-8")
-    _git(worktree, "add", relpath)
-
-
 def test_pre_commit_lints_only_staged_python_bytes_and_propagates_failure(
     tmp_path: Path, linked_worktree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _main_repo, worktree = linked_worktree
+    worktree = linked_worktree[1]
     hook = worktree / "scripts" / "hooks" / "pre-commit"
     hook.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(_ROOT / "scripts" / "hooks" / "pre-commit", hook)
@@ -70,9 +60,8 @@ def test_pre_commit_lints_only_staged_python_bytes_and_propagates_failure(
     staged = {"daydream/spike_a.py": "x = 1\n", "tests/spike_b.py": "y = 2\n", "daydream/scope.py": "STAGED = 1\n",
               # NUL-delimited paths must bypass Git's C-quoting for non-ASCII names.
               "daydream/\u00e9t\u00e9.py": "x = 4\n"}
-    for path, content in {**staged, "notes.md": "not python\n", "scripts/out_of_scope.py": "y = 2\n",
-                          "mypy_stubs/out_of_scope.py": "z = 3\n"}.items():
-        _stage_file(worktree, path, content)
+    write_and_stage(worktree, {**staged, "notes.md": "not python\n", "scripts/out_of_scope.py": "y = 2\n",
+                               "mypy_stubs/out_of_scope.py": "z = 3\n"})
     # Only staged bytes may reach Ruff.
     (worktree / "daydream" / "scope.py").write_text("STAGED = import os  # unstaged experiment\n", encoding="utf-8")
     (worktree / "daydream" / "unstaged.py").write_text("z = 3\n", encoding="utf-8")
@@ -89,8 +78,7 @@ def test_pre_commit_lints_only_staged_python_bytes_and_propagates_failure(
 
 
 def test_pre_push_scrubs_inherited_git_env_from_the_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Inherited Git-local variables can redirect gate fixtures into the pushing worktree's index;
-    the hook must scrub them before the gate builds throwaway repositories."""
+    """Inherited Git-local variables would redirect gate fixtures into the pushing worktree's index."""
     monkeypatch.delenv("MAKEFLAGS", raising=False)
     monkeypatch.delenv("MFLAGS", raising=False)
     sentinels = {name: f"/sentinel/{name.lower()}" for name in _GIT_LOCAL_ENV}

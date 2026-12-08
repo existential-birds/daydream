@@ -27,13 +27,12 @@ from daydream.host_tools import HostToolRejected
 from daydream.review_result import review_warnings
 from daydream.run_spec import FindingsExportMode, FixLoopMode, PinnedPRTarget, PRCommentMode, RunMode
 from tests.deep_orchestrator.empty_synthesis_support import EmptyReviewBackend, empty_review_spec
-from tests.harness.console import collapse_panel_text
 from tests.harness.dataset import read_runs
-from tests.harness.git_helpers import bare_remote, git, init_repo
+from tests.harness.git_helpers import bare_remote, git, init_repo, tree_entries
 from tests.harness.review_agent import assignment_of, lookup
+from tests.harness.specs import collapse_panel_text
 from tests.harness.stub_backend import judge_packet
 from tests.harness.trajectory import read_trajectory
-from tests.harness.tree_manifest import tree_entries
 from tests.test_deep_orchestrator import _pin_findings_pr
 
 if TYPE_CHECKING:

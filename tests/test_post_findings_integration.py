@@ -15,9 +15,8 @@ from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.findings import write_findings_artifact
 from daydream.review_publish.models import PRInfo, parse_finding_markers
 from daydream.review_publish.publish import ReviewSubmission, review_body
-from tests.harness.console import collapse_panel_text as _console_text
 from tests.harness.review_result import findings_artifact
-from tests.harness.scripts import cli_main
+from tests.harness.specs import cli_main, collapse_panel_text as _console_text
 from tests.test_findings import immutable_findings_artifact
 
 if TYPE_CHECKING:

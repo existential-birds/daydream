@@ -47,14 +47,12 @@ from daydream.run_spec import (
     RunSpec,
 )
 from daydream.workspace import WorkContext
-from tests.conftest import capture_agent_console
 from tests.harness.backend import ScriptedBackend, Turn
-from tests.harness.git_helpers import commit as _commit, git as _git, init_repo as _init_repo
+from tests.harness.git_helpers import commit as _commit, git as _git, init_repo as _init_repo, public_tree
 from tests.harness.review_result import terminal_result
-from tests.harness.specs import make_session
+from tests.harness.specs import capture_agent_console, make_session
 from tests.harness.stub_backend import StubBackend
 from tests.harness.trajectory import make_recorder, read_trajectory
-from tests.harness.tree_manifest import public_tree
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -283,13 +281,13 @@ async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
 @pytest.mark.usefixtures("fake_gh", "silence_runner_ui")
 async def test_run_rejects_head_mismatch_on_real_worktree(
     monkeypatch: pytest.MonkeyPatch,
-    deep_target: Path, make_spec: Callable[..., RunSpec],
+    feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
 ) -> None:
     async def _forbidden(*_args: object, **_kwargs: object) -> int:
         pytest.fail("a head mismatch must stop before flow dispatch")
 
     monkeypatch.setattr("daydream.runner.run_review", _forbidden)
-    spec = make_spec(deep_target, FixLoopMode(), review=ReviewOptions(approved_head_sha="DEADBEEF"))
+    spec = make_spec(feature_branch_repo, FixLoopMode(), review=ReviewOptions(approved_head_sha="DEADBEEF"))
     assert await runner.run(spec) == 1
 
 @pytest.mark.usefixtures("silence_runner_ui")

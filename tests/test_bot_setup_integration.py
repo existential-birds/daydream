@@ -14,8 +14,8 @@ from daydream.git.repo import GitRepo
 from daydream.github_app import APP_ID_ENV, APP_PRIVATE_KEY_ENV, AppCredentials, GitHubAppError
 from daydream.templates import render_workflow, workflow_template_files
 from tests.harness.git_helpers import commit as _commit, git as _git
-from tests.harness.rsa import generate_rsa_pem
-from tests.harness.scripts import cli_main
+from tests.harness.github import generate_rsa_pem
+from tests.harness.specs import cli_main
 
 if TYPE_CHECKING:
     from pathlib import Path

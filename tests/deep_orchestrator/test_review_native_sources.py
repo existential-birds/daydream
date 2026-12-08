@@ -19,8 +19,8 @@ from daydream.review_source_refs import SourceResolver
 from daydream.review_stage_inputs import StageInputs
 from daydream.run_spec import LocalReviewMode
 from tests.deep_orchestrator.test_review_completion import ReviewRun
-from tests.harness.console import collapse_panel_text
 from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, tracked_source_state
+from tests.harness.specs import collapse_panel_text
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

@@ -15,6 +15,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from tests.harness.git_helpers import commit, git, write_and_stage
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -38,17 +40,9 @@ _FULL, _BASIC, _REUSE = "full=true\nmode=full\n", "full=false\nmode=basic\n", "f
 type Invoke = Callable[..., tuple[str, str]]
 
 
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
-
-
 def _commit(repo: Path, path: str) -> str:
-    file = repo / path
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text(file.read_text() + "change\n" if file.exists() else "change\n")
-    _git(repo, "add", path)
-    _git(repo, "-c", "commit.gpgsign=false", "commit", "-m", "fixture change")
-    return _git(repo, "rev-parse", "HEAD")
+    write_and_stage(repo, path, "change\n")
+    return commit(repo, f"change {path}")
 
 
 def _patched(value: dict[str, Any], fields: dict[str, object]) -> dict[str, Any]:
@@ -87,7 +81,7 @@ def ci_cli(git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> I
         responses.clear()
         responses.update(replies or {})
         monkeypatch.setenv("GITHUB_EVENT_NAME", event_name)
-        monkeypatch.setenv("GITHUB_SHA", github_sha or _git(git_repo, "rev-parse", "HEAD"))
+        monkeypatch.setenv("GITHUB_SHA", github_sha or git(git_repo, "rev-parse", "HEAD"))
         command = ["record", "--proof-dir", str(record)] if record else ["plan"]
         monkeypatch.setattr(sys, "argv", [str(_SCRIPT), *command])
         output.write_text("")
@@ -146,7 +140,7 @@ _PR_FAULTS: dict[str, tuple[dict[str, object], dict[str, object], dict[str, obje
 
 
 def test_ci_cli_pr_gate_is_basic_only_under_a_verified_bypass_free_queue(git_repo: Path, ci_cli: Invoke) -> None:
-    base = _git(git_repo, "rev-parse", "HEAD")
+    base = git(git_repo, "rev-parse", "HEAD")
     head = _commit(git_repo, "tests/test_contract.py")
     # A ruleset is verified at its own origin, whichever level declares it.
     for source_type, source in (("Repository", _REPO), ("Organization", "acme"), ("Enterprise", "acme-enterprise")):
@@ -161,20 +155,20 @@ def test_ci_cli_pr_gate_is_basic_only_under_a_verified_bypass_free_queue(git_rep
 
 
 def _successful_merge_proof(repo: Path, ci_cli: Invoke, tmp_path: Path) -> tuple[str, dict[str, Any], dict[str, Any]]:
-    base = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "checkout", "-b", "feature")
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-b", "feature")
     _commit(repo, "daydream/app.py")
-    _git(repo, "checkout", "main")
-    _git(repo, "-c", "commit.gpgsign=false", "merge", "--no-ff", "feature", "-m", "tested queue merge")
-    merge = _git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "main")
+    git(repo, "merge", "--no-ff", "feature", "-m", "tested queue merge")
+    merge = git(repo, "rev-parse", "HEAD")
     ci_cli(_group(base, merge), event_name="merge_group", record=tmp_path / "proof")
     proof = json.loads((tmp_path / "proof/proof.json").read_text())
     assert proof["commit"] == proof["head_sha"] == merge
-    assert proof["tree"] == _git(repo, "rev-parse", "HEAD^{tree}")
-    assert proof["base_tree"] == _git(repo, "rev-parse", f"{base}^{{tree}}")
+    assert proof["tree"] == git(repo, "rev-parse", "HEAD^{tree}")
+    assert proof["base_tree"] == git(repo, "rev-parse", f"{base}^{{tree}}")
     assert (proof["event"], proof["gate"], proof["schema"]) == ("merge_group", "full", 2)
     # Real local transport proves historical checkout object retrieval.
-    _git(repo, "remote", "add", "origin", str(repo))
+    git(repo, "remote", "add", "origin", str(repo))
     replies: dict[str, Any] = {
         _RUNS: {"workflow_runs": [{
             "id": 101, "event": "merge_group", "conclusion": "success", "path": ".github/workflows/ci.yml",
@@ -195,7 +189,7 @@ def _archive(proof: dict[str, Any]) -> bytes:
 
 
 def _push(repo: Path, before: str, replies: dict[str, Any]) -> dict[str, Any]:
-    sha = _git(repo, "rev-parse", "HEAD")
+    sha = git(repo, "rev-parse", "HEAD")
     replies[f"repos/{_REPO}/commits/{sha}/pulls"] = [{
         "number": 7, "merged_at": "2026-10-14T12:00:00Z", "merge_commit_sha": sha,
         "base": {"ref": "main", "repo": {"full_name": _REPO}},
@@ -211,10 +205,10 @@ def test_ci_cli_reuses_last_verified_queue_tree_from_run_inventory(
     assert ci_cli(_group(base, tested), event_name="merge_group")[0] == _FULL
     ci_cli(_group(base, tested), event_name="merge_group", record=tmp_path / "proof")
     proof = json.loads((tmp_path / "proof/proof.json").read_text())
-    _git(git_repo, "reset", "--soft", base)
-    _git(git_repo, "-c", "commit.gpgsign=false", "commit", "-m", "queue squash result")
-    assert _git(git_repo, "rev-parse", "HEAD") != proof["commit"]
-    assert _git(git_repo, "rev-parse", "HEAD^{tree}") == proof["tree"]
+    git(git_repo, "reset", "--soft", base)
+    git(git_repo, "commit", "-m", "queue squash result")
+    assert git(git_repo, "rev-parse", "HEAD") != proof["commit"]
+    assert git(git_repo, "rev-parse", "HEAD^{tree}") == proof["tree"]
     master_ref = _QUEUE_REF.replace("/main/", "/master/")
     # (run fields, artifact fields or None for no artifact, proof fields); only the last is valid.
     candidates: list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]] = [
@@ -279,17 +273,17 @@ def test_ci_cli_record_rejects_non_queue_or_unverified_checkouts(
 
 
 def _orphan_commit(repo: Path, branch: str) -> tuple[str, str]:
-    _git(repo, "checkout", "--orphan", branch)
+    git(repo, "checkout", "--orphan", branch)
     commit = _commit(repo, "unrelated.txt")
-    tree = _git(repo, "rev-parse", "HEAD^{tree}")
-    _git(repo, "checkout", "main")
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    git(repo, "checkout", "main")
     return commit, tree
 
 
 def test_ci_cli_push_without_proven_authority_or_readable_proof_runs_full_gate(
     git_repo: Path, ci_cli: Invoke, tmp_path: Path,
 ) -> None:
-    sha = _git(git_repo, "rev-parse", "HEAD")
+    sha = git(git_repo, "rev-parse", "HEAD")
     # Direct pushes and manual dispatches have no queue authority at all.
     for event_name in ("workflow_dispatch", "push"):
         output, _ = ci_cli({"ref": "refs/heads/main", "before": sha, "after": sha}, event_name=event_name,
@@ -297,7 +291,7 @@ def test_ci_cli_push_without_proven_authority_or_readable_proof_runs_full_gate(
         assert output == _FULL, event_name
     base, proof, template = _successful_merge_proof(git_repo, ci_cli, tmp_path)
     template[_ARCHIVE] = _archive(proof)
-    tip = _git(git_repo, "rev-parse", "HEAD")
+    tip = git(git_repo, "rev-parse", "HEAD")
     foreign_base, foreign_tree = _orphan_commit(git_repo, "unrelated")
     unrelated_before, _ = _orphan_commit(git_repo, "unrelated-before")
     foreign_proof = _archive({**proof, "base_sha": foreign_base, "base_tree": foreign_tree})
@@ -323,7 +317,7 @@ def test_ci_cli_push_without_proven_authority_or_readable_proof_runs_full_gate(
         associated = {**replies[f"repos/{_REPO}/commits/{tip}/pulls"][0], **pr_fields}
         replies[f"repos/{_REPO}/commits/{github_sha}/pulls"] = [associated]
         replies.update(raw)
-        assert _git(git_repo, "rev-parse", "HEAD") == tip
+        assert git(git_repo, "rev-parse", "HEAD") == tip
         output, summary = ci_cli(event, event_name="push", github_sha=github_sha, replies=replies)
         assert output == _FULL, fault
         assert detail in summary, fault

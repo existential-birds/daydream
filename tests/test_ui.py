@@ -28,8 +28,8 @@ from daydream.evidence.models import DaydreamPhase
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.ui import print_dim, print_error, print_success, print_warning
 from daydream.ui.stream import AgentDisplay
-from tests.conftest import capture_agent_console
 from tests.harness.backend import ScriptedBackend
+from tests.harness.specs import capture_agent_console
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
