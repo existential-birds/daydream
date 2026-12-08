@@ -1,4 +1,4 @@
-"""Open in-place, ephemeral worktree, and independent audit workspaces."""
+"""Open in-place and detached-worktree workspaces; the audit snapshot shape Improve binds to its backends."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import logging
 import secrets
 import shutil
 import stat
-import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -23,9 +22,8 @@ from daydream.artifacts.workspace_owner import (
     validate_private_workspace_owner,
 )
 from daydream.git.github import GitHubClient, open_pull_requests
-from daydream.git.models import BranchNotFoundError, GitError, GitHubAuth, RepoId, SnapshotPreparationError
+from daydream.git.models import BranchNotFoundError, GitError, GitHubAuth, RepoId
 from daydream.git.repo import GitRepo
-from daydream.git.worktree_state import IndependentSnapshot, writable_copy
 from daydream.ui import print_warning
 
 if TYPE_CHECKING:
@@ -207,78 +205,6 @@ class AuditWorkspace:
     branch_base_sha: str | None = None
 
 
-@asynccontextmanager
-async def open_audit_workspace(
-    source: Path, *, run_id: str, branch_base_ref: str | None = None, expected_head_sha: str | None = None,
-) -> AsyncIterator[AuditWorkspace]:
-    """Open an outside-source snapshot of tracked state with independent objects, index and refs.
-
-    This isolates Git storage, not host filesystem access: the backend enforces the tool-root
-    boundary. ``branch_base_ref`` and ``expected_head_sha`` come together; the source's
-    remote-preferred diff base is resolved before cloning and both commits are attested in the
-    clone. The temporary directory is removed on every exit; a cleanup failure surfaces only
-    when no primary error is active, otherwise it is logged.
-    """
-    if (branch_base_ref is None) != (expected_head_sha is None):
-        raise SnapshotPreparationError("audit snapshot branch-base inputs must be paired")
-    source = source.resolve(strict=True)
-    source_git = GitRepo(source)
-    source_git.assert_is_worktree()
-    temporary = tempfile.TemporaryDirectory(prefix=f"daydream-audit-{run_id}-")
-    try:
-        base_sha = None if branch_base_ref is None or expected_head_sha is None else _source_branch_base(
-            source_git, branch_base_ref, expected_head_sha)
-        snapshot = _outside_snapshot(source, Path(temporary.name).resolve())
-        if base_sha is not None and expected_head_sha is not None:
-            _attest_snapshot(GitRepo(snapshot.repo), base_sha, expected_head_sha)
-        yield AuditWorkspace(repo=snapshot.repo, outward_symlinks=snapshot.outward_symlinks, branch_base_sha=base_sha)
-    except BaseException:
-        _cleanup(temporary, primary=True)
-        raise
-    _cleanup(temporary, primary=False)
-
-
-def _outside_snapshot(source: Path, root: Path) -> IndependentSnapshot:
-    if source.is_relative_to(root) or root.is_relative_to(source):
-        raise SnapshotPreparationError("audit temporary directory must be outside source")
-    return writable_copy(source, root / "repo", include_untracked=False)
-
-
-def _source_branch_base(git: GitRepo, base_ref: str, expected_head: str) -> str:
-    try:
-        head = git.head_sha()
-        base = git.resolve_diff_merge_base(base_ref, expected_head) if head == expected_head else None
-    except GitError as exc:
-        raise SnapshotPreparationError("cannot resolve branch-focus diff merge-base") from exc
-    if base is None:
-        raise SnapshotPreparationError("source HEAD changed after workspace resolution")
-    return base
-
-
-def _attest_snapshot(git: GitRepo, base_sha: str, expected_head: str) -> None:
-    try:
-        head_matches = git.head_sha() == expected_head
-        present = git.sha(base_sha) is not None
-        ancestor = present and git.is_ancestor(base_sha, expected_head)
-    except GitError as exc:
-        raise SnapshotPreparationError("cannot verify branch-focus commits in audit snapshot") from exc
-    if not head_matches:
-        raise SnapshotPreparationError("audit snapshot HEAD does not match the recorded source HEAD")
-    if not present:
-        raise SnapshotPreparationError("branch-focus diff base object is missing from audit snapshot")
-    if not ancestor:
-        raise SnapshotPreparationError("branch-focus diff base is not an ancestor of audit snapshot HEAD")
-
-
-def _cleanup(temporary: tempfile.TemporaryDirectory[str], *, primary: bool) -> None:
-    try:
-        temporary.cleanup()
-    except Exception as exc:
-        if not primary:
-            raise GitError(f"audit snapshot cleanup failed: {type(exc).__name__}") from exc
-        _logger.warning("audit snapshot cleanup failed during primary error: %s", type(exc).__name__)
-
-
 def copy_files_into_ephemeral(
     source: Path, dest: Path, *, configured: Sequence[str] | None = None, extra: Sequence[Path] = (),
 ) -> None:
@@ -318,7 +244,7 @@ def _check_copy_path(entry: Path, root: Path, label: str) -> None:
 
 
 def _make_run_id() -> str:
-    """Return a unique ``<UTC YYYYMMDDHHMMSS>-<hex8>`` identifier."""
+    """A unique ``<UTC YYYYMMDDHHMMSS>-<hex8>`` identifier."""
     return f"{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}"
 
 
@@ -329,7 +255,6 @@ def _resolve_ref(source: GitRepo, branch: str | None) -> str:
     if not source.branch_exists(branch):
         raise BranchNotFoundError(f"branch '{branch}' not found locally or on origin in {source.root}")
     if source.current_branch() == branch:
-        # Without an upstream the count is 0; the message still states it.
         ahead = source.upstream_ahead_count(branch)
         print_warning(console, f"{branch} is checked out in cwd and is {ahead} commits behind "
                                f"origin/{branch} — reviewing origin/{branch}.")

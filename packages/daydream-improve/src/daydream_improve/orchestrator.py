@@ -8,7 +8,11 @@ A step returns ``Stop`` to end the run; step exceptions propagate unchanged.
 from __future__ import annotations
 
 import argparse
+import logging
+import tempfile
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
 from daydream.agent import console
@@ -18,12 +22,15 @@ from daydream.commands import common
 from daydream.config import DEFAULT_CLAUDE_MODEL, DEFAULT_CODEX_MODEL
 from daydream.evidence.models import DaydreamRunFlow
 from daydream.evidence.recorder import current_session_id
+from daydream.git.models import GitError, SnapshotPreparationError
+from daydream.git.repo import GitRepo
+from daydream.git.worktree_state import IndependentSnapshot, writable_copy
 from daydream.observability.spans import step_scope
 from daydream.run_artifacts import open_recorder
 from daydream.run_session import Stop
 from daydream.run_spec import FlowMode, PhaseTable, RunSpec
 from daydream.ui import print_error, print_info, print_success
-from daydream.workspace import open_audit_workspace
+from daydream.workspace import AuditWorkspace
 from daydream_improve.audit import step_audit, step_vet
 from daydream_improve.models import EFFORT_TIERS
 from daydream_improve.plans import load_index, save_index, step_select, step_write_plans
@@ -33,12 +40,13 @@ from daydream_improve.report import render_report
 from daydream_improve.state import ImproveState
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from daydream.repo_config import RepoConfig
     from daydream.run_artifacts import _RunArtifacts
     from daydream.run_session import RunSession
 
+_logger = logging.getLogger(__name__)
 MODEL_PHASES = ("recon", "audit", "vet", "plan_write")
 # Plan authoring uses max effort because later executors depend on the plan alone.
 _EFFORT: PhaseTable = {backend: {"recon": "low", "audit": "high", "vet": "xhigh", "plan_write": "max"}
@@ -148,6 +156,76 @@ def _isolated(state: ImproveState) -> bool:
                     "model phase.")
         return False
     return True
+
+
+@asynccontextmanager
+async def open_audit_workspace(
+    source: Path, *, run_id: str, branch_base_ref: str | None = None, expected_head_sha: str | None = None,
+) -> AsyncIterator[AuditWorkspace]:
+    """Open an outside-source snapshot of tracked state with independent objects, index and refs.
+
+    This isolates Git storage, not host filesystem access: the backend enforces the tool-root
+    boundary. ``branch_base_ref`` and ``expected_head_sha`` come together; the source's
+    remote-preferred diff base is resolved before cloning and both commits are attested in the
+    clone. The temporary directory is removed on every exit; a cleanup failure surfaces only
+    when no primary error is active, otherwise it is logged.
+    """
+    if (branch_base_ref is None) != (expected_head_sha is None):
+        raise SnapshotPreparationError("audit snapshot branch-base inputs must be paired")
+    source = source.resolve(strict=True)
+    GitRepo(source).assert_is_worktree()
+    temporary = tempfile.TemporaryDirectory(prefix=f"daydream-audit-{run_id}-")
+    try:
+        base_sha = None if branch_base_ref is None or expected_head_sha is None else _source_branch_base(
+            GitRepo(source), branch_base_ref, expected_head_sha)
+        snapshot = _outside_snapshot(source, Path(temporary.name).resolve())
+        if base_sha is not None and expected_head_sha is not None:
+            _attest_snapshot(GitRepo(snapshot.repo), base_sha, expected_head_sha)
+        yield AuditWorkspace(repo=snapshot.repo, outward_symlinks=snapshot.outward_symlinks, branch_base_sha=base_sha)
+    except BaseException:
+        _cleanup(temporary, primary=True)
+        raise
+    _cleanup(temporary, primary=False)
+
+
+def _cleanup(temporary: tempfile.TemporaryDirectory[str], *, primary: bool) -> None:
+    try:
+        temporary.cleanup()
+    except Exception as exc:
+        if not primary:
+            raise GitError(f"audit snapshot cleanup failed: {type(exc).__name__}") from exc
+        _logger.warning("audit snapshot cleanup failed during primary error: %s", type(exc).__name__)
+
+
+def _outside_snapshot(source: Path, root: Path) -> IndependentSnapshot:
+    if source.is_relative_to(root) or root.is_relative_to(source):
+        raise SnapshotPreparationError("audit temporary directory must be outside source")
+    return writable_copy(source, root / "repo", include_untracked=False)
+
+
+def _source_branch_base(git: GitRepo, base_ref: str, expected_head: str) -> str:
+    try:
+        base = git.resolve_diff_merge_base(base_ref, expected_head) if git.head_sha() == expected_head else None
+    except GitError as exc:
+        raise SnapshotPreparationError("cannot resolve branch-focus diff merge-base") from exc
+    if base is None:
+        raise SnapshotPreparationError("source HEAD changed after workspace resolution")
+    return base
+
+
+def _attest_snapshot(git: GitRepo, base_sha: str, expected_head: str) -> None:
+    try:
+        head_matches = git.head_sha() == expected_head
+        present = git.sha(base_sha) is not None
+        ancestor = present and git.is_ancestor(base_sha, expected_head)
+    except GitError as exc:
+        raise SnapshotPreparationError("cannot verify branch-focus commits in audit snapshot") from exc
+    if not head_matches:
+        raise SnapshotPreparationError("audit snapshot HEAD does not match the recorded source HEAD")
+    if not present:
+        raise SnapshotPreparationError("branch-focus diff base object is missing from audit snapshot")
+    if not ancestor:
+        raise SnapshotPreparationError("branch-focus diff base is not an ancestor of audit snapshot HEAD")
 
 
 async def run_improve(session: RunSession, mode: ImproveAuditMode | ImprovePlanMode,

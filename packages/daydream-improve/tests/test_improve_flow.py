@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import pytest
 from conftest import ImproveBackend, authored_plan, candidates, finding, improve_artifact, selected, verdict
 from daydream_improve import audit
-from daydream_improve.orchestrator import ImproveAuditMode, ImprovePlanMode, command
+from daydream_improve.orchestrator import ImproveAuditMode, ImprovePlanMode, command, open_audit_workspace
 
+from daydream.git.models import GitError, SnapshotPreparationError
 from daydream.git.repo import GitRepo
 from daydream.run_spec import PinnedRepo, RunSpec, Unattended
 from daydream.runner import run
@@ -254,3 +257,55 @@ async def test_scope_slices_services_and_large_manifests_spill_into_the_snapshot
     assert "byte limit" in json.dumps(improve_artifact(improve_repo, "coverage.json")["failed_assignments"])
     assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(scope="nowhere"))) == 1
     assert await run(_spec(make_spec, improve_repo, ImproveAuditMode(focus="branch"))) == 1  # on the base branch
+
+
+async def test_audit_workspace_refuses_a_raced_head_and_redacts_probe_failures(
+    monkeypatch: pytest.MonkeyPatch, improve_repo: Path,
+) -> None:
+    repo, recorded = improve_repo, git(improve_repo, "rev-parse", "HEAD")
+    git(repo, "commit", "--allow-empty", "-m", "advance after workspace open")
+    head = git(repo, "rev-parse", "HEAD")
+
+    def signature() -> tuple[object, ...]:
+        return (git(repo, "show-ref"), GitRepo(repo).status_porcelain(), git(repo, "ls-files", "--stage"),
+                git(repo, "worktree", "list", "--porcelain"))
+
+    before = signature()
+    with pytest.raises(SnapshotPreparationError, match="HEAD changed") as raced:
+        async with open_audit_workspace(repo, run_id="race", branch_base_ref="main", expected_head_sha=recorded):
+            pytest.fail("raced source yielded an audit workspace")
+
+    def leaky(_git: GitRepo, *_args: object) -> str:
+        raise GitError(f"PRIVATE_STDOUT_SENTINEL in {repo} at {head}")
+
+    monkeypatch.setattr(GitRepo, "resolve_diff_merge_base", leaky)
+    with pytest.raises(SnapshotPreparationError, match=r"^cannot resolve branch-focus diff merge-base$"):
+        async with open_audit_workspace(repo, run_id="probe", branch_base_ref="main", expected_head_sha=head):
+            pytest.fail("failed source probe yielded an audit workspace")
+    assert str(repo) not in str(raced.value)
+    assert signature() == before
+
+
+async def test_audit_workspace_cleanup_failure_preserves_primary(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, improve_repo: Path,
+) -> None:
+    """A cleanup failure surfaces alone, but never replaces a primary error; cancellation still cleans up."""
+    with anyio.CancelScope() as scope:
+        async with open_audit_workspace(improve_repo, run_id="cleanup-cancel") as workspace:
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+    assert not workspace.repo.exists()
+    real_cleanup = tempfile.TemporaryDirectory.cleanup
+
+    def failing_cleanup(instance: tempfile.TemporaryDirectory[str]) -> None:
+        real_cleanup(instance)
+        raise OSError("injected cleanup failure")
+
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", failing_cleanup)
+    with pytest.raises(GitError, match="cleanup failed"):
+        async with open_audit_workspace(improve_repo, run_id="cleanup-alone"):
+            pass
+    with pytest.raises(RuntimeError, match="primary"):
+        async with open_audit_workspace(improve_repo, run_id="cleanup-primary"):
+            raise RuntimeError("primary")
+    assert "cleanup failed during primary error" in caplog.text
