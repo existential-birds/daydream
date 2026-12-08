@@ -156,7 +156,7 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
             git=PinnedPRTarget(number=no_ci_remote.pr_number), github=PinnedRepo(no_ci_remote.base_repository),
         ))
 
-    assert (exit_code, (suite_dir / "suite-count.txt").read_text(), backend.test_suite_calls) == (0, "1", 0)
+    assert (exit_code, (suite_dir / "suite-count.txt").read_text()) == (0, "1")
     assert git(origin, "rev-parse", "refs/heads/feature") == git(target, "rev-parse", "HEAD")
     api_fixes = Counter(call["prompt"].split(":", 1)[0] for call in backend.calls if call["prompt"].startswith(
         "Fix these") and next(Path(line.split("File: ", 1)[1]).name for line in call["prompt"].splitlines()

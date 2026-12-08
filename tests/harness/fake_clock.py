@@ -18,7 +18,6 @@ if TYPE_CHECKING:
     import pytest
 
 
-
 @dataclass
 class FakeClock:
     """A monotonic clock moved only by :meth:`advance`; never sleeps."""

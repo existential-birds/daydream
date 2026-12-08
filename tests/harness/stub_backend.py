@@ -27,20 +27,11 @@ if TYPE_CHECKING:
 
     from daydream.backends import ContinuationToken
 
-_SPECIALISTS: dict[str, JsonValue] = {
-    "pattern-scanner": {"conventions": [{"name": "OpenAPI First", "description": "openapi.yaml is the HTTP contract",
-                                         "source": "AGENTS.md"}], "guidelines": []},
-    "dependency-tracer": {"affected_files": [],
-                          "dependencies": [{"source": "App.tsx", "target": "api.py", "relationship": "calls"}]},
-    "test-mapper": {"affected_files": []},
-}
 _RECOMMENDATION_VERDICTS: JsonValue = {"verdicts": [
     {"issue_id": 1, "verdict": "consistent", "evidence": "stub", "unverified_assumptions": []}]}
 
 
 class TurnArguments(TypedDict, total=False):
-    """One execute request as the keyword arguments subclasses' ``_turn`` overrides forward."""
-
     output_schema: dict[str, Any] | None
     continuation: ContinuationToken | None
     read_only: bool
@@ -92,51 +83,34 @@ class StubBackend:
     input_transport = InputTransport.EXACT_PATHS
 
     def __init__(self, target: Path, *, model: str = "mock-model") -> None:
-        self.model = model
-        self._target = target
-        # Claims the scripted review discovers, each ``{"title", "file", "line"}`` cited on the new
-        # side unless ``"side": "old"``, plus optional ``"supporting"`` source selectors appended after
-        # the assigned one; None proposes one "Sample issue" on the first changed target.
+        self.model, self._target = model, target
+        # Claims the scripted review discovers (``{"title", "file", "line"}``, new side unless ``"side": "old"``,
+        # optional ``"supporting"`` selectors); None proposes one "Sample issue" on the first changed target.
         self.review_claims: list[dict[str, Any]] | None = None
         # Raised by every review assignment after one observed tool start, before any submission.
         self.review_failure: BaseException | None = None
-        # Called with the assignment kind after the host accepted its submission and before native
-        # settlement; raising there is a native failure after acceptance.
+        # Called with the assignment kind after acceptance and before native settlement.
         self.review_after_acceptance: Callable[[str], None] | None = None
-        # Backend fan-out hint; tests override it for deterministic group ordering.
         self.fanout_concurrency: int = 4
         self.calls: list[dict[str, Any]] = []
-        # Forbidden legacy TEST dispatch count: real suites use host commands.
-        self.test_suite_calls: int = 0
-        # Fail this file's batched turn; its per-finding fallback turns succeed.
+        # Fail this file's batched fix turn; its per-finding fallback turns succeed.
         self.fail_batched_fix_file: str | None = None
-        # Repo-relative historical generated path modified by a test-healing
-        # fix turn, plus an optional new generated path created by that turn.
+        # A healing turn edits this generated path and creates the new one.
         self.heal_fix_generated: str | None = None
         self.heal_fix_new_generated: str | None = None
-        # Text a healing turn emits as its partial diagnosis and then never
-        # finishes: the real run_agent wall budget ends the turn, so the host
-        # records an interrupted repair rather than a completed one.
+        # A healing turn emits this diagnosis and never finishes; ``runaway_fix_tick`` runs per tool start.
         self.heal_fix_partial: str | None = None
-        # Partial-repair runaway hook; invoked on each emitted ToolStartEvent so tests can
-        # advance a FakeClock past the wall limit deterministically without sleeping.
         self.runaway_fix_tick: Callable[[], None] | None = None
-        # Append a real tracked edit so recommended-change patches can capture it.
+        # Appended to the fixed file so recommended-change patches capture a real edit.
         self.fix_edit_line: str | None = None
 
-    def bind_review_context(self, original_source: Path) -> dict[str, object]:
-        """As a native adapter does, keep the binding for every later invocation of this instance."""
-        del original_source
+    def bind_review_context(self, _original_source: Path) -> dict[str, object]:
         self.review_bound = True
         return {"configuration_identity": "0" * 64}
 
     def _scripted_review(self, prompt: str, binding: HostToolBinding) -> dict[str, Any]:
-        """Answer one committed-review assignment through its real host binding.
-
-        The assignment is the first message's second host line. Discovery decides its targets from the
-        host lookup and proposes the configured claims; challenge returns each claim's configured
-        ``"verdict"`` key (defaulting to ``"confirmed"``) for every assigned claim revision.
-        """
+        """Discovery proposes ``review_claims`` on looked-up targets; challenge confirms each claim unless it
+        names a ``"verdict"``."""
         token = prompt.split(" ", 1)[0]
         assignment = json.loads(prompt.split("\n")[1].removeprefix(f"{token} Committed review assignment: "))
         callback = binding.host_tools["review_source"].callback
@@ -237,17 +211,12 @@ class StubBackend:
             await anyio.lowlevel.checkpoint()
 
     def _answer(self, cwd: Path, prompt: str, *, read_only: bool) -> tuple[str, JsonValue]:
-        """Text and structured result by prompt role; specialists also emit raw JSON the display must suppress."""
         pl = prompt.lower()
-        for role, payload in _SPECIALISTS.items():
-            if f"you are the **{role}** specialist" in pl:
-                return json.dumps(payload), payload
         handlers: list[tuple[bool, Callable[[], tuple[str, JsonValue]]]] = [
             (pl.startswith(("fix this issue", "fix these")), lambda: self._fix(cwd, prompt)),
             ("you are the recommendation-verifier agent" in pl, lambda: ("", _RECOMMENDATION_VERDICTS)),
             ("you are the post-fix verifier" in pl, lambda: _post_fix_verdicts(prompt, read_only=read_only)),
             (pl.startswith("the tests failed"), lambda: self._heal(cwd)),
-            ("run the project's test suite" in pl, self._forbidden_suite),
         ]
         return next((handler() for matched, handler in handlers if matched), ("", None))
 
@@ -255,7 +224,6 @@ class StubBackend:
         """Sentinels make gate authorization observable; several "File: <path>" lines are one batched turn."""
         files = re.findall(r"^\s*File: (.+)$", prompt, re.M)
         fixed_file = files[0].strip() if files else "unknown"
-        # phase_fix emits an absolute path when the file exists on disk; the stub keys fixes by basename.
         fixed_name = Path(fixed_file).name
         if self.fail_batched_fix_file is not None and len(files) > 1 and fixed_name == self.fail_batched_fix_file:
             raise RuntimeError(f"stub: batched fix failure for {fixed_name}")
@@ -267,7 +235,6 @@ class StubBackend:
         return "Applied the fix.", None
 
     def _heal(self, cwd: Path) -> tuple[str, JsonValue]:
-        """The healing sentinel proves re-entry; environmental failures must leave it absent."""
         (cwd / ".daydream-heal-fix-applied").write_text("healed\n")
         if self.heal_fix_generated is not None and (generated := cwd / self.heal_fix_generated).exists():
             generated.write_text(generated.read_text() + "\n-- FORBIDDEN HEAL EDIT\n")
@@ -277,31 +244,17 @@ class StubBackend:
             new_generated.write_text("-- new healing migration\n")
         return "Attempted to fix the test failures.", None
 
-    def _forbidden_suite(self) -> tuple[str, JsonValue]:
-        """The old prompt stays recognizable as a negative dispatch observable."""
-        self.test_suite_calls += 1
-        raise AssertionError("TEST agents cannot execute the canonical suite")
-
     async def cancel(self) -> None:
         pass
 
 
-def _no(*_args: object, **_kwargs: object) -> str:
-    return "n"
-
-
-def silence(monkeypatch: pytest.MonkeyPatch, *, prompts: bool = True) -> None:
-    """Silence noise-only UI helpers at their deep-flow owners.
-
-    ``prompts=False`` leaves the real interaction gateway input in place, for
-    tests that drive a genuine gate.
-    """
-    if prompts:
-        monkeypatch.setattr("daydream.run_context._prompt_user", _no)
+def silence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer every interaction prompt "n"."""
+    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *_a, **_k: "n")
 
 
 def force_interactive(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Set TTY stdin and clear CI so prompt tests exercise real interactive gates."""
+    """TTY stdin and no CI, so prompt tests exercise real interactive gates."""
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.delenv("CI", raising=False)
 

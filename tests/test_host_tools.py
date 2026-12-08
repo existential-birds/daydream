@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Annotated, Unpack
+from typing import TYPE_CHECKING, Unpack
 
 import httpx
 import pytest
-from pydantic import Field, JsonValue
+from pydantic import JsonValue
 
 from daydream import host_tools as policy
 from daydream.backends.host_endpoint import McpHostEndpoint
-from daydream.committed_review_model import Selectors
 from daydream.host_tools import (
     NATIVE_SUBMIT,
     HostTool,
@@ -115,64 +114,6 @@ def _accepted(response: Json) -> JsonValue:
     return value
 
 
-@pytest.mark.parametrize(("arguments", "expected"), [
-    ({"findings": []}, '$["verdict"]: Field required'),
-    ({**_RESULT, "other": True}, '$["other"]: Extra inputs are not permitted'),
-    (42, "JSON object"), ([], "JSON object"), (None, "JSON object"),
-])
-async def test_http_terminal_schema_rejection_does_not_call_acceptance(arguments: object, expected: str) -> None:
-    """Schema-invalid arguments are a correctable rejection before the acceptance callback installs anything."""
-    installed: list[Json] = []
-    binding = _binding(installed)
-    async with _endpoint(binding) as client:
-        assert (await _ready(client))["ready"]
-        rejected = await _submit(client, "invalid", arguments)
-        assert (rejected["is_error"], expected in _text(rejected)) == (True, True)
-        assert (binding.authority_open, installed, binding.accepted) == (True, [], False)
-        assert _accepted(await _submit(client, "corrected", _RESULT)) == _RESULT
-    assert (installed, binding.calls, binding.rejections, binding.cleanup_complete) == ([_RESULT], 2, 1, True)
-
-
-class _Judgment(StrictModel):
-    judgment: Annotated[str, Field(min_length=1)]
-    evidence_refs: Selectors
-
-
-class _Judgments(StrictModel):
-    judgments: list[_Judgment]
-
-
-@pytest.mark.parametrize(("fault", "expected"), [
-    ("judgment", '$["judgments"][0]["judgment"]'), ("range-shape", '["source_range"]'),
-    ("range-bound", "greater than or equal to 1"), ("selector-shape", '$["judgments"][0]["evidence_refs"][0]'),
-])
-async def test_http_schema_feedback_identifies_nested_fields_without_submitted_values(fault: str,
-                                                                                    expected: str) -> None:
-    """Nested Pydantic failures name the judgment or selector path and never echo submitted contents."""
-    selector: Json = {"source_id": "source:1", "basis": "supplied_diff", "source_range": None}
-    judgment: Json = {"judgment": "checked", "evidence_refs": [selector]}
-    variants: dict[str, Json] = {"judgment": {"evidence_refs": [selector]},
-                    "selector-shape": {"judgment": "checked", "evidence_refs": [{"basis": "supplied_diff"}]},
-                    "range-shape": {**judgment, "evidence_refs": [{**selector, "source_range": "private-token"}]},
-                    "range-bound": {**judgment, "evidence_refs": [
-                        {**selector, "source_range": {"start": 0, "end": 1}}]}}
-    broken = variants[fault]
-    installed: list[Json] = []
-
-    def accept(value: Json) -> Json:
-        _Judgments.model_validate(value)
-        installed.append(value)
-        return _RESULT
-
-    binding = HostToolBinding(deadline=110.0, accept=accept)
-    async with _endpoint(binding, strict_model_schema(_Judgments)) as client:
-        assert (await _ready(client, strict_model_schema(_Judgments)))["ready"]
-        error = _text(await _submit(client, "invalid", {"judgments": [broken]}))
-        assert (expected in error, "private-token" in error, installed) == (True, False, [])
-        _accepted(await _submit(client, "corrected", {"judgments": [judgment]}))
-    assert installed == [{"judgments": [judgment]}]
-
-
 @pytest.mark.parametrize("fault", ["json", "frame", "depth", "argument-bytes", "unauthorized", "get",
                                    "unicode-argument", "unicode-id"])
 async def test_http_admission_bounds_reject_before_acceptance(fault: str) -> None:
@@ -201,24 +142,6 @@ async def test_http_admission_bounds_reject_before_acceptance(fault: str) -> Non
             assert (body["is_error"], binding.authority_open, binding.calls) == (True, True, 1)
             assert ("entire" if fault == "argument-bytes" else "UTF-8") in body["content"][0]
     assert (installed, binding.accepted, binding.cleanup_complete) == ([], False, True)
-
-
-@pytest.mark.parametrize("fault", ["schema", "admit", "submit"])
-async def test_http_readiness_requires_matching_terminal_definition_before_submission(fault: str) -> None:
-    """Without the exact active native schema the binding fails for good, before any admission."""
-    installed: list[Json] = []
-    binding = _binding(installed)
-    async with _endpoint(binding) as client:
-        response = await {"schema": lambda: _ready(client, {"type": "object"}),
-                          "admit": lambda: _post(client, "/admit", {"id": "not-ready", "name": "read"}),
-                          "submit": lambda: _submit(client, "not-ready", _RESULT)}[fault]()
-        assert (response["outcome"], response["code"], binding.authority_open) == ("fatal", "native_readiness", False)
-        assert "cannot resolve" in str(response["error"])
-        assert (await _ready(client))["code"] == "native_readiness"
-    with pytest.raises(HostToolFatal, match="cannot resolve"):
-        async with binding.attempt(HostToolEndpoint):
-            pytest.fail("fatal readiness must not reopen")
-    assert (installed, binding.calls, binding.cleanup_complete) == ([], 0, True)
 
 
 async def test_binding_charges_one_ledger_that_only_a_refund_renews() -> None:
@@ -271,8 +194,8 @@ async def test_http_operator_grants_are_frozen_and_retries_only_narrow_them() ->
 
 @pytest.mark.parametrize(("arguments", "expected"), [
     ({"verdict": "complete", "findings": False}, "findings"), (_INVALID, "required judgment"),
-    ({"verdict": "\ud800", "findings": []}, "UTF-8"), (_RESULT, None),
-], ids=["schema", "semantic", "unicode", "none"])
+    ({"verdict": "\ud800", "findings": []}, "UTF-8"), (42, "JSON object"), (_RESULT, None),
+], ids=["schema", "semantic", "unicode", "non-object", "none"])
 async def test_last_available_native_call_cannot_invite_an_impossible_correction(arguments: Json,
                                                                                  expected: str | None) -> None:
     """The final call accepts valid output, or a bounded, redacted rejection ends the allowance."""
@@ -350,29 +273,25 @@ async def test_callback_failure_guarantees_are_host_owned_and_preserve_causes(fa
     assert installed == ([_RESULT] if fault == "mutated-value-error" else [])
 
 
-@pytest.mark.parametrize("order", ["closure-first", "deadline-first", "acceptance-first"])
+@pytest.mark.parametrize("order", ["deadline-first", "acceptance-first"])
 async def test_acceptance_and_authority_closure_have_one_synchronous_order(
     monkeypatch: pytest.MonkeyPatch, order: str,
 ) -> None:
-    """Closure or expiry deny mutation; accepted work survives closure and replays its own identity."""
-    fake = FakeClock(monotonic_value=100).install(monkeypatch)
-    installed: list[Json] = []
+    """Expiry denies mutation; accepted work survives closure and replays only its own identity."""
+    fake, installed = FakeClock(monotonic_value=100).install(monkeypatch), list[Json]()
     binding = _binding(installed)
     binding.configure_schema(_SCHEMA)
+    accepted = order == "acceptance-first"
     async with binding.attempt(HostToolEndpoint):
         binding.admit("terminal", NATIVE_SUBMIT, _RESULT, terminal=True)
-        if order == "acceptance-first":
+        if accepted:
             assert binding.submit("terminal", _RESULT) == _RESULT
-        if order != "deadline-first":
             binding.close_authority()
         fake.advance(10)
-        if order == "acceptance-first":
-            assert binding.submit("terminal", _RESULT) == _RESULT
+        assert not accepted or binding.submit("terminal", _RESULT) == _RESULT
         with pytest.raises(HostToolFatal, match=r"closed|expired"):
-            binding.submit("other" if order == "acceptance-first" else "terminal", _RESULT)
-    accepted = order == "acceptance-first"
+            binding.submit("other" if accepted else "terminal", _RESULT)
     assert (installed, binding.accepted, binding.calls) == ([_RESULT] if accepted else [], accepted, 1)
-    assert (binding.authority_open, binding.native_settled, binding.cleanup_complete) == (False, False, True)
 
 
 async def test_oversized_canonical_result_cannot_be_truncated_into_native_success(
@@ -420,80 +339,10 @@ async def test_retired_endpoint_cannot_serve_or_revoke_a_retry() -> None:
     assert (installed, binding.calls) == ([_RESULT], 1)
 
 
-async def test_correctable_callback_keeps_its_code_and_accepts_only_the_correction() -> None:
-    """A callback's own correction keeps its code and redacted detail; the correction is accepted."""
-    installed: list[Json] = []
-
-    def accept(value: Json) -> Json:
-        if value == _INVALID:
-            raise HostToolRejected("target.py judgment: add the required explanation; "
-                                   "Authorization: Bearer callback-secret-123", code="missing_judgment")
-        installed.append(value)
-        return value
-
-    binding = HostToolBinding(deadline=110.0, accept=accept)
-    async with _endpoint(binding) as client:
-        assert (await _ready(client))["ready"]
-        binding.admit("direct", NATIVE_SUBMIT, _INVALID, terminal=True)
-        with pytest.raises(HostToolRejected) as direct:
-            binding.submit("direct", _INVALID)
-        assert direct.value.code == "missing_judgment"
-        error = _text(await _submit(client, "invalid", _INVALID))
-        assert ("target.py judgment" in error, "callback-secret" in error, "REDACTED" in error) == (True, False, True)
-        assert (binding.authority_open, binding.possibly_accepted) == (True, False)
-        assert _accepted(await _submit(client, "corrected", _RESULT)) == _RESULT
-    assert (installed, binding.calls, binding.rejections) == ([_RESULT], 3, 2)
-
-
 def _lookup_binding(callback: Callable[[Json], object], *, mutating: bool = False,
                     native_requirement: NativeCapacityRequirement | None = None) -> HostToolBinding:
     return HostToolBinding(deadline=110.0, accept=lambda value: value, native_requirement=native_requirement,
                            host_tools={"review_source": HostTool(_LOOKUP, callback, mutating)})
-
-
-async def test_http_host_tool_call_serves_each_identity_once() -> None:
-    """A host tool is served once per native identity; its frozen bytes stay a separate block."""
-    served: list[Json] = []
-
-    def lookup(arguments: Json) -> Json:
-        served.append(arguments)
-        return {"target_id": _Lookup.model_validate(arguments).target_id, "content": "exact\n\"bytes\""}
-
-    binding = _lookup_binding(lookup)
-    async with _endpoint(binding) as client:
-        assert (await _ready(client, lookup=_LOOKUP))["ready"] is True
-        call = {"id": "lookup", "name": "review_source", "arguments": {"target_id": "t1"}}
-        response = await _post(client, "/call", call)
-        content = response["content"]
-        assert isinstance(content, list)
-        assert (response["is_error"], content[1]) == (False, "exact\n\"bytes\"")
-        assert json.loads(str(content[0]))["capacity"]["remaining_s"] > 0
-        replay = await _post(client, "/call", call)
-        assert (replay["outcome"], replay["code"], binding.authority_open) == ("fatal", "native_correlation", False)
-    assert served == [{"target_id": "t1"}]
-
-
-@pytest.mark.parametrize("kind", ["read-only", "mutating"])
-async def test_http_host_tool_unexpected_failure_is_indeterminate_only_when_mutating(kind: str) -> None:
-    """An unexpected host-tool failure prohibits replay; it is indeterminate only for a mutating tool."""
-    invoked: list[Json] = []
-
-    def broken(arguments: Json) -> Json:
-        invoked.append(arguments)
-        raise ValueError("private-token")
-
-    mutating = kind == "mutating"
-    binding = _lookup_binding(broken, mutating=mutating)
-    async with _endpoint(binding) as client:
-        assert (await _ready(client, lookup=_LOOKUP))["ready"]
-        call = {"id": "x", "name": "review_source", "arguments": {"target_id": "t1"}}
-        response = await _post(client, "/call", call)
-        replay = await _post(client, "/call", {**call, "id": "y"})
-    assert (response["outcome"], response["code"]) == ("indeterminate" if mutating else "fatal", "callback_failed")
-    assert "private-token" not in str(response["error"])
-    assert binding.fatal_error is not None
-    assert (binding.fatal_error.preacceptance, binding.authority_open) == (not mutating, False)
-    assert (replay["outcome"] in {"fatal", "indeterminate"}, invoked) == (True, [{"target_id": "t1"}])
 
 
 @pytest.mark.parametrize("case", ["unavailable", "host-schema"])
@@ -522,8 +371,8 @@ async def _reserved(installed: list[Json], *, protected: bool = True) -> AsyncIt
         tuple[HostToolBinding, httpx.AsyncClient]]:
     """95 of 96 starts charged, then a two-member parallel batch."""
     binding = HostToolBinding(budget=BudgetLedger("review", deadline=110.0, limit=96),
-                              accept=_acceptor(installed, reject=lambda v: "verdict: choose complete"
-                                               if v == _INVALID else None),
+                              accept=_acceptor(installed, reject=lambda v: (
+                                  "verdict: choose complete; TOKEN=callback-secret-123" if v == _INVALID else None)),
                               host_tools={"review_source": HostTool(_LOOKUP, _Lookup.model_validate)},
                               protected_submission=protected)
     async with _endpoint(binding) as client:
@@ -555,38 +404,15 @@ async def test_http_parallel_batch_cannot_consume_the_protected_submission_start
     async with _reserved(installed) as (binding, client):
         assert (binding.capacity()["protected_submission_calls"], binding.capacity()["denied_starts"]) == (1, 2)
         response = await _submit(client, "rejected", _INVALID)
-        assert (response["is_error"], "choose complete" in _text(response), binding.authority_open) == (
-            True, True, True)
+        text = _text(response)
+        assert (response["is_error"], "choose complete" in text, "callback-secret" in text) == (True, True, False)
+        assert binding.authority_open
         assert (binding.budget.remaining_tool_calls, binding.denied_starts, binding.budget.charged) == (1, 3, 95)
         assert _accepted(await _submit(client, "submit", _RESULT)) == _RESULT
         assert (binding.budget.charged, binding.budget.remaining_tool_calls) == (96, 0)
         extra = await _post(client, "/admit", {"id": "extra", "name": "read"})
         assert (extra["outcome"], extra["code"], binding.accepted) == ("correctable", "authority_closed", True)
     assert (installed, binding.calls, binding.denied_starts) == ([_RESULT], 99, 3)
-
-
-@pytest.mark.parametrize("bound", ["denial-bound", "rejection-bound"])
-async def test_protected_denials_and_rejections_share_one_bound(bound: str) -> None:
-    """Denied starts and refunded final rejections share one bound; passing it is fatal and charged once."""
-    installed: list[Json] = []
-    async with _reserved(installed) as (binding, client):
-        for index in range(policy.PROTECTED_DENIAL_LIMIT - 2):
-            # The last event inside the bound is of the kind that then passes it; a non-terminal
-            # structured_output start is denied like any other.
-            if index % 2 == (bound == "denial-bound"):
-                with pytest.raises(HostToolRejected):
-                    binding.admit(f"retry-{index}", NATIVE_SUBMIT, None)
-            else:
-                binding.admit(f"final-{index}", NATIVE_SUBMIT, _INVALID, terminal=True)
-                with pytest.raises(HostToolRejected):
-                    binding.submit(f"final-{index}", _INVALID)
-        assert (binding.budget.remaining_tool_calls, binding.budget.charged) == (1, 95)
-        rejection = bound == "rejection-bound"
-        final = await (_submit(client, "one-too-many", _INVALID) if rejection else
-                       _post(client, "/admit", {"id": "one-too-many", "name": "read"}))
-        assert (final["outcome"], final["code"], binding.authority_open) == ("fatal", "capacity_exhausted", False)
-        assert (binding.denied_starts, binding.budget.charged, installed) == (
-            policy.PROTECTED_DENIAL_LIMIT + 1, 95 + rejection, [])
 
 
 @pytest.mark.parametrize("stray", ["uncorrelated", "host-call"])

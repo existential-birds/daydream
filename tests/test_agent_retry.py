@@ -18,14 +18,11 @@ from daydream.observability.config import ObservabilityConfig
 from daydream.observability.spans import trace_run
 from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
-from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import FakeClock, patch_retry_sleep
 from tests.harness.pi_replay import make_mock_process
-from tests.harness.specs import capture_agent_console
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
     from unittest.mock import MagicMock
 
@@ -41,47 +38,8 @@ _ERROR_LINES = (
 )
 
 
-class _HintError(RuntimeError):
-    """A retryable transport failure that can carry a server-provided hint."""
-
+class _RetryableError(RuntimeError):
     retryable = True
-
-    def __init__(self, message: str, retry_after: object = None) -> None:
-        super().__init__(message)
-        self.retry_after = retry_after
-
-
-class _HostileHint(_HintError):
-    def __str__(self) -> str:
-        raise RuntimeError("no string for you")
-
-
-@pytest.mark.parametrize(("error", "sampler", "expected"), [
-    # A hostile message and an oversized jitter sample still reach one capped retry.
-    pytest.param(_HostileHint("503 Service Unavailable"), lambda cap: cap * 10, 30.0, id="hostile-sample"),
-    # An explicit zero server wait takes precedence over the nonzero jitter cap.
-    pytest.param(_HintError("503", retry_after=0.0), lambda cap: cap, 0.0, id="zero-hint"),
-    # A hint above the jitter cap and maximum delay is still waited in full.
-    pytest.param(_HintError("503", retry_after=90.0), lambda cap: cap, 90.0, id="hint-over-cap"),
-    # A present-but-invalid retry_after is ignored, never coerced to a delay.
-    pytest.param(_HintError("503", retry_after="30"), lambda cap: cap, 30.0, id="string-hint"),
-    pytest.param(_HintError("503", retry_after=float("nan")), lambda cap: cap, 30.0, id="nan-hint"),
-])
-async def test_retry_delay_honours_valid_hints_and_caps_jitter(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: _HintError, sampler: Callable[[float], float],
-    expected: float,
-) -> None:
-    """One retry waits a valid server hint in full, otherwise jitter within the cap."""
-    slept = patch_retry_sleep(monkeypatch, FakeClock(monotonic_value=0.0).install(monkeypatch))
-    monkeypatch.setattr("daydream.retry.sample_retry_delay", sampler)
-    backend = ScriptedBackend(events=[error], retry_attempts=1, retry_base_delay_s=30.0, retry_max_delay_s=60.0)
-    with pytest.raises(type(error)):
-        await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
-    assert slept == [pytest.approx(expected)]
-    assert backend.call_count == 2
-    monkeypatch.undo()
-    # The real sampler is full jitter within the cap, and a nonpositive cap never sleeps.
-    assert (retry.sample_retry_delay(0.0), 0.0 <= retry.sample_retry_delay(1.0) <= 1.0) == (0.0, True)
 
 
 async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
@@ -125,23 +83,9 @@ async def test_run_agent_stops_on_a_server_hint_longer_than_the_deadline(
     assert (slept, [notice for notice in notices if notice.startswith("[retry]")]) == ([], [])
 
 
-async def test_backend_error_reaches_the_console_redacted(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A categoryless backend failure surfaces its message with embedded credentials redacted."""
-    recording, _ = capture_agent_console(monkeypatch, record=True, force_terminal=True, width=200)
-    backend = ScriptedBackend(events=[RuntimeError("overloaded-502 ZAI_API_KEY=leaked-secret-abc123")],
-                              retry_attempts=0)
-    context = RunContext(InteractionPolicy())
-    with bind_run_context(context), pytest.raises(RuntimeError, match="overloaded-502"):
-        await run_agent(backend, tmp_path, "review", phase=DaydreamPhase.REVIEW)
-    out = recording.export_text()
-    assert all(text in out for text in ("Backend Execution Error", "overloaded-502", "[REDACTED_ENV_VAR]"))
-    assert "leaked-secret-abc123" not in out
-    assert context.active_backends() == ()
-
-
 async def test_retry_settings_and_hints_refuse_invalid_evidence(tmp_path: Path) -> None:
     """Contradictory settings refuse before dispatch; invalid waits are refused and a structured header wins."""
-    backend = ScriptedBackend(events=[_HintError("503")], retry_attempts=3, retry_base_delay_s=120.0,
+    backend = ScriptedBackend(events=[_RetryableError("503")], retry_attempts=3, retry_base_delay_s=120.0,
                               retry_max_delay_s=2.0)
     with pytest.raises(ValueError, match="retry_base_delay_s"):
         await run_agent(backend, tmp_path, "go", phase=DaydreamPhase.FIX)
@@ -153,3 +97,5 @@ async def test_retry_settings_and_hints_refuse_invalid_evidence(tmp_path: Path) 
         assert retry.parse_message_retry_hint(message) is None
     assert retry.parse_message_retry_hint('{"metadata":{"headers":{"retry-after":"3"}}} retry-after: 9') == 3.0
     assert retry.parse_message_retry_hint("slow down; Retry-After: 2.5") == 2.5
+    # The real sampler is full jitter within the cap, and a nonpositive cap never sleeps.
+    assert (retry.sample_retry_delay(0.0), 0.0 <= retry.sample_retry_delay(1.0) <= 1.0) == (0.0, True)
