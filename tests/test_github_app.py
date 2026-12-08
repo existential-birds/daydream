@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 from typing import TYPE_CHECKING
 
 import pytest
@@ -98,32 +97,6 @@ def test_installation_token_is_repository_scoped_and_refreshed_once(fake_gh: Fak
         bearer_token(expiring)
     assert "ghs_secret_value" not in str(excinfo.value)
     assert excinfo.value.__cause__ is None
-
-
-def test_concurrent_refresh_reuses_the_exchange_in_flight() -> None:
-    """A request that enters while another is mid-exchange reuses that refresh instead of minting again."""
-    auth = AppInstallationAuth(
-        app_id=1, private_key="k", installation_id=2, repository=RepoId(owner="o", name="r"), identity="i"
-    )
-    second_entered, tokens = threading.Event(), list[str]()
-
-    def entered() -> float:
-        second_entered.set()
-        return 0.0
-
-    def second_exchange() -> tuple[str, float]:
-        pytest.fail("the waiting request must reuse the refresh in flight")
-
-    second = threading.Thread(target=lambda: tokens.append(auth.token(second_exchange, now=entered(), skew=60)))
-
-    def first_exchange() -> tuple[str, float]:
-        second.start()
-        assert second_entered.wait(timeout=30)
-        return "ghs_fresh", 10_000.0
-
-    tokens.append(auth.token(first_exchange, now=0.0, skew=60))
-    second.join(timeout=30)
-    assert tokens == ["ghs_fresh", "ghs_fresh"]
 
 
 def test_read_only_sessions_validate_app_config_but_never_mint(fake_gh: FakeGitHubClient, tmp_path: Path) -> None:

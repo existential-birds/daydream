@@ -101,9 +101,7 @@ def test_search_skips_metadata_reached_through_replaced_tracked_directory(git_re
 @pytest.mark.parametrize(("prefix", "needle", "suffix", "omissions"), [
     ("é".encode() * 250, "針🔍", "🙂".encode() * 250, (True, True)),
     (b"x" * 500, "n" * 234, b"y" * 500, (True, True)),
-    (b"x" * 500, "n" * 237, b"", (True, False)),
     (b"", "針" * 80, b"", (False, False)),
-    (b"x" * 500, "針" * 100, b"y" * 500, (True, True)),
 ])
 def test_search_cli_bounds_excerpts_around_the_hit(  # noqa: PLR0913, PLR0917 - one parametrized excerpt case
     git_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],

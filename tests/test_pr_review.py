@@ -71,7 +71,6 @@ def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
     caplog: pytest.LogCaptureFixture, pr: PRInfo,
 ) -> None:
     """A working summary renderer is framed with host count, commit, markers and footer.
-
     A failing finding or summary renderer falls back to the built-in output and warns.
     """
     note = (SummaryOnly(finding=_finding("b.py", None, "File note", "desc", confidence="MEDIUM",
@@ -148,7 +147,6 @@ def _feature_pr(repo: Path, fake_gh: FakeGitHubClient, *, slug: str = "o/r", hea
 
 def test_pr_lookup_binds_fork_identity_to_the_upstream_base(git_repo: Path, fake_gh: FakeGitHubClient) -> None:
     """Both lookup routes agree; a fork PR posts to the base repository but links its own commits.
-
     Base-remote matching never echoes remote credentials, and lookup failures are hard errors.
     """
     base, head = _feature_pr(git_repo, fake_gh, slug="acme/widgets", head_owner="forky")
@@ -161,7 +159,6 @@ def test_pr_lookup_binds_fork_identity_to_the_upstream_base(git_repo: Path, fake
         placement.find_pr_by_number(git_repo, 7, client=client)
     assert "top-secret" not in str(excinfo.value)
     assert "token=private" not in str(excinfo.value)
-
     _git(git_repo, "update-ref", "refs/remotes/upstream/main", base)
     by_number = placement.find_pr_by_number(git_repo, 7, client=client)
     assert by_number is not None
@@ -171,7 +168,6 @@ def test_pr_lookup_binds_fork_identity_to_the_upstream_base(git_repo: Path, fake
     body = _body(by_number, renderers=DEFAULT_RENDERERS)
     assert f"- **Reviewed commit:** [`{head[:7]}`](https://github.com/forky/r/commit/{head})" in body
     assert f"https://github.com/acme/widgets/commit/{head}" not in body
-
     assert placement.find_pr_by_number(git_repo, 8, client=client) is None
     fake_gh.set_response("GET", "repos/acme/widgets/pulls/7", {"__error__": "HTTP 403: auth"})
     with pytest.raises(GitError, match="403"):
@@ -268,7 +264,6 @@ async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: Fa
         written = [call.payload for call in fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")[sent:]]
         return result.kind, *((written[0]["event"], [c["path"] for c in written[0]["comments"]]) if written
                               else (None, []))
-
     sealed = SealedReview(findings=(low,), run_info=_RUN_INFO, approve_on_clean=True)
     # Unusable merged items never post findings; a failed review posts its sealed outcome findings-free.
     outcome = f"⚠️ **Review failed.**\n\n{UNREADABLE_FINDINGS_LINE}"
@@ -290,7 +285,6 @@ async def test_pinned_publication_revalidates_and_places_the_captured_comparison
     git_repo: Path, fake_gh: FakeGitHubClient,
 ) -> None:
     """Real placement covers dirty bytes and bracketed paths; any moved PR identity refuses to post.
-
     A complete, findings-free pinned review then answers its author's own unfinished notice.
     """
     base, _ = _feature_pr(git_repo, fake_gh)
@@ -329,7 +323,6 @@ async def test_pinned_publication_revalidates_and_places_the_captured_comparison
         assert (git_repo / "feature.py").read_text() == 'value = "LOCAL_ONLY"\n' * 10
     # A moved PR fails before placement, so only the unmoved run reports a plan.
     assert printed.getvalue().count("PR #7: 3 inline, 0 file-level, 0 folded into body") == 1
-
     fake_gh.serve_pull("o/r", 7, head=("feature", head), base=("main", base), head_repo="o/r")
     notice = review_body(ReviewSubmission(pr=pinned, placements=(), run_info=_RUN_INFO,
                                           review_warnings=("structure: Review limit exhausted",)), ())

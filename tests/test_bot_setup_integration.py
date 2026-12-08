@@ -76,7 +76,6 @@ def test_manifest_handshake_exchanges_callback_code_unchanged_or_cancels(monkeyp
     assert manifest["default_permissions"]["issues"] == "write"
     assert manifest["public"] is False
     assert "App created" in pages[1]
-
     monkeypatch.setattr("daydream.github_app.webbrowser.open", _browser(""))
     with pytest.raises(GitHubAppError, match="cancelled"):
         github_app.register_app_via_manifest(org=None)
@@ -89,7 +88,6 @@ def test_verify_reports_missing_elements_then_passes_when_repaired(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The read-only doctor names each missing element and its remediation until external repair.
-
     Workflows from another Daydream release match their own pin's rendering without a release lookup.
     """
     monkeypatch.setattr(bot_setup, "run_setup", lambda *_a, **_kw: pytest.fail("--verify must remain read-only"))
@@ -97,7 +95,6 @@ def test_verify_reports_missing_elements_then_passes_when_repaired(
     fake_gh.set_response("variables", value=[])
     fake_gh.set_response("GET", "app/installations", [{"account": {"login": "o"}}])
     fake_gh.set_response("GET", "/app", value={"permissions": dict(config.APP_PERMISSIONS), "slug": "acme-bot"})
-
     assert cli_main(["setup", str(repo_with_origin), "--repo", "o/r", "--verify"]) == 1
     incomplete = " ".join(capsys.readouterr().out.replace("║", " ").split())
     assert "Missing secret(s): DAYDREAM_APP_PRIVATE_KEY" in incomplete
@@ -108,7 +105,6 @@ def test_verify_reports_missing_elements_then_passes_when_repaired(
     assert "Missing workflow file(s):" in incomplete
     assert all(name in incomplete for name in ("daydream-review.yml", "daydream-command.yml", "daydream-post.yml"))
     assert "Out of date workflow file(s)" not in incomplete
-
     _install_workflows(repo_with_origin, commit="f" * 40)
     fake_gh.set_response("secrets", value=list(config.SETUP_SECRET_NAMES))
     fake_gh.set_response("variables", value=[config.BOT_HANDLE_VAR])
@@ -153,7 +149,6 @@ def test_land_workflows_skips_matching_files_and_warns_before_overwriting_a_cust
     assert git.current_branch() == default
     assert not git.ref_exists("origin/daydream/setup-bot")
     assert fake_gh.calls("POST") == []
-
     review = workflows_dir / "daydream-review.yml"
     review.write_text(review.read_text().replace("ANTHROPIC_API_KEY", "OPENAI_API_KEY", 1))
     _git(repo_with_origin, "commit", "-qam", "customize review")
@@ -173,7 +168,6 @@ def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Run the setup CLI with real Git/gh and a minted PEM; replace only the browser exchange.
-
     Preflight failures (no key without a TTY, no release tag) change nothing; on a TTY the key is
     read hidden and deposited stripped.
     """
@@ -195,7 +189,6 @@ def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
     # App already installed on the owner → the Install-click wait is satisfied.
     fake_gh.set_response("GET", "app/installations", [{"account": {"login": "o"}}])
     fake_gh.set_response("POST", "repos/o/r/pulls", {"html_url": "https://github.com/o/r/pull/5"})
-
     # A build whose version has no release tag refuses before registering or depositing anything.
     assert cli_main(["setup", str(repo_with_origin), "--repo", "o/r"]) == 1
     refused = " ".join(capsys.readouterr().out.replace("║", " ").split())
@@ -203,7 +196,6 @@ def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
     assert "run setup from a released Daydream" in refused
     assert registered == []
     assert fake_gh.secret_set_calls() == []
-
     fake_gh.set_response("GET", _RELEASE_TAG, value={"sha": _RELEASE_COMMIT})
     assert cli_main(["setup", str(repo_with_origin), "--repo", "o/r"]) == 0
     assert registered == [None]

@@ -264,7 +264,6 @@ async def test_codex_read_only_runs_in_a_disposable_clone(
     assert ("clone-only" in _branches(source), interpreter.exists()) == (False, True)
 
 
-
 def test_rebinding_a_symlinked_source_replaces_whole_spellings_only(tmp_path: Path) -> None:
     """The given spelling never rewrites the tail of the resolved one, whichever spelling is tried first."""
     real = Path(f"{tmp_path}/store{tmp_path}/repo")
@@ -272,6 +271,7 @@ def test_rebinding_a_symlinked_source_replaces_whole_spellings_only(tmp_path: Pa
     (source := tmp_path / "repo").symlink_to(real)
     text = f"{real}/a.py {source}/b.py {tmp_path}/repo-x {source}"
     assert rebind_source_paths(text, source, Path("/co")) == f"/co/a.py /co/b.py {tmp_path}/repo-x /co"
+
 
 @pytest.mark.parametrize(("options", "error", "match"), [
     ({"read_only": True, "continuation": True}, CodexError, "cannot be resumed"),
