@@ -6,7 +6,6 @@ This is model/tool authority, not infrastructure isolation.
 from __future__ import annotations
 
 import json
-from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -15,16 +14,12 @@ if TYPE_CHECKING:
 
     from daydream.backends import AgentRequest, PiSettings
 
-HOSTED_PI_TOOLS = frozenset({"read", "find", "ls", "grep", "review_source", "review_admit", "structured_output"})
-# Narrower grant when incremental review_admit batching is not active.
-HOSTED_PI_SINGLE_BATCH_TOOLS = HOSTED_PI_TOOLS - {"review_admit"}
-# Narrower grant for structured submissions without review lookup/admission tools (e.g. change summary).
-HOSTED_PI_SUBMISSION_TOOLS = HOSTED_PI_TOOLS - {"review_source", "review_admit"}
-_GRANTS: Mapping[frozenset[str], frozenset[str]] = MappingProxyType({
-    frozenset({"review_source", "review_admit"}): HOSTED_PI_TOOLS,
-    frozenset({"review_source"}): HOSTED_PI_SINGLE_BATCH_TOOLS,
-    frozenset(): HOSTED_PI_SUBMISSION_TOOLS,
-})
+# Exact grants: submissions without review tools (e.g. change summary), single-batch and incremental review.
+HOSTED_PI_SUBMISSION_TOOLS = frozenset({"read", "find", "ls", "grep", "structured_output"})
+HOSTED_PI_SINGLE_BATCH_TOOLS = HOSTED_PI_SUBMISSION_TOOLS | {"review_source"}
+HOSTED_PI_TOOLS = HOSTED_PI_SINGLE_BATCH_TOOLS | {"review_admit"}
+_GRANTS = {grant - HOSTED_PI_SUBMISSION_TOOLS: grant
+           for grant in (HOSTED_PI_TOOLS, HOSTED_PI_SINGLE_BATCH_TOOLS, HOSTED_PI_SUBMISSION_TOOLS)}
 _LOADER_OVERRIDES = ("NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "BASH_ENV", "ENV")
 _RESOURCES = ("extensions", "skills", "prompts", "themes", ".pi", ".agents", "SYSTEM.md", "APPEND_SYSTEM.md")
 _RESOURCE_SETTINGS = ("packages", "extensions", "skills", "prompts", "themes")
@@ -40,27 +35,23 @@ def check_hosted_resources(agent_dir: Path) -> None:
     Pi resolves configured packages before applying --no-extensions, so an isolated,
     resource-free operator directory is required besides the CLI's native switches.
     """
+    irregular = [name for name in ("settings.json", "models.json", "auth.json")
+                 if (path := agent_dir / name).is_symlink() or (path.exists() and not path.is_file())]
+    if irregular:  # checked before any read: a FIFO or link must never be opened
+        raise UnsupportedHostedPolicy(f"Hosted Pi requires regular operator-owned configuration/authentication files; "
+                                      f"{irregular[0]} cannot be a link or special file")
+    path = agent_dir / "settings.json"
     try:
-        refusal = _resource_refusal(agent_dir)
+        settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise UnsupportedHostedPolicy("Hosted Pi operator settings could not be validated") from exc
-    if refusal is not None:
-        raise UnsupportedHostedPolicy(refusal)
-
-
-def _resource_refusal(agent_dir: Path) -> str | None:
-    irregular = next((name for name in ("settings.json", "models.json", "auth.json") if (path := agent_dir / name)
-                      .is_symlink() or (path.exists() and not path.is_file())), None)
-    if irregular is not None:
-        return (f"Hosted Pi requires regular operator-owned configuration/authentication files; {irregular} cannot "
-                "be a link or special file")
-    path = agent_dir / "settings.json"
-    settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     if not isinstance(settings, dict) or any(settings.get(name) for name in _RESOURCE_SETTINGS):
-        return "Hosted Pi requires operator settings without packages, extensions, skills, prompts or themes"
-    leftover = next((name for name in _RESOURCES if (agent_dir / name).exists() or (agent_dir / name).is_symlink()),
-                    None)
-    return leftover and f"Hosted Pi requires an isolated resource-free operator directory; remove {leftover}"
+        raise UnsupportedHostedPolicy(
+            "Hosted Pi requires operator settings without packages, extensions, skills, prompts or themes")
+    leftover = [name for name in _RESOURCES if (agent_dir / name).exists() or (agent_dir / name).is_symlink()]
+    if leftover:
+        raise UnsupportedHostedPolicy(f"Hosted Pi requires an isolated resource-free operator directory; remove "
+                                      f"{leftover[0]}")
 
 
 def hosted_agent_dir(settings: PiSettings, environment: Mapping[str, str], model: str | None, source: Path) -> Path:
