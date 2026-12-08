@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-
-import pytest
+from typing import TYPE_CHECKING
 
 from daydream.commands.admin import summarize
 from daydream.evidence.models import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, UsageLedger
 from daydream.pricing import MODEL_PRICES
 from daydream.review_publish.models import RunUsageSummary, render_run_info, usage_from_documents
 from tests.harness.trajectory import evidence_document
+
+if TYPE_CHECKING:
+    import pytest
 
 _FIXTURE_DIR = Path(__file__).parent / "fixtures" / "trajectories"
 _DEEP_PARENT = _FIXTURE_DIR / "deep_mode_parent.json"

@@ -5,7 +5,7 @@ characterizes what the readers do today and keeps doing after the refactor.
 """
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import scripts.measure_finalization_memory as measure
 from daydream.evidence.documents import RunWriteSnapshot
@@ -20,6 +20,9 @@ from daydream.evidence.models import (
 )
 from daydream.run_bundle import project_documents
 from tests.harness.trajectory import evidence_document, written_reference
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 SESSION = "11111111-2222-3333-4444-555555555555"
 SIBLING = f"deep-python{DOCUMENT_SUFFIX}"
@@ -73,6 +76,6 @@ def test_every_finalization_reader_holds_one_document_at_a_time() -> None:
     grows by about one decoded document per added fork and fails this bound.
     """
     # The smaller run goes first, so one-time warm-up cannot inflate the larger one.
-    few, many = [measure._scenario(forks, 32, 2, 1) for forks in (2, 8)]
+    few, many = [measure.scenario(forks, 32, 2, 1) for forks in (2, 8)]
     for stage in ("summarize", "bundle", "capture"):
         assert many[f"{stage}_peak"] - few[f"{stage}_peak"] < few["largest_mib"], (stage, few, many)

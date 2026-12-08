@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import os
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 from unittest.mock import patch
 
 import anyio
@@ -636,7 +636,7 @@ async def test_signal_handler_flushes_siblings_despite_a_writer_failure(
 
 async def test_explicit_document_writer_failure_never_replaces_primary(tmp_path: Path) -> None:
     """A failing explicit-path document writer during finalization never replaces the body's primary error."""
-    def writer(_document: TrajectoryDocumentReference, _status: str) -> TrajectoryDocumentReference:
+    def writer(_document: TrajectoryDocumentReference, _status: str) -> NoReturn:
         raise OSError('secondary writer failure')
 
     primary = RuntimeError('authoritative body failure')

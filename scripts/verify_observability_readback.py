@@ -906,7 +906,7 @@ def _reconcile_replay(
 # ---------------------------------------------------------------------------
 
 
-async def _verify(
+async def verify_readback(
     receipt: Mapping[str, Any],
     matrix: dict[str, Any],
     budget_s: float,
@@ -1011,7 +1011,7 @@ def run_verify(receipt_path: Path, result_path: Path, *, budget_s: float, matrix
         atomic_write_json(result_path, result)
         print(f"verdict=fail disposition={DISPOSITION_SHAPE}")
         return 1
-    result = anyio.run(_verify, receipt, matrix, budget_s)
+    result = anyio.run(verify_readback, receipt, matrix, budget_s)
     destination_summaries: dict[str, dict[str, Any]] = {}
     for destination in ("honeyhive", "langsmith"):
         section = result.get(destination)
