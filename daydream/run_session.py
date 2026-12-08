@@ -35,8 +35,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
-    from daydream.artifacts.models import PrivateWorkspaceOwner
     from daydream.artifacts.session import ArtifactSession
+    from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.repo_config import RepoConfig
     from daydream.workspace import AuditWorkspace, WorkContext
 

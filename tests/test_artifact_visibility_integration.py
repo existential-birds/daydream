@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from claude_agent_sdk import ClaudeAgentOptions
     from daydream_improve.state import ImproveState
 
-    from daydream.artifacts.models import ArtifactTreeSnapshot
+    from daydream.artifacts.session import ArtifactTreeSnapshot
     from daydream.deep.review_state import DeepRun
     from daydream.evidence.documents import RunWriteSnapshot
     from daydream.run_session import Stop

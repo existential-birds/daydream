@@ -15,7 +15,7 @@ import pytest
 from rich.console import Console
 
 import daydream.agent as agent_mod
-from daydream.artifacts import workspace_owner as artifact_ownership
+from daydream.artifacts import storage as artifact_ownership
 from daydream.evidence.documents import ACTIVE_SIGNAL_RUNS
 from daydream.evidence.recorder import CURRENT_RECORDER
 from daydream.fix.models import ExecutionKey, ResolvedCommand, TestPassed

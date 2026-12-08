@@ -23,15 +23,8 @@ from rich.console import Console
 
 from daydream import github_app
 from daydream.agent import console
-from daydream.artifacts.models import (
-    ArtifactVisibilityError,
-    DumpBundle as BundleTo,
-    NoBundle,
-    PrivateWorkspaceOwner,
-    PublicCheckoutTarget,
-)
-from daydream.artifacts.session import open_artifact_session
-from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
+from daydream.artifacts.session import PublicCheckoutTarget, open_artifact_session
+from daydream.artifacts.storage import ArtifactVisibilityError, PrivateWorkspaceOwner, resolve_private_workspace_owner
 from daydream.backends import load_adapters
 from daydream.committed_review import bounded_author_description
 from daydream.config import BUDGET_CLEANUP_GRACE_S
@@ -236,7 +229,7 @@ async def _with_artifacts(
         work.checkout, session_id=str(uuid.uuid4()), owner=owner, retained_runs=repo.retained_runs,
         # Only a model working in the checkout itself must not see the public tree.
         publication=PublicCheckoutTarget(hide_during_run=work.repo == work.source and not in_snapshot),
-        bundle=NoBundle() if dump is None else BundleTo(dump),
+        bundle=dump,
     ) as artifacts:
         models = ModelPolicy.for_run(spec, repo)
         inputs = None if resolved.execution is None else resolved.execution.backends

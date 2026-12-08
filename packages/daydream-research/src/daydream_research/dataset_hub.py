@@ -10,8 +10,7 @@ from typing import TYPE_CHECKING, Annotated
 
 from pydantic import StringConstraints
 
-from daydream.artifacts.fs import create_private_directory, projection_path
-from daydream.artifacts.models import ArtifactVisibilityError
+from daydream.artifacts.storage import ArtifactVisibilityError, create_private_directory, projection_path
 from daydream.json_utils import atomic_write_bytes, canonical_json
 from daydream.redaction import contains_blocking_secret
 from daydream.repo_config import StrictModel

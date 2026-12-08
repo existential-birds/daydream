@@ -17,8 +17,8 @@ import pytest
 from rich.console import Console
 
 from daydream import review_output, runner
-from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.artifacts.session import ArtifactSession
+from daydream.artifacts.storage import ArtifactVisibilityError
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.findings import FindingsValidationError, load_findings_artifact
@@ -435,13 +435,13 @@ async def test_flow_failure_after_review_seals_it_unfinished(
     review: ReviewRun, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The failure is retained run-wide; no allowance was spent, so no output names a key to raise."""
-    review_step = _original('daydream.deep.review_terminal._step_committed_review')
+    review_step = _original('daydream.deep.review_terminal.step_committed_review')
 
     async def broken_step(run: DeepRun) -> None:
         await review_step(run)
         raise RuntimeError('flow step failed')
 
-    review.patch.setattr('daydream.deep.orchestrator._step_committed_review', broken_step)
+    review.patch.setattr('daydream.deep.orchestrator.step_committed_review', broken_step)
     review.grounded()
     with pytest.raises(RuntimeError, match='flow step failed'):
         await review.run()

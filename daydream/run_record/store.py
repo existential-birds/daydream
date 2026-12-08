@@ -17,8 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
-from daydream.artifacts.fs import create_private_directory, projection_path
-from daydream.artifacts.models import ArtifactVisibilityError
+from daydream.artifacts.storage import ArtifactVisibilityError, create_private_directory, projection_path
 from daydream.json_utils import _publish_staged
 from daydream.run_record.model import REJECTED, JsonObject, StoreError
 from daydream.run_record.stream import Documents, RawRecord, close_documents, run_envelope, write_run_text

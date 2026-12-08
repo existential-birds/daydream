@@ -5,14 +5,15 @@ from __future__ import annotations
 import shutil
 from typing import TYPE_CHECKING
 
-from daydream.artifacts.models import ArtifactVisibilityError, OutputLabel
+from daydream.artifacts.session import OutputLabel
+from daydream.artifacts.storage import ArtifactVisibilityError
 from daydream.config import REVIEW_OUTPUT_FILE
 from daydream.evidence.models import DOCUMENT_SUFFIX, run_document_path, sibling_document_path
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.artifacts.models import ArtifactTreeSnapshot
+    from daydream.artifacts.session import ArtifactTreeSnapshot
     from daydream.evidence.documents import RunWriteSnapshot
 
 

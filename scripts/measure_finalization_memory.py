@@ -42,7 +42,7 @@ import daydream.git.snapshot
 import daydream.immutable_review
 import daydream.producer_provenance
 import daydream.retry  # noqa: F401
-from daydream.artifacts.models import ArtifactTreeSnapshot
+from daydream.artifacts.session import ArtifactTreeSnapshot
 from daydream.backends import TextEvent, ToolResultEvent, ToolStartEvent, TurnEndEvent
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.lifecycle import fork_scope

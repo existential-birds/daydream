@@ -1,4 +1,5 @@
-"""Acquire and render bounded existing report evidence without running checks or models."""
+"""The Markdown review report: canonical findings plus bounded existing evidence, rendered without
+running checks or models."""
 
 from __future__ import annotations
 
@@ -51,12 +52,6 @@ class _HostRun(BaseModel):
     outcome: object = None
 
 
-def _exported_size(value: object) -> int:
-    """Conservatively include pretty JSON and enclosing findings-artifact indentation."""
-    encoded = json.dumps(value, indent=2, ensure_ascii=False)
-    return len(encoded.encode("utf-8")) + 8 * (encoded.count("\n") + 1)
-
-
 def retain_author_context(deep: Path, body: str | None, head_sha: str | None) -> None:
     """Keep only the PR body the review already fetched, with its observed head."""
     atomic_write_json(deep / AUTHOR_CONTEXT, {
@@ -68,36 +63,32 @@ def retain_author_context(deep: Path, body: str | None, head_sha: str | None) ->
 def _read_json(path: Path, failures: list[str]) -> JsonValue:
     """One bounded, redacted artifact, or ``None`` with its name recorded as a failure."""
     try:
-        if path.stat().st_size > REPORT_INPUT_MAX_BYTES:
-            failures.append(path.name)
-            return None
-        loaded: JsonValue = json.loads(path.read_text(encoding="utf-8"))
-        return redact_value(loaded)
+        if path.stat().st_size <= REPORT_INPUT_MAX_BYTES:
+            loaded: JsonValue = json.loads(path.read_text(encoding="utf-8"))
+            return redact_value(loaded)
     except (OSError, UnicodeError, ValueError, RecursionError):
-        failures.append(path.name)
-        return None
+        pass
+    failures.append(path.name)
+    return None
 
 
-def _budgeted(verification: dict[str, JsonValue]) -> tuple[dict[str, JsonValue], list[str]]:
-    """Keep test and remote-CI identity first, omitting whatever exceeds the evidence budget."""
+def collect_report_context(deep: Path, *, author_unavailable: bool = False) -> ReviewContext:
+    """Read the existing verification within its budget (test and remote-CI identity first) and the author context."""
+    from daydream.run_record.capture import collect_verification  # noqa: PLC0415 - capture imports deep
+
+    failures: list[str] = []
+    verification = collect_verification(deep, lambda path: _read_json(path, failures))
     retained: dict[str, JsonValue] = {}
     omitted: list[str] = []
     size = 0
     for name in sorted(verification, key=lambda name: (_PRIORITY.get(name, 2), name)):
-        cost = _exported_size({name: verification[name]})
+        # Conservatively include pretty JSON and enclosing findings-artifact indentation.
+        encoded = json.dumps({name: verification[name]}, indent=2, ensure_ascii=False)
+        cost = len(encoded.encode("utf-8")) + 8 * (encoded.count("\n") + 1)
         if size + cost > _VERIFICATION_BUDGET_BYTES:
             omitted.append(name)
         else:
             retained[name], size = verification[name], size + cost
-    return retained, omitted
-
-
-def collect_report_context(deep: Path, *, author_unavailable: bool = False) -> ReviewContext:
-    """Read the existing verification acquisition and the retained author context."""
-    from daydream.run_record.capture import collect_verification  # noqa: PLC0415 - capture imports deep
-
-    failures: list[str] = []
-    retained, omitted = _budgeted(collect_verification(deep, lambda path: _read_json(path, failures)))
     status: Literal["available", "unproduced", "failed"] = (
         "failed" if failures or omitted else "available" if retained else "unproduced")
     author = None
@@ -123,37 +114,24 @@ def _payload(value: object, limit: int = 4096) -> str:
     return "<pre>" + _text(json.dumps(value, sort_keys=True, ensure_ascii=False), limit) + "</pre>"
 
 
-def _host_attempts(artifact: object) -> tuple[list[dict[str, object]], int]:
-    """Host-runner executions with their exact identity (blocked runs never executed), and the attempt count."""
+def _host_lines(artifact: object) -> list[str]:
+    """Host-runner executions with their exact identity; blocked runs and agent assertions never executed."""
     attempts = artifact.get("runs") if isinstance(artifact, dict) else None
     attempts = attempts if isinstance(attempts, list) else []
-    hosts: list[dict[str, object]] = []
+    hosts: list[str] = []
     for attempt in attempts:
         try:
             run = _HostRun.model_validate(attempt, strict=True)
         except ValidationError:
             continue
         key = run.key.model_dump()
-        hosts.append({"command": key["argv"], "outcome": "passed" if run.kind == "passed" else run.outcome,
-                      "key": key})
-    return hosts, len(attempts)
-
-
-def _artifact_lines(name: str, artifact: object) -> list[str]:
-    lines = [f"<details><summary>Recorded artifact: {_text(name, 128)}</summary>"]
-    if name == "test-verdict.json":
-        host, total = _host_attempts(artifact)
-        if host:
-            lines.append("Checks actually executed by the recorded host runner:")
-            lines.extend(_payload(attempt) for attempt in host[:8])
-        if len(host) != total or not total:
-            lines.append("Other test assertions or no-execution records do not establish host execution; "
-                         "executable verification for those records is unavailable.")
-    elif name == "remote-ci-verdict.json":
-        lines.append("Recorded remote CI observation; this summary does not refresh GitHub status.")
-    else:
-        lines.append("Recorded evidence; artifact presence alone does not establish executable verification.")
-    return [*lines, _payload(artifact, 8192), "</details>"]
+        hosts.append(_payload({"command": key["argv"], "outcome": "passed" if run.kind == "passed" else run.outcome,
+                               "key": key}))
+    lines = ["Checks actually executed by the recorded host runner:", *hosts[:8]] if hosts else []
+    if len(hosts) != len(attempts) or not attempts:
+        lines.append("Other test assertions or no-execution records do not establish host execution; "
+                     "executable verification for those records is unavailable.")
+    return lines
 
 
 def _verification_lines(verification: Verification) -> list[str]:
@@ -164,8 +142,16 @@ def _verification_lines(verification: Verification) -> list[str]:
     if not verification.value:
         return [*lines, f"Executable verification unavailable; check artifacts: {_code(verification.status)}."]
     lines.append("Recorded check artifacts are shown below; no checks or remote CI were refreshed for this summary.")
-    return lines + [line for name, artifact in sorted(verification.value.items())
-                    for line in _artifact_lines(name, artifact)]
+    for name, artifact in sorted(verification.value.items()):
+        if name == "test-verdict.json":
+            described = _host_lines(artifact)
+        elif name == "remote-ci-verdict.json":
+            described = ["Recorded remote CI observation; this summary does not refresh GitHub status."]
+        else:
+            described = ["Recorded evidence; artifact presence alone does not establish executable verification."]
+        lines += [f"<details><summary>Recorded artifact: {_text(name, 128)}</summary>", *described,
+                  _payload(artifact, 8192), "</details>"]
+    return lines
 
 
 def _terminal_lines(terminal: Mapping[str, object] | None) -> list[str]:
@@ -174,8 +160,7 @@ def _terminal_lines(terminal: Mapping[str, object] | None) -> list[str]:
     result = validate_terminal_result(terminal)
     reasons = ", ".join(map(_code, result.reason_codes)) or "none recorded."
     lines = [f"Recorded analysis: {_code(result.analysis_state)}; pipeline: {_code(result.pipeline_state)}.",
-             f"Run: {_code(result.run_id)}.",
-             "Analyzed snapshot: " + _payload(terminal["analyzed_revision"]),
+             f"Run: {_code(result.run_id)}.", "Analyzed snapshot: " + _payload(terminal["analyzed_revision"]),
              f"Reasons: {reasons}"]
     lines.extend(f"Phase {_code(name)}: {_code(outcome.status)}; " + ", ".join(map(_code, outcome.reason_codes)) + "."
                  for name, outcome in result.phases.items() if outcome.status != "complete")
@@ -210,3 +195,51 @@ def render_review_context(context: ReviewContext, terminal: Mapping[str, object]
         escaped = (escaped[:escaped.rfind("&")] if escaped.rfind("&") > escaped.rfind(";") else escaped)
         escaped += " [details omitted]"
     return header[:MAX_REVIEW_CONTEXT_CHARS] + note + escaped + "</pre>"
+
+
+def _is_heading(line: str) -> bool:
+    return line.startswith(("# ", "## "))
+
+
+def replace_section(report_text: str, heading: str, section_text: str) -> str:
+    """Replace the *heading* section right after ``# Review`` (or prepend it); empty text removes it.
+
+    Removal exactly reverses insertion, and the report's trailing-newline convention is kept.
+    """
+    lines: list[str] = []
+    skipping = False
+    for line in report_text.split("\n"):
+        if line.strip() == heading:
+            skipping = True
+            while lines and lines[-1] == "":
+                lines.pop()
+            continue
+        if skipping and not _is_heading(line):
+            continue
+        # Only surviving neighbors need a separator; edge blanks would break the inverse.
+        lines += [""] if skipping and lines else []
+        skipping = False
+        lines.append(line)
+    body = section_text.strip("\n")
+    if body.strip():
+        anchor = next((i for i, line in enumerate(lines) if line.strip() == "# Review"), None)
+        section = body.split("\n")
+        lines = [*section, "", *lines] if anchor is None else [*lines[:anchor + 1], "", *section, *lines[anchor + 1:]]
+    text = "\n".join(lines).rstrip("\n")
+    return f"{text}\n" if report_text.endswith("\n") else text
+
+
+def _finding_line(item: Mapping[str, JsonValue]) -> str:
+    location = item["file"] if item.get("line") is None else f"{item['file']}:{item['line']}"
+    return f"{item['id']}. [{location}] {item['description']}"
+
+
+def render_report(items: list[dict[str, JsonValue]], *, review_context: ReviewContext | None = None,
+                  terminal_result: Mapping[str, object] | None = None) -> str:
+    """Render the findings as one Issues group of canonical ids and plain numbered location lines."""
+    sections = ["# Review"]
+    if review_context is not None:
+        sections.append(render_review_context(review_context, terminal_result, findings_count=len(items)))
+    if items:
+        sections.append("## Issues\n" + "\n".join(map(_finding_line, items)))
+    return "\n\n".join(sections) + "\n"

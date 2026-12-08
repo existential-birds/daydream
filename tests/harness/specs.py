@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from daydream.deep.review_state import DeepMode, DeepRun, ImportGraph, ReviewInput
+from daydream.deep.review_state import DeepMode, DeepRun, ReviewInput
 from daydream.observability.spans import step_scope
 from daydream.repo_config import RepoConfig
 from daydream.review_profile import ResolvedProfile, build_default_profile
@@ -74,7 +74,7 @@ def make_deep_run(
     diff_path.write_text(diff)
     review_input = ReviewInput(
         mode=mode, snapshot_diff=diff, diff_path=diff_path,
-        changed_files=changed_files, graph=ImportGraph(complete=True), dd=dd, findings_out=findings_out,
+        changed_files=changed_files, dd=dd, findings_out=findings_out,
     )
     return DeepRun(session=session, input=review_input)
 

@@ -8,8 +8,11 @@ from typing import TYPE_CHECKING
 import anyio
 import pytest
 
-from daydream.artifacts.models import ArtifactVisibilityError, PrivateWorkspaceOwner
-from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
+from daydream.artifacts.storage import (
+    ArtifactVisibilityError,
+    PrivateWorkspaceOwner,
+    resolve_private_workspace_owner,
+)
 from daydream.git.models import BranchNotFoundError, GitError, SnapshotPreparationError
 from daydream.git.repo import GitRepo
 from daydream.workspace import (

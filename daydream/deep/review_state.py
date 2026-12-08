@@ -1,13 +1,16 @@
-"""Typed state for one review run: frozen diff input and review outcome."""
+"""Typed state for one review run: frozen diff input, session-private paths and review outcome."""
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import TYPE_CHECKING, Literal
 
-from daydream.deep.artifacts import DeepArtifact
+from daydream.artifacts.session import ArtifactSession, artifact_dir_for
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
     from pydantic import JsonValue
@@ -21,12 +24,29 @@ if TYPE_CHECKING:
 type DeepMode = Literal["review", "comment", "loop"]
 
 
-@dataclass(frozen=True)
-class ImportGraph:
-    """The changed-file import graph used by review batching."""
+class DeepArtifact(StrEnum):
+    """Fixed session-private review files; the fix loop's own live in ``daydream.fix.models.FixArtifact``."""
 
-    edges: dict[str, set[str]] = field(default_factory=dict)
-    complete: bool = False
+    # Canonical merged JSON drives fixes and posting; markdown is a derived view.
+    MERGED_REPORT = "review-output.md"
+    MERGED_ITEMS = "merged-items.json"
+    # Coverage binds positive scope evidence to the analyzed revision.
+    REVIEW_COVERAGE = "review-coverage.json"
+    DIFF_KEY = "diff-key"
+
+    def at(self, root: Path) -> Path:
+        return root / self.value
+
+
+def deep_dir(target: Path, *, session: ArtifactSession | None = None, allow_standalone: bool = False) -> Path:
+    """Return the routed ``.daydream/deep/`` directory for *target*, creating it if absent."""
+    d = artifact_dir_for(target, session=session, allow_standalone=allow_standalone) / "deep"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def diff_key(diff: str) -> str:
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -34,15 +54,16 @@ class ReviewInput:
     """What the run reviews, captured once before any model work.
 
     ``snapshot_diff`` is the full captured patch that keys, coverage and fragments
-    read; ``diff_path`` is its persisted copy.
+    read; ``diff_path`` is its persisted copy; ``graph`` is the changed-file import graph and
+    whether it is complete.
     """
 
     mode: DeepMode
     snapshot_diff: str
     diff_path: Path
     changed_files: tuple[str, ...]
-    graph: ImportGraph
     dd: Path
+    graph: tuple[Mapping[str, set[str]], bool] = ({}, True)
     analyzed_pr: PRInfo | None = None
     findings_out: Path | None = None
 

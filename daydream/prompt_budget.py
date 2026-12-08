@@ -12,7 +12,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, assert_never
 
-from daydream.artifacts.models import ArtifactVisibilityError
+from daydream.artifacts.storage import ArtifactVisibilityError
 from daydream.backends import Backend, InputTransport
 
 if TYPE_CHECKING:

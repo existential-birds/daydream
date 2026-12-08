@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from daydream.agent import console
-from daydream.artifacts.models import ArtifactVisibilityError, DumpBundle
+from daydream.artifacts.storage import ArtifactVisibilityError
 from daydream.backends import BackendExecutionInput, PiSettings
 from daydream.config import DEFAULT_PI_MODEL
 from daydream.evidence.models import DaydreamRunFlow, run_document_path
@@ -28,8 +28,8 @@ from daydream.ui import print_error
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from daydream.artifacts.models import ArtifactTreeSnapshot, PrivateWorkspaceOwner, TrajectoryOutputRoute
-    from daydream.artifacts.session import ArtifactSession
+    from daydream.artifacts.session import ArtifactSession, ArtifactTreeSnapshot, TrajectoryOutputRoute
+    from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
     from daydream.run_record.model import Outcome
     from daydream.run_session import RunSession
@@ -213,7 +213,7 @@ def finalize_run_artifacts(
     """
     outcomes, artifacts = run_artifacts.outcomes, run_artifacts.session
     capture = session.spec.evidence.capture
-    dump = isinstance(artifacts.bundle, DumpBundle)
+    dump = artifacts.bundle is not None
     outcomes.capture = "not attempted" if capture else outcomes.capture
     outcomes.bundle = "not attempted" if dump else outcomes.bundle
     progress("Freezing run evidence")
