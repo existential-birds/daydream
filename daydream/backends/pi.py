@@ -2,11 +2,10 @@
 
 Ordinary calls respect Pi's project/global defaultModel; without one, DEFAULT_PI_MODEL with
 the nous provider. Explicit model, PI_PROVIDER, PI_API_KEY and PI_THINKING remain overrides.
-Provider endpoints and credentials belong to Pi's registry and auth files; Daydream never
-writes a models.json override. Bound reviews let Pi resolve native defaults in the original
-configuration context while its stock read/search tools read the captured source. One
-packaged extension (``pi_extension.ts``) serves structured output, host tools, captured-source
-reads and response diagnostics; the host stays the authority for admission and acceptance.
+Provider endpoints and credentials belong to Pi's registry and auth files. Bound reviews let
+Pi resolve native defaults in the original configuration context while its stock tools read
+the captured source. One packaged extension (``pi_extension.ts``) serves structured output,
+host tools, captured-source reads and response diagnostics; the host stays the authority.
 """
 
 from __future__ import annotations
@@ -21,9 +20,11 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from importlib.resources import as_file, files
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated
 
-from daydream import clock, host_tools as host_policy, hosted_review
+from pydantic import JsonValue, StringConstraints, ValidationError
+
+from daydream import clock, host_tools as host_policy
 from daydream.backends import (
     AgentEvent,
     AgentRequest,
@@ -37,15 +38,18 @@ from daydream.backends import (
     RequestEvent,
 )
 from daydream.backends._pi_codec import PiError, PiPlan, PiStream
-from daydream.backends.driver import (
-    SubprocessJsonlDriver,
-    selection_identity,
-)
+from daydream.backends.driver import SubprocessJsonlDriver, selection_identity
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.backends.lifecycle import current_lifecycle
+from daydream.backends.pi_hosted import (
+    UnsupportedHostedPolicy,
+    check_hosted_request,
+    check_hosted_resources,
+    hosted_agent_dir,
+)
+from daydream.backends.wire import Soft, Wire
 from daydream.config import DEFAULT_PI_MODEL
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
-from daydream.hosted_review import UnsupportedHostedPolicy
 from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE
 from daydream.redaction import is_credential_field
 
@@ -80,24 +84,19 @@ _REVIEW_SCOPE = (
     "findings result is valid.")
 
 
-def native_pi_settings(cwd: Path, *, agent_dir: Path | None) -> dict[str, str]:
-    """Project only nonsecret model defaults with Pi's project-over-global precedence."""
-    result: dict[str, str] = {}
-    for path in [*([] if agent_dir is None else [agent_dir / "settings.json"]), cwd / ".pi" / "settings.json"]:
-        try:
-            settings = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        for key in ("defaultModel", "defaultProvider", "defaultThinkingLevel"):
-            value = settings.get(key) if isinstance(settings, dict) else None
-            if isinstance(value, str) and value.strip():
-                result[key] = value.strip()
-    return result
+class _NativeSettings(Wire):
+    defaultModel: Soft[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = None
 
 
 def configured_pi_model(cwd: Path, agent_dir: Path | None) -> str | None:
-    """Pi's own configured default model for *cwd*, if any."""
-    return native_pi_settings(cwd, agent_dir=agent_dir).get("defaultModel")
+    """Pi's own configured default model for *cwd*, if any, with project-over-global precedence."""
+    model = None
+    for path in [*([] if agent_dir is None else [agent_dir / "settings.json"]), cwd / ".pi" / "settings.json"]:
+        try:
+            model = _NativeSettings.model_validate_json(path.read_bytes()).defaultModel or model
+        except (OSError, ValidationError):
+            continue
+    return model
 
 
 def native_auth_literals(agent_dir: Path) -> frozenset[str]:
@@ -129,7 +128,7 @@ def render_pi_preamble(wall_budget_s: float | None, tool_call_budget: int | None
     return _PREAMBLE.format(allowance=f"Attempt dispatch-time snapshot: effective wall allowance is {wall}; {calls}")
 
 
-def _schema_instruction(prompt: str, schema: dict[str, Any]) -> str:
+def _schema_instruction(prompt: str, schema: dict[str, JsonValue]) -> str:
     """Prose serialization text, unless a host stage contract already states this exact schema."""
     start = prompt.find("Host review stage:\n")
     if start >= 0:
@@ -244,7 +243,7 @@ class PiBackend:
         thinking = self.reasoning_effort or settings.thinking
         if settings.hosted_read_only:
             # Native settings/resource discovery never sees the reviewed project.
-            agent_dir = source = hosted_review.hosted_agent_dir(settings, environment, self._model_override, source)
+            agent_dir = source = hosted_agent_dir(settings, environment, self._model_override, source)
             inputs = tuple(agent_dir / name for name in ("settings.json", "models.json"))
         else:
             agent_dir = agent_dir if agent_dir.is_absolute() else source / agent_dir
@@ -260,7 +259,7 @@ class PiBackend:
         if context is None:
             return
         if self._settings.hosted_read_only:
-            hosted_review.check_hosted_resources(context.agent_dir)
+            check_hosted_resources(context.agent_dir)
         if any(_digest(path) != digest for path, digest in context.inputs):
             if self._settings.hosted_read_only:
                 raise UnsupportedHostedPolicy("Hosted Pi operator configuration changed after review binding")
@@ -324,10 +323,10 @@ class PiBackend:
         return env
 
     def _packet(self, cwd: Path, request: AgentRequest, endpoint: McpHostEndpoint | None,
-                provider: str | None) -> dict[str, Any]:
+                provider: str | None) -> dict[str, object]:
         """The extension's private packet: served schemas, host transport and source/hosted policy."""
         schema = request.schema
-        packet: dict[str, Any] = {}
+        packet: dict[str, object] = {}
         if endpoint is not None:
             schemas = endpoint.schemas()
             packet.update(schemas=schemas, descriptions={name: endpoint.description(name) for name in schemas},
@@ -382,7 +381,7 @@ class PiBackend:
             lifecycle.activate("pi")
         binding = request.host_tools
         if self._settings.hosted_read_only:
-            hosted_review.check_hosted_request(request, bound=self._context is not None)
+            check_hosted_request(request, bound=self._context is not None)
         self._check_context()
         async with AsyncExitStack() as stack:
             endpoint = await self._open_host(cwd, request, stack) if binding is not None else None

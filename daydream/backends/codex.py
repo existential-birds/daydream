@@ -13,11 +13,10 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
-from collections.abc import AsyncGenerator, Iterator
 from contextlib import AsyncExitStack, aclosing, contextmanager
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 from daydream.backends import (
     AgentEvent,
@@ -39,6 +38,9 @@ from daydream.config import DEFAULT_CODEX_MODEL
 from daydream.disposable_checkout import DisposableCheckouts, isolated_child_environment, rebind_source_paths
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Iterator, Mapping
 
 __all__ = ["CodexBackend", "CodexError", "CodexLifecycleError"]
 # The child reads this attempt's callback secret from its environment, never from argv or a prompt.
@@ -174,7 +176,7 @@ def _host_overrides(host: McpHostEndpoint, instructions: str | None) -> list[str
 
 
 @contextmanager
-def _schema_file(schema: dict[str, Any]) -> Iterator[str]:
+def _schema_file(schema: Mapping[str, object]) -> Iterator[str]:
     """A temporary ``--output-schema`` file, removed after the child exits."""
     handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json",  # noqa: SIM115
                                          prefix="daydream-schema-", delete=False)
