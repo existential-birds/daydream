@@ -1,62 +1,22 @@
-"""Neon terminal UI components for review_fix_loop.py.
+"""Terminal UI: the themed console and message helpers plus per-attempt agent streaming."""
 
-Implements a 1980s neon terminal aesthetic using the Rich library,
-with a Dracula-based color theme and animated elements.
-
-This package is a re-exporting facade over focused submodules; callers
-continue to ``from daydream.ui import X`` exactly as they did when this was
-a single ``ui.py`` module.
-"""
-
-from daydream.ui.agent_text import AgentTextRenderer
 from daydream.ui.console import (
     create_console,
-    print_phase_hero,
-)
-from daydream.ui.messages import (
-    print_cost,
+    format_verdict_join,
     print_dim,
     print_error,
+    print_fix_complete,
+    print_fix_progress,
     print_info,
     print_menu,
+    print_phase_hero,
     print_success,
     print_warning,
 )
-from daydream.ui.panels import (
-    LiveToolPanelRegistry,
-    ShutdownPanel,
-    get_shutdown_panel,
-    print_thinking,
-    set_shutdown_panel,
-)
-from daydream.ui.summary import (
-    format_verdict_join,
-    print_fix_complete,
-    print_fix_progress,
-)
-from daydream.ui.theme import (
-    NEON_THEME,
-    PHASE_SUBTITLES,
-    phase_subtitle,
-)
-from daydream.ui.tools import (
-    format_callback_progress,
-    format_callback_text,
-)
 
 __all__ = [
-    "AgentTextRenderer",
-    "LiveToolPanelRegistry",
-    "NEON_THEME",
-    "PHASE_SUBTITLES",
-    "ShutdownPanel",
     "create_console",
-    "format_callback_progress",
-    "format_callback_text",
     "format_verdict_join",
-    "get_shutdown_panel",
-    "phase_subtitle",
-    "print_cost",
     "print_dim",
     "print_error",
     "print_fix_complete",
@@ -65,7 +25,5 @@ __all__ = [
     "print_menu",
     "print_phase_hero",
     "print_success",
-    "print_thinking",
     "print_warning",
-    "set_shutdown_panel",
 ]

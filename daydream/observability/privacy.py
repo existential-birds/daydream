@@ -2,26 +2,21 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import re
 import traceback
-from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any
-from urllib.parse import unquote, unquote_to_bytes, urlsplit
+from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote_to_bytes
 
-from daydream.redaction import redact_structured_text, redact_value
+from daydream.redaction import environment_secrets, redact
 
-#: A secret-named variable holding one of these (``SOME_AUTH=1``) is a feature
-#: flag, not a credential: harvesting it would literal-replace the token across
-#: all span content (``{"ok":true}`` -> ``{"ok":[REDACTED_CREDENTIAL]}``) while
-#: protecting nothing.
-_FLAG_VALUE_TOKENS = frozenset(
-    {"true", "false", "yes", "no", "on", "off", "1", "0", "enabled", "disabled", "null", "none"}
-)
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
 
 #: Resource keys whose values are treated as credentials: the key is retained
 #: but the value is replaced before export. Key names themselves never carry
@@ -97,101 +92,64 @@ def sanitize_operator_resource_attributes(
 class PrivacyPolicy:
     """Redact structured secrets and literal credentials known to the operator."""
 
-    def __init__(self, capture_content: bool = True, environ: Mapping[str, str] | None = None) -> None:
+    def __init__(self, *, capture_content: bool = True, environ: Mapping[str, str] | None = None) -> None:
         self.capture_content = capture_content
-        secrets: set[str] = set()
-        for name, value in (os.environ if environ is None else environ).items():
-            if value and value.casefold() not in _FLAG_VALUE_TOKENS and re.search(
-                r"(?:KEY|TOKEN|SECRET|PASSWORD|AUTH|HEADERS)", name, re.I
-            ):
-                secrets.add(value)
-                if "HEADERS" in name:
-                    for header in value.split(","):
-                        if "=" in header:
-                            credential = unquote(header.split("=", 1)[1]).strip()
-                            if credential:
-                                secrets.add(credential)
-                                if " " in credential:
-                                    secrets.add(credential.split(" ", 1)[1])
-                        elif header.strip():
-                            # OTel logs malformed comma-delimited fragments.
-                            secrets.add(unquote(header.strip()))
-            if "ENDPOINT" in name or name.endswith("_URL"):
-                try:
-                    parsed = urlsplit(value)
-                    for url_credential in (parsed.username, parsed.password):
-                        if url_credential:
-                            secrets.add(url_credential)
-                            secrets.add(unquote(url_credential))
-                except ValueError:
-                    pass
-        self._secrets = sorted(secrets, key=len, reverse=True)
+        self._secrets = environment_secrets(os.environ if environ is None else environ)
 
     def text(self, value: str) -> str:
         """Scrub free text before it crosses the telemetry boundary."""
-        for secret in self._secrets:
-            value = value.replace(secret, "[REDACTED_CREDENTIAL]")
-        return redact_structured_text(value)
+        return redact(value, literals=self._secrets).value
 
     def value(self, value: Any) -> Any:
         """Build a JSON-safe sanitized copy; arbitrary objects fail closed."""
         try:
             # Serialization rejects unsupported objects and detects cycles before
-            # the recursive shared redactor sees them. Never use repr/default=str.
+            # the shared redactor sees them. Never use repr/default=str.
             plain = json.loads(json.dumps(value, allow_nan=False))
-            redacted = redact_value(plain)
-            return self._literals(redacted)
-        except Exception:
+        except (TypeError, ValueError):
             return "[UNSERIALIZABLE]"
+        return redact(plain, literals=self._secrets).value
 
-    def _literals(self, value: Any) -> Any:
-        if isinstance(value, str):
-            return self.text(value)
-        if isinstance(value, dict):
-            return {self.text(k): self._literals(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [self._literals(item) for item in value]
-        return value
-
-    def json(self, value: Any) -> str:
+    def json(self, value: object) -> str:
         """Encode safe structured content without truncating it."""
         return json.dumps(self.value(value), ensure_ascii=False, separators=(",", ":"))
 
 
 _diagnostic_policy: ContextVar[PrivacyPolicy | None] = ContextVar("daydream_telemetry_diagnostics", default=None)
-_record_factory_installed = False
 
 
+def _sanitize_record(record: logging.LogRecord, policy: PrivacyPolicy) -> None:
+    """Replace a telemetry record's message with policy-scrubbed text and drop raw arguments."""
+    if not policy.capture_content:
+        record.msg = "Telemetry transport diagnostic (content capture disabled)"
+    else:
+        try:
+            message = record.getMessage()
+            if record.exc_info:
+                message += "\n" + "".join(traceback.format_exception(*record.exc_info))
+            if record.stack_info:
+                message += "\n" + record.stack_info
+            record.msg = policy.text(message)
+        except Exception:  # noqa: BLE001 - an unformattable diagnostic must not escape raw
+            record.msg = "Telemetry diagnostic could not be formatted safely"
+    record.args = ()
+    record.exc_info = None
+    record.exc_text = None
+    record.stack_info = None
+
+
+@functools.cache
 def _install_diagnostic_boundary() -> None:
-    global _record_factory_installed
-    if _record_factory_installed:
-        return
     previous = logging.getLogRecordFactory()
 
-    def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+    def factory(*args: object, **kwargs: object) -> logging.LogRecord:
         record = previous(*args, **kwargs)
         policy = _diagnostic_policy.get()
         if policy is not None and record.name.startswith(("opentelemetry", "traceloop", "requests", "urllib3")):
-            if policy.capture_content:
-                try:
-                    message = record.getMessage()
-                    if record.exc_info:
-                        message += "\n" + "".join(traceback.format_exception(*record.exc_info))
-                    if record.stack_info:
-                        message += "\n" + record.stack_info
-                    record.msg = policy.text(message)
-                except Exception:
-                    record.msg = "Telemetry diagnostic could not be formatted safely"
-            else:
-                record.msg = "Telemetry transport diagnostic (content capture disabled)"
-            record.args = ()
-            record.exc_info = None
-            record.exc_text = None
-            record.stack_info = None
+            _sanitize_record(record, policy)
         return record
 
     logging.setLogRecordFactory(factory)
-    _record_factory_installed = True
 
 
 @contextmanager

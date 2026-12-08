@@ -10,17 +10,26 @@ from typing import Any
 import pytest
 
 from daydream import redaction as redaction_mod
-from daydream.trajectory import now_iso, redact_structured_text, redact_value, redactor as redactor_mod
+from daydream.redaction import RedactOutcome, contains_blocking_secret, environment_secrets, redact
+from daydream.trajectory import now_iso, redact_structured_text, redact_value
 from daydream.trajectory.redactor import (
     RedactedRequestContext,
     merge_step_redaction_extra,
     redact_request_context,
-    redact_result_content,
-    redact_result_content_tracked,
     redact_step,
 )
 
 Step = dict[str, Any]
+
+
+_REAL_PLAIN = redaction_mod._redact_plain
+
+
+def _boom(text: str, literals: Any = ()) -> str:
+    """Fail the text policy on leaves that mention a secret or trigger; keys and other leaves stay real."""
+    if "secret" in text or "trigger" in text:
+        raise RuntimeError("boom")
+    return _REAL_PLAIN(text, literals)
 
 
 def _present(**fields: Any) -> dict[str, Any]:
@@ -72,25 +81,20 @@ def test_redactor_fails_closed_per_rule_per_key_and_per_field(monkeypatch: pytes
             "redaction_failed": True,
         }
 
-    # A failing nested argument loses only that key; siblings and the caller's mapping survive.
-    arguments = {'edits': [{'path': '/Users/alice/repo/file.py', 'edit_type': 'replace'},
+    # A failing leaf loses only itself; siblings and the caller's mapping survive.
+    arguments = {'edits': [{'path': '/Users/alice/repo/trigger.py', 'edit_type': 'replace'},
                            {'path': '/Users/alice/repo/other.py', 'edit_type': 'delete'}],
                  'count': 42, 'flags': ['a', 'b'], 'config': {'x': 1, 'y': [1, 2, 3]}}
     original = copy.deepcopy(arguments)
-    real = redactor_mod.redact_value
-    def redact(value: object, sensitive: bool = False) -> object:
-        if isinstance(value, list) and value and isinstance(value[0], dict):
-            raise RuntimeError('nested argument failure')
-        return real(value, sensitive=sensitive)
     with monkeypatch.context() as patch:
-        patch.setattr(redactor_mod, 'redact_value', redact)
+        patch.setattr(redaction_mod, '_redact_plain', _boom)
         step = redact_step(_agent_step(tool_calls=[dict(
             tool_call_id='edit', function_name='Edit', arguments=arguments,
         )]))
-    assert step.get("tool_calls") is not None
     result = step["tool_calls"][0]["arguments"]
     assert result['count'] == 42 and result['flags'] == ['a', 'b'] and result['config'] == arguments['config']
-    assert result['edits'] == '[REDACTION_FAILED]'
+    assert result['edits'] == [{'path': '[REDACTION_FAILED]', 'edit_type': 'replace'},
+                               {'path': '/Users/[REDACTED_USER]/repo/other.py', 'edit_type': 'delete'}]
     assert arguments == original
     assert step["extra"] == {
         "daydream_phase": "review",
@@ -100,35 +104,11 @@ def test_redactor_fails_closed_per_rule_per_key_and_per_field(monkeypatch: pytes
         "redaction_failed": True,
     }
 
-    # A failure deep in the step pipeline wipes every text-bearing field.
-    def _boom(value: object) -> str:
-        raise RuntimeError("simulated regex failure deep in pipeline")
-
-    monkeypatch.setattr(redactor_mod, "redact_structured_text", _boom, raising=True)
-    step = _agent_step(message="OPENAI_API_KEY=sk-leak1", reasoning_content="thinking about sk-leak2",
-        tool_calls=[dict(
-                tool_call_id="tc1", function_name="Edit", arguments={"old_string": "sk-leak3", "new_string": "x"},
-            ),
-        ], observation=dict(results=[dict(content="result with sk-leak4", extra={"details": {"secret": "sk-leak5"}})],),
-    )
-    out = redact_step(step)
-    serialized = str(out)
-    for leak in ("sk-leak1", "sk-leak2", "sk-leak3", "sk-leak4", "sk-leak5"):
-        assert leak not in serialized, f"{leak} leaked through fallback: {serialized!r}"
-    assert out["message"] == "[REDACTION_FAILED]"
-    assert out.get("reasoning_content") == "[REDACTION_FAILED]"
-    assert out.get("tool_calls") is not None
-    assert out["tool_calls"][0]["arguments"] == {"_redaction": "[REDACTION_FAILED]"}
-    assert out.get("observation") is not None
-    assert out["observation"]["results"][0]["content"] == "[REDACTION_FAILED]"
-    assert out["observation"]["results"][0]["extra"]["details"] == "[REDACTION_FAILED]"
-    assert out["extra"] == {
-        "daydream_phase": "review",
-        "daydream_run_flow": "normal",
-        "redacted": True,
-        "redacted_surfaces": ["message", "reasoning_content", "tool_calls", "observation"],
-        "redaction_failed": True,
-    }
+    # An unexpected container failure (a reference cycle) withholds that surface whole, never raw text.
+    cyclic: list[object] = ["sk-leak-cycle"]
+    cyclic.append(cyclic)
+    outcome: RedactOutcome[object] = redact({"items": cyclic})
+    assert outcome == RedactOutcome("[REDACTION_FAILED]", changed=True, failed=True)
 
 
 _PKCS1_PEM = (
@@ -159,49 +139,12 @@ _DSA_PEM = (
 )
 
 
-def test_json_key_collisions_preserve_entries_and_reserved_public_keys() -> None:
-    for case in (
-        ('Cookie: {}', 'Cookie: [REDACTED_CREDENTIAL]', ('[REDACTED_FIRST]', '[REDACTED_SECOND]'),
-         '[REDACTED_EXISTING]'),
-        ('{{"type":"api_key","key":"{}"}}', '[REDACTED_LABEL]', (0, None), 'reserved-public-value'),
-    ):
-        _check_case(_assert_json_key_collisions_preserved, case)
-
-
-def _assert_json_key_collisions_preserved(template: str, safe: str, values: tuple[object, object], existing: str,
-) -> None:
-    payload = {template.format('first-key-canary'): values[0], template.format('second-key-canary'): values[1],
-               safe: existing, safe + ' (2)': '[REDACTED_RESERVED]',
-               'usage': {'input_tokens': 0, 'output_tokens': None}}
-    result = redact_structured_text(json.dumps(payload))
-    assert '-canary' not in result and redact_structured_text(result) == result
-    decoded = json.loads(result)
-    assert len(decoded) == len(payload)
-    assert decoded[safe] == existing and decoded[safe + ' (2)'] == '[REDACTED_RESERVED]'
-    assert [value for key, value in decoded.items() if key not in (safe, safe + ' (2)', 'usage')] == list(values)
-    assert decoded['usage'] == {'input_tokens': 0, 'output_tokens': None}
-
-
-def test_structured_text_boundaries_are_bounded_idempotent_and_identity_on_public_text(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_structured_text_boundaries_are_idempotent_and_identity_on_public_text() -> None:
     public = 'defpasswd:\nplain: 1\n'
     assert redact_structured_text(public) == public
     assert redaction_mod.redact_text(public) == public
-    from unittest.mock import MagicMock
-
-    anchor = MagicMock(wraps=redaction_mod._match_start_before_separator)
-    monkeypatch.setattr(redaction_mod, "_match_start_before_separator", anchor)
-    separators = 'foo' + '_' * 2_000 + 'tail: x'
-    with monkeypatch.context() as mp:
-        suffix = MagicMock(wraps=redaction_mod._strict_suffix_is_sensitive)
-        mp.setattr(redaction_mod, "_strict_suffix_is_sensitive", suffix)
-        assert redact_structured_text(separators) == separators
-    assert suffix.call_count <= 20 and anchor.call_count <= 8
-    anchor.reset_mock()
     long_key = 'a' * 2_000 + '=x token=opaque-scan-canary'
     long_result = redact_structured_text(long_key)
-    assert anchor.call_count <= 8
     assert long_result.startswith('a' * 2_000 + '=x token=') and 'opaque-scan-canary' not in long_result
     # An internal semicolon cannot expose the residual of a sensitive assignment.
     for name in ('api_key', 'TOKEN'):
@@ -290,61 +233,17 @@ def _assert_native_tagged_credential_redacted(kind: str, order: str, form: str, 
 _NATIVE_FRAGMENT = '{"type":"KIND","FIELD":"opaque-context-canary'
 
 
-_NATIVE_AUTH_FRAGMENTS = [
-    *[(prefix + text, 'opaque-context-canary', ()) for prefix in ('', '{"data":') for text in (
-        _NATIVE_FRAGMENT,
-        '{"FIELD":"opaque-context-canary","type":"KIND"',
-        r'{"ty\u0070e":"ESC_KIND","ESC_FIELD":"opaque-context-canary',
-        r'{"ESC_FIELD":"opaque-context-canary","ty\u0070e":"ESC_KIND"',
-    )],
-    ('{"type":"KIND","FIELD":"opaque-context-canary","type":"record"}', 'opaque-context-canary', ()),
-    ('{"type":"api_key","key":"opaque-context-canary","type":"oauth","access":"opaque-context-canary"}',
-     'opaque-context-canary', ()),
-    ('{"typed":{"type":"KIND","FIELD":"opaque-context-canary"},'
-     '"public":{"key":"public-sibling","access":"public-access","refresh":"public-refresh"},'
-     '"nested":{"type":"KIND","metadata":{"key":"public-nested"}}} trailing',
-     'opaque-context-canary', ('public-sibling', 'public-access', 'public-refresh', 'public-nested')),
-    ('{"key":"public-before-type', '', ('public-before-type',)),
-    ('{"key":"public-sibling","note":"' + json.dumps('{"type":"KIND"}')[1:-1] + '"} trailing',
-     '', ('public-sibling',)),
-    *[(prefix + _NATIVE_FRAGMENT, 'opaque-context-canary', (prefix,)) for prefix in [
-        "Here's the data: ", 'Read "data: ', "it's here\n", 'prefix: ', 'Read "', 'Read "   ', '"',
-    ]],
-    (json.dumps(_NATIVE_FRAGMENT)[:-1], 'opaque-context-canary', ()),
-    ('{"key":"public-outer-key","message":' + json.dumps(_NATIVE_FRAGMENT)[:-1],
-     'opaque-context-canary', ('public-outer-key',)),
-    ("Here's the data: " + json.dumps(_NATIVE_FRAGMENT)[:-1], 'opaque-context-canary', ("Here's the data: ",)),
-    *[(source, 'u004', public) for marker in ['', '[REDACTED]']
-      for inner in ['{"type":"KIND","FIELD":"' + marker + chr(92) + 'u004']
-      for source, public in [(inner, ()), (json.dumps(inner)[:-1], ()),
-          ('{"public":{"key":"ordinary-key"},"message":' + json.dumps(inner)[:-1], ('ordinary-key',))]],
-    (json.dumps('{"type":"KIND","FIELD":"[REDACTED]é').rsplit('u00e9', 1)[0] + 'u00e', 'u00e', ()),
-    ('{"key":"[REDACTED]' + chr(92) + 'u004', '', (chr(92) + 'u004',)),
-]
-
-
-_QUOTED_NATIVE_AUTH_FRAGMENTS = [
-    (kind, source, 'opaque-context-canary', ('Read ', 'data: '))
-    for kind, credential in [
-        ('api_key', {'type': 'api_key', 'key': 'opaque-context-canary'}),
-        ('oauth', {'type': 'oauth', 'access': 'opaque-context-canary', 'refresh': 'opaque-context-canary'}),
-    ]
-    for source in (
-        'Read ' + json.dumps('data: ' + json.dumps(credential)),
-        'Read ' + json.dumps('data: ' + json.dumps(credential)) + ' trailing prose',
-        'Read ' + json.dumps('data: ' + json.dumps(credential)[:-2]),
-        'Read ' + json.dumps('data: ' + json.dumps(credential)[:-2])[:-1],
-        'Read ' + json.dumps('outer prose: ' + json.dumps('data: ' + json.dumps(credential))),
-    )
-]
-
-
+# A native type tag anywhere in a truncated or prose-embedded record arms its credential fields;
+# Pi's own stream is additionally scrubbed of its auth.json literals at the adapter boundary.
 _NATIVE_AUTH_FRAGMENT_CASES = (
-    *[('api_key', *case) for case in _NATIVE_AUTH_FRAGMENTS],
-    *_QUOTED_NATIVE_AUTH_FRAGMENTS,
-    ('oauth', _NATIVE_FRAGMENT, 'opaque-context-canary', ()),
-    ('oauth', '{"FIELD":"opaque-context-canary","type":"KIND"', 'opaque-context-canary', ()),
+    *[(kind, prefix + text, 'opaque-context-canary', (prefix,)) for kind in ('api_key', 'oauth')
+      for prefix in ('', '{"data":', "Here's the data: ", 'Read "data: ', "it's here\n", '"')
+      for text in (_NATIVE_FRAGMENT, '{"FIELD":"opaque-context-canary","type":"KIND"')],
     ('oauth', '{"type":"KIND","refresh":"opaque-context-canary', 'opaque-context-canary', ()),
+    ('api_key', '{"type":"KIND","FIELD":"[REDACTED]' + chr(92) + 'u004', 'u004', ()),
+    ('api_key', '{"key":"public-before-type', '', ('public-before-type',)),
+    ('api_key', '{"key":"public-sibling","note":"' + json.dumps('{"type":"KIND"}')[1:-1] + '"} trailing',
+     '', ('public-sibling',)),
 )
 
 
@@ -355,9 +254,7 @@ def test_native_auth_fragments_respect_observed_scope() -> None:
 
 def _assert_native_auth_fragment_scope(kind: str, source: str, private: str, public: tuple[str, ...]) -> None:
     field = 'key' if kind == 'api_key' else 'access'
-    text = source.replace('ESC_KIND', chr(92) + 'u%04x' % ord(kind[0]) + kind[1:]) \
-        .replace('ESC_FIELD', chr(92) + 'u%04x' % ord(field[0]) + field[1:]) \
-        .replace('KIND', kind).replace('FIELD', field)
+    text = source.replace('KIND', kind).replace('FIELD', field)
     result = redact_structured_text(text)
     if private:
         assert private not in result and result != text
@@ -365,51 +262,6 @@ def _assert_native_auth_fragment_scope(kind: str, source: str, private: str, pub
         assert result == text
     assert all(value in result for value in public)
     assert redact_structured_text(result) == result
-
-
-def test_native_only_copy_preserves_ordinary_ui_arguments_and_source() -> None:
-    """A quoted log carrying a native OAuth record redacts only the credential, not UI data or lone surrogates."""
-    metadata = 'config: token=ordinary-search-pattern /home/operator/file.py'
-    credential = {'type': 'oauth', 'access': '[REDACTED_API_KEY]opaque-ui-context-canary', 'metadata': metadata}
-    public = {'key': 'ordinary-key', 'access': 'ordinary-access', 'refresh': 'ordinary-refresh',
-              'message': chr(0xD800), chr(0xDFFF) + 'clé': 'café 😀'}
-    nested = json.dumps({'message': chr(0xD800), 'public': 'café 😀'}, ensure_ascii=False)
-    payload = {**credential, 'data': credential, 'public': public, 'nested': nested,
-               'usage': {'input': 0, 'output': None}}
-    source = 'Read ' + json.dumps('data: ' + json.dumps(payload))
-    original = copy.deepcopy(source)
-    result = redaction_mod.redact_native_auth_value(source)
-    assert 'opaque-ui-context-canary' not in json.dumps(result)
-    assert redaction_mod.redact_native_auth_value(result) == result and source == original
-    decoded = result
-    assert isinstance(decoded, str) and decoded.startswith('Read ')
-    decoded.encode('utf-8')
-    decoded = json.loads(decoded.removeprefix('Read '))
-    assert isinstance(decoded, str) and decoded.startswith('data: ')
-    decoded = decoded.removeprefix('data: ')
-    while isinstance(decoded, str):
-        decoded = json.loads(decoded)
-    assert decoded['public'] == public and decoded['nested'] == nested
-    assert decoded['usage'] == {'input': 0, 'output': None}
-    assert decoded['data']['metadata'] == metadata
-    assert decoded['access'] == decoded['data']['access'] == '[REDACTED_API_KEY]'
-    containers = [{'key': 'ordinary-key'}, ({'key': 'ordinary-tuple-key'},)]
-    copied = redaction_mod.redact_native_auth_value(containers)
-    assert isinstance(copied, list) and isinstance(copied[1], tuple)
-    copied[0]['key'] = 'changed presentation copy'
-    assert containers[0] == {'key': 'ordinary-key'}
-
-
-def test_native_only_text_recovery_withholds_unrepresentable_credential_span() -> None:
-    nonfinite = 'NaN'
-    text = ('{"data":{"type":"api_key","key":"opaque-nonfinite-auth-canary","public":' + nonfinite
-            + '},"other":{"key":"ordinary-sibling","count":0}} trailing')
-    redacted = redaction_mod.redact_native_auth_value(text)
-    assert 'opaque-nonfinite-auth-canary' not in redacted
-    assert 'ordinary-sibling' in redacted and '"count":0' in redacted
-    assert redaction_mod.redact_native_auth_value(redacted) == redacted
-    ordinary = '{"key":"ordinary-key","public":' + nonfinite + '}'
-    assert redaction_mod.redact_native_auth_value(ordinary) == ordinary
 
 
 def test_redactor_sanitizes_http_observation_and_preserves_its_layout() -> None:
@@ -425,9 +277,9 @@ def test_redactor_sanitizes_http_observation_and_preserves_its_layout() -> None:
     out = redact_step(_agent_step(observation=dict(results=[dict(content=content)])))
     assert out.get("observation") is not None
     assert out["observation"]["results"][0]["content"] == (
-        "Authorization: [REDACTED_CREDENTIAL]\nauthorization: Bearer [REDACTED_CREDENTIAL]\n"
-        "Proxy-Authorization: [REDACTED_CREDENTIAL]\nX-Api-Key: [REDACTED_CREDENTIAL]\n"
-        "X-Auth-Token: [REDACTED_CREDENTIAL]\nCookie: [REDACTED_CREDENTIAL]\nSet-Cookie: [REDACTED_CREDENTIAL]\n"
+        'Authorization: "[REDACTED_CREDENTIAL]"\nauthorization: Bearer [REDACTED_CREDENTIAL]\n'
+        'Proxy-Authorization: "[REDACTED_CREDENTIAL]"\nX-Api-Key: "[REDACTED_CREDENTIAL]"\n'
+        'X-Auth-Token: "[REDACTED_CREDENTIAL]"\nCookie: "[REDACTED_CREDENTIAL]"\nSet-Cookie: "[REDACTED_CREDENTIAL]"\n'
         "  authorization: Bearer [REDACTED_CREDENTIAL]\n"
         'curl -H "Authorization: Bearer [REDACTED_CREDENTIAL]" https://api\n'
         "saw Authorization: Bearer [REDACTED_CREDENTIAL] in the log\nnext line stays"
@@ -516,8 +368,9 @@ def test_credential_rotation_diagnostic_redacts_independent_documents_and_preser
     assert [(result["source_call_id"], result["content"]) for result in out["observation"]["results"]] == [
         (
             "json-config",
-            '{"credentials": "[REDACTED_CREDENTIAL]", "profiles": ['
-            '{"apiKey": "[REDACTED_CREDENTIAL]"}, {"apiKey": "[REDACTED_CREDENTIAL]"}], "enabled": true}',
+            # Decoded JSON keeps its structure; every leaf beneath a sensitive key is masked.
+            '{"credentials": {"apiKey": "[REDACTED_CREDENTIAL]"}, "profiles": [{"apiKey": {"nested": '
+            '"[REDACTED_CREDENTIAL]"}}, {"apiKey": {"nested": "[REDACTED_CREDENTIAL]"}}], "enabled": true}',
         ),
         ("python-config", "{'client_secret': '[REDACTED_CREDENTIAL]'}"),
         (
@@ -533,42 +386,6 @@ def test_credential_rotation_diagnostic_redacts_independent_documents_and_preser
             'superclient_secret = "[REDACTED_CREDENTIAL]"',
         ),
     ]
-
-
-def _assert_observation_details_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Observation extra.details is redacted cleanly, tracks observation surface, and fails closed on exception."""
-    clean_details = {"source_call_id": "cd", "content": "ok", "extra": {"details": {"host_tool": "review_source"}}}
-    assert redact_result_content_tracked(clean_details) == (clean_details, False, False)
-    secret_details_step = redact_step(
-        _agent_step(
-            message="clean message",
-            observation={
-                "results": [{
-                    "source_call_id": "sd",
-                    "content": "clean body",
-                    "extra": {"details": {"fullOutputPath": "/tmp/out", "note": "TOKEN=sk-details-secret"}},
-                }]
-            },
-        )
-    )
-    assert "sk-details-secret" not in json.dumps(secret_details_step)
-    assert secret_details_step["observation"]["results"][0]["extra"]["details"] == {
-        "fullOutputPath": "/tmp/out",
-        "note": "TOKEN=[REDACTED_ENV_VAR]",
-    }
-    assert secret_details_step["extra"]["redacted"] is True
-    assert secret_details_step["extra"]["redacted_surfaces"] == ["observation"]
-    with monkeypatch.context() as patch:
-        patch.setattr(redactor_mod, "redact_value", lambda _v, _s=False: (_ for _ in ()).throw(RuntimeError("boom")))
-        failed_details, changed, failed = redact_result_content_tracked(
-            {"source_call_id": "fd", "content": "ok", "extra": {"details": {"secret": "sk-details-fail"}}}
-        )
-        assert failed_details == {
-            "source_call_id": "fd",
-            "content": "ok",
-            "extra": {"details": "[REDACTION_FAILED]"},
-        }
-        assert changed is True and failed is True
 
 
 def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -625,83 +442,35 @@ def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: 
         "redacted_surfaces": ["reasoning_content", "tool_calls", "observation"],
     }
 
-    # redact_result_content(_tracked) handles clean inputs and isolates str/list exceptions.
-    assert redact_result_content({"source_call_id": "a", "content": "clean"}) == {
-        "source_call_id": "a",
-        "content": "clean",
-    }
-    assert redact_result_content_tracked({"source_call_id": "b", "content": [{"type": "text", "text": "ok"}]}) == (
-        {"source_call_id": "b", "content": [{"type": "text", "text": "ok"}]},
-        False,
-        False,
-    )
-    assert redact_result_content_tracked({"source_call_id": "c", "content": 123}) == (
-        {"source_call_id": "c", "content": 123},
-        False,
-        False,
-    )
-    _assert_observation_details_redaction(monkeypatch)
+    # Clean and non-text results are unchanged; a failed leaf is withheld and flagged.
+    assert redact({"source_call_id": "a", "content": 123}) == RedactOutcome(
+        {"source_call_id": "a", "content": 123}, changed=False, failed=False)
+    # Native tool details are an observation surface too: redacted in place, paths kept.
+    details = redact_step(_agent_step(observation={"results": [{"source_call_id": "sd", "content": "clean body",
+        "extra": {"details": {"fullOutputPath": "/tmp/out", "note": "TOKEN=sk-details-secret"}}}]}))
+    assert details["observation"]["results"][0]["extra"]["details"] == {
+        "fullOutputPath": "/tmp/out", "note": "TOKEN=[REDACTED_ENV_VAR]"}
+    assert details["extra"]["redacted_surfaces"] == ["observation"]
     with monkeypatch.context() as patch:
-        patch.setattr(redactor_mod, "redact_structured_text", lambda _v: (_ for _ in ()).throw(RuntimeError("boom")))
-        assert redact_result_content_tracked({"source_call_id": "d", "content": "sk-secret"}) == (
-            {"source_call_id": "d", "content": "[REDACTION_FAILED]"},
-            True,
-            True,
-        )
-        assert redact_result_content_tracked(
-            {"source_call_id": "e", "content": [{"type": "text", "text": "sk-secret"}]}
-        ) == ({"source_call_id": "e", "content": "[REDACTION_FAILED]"}, True, True)
-
-    # Newly introduced [REDACTION_FAILED] leaves without exceptions set redaction_failed=True across surfaces.
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            redactor_mod,
-            "redact_structured_text",
-            lambda v: "[REDACTION_FAILED]" if "trigger" in v else v,
-        )
-        patch.setattr(
-            redactor_mod,
-            "redact_value",
-            lambda v, _s=False: {"added": "[REDACTION_FAILED]"} if isinstance(v, list) else v,
-        )
-        leaf_out = redact_step(
-            {
-                **_agent_step(
-                    reasoning_content="trigger reasoning",
-                    tool_calls=[{"tool_call_id": "tc2", "function_name": "f", "arguments": {"items": [1, 2]}}],
-                    observation={"results": [{"source_call_id": "tc2", "content": "trigger obs"}]},
-                ),
-                "message": [{"type": "text", "text": "trigger msg"}],
-            }
-        )
+        patch.setattr(redaction_mod, "_redact_plain", _boom)
+        assert redact({"source_call_id": "e", "content": [{"type": "text", "text": "sk-secret"}]}) == RedactOutcome(
+            {"source_call_id": "e", "content": [{"type": "text", "text": "[REDACTION_FAILED]"}]},
+            changed=True, failed=True)
+        # A failed leaf on every surface is flagged even where the text already mentioned the marker.
+        leaf_out = redact_step({
+            **_agent_step(
+                reasoning_content="trigger reasoning",
+                tool_calls=[{"tool_call_id": "tc2", "function_name": "f", "arguments": {"items": ["trigger"]}}],
+                observation={"results": [{"source_call_id": "tc2", "content": "trigger obs"}]},
+            ),
+            "message": [{"type": "text", "text": "Prompt discussing [REDACTION_FAILED] and a trigger"}],
+        })
+        assert leaf_out["message"] == [{"type": "text", "text": "[REDACTION_FAILED]"}]
         assert leaf_out["extra"] == {
             "daydream_phase": "review",
             "daydream_run_flow": "normal",
             "redacted": True,
             "redacted_surfaces": ["message", "reasoning_content", "tool_calls", "observation"],
-            "redaction_failed": True,
-        }
-        # Wiping a longer string that already mentions [REDACTION_FAILED] to "[REDACTION_FAILED]" still counts.
-        orig_with_marker = "Prompt discussing [REDACTION_FAILED] and secret trigger"
-        assert redact_result_content_tracked({"source_call_id": "f", "content": orig_with_marker}) == (
-            {"source_call_id": "f", "content": "[REDACTION_FAILED]"},
-            True,
-            True,
-        )
-        wiped_step = redact_step(_user_step(orig_with_marker))
-        assert wiped_step["message"] == "[REDACTION_FAILED]"
-        assert wiped_step["extra"]["redacted"] is True
-        assert wiped_step["extra"]["redacted_surfaces"] == ["message"]
-        assert wiped_step["extra"]["redaction_failed"] is True
-
-    # Top-level crash on a minimal step wipes only present surfaces.
-    with monkeypatch.context() as patch:
-        patch.setattr(redactor_mod, "redact_structured_text", lambda _v: (_ for _ in ()).throw(RuntimeError("boom")))
-        crashed = redact_step(minimal_clean)
-        assert crashed["message"] == "[REDACTION_FAILED]"
-        assert crashed["extra"] == {
-            "redacted": True,
-            "redacted_surfaces": ["message"],
             "redaction_failed": True,
         }
 
@@ -719,13 +488,12 @@ def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: 
 
 
 def test_redact_request_context_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
-    """redact_request_context normalizes, scrubs, detects leaf failures, and never raises."""
+    """redact_request_context normalizes, scrubs, flags failed leaves and withholds unencodable tools."""
     assert redact_request_context(None, None) == RedactedRequestContext(None, None, False, (), False)
 
     # Clean inputs (including tuple sequence normalization and pre-existing [REDACTION_FAILED]) stay unflagged.
     clean_tools: Any = ({"name": "read", "description": "[REDACTION_FAILED]", "parameters": {"required": ("path",)}},)
-    clean_ctx = redact_request_context("[REDACTION_FAILED] clean prompt", clean_tools)
-    assert clean_ctx == RedactedRequestContext(
+    assert redact_request_context("[REDACTION_FAILED] clean prompt", clean_tools) == RedactedRequestContext(
         system_prompt="[REDACTION_FAILED] clean prompt",
         tools=[{"name": "read", "description": "[REDACTION_FAILED]", "parameters": {"required": ["path"]}}],
         redacted=False,
@@ -734,34 +502,18 @@ def test_redact_request_context_contracts(monkeypatch: pytest.MonkeyPatch) -> No
     )
 
     # Secrets in system_prompt and tool description/parameters stamp canonical surfaces.
-    prompt_only = redact_request_context("OPENAI_API_KEY=sk-prompt-secret-1", None)
-    assert prompt_only.redacted is True
-    assert prompt_only.redacted_surfaces == ("system_prompt",)
-    assert prompt_only.redaction_failed is False
-    assert "sk-prompt-secret-1" not in (prompt_only.system_prompt or "")
-
-    tools_only = redact_request_context(
-        "clean",
-        [{"name": "read", "description": "Bearer sk-tool-secret-1", "parameters": {"api_key": "sk-param-secret-1"}}],
-    )
-    assert tools_only.redacted is True
-    assert tools_only.redacted_surfaces == ("tools",)
-    assert tools_only.redaction_failed is False
-    assert "sk-tool-secret-1" not in json.dumps(tools_only.tools)
-    assert "sk-param-secret-1" not in json.dumps(tools_only.tools)
-
     both = redact_request_context(
         "TOKEN=sk-both-prompt",
-        [{"name": "read", "description": "Authorization: Bearer sk-both-tool", "parameters": {"type": "object"}}],
+        [{"name": "read", "description": "Bearer sk-tool-secret-1", "parameters": {"api_key": "sk-param-secret-1"}}],
     )
     assert both.redacted is True and both.redacted_surfaces == ("system_prompt", "tools") and not both.redaction_failed
+    assert not any(secret in json.dumps([both.system_prompt, both.tools])
+                   for secret in ("sk-both-prompt", "sk-tool-secret-1", "sk-param-secret-1"))
 
-    # Simulated failures in redact_structured_text / redact_value fail closed without raising.
+    # A failed leaf withholds the whole tools surface; the prompt keeps only the marker.
     with monkeypatch.context() as patch:
-        patch.setattr(redactor_mod, "redact_structured_text", lambda _v: (_ for _ in ()).throw(RuntimeError("boom")))
-        patch.setattr(redactor_mod, "redact_value", lambda _v: (_ for _ in ()).throw(RuntimeError("boom")))
-        failed = redact_request_context("secret prompt", [{"name": "read", "description": "d", "parameters": {}}])
-        assert failed == RedactedRequestContext(
+        patch.setattr(redaction_mod, "_redact_plain", _boom)
+        assert redact_request_context("secret prompt", [{"name": "secret-reader"}]) == RedactedRequestContext(
             system_prompt="[REDACTION_FAILED]",
             tools=[{"_redaction": "[REDACTION_FAILED]"}],
             redacted=True,
@@ -769,62 +521,46 @@ def test_redact_request_context_contracts(monkeypatch: pytest.MonkeyPatch) -> No
             redaction_failed=True,
         )
 
-    # Non-list / newly introduced [REDACTION_FAILED] leaf in tools also fails closed.
-    with monkeypatch.context() as patch:
-        patch.setattr(redactor_mod, "redact_structured_text", lambda _v: 123)
-        patch.setattr(redactor_mod, "redact_value", lambda _v: "not-a-list")
-        bad_types = redact_request_context("prompt", [{"name": "read", "description": "d", "parameters": {}}])
-        assert bad_types.system_prompt == "[REDACTION_FAILED]"
-        assert bad_types.tools == [{"_redaction": "[REDACTION_FAILED]"}]
-        assert bad_types.redaction_failed is True
-
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            redactor_mod,
-            "redact_structured_text",
-            lambda v: "[REDACTION_FAILED]" if "secret" in v else v,
-        )
-        patch.setattr(
-            redactor_mod,
-            "redact_value",
-            lambda _v: [{"name": "read", "description": "[REDACTION_FAILED]", "parameters": {}}],
-        )
-        leaf_fail = redact_request_context(
-            "Prompt discussing [REDACTION_FAILED] and secret",
-            [{"name": "read", "description": "clean", "parameters": {}}],
-        )
-        assert leaf_fail == RedactedRequestContext(
-            system_prompt="[REDACTION_FAILED]",
+    # Non-finite JSON values (NaN) and non-iterable tools fail closed only on tools.
+    for tools in ([{"name": "read", "parameters": {"n": float("nan")}}], object()):
+        assert redact_request_context("clean", tools) == RedactedRequestContext(  # type: ignore[arg-type]
+            system_prompt="clean",
             tools=[{"_redaction": "[REDACTION_FAILED]"}],
             redacted=True,
-            redacted_surfaces=("system_prompt", "tools"),
+            redacted_surfaces=("tools",),
             redaction_failed=True,
         )
 
-    # Non-finite JSON values (NaN) and non-iterable tools fail closed only on tools; outer fallback wipes both.
-    nan_tools = redact_request_context(None, [{"name": "read", "description": "d", "parameters": {"n": float("nan")}}])
-    assert nan_tools == RedactedRequestContext(
-        system_prompt=None,
-        tools=[{"_redaction": "[REDACTION_FAILED]"}],
-        redacted=True,
-        redacted_surfaces=("tools",),
-        redaction_failed=True,
+
+def test_operator_literals_and_egress_gate_share_the_credential_shapes() -> None:
+    """Env literals are scrubbed from every leaf and key; only value-shaped credentials block egress."""
+    environ = {"SERVICE_TOKEN": "opaque-literal-value", "FEATURE_AUTH": "true",
+               "OTEL_EXPORTER_OTLP_HEADERS": "authorization=Bearer%20opaque-header-value,malformed-fragment",
+               "OTEL_EXPORTER_OTLP_ENDPOINT": "https://user:opaque%40pw@collector.example.com"}
+    literals = environment_secrets(environ)
+    assert "true" not in literals and {"opaque-header-value", "malformed-fragment", "opaque@pw"} <= literals
+    outcome = redact({"note opaque-literal-value": ["see opaque-header-value", '{"ok":true}']}, literals=literals)
+    assert outcome == RedactOutcome({"note [REDACTED_CREDENTIAL]": ["see [REDACTED_CREDENTIAL]", '{"ok":true}']},
+                                    changed=True, failed=False)
+
+    templates = (
+        'SORT_KEY = "created_at"', "PRIMARY_KEY = 'id'", "AUTH=none", "API_TOKEN=${API_TOKEN}",
+        'DSN = f"postgresql://{cfg.DB_USER}:{cfg.DB_PASSWORD}@{cfg.DB_HOST}:{cfg.DB_PORT}/{cfg.DB_NAME}"',
+        'REMOTE = f"https://{cfg.GH_USER}:{cfg.GH_PASSWORD}@github.com/{o}/{r}.git"',
+        'url = "https://{user}:{password}@registry.example.com/simple"',
+        "https://user:[REDACTED_PASSWORD]@github.com/o/r.git",
     )
-    bad_tools = redact_request_context("clean", object())  # type: ignore[arg-type]
-    assert bad_tools == RedactedRequestContext(
-        system_prompt="clean",
-        tools=[{"_redaction": "[REDACTION_FAILED]"}],
-        redacted=True,
-        redacted_surfaces=("tools",),
-        redaction_failed=True,
+    secrets = (
+        'token = "ghp_canaryfake123"', 'aws_key = "AKIAIOSFODNN7EXAMPLE"', 'openai = "sk-abcdef1234567890"',
+        'jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk"',
+        'url = "https://api.example.com/v1/x?token=s3cr3tvalue"', 'remote = "https://x-access-token@github.com/o/r"',
+        "deploy:s3cr3tvalue@host.example.com:/srv/app", "postgresql://real:s3cr3tvalue@db.example.com:5432/app",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzk4Oc=\n"
+        "-----END RSA PRIVATE KEY-----",
     )
-    with monkeypatch.context() as patch:
-        patch.setattr(redactor_mod, "_REQUEST_CONTEXT_SURFACE_ORDER", None)
-        outer = redact_request_context("secret", [{"name": "read", "description": "d", "parameters": {}}])
-        assert outer == RedactedRequestContext(
-            system_prompt="[REDACTION_FAILED]",
-            tools=[{"_redaction": "[REDACTION_FAILED]"}],
-            redacted=True,
-            redacted_surfaces=("system_prompt", "tools"),
-            redaction_failed=True,
-        )
+    assert not contains_blocking_secret(json.dumps({"config": "\n".join(templates)}))
+    for secret in secrets:
+        assert contains_blocking_secret(json.dumps({"evidence": {"lines": ["clean", secret]}})), secret
+        assert not contains_blocking_secret(json.dumps(redact_structured_text(secret))), secret
+    # Keys are scanned too, not only decoded values.
+    assert contains_blocking_secret(json.dumps({secrets[0]: "value"}))

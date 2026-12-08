@@ -27,7 +27,7 @@ from daydream.phases.handoff import _emit_failure_handoff
 from daydream.run_config import RunConfig
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase
-from daydream.ui.agent_stream import AgentDisplay
+from daydream.ui.stream import AgentDisplay
 from daydream.workspace import WorkContext
 from tests.harness.backend import ScriptedBackend
 
@@ -52,7 +52,7 @@ async def test_log_mode_rendering_and_failure_handoff_redact_credentials(
                   ToolStartEvent('cap', 'Bash', {'command': command})):
         await display.observe(event)
     await display.flush()
-    display.tools.finish_all()
+    display.finish()
     output = capsys.readouterr().out
     assert '[REDACTED' in output and 'opaque-summary-canary' not in output and _SECRET[:8] not in output
     summary = next(line for line in output.splitlines() if 'cd /srv/app' in line)

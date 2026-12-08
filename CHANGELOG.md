@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING — UI & redaction:** Collapse `daydream/ui/` into `__init__.py`, `console.py` and `stream.py` (one `DisplaySink = LogSink | CallbackSink | LiveSink` renderer on Rich `Status`/`Syntax`/`Markdown`), drop the `pyfiglet` dependency and the shutdown panel, and unify secret redaction in `daydream/redaction.py` behind one `RedactOutcome` walker that also owns environment-literal scrubbing and the dataset egress gate (`credential_patterns.py` and `secret_scan.py` are removed). Pi scrubs its `auth.json` credential literals from every stdout line before parsing instead of re-parsing the stream, and the attribution diff for smart-quote normalization passes `--no-ext-diff --no-textconv --no-color` ([#2061](https://github.com/existential-birds/daydream/issues/2061)).
 - **lint & typing:** Expand `[tool.ruff.lint]` to the strict AI-age ruleset (`E`, `W`, `F`, `I`, `UP`,
   `B`, `C90`, `PL`, `SIM`, `RET`, `TRY`, `BLE`, `FBT`, `ANN401`, `SLF`, `RUF`, `PERF`, `TC`, `ARG`,
   `C4`, `PTH`, `DTZ`, `PT`, with McCabe/Pylint complexity caps) using a shrinking legacy baseline in

@@ -15,6 +15,7 @@ import anyio
 import pytest
 
 import daydream.trajectory as trajectory_module
+from daydream import redaction as redaction_mod
 from daydream.backends import (
     AgentEvent,
     CostEvent,
@@ -39,12 +40,10 @@ from daydream.trajectory import (
     TrajectoryDocumentSnapshot,
     flush_active_signal_recorders,
     get_current_recorder,
-    redactor as redactor_mod,
 )
 from daydream.trajectory.invocation import _SEEN_CONTEXTS_BY_RECORDER
 from daydream.trajectory.journal import read_journal
 from daydream.trajectory.view import REQUEST_CONTEXT_EVENT, SNAPSHOT_EVENT, read_document_view
-from daydream.ui import get_shutdown_panel, set_shutdown_panel
 from tests.harness.fake_clock import sequential_iso_clock
 from tests.harness.trajectory import (
     make_recorder,
@@ -224,6 +223,16 @@ async def test_seal_failure_is_optional_and_reads_back_as_partial(
     view = snapshot.documents[0].validated_payload(recorder.session_id)
     assert view['extra']['partial'] is True and 'run_ended_at' not in view['extra']
     assert [step['message'] for step in _agent_steps(view)] == ['retained response']
+
+
+_REAL_TEXT_POLICY = redaction_mod._redact_plain
+
+
+def _boom(text: str, literals: Any = ()) -> str:
+    """Fail the shared text policy on secret leaves only, as a regex fault would."""
+    if "secret" in text or "fail-canary" in text:
+        raise RuntimeError("boom")
+    return _REAL_TEXT_POLICY(text, literals)
 
 
 UNICODE_TEXT = 'caf\u00e9 \U0001f600 \u2028\x00'
@@ -528,13 +537,6 @@ async def test_signal_flush_excludes_exited_child(tmp_path: Path, monkeypatch: p
         assert _snapshot_count(child) == 0
 
 
-def _finish_shutdown_panel() -> None:
-
-    panel = get_shutdown_panel()
-    if panel is not None:
-        panel.finish()
-        set_shutdown_panel(None)
-
 async def test_signal_handler_flushes_siblings_despite_a_writer_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -575,7 +577,6 @@ async def test_signal_handler_flushes_siblings_despite_a_writer_failure(
                     assert taken == (document.trajectory_id != children['signal-a'].trajectory_id)
                 assert failed.failure == 'PermissionError' and len(warnings) == 1
             finally:
-                _finish_shutdown_panel()
                 for event in release.values():
                     event.set()
 
@@ -697,7 +698,7 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
     # Literal redacted text followed by a real secret producing the same context_sha256 preserves
     # per-request redaction provenance and merges redaction flags on the shared request_contexts entry.
     merge_rec = make_recorder(tmp_path / "merge")
-    clean_tools = [{"name": "read", "description": "Authorization: Bearer [REDACTED_CREDENTIAL]",
+    clean_tools = [{"name": "read", "description": "Authorization: Bearer [REDACTED_API_KEY]",
                     "parameters": {"type": "object"}}]
     secret_tools = [{"name": "read", "description": "Authorization: Bearer sk-merge-tool-canary",
                      "parameters": {"type": "object"}}]
@@ -730,11 +731,7 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
                 fail_inv.observe(RequestEvent(prompt="p0", system_prompt="[REDACTION_FAILED]", tools=None,
                                               config=PiRequestConfig(read_only=True)))
                 with monkeypatch.context() as patcher:
-                    patcher.setattr(
-                        redactor_mod,
-                        "redact_structured_text",
-                        lambda _v: (_ for _ in ()).throw(RuntimeError("boom")),
-                    )
+                    patcher.setattr("daydream.redaction._redact_plain", _boom)
                     fail_inv.observe(RequestEvent(prompt="p", system_prompt="secret", tools=None,
                                                   config=PiRequestConfig(read_only=True)))
                 observe_text_and_result(fail_inv, "done")
@@ -809,9 +806,7 @@ async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
 
             # Failure in late observation sets redaction_failed=True without wiping prior results.
             with monkeypatch.context() as patcher:
-                patcher.setattr(
-                    redactor_mod, "redact_structured_text", lambda _v: (_ for _ in ()).throw(RuntimeError("boom"))
-                )
+                patcher.setattr("daydream.redaction._redact_plain", _boom)
                 inv.observe(ToolResultEvent(id="t-fail", output="TOKEN=sk-late-fail-canary", is_error=False))
             assert inv.steps[0]["extra"]["redacted"] is True
             assert inv.steps[0]["extra"]["redacted_surfaces"] == ["observation"]

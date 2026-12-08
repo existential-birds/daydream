@@ -81,9 +81,10 @@ from daydream.backends._transport import (
     teardown,
 )
 from daydream.backends.lifecycle import current_backend_lifecycle
+from daydream.backends.pi_auth import native_auth_literals, pi_agent_dir
 from daydream.config import DEFAULT_PI_MODEL
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, UnsubmittedTurn
-from daydream.redaction import _PEM_HEADER, _PEM_KEY_REDACTED_MARKER, redact_structured_text
+from daydream.redaction import _PEM_HEADER, _PEM_KEY_REDACTED_MARKER, redact_structured_text, scrub_literals
 from daydream.retry_policy import classify_failure, decode_retry_seconds
 from daydream.review_budget import BudgetExhausted
 
@@ -99,13 +100,8 @@ _PI_PEM_START = re.compile(rf"-----BEGIN (?P<kind>{_PEM_HEADER})-----")
 
 
 def _pi_diagnostic_text(value: str, limit: int) -> tuple[str, bool]:
-    """Redact before bounding; diagnostic failures cannot replace the native error."""
-    try:
-        redacted = redact_structured_text(value)
-        if not isinstance(redacted, str):
-            raise TypeError("diagnostic redactor returned non-text")
-    except Exception:  # noqa: BLE001 - fixed marker only, never raw fallback
-        redacted = "[DIAGNOSTIC_REDACTION_FAILED]"
+    """Redact before bounding; redaction fails closed to a marker and never raises."""
+    redacted = redact_structured_text(value)
     return redacted[:limit], len(redacted) > limit
 
 
@@ -825,9 +821,7 @@ class PiBackend:
             self._check_review_context()
             return self._context_identity(self._review_context)
         environment = self._execution_input.child_environment() if self._execution_input else os.environ.copy()
-        agent_dir = (self._execution_input.pi_agent_dir if self._execution_input else None) or Path(
-            environment.get("PI_CODING_AGENT_DIR", str(Path(environment.get("HOME", str(Path.home()))) / ".pi/agent"))
-        )
+        agent_dir = pi_agent_dir(self._execution_input, environment)
         original_source = original_source.resolve(strict=True)
         if not agent_dir.is_absolute():
             agent_dir = original_source / agent_dir
@@ -1010,11 +1004,7 @@ class PiBackend:
             cwd, execution_input=self._execution_input, configured_model=configured_model,
             model_override=self._model_override, model=self.model))
 
-        child_env = (
-            self._execution_input.child_environment()
-            if self._execution_input is not None
-            else os.environ.copy()
-        )
+        child_env = self._execution_input.child_environment() if self._execution_input else os.environ.copy()
         api_key = child_env.get("PI_API_KEY")
         thinking = self.reasoning_effort or (
             self._execution_input.pi_thinking
@@ -1035,6 +1025,7 @@ class PiBackend:
             args.extend(["--thinking", thinking])
 
         child_env.pop("PI_API_KEY", None)
+        auth_literals = native_auth_literals(process_cwd / pi_agent_dir(self._execution_input, child_env))
         if api_key:
             api_key_provider = (provider or _PI_DEFAULT_PROVIDER) if review_context else provider
             native_key_name = _PI_PROVIDER_API_KEY_ENV.get(api_key_provider.casefold()) if api_key_provider else None
@@ -1333,7 +1324,7 @@ class PiBackend:
                                     try:
                                         json.loads(line)
                                     except json.JSONDecodeError:
-                                        capture_diagnostic(line)
+                                        capture_diagnostic(scrub_literals(line, auth_literals))
                         except Exception:  # noqa: BLE001 - diagnostic-only tail cannot replace the original failure
                             diagnostic_tail_truncated = True
 
@@ -1439,9 +1430,10 @@ class PiBackend:
                 deadline_bound = remaining is not None and (window is None or remaining <= window)
                 return remaining if deadline_bound else window
 
-            async for raw_line in transport.lines(line_timeout):
-                if not raw_line:
+            async for native_line in transport.lines(line_timeout):
+                if not native_line:
                     continue
+                raw_line = scrub_literals(native_line, auth_literals)
                 try:
                     event = json.loads(raw_line)
                 except json.JSONDecodeError:

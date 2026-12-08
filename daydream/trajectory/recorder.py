@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import daydream
 from daydream import timeutil, ui
-from daydream.redaction import _redact_unstructured_text, redact_value
+from daydream.redaction import redact_structured_text, redact_value
 from daydream.trajectory.billing import GENERIC_MODEL_LABELS, UsageLedger
 from daydream.trajectory.context import _RECORDER_VAR
 from daydream.trajectory.invocation import Invocation
@@ -66,9 +66,9 @@ _console = create_console()
 
 def _admitted_descriptor(raw: str) -> str:
     """Retain ordinary labels verbatim; admit private labels as distinct opaque identities."""
-    if _redact_unstructured_text(raw) == raw:
+    if redact_structured_text(raw) == raw:
         return raw
-    return 'redacted-' + hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    return 'redacted-' + hashlib.sha256(raw.encode('utf-8', 'surrogatepass')).hexdigest()
 
 
 def _safe_descriptor(raw: str) -> str:

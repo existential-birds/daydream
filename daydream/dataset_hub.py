@@ -27,7 +27,7 @@ from daydream.dataset import (
 )
 from daydream.hub import DatasetHub, HfDatasetHub, HubConflict, HubError, _revision
 from daydream.json_utils import atomic_write_bytes, canonical_json
-from daydream.secret_scan import contains_blocking_secret
+from daydream.redaction import contains_blocking_secret
 
 MANIFEST_PATH = "manifest.json"
 _SCHEMAS = {"runs": [RUN_SCHEMA_VERSION], "observations": ["daydream.observation.v4"]}

@@ -11,13 +11,13 @@ from rich.console import Console
 
 from daydream.pr_comment_renderer import FALLBACK_NOTE, render_run_info_block
 from daydream.trajectory import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, collect_trajectory_paths
-from daydream.ui import NEON_THEME, print_error
+from daydream.ui import print_error
 
 
 def summarize(path: Path) -> int:
     """Print run-info markdown; return nonzero for unresolved or unparseable input."""
     # Errors go to stderr so stdout stays clean for the markdown summary.
-    err_console = Console(stderr=True, theme=NEON_THEME)
+    err_console = Console(stderr=True)
 
     if not path.exists():
         print_error(err_console, "Invalid Path", f"path does not exist: {path}")

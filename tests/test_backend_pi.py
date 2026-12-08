@@ -544,7 +544,8 @@ async def _pi_terminal_diagnostic_is_bounded_and_redacted_before_persistence_cas
     """Public optional fields cannot crash error handling or leak cut-off secret fragments."""
     backend = PiBackend(model="fixture-model")
     backend.retry_attempts = 0
-    message = {"role": "assistant", "content": [], "stopReason": "error", **native}
+    usage = {"input": 100, "output": 10, "cost": {"total": 0.01}}
+    message = {"role": "assistant", "content": [], "stopReason": "error", "usage": usage, **native}
     recorder = make_recorder(tmp_path)
     with patch(
         "daydream.backends._transport.asyncio.create_subprocess_exec",
@@ -579,6 +580,10 @@ async def _pi_terminal_diagnostic_is_bounded_and_redacted_before_persistence_cas
         assert "[REDACTED_ENV_VAR]" in diagnostic["metadata"]["raw_stop_reason"]
         assert len(diagnostic["metadata"]["raw_stop_reason"]) == 256
         assert diagnostic["metadata"]["raw_stop_reason_truncated"] is True
+        # A native error still bills its terminal usage.
+        totals = document["final_metrics"]
+        assert (totals["total_prompt_tokens"], totals["total_completion_tokens"], totals["total_cost_usd"]) == (
+            100, 10, 0.01)
     else:
         assert diagnostic["message"] == "" and diagnostic["metadata"]["message_source"] == "unavailable"
         assert "raw_stop_reason" not in diagnostic["metadata"]
@@ -601,68 +606,6 @@ async def test_pi_terminal_diagnostic_is_bounded_and_redacted_before_persistence
         await _pi_terminal_diagnostic_is_bounded_and_redacted_before_persistence_case(
             tmp_path=_case_dir(tmp_path, index), native=native
         )
-
-
-async def _pi_diagnostic_redaction_fault_preserves_native_failure_and_terminal_usage_case(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    redaction_fault: str,
-) -> None:
-    """A failed evidence sanitizer must neither replace PiError nor lose terminal billing."""
-
-    def broken_redactor(_: str) -> Any:
-        if redaction_fault == "raises":
-            raise RuntimeError("redactor unavailable")
-        return None
-
-    monkeypatch.setattr("daydream.backends.pi.redact_structured_text", broken_redactor)
-    backend = PiBackend(model="fixture-model")
-    backend.retry_attempts = 0
-    recorder = make_recorder(tmp_path)
-    native = {
-        "role": "assistant",
-        "stopReason": "error",
-        "errorMessage": "Provider finish_reason: error",
-        "rawStopReason": "TOKEN=never-persist",
-        "usage": {"input": 100, "output": 10, "cost": {"total": 0.01}},
-    }
-    with patch(
-        "daydream.backends._transport.asyncio.create_subprocess_exec",
-        return_value=make_mock_process(
-            [
-                json.dumps({"type": "turn_end", "message": native}),
-            ]
-        ),
-    ) as spawn:
-        async with recorder:
-            with pytest.raises(PiError) as failure:
-                await run_agent(
-                    backend, tmp_path, "Review", phase=DaydreamPhase.REVIEW, progress_callback=lambda _: None
-                )
-    assert failure.value.category == "UNKNOWN" and failure.value.retryable is False
-    assert spawn.call_count == 1
-    document = read_trajectory(recorder.path)
-    diagnostics = [
-        diagnostic
-        for step in document["steps"]
-        for diagnostic in step.get("extra", {}).get("backend_diagnostics", [])
-        if diagnostic["code"] == "pi_terminal_error"
-    ]
-    assert len(diagnostics) == 1
-    assert diagnostics[0]["message"] == "[DIAGNOSTIC_REDACTION_FAILED]"
-    assert diagnostics[0]["metadata"]["raw_stop_reason"] == "[DIAGNOSTIC_REDACTION_FAILED]"
-    assert "never-persist" not in json.dumps(document)
-    assert document["final_metrics"]["total_prompt_tokens"] == 100
-    assert document["final_metrics"]["total_completion_tokens"] == 10
-    assert document["final_metrics"]["total_cost_usd"] == 0.01
-
-
-async def test_pi_diagnostic_redaction_fault_preserves_native_failure_and_terminal_usage(tmp_path: Path) -> None:
-    for index, redaction_fault in enumerate(["raises", "nontext"]):
-        with pytest.MonkeyPatch.context() as mp:
-            await _pi_diagnostic_redaction_fault_preserves_native_failure_and_terminal_usage_case(
-                monkeypatch=mp, tmp_path=_case_dir(tmp_path, index), redaction_fault=redaction_fault
-            )
 
 
 async def _pi_response_diagnostics_admit_only_bounded_redacted_fields_case(status: Any) -> None:
@@ -1631,3 +1574,30 @@ async def test_pi_wire_system_prompt_host_dispatch_and_diagnostic_step_fidelity(
     assert "metrics" not in diag_step and "reasoning_content" not in diag_step
     assert diag_step["extra"]["turn_boundary"] == "result"
     assert [item["code"] for item in diag_step["extra"]["backend_diagnostics"]] == ["pi_host_tools_lifecycle"]
+
+
+async def test_pi_stream_scrubs_native_auth_literals_before_parsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Credentials from Pi's auth.json never leave the adapter in any encoding, even inside truncated prose."""
+    agent_dir = tmp_path / "pi-agent"
+    agent_dir.mkdir()
+    secrets = ("opaque-native-key-canary", 'opaque"access\\canary', "opaque-refresh-canary")
+    (agent_dir / "auth.json").write_text(json.dumps({
+        "provider": {"type": "api_key", "key": secrets[0]},
+        "oauth-provider": {"type": "oauth", "access": secrets[1], "refresh": secrets[2], "accountId": "public-id"},
+    }))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+    read_back = json.dumps({"provider": {"type": "api_key", "key": secrets[0]}, "access": secrets[1]})
+    prose = f'Read "data: {json.dumps(read_back)[:-2]}" then {secrets[2]} and public-id'
+    lines = [json.dumps(row) for row in (
+        {"type": "agent_start"},
+        {"type": "tool_execution_end", "toolCallId": "read", "toolName": "read", "isError": False,
+         "result": {"content": [{"type": "text", "text": read_back}]}},
+        {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": prose}]}},
+        {"type": "agent_end"},
+    )]
+    events, _ = await replay_process(PiBackend(model="fixture-model"), make_mock_process(lines), tmp_path, "Review")
+    rendered = repr(events)
+    assert "public-id" in rendered and "[REDACTED_CREDENTIAL]" in rendered
+    assert "opaque" not in rendered and "canary" not in rendered

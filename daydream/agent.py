@@ -62,8 +62,8 @@ from daydream.run_context import (
     resolve_run_context,
 )
 from daydream.trajectory import DaydreamPhase, get_current_recorder, redact_text
-from daydream.ui import NEON_THEME, print_error, print_warning
-from daydream.ui.agent_stream import AgentDisplay, present_result
+from daydream.ui import print_error, print_warning
+from daydream.ui.stream import AgentDisplay, present_result
 
 _logger = logging.getLogger(__name__)
 
@@ -220,7 +220,7 @@ class _LogRedactingConsole(Console):
         super().print(*objects, **kwargs)
 
 
-console = _LogRedactingConsole(theme=NEON_THEME)
+console = _LogRedactingConsole()
 
 
 def is_environmental_failure(test_output: str) -> bool:
@@ -734,7 +734,6 @@ async def _run_agent(
                                     BUDGET_CLEANUP_GRACE_S,
                                 )
                             await display.aborted(stop_code)
-                        display.finish()
 
                     # A completed, un-aborted attempt closes the run circuit;
                     # budget aborts share this break but are not a success.
@@ -816,7 +815,7 @@ async def _run_agent(
                         await display.retry(retry_msg)
                         # The event-stream scope has already closed only this failed
                         # invocation. Backend-wide cancel() is reserved for shutdown.
-                        display.tools.discard_all()
+                        display.discard()
                         await anyio.sleep(delay)
                         # Recheck after backoff because a sibling may have opened the circuit.
                         # Do not consume a granted half-open probe twice; the tripper retains its retry.
@@ -842,7 +841,7 @@ async def _run_agent(
                     elif isinstance(primary_error, Exception) and budget.stopped is None:
                         budget.fail(_observed_failure(primary_error, host_tools), progress=last_progress())
                     try:
-                        display.finish_log_text()
+                        display.finish()
                     except Exception as exc:  # noqa: BLE001 - preserve the active attempt failure
                         if primary_error is None:
                             raise

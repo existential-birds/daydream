@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from daydream.backends import ResultEvent, TextEvent, ToolResultEvent, ToolStartEvent
-from daydream.secret_scan import contains_blocking_secret
+from daydream.redaction import contains_blocking_secret
 from daydream.trajectory import DaydreamPhase, redact_text
 from tests.harness.trajectory import make_recorder, read_trajectory
 
