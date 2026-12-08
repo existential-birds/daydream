@@ -50,8 +50,7 @@ exporters with finite timeouts/shutdown. Naming a destination never contacts pro
 or requires credentials; the factory runs only when a selected run starts. Operator
 environment owns credentials; runtime owns flush/shutdown, spans, redaction, and content
 policy. Vendor compatibility mutates copies only. See [observability](observability.md).
-A hook entry with a built-in name replaces that exporter; `local` always selects the
-built-in [local trace](observability.md#ownership-and-evidence).
+A hook entry with a built-in name replaces that exporter.
 
 ## Built-in flows and steps
 

@@ -39,6 +39,7 @@ from daydream.deep.review_terminal import (
     refresh_review_report,
 )
 from daydream.diff_parser import changed_files, write_hunk_index
+from daydream.evidence.models import DaydreamRunFlow
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, GitTimeoutError
 from daydream.git.repo import GitRepo
@@ -52,7 +53,6 @@ from daydream.run_artifacts import _open_recorder
 from daydream.run_session import BreakLoop, Stop
 from daydream.run_spec import FixLoopMode, PRCommentMode
 from daydream.test_execution import RecipeConfinementError, persist_test_recipe, resolve_test_recipe
-from daydream.trajectory import DaydreamRunFlow
 from daydream.ui import print_error, print_info, print_warning
 
 if TYPE_CHECKING:

@@ -4,36 +4,21 @@ from __future__ import annotations
 
 import gzip
 import threading
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
-from concurrent import futures
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import grpc
 import httpx
 from google.protobuf.json_format import MessageToDict
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
-    ExportTraceServiceResponse,
 )
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
 
 from tests.harness.fake_clock import ControlledCancelScopes
 
-
-@contextmanager
-def exporting_provider(*exporters: SpanExporter, **options: Any) -> Iterator[TracerProvider]:
-    """Own synchronous span processors and always shut down their provider."""
-    provider = TracerProvider(shutdown_on_exit=False, **options)
-    try:
-        for exporter in exporters:
-            provider.add_span_processor(SimpleSpanProcessor(exporter))
-        yield provider
-    finally:
-        provider.shutdown()
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterator, Mapping
 
 
 class ScriptedResponse:
@@ -210,30 +195,3 @@ def _value(value: dict[str, Any]) -> Any:
     if "kvlistValue" in value:
         return {item["key"]: _value(item["value"]) for item in value["kvlistValue"].get("values", [])}
     return next(iter(value.values()), None)
-
-
-GrpcReceiver = Callable[[ExportTraceServiceRequest, grpc.ServicerContext], ExportTraceServiceResponse]
-
-
-@contextmanager
-def grpc_trace_server(receive: GrpcReceiver, *, workers: int = 1) -> Iterator[int]:
-    """Serve a real loopback Export RPC; close its server and thread pool together."""
-    with futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        server = grpc.server(pool)
-        server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler(
-            "opentelemetry.proto.collector.trace.v1.TraceService",
-            {"Export": grpc.unary_unary_rpc_method_handler(
-                receive, request_deserializer=ExportTraceServiceRequest.FromString,
-                response_serializer=ExportTraceServiceResponse.SerializeToString,
-            )},
-        ),))
-        port = server.add_insecure_port("127.0.0.1:0")
-        if port == 0:  # pragma: no cover - loopback bind failure is fatal
-            raise RuntimeError("gRPC loopback server failed to bind")
-        server.start()
-        try:
-            yield port
-        finally:
-            server.stop(grace=0).wait(timeout=15)
-
-

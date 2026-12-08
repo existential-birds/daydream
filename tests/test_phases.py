@@ -26,6 +26,7 @@ from daydream.backends import (
 from daydream.config import DEFAULT_WALL_BUDGET_S, TEST_WALL_BUDGET_S
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.verify import phase_fix_verify
+from daydream.evidence.models import DOCUMENT_SUFFIX, DaydreamRunFlow, run_directory, siblings_directory
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.git import worktree_state
 from daydream.git.models import GitError
@@ -60,12 +61,6 @@ from daydream.test_execution import (
     TestPolicy,
     resolve_test_recipe,
     run_test_command,
-)
-from daydream.trajectory import (
-    DOCUMENT_SUFFIX,
-    DaydreamRunFlow,
-    run_directory,
-    siblings_directory,
 )
 from daydream.workspace import WorkContext
 from tests.harness.backend import ScriptedBackend
@@ -654,7 +649,8 @@ async def test_grouped_fix_delivers_scopes_verdicts_and_evidence_then_retains_bo
 
 @pytest.mark.asyncio
 async def test_fix_entrypoints_reject_invalid_finding_file_refs(
-    git_repo: Path, make_work: Callable[..., WorkContext], _quiet_phase_ui: None, monkeypatch: pytest.MonkeyPatch,
+    git_repo: Path, tmp_path: Path, make_work: Callable[..., WorkContext], _quiet_phase_ui: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every fix entry point rejects unconfined or missing files; turn wall cuts follow the group budget;
     an unrestorable group reports its final restore failure.
@@ -701,10 +697,17 @@ async def test_fix_entrypoints_reject_invalid_finding_file_refs(
     for group_wall, expected in ((DEFAULT_WALL_BUDGET_S + 600, {}),
                                  (DEFAULT_WALL_BUDGET_S, {"src/ok.py": "file_group_budget_exceeded: "
                                                                        "group_wall_budget_exceeded"})):
-        failures = await phases.phase_fix_parallel(
-            backend, work, confined, footprint=footprint, round_snapshot=_round_snapshot(
-                git_repo, footprint.run_allowed_paths), group_max_wall_s=group_wall)
+        recorder = make_recorder(tmp_path, session_id=f"budget-{group_wall}")
+        async with recorder:
+            failures = await phases.phase_fix_parallel(
+                backend, work, confined, footprint=footprint, round_snapshot=_round_snapshot(
+                    git_repo, footprint.run_allowed_paths), group_max_wall_s=group_wall)
         assert failures == expected
+        stops = [event["metadata"] for event in read_trajectory(recorder.path)["extra"].get("phase_events", [])
+                 if event["event"] == "file_group_budget_exceeded"]
+        assert [{key: value for key, value in stop.items() if key != "elapsed_s"} for stop in stops] == [
+            {"file": "src/ok.py", "reason": "group_wall_budget_exceeded", "items_processed": 0, "items_skipped": 1},
+        ][:len(expected)] and all("elapsed_s" in stop for stop in stops)
 
     # A group that cannot be restored after the cut fails with the final restore failure.
     def refuse_restore(*_a: Any, **_k: Any) -> None:

@@ -6,8 +6,8 @@ from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from daydream import trajectory
 from daydream.agent import console
+from daydream.evidence.recorder import current_session_id
 from daydream.improve import artifacts
 from daydream.improve.partition import (
     PartitionGroup,
@@ -30,7 +30,7 @@ _GITHUB_STAGES = frozenset({"preflight", "issue-create"})
 
 
 def _report_with_provenance(content: str) -> str:
-    session_id = trajectory.current_session_id()
+    session_id = current_session_id()
     if session_id is None:
         return content
     heading, separator, remainder = content.partition("\n")

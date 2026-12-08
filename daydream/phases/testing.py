@@ -19,6 +19,9 @@ from daydream.backends import (
     ContinuationToken,
 )
 from daydream.deep.repair_job import read_repair_job_record, record_diagnostic, repair_job_id
+from daydream.evidence.lifecycle import maybe_fork
+from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import get_current_recorder
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.generated_files import (
     GENERATED_FILES_PROMPT_RULE,
@@ -69,11 +72,6 @@ from daydream.run_context import resolve_run_context
 from daydream.test_execution import (
     TestPolicy,
     TestRecipe,
-)
-from daydream.trajectory import (
-    DaydreamPhase,
-    get_current_recorder,
-    maybe_fork,
 )
 from daydream.workspace import WorkContext
 

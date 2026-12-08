@@ -7,11 +7,13 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from daydream import trajectory
 from daydream.agent import console, run_agent
 from daydream.config import DEFAULT_WALL_BUDGET_S
 from daydream.deep.detection import StackAssignment, detect_stacks
 from daydream.diff_parser import changed_files
+from daydream.evidence.lifecycle import phase_scope
+from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import get_current_recorder
 from daydream.git.repo import GitRepo
 from daydream.improve import artifacts
 from daydream.improve.command_contract import (
@@ -287,16 +289,16 @@ async def _step_recon(run: ImproveRun) -> Stop | None:
         artifacts.write_artifact(
             directory / artifacts.COVERAGE_FILENAME,
             audit_scope._coverage_ledger(partitions, groups, omissions),
-            phase=trajectory.DaydreamPhase.RECON,
+            phase=DaydreamPhase.RECON,
         )
 
     backend = run.session.backend_for("recon")
-    async with trajectory.phase_scope(trajectory.DaydreamPhase.RECON, stage="combined"):
+    async with phase_scope(DaydreamPhase.RECON, stage="combined"):
         recon = (await run_agent(
             backend,
             target,
             _build_discovery_prompt(target, services, groups, repository_files),
-            phase=trajectory.DaydreamPhase.RECON,
+            phase=DaydreamPhase.RECON,
             output_schema=DISCOVERY_SCHEMA,
             read_only=True,
             persist_session=False,
@@ -352,17 +354,14 @@ async def _step_recon(run: ImproveRun) -> Stop | None:
         ],
     }
     recon_data = artifacts.write_artifact(
-        directory / artifacts.RECON_FILENAME, recon_data, phase=trajectory.DaydreamPhase.RECON,
+        directory / artifacts.RECON_FILENAME, recon_data, phase=DaydreamPhase.RECON,
     )
     reasons = Counter(error.partition("@")[0] for error in command_errors)
-    recorder = trajectory.get_current_recorder()
+    recorder = get_current_recorder()
     if recorder is not None:
-        recorder.emit_command_validation_summary(
-            total_candidates=total_candidates,
-            accepted=len(valid_commands),
-            rejected=total_candidates - len(valid_commands),
-            reasons=dict(reasons),
-        )
+        recorder.emit_phase_event(DaydreamPhase.RECON, "command_validation", metadata={"counts": {
+            "total_candidates": total_candidates, "accepted": len(valid_commands),
+            "rejected": total_candidates - len(valid_commands)}, "reasons": dict(sorted(reasons.items()))})
     if not recon_data.get("commands"):
         reason_summary = ", ".join(
             f"{code}: {count}"

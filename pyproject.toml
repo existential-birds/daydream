@@ -28,7 +28,8 @@ dependencies = [
     "pyyaml>=6.0.4",
     "opentelemetry-api>=1.45.2,<2",
     "opentelemetry-sdk>=1.42,<2",
-    "opentelemetry-exporter-otlp-proto-grpc>=1.42,<2",
+    "opentelemetry-exporter-otlp-proto-common>=1.42,<2",
+    "opentelemetry-proto>=1.42,<2",
     "psutil>=7,<8",
 ]
 
@@ -37,9 +38,6 @@ hub = ["huggingface_hub>=2.5.0"]
 
 [dependency-groups]
 dev = [
-    "grpcio>=1.85.4",
-    "grpc-stubs>=1.53",
-    "opentelemetry-proto>=1.42,<2",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
@@ -206,13 +204,20 @@ forbidden_modules = [
     "daydream.training",
     "daydream.eval",
     "daydream.observability",
-    "daydream.trajectory",
+    "daydream.evidence",
     "daydream.reviews",
     "daydream.runner",
     "daydream.committed_review",
     "daydream.agent",
 ]
 broken_contract_guidance = "Leaf packages (git, tree_sitter_index, remote_ci, prompts, ui) must not import upward into orchestration, flow, or product layers."
+
+[[tool.importlinter.contracts]]
+name = "evidence never imports observability"
+type = "forbidden"
+source_modules = ["daydream.evidence"]
+forbidden_modules = ["daydream.observability"]
+broken_contract_guidance = "Observability projects evidence one way: evidence reaches spans only through TraceSink and the TRACE_EVENT context variable."
 
 [[tool.importlinter.contracts]]
 name = "no new sibling import cycles in daydream"
@@ -229,11 +234,6 @@ ignore_imports = [
     # Wave 2: backends, host tools, agent (#2062)
     "daydream.hosted_review -> daydream.backends",  # #2062
     "daydream.review_budget -> daydream.backends.lifecycle",  # #2062/#2065
-    # Wave 2: evidence & observability (#2063)
-    "daydream.diagnostics -> daydream.observability.privacy",  # #2063
-    "daydream.trajectory.invocation -> daydream.backends",  # #2063
-    "daydream.trajectory.invocation -> daydream.backends.lifecycle",  # #2063
-    "daydream.trajectory.lifecycle -> daydream.observability.spans",  # #2063
     # Wave 3: committed review & system1 (#2065)
     "daydream.committed_review -> daydream.deep.dependency",  # #2065
     "daydream.committed_review -> daydream.deep.detection",  # #2065

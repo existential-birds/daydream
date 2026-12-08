@@ -30,6 +30,7 @@ from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, GitHubHTTPError, RateLimitError, RepoProvenance
 from daydream.git.repo import GitRepo, clone
 from daydream.json_utils import canonical_json
+from daydream.redaction import redact_text as _redact_text
 from daydream.training import labeler_versions
 from daydream.training.adjudication.snapshot import record_evidence_digest
 from daydream.training.backfill_cache import BackfillCache
@@ -51,7 +52,6 @@ from daydream.training.labeler_signals import (
 )
 from daydream.training.record_evidence import section_value, validate_output_path
 from daydream.training.rubric import Rubric, derive_outcome_label
-from daydream.trajectory import redact_text as _redact_text
 from daydream.ui import create_console, print_warning
 
 if TYPE_CHECKING:

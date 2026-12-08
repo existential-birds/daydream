@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from daydream.agent import console
 from daydream.artifacts.session import artifact_dir_for, review_output_path_for
+from daydream.clock import now_iso
 from daydream.config import REVIEW_OUTPUT_FILE
 from daydream.deep import fix_state
 from daydream.deep.artifacts import DeepArtifact
@@ -19,6 +20,9 @@ from daydream.deep.repair_coordinator import continue_repair_job, repair_job_id
 from daydream.deep.repair_job import RepairJobPolicy
 from daydream.deep.review_state import DeepRun
 from daydream.deep.verify import phase_fix_verify, phase_verify_recommendations
+from daydream.evidence.lifecycle import phase_scope
+from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import current_session_id, get_current_recorder
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
@@ -39,18 +43,11 @@ from daydream.phases import (
     require_empty_staged_index,
 )
 from daydream.phases.test_evidence import test_command_fact
+from daydream.redaction import redact_structured_text
 from daydream.run_context import resolve_run_context
 from daydream.run_session import BreakLoop, Stop
 from daydream.severity import severity_sorted
 from daydream.test_execution import TestCommandDiagnostic
-from daydream.trajectory import (
-    DaydreamPhase,
-    current_session_id,
-    get_current_recorder,
-    now_iso,
-    phase_scope,
-    redact_structured_text,
-)
 from daydream.ui import (
     format_verdict_join,
     print_error,
@@ -897,12 +894,11 @@ async def _step_test(ctx: DeepRun) -> Stop | None:
             for repair in result.repairs:
                 code = repair.reason_code
                 if recorder is not None:
-                    recorder.emit_repair_outcome(
-                        execution_id=repair.execution_id,
-                        outcome=repair.outcome.value,
-                        repair_reason_code=code.value if code is not None else None,
-                        changed_paths=repair.changed_paths,
-                    )
+                    # Names and counts only; the converged public reason is metadata, not a lifecycle code.
+                    recorder.emit_phase_event(DaydreamPhase.TEST, "repair_outcome", metadata={
+                        "execution_id": repair.execution_id, "outcome": repair.outcome.value,
+                        "repair_reason_code": code.value if code is not None else None,
+                        "changed_paths": list(repair.changed_paths)})
         except Exception as exc:
             return _confinement_stop(ctx, state, "test_failure", None, "Test evidence failed", str(exc))
     if not result.proceed:

@@ -5,9 +5,7 @@ Tracing is operator-controlled and off by default. Repository config cannot
 activate it or choose credentials/endpoints. CLI `--trace-to` replaces
 `DAYDREAM_TRACE_TO`; `--no-tracing` overrides both. Full content is the default;
 `--trace-content metadata` omits conversation/tool payloads and exception text.
-Selecting the built-in `local` destination records a [private file](#ownership-and-evidence)
-with no network or credentials, alone or with remote destinations
-(`--trace-to local --trace-to otlp` or `DAYDREAM_TRACE_TO=local,otlp`).
+[Local evidence](#local-evidence) is always recorded and needs no destination.
 
 ```bash
 export LANGSMITH_PROJECT=daydream
@@ -16,8 +14,11 @@ daydream --review /path/to/project --trace-to langsmith --trace-content metadata
 ```
 
 HoneyHive needs `HH_API_KEY` and the deployment's `HH_API_URL`. Generic `otlp`
-uses standard `OTEL_EXPORTER_OTLP_*` settings; Python exporter timeouts are
-seconds. Preset endpoints do not inherit generic OTLP credentials or redirects.
+uses standard `OTEL_EXPORTER_OTLP_*` settings over OTLP/HTTP protobuf only (a `grpc`
+protocol is refused); timeouts are seconds. Every destination posts through one
+synchronous `httpx.Client` with one whole-operation deadline covering send, retry backoff
+and acknowledgment, and classifies each acknowledgment as delivered, rejected, retryable or
+failed. Preset endpoints do not inherit generic OTLP credentials or redirects.
 Read [config](../daydream/observability/config.py) and
 [exporters](../daydream/observability/exporters.py) for transport mappings.
 
@@ -33,26 +34,26 @@ pins sanitized replay inputs; replay is distinct from real-provider acceptance.
 
 ## Local evidence
 
-Every recorded run keeps complete local OpenTelemetry evidence, with no tracing
-destination, network access or credentials, independently of `--trace-to`. Each
-document (the run's root and one per fork) is an append-only file of OTLP/JSON log
-lines: `runs/<session_id>/evidence.otlp.jsonl` and
-`runs/<session_id>/forks/<descriptor>.otlp.jsonl`. Each line is a complete
-`ExportLogsServiceRequest` holding one `LogRecord` of the `daydream.evidence` scope
-with a `daydream.evidence.seq` attribute and, while tracing is active, the current span's
-trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encoding;
-[the document view](../daydream/trajectory/view.py) owns record names and reduction.
+Every recorded run keeps complete local evidence, with no tracing destination, network
+access or credentials, independently of `--trace-to`. Each document (the run's root and
+one per fork) is an append-only canonical typed JSONL file:
+`runs/<session_id>/evidence.jsonl` and `runs/<session_id>/forks/<descriptor>.jsonl`.
+Each line is one strict [`EvidenceRecord`](../daydream/evidence/models.py) as compact ASCII
+JSON: `kind` first, then its `seq`, `time_unix_nano` and, while a span is active, its
+`trace_id` and `span_id`. [The journal](../daydream/evidence/journal.py) owns encoding and the
+document view; [the attempt accumulator](../daydream/evidence/accumulator.py) reduces backend
+events once and projects them to the optional `TraceSink` that tracing supplies. Evidence never
+imports observability; [import-linter](../pyproject.toml) enforces the one-way dependency.
 
-- **Records.** `daydream.evidence.open` (run, document and backend identity, including
+- **Records.** `open` (run, document and backend identity, including
   `DaydreamRunFlow.COMMITTED_REVIEW` = `"committed-review"`, populated `agent_model_name`
   when configured/known — with configured aliases and `"pi-native"` upgrading to the first
-  native `daydream.agent.model` snapshot ID — and optional `RunTelemetryIdentity` fields
-  `attempt_id`, `job_id`, `trace_id`, plus root-only `producer` overrides and OTLP resource
-  `daydream.attempt.id` / `daydream.job.id`; when no OTel span is active, `JournalWriter`
-  stamps `traceId` on each `LogRecord` from the supplied `trace_id`; when an immutable input
-  is present, the root carries the full `extra.immutable_input` envelope once and forks
-  record a compact digest reference `{"ref": "root", "envelope_sha256", "schema_version"}`),
-  `daydream.transcript.step` (one finished, redacted transcript step: messages,
+  native `model` record — and optional `RunTelemetryIdentity` fields `attempt_id`, `job_id`,
+  `trace_id`, plus root-only `producer` overrides; when no OTel span is active, the journal
+  stamps each record's `trace_id` from the supplied `trace_id`; when an immutable input is
+  present, the root carries the full `extra.immutable_input` envelope once and forks record a
+  compact digest reference `{"ref": "root", "envelope_sha256", "schema_version"}`),
+  `step` (one finished, redacted transcript step: messages,
   reasoning, tool calls with their results — carrying per-tool `duration_ns`, `started_at`,
   and `completed_at` in `observation.results[].extra` — usage with `metrics.extra` carrying
   `reasoning_tokens` and `cache_write_tokens` when observed, diagnostics, `extra.turn_boundary`,
@@ -62,14 +63,11 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
   `token_ids`, `logprobs` without raw `bytes`;
   diagnostic-only agent steps with no model text, reasoning, tool calls, or usage emit
   `llm_call_count: 0`),
-  `daydream.agent.model`, `daydream.phase_event` (including host planner/scheduler
-  `review_plan`, `work_round`, `work_dispatch` with `queue_wait_ns`, and first-class
-  `compaction` events), `daydream.subtrajectory`
+  `model`, `phase_event` (including host planner/scheduler `review_plan`, `work_round`,
+  `work_dispatch` with `queue_wait_ns`, and first-class `compaction` events), `subtrajectory`
   (invocation and fork summaries, including request controls and backend lifecycle),
-  `daydream.profile`, `daydream.evidence.snapshot` (a signal flush's in-flight work) and
-  `daydream.evidence.seal`. GenAI attributes (`gen_ai.response.model`,
-  `gen_ai.usage.*`) name usage where a convention covers it; the record body keeps
-  everything else.
+  `request_context`, `profile`, `snapshot` (a signal flush's in-flight work) and
+  `seal`.
 - **Acceptance and completeness.** A record is accepted once its whole line is written
   with no in-memory queue; the seal fsyncs. Only a seal whose record count and SHA-256
   match the bytes before it makes a document complete. A write, encoding or fsync
@@ -81,19 +79,18 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
   transcript stays in memory. References name a document's accepted prefix (size and
   SHA-256), so a signal snapshot stays valid while the document grows.
 - **Privacy.** Local evidence uses the same redaction as before (credentials, keys and
-  user paths), not the remote export scrubbing, which stays for remote destinations and
-  the opt-in `local` trace file below; [operator instructions](runtime.md#operator-instructions)
+  user paths), not the remote export scrubbing, which stays for remote destinations;
+  [operator instructions](runtime.md#operator-instructions)
   are recorded only as their size-and-digest marker.
 - **Consumers.** The `--dump-artifacts` bundle, `daydream summarize`, PR run info and dataset
   capture read documents through one checked read that reduces them to a view.
-  Dataset run records (`daydream.run.v5`) embed each document's exact lines with their
+  Dataset run records (`daydream.run.v6`) embed each document's exact lines with their
   source SHA-256, carry validated `RunTelemetryIdentity` fields (`provenance.producer`
   with overrides, `attempt_id`, `job_id`, `external_trace_id`, and fallback top-level
   `trace_id`), and for hosted committed reviews project `findings.value.candidate_claims`
   (every proposed claim with originating `trajectory_id`/`invocation_id`, `challenge_verdicts`,
   `survived`, `subsumed_by`), `confidence`, and `risk` (enriched with System 1 metadata when
-  present), staying backward-compatible with v0.44/v0.45 shards that omit them. Hosted committed
-  reviews also stream a multi-line `daydream.run.v5`
+  present). Hosted committed reviews also stream a multi-line `daydream.run.v6`
   file to `hosted.output_dir / "run-record.jsonl"` (or `run-record.jsonl.partial` when
   interrupted, cancelled, or partial) with the envelope on line 1 and the root plus
   every `forks/` document on subsequent lines; `daydream evidence unpack RUN_RECORD OUT_DIR`
@@ -101,14 +98,6 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
   [`tools/harbor_export/harbor.py`](../tools/harbor_export/harbor.py), outside the package,
   accepts either a run directory or a `run-record.jsonl` / `.partial` file directly when
   exporting Harbor-compatible ATIF for benchmarks.
-
-`local` writes `otel-trace.jsonl` (mode 0600) in the run's private directory,
-`~/.daydream/workspaces/<workspace>/runs/<session_id>/`, once the artifact session opens.
-Each line is one OTLP/JSON `ExportTraceServiceRequest` written as its span ends; the run
-span ends last, so a complete file ends with the root span. The first open, encoding or
-write failure logs one warning naming only the exception type and stops local recording,
-leaving the file without its root span while the review and remote export continue. The
-file is never frozen, published, bundled or captured.
 
 Backends report usage as one `UsageEvent` type: `scope: "turn"` for one turn's usage and
 `scope: "total"` for the invocation's authoritative total, with `cost_source` telling
@@ -143,7 +132,7 @@ and, when set, `daydream.phase_scope.reason_code`. Each fan-out adds
 records neither event.
 
 [Span construction](../daydream/observability/spans.py),
-[evidence and billing](../daydream/trajectory/), and
+[evidence and billing](../daydream/evidence/), and
 [wire contract tests](../tests/test_observability_otlp_wire.py) own exact fields.
 [Semantic convention fixtures](../tests/fixtures/observability_contract/) pin
 external compatibility. Vendor attributes are added to copies of shared spans.

@@ -15,8 +15,7 @@ from daydream.improve.prioritize import member_alias, plan_priority
 from daydream.improve.render import (
     markdown_cell,
 )
-from daydream.redaction import redact_value
-from daydream.trajectory import redact_text
+from daydream.redaction import redact_text, redact_value
 
 REJECTIONS_SCHEMA_VERSION = 1
 PLAN_INDEX_SCHEMA_VERSION = 1

@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.git import worktree_state
 from daydream.git.models import GitError
@@ -29,7 +30,6 @@ from daydream.test_execution import (
     resolve_test_recipe,
     validate_test_command_fact,
 )
-from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.deep_orchestrator.support import _scan_phase_events, _scan_trajectory_extra
 from tests.harness.backend import ScriptedBackend
 from tests.harness.console import collapse_panel_text

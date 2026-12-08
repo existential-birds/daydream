@@ -7,10 +7,10 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.remote_ci import RemoteCITarget, pending_remote_ci_verdict, write_remote_ci_handoff
 from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo, PRCommentMode, RunSpec
 from daydream.runner import run
-from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.harness.git_helpers import bare_remote, git as _git, seed_feature_branch
 from tests.harness.remote_ci import (
     finish_remote_ci_fake,

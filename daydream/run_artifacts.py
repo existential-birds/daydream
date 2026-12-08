@@ -21,16 +21,13 @@ from daydream.artifacts.models import (
 from daydream.artifacts.session import ArtifactSession
 from daydream.backends import BackendExecutionInput, PiSettings
 from daydream.config import DEFAULT_PI_MODEL
-from daydream.observability.runtime import associate_run_trajectory
+from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
+from daydream.evidence.models import DaydreamRunFlow, run_document_path
+from daydream.evidence.recorder import EvidenceRecorder
+from daydream.observability.spans import associate_run_trajectory
+from daydream.producer_provenance import open_telemetry_fields
 from daydream.run_bundle import write_run_bundle
 from daydream.run_spec import FindingsExportMode, LocalReviewMode
-from daydream.trajectory import (
-    DaydreamRunFlow,
-    EvidenceRecorder,
-    RunWriteSnapshot,
-    TrajectoryDocumentSnapshot,
-    run_document_path,
-)
 from daydream.ui import print_error
 
 if TYPE_CHECKING:
@@ -85,7 +82,7 @@ class _RunArtifacts:
     outcomes: _FinalizationOutcomes = field(default_factory=lambda: _FinalizationOutcomes(), init=False)
 
     def write_trajectory_document(
-        self, document: TrajectoryDocumentSnapshot, status: Literal["complete", "partial"]
+        self, document: TrajectoryDocumentReference, status: Literal["complete", "partial"]
     ) -> None:
         """Write through the host sink and retain a closed failure disposition."""
         try:
@@ -196,24 +193,22 @@ def _open_recorder(
         artifact_run_dir=run_artifacts.trajectory.run_dir,
         document_writer=run_artifacts.write_trajectory_document if run_artifacts.trajectory.explicit else None,
         agent_model_name=identity.review_model or models.model(representative) or "",
-        _allow_configured_model_upgrade=True,
         session_id=session_id,
         explicit_path=session.spec.evidence.trajectory_path is not None,
-        pr_number=session.target.pr_number,
-        pr_repo=session.target.repo,
-        immutable_input=immutable_input,
-        telemetry=session.spec.evidence.telemetry,
-        backend_name=models.backend(representative),
-        review_backend_name=models.backend(representative),
-        # Empty names mean the flow does not own the phase and are omitted on serialization.
-        fix_backend_name=models.backend("fix") if phases.fix else "",
-        test_backend_name=models.backend("test") if phases.test else "",
         on_write=run_artifacts.capture.retain,
+        # Empty names mean the flow does not own the phase and are omitted on serialization.
+        identity={"backend": models.backend(representative), "review_backend": models.backend(representative),
+                  "fix_backend": models.backend("fix") if phases.fix else "",
+                  "test_backend": models.backend("test") if phases.test else "",
+                  "pr_number": session.target.pr_number, "pr_repo": session.target.repo,
+                  "immutable_input": immutable_input,
+                  **open_telemetry_fields(session.spec.evidence.telemetry, is_root=True)[1]},
     )
+    recorder.allow_configured_model_upgrade = True  # the configured review model yields to the native one
     profile = session.profile
     recorder.record_profile(schema_version=profile.profile.schema_version, name=profile.name,
                             source_kind=profile.source_kind, digest=profile.digest)
-    associate_run_trajectory(recorder.session_id, pr_repo=recorder.pr_repo, pr_number=recorder.pr_number)
+    associate_run_trajectory(recorder.session_id, pr_repo=session.target.repo, pr_number=session.target.pr_number)
     return recorder
 
 

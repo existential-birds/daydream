@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 from rich.console import Console
 
 from daydream.agent import console
+from daydream.evidence.journal import read_document_view
+from daydream.evidence.models import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, collect_trajectory_paths
 from daydream.findings import FindingsArtifact, FindingsValidationError, load_findings_artifact
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, GitHubAuth, RepoId
@@ -34,13 +36,6 @@ from daydream.reviews.diagrams import (
     render_diagram_blocks_from_payload,
     validate_diagram_payload,
 )
-from daydream.trajectory import (
-    DOCUMENT_SUFFIX,
-    RUN_DOCUMENT_NAME,
-    SIBLINGS_DIRNAME,
-    collect_trajectory_paths,
-    read_document_view,
-)
 from daydream.ui import create_console, print_error, print_info, print_warning
 
 if TYPE_CHECKING:
@@ -61,8 +56,8 @@ def _build_summarize_parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="PATH",
         help=(
-            "Either an evidence document (.otlp.jsonl) or a run directory containing "
-            "evidence.otlp.jsonl (and optional forks/ siblings)."
+            "Either an evidence document (.jsonl) or a run directory containing "
+            "evidence.jsonl (and optional forks/ siblings)."
         ),
     )
     return parser
@@ -121,7 +116,7 @@ def _handle_evidence_command(argv: list[str]) -> int:
 
     from daydream.dataset import StoreError, materialize_run_directory
     from daydream.diagnostics import sanitize_verbose_message
-    from daydream.trajectory.verify import verify_run_evidence
+    from daydream.evidence.documents import verify_run_evidence
 
     parser = argparse.ArgumentParser(
         prog="daydream evidence",
@@ -147,12 +142,12 @@ def _handle_evidence_command(argv: list[str]) -> int:
             print_error(console, "Evidence unpack failed", detail)
             return 1
         report = verify_run_evidence(materialized)
-        summary = {"run_dir": str(args.out_dir), "complete": report.complete, "documents": len(report.documents)}
+        summary = {"run_dir": str(args.out_dir), "complete": report["complete"], "documents": len(report["documents"])}
         print(json.dumps(summary, indent=2))
         return 0
     report = verify_run_evidence(args.run_dir)
-    print(json.dumps(report.to_dict(), indent=2))
-    return 0 if report.complete else 1
+    print(json.dumps(report, indent=2))
+    return 0 if report["complete"] else 1
 
 
 def _build_post_findings_parser() -> argparse.ArgumentParser:

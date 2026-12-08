@@ -15,8 +15,8 @@ from daydream.backends import (
     ToolResultEvent,
     ToolStartEvent,
 )
+from daydream.evidence.models import DaydreamPhase
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from daydream.trajectory import DaydreamPhase
 from tests.harness.backend import ScriptedBackend
 
 

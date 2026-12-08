@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Read-only, standard-library inspection of Daydream captures and local evidence documents.
 
-Inputs are capture JSONL (``daydream.run.v5`` records) or one standalone evidence
-document (``evidence.otlp.jsonl`` or ``forks/*.otlp.jsonl``). Each embedded document is
+Inputs are capture JSONL (``daydream.run.v6`` records) or one standalone evidence
+document (``evidence.jsonl`` or ``forks/*.jsonl``). Each embedded document is
 verified against its sha256 and reduced to its view (see evidence.py). All pointers are
 RFC 6901 paths within the selected record with documents replaced by their views:
 ``/trajectories/value/documents/<i>/view/steps/<n>``; for a standalone document they
@@ -98,7 +98,7 @@ def load(path, run_id=None, line=None):
     if len(selected) != 1:
         raise ValueError(f"{path}: found {len(selected)} matching records; select one with --run-id or --line")
     line, record = selected[0]
-    return _trace_from_v5(record, source=path, line=line)
+    return _trace_from_record(record, source=path, line=line)
 
 
 def base(trace):
@@ -445,8 +445,8 @@ def inventory(args):
             "files_examined": len(paths), **page(rows, args)}
 
 
-def _trace_from_v5(record, *, source, line):
-    if record.get("schema_version") != "daydream.run.v5":
+def _trace_from_record(record, *, source, line):
+    if record.get("schema_version") != "daydream.run.v6":
         raise ValueError(f"{source}:{line}: unsupported schema {record.get('schema_version')!r}")
     record = with_views(record)
     bundle = unwrap(record.get("trajectories")) or {}
@@ -472,7 +472,7 @@ def measure_command(args):
     if args.manifest is not None:
         _check_aggregate_flags(args, "--manifest")
         manifest = load_manifest(args.manifest)
-        traces = [_trace_from_v5(record, source=row["source"], line=row["line"])
+        traces = [_trace_from_record(record, source=row["source"], line=row["line"])
                   for row, record in iter_runs(manifest["runs"], manifest.get("labels"))]
         return {"manifest": str(Path(args.manifest).expanduser().resolve()), "cohort_id": manifest["cohort_id"],
                 **measure_traces(traces, phase=args.phase, slow_turn_s=args.slow_turn_s, offset=args.offset,
@@ -492,8 +492,9 @@ def measure_command(args):
                     traces.append(_trace_from_standalone(path, view))
                     continue
                 for number, record in records(path):
-                    if isinstance(record, dict) and record.get("schema_version") == "daydream.run.v5":
-                        traces.append(_trace_from_v5(record, source=path, line=number))
+                    # Every run record reaches the decoder, so an unsupported schema is skipped by name.
+                    if isinstance(record, dict) and str(record.get("schema_version", "")).startswith("daydream.run."):
+                        traces.append(_trace_from_record(record, source=path, line=number))
             except (OSError, ValueError) as exc:
                 skipped_files.append({"source": str(path), "error": str(exc)})
         result = {"directory": str(target.resolve()), "files_examined": len(paths),
@@ -517,7 +518,7 @@ def main():
         if command == "measure":
             sub.add_argument("input", nargs="?", help="Capture JSONL, evidence document, or directory (omit with --manifest)")
         else:
-            sub.add_argument("input", help="Capture JSONL or one evidence.otlp.jsonl document; directory for list")
+            sub.add_argument("input", help="Capture JSONL or one evidence.jsonl document; directory for list")
         sub.add_argument("--limit", type=int, default=12, help="Maximum rows per table")
         sub.add_argument("--evidence-limit", type=int, default=3, help="Maximum examples per group/results per call")
         sub.add_argument("--offset", type=int, default=0, help="Row offset; character offset for show")

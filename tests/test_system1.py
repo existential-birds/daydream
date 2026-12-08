@@ -44,6 +44,15 @@ from daydream.eval.system1_calibration import (
     load_shadow_cases_from_store,
     run_shadow_calibration,
 )
+from daydream.evidence.models import (
+    DAYDREAM_DIRNAME,
+    RUN_DOCUMENT_NAME,
+    DaydreamPhase,
+    DaydreamRunFlow,
+    run_directory,
+    run_document_path,
+)
+from daydream.evidence.recorder import EvidenceRecorder
 from daydream.first_message_context import extract_claim_enclosing_source, preinlined_claim_blocks
 from daydream.host_tools import HostToolEndpoint
 from daydream.hosted_review import UnsupportedHostedPolicy
@@ -108,13 +117,6 @@ from daydream.system1 import (
     parse_decisions_response,
     path_is_hard_denied,
     with_injection_guard,
-)
-from daydream.trajectory import (
-    RUN_DOCUMENT_NAME,
-    DaydreamPhase,
-    DaydreamRunFlow,
-    EvidenceRecorder,
-    default_trajectory_path,
 )
 from daydream.workspace import AuditWorkspace, WorkContext
 from tests.harness.backend import scripted_agent
@@ -527,7 +529,7 @@ async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path
     }
 
     recorder = EvidenceRecorder(
-        path=default_trajectory_path(tmp_path / "evidence", "run-s1"),
+        path=run_document_path(run_directory(tmp_path / "evidence" / DAYDREAM_DIRNAME, "run-s1")),
         run_flow=DaydreamRunFlow.DEEP,
         target_dir=tmp_path / "evidence",
         agent_model_name="",

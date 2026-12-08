@@ -449,7 +449,7 @@ def test_artifact_post_never_acquires_live_trajectory_details(
     importlib.import_module("daydream.runner")
     with monkeypatch.context() as patch:
         # Every get_current_recorder alias reads this ContextVar at call time, including names bound before patching.
-        patch.setattr("daydream.trajectory.context._RECORDER_VAR", SimpleNamespace(get=forbidden))
+        patch.setattr("daydream.evidence.recorder.CURRENT_RECORDER", SimpleNamespace(get=forbidden))
         patch.setattr("daydream.review_publish.models.live_usage", forbidden)
         patch.setattr("tempfile.TemporaryDirectory", forbidden)
         assert cli_main(_post_argv(artifact)) == 0

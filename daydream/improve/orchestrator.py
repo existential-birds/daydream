@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, assert_never
 from daydream.agent import console
 from daydream.backends import AuditIsolationError, AuditIsolationReason
 from daydream.config import EFFORT_TIERS
+from daydream.evidence.models import DaydreamRunFlow
 from daydream.improve.artifacts import improve_dir
 from daydream.improve.audit import _step_audit, _step_vet
 from daydream.improve.issue_publication import _step_publish_issues
@@ -25,7 +26,6 @@ from daydream.observability.spans import step_scope
 from daydream.run_artifacts import _open_recorder
 from daydream.run_session import Stop
 from daydream.run_spec import ImproveAuditMode, ImproveMode, ImprovePlanMode
-from daydream.trajectory import DaydreamRunFlow
 from daydream.ui import print_error, print_info
 from daydream.workspace import open_audit_workspace
 

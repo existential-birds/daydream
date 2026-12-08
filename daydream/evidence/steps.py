@@ -1,0 +1,228 @@
+"""Transcript step construction: fail-closed redaction, request contexts, diagnostics and metrics."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import time
+from dataclasses import asdict
+from typing import TYPE_CHECKING, Any
+
+from daydream.evidence.models import RequestContextRecord
+from daydream.json_utils import canonical_json
+from daydream.redaction import FAILED, RedactOutcome, redact, redact_value
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from daydream.backends import DiagnosticEvent, RequestEvent, ToolResultEvent, TurnEndEvent
+
+#: Fixed-ASCII result for a call still in flight when its invocation ended; never formatted with tool data.
+INCOMPLETE_CALL_CONTENT = "[interrupted: call did not complete before invocation ended]"
+_DIAGNOSTIC_REDACTION_FAILED = {"code": "diagnostic_redaction_failed", "message": "[DIAGNOSTIC_REDACTION_FAILED]",
+                                "metadata": {}}
+_STEP_SURFACES = ("message", "reasoning_content", "tool_calls", "observation")
+#: Token subsets carried in step ``metrics.extra``: reasoning within completion, cache writes within prompt.
+SUBSET_KEYS = ("reasoning_tokens", "cache_write_tokens")
+_MAX_DURATION_MS = (2**63 - 1) / 1_000_000
+
+
+def merge_step_redaction(extra: object, surfaces: set[str], *, failed: bool) -> dict[str, Any]:
+    """A copy of a step's *extra* with canonical redaction metadata merged."""
+    merged: dict[str, Any] = copy.deepcopy(extra) if isinstance(extra, dict) else {}
+    prior = merged.get("redacted_surfaces")
+    combined = surfaces | {item for item in prior if isinstance(item, str)} if isinstance(prior, list) else surfaces
+    merged.update(redacted=True, redacted_surfaces=[surface for surface in _STEP_SURFACES if surface in combined])
+    if failed:
+        merged["redaction_failed"] = True
+    return merged
+
+
+def redact_step(step: dict[str, Any]) -> dict[str, Any]:
+    """A redacted copy of one transcript step, stamping the surfaces redaction changed."""
+    outcomes = {key: redact(step[key]) for key in _STEP_SURFACES if step.get(key) is not None}
+    updated = {**step, **{key: outcome.value for key, outcome in outcomes.items()}}
+    if surfaces := {key for key, outcome in outcomes.items() if outcome.changed}:
+        failed = any(outcome.failed for outcome in outcomes.values())
+        updated["extra"] = merge_step_redaction(step.get("extra"), surfaces, failed=failed)
+    return updated
+
+
+def _redact_tools(tools: list[dict[str, Any]] | None) -> RedactOutcome[Any]:
+    """Normalize tools to finite JSON before redaction; any failure withholds them whole."""
+    if tools is None:
+        return redact(None)
+    try:
+        outcome = redact(json.loads(json.dumps(list(tools), sort_keys=True, allow_nan=False)))
+    except (TypeError, ValueError, RecursionError):
+        outcome = RedactOutcome(None, changed=True, failed=True)
+    return RedactOutcome([{"_redaction": FAILED}], changed=True, failed=True) if outcome.failed else outcome
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def request_context(event: RequestEvent) -> tuple[dict[str, Any], RequestContextRecord | None]:
+    """The request's summary entry and its redacted, content-addressed context record."""
+    controls = asdict(event.controls)
+    entry: dict[str, Any] = {"backend": controls.pop("backend"), "model": event.model_name,
+                             "provider": event.provider_name, "reasoning_effort": event.reasoning_effort,
+                             "controls": controls}
+    if event.system_prompt is None and event.tools is None:
+        return entry, None
+    prompt, tools = redact(event.system_prompt), _redact_tools(event.tools)
+    surfaces = [name for name, outcome in (("system_prompt", prompt), ("tools", tools)) if outcome.changed]
+    flags: dict[str, Any] = {"redacted": True, "redacted_surfaces": surfaces} if surfaces else {}
+    if surfaces and (prompt.failed or tools.failed):
+        flags["redaction_failed"] = True
+    record = RequestContextRecord(
+        context_sha256=_sha(canonical_json({"system_prompt": prompt.value, "tools": tools.value})),
+        system_prompt_sha256=None if prompt.value is None else _sha(prompt.value),
+        tools_sha256=None if tools.value is None else _sha(canonical_json(tools.value)),
+        system_prompt=prompt.value, tools=tools.value, extra=flags or None)
+    entry.update(record.model_dump(include={"context_sha256", "system_prompt_sha256", "tools_sha256"}), **flags)
+    return entry, record
+
+
+def _json_safe(value: object) -> object:
+    """A JSON-shaped diagnostic value; unsupported keys and values become fixed markers, never strings."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else "[UNSUPPORTED_DIAGNOSTIC_VALUE]"
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {key if isinstance(key, str) else "[UNSUPPORTED_DIAGNOSTIC_KEY]": _json_safe(item)
+                for key, item in value.items()}
+    return "[UNSUPPORTED_DIAGNOSTIC_VALUE]"
+
+
+def diagnostic_record(event: DiagnosticEvent) -> dict[str, Any]:
+    """Redact JSON-safe step diagnostics; any failure yields a fixed marker, never raw event data."""
+    try:
+        redacted = redact_value(_json_safe({"code": event.code, "message": event.message, "metadata": event.metadata}))
+        json.dumps(redacted, allow_nan=False)
+        if isinstance(redacted, dict):
+            return redacted
+    except Exception:  # noqa: BLE001 - fixed fail-closed boundary, never raw fallback
+        pass
+    return dict(_DIAGNOSTIC_REDACTION_FAILED, metadata={})
+
+
+def step_metrics(values: Mapping[str, float | None], reasoning: int | None = None,
+                 cache_write: int | None = None) -> dict[str, Any]:
+    """A step metrics object; absent dimensions are omitted, never zeroed, and observed zero subsets kept."""
+    metrics: dict[str, Any] = {f"{name}_tokens" if name != "cost" else "cost_usd": value
+                               for name, value in values.items() if value is not None}
+    if extra := {key: value for key, value in zip(SUBSET_KEYS, (reasoning, cache_write), strict=True)
+                 if value is not None}:
+        metrics["extra"] = extra
+    return metrics
+
+
+def merge_metrics(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Sum billed metrics and token subsets; carry other extra fields forward."""
+    merged = {key: existing.get(key, 0) + value if existing.get(key) is not None else value
+              for key, value in incoming.items() if key != "extra"}
+    merged = {**{key: value for key, value in existing.items() if key != "extra"}, **merged}
+    if "extra" in existing or "extra" in incoming:
+        left, right = existing.get("extra") or {}, incoming.get("extra") or {}
+        merged["extra"] = {**left, **right}
+        for key in SUBSET_KEYS:
+            if key in left and key in right:
+                merged["extra"][key] = left[key] + right[key]
+    return merged
+
+
+def fold_subsets(metrics: Mapping[str, Any] | None, subsets: Mapping[str, int | None]) -> dict[str, Any]:
+    """Fold total-usage subset residuals: a positive one adds to an observed key, any one fills a missing key."""
+    merged = dict(metrics or {})
+    extra = dict(merged.get("extra") or {})
+    changed = False
+    for key, value in subsets.items():
+        if value is not None and (key not in extra or value > 0):
+            extra[key], changed = extra.get(key, 0) + value, True
+    if changed:
+        merged["extra"] = extra
+    return merged
+
+
+def place_subsets(residual: dict[str, Any], subsets: Mapping[str, int | None],
+                  ) -> tuple[dict[str, Any], dict[str, int]]:
+    """Residual metrics carrying each subset that fits within it (reasoning in completion, cache writes in
+    prompt), and the positive subsets that do not."""
+    within = {"reasoning_tokens": residual.get("completion_tokens"),
+              "cache_write_tokens": residual.get("prompt_tokens")}
+    fits = {key: value for key, value in subsets.items()
+            if value is not None and (bound := within[key]) is not None and value <= bound}
+    return fold_subsets(residual, fits), {key: value for key, value in subsets.items() if value and key not in fits}
+
+
+def valid_duration_ms(value: object) -> float | None:
+    """*value* as finite, non-negative milliseconds within the int64 nanosecond range, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        ms = float(value)
+    except OverflowError:
+        return None
+    return ms if math.isfinite(ms) and 0 <= ms <= _MAX_DURATION_MS else None
+
+
+def _finite_sampling(sampling: object) -> dict[str, Any]:
+    """Sampling controls with only boolean, integer and finite float values."""
+    if not isinstance(sampling, dict):
+        return {}
+    return {str(key): value for key, value in sampling.items()
+            if isinstance(value, (bool, int)) or (isinstance(value, float) and math.isfinite(value))}
+
+
+def step_generation(event: TurnEndEvent) -> dict[str, Any] | None:
+    """The turn's redacted ``extra.generation``: native metadata, finite sampling and host defaults."""
+    data: dict[str, Any] = dict(event.generation) if isinstance(event.generation, dict) else {}
+    if "sampling" in data and (sampling := _finite_sampling(data.pop("sampling"))):
+        data["sampling"] = sampling
+    duration_ms = valid_duration_ms(event.duration_ms)
+    for key, value in (("duration_ns", None if duration_ms is None else round(duration_ms * 1_000_000)),
+                       ("finish_reason", event.finish_reason or None), ("response_id", event.message_id or None),
+                       ("provider_name", event.provider_name or None)):
+        if value is not None and data.get(key) is None:
+            data[key] = value
+    if not data:
+        return None
+    redacted = redact_value(data)
+    return redacted if isinstance(redacted, dict) else {"redaction_failed": FAILED}
+
+
+def _result(source_call_id: str | None, content: str, extra: dict[str, Any]) -> dict[str, Any]:
+    return {"source_call_id": source_call_id, "content": content, "extra": extra} if source_call_id else {
+        "content": content, "extra": extra}
+
+
+def with_result(step: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    return {**step, "observation": {"results": [*(step.get("observation") or {}).get("results", []), result]}}
+
+
+def interrupted_result() -> dict[str, Any]:
+    """A null source_call_id is not a completed result."""
+    return _result(None, INCOMPLETE_CALL_CONTENT, {"is_error": True, "status": "interrupted"})
+
+
+def tool_result(event: ToolResultEvent, *, started_at: str, started_ns: int) -> dict[str, Any]:
+    """Outcome metadata, timing and compact details; never call arguments.
+
+    A valid native ``duration_ms`` sets ``duration_ns``; otherwise the host's monotonic elapsed time does."""
+    duration_ms = valid_duration_ms(event.duration_ms)
+    duration_ns = (round(duration_ms * 1_000_000) if duration_ms is not None
+                   else max(0, time.monotonic_ns() - started_ns))
+    extra: dict[str, Any] = {"is_error": event.is_error, "duration_ns": duration_ns}
+    extra.update({key: value for key, value in (("exit_code", event.exit_code), ("status", event.status or None),
+                  ("duration_ms", event.duration_ms if duration_ms is not None else None),
+                  ("started_at", started_at or None), ("completed_at", event.timestamp or None),
+                  ("cancelled", event.cancelled or None), ("truncated", event.truncated or None),
+                  ("details", dict(event.details) or None)) if value is not None})
+    return _result(event.id, event.output, extra)

@@ -18,14 +18,14 @@ DAYDREAM_DIR="$(cd "$DAYDREAM_DIR" && pwd)"
 # Find the runs directory
 RUNS_DIR=""
 for candidate in "$DAYDREAM_DIR/runs" "$DAYDREAM_DIR"; do
-  if [ -d "$candidate" ] && ls "$candidate"/*/evidence.otlp.jsonl &>/dev/null; then
+  if [ -d "$candidate" ] && ls "$candidate"/*/evidence.jsonl &>/dev/null; then
     RUNS_DIR="$candidate"
     break
   fi
 done
 
 if [ -z "$RUNS_DIR" ]; then
-  echo "Error: no runs with evidence.otlp.jsonl found under $DAYDREAM_DIR" >&2
+  echo "Error: no runs with evidence.jsonl found under $DAYDREAM_DIR" >&2
   exit 1
 fi
 
@@ -53,13 +53,10 @@ if [ -z "$BRANCH_NAME" ]; then
     TARGET_DIR="$(python3 -c '
 import json, sys
 try:
-    # The root evidence opens with an OTLP/JSON record whose body names the run target_dir.
-    record = json.loads(open(sys.argv[1]).readline())["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
-    body = {item["key"]: item["value"] for item in record["body"]["kvlistValue"]["values"]}
-    extra = {item["key"]: item["value"] for item in body["extra"]["kvlistValue"]["values"]}
-    print(extra["target_dir"]["stringValue"])
+    # The root evidence opens with a typed open record whose extra names the run target_dir.
+    print(json.loads(open(sys.argv[1]).readline())["extra"]["target_dir"])
 except Exception: pass
-' "$LATEST_RUN/evidence.otlp.jsonl" 2>/dev/null || true)"
+' "$LATEST_RUN/evidence.jsonl" 2>/dev/null || true)"
     if [ -n "$TARGET_DIR" ] && [ -d "$TARGET_DIR" ]; then
       BRANCH_NAME="$(git -C "$TARGET_DIR" branch --show-current 2>/dev/null || true)"
     fi

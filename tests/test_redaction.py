@@ -5,25 +5,48 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
 
 from daydream import redaction as redaction_mod
-from daydream.observability.privacy import environment_secrets
-from daydream.redaction import RedactOutcome, contains_blocking_secret, redact
-from daydream.trajectory import now_iso, redact_structured_text, redact_value
-from daydream.trajectory.redactor import (
-    RedactedRequestContext,
-    merge_step_redaction_extra,
-    redact_request_context,
-    redact_step,
+from daydream.backends import RequestControls, RequestEvent
+from daydream.clock import now_iso
+from daydream.evidence.steps import merge_step_redaction, redact_step, request_context
+from daydream.redaction import (
+    RedactOutcome,
+    contains_blocking_secret,
+    environment_secrets,
+    redact,
+    redact_structured_text,
+    redact_value,
 )
 
 Step = dict[str, Any]
 
 
 _REAL_PLAIN = redaction_mod._redact_plain
+
+
+@dataclass(frozen=True)
+class _Context:
+    system_prompt: str | None
+    tools: list[Any] | None
+    redacted: bool
+    redacted_surfaces: tuple[str, ...]
+    redaction_failed: bool
+
+
+def _context(system_prompt: str | None, tools: Any) -> _Context:
+    """The redacted request-context record of one effective request, or an empty context."""
+    _entry, record = request_context(RequestEvent(prompt="go", controls=RequestControls("pi"),
+                                                  system_prompt=system_prompt, tools=tools))
+    if record is None:
+        return _Context(None, None, False, (), False)
+    flags = record.extra or {}
+    return _Context(record.system_prompt, record.tools, bool(flags.get("redacted")),
+                    tuple(flags.get("redacted_surfaces", ())), bool(flags.get("redaction_failed")))
 
 
 def _boom(text: str, literals: Any = ()) -> str:
@@ -307,7 +330,7 @@ def _assert_host_token_and_code_expression_boundaries() -> None:
         assert redact_structured_text(expected) == expected
     # Committed-review request context and step keep host-token parity and code unflagged (#2078).
     host_prompt = f"Review policy.\nThis dispatch's host token: {nonce}\n"
-    assert redact_request_context(host_prompt, None) == RedactedRequestContext(host_prompt, None, False, (), False)
+    assert _context(host_prompt, None) == _Context(host_prompt, None, False, (), False)
     code_step = _agent_step(
         message=f'{nonce} This dispatch\'s host token: {nonce}\nChecked `token = prompt.split(" ", 1)[0]`.',
         reasoning_content='Checking f"\\nThis dispatch\'s host token: {token}\\n".',
@@ -634,8 +657,8 @@ def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: 
             "redaction_failed": True,
         }
 
-    # merge_step_redaction_extra merges late surfaces in canonical order without losing prior metadata.
-    merged = merge_step_redaction_extra(
+    # merge_step_redaction merges late surfaces in canonical order without losing prior metadata.
+    merged = merge_step_redaction(
         {"daydream_phase": "review", "redacted": True, "redacted_surfaces": ["message"]},
         surfaces={"observation"},
         failed=False,
@@ -647,13 +670,13 @@ def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: 
     }
 
 
-def test_redact_request_context_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
-    """redact_request_context normalizes, scrubs, flags failed leaves and withholds unencodable tools."""
-    assert redact_request_context(None, None) == RedactedRequestContext(None, None, False, (), False)
+def test_request_context_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """request_context normalizes, scrubs, flags failed leaves and withholds unencodable tools."""
+    assert _context(None, None) == _Context(None, None, False, (), False)
 
     # Clean inputs (including tuple sequence normalization and pre-existing [REDACTION_FAILED]) stay unflagged.
     clean_tools: Any = ({"name": "read", "description": "[REDACTION_FAILED]", "parameters": {"required": ("path",)}},)
-    assert redact_request_context("[REDACTION_FAILED] clean prompt", clean_tools) == RedactedRequestContext(
+    assert _context("[REDACTION_FAILED] clean prompt", clean_tools) == _Context(
         system_prompt="[REDACTION_FAILED] clean prompt",
         tools=[{"name": "read", "description": "[REDACTION_FAILED]", "parameters": {"required": ["path"]}}],
         redacted=False,
@@ -662,7 +685,7 @@ def test_redact_request_context_contracts(monkeypatch: pytest.MonkeyPatch) -> No
     )
 
     # Secrets in system_prompt and tool description/parameters stamp canonical surfaces.
-    both = redact_request_context(
+    both = _context(
         "TOKEN=sk-both-prompt",
         [{"name": "read", "description": "Bearer sk-tool-secret-1", "parameters": {"api_key": "sk-param-secret-1"}}],
     )
@@ -673,7 +696,7 @@ def test_redact_request_context_contracts(monkeypatch: pytest.MonkeyPatch) -> No
     # A failed leaf withholds the whole tools surface; the prompt keeps only the marker.
     with monkeypatch.context() as patch:
         patch.setattr(redaction_mod, "_redact_plain", _boom)
-        assert redact_request_context("secret prompt", [{"name": "secret-reader"}]) == RedactedRequestContext(
+        assert _context("secret prompt", [{"name": "secret-reader"}]) == _Context(
             system_prompt="[REDACTION_FAILED]",
             tools=[{"_redaction": "[REDACTION_FAILED]"}],
             redacted=True,
@@ -683,7 +706,7 @@ def test_redact_request_context_contracts(monkeypatch: pytest.MonkeyPatch) -> No
 
     # Non-finite JSON values (NaN) and non-iterable tools fail closed only on tools.
     for tools in ([{"name": "read", "parameters": {"n": float("nan")}}], object()):
-        assert redact_request_context("clean", tools) == RedactedRequestContext(  # type: ignore[arg-type]
+        assert _context("clean", tools) == _Context(
             system_prompt="clean",
             tools=[{"_redaction": "[REDACTION_FAILED]"}],
             redacted=True,
@@ -694,11 +717,13 @@ def test_redact_request_context_contracts(monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_operator_literals_and_egress_gate_share_the_credential_shapes() -> None:
     """Env literals are scrubbed from every leaf and key; only value-shaped credentials block egress."""
-    environ = {"SERVICE_TOKEN": "opaque-literal-value", "FEATURE_AUTH": "true",
-               "OTEL_EXPORTER_OTLP_HEADERS": "authorization=Bearer%20opaque-header-value,malformed-fragment",
-               "OTEL_EXPORTER_OTLP_ENDPOINT": "https://user:opaque%40pw@collector.example.com"}
+    environ = {"SERVICE_TOKEN": "opaque-literal-value", "FEATURE_AUTH": "true", "PROXY_AUTH": "opaque-auth-value",
+               "OTEL_EXPORTER_OTLP_HEADERS": "authorization=Bearer%20opaque-header-value,malformed-fragment,x-debug=on",
+               "OTEL_EXPORTER_OTLP_ENDPOINT": "https://user:opaque%40pw@collector.example.com",
+               "GIT_AUTHOR_NAME": "root", "SSH_AUTH_SOCK": "/tmp/agent.sock"}
     literals = environment_secrets(environ)
-    assert "true" not in literals and {"opaque-header-value", "malformed-fragment", "opaque@pw"} <= literals
+    assert {"opaque-header-value", "malformed-fragment", "opaque@pw", "opaque-auth-value"} <= literals
+    assert not {"true", "on", "root", "/tmp/agent.sock"} & literals
     outcome = redact({"note opaque-literal-value": ["see opaque-header-value", '{"ok":true}']}, literals=literals)
     assert outcome == RedactOutcome({"note [REDACTED_CREDENTIAL]": ["see [REDACTED_CREDENTIAL]", '{"ok":true}']},
                                     changed=True, failed=False)

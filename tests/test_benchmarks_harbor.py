@@ -9,13 +9,9 @@ import pytest
 
 from daydream.backends import RequestControls, RequestEvent, TokenUsage, UsageEvent
 from daydream.dataset import portable_evidence_document, write_run_record_stream
-from daydream.trajectory import (
-    DaydreamPhase,
-    dispatch_scope,
-    read_document_view,
-    run_document_path,
-    siblings_directory,
-)
+from daydream.evidence.journal import read_document_view
+from daydream.evidence.lifecycle import dispatch_scope, fork_scope
+from daydream.evidence.models import DaydreamPhase, run_document_path, siblings_directory
 from tests.harness.dataset import run_record
 from tests.harness.trajectory import make_recorder, observe_text_and_result
 from tools.harbor_export.atif import TrajectoryValidator
@@ -34,7 +30,7 @@ async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
     recorder = make_recorder(tmp_path, path=run_document_path(run_dir), session_id="run", artifact_run_dir=run_dir)
     async with recorder:
         async with dispatch_scope(recorder, phase=DaydreamPhase.REVIEW, descriptors=["a"]) as dispatch:
-            async with recorder.fork("a", dispatch=dispatch) as child:
+            async with fork_scope(recorder, "a", dispatch) as child:
                 async with child.invocation(phase=DaydreamPhase.REVIEW) as invocation:
                     invocation.observe(RequestEvent(
                         prompt="p",
@@ -47,9 +43,9 @@ async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
                     with monkeypatch.context() as patcher:
                         patcher.setattr("daydream.redaction._redact_plain", _fail_text_policy)
                         observe_text_and_result(invocation, "failed step sk-harbor-fail-secret")
-                async with child.fork("nested"):
+                async with fork_scope(child, "nested"):
                     pass  # A fork that records no step keeps no document.
-                async with child.fork("challenge") as nested:
+                async with fork_scope(child, "challenge") as nested:
                     async with nested.invocation(phase=DaydreamPhase.CHALLENGE) as invocation:
                         observe_text_and_result(invocation, "nested challenge")
     out = tmp_path / "export"
@@ -85,7 +81,7 @@ async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
     assert "redacted" not in nested_exported["steps"][0]["extra"]
 
     # Exporting directly from multi-fork run-record.jsonl produces identical validated ATIF output.
-    doc_paths = [run_document_path(run_dir), *sorted(siblings_directory(run_dir).glob("*.otlp.jsonl"))]
+    doc_paths = [run_document_path(run_dir), *sorted(siblings_directory(run_dir).glob("*.jsonl"))]
     portable_docs = []
     for doc_path in doc_paths:
         raw_bytes = doc_path.read_bytes()
@@ -121,7 +117,7 @@ async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
     with pytest.raises(RuntimeError, match="interrupted"):
         async with partial_rec:
             async with dispatch_scope(partial_rec, phase=DaydreamPhase.REVIEW, descriptors=["a"]) as p_dispatch:
-                async with partial_rec.fork("a", dispatch=p_dispatch) as p_child:
+                async with fork_scope(partial_rec, "a", p_dispatch) as p_child:
                     async with p_child.invocation(phase=DaydreamPhase.REVIEW) as p_inv:
                         p_inv.observe(UsageEvent("turn", TokenUsage(7, 3), message_id="m2", model_name="model-b"))
                         observe_text_and_result(p_inv, "partial child")

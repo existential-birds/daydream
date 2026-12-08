@@ -29,15 +29,16 @@ from daydream.backends import (
     ToolStartEvent,
     UsageEvent,
 )
+from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import accumulate
 from daydream.observability.config import (
     ObservabilityConfig,
     TraceExporterFactory,
     resolve_observability_config,
 )
 from daydream.observability.privacy import PrivacyPolicy, diagnostic_scope
-from daydream.observability.runtime import current_run_trace_id, current_session, record_local_trace, trace_run
-from daydream.observability.spans import agent_scope, attempt_scope, step_scope
-from daydream.trajectory import DaydreamPhase
+from daydream.observability.runtime import current_run_trace_id, current_session
+from daydream.observability.spans import agent_scope, attempt_scope, step_scope, trace_run
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import ControlledCancelScopes
 
@@ -57,7 +58,7 @@ async def test_attempt_records_scrubbed_diagnostic_events_in_observed_order(monk
     async with trace_run(ObservabilityConfig(destinations=("memory",), capture_content=True), registry, flow="review",
     ):
         with agent_scope("review", backend="codex"):
-            async with attempt_scope(1) as attempt:
+            async with attempt_scope(1) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as attempt:
                 attempt.observe(DiagnosticEvent(code=f"parser_{secret}", message=f"do not export {secret}",
                         metadata={"api_key": secret, "count": 99},
                     )
@@ -70,6 +71,8 @@ async def test_attempt_records_scrubbed_diagnostic_events_in_observed_order(monk
                         code="codex_transport_coverage", message="transport detail", metadata={"occurrences": 4},
                     )
                 )
+                # Unsafe observed identity is withheld from the scalar gen_ai attributes too.
+                attempt.observe(ResultEvent(None, None, model_name="/Users/ka/private/model", provider_name="~/p"))
 
     spans = exporter.get_finished_spans()
     assert sorted(str((span.attributes or {})["daydream.span.kind"]) for span in spans) == ["agent", "attempt", "run"]
@@ -83,7 +86,8 @@ async def test_attempt_records_scrubbed_diagnostic_events_in_observed_order(monk
             ("parser_[REDACTED_CREDENTIAL]", "another message", '{"raw":"observable"}'),
             ("codex_transport_coverage", "transport detail", '{"occurrences":4}'),
         ]
-    ]
+    ] + [("daydream.backend_diagnostic", {"daydream.backend_diagnostic.code": "config_list_member_unsafe"})] * 2
+    assert not {"gen_ai.response.model", "gen_ai.provider.name", "gen_ai.system"} & set(attempt_span.attributes or {})
     for span in spans:
         assert not any(key.startswith("daydream.backend_diagnostic") for key in (span.attributes or {}))
         assert span is attempt_span or not span.events
@@ -265,7 +269,7 @@ async def test_hydration_ignores_ambient_length_limit_and_serialization_is_fail_
     exporter, registry = _memory_tracing()
     text = "long source and result " * 1000
     async with trace_run(ObservabilityConfig(destinations=("memory",)), registry, flow="review"):
-        async with attempt_scope(1) as observer:
+        async with attempt_scope(1) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as observer:
             observer.observe(RequestEvent(text, RequestControls(backend="scripted")))
             # Streamed deltas join one assistant text part, so the whole output survives hydration.
             observer.observe(TextEvent(text[:7]))
@@ -323,9 +327,9 @@ async def test_otel_service_name_overrides_service_name_resource(monkeypatch: py
 
 @pytest.mark.anyio
 async def test_run_trace_identity_and_delivery_failures_never_block_the_run(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Capture identifies only the owned root; failed export, flush and local writes only warn."""
+    """Capture identifies only the owned root; failed export and flush only warn."""
 
     class BrokenContext(NonRecordingSpan):
         def get_span_context(self) -> SpanContext:
@@ -337,15 +341,10 @@ async def test_run_trace_identity_and_delivery_failures_never_block_the_run(
 
     registry: dict[str, TraceExporterFactory] = {"rejecting": lambda _: RejectingExporter()}
     ambient = NonRecordingSpan(SpanContext(123, 456, False, TraceFlags(TraceFlags.SAMPLED)))
-    blocked = tmp_path / "regular-file" / "otel-trace.jsonl"
-    blocked.parent.write_text("")
     with trace.use_span(ambient):
-        async with trace_run(ObservabilityConfig(destinations=("rejecting", "local")), registry, flow="review") as run:
-            record_local_trace(blocked)
+        async with trace_run(ObservabilityConfig(destinations=("rejecting",)), registry, flow="review") as run:
             with step_scope("review"):
                 pass
-            blocked.parent.unlink()
-            blocked.parent.mkdir()  # A retry could now create a file that falsely ends with the root span.
             owned = current_run_trace_id()
             assert owned is not None and int(owned, 16) not in (0, 123)
             session = current_session()
@@ -365,8 +364,6 @@ async def test_run_trace_identity_and_delivery_failures_never_block_the_run(
             in caplog.text)
     assert session.delivery == [{"destination": "rejecting", "ended": 2, "dropped": 0, "failed": 2}]
     assert "Trace processor flush failed" in caplog.text
-    assert caplog.text.count("Local trace evidence write failed (NotADirectoryError); the review continues") == 1
-    assert str(tmp_path) not in caplog.text and not blocked.exists()
 
 
 async def test_codex_lifecycle_export_retains_exit_without_creating_usage() -> None:
@@ -380,7 +377,7 @@ async def test_codex_lifecycle_export_retains_exit_without_creating_usage() -> N
         ObservabilityConfig(destinations=("memory",), capture_content=False), registry, flow="review",
     ):
         with agent_scope("review", backend="codex"):
-            async with attempt_scope(1) as attempt:
+            async with attempt_scope(1) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as attempt:
                 attempt.record_backend_lifecycle(snapshot)
                 attempt.abort("backend_error")
     span = next(span for span in exporter.get_finished_spans()

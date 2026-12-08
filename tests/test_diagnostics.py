@@ -54,8 +54,8 @@ def test_verbose_diagnostic_preserves_structure_within_privacy_and_size_bounds(
     # A whole diagnostic below the cap still redacts a credential near its retained tail.
     near_bound = format_verbose_exception(RuntimeError("x" * (65536 - 220) + "token=ghp_" + "W" * 8 + " tail"))
     assert "ghp_" not in near_bound and "[REDACTED" in near_bound and "tail" in near_bound
-    monkeypatch.setattr("daydream.observability.privacy.PrivacyPolicy.text",
-        lambda self, value: (_ for _ in ()).throw(RuntimeError("redaction boom")),
+    monkeypatch.setattr("daydream.diagnostics.redact",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("redaction boom")),
     )
     assert format_verbose_exception(RuntimeError("any")) == "[VERBOSE_DIAGNOSTIC_UNAVAILABLE]"
 

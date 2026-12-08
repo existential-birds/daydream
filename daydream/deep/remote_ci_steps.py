@@ -7,12 +7,14 @@ from typing import TYPE_CHECKING
 import anyio
 
 from daydream.agent import console
+from daydream.clock import now_iso
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.review_state import DeepRun
+from daydream.evidence.lifecycle import phase_scope
+from daydream.evidence.models import DaydreamPhase
 from daydream.git.models import GitError, RepoId
 from daydream.phases import PushReceipt
 from daydream.run_session import Stop
-from daydream.trajectory import DaydreamPhase, host_phase_scope, now_iso
 from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:
@@ -139,7 +141,7 @@ async def _step_remote_ci(ctx: DeepRun) -> Stop | None:
     caught: BaseException | None = None
     cancelled_type = anyio.get_cancelled_exc_class()
     try:
-        async with host_phase_scope(DaydreamPhase.REMOTE_CI) as phase:
+        async with phase_scope(DaydreamPhase.REMOTE_CI, host=True) as phase:
             try:
                 target = _resolve_remote_ci_target(ctx, receipt)
             except Exception as exc:

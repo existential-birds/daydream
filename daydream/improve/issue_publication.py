@@ -5,10 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from daydream import trajectory
 from daydream.agent import console
+from daydream.evidence.models import DaydreamPhase
 from daydream.improve import artifacts
 from daydream.improve.publish import ImprovePublishError, IssuePublisher
+from daydream.redaction import redact_text
 from daydream.ui import print_error, print_success, print_warning
 
 if TYPE_CHECKING:
@@ -141,7 +142,7 @@ async def _step_publish_issues(run: ImproveRun) -> None:
     artifacts.write_artifact(
         run.improve_dir / artifacts.PUBLISHED_ISSUES_FILENAME,
         publication,
-        phase=trajectory.DaydreamPhase.PLAN_WRITE,
+        phase=DaydreamPhase.PLAN_WRITE,
     )
     if not candidates:
         _save_publication(run, publication, final=True)
@@ -154,7 +155,7 @@ async def _step_publish_issues(run: ImproveRun) -> None:
             auth=run.session.github.auth,
         )
     except ImprovePublishError as exc:
-        safe_error = trajectory.redact_text(str(exc))
+        safe_error = redact_text(str(exc))
         for entry, finding, plan_path in candidates:
             publication["failed"].append(
                 {
@@ -183,11 +184,11 @@ async def _step_publish_issues(run: ImproveRun) -> None:
             )
         except (ImprovePublishError, ValueError) as exc:
             publication["failed"].append(
-                {**identity, "stage": "issue-create", "error": trajectory.redact_text(str(exc))}
+                {**identity, "stage": "issue-create", "error": redact_text(str(exc))}
             )
             print_warning(
                 console,
-                f"Issue publishing failed for {identity['title']}: {trajectory.redact_text(str(exc))}",
+                f"Issue publishing failed for {identity['title']}: {redact_text(str(exc))}",
             )
         else:
             publication["published"].append(
@@ -221,5 +222,5 @@ def _save_publication(run: ImproveRun, publication: dict[str, Any], *, final: bo
     artifacts.write_artifact(
         run.improve_dir / artifacts.PUBLISHED_ISSUES_FILENAME,
         publication,
-        phase=trajectory.DaydreamPhase.PLAN_WRITE,
+        phase=DaydreamPhase.PLAN_WRITE,
     )

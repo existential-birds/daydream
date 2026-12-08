@@ -8,12 +8,12 @@ import logging
 import os
 import re
 import traceback
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, unquote_to_bytes, urlsplit
+from urllib.parse import unquote_to_bytes
 
-from daydream.redaction import redact
+from daydream.redaction import environment_secrets, redact
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -33,9 +33,6 @@ RESOURCE_DIAGNOSTIC = (
 )
 
 
-#: Variables whose values are operator credentials; flag-like values protect nothing.
-_SECRET_ENV_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|AUTH|HEADERS", re.IGNORECASE)
-_FLAG_VALUES = frozenset({"true", "false", "yes", "no", "on", "off", "1", "0", "enabled", "disabled", "null", "none"})
 
 
 class ResourceParseError(ValueError):
@@ -92,21 +89,6 @@ def sanitize_operator_resource_attributes(
         else:
             sanitized[safe_key] = policy.text(value)
     return sanitized
-
-
-def environment_secrets(environ: Mapping[str, str]) -> frozenset[str]:
-    """Harvest literals from secret-named variables, OTel header pairs (or fragments) and endpoint userinfo."""
-    secrets: set[str] = set()
-    for name, value in environ.items():
-        if value and value.casefold() not in _FLAG_VALUES and _SECRET_ENV_NAME.search(name):
-            credentials = [unquote(header.partition("=")[2] if "=" in header else header).strip()
-                           for header in (value.split(",") if "HEADERS" in name.upper() else ())]
-            secrets.update((value, *credentials, *(credential.partition(" ")[2] for credential in credentials)))
-        if "ENDPOINT" in name or name.endswith("_URL"):
-            with suppress(ValueError):
-                userinfo = (urlsplit(value).username, urlsplit(value).password)
-                secrets.update(part for item in userinfo if item for part in (item, unquote(item)))
-    return frozenset(secret for secret in secrets if secret)
 
 
 class PrivacyPolicy:

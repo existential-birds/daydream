@@ -8,15 +8,12 @@ from typing import Any
 import anyio
 import pytest
 
-import daydream.trajectory as trajectory_module
 from daydream import remote_ci
 from daydream.committed_review_summary import phase_wall_seconds
+from daydream.evidence.lifecycle import phase_scope
+from daydream.evidence.models import DaydreamPhase, LifecycleReasonCode, LifecycleStatus
 from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo
 from daydream.runner import run
-from daydream.trajectory import (
-    DaydreamPhase,
-    phase_scope,
-)
 from tests.harness.execution import host_test_command
 from tests.harness.git_helpers import bare_remote, git
 from tests.harness.remote_ci import NoCIRemote
@@ -62,37 +59,25 @@ def test_phase_wall_seconds_unions_identified_intervals_and_skips_malformed_ones
 
 async def test_phase_scope_id_rejects_second_or_post_close_decision(tmp_path: Path,) -> None:
     """A phase handle accepts exactly one caller terminal decision."""
-    assert hasattr(trajectory_module, "LifecycleStatus")
     rec = make_recorder(tmp_path)
     async with rec:
         async with phase_scope(DaydreamPhase.REVIEW) as handle:
-            handle.finish(
-                trajectory_module.LifecycleStatus.PARTIAL, trajectory_module.LifecycleReasonCode.SOME_CHILDREN_FAILED,
-            )
+            handle.finish(LifecycleStatus.PARTIAL, LifecycleReasonCode.SOME_CHILDREN_FAILED)
             with pytest.raises(RuntimeError, match="terminal decision"):
-                handle.finish(trajectory_module.LifecycleStatus.FAILED)
+                handle.finish(LifecycleStatus.FAILED)
         with pytest.raises(RuntimeError, match="closed"):
-            handle.finish(trajectory_module.LifecycleStatus.FAILED)
+            handle.finish(LifecycleStatus.FAILED)
         async with rec.invocation(phase=DaydreamPhase.REVIEW) as inv:
             observe_text_and_result(inv, "seed")
 
-        # FIX budget exhaustion keeps its wire shape: elapsed_s appears only when measured.
-        rec.emit_file_group_budget_exceeded(file="api.py", reason="wall", items_processed=1, items_skipped=2)
-        rec.emit_file_group_budget_exceeded(file="ui.tsx", reason="tools", items_processed=0, items_skipped=1,
-                                            elapsed_s=1.5)
 
     events = read_trajectory(rec.path)["extra"]["phase_events"]
     terminal = events[1]
     assert terminal["status"] == "partial"
     assert terminal["reason_code"] == "some_children_failed"
-    budgets = [event["metadata"] for event in events if event["event"] == "file_group_budget_exceeded"]
-    assert budgets == [
-        {"file": "api.py", "reason": "wall", "items_processed": 1, "items_skipped": 2},
-        {"file": "ui.tsx", "reason": "tools", "items_processed": 0, "items_skipped": 1, "elapsed_s": 1.5},
-    ]
 
 
-# --- Per-Invocation subtrajectory timestamps -------------------------------
+# --- Per-AttemptAccumulator subtrajectory timestamps -------------------------------
 
 
 # --- Real-path: deep run via runner.run ------------------------------------
@@ -142,7 +127,7 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
     assert len(api_batch) == 1
     assert len(api_serial) == 3
 
-    roots = list((target / ".daydream" / "runs").glob("*/evidence.otlp.jsonl"))
+    roots = list((target / ".daydream" / "runs").glob("*/evidence.jsonl"))
     assert len(roots) == 1
     root = read_trajectory(roots[0])
     commit_ends = [event for event in root["extra"]["phase_events"]

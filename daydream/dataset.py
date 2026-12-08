@@ -24,11 +24,11 @@ from pydantic import JsonValue, TypeAdapter
 
 from daydream.artifacts.fs import create_private_directory, projection_path
 from daydream.artifacts.models import ArtifactVisibilityError
+from daydream.evidence.journal import compatible_invocation_summary, read_document_view
+from daydream.evidence.models import DOCUMENT_SUFFIX, run_document_path, sibling_document_path, siblings_directory
 from daydream.json_utils import _fsync_directory, _publish_staged, atomic_write_bytes, canonical_json
 from daydream.training.adjudication.precedence import effective_adjudication
 from daydream.training.labeler_versions import reply_evidence_digest
-from daydream.trajectory.layout import DOCUMENT_SUFFIX, run_document_path, sibling_document_path, siblings_directory
-from daydream.trajectory.view import compatible_invocation_summary, read_document_view
 
 
 class StoreError(ValueError):
@@ -67,7 +67,7 @@ def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
     return {"anyOf": [schema, {"type": "null"}]}
 
 
-RUN_SCHEMA_VERSION = "daydream.run.v5"
+RUN_SCHEMA_VERSION = "daydream.run.v6"
 _STRING, _BOOL, _MAP = {"type": "string"}, {"type": "boolean"}, {"type": "object"}
 _ID = {"type": "string", "minLength": 1}
 _SHA = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
@@ -585,16 +585,16 @@ def _validate_run_evidence(run: Record) -> None:
 
 
 def portable_evidence_document(raw: bytes, *, trajectory_id: str, session_id: str) -> dict[str, Any]:
-    """Embed one evidence document's exact OTLP/JSON lines with their source digest."""
+    """Embed one evidence document's exact typed JSONL records with their source digest."""
     return {"trajectory_id": trajectory_id, "session_id": session_id,
-            "sha256": hashlib.sha256(raw).hexdigest(), "otlp_jsonl": raw.decode("ascii")}
+            "sha256": hashlib.sha256(raw).hexdigest(), "evidence_jsonl": raw.decode("ascii")}
 
 
 def evidence_document_view(document: Mapping[str, Any]) -> dict[str, Any]:
     """Verify an embedded evidence document against its digest and identity, then reduce it."""
-    if set(document) != {"trajectory_id", "session_id", "sha256", "otlp_jsonl"}:
+    if set(document) != {"trajectory_id", "session_id", "sha256", "evidence_jsonl"}:
         raise ValueError("evidence document fields are malformed")
-    raw = document["otlp_jsonl"].encode("ascii")
+    raw = document["evidence_jsonl"].encode("ascii")
     if hashlib.sha256(raw).hexdigest() != document["sha256"]:
         raise ValueError("evidence document bytes differ from their digest")
     view = read_document_view(raw)
@@ -661,7 +661,7 @@ def write_run_record_stream(
     *,
     max_record_bytes: int | None = None,
 ) -> Path:
-    """Validate and atomically stream a multi-line ``daydream.run.v5`` JSONL record."""
+    """Validate and atomically stream a multi-line ``daydream.run.v6`` JSONL record."""
     if max_record_bytes is not None and max_record_bytes <= 0:
         raise ValueError("max_record_bytes must be positive")
     validated_envelope, resolved_documents = _run_envelope(envelope, documents)
@@ -793,7 +793,7 @@ def materialize_run_directory(
         for doc in documents:
             with _invalid("RunRecord"):
                 checks.admit(doc)
-            raw = doc["otlp_jsonl"].encode("ascii")
+            raw = doc["evidence_jsonl"].encode("ascii")
             if doc["trajectory_id"] == run_id:
                 target = run_document_path(stage_dir)
             else:

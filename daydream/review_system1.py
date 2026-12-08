@@ -19,12 +19,10 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import anyio
 
-from daydream.committed_review_model import (
-    REVIEW_CONFIDENCE_CRITERIA,
-    REVIEW_RISK_CRITERIA,
-    REVIEW_RISK_INSTRUCTION,
-)
+from daydream.committed_review_model import REVIEW_CONFIDENCE_CRITERIA, REVIEW_RISK_CRITERIA, REVIEW_RISK_INSTRUCTION
 from daydream.deep.dependency import _LANG_BY_EXT, _resolve_import
+from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import get_current_recorder
 from daydream.first_message_context import (
     CLAIM_DIFF_EXCERPT_MAX_BYTES,
     claim_context,
@@ -51,7 +49,6 @@ from daydream.system1 import (
     path_is_hard_denied,
     with_injection_guard,
 )
-from daydream.trajectory import DaydreamPhase, get_current_recorder
 from daydream.tree_sitter_index import extract_imports, get_parser
 from daydream.tree_sitter_index.runtime import _query_for_language
 

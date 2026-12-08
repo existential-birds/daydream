@@ -1,61 +1,280 @@
-"""Destination factories and native compatibility attributes over bounded OTLP transports.
+"""OTLP/HTTP protobuf delivery, destination factories and native vendor attributes.
 
-Presets isolate authentication/TLS from generic settings; generic OTLP honors
-signal-specific/shared settings. Each runtime owns its exporter and delivery ledger.
+One synchronous ``httpx.Client`` per destination posts each batch inside one whole-operation
+deadline shared by sends, bounded acknowledgment reads and backoff. An ambiguous post-send
+timeout is unverified and never retried. Presets isolate their credentials and TLS from the
+generic OTLP settings; each exporter owns its delivery ledger.
 """
 
 from __future__ import annotations
 
+import calendar
+import gzip
 import json
+import logging
 import math
 import os
-from collections.abc import Mapping, Sequence
-from typing import Any, Literal, cast
+import ssl
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from typing import Any
 from urllib.parse import urlsplit
 
-import grpc
+import httpx
+from google.protobuf.message import DecodeError
 from opentelemetry.attributes import BoundedAttributes
-from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter as GrpcExporter
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
+from opentelemetry.proto.trace.v1.trace_pb2 import (
+    SPAN_FLAGS_CONTEXT_HAS_IS_REMOTE_MASK,
+    SPAN_FLAGS_CONTEXT_IS_REMOTE_MASK,
+    SPAN_FLAGS_TRACE_FLAGS_MASK,
+)
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.util.types import AttributeValue
 
 from daydream.observability.config import ObservabilityConfig, ObservabilityError
-from daydream.observability.otlp_compat import (
-    DeliveryLedger,
-    GrpcBridge,
-    HttpxOtlpTransport,
-    build_http_transport,
-)
 from daydream.observability.privacy import PrivacyPolicy, diagnostic_scope
 
-_PRESET_TIMEOUT_SECONDS = 5.0
-_HTTP_COMPRESSIONS = {"none": None, "gzip": True}
+_logger = logging.getLogger(__name__)
+#: Uncompressed request and decoded acknowledgment ceilings.
+MAX_ENCODE_BYTES = 64 * 1024 * 1024
+MAX_DECODE_BYTES = 4 * 1024 * 1024
+_PRESET_TIMEOUT_S = 5.0
+_BACKOFF_S = 0.05
+type NativeAttributes = Callable[[dict[str, AttributeValue]], dict[str, AttributeValue]]
+_RETRYABLE = frozenset({429, 502, 503, 504})
+#: A private requests-session credential provider cannot keep the whole-operation deadline.
+_CREDENTIAL_PROVIDER_VARS = ("_OTEL_PYTHON_EXPORTER_OTLP_HTTP_TRACES_CREDENTIAL_PROVIDER",
+                             "_OTEL_PYTHON_EXPORTER_OTLP_HTTP_CREDENTIAL_PROVIDER")
 
 
-def _validated_endpoint(endpoint: str, setting: str, *, grpc: bool = False) -> str:
-    """Validate URLs without including their potentially sensitive contents in errors."""
+@dataclass(frozen=True)
+class AckOk:
+    """Accepted; a zero-rejection partial success is accepted with a warning."""
+
+    warning: bool = False
+
+
+@dataclass(frozen=True)
+class AckRejected:
+    """The collector rejected some spans: terminal, never retried."""
+
+    rejected: int
+
+
+@dataclass(frozen=True)
+class AckRetryable:
+    """A transient refusal, retried inside the deadline after at least ``retry_after`` seconds."""
+
+    retry_after: float | None = None
+
+
+@dataclass(frozen=True)
+class AckFailed:
+    """A terminal failure named by a fixed diagnostic that never reflects endpoint or payload text."""
+
+    diagnostic: str
+
+
+type AckOutcome = AckOk | AckRejected | AckRetryable | AckFailed
+
+
+class DeliveryLedger:
+    """Thread-safe per-destination delivered/rejected/unverified record."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.delivered = self.rejected = self.unverified = 0
+        self.warning = False
+        self.diagnostics: tuple[str, ...] = ()
+
+    def record(self, outcome: AckOk | AckRejected | AckFailed) -> SpanExportResult:
+        with self._lock:
+            match outcome:
+                case AckOk(warning=warning):
+                    self.delivered += 1
+                    self.warning = self.warning or warning
+                    return SpanExportResult.SUCCESS
+                case AckRejected(rejected=rejected):
+                    self.rejected += rejected
+                case AckFailed(diagnostic=diagnostic):
+                    self.unverified += 1
+                    self.diagnostics = (*self.diagnostics[-7:], diagnostic)
+            return SpanExportResult.FAILURE
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {"delivered": self.delivered, "rejected": self.rejected, "unverified": self.unverified,
+                    "warning": self.warning, "diagnostics": list(self.diagnostics)}
+
+
+def encode_batch(spans: Sequence[ReadableSpan]) -> bytes:
+    """Encode with the OTel SDK, restoring the full trace flags and link trace state it drops."""
+    request = encode_spans(list(spans))
+    wire = [span for resource in request.resource_spans for scope in resource.scope_spans for span in scope.spans]
+    for source, encoded in zip(spans, wire, strict=True):
+        if source.context is None or encoded.span_id != source.context.span_id.to_bytes(8, "big"):
+            raise ObservabilityError("OTLP encoder changed span identity; refusing a mismatched batch")
+        encoded.flags = _flags(source.context.trace_flags, source.parent is not None and source.parent.is_remote)
+        for link, encoded_link in zip(source.links, encoded.links, strict=True):
+            encoded_link.flags = _flags(link.context.trace_flags, link.context.is_remote)
+            if link.context.trace_state is not None:
+                encoded_link.trace_state = ",".join(f"{key}={value}" for key, value in link.context.trace_state.items())
+    return request.SerializeToString()
+
+
+def _flags(trace_flags: int, remote: bool) -> int:  # noqa: FBT001 - a positional wire projection
+    return (int(SPAN_FLAGS_CONTEXT_HAS_IS_REMOTE_MASK) | (int(SPAN_FLAGS_CONTEXT_IS_REMOTE_MASK) if remote else 0)
+            | (int(trace_flags) & int(SPAN_FLAGS_TRACE_FLAGS_MASK)))
+
+
+_MALFORMED = AckFailed("OTLP_MALFORMED_ACK")
+
+
+def _parsed_ack(media: str, body: bytes) -> AckOutcome:
+    if media == "application/json":
+        parsed = json.loads(body.decode("utf-8"))
+        ok = isinstance(parsed, dict) and parsed.get("success") is True and not {"error", "errors"} & parsed.keys()
+        return AckOk(warning=True) if ok else _MALFORMED
+    if media != "application/x-protobuf":
+        return _MALFORMED
+    response = ExportTraceServiceResponse()
+    response.ParseFromString(body)
+    if (rejected := int(response.partial_success.rejected_spans)) > 0:
+        return AckRejected(rejected)
+    return AckOk(warning=response.HasField("partial_success"))
+
+
+def classify_http_ack(status: int, content_type: str | None, body: bytes) -> AckOutcome:
+    """Classify a complete, bounded acknowledgment.
+
+    A 200 with an empty body succeeds; otherwise a protobuf response, or a JSON object with
+    ``success: true`` and no error, is required. Positive partial rejection is terminal;
+    zero-rejection partial success is accepted with a warning."""
+    if status != 200:
+        return _MALFORMED
+    if not body:
+        return AckOk()
     try:
-        parsed = urlsplit("//" + endpoint if grpc and "://" not in endpoint else endpoint)
-        valid = (
-            bool(parsed.hostname)
-            and parsed.username is None
-            and parsed.password is None
-            and not parsed.query
-            and not parsed.fragment
-            and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in endpoint)
-            and (parsed.scheme in ("http", "https") or (grpc and not parsed.scheme))
-            and (not grpc or parsed.path in ("", "/"))
-        )
-        # Accessing .port validates malformed and out-of-range ports too.
-        parsed.port
+        return _parsed_ack((content_type or "").split(";")[0].strip().lower(), body)
+    except (ValueError, DecodeError):
+        return _MALFORMED
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Retry-After seconds or HTTP-date; None when absent or unparseable."""
+    if not value:
+        return None
+    try:
+        seconds = float(value.strip())
+    except ValueError:
+        try:
+            target = parsedate_to_datetime(value.strip())
+        except (TypeError, ValueError):
+            return None
+        return max(0.0, calendar.timegm(target.utctimetuple()) - time.time())
+    return seconds if seconds >= 0 else None
+
+
+class OtlpHttpExporter(SpanExporter):
+    """POST protobuf batches with one whole-operation deadline; shutdown closes the client once."""
+
+    def __init__(self, endpoint: str, headers: Mapping[str, str], *, timeout_s: float, gzip_body: bool = False,
+                 client: httpx.Client, native: NativeAttributes | None = None) -> None:
+        self.endpoint, self.timeout_s, self.gzip_body, self.native = endpoint, timeout_s, gzip_body, native
+        self.headers = {**headers, "Content-Type": "application/x-protobuf",
+                        **({"Content-Encoding": "gzip"} if gzip_body else {})}
+        self.client: httpx.Client | None = client
+        self.ledger = DeliveryLedger()
+        self._lock = threading.Lock()
+
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        deadline = time.monotonic() + self.timeout_s
+        if self.native is not None:
+            # Vendor attributes go on copies; each attempt span alone owns billed usage.
+            spans = [_copy_span(span, self.native(dict(span.attributes or {}))) for span in spans]
+        payload = encode_batch(spans)
+        if len(payload) > MAX_ENCODE_BYTES:
+            return self.ledger.record(AckFailed("OTLP_ENCODE_BOUND_EXCEEDED"))
+        body = gzip.compress(payload) if self.gzip_body else payload
+        attempt = 0
+        while True:
+            outcome = self._attempt(body, deadline, retried=attempt > 0)
+            if not isinstance(outcome, AckRetryable):
+                if isinstance(outcome, AckFailed) and "ACK" in outcome.diagnostic:
+                    _logger.warning("Failed to export trace batch: %s", outcome.diagnostic)
+                return self.ledger.record(outcome)
+            # Exponential backoff, raised by Retry-After, stays inside the original deadline.
+            wait = max(_BACKOFF_S * 2 ** attempt, outcome.retry_after or 0.0)
+            if time.monotonic() + wait >= deadline:
+                return self.ledger.record(AckFailed("OTLP_RETRY_BUDGET_EXHAUSTED"))
+            time.sleep(wait)
+            attempt += 1
+
+    def _attempt(self, body: bytes, deadline: float, *, retried: bool) -> AckOutcome:
+        remaining = deadline - time.monotonic()
+        client = self.client
+        if remaining <= 0 or client is None:
+            return AckFailed("OTLP_RETRY_BUDGET_EXHAUSTED" if retried else "OTLP_DEADLINE_EXCEEDED_BEFORE_SEND")
+        try:
+            with client.stream("POST", self.endpoint, content=body, headers=self.headers,
+                               timeout=httpx.Timeout(remaining)) as response:
+                ack = self._read_ack(response, deadline)
+        except httpx.TimeoutException:
+            return AckFailed("OTLP_DEADLINE_EXCEEDED_AFTER_SEND")  # ambiguous: never retried
+        except Exception:  # sanitized transport failure seam
+            return AckFailed("OTLP_CONNECTION_FAILED")
+        if response.is_redirect:
+            _logger.warning("Trace destination redirected; configure its final endpoint")
+        if response.status_code in _RETRYABLE:
+            return AckRetryable(parse_retry_after(response.headers.get("Retry-After")))
+        return ack
+
+    @staticmethod
+    def _read_ack(response: httpx.Response, deadline: float) -> AckOutcome:
+        """Read at most the decode bound before the deadline, then classify the acknowledgment."""
+        chunks, size = [], 0
+        for chunk in response.iter_bytes():
+            size += len(chunk)
+            if size > MAX_DECODE_BYTES:
+                return AckFailed("OTLP_OVERSIZED_ACK")
+            if time.monotonic() >= deadline:
+                return AckFailed("OTLP_DEADLINE_EXCEEDED_AFTER_SEND")
+            chunks.append(chunk)
+        return classify_http_ack(response.status_code, response.headers.get("Content-Type"), b"".join(chunks))
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        """Nothing is buffered here; flush success is not delivery acceptance."""
+        del timeout_millis
+        return True
+
+    def shutdown(self) -> None:
+        with self._lock:
+            client, self.client = self.client, None
+        if client is not None:
+            client.close()
+
+    def delivery_snapshot(self) -> dict[str, Any]:
+        return self.ledger.snapshot()
+
+
+def _validated_endpoint(endpoint: str, setting: str) -> str:
+    """Validate a URL without including its potentially sensitive contents in errors."""
+    try:
+        parsed = urlsplit(endpoint)
+        valid = (bool(parsed.hostname) and parsed.username is None and parsed.password is None and not parsed.query
+                 and not parsed.fragment and parsed.scheme in ("http", "https") and (parsed.port or 0) >= 0
+                 and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in endpoint))
     except ValueError:
         valid = False
     if not valid:
-        raise ObservabilityError(
-            f"{setting} must be a valid {'HTTP(S) URL or host:port' if grpc else 'HTTP(S) URL'} "
-            "without credentials, query, fragment or whitespace"
-        )
+        raise ObservabilityError(f"{setting} must be a valid HTTP(S) URL without credentials, query, fragment or "
+                                 "whitespace")
     return endpoint.rstrip("/")
 
 
@@ -70,393 +289,155 @@ def _header_value(setting: str, *, default: str | None = None, required: bool = 
     return value
 
 
-class CompatSpanExporter(SpanExporter):
-    """Own one otlp_compat transport and expose the delivery snapshot."""
-
-    def __init__(self, transport: HttpxOtlpTransport | GrpcBridge, ledger: DeliveryLedger, *, timeout_s: float) -> None:
-        self._transport = transport
-        self._ledger = ledger
-        self._timeout_s = timeout_s
-
-    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        return self._transport.export_batch(spans, timeout_s=self._timeout_s)
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        return bool(self._transport.force_flush(timeout_millis))
-
-    def shutdown(self) -> None:
-        self._transport.shutdown()
-
-    def delivery_snapshot(self) -> dict[str, Any]:
-        return self._ledger.snapshot()
-
-
-def _snapshot_of(exporter: Any) -> dict[str, Any]:
-    """Return the owned transport's delivery snapshot when it exposes one."""
-    snapshot = getattr(exporter, "delivery_snapshot", None)
-    if not callable(snapshot):
-        raise ObservabilityError("The owned transport does not expose a delivery snapshot")
-    return cast(dict[str, Any], snapshot())
-
-
-def _preset_transport(
-    endpoint: str,
-    headers: dict[str, str],
-) -> SpanExporter:
-    """Build preset HTTP transport with explicit credentials/TLS and no ambient settings.
-
-    Generic credential-provider rejection applies only to the generic resolver.
-    """
-    ledger = DeliveryLedger()
-    try:
-        transport = build_http_transport(
-            endpoint=endpoint,
-            headers=tuple(headers.items()),
-            timeout_s=_PRESET_TIMEOUT_SECONDS,
-            compression="none",
-            trust_env=False,
-            follow_redirects=False,
-            environ={},
-            ledger=ledger,
-        )
-    except ObservabilityError:
-        raise
-    except Exception:
-        raise ObservabilityError(
-            "Could not initialize trace destination HTTP transport; check its operator settings"
-        ) from None
-    return CompatSpanExporter(transport, ledger, timeout_s=_PRESET_TIMEOUT_SECONDS)
+def _preset(endpoint: str, headers: dict[str, str], native: NativeAttributes) -> OtlpHttpExporter:
+    """Preset HTTP transport: explicit credentials and TLS, no ambient settings, no redirects."""
+    client = httpx.Client(trust_env=False, follow_redirects=False)
+    return OtlpHttpExporter(endpoint, headers, timeout_s=_PRESET_TIMEOUT_S, client=client, native=native)
 
 
 def langsmith_exporter(config: ObservabilityConfig) -> SpanExporter:
     """LangSmith OTLP using its API key, project, region and optional workspace."""
-    key = _header_value("LANGSMITH_API_KEY")
-    project = _header_value("LANGSMITH_PROJECT", default="daydream")
-    workspace = _header_value("LANGSMITH_WORKSPACE_ID", required=False)
-    endpoint = _validated_endpoint(
-        os.environ.get("LANGSMITH_ENDPOINT", "https://api.smith.langchain.com"), "LANGSMITH_ENDPOINT"
-    )
-    assert key is not None and project is not None
-    headers = {"x-api-key": key, "Langsmith-Project": project}
-    if workspace is not None:
+    del config
+    headers = {"x-api-key": _header_value("LANGSMITH_API_KEY") or "",
+               "Langsmith-Project": _header_value("LANGSMITH_PROJECT", default="daydream") or ""}
+    if (workspace := _header_value("LANGSMITH_WORKSPACE_ID", required=False)) is not None:
         headers["x-tenant-id"] = workspace
-    return LangSmithExporter(_preset_transport(endpoint + "/otel/v1/traces", headers))
+    endpoint = _validated_endpoint(os.environ.get("LANGSMITH_ENDPOINT", "https://api.smith.langchain.com"),
+                                   "LANGSMITH_ENDPOINT")
+    return _preset(endpoint + "/otel/v1/traces", headers, _langsmith_attributes)
 
 
 def honeyhive_exporter(config: ObservabilityConfig) -> SpanExporter:
     """HoneyHive v2 OTLP: deployment URL and a project-scoped API key."""
+    del config
     key = _header_value("HH_API_KEY")
-    base = os.environ.get("HH_API_URL", "")
-    if not base:
+    if not (base := os.environ.get("HH_API_URL", "")):
         raise ObservabilityError("HH_API_URL is required; use your HoneyHive deployment's API base URL")
     endpoint = _validated_endpoint(base, "HH_API_URL")
-    return HoneyHiveExporter(
-        _preset_transport(endpoint + "/opentelemetry/v1/traces", {"Authorization": f"Bearer {key}"})
-    )
+    return _preset(endpoint + "/opentelemetry/v1/traces", {"Authorization": f"Bearer {key}"}, _honeyhive_attributes)
 
 
-def _resolve_otlp_timeout(setting_traces: str, setting_shared: str) -> float:
-    try:
-        timeout = float(os.environ.get(setting_traces, os.environ.get(setting_shared, "10")))
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError
-    except ValueError:
-        raise ObservabilityError(
-            f"{setting_traces} / {setting_shared} must be a finite positive number of seconds"
-        ) from None
-    return timeout
+def _otel(name: str, default: str | None = None) -> str | None:
+    """A trace-signal OTLP setting, else its shared form."""
+    return os.environ.get(f"OTEL_EXPORTER_OTLP_TRACES_{name}", os.environ.get(f"OTEL_EXPORTER_OTLP_{name}", default))
 
 
-def _otlp_http_headers_from_env(setting_traces: str, setting_shared: str) -> dict[str, str]:
-    """Strict/literal OTEL header parsing: pairs split on '=', keys and values literal."""
-    raw = os.environ.get(setting_traces, os.environ.get(setting_shared, "")).strip()
+def _otlp_headers() -> dict[str, str]:
+    """Strict literal OTEL header parsing: ``key=value`` pairs split on ``=``."""
     headers: dict[str, str] = {}
-    if not raw:
-        return headers
-    for pair in raw.split(","):
-        name, separator, value = pair.partition("=")
-        name = name.strip()
-        value = value.strip()
+    for pair in filter(None, (_otel("HEADERS") or "").strip().split(",")):
+        name, separator, value = (part.strip() for part in pair.partition("="))
         if not separator or not name or any(ord(char) < 32 or ord(char) == 127 for char in name + value):
-            raise ObservabilityError(
-                f"{setting_traces} / {setting_shared} must be 'key=value' pairs without control characters"
-            )
+            raise ObservabilityError("OTEL_EXPORTER_OTLP_TRACES_HEADERS / OTEL_EXPORTER_OTLP_HEADERS must be "
+                                     "'key=value' pairs without control characters")
         headers[name] = value
     return headers
 
 
-def _otlp_compression_setting() -> Literal["none", "gzip"]:
-    value = os.environ.get(
-        "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", os.environ.get("OTEL_EXPORTER_OTLP_COMPRESSION", "none")
-    )
-    if value not in _HTTP_COMPRESSIONS:
-        raise ObservabilityError(
-            "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION / OTEL_EXPORTER_OTLP_COMPRESSION must be 'none' or 'gzip'"
-        )
-    return "gzip" if value == "gzip" else "none"
-
-
-def _traces_or_shared_endpoint_setting() -> str:
-    return (
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
-        if "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" in os.environ
-        else "OTEL_EXPORTER_OTLP_ENDPOINT"
-    )
+def _otlp_settings() -> tuple[str, float, bool]:
+    """Endpoint, timeout seconds and gzip from the standard OTLP environment (HTTP/protobuf only)."""
+    if _otel("PROTOCOL", "http/protobuf") != "http/protobuf":
+        raise ObservabilityError("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL / OTEL_EXPORTER_OTLP_PROTOCOL must be "
+                                 "'http/protobuf'; Daydream exports traces over OTLP/HTTP only")
+    if (signal := os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")) is not None:
+        endpoint = _validated_endpoint(signal, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")  # used verbatim
+    else:
+        shared = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
+        endpoint = _validated_endpoint(shared, "OTEL_EXPORTER_OTLP_ENDPOINT") + "/v1/traces"
+    try:
+        timeout = float(_otel("TIMEOUT", "10") or "")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError
+    except ValueError:
+        raise ObservabilityError("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT / OTEL_EXPORTER_OTLP_TIMEOUT must be a finite "
+                                 "positive number of seconds") from None
+    if (compression := _otel("COMPRESSION", "none")) not in ("none", "gzip"):
+        raise ObservabilityError("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION / OTEL_EXPORTER_OTLP_COMPRESSION must be "
+                                 "'none' or 'gzip'")
+    return endpoint, timeout, compression == "gzip"
 
 
 def otlp_exporter(config: ObservabilityConfig) -> SpanExporter:
-    """Generic OTLP exporter honoring standard signal-specific and shared OTEL settings."""
-    protocol = os.environ.get(
-        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
-    )
-    if protocol not in ("http/protobuf", "grpc"):
-        raise ObservabilityError(
-            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL / OTEL_EXPORTER_OTLP_PROTOCOL must be 'http/protobuf' or 'grpc'"
-        )
-    endpoint_setting = _traces_or_shared_endpoint_setting()
-    endpoint = os.environ.get(endpoint_setting)
-    if endpoint is not None:
-        _validated_endpoint(endpoint, endpoint_setting, grpc=protocol == "grpc")
-    timeout = _resolve_otlp_timeout("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT")
-    if protocol == "grpc":
-        return _grpc_generic_exporter(timeout, config)
-    return _http_generic_exporter(timeout, config)
-
-
-def _http_generic_exporter(timeout: float, config: ObservabilityConfig) -> SpanExporter:
-    """Owned HTTP transport via the typed signal-over-shared resolver."""
-    endpoint_setting = _traces_or_shared_endpoint_setting()
-    raw_endpoint = os.environ.get(endpoint_setting, "http://localhost:4318")
-    # Shared endpoints append /v1/traces even after an existing path; signal
-    # endpoints stay verbatim (audited OTel 1.45.1 behavior).
-    is_signal_specific = endpoint_setting == "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
-    if is_signal_specific:
-        endpoint = raw_endpoint
-    else:
-        endpoint = raw_endpoint.rstrip("/") + "/v1/traces"
-    header_pairs = _otlp_http_headers_from_env("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS")
-    headers = tuple(header_pairs.items())
-    certificate = os.environ.get(
-        "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE", os.environ.get("OTEL_EXPORTER_OTLP_CERTIFICATE")
-    )
-    client_certificate = os.environ.get(
-        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE", os.environ.get("OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE")
-    )
-    client_key = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY", os.environ.get("OTEL_EXPORTER_OTLP_CLIENT_KEY"))
-    if client_certificate and not client_key:
+    """Generic OTLP/HTTP honoring signal-specific and shared OTEL settings, ambient proxy and CA."""
+    if any(os.environ.get(name) for name in _CREDENTIAL_PROVIDER_VARS):
+        raise ObservabilityError("The private OTLP requests-session credential provider cannot preserve the "
+                                 "whole-operation export deadline; configure explicit OTLP headers, CA, client "
+                                 "certificate, endpoint or proxy settings instead")
+    endpoint, timeout, gzip_body = _otlp_settings()
+    certificate, client_cert, client_key = _otel("CERTIFICATE"), _otel("CLIENT_CERTIFICATE"), _otel("CLIENT_KEY")
+    if client_cert and not client_key:
         raise ObservabilityError("A client certificate requires its client key")
-    compression = _otlp_compression_setting()
-    ledger = DeliveryLedger()
     with diagnostic_scope(PrivacyPolicy(capture_content=config.capture_content)):
-        transport = build_http_transport(
-            endpoint=endpoint,
-            headers=headers,
-            timeout_s=timeout,
-            compression=compression,
-            trust_env=True,  # generic OTLP keeps ambient proxy/CA behavior
-            certificate_file=certificate,
-            client_cert=client_certificate,
-            client_key=client_key,
-            environ=os.environ,
-            ledger=ledger,
-        )
-    return CompatSpanExporter(transport, ledger, timeout_s=timeout)
+        verify: ssl.SSLContext | bool = True
+        if certificate is not None or client_cert is not None:
+            verify = ssl.create_default_context(cafile=certificate)
+            if client_cert is not None:
+                verify.load_cert_chain(client_cert, client_key)
+        client = httpx.Client(verify=verify, trust_env=True, follow_redirects=False)
+    return OtlpHttpExporter(endpoint, _otlp_headers(), timeout_s=timeout, gzip_body=gzip_body, client=client)
 
 
-def _grpc_generic_exporter(timeout: float, config: ObservabilityConfig) -> SpanExporter:
-    """Corrected scheme/insecure+compression resolution, then the pinned bridge."""
-    endpoint_setting = _traces_or_shared_endpoint_setting()
-    endpoint = os.environ.get(endpoint_setting)
-    if endpoint is not None:
-        _validated_endpoint(endpoint, endpoint_setting, grpc=True)
-        parsed = urlsplit(endpoint if "://" in endpoint else "//" + endpoint)
-        if parsed.scheme == "http":
-            insecure = True
-        elif parsed.scheme == "https":
-            insecure = False
-        else:
-            insecure = None
-    else:
-        parsed = urlsplit("http://localhost:4317")
-        insecure = None
-    compression = (
-        grpc.Compression.Gzip if _otlp_compression_setting() == "gzip" else grpc.Compression.NoCompression
-    )
-    from opentelemetry.metrics import NoOpMeterProvider
-
-    ledger = DeliveryLedger()
-    with diagnostic_scope(PrivacyPolicy(capture_content=config.capture_content)):
-        delegate = GrpcExporter(
-            endpoint=endpoint,
-            insecure=insecure,
-            timeout=timeout,
-            compression=compression,
-            meter_provider=NoOpMeterProvider(),
-        )
-        try:
-            bridge = GrpcBridge(delegate, ledger)
-        except Exception:
-            delegate.shutdown()
-            raise
-    return CompatSpanExporter(bridge, ledger, timeout_s=timeout)
-
-
-def _langsmith_usage(attributes: Mapping[str, AttributeValue]) -> dict[str, Any]:
-    usage: dict[str, Any] = {}
-    for portable, native in (
-        ("gen_ai.usage.input_tokens", "input_tokens"),
-        ("gen_ai.usage.output_tokens", "output_tokens"),
-        ("gen_ai.usage.total_tokens", "total_tokens"),
-        ("gen_ai.usage.cost", "total_cost"),
-    ):
-        if portable in attributes:
-            usage[native] = attributes[portable]
-    for group, entries in (
-        (
-            "input_token_details",
-            (
-                ("gen_ai.usage.cache_read.input_tokens", "cache_read"),
-                ("gen_ai.usage.cache_creation.input_tokens", "cache_creation"),
-            ),
-        ),
-        ("output_token_details", (("gen_ai.usage.reasoning.output_tokens", "reasoning"),)),
-    ):
-        details = {native: attributes[portable] for portable, native in entries if portable in attributes}
-        if details:
-            usage[group] = details
-    return usage
-
-
-def _copy_span(span: ReadableSpan, attributes: Mapping[str, AttributeValue]) -> ReadableSpan:
-    """Clone identity and attributes while preserving bounded event/link containers.
-
-    Their public tuple views lose dropped counts. Adapters share the untouched
-    containers and retain exact event/link ordering.
-    """
-    return ReadableSpan(
-        name=span.name,
-        context=span.context,
-        parent=span.parent,
-        resource=span.resource,
-        attributes=attributes,
-        events=getattr(span, "_events", span.events),
-        links=getattr(span, "_links", span.links),
-        kind=span.kind,
-        status=span.status,
-        start_time=span.start_time,
-        end_time=span.end_time,
-        instrumentation_scope=span.instrumentation_scope,
-    )
-
-
-def _preserved_attributes(
-    span: ReadableSpan, additions: Mapping[str, AttributeValue]
-) -> BoundedAttributes | dict[str, AttributeValue]:
-    """Add vendor attributes with enough capacity to retain every existing/additional key.
-
-    Copy original bounded dropped counts verbatim. Plain dict inputs retain the
-    SDK's zero dropped-count behavior.
-    """
+def _copy_span(span: ReadableSpan, additions: Mapping[str, AttributeValue]) -> ReadableSpan:
+    """Clone a span with vendor attributes added, keeping bounded containers and dropped counts."""
     original = getattr(span, "_attributes", None)
+    attributes: BoundedAttributes | dict[str, AttributeValue]
     if isinstance(original, BoundedAttributes):
-        capacity = max(original.maxlen or 0, len(original) + len(additions))
-        merged = BoundedAttributes(maxlen=capacity, attributes=dict(original.items()), immutable=False)
-        merged.dropped = original.dropped
+        attributes = BoundedAttributes(maxlen=max(original.maxlen or 0, len(original) + len(additions)),
+                                       attributes=dict(original.items()), immutable=False)
+        attributes.dropped = original.dropped
         for key, value in additions.items():
-            merged[key] = value
-        return merged
-    plain: dict[str, AttributeValue] = dict(span.attributes or {})
-    plain.update(additions)
-    return plain
+            attributes[key] = value
+    else:
+        attributes = {**(span.attributes or {}), **additions}
+    return ReadableSpan(name=span.name, context=span.context, parent=span.parent, resource=span.resource,
+                        attributes=attributes, events=getattr(span, "_events", span.events),
+                        links=getattr(span, "_links", span.links), kind=span.kind, status=span.status,
+                        start_time=span.start_time, end_time=span.end_time,
+                        instrumentation_scope=span.instrumentation_scope)
 
 
-class _NativeSpanExporter(SpanExporter):
-    """Shared delegation and billing attribution for native exporters."""
-
-    def __init__(self, exporter: SpanExporter) -> None:
-        self._exporter = exporter
-
-    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        return self._exporter.export([self._adapt(span) for span in spans])
-
-    @staticmethod
-    def _adapt(span: ReadableSpan) -> ReadableSpan:
-        raise NotImplementedError
-
-    @staticmethod
-    def _is_billed_owner(attributes: Mapping[str, AttributeValue]) -> bool:
-        """Each attempt span owns its usage; no other span kind receives native billing aliases."""
-        return attributes.get("daydream.span.kind") == "attempt"
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        return self._exporter.force_flush(timeout_millis)
-
-    def shutdown(self) -> None:
-        self._exporter.shutdown()
-
-    def delivery_snapshot(self) -> dict[str, Any]:
-        return _snapshot_of(self._exporter)
+#: Structural aggregates are chains in every vendor's native vocabulary; tool calls are tool events.
+_EVENT_TYPES = {"run": "chain", "step": "chain", "agent": "chain", "attempt": "chain", "tool": "tool"}
 
 
-# Structural aggregates (run/step/logical agent/attempt) are chains in every
-# vendor's native vocabulary and tool calls are tool events.
-_STRUCTURAL_EVENT_TYPES = {
-    "run": "chain",
-    "step": "chain",
-    "agent": "chain",
-    "attempt": "chain",
-    "tool": "tool",
-}
+def _renamed(attributes: Mapping[str, AttributeValue], names: Sequence[tuple[str, str]]) -> dict[str, AttributeValue]:
+    return {native: attributes[portable] for portable, native in names if portable in attributes}
 
 
-class HoneyHiveExporter(_NativeSpanExporter):
-    """Add native event types and billed metadata without changing portable spans."""
-
-    _EVENT_TYPES = _STRUCTURAL_EVENT_TYPES
-
-    @staticmethod
-    def _adapt(span: ReadableSpan) -> ReadableSpan:
-        attributes = dict(span.attributes or {})
-        kind = attributes.get("daydream.span.kind")
-        attributes["honeyhive_event_type"] = HoneyHiveExporter._EVENT_TYPES.get(str(kind), "chain")
-        session_id = attributes.get("traceloop.association.properties.session_id") or attributes.get("daydream.run.id")
-        if session_id:
-            attributes["honeyhive.session_id"] = session_id
-            attributes["honeyhive.session_auto_create"] = True
-            attributes["honeyhive.session_name"] = f"daydream.{attributes.get('daydream.flow', 'run')}"
-        # Standard gen_ai.agent identity already maps to native agent metadata.
-        if HoneyHiveExporter._is_billed_owner(attributes):
-            for portable, native in (
-                ("gen_ai.usage.input_tokens", "prompt_tokens"),
-                ("gen_ai.usage.output_tokens", "completion_tokens"),
-                ("gen_ai.usage.cost", "cost"),
-                ("gen_ai.usage.cache_read.input_tokens", "cache_read_input_tokens"),
-                ("gen_ai.usage.cache_creation.input_tokens", "cache_write_input_tokens"),
-                ("gen_ai.usage.reasoning.output_tokens", "reasoning_tokens"),
-            ):
-                if portable in attributes:
-                    attributes[f"honeyhive_metadata.{native}"] = attributes[portable]
-        return _copy_span(span, _preserved_attributes(span, attributes))
+def _honeyhive_attributes(attributes: dict[str, AttributeValue]) -> dict[str, AttributeValue]:
+    """HoneyHive event types, session identity and billed metadata."""
+    added: dict[str, AttributeValue] = {
+        "honeyhive_event_type": _EVENT_TYPES.get(str(attributes.get("daydream.span.kind")), "chain")}
+    session_id = attributes.get("traceloop.association.properties.session_id") or attributes.get(
+        "daydream.run.id")
+    if session_id:
+        added.update({"honeyhive.session_id": session_id, "honeyhive.session_auto_create": True,
+                      "honeyhive.session_name": f"daydream.{attributes.get('daydream.flow', 'run')}"})
+    if attributes.get("daydream.span.kind") == "attempt":
+        added.update({f"honeyhive_metadata.{native}": value for native, value in _renamed(attributes, (
+            ("gen_ai.usage.input_tokens", "prompt_tokens"), ("gen_ai.usage.output_tokens", "completion_tokens"),
+            ("gen_ai.usage.cost", "cost"), ("gen_ai.usage.cache_read.input_tokens", "cache_read_input_tokens"),
+            ("gen_ai.usage.cache_creation.input_tokens", "cache_write_input_tokens"),
+            ("gen_ai.usage.reasoning.output_tokens", "reasoning_tokens"))).items()})
+    return added
 
 
-class LangSmithExporter(_NativeSpanExporter):
-    """Add LangSmith compatibility attributes to copies; keep portable spans untouched."""
-
-    _RUN_TYPES = _STRUCTURAL_EVENT_TYPES
-
-    @staticmethod
-    def _adapt(span: ReadableSpan) -> ReadableSpan:
-        attributes = dict(span.attributes or {})
-        kind = attributes.get("daydream.span.kind")
-        attributes["langsmith.span.kind"] = LangSmithExporter._RUN_TYPES.get(str(kind), "chain")
-        # Native agent type reflects only actual nested agent scopes.
-        role = attributes.get("daydream.agent.role")
-        if kind == "agent" and role in ("root", "subagent"):
-            attributes["langsmith.metadata.ls_agent_type"] = role
-        if LangSmithExporter._is_billed_owner(attributes):
-            # LangSmith's documented aggregation hook for the structural chain.
-            attributes["langsmith.metadata.invocation_aggregate"] = True
-            usage = _langsmith_usage(attributes)
-            if usage:
-                attributes["langsmith.usage_metadata"] = json.dumps(usage, separators=(",", ":"))
-        return _copy_span(span, _preserved_attributes(span, attributes))
+def _langsmith_attributes(attributes: dict[str, AttributeValue]) -> dict[str, AttributeValue]:
+    """LangSmith run types, agent role and usage metadata."""
+    kind = attributes.get("daydream.span.kind")
+    added: dict[str, AttributeValue] = {"langsmith.span.kind": _EVENT_TYPES.get(str(kind), "chain")}
+    if kind == "agent" and (role := attributes.get("daydream.agent.role")) in ("root", "subagent"):
+        added["langsmith.metadata.ls_agent_type"] = role
+    if kind == "attempt":
+        added["langsmith.metadata.invocation_aggregate"] = True
+        usage: dict[str, Any] = _renamed(attributes, (
+            ("gen_ai.usage.input_tokens", "input_tokens"), ("gen_ai.usage.output_tokens", "output_tokens"),
+            ("gen_ai.usage.total_tokens", "total_tokens"), ("gen_ai.usage.cost", "total_cost")))
+        for group, names in (("input_token_details", (("gen_ai.usage.cache_read.input_tokens", "cache_read"), (
+                "gen_ai.usage.cache_creation.input_tokens", "cache_creation"))),
+                ("output_token_details", (("gen_ai.usage.reasoning.output_tokens", "reasoning"),))):
+            if details := _renamed(attributes, names):
+                usage[group] = details
+        if usage:
+            added["langsmith.usage_metadata"] = json.dumps(usage, separators=(",", ":"))
+    return added

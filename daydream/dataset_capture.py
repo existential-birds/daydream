@@ -24,10 +24,10 @@ from daydream.run_spec import flow_label
 
 if TYPE_CHECKING:
     from daydream.artifacts.session import ArtifactSession
+    from daydream.evidence.documents import RunWriteSnapshot
     from daydream.immutable_review import ImmutableReviewInput
     from daydream.run_artifacts import ManifestRunIdentity, _RunArtifacts
     from daydream.run_session import RunSession
-    from daydream.trajectory import RunWriteSnapshot
 
 
 def _remote_identity(remote: str) -> tuple[str | None, str | None]:
@@ -214,7 +214,7 @@ def build_hosted_run_record_envelope(
     is_partial: bool,
     claim_provenance: ClaimProvenanceTracker | None = None,
 ) -> dict[str, Any]:
-    """Build line 1 of a hosted committed-review ``daydream.run.v5`` record."""
+    """Build line 1 of a hosted committed-review ``daydream.run.v6`` record."""
     work = session.work
     from daydream.dataset import RUN_SCHEMA_VERSION
     from daydream.findings import classify_committed_findings
@@ -382,7 +382,7 @@ def stage_hosted_run_record(
     is_partial: bool,
     claim_provenance: ClaimProvenanceTracker | None = None,
 ) -> bool:
-    """Stream a hosted ``daydream.run.v5`` JSONL record to ``dst`` without LocalRecordStore or Hub.
+    """Stream a hosted ``daydream.run.v6`` JSONL record to ``dst`` without LocalRecordStore or Hub.
 
     Returns ``True`` when ``selected.documents`` were streamed into the record, or ``False`` when
     ``selected is None`` or a partial run degraded to ``trajectories.status = "failed"``.

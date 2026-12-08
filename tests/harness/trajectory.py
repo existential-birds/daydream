@@ -2,27 +2,33 @@
 
 from __future__ import annotations
 
+import hashlib
 import tempfile
 from collections.abc import Mapping
-from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from daydream.backends import (
     ResultEvent,
     TextEvent,
 )
 from daydream.dataset import portable_evidence_document
-from daydream.trajectory import (
+from daydream.evidence.documents import TrajectoryDocumentReference
+from daydream.evidence.journal import JournalWriter, read_document_view
+from daydream.evidence.models import (
     RUN_DOCUMENT_NAME,
     DaydreamRunFlow,
-    EvidenceRecorder,
-    Invocation,
-    TrajectoryDocumentReference,
-    read_document_view,
+    OpenRecord,
+    PhaseRecord,
+    SealRecord,
+    SnapshotRecord,
+    StepRecord,
+    SummaryRecord,
 )
-from daydream.trajectory.journal import JournalWriter
-from daydream.trajectory.view import OPEN_EVENT, PHASE_EVENT, SNAPSHOT_EVENT, STEP_EVENT, SUBTRAJECTORY_EVENT
+from daydream.evidence.recorder import EvidenceRecorder
+
+if TYPE_CHECKING:
+    from daydream.evidence.accumulator import AttemptAccumulator
 
 
 def make_recorder(tmp_path: Path, *, run_flow: DaydreamRunFlow = DaydreamRunFlow.NORMAL, agent_model_name: str = "opus",
@@ -57,33 +63,31 @@ def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None
     aborted = bool(extra.pop("partial", False))
     metrics = dict(payload.get("final_metrics") or {})
     path.parent.mkdir(parents=True, exist_ok=True)
-    writer = JournalWriter(path, resource={}, version="test")
-    writer.append(OPEN_EVENT, {
-        "session_id": payload["session_id"], "trajectory_id": payload["trajectory_id"], "descriptor": "",
-        "parent_trajectory_id": parent, "run_flow": "normal", "agent_version": "test",
-        "agent_model_name": (payload.get("agent") or {}).get("model_name", ""), "extra": extra,
-    })
+    writer = JournalWriter(path)
+    writer.append(OpenRecord(
+        session_id=payload["session_id"], trajectory_id=payload["trajectory_id"], parent_trajectory_id=parent,
+        run_flow="normal", agent_version="test",
+        agent_model_name=(payload.get("agent") or {}).get("model_name", ""), extra=extra))
     for index, step in enumerate(payload.get("steps") or [], start=1):
-        writer.append(STEP_EVENT, {"step_id": index, **step})
+        writer.append(StepRecord(step={"step_id": index, **step}))
     for event in phase_events:
-        writer.append(PHASE_EVENT, event)
+        writer.append(PhaseRecord.model_validate(event, strict=False))
     for summary in subtrajectories:
-        writer.append(SUBTRAJECTORY_EVENT, summary)
+        writer.append(SummaryRecord(summary=summary))
     if snapshot_at is not None:
-        writer.append(SNAPSHOT_EVENT, {"snapshot_at": snapshot_at, "final_metrics": metrics})
+        writer.append(SnapshotRecord(snapshot_at=snapshot_at, final_metrics=metrics))
     elif sealed:
-        writer.seal({"run_ended_at": ended, "aborted": aborted, "capture_complete": True, "failed_documents": [],
-                     "final_metrics": metrics})
+        writer.seal(SealRecord(run_ended_at=ended, aborted=aborted, final_metrics=metrics))
     writer.close()
     size, sha256 = writer.reference()
     return TrajectoryDocumentReference(payload["trajectory_id"], path, path, size, sha256)
 
 
-def evidence_reference(payload: Mapping[str, Any], private_path: Path, *, logical_path: Path | None = None,
+def written_reference(trajectory_id: str, path: Path, private_path: Path, content: bytes,
 ) -> TrajectoryDocumentReference:
-    """:func:`write_evidence`, optionally naming the reference by a logical path other than its file."""
-    reference = write_evidence(private_path, payload)
-    return reference if logical_path is None else replace(reference, path=logical_path)
+    """Reference the exact *content* just written at *private_path*."""
+    return TrajectoryDocumentReference(trajectory_id, path, private_path, len(content),
+                                       hashlib.sha256(content).hexdigest())
 
 
 def evidence_document(
@@ -116,10 +120,6 @@ def root_trajectory(repo: Path) -> dict[str, Any]:
     payload = read_trajectory(paths[0])
     assert isinstance(payload, dict)
     return payload
-
-
-def dispatch_descriptors(step: dict[str, Any]) -> list[str]:
-    return [result["content"].removeprefix("Dispatched to ") for result in step["observation"]["results"]]
 
 
 def dispatch_encloses_children(step: dict[str, Any], target_dir: Path) -> bool:
@@ -202,7 +202,7 @@ def step_token_sum(traj: dict[str, Any], key: str) -> int:
     return sum(s["metrics"][key] for s in traj["steps"] if s.get("metrics") and s["metrics"].get(key))
 
 
-def observe_text_and_result(inv: Invocation, text: str = "output") -> None:
+def observe_text_and_result(inv: AttemptAccumulator, text: str = "output") -> None:
     """Observe a TextEvent + ResultEvent to produce a minimal agent step."""
     inv.observe(TextEvent(text=text))
     inv.observe(ResultEvent(structured_output=None, continuation=None))

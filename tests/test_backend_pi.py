@@ -30,11 +30,12 @@ from daydream.backends import (
 )
 from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
+from daydream.evidence.journal import read_document_view
+from daydream.evidence.models import DaydreamPhase
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
 from daydream.hosted_review import UnsupportedHostedPolicy, check_hosted_request
 from daydream.retry import classify_failure
 from daydream.review_budget import BudgetExhausted
-from daydream.trajectory import DaydreamPhase, read_document_view
 from tests.harness.fake_cli_process import FakeCliProcess, install_fake_cli_process, patch_stall_when_blocked
 from tests.harness.pi_replay import make_mock_process, make_mock_process_from_fixture
 from tests.harness.process_replay import replay_process

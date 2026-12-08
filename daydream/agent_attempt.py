@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -44,13 +43,13 @@ from daydream.backends import (
 )
 from daydream.backends.lifecycle import AttemptLifecycle, LifecycleCollector
 from daydream.config import BUDGET_CLEANUP_GRACE_S
+from daydream.evidence.recorder import accumulate, get_current_recorder
 from daydream.observability.spans import attempt_scope
 from daydream.outage_circuit import Closed, HalfOpen
 from daydream.retry import classify_failure, plan_retry_delay, retry_hint
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import resolve_run_context
 from daydream.shell_display import display_shell_command
-from daydream.trajectory import DaydreamPhase, get_current_recorder
 from daydream.ui.stream import AgentDisplay
 
 if TYPE_CHECKING:
@@ -60,6 +59,7 @@ if TYPE_CHECKING:
     from rich.console import Console
     from rich.text import Text
 
+    from daydream.evidence.models import DaydreamPhase
     from daydream.host_tools import HostToolBinding
     from daydream.prompt_budget import PreparedSanctionedInputs
 
@@ -271,15 +271,14 @@ class AttemptLadder:
         recorder = get_current_recorder()
         dispatch = measure_dispatch(request, supported=call.instructions_served, attempt=attempt + 1,
                                      stage_scope_id=call.observation.stage_scope_id, console=self.console)
-        async with (attempt_scope(attempt + 1) as observed,
-                    recorder.invocation(phase=call.phase) if recorder is not None else nullcontext(None) as inv):
-            observers = Observers(observed, inv, dispatch, call.observation.recorded_system_prompt)
-            async with EventStreamScope(events, self.lifecycle, observers.lifecycle, call.host_tools) as scope:
-                if inv is not None:
-                    inv.observe_backend_lifecycle(self.lifecycle)
-                    if self.retry_class is not None:
-                        inv.record_retry(self.retry_class)
-                    inv.observe_user_step(prompt=request.prompt)
+        async with (attempt_scope(attempt + 1) as sink, accumulate(recorder, call.phase, sink) as accumulated):
+            observers = Observers(accumulated, dispatch, call.observation.recorded_system_prompt)
+            async with EventStreamScope(events, self.lifecycle, accumulated.record_backend_lifecycle,
+                                        call.host_tools) as scope:
+                accumulated.observe_backend_lifecycle(self.lifecycle)
+                if self.retry_class is not None:
+                    accumulated.record_retry(self.retry_class)
+                accumulated.observe_user_step(request.prompt)
                 # The deadline is read per event and backstopped in real time.
                 with anyio.move_on_after(call.budget.remaining_s()) as wall:
                     code = await self._consume(scope, observers, display) or scope.ledger_stop
@@ -330,7 +329,8 @@ class AttemptLadder:
             return None
         recorder = get_current_recorder()
         if recorder is not None:
-            recorder.emit_tool_veto(event.name, decision.reason, phase=self.call.phase)
+            recorder.emit_phase_event(self.call.phase, "tool_veto",
+                                      metadata={"tool_name": event.name, "reason": decision.reason})
         return ReasonCode.POLICY_VETO
 
     async def _abort(self, code: ReasonCode, scope: EventStreamScope, observers: Observers,
@@ -338,12 +338,10 @@ class AttemptLadder:
         """Describe the stop when observed, then close within a shielded grace that keeps the partial result."""
         self.stop = self.call.budget.stop(code, error=self.last_error, progress=self.progress())
         self.call.close_authority()
-        observers.observed.abort(code)
+        # Stamp the turn before aclose(): a hung subprocess can block the close until the grace fires.
+        observers.attempt.abort(code)
+        observers.attempt.observe(TurnEndEvent())
         with anyio.move_on_after(BUDGET_CLEANUP_GRACE_S, shield=True) as cleanup:
-            # Stamp the turn before aclose(): a hung subprocess can block the close until the grace fires.
-            if observers.inv is not None:
-                observers.inv.mark_aborted(code)
-                observers.inv.observe(TurnEndEvent())
             await scope.aclose()
         if cleanup.cancel_called:
             _logger.warning("post-expiry cleanup exceeded its %ss grace; continuing with the captured partial result",

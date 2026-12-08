@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any
 
 from daydream.agent import run_agent, stop_of
 from daydream.agent_stream import ToolSupervisorFailure
+from daydream.evidence.lifecycle import phase_scope
+from daydream.evidence.models import DaydreamPhase
 from daydream.improve.assemble import assemble_plan
 from daydream.improve.plan_contract import AssemblyIssue, render_issue
 from daydream.improve.plan_diagnostics import (
@@ -19,7 +21,6 @@ from daydream.improve.plan_diagnostics import (
 from daydream.improve.prompts import PLAN_AUTHOR_SCHEMA, build_plan_writer_repair_prompt
 from daydream.redaction import redact_value
 from daydream.review_budget import StopRecord
-from daydream.trajectory import DaydreamPhase, phase_scope
 
 if TYPE_CHECKING:
     from daydream.backends import Backend

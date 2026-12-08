@@ -8,8 +8,7 @@ from datetime import date
 from typing import Any
 
 from daydream.improve.prioritize import plan_priority
-from daydream.redaction import redact_value
-from daydream.trajectory import redact_text
+from daydream.redaction import redact_text, redact_value
 
 _SLUG_SEPARATOR = re.compile(r"[^a-z0-9]+")
 
@@ -25,8 +24,8 @@ def markdown_cell(value: Any) -> str:
     return redact_text(str(value or "—")).replace("|", "\\|").replace("\n", " ")
 
 
-# Horizontal-only separator whitespace: see ``_ENV_VAR_PATTERN`` in
-# daydream/trajectory.py — crossing a newline makes an empty assignment eat the
+# Horizontal-only separator whitespace: see ``_ENV_VAR`` in
+# daydream/redaction.py — crossing a newline makes an empty assignment eat the
 # following line. The secret token is matched as a whole ``_``/``-`` separated
 # segment, so ``tokenizer:``/``passwordless:`` do not match.
 _SECRET_VALUE = re.compile(

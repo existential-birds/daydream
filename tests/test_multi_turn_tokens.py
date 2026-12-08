@@ -18,7 +18,7 @@ from daydream.backends import (
     TokenUsage,
     UsageEvent,
 )
-from daydream.trajectory import DaydreamPhase
+from daydream.evidence.models import DaydreamPhase
 from tests.harness.backend import ScriptedBackend
 from tests.harness.trajectory import make_recorder, read_trajectory, step_token_sum
 

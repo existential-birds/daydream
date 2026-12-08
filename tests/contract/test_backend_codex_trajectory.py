@@ -8,17 +8,20 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
 
 from daydream.backends import BackendExecutionInput
 from daydream.backends.codex import CodexBackend
-from daydream.trajectory import RUN_DOCUMENT_NAME, DaydreamPhase, EvidenceRecorder
+from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamPhase
 from tests.harness.codex_replay import make_mock_process_from_fixture
 from tests.harness.process_replay import make_request
 from tests.harness.trajectory import make_recorder, read_trajectory
+
+if TYPE_CHECKING:
+    from daydream.evidence.recorder import EvidenceRecorder
 
 
 async def _drive_codex_through_recorder(

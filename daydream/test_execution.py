@@ -17,15 +17,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from daydream.config import DEFAULT_REPAIR_EXECUTION_WALL_S
+from daydream.evidence.lifecycle import phase_scope
+from daydream.evidence.models import DaydreamPhase
 from daydream.json_utils import atomic_write_json, dataclass_payload
 from daydream.process_teardown import terminate_process
 from daydream.redaction import redact_structured_text
 from daydream.repo_config import TestConfig
-from daydream.repository_paths import (
-    canonicalize_working_directory,
-    path_is_confined,
-)
-from daydream.trajectory import DaydreamPhase, host_phase_scope
+from daydream.repository_paths import canonicalize_working_directory, path_is_confined
 
 _REDACTED_ENV_VAR = "[REDACTED_ENV_VAR]"
 
@@ -486,7 +484,7 @@ async def run_test_command(
     propagate; trajectory records completion, timeout or failure.
     """
     effective_env = env if env is not None else dict(os.environ)
-    async with host_phase_scope(DaydreamPhase.TEST_EXECUTION) as phase:
+    async with phase_scope(DaydreamPhase.TEST_EXECUTION, host=True) as phase:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(cwd),

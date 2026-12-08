@@ -17,7 +17,7 @@ trajectories are validated with Harbor's (vendored) validator; an export never
 creates benchmark completion receipts or findings.
 
 Run ``python -m tools.harbor_export.harbor INPUT OUT_DIR`` on a run directory
-holding ``evidence.otlp.jsonl`` and its ``forks/`` siblings, or directly on a
+holding ``evidence.jsonl`` and its ``forks/`` siblings, or directly on a
 ``run-record.jsonl`` (or ``.partial``) file.
 """
 
@@ -31,13 +31,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from daydream.dataset import StoreError, materialize_run_directory
-from daydream.trajectory import (
-    DOCUMENT_SUFFIX,
-    RUN_DOCUMENT_NAME,
-    read_document_view,
-    run_document_path,
-    siblings_directory,
-)
+from daydream.evidence.journal import read_document_view
+from daydream.evidence.models import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, run_document_path, siblings_directory
 from tools.harbor_export.atif import TrajectoryValidator
 from tools.harbor_export.atif.models import Agent, FinalMetrics, Step, Trajectory
 
@@ -189,7 +184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "run_dir",
         type=Path,
         metavar="INPUT",
-        help="run directory holding evidence.otlp.jsonl or a run-record.jsonl file",
+        help="run directory holding evidence.jsonl or a run-record.jsonl file",
     )
     parser.add_argument("out_dir", type=Path, help="directory receiving trajectory.json and subagent files")
     args = parser.parse_args(argv)

@@ -11,6 +11,7 @@ from daydream.backends import (
 from daydream.check_claims import substantiate_check_claims
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.verification_prompts import build_fix_verify_prompt, build_verification_prompt
+from daydream.evidence.models import DaydreamPhase
 from daydream.phases.inputs import append_extended_facts
 from daydream.phases.schemas import (
     FIX_VERIFY_RETARGETABLE_VERDICTS,
@@ -20,9 +21,6 @@ from daydream.phases.schemas import (
 )
 from daydream.review_budget import BudgetLedger
 from daydream.test_execution import TestRecipe
-from daydream.trajectory import (
-    DaydreamPhase,
-)
 from daydream.workspace import WorkContext
 
 

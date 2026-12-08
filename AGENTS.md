@@ -107,7 +107,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `agent.py`, `agent_attempt.py`, `agent_output.py`, `retry.py` | `run_agent` and its attempt ladder, the `AgentOutcome` union and result selection, the one retry policy |
 | `committed_review*` | Explicit committed-review request/result, semantic claim revisions, mandatory fresh challenge and sealed output |
 | `backends/`, `packages/daydream-backend-*` | The common `Backend` / `AgentRequest` / `AgentEvent` contract, the one `SubprocessJsonlDriver`, the shared loopback host endpoint and `ToolPolicy`; out-of-tree adapters register under the `daydream.backends` entry-point group |
-| `trajectory/`, `observability/` | Local OpenTelemetry evidence, usage billing ownership, and per-run tracing |
+| `evidence/`, `observability/` | Typed local evidence records, the attempt accumulator and usage billing; per-run tracing as a one-way `TraceSink` projection |
 | `artifacts/`, `workspace.py` | Private workspace root and lock, run sessions, parking/publication/retention, and operational worktrees |
 | `git/` | The Git subprocess boundary (`GitRepo`), the one `IsolatedRepo` snapshot engine, worktree state, and the httpx `GitHubClient` |
 | `review_publish/`, `diff_parser.py`, `findings.py`, `reconcile.py`, `reviews/diagrams.py` | One `ReviewFinding` model and its placements, the one unified-diff parser, the findings handoff artifact, prior-comment reconciliation and review publication |
@@ -134,7 +134,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 - Call agents through `agent.run_agent()`, never directly through a backend/SDK
   from phases. Fan-out uses parallel calls under
   `anyio.CapacityLimiter(effective_fanout_concurrency(ceiling, backend))` and
-  `EvidenceRecorder.fork()` for sibling evidence documents, not SDK `agents=`.
+  `evidence.lifecycle.fork_scope` for sibling evidence documents, not SDK `agents=`.
 - Before changing `committed_review*`, read [its runtime contract](docs/runtime.md#committed-review-requestresult)
   for claim revisions, mandatory fresh challenge, native configuration ownership and sealed output.
 - Keep changing budgets, pacing, and progress state authoritative on the host.
@@ -143,7 +143,8 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
   when a model decision needs current state, provide an existing bounded read-only
   lookup and explain when to use it. Host enforcement must not depend on polling.
   Preserve genuine user turns and the native assistant/tool conversation history.
-- Record evidence only through `trajectory/` ([local evidence](docs/observability.md#local-evidence)).
+- Record evidence only through `evidence/` ([local evidence](docs/observability.md#local-evidence)); observability
+  projects it one way and `evidence/` never imports `observability/`.
   ATIF export lives outside the package in `tools/harbor_export/`, using the vendored models
   without adding Harbor as a dependency; `daydream` never imports it. Follow
   [the vendoring policy](tools/harbor_export/atif/NOTICE): re-vendor wholesale, no local patches.

@@ -10,8 +10,8 @@ async def test_pi_backend_honors_structured_output_opt_out(tmp_path: pathlib.Pat
     from unittest.mock import patch
 
     from daydream.backends.pi import PiBackend
+    from daydream.evidence.models import DaydreamPhase
     from daydream.output_schema import result_array_schema
-    from daydream.trajectory import DaydreamPhase
     from tests.harness.pi_replay import make_mock_process_from_fixture
 
     process = make_mock_process_from_fixture('issue1445_empty_results.jsonl')

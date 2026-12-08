@@ -7,6 +7,7 @@ from pathlib import Path
 
 from rich.console import Console
 
+from daydream.evidence.models import RUN_DOCUMENT_NAME, RUNS_DIRNAME
 from daydream.observability.config import ObservabilityConfig, ObservabilityError, resolve_observability_config
 from daydream.run_spec import (
     DiscoverRepo,
@@ -23,7 +24,6 @@ from daydream.run_spec import (
     RunSpec,
     Unattended,
 )
-from daydream.trajectory import RUN_DOCUMENT_NAME, RUNS_DIRNAME
 
 
 def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = True) -> None:
@@ -37,7 +37,7 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
     tracing = parser.add_mutually_exclusive_group()
     tracing.add_argument(
         "--trace-to", action="append", default=None, metavar="NAME",
-        help="Export OpenLLMetry traces to a destination (local, langsmith, honeyhive, otlp, or a Hooks exporter); "
+        help="Export OpenLLMetry traces to a destination (langsmith, honeyhive, otlp, or a Hooks exporter); "
         "repeatable" if full_help else argparse.SUPPRESS,
     )
     tracing.add_argument(
@@ -55,7 +55,7 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
         type=Path,
         dest="trajectory_path",
         help=(
-            "Copy the run's root OpenTelemetry evidence document (OTLP/JSON log lines) to PATH "
+            "Copy the run's root evidence document (typed JSONL records) to PATH "
             f"(default: publish <target>/.daydream/{RUNS_DIRNAME}/<session_id>/{RUN_DOCUMENT_NAME} "
             "with its sibling documents after finalization; explicit external paths receive live updates)"
         ) if full_help else argparse.SUPPRESS,

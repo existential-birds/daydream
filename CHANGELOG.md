@@ -12,9 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **RL-mining telemetry & cloud identity:** Add strictly validated `ProducerProvenanceOverride`
   (`commit`, `wheel_sha256`, `runtime_sha256`, `install_source`) and `RunTelemetryIdentity`
   (`attempt_id`, `job_id`, `trace_id`, `producer`) wired through `HostedReviewPolicy.telemetry`,
-  `EvidenceOptions.telemetry`, line-1 `daydream.run.v5` envelope `provenance`/`trace_id`, OTLP `resource`
-  attributes, `daydream.evidence.open` `extra` (root-only `producer`), and `JournalWriter` fallback
-  `LogRecord.traceId`; add `DaydreamRunFlow.COMMITTED_REVIEW = "committed-review"` and populate
+  `EvidenceOptions.telemetry`, line-1 `daydream.run.v6` envelope `provenance`/`trace_id`, the evidence
+  `open` record's `extra` (root-only `producer`), and each evidence record's fallback `trace_id`; add
+  `DaydreamRunFlow.COMMITTED_REVIEW = "committed-review"` and populate
   `open.agent_model_name` when configured/known (upgrading configured aliases and `"pi-native"` to
   the first observed native model); project line-1 run-envelope `candidate_claims` (with originating
   `trajectory_id`/`invocation_id` for creation, revision, salvage, and challenge verdicts,
@@ -46,6 +46,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING — evidence & observability:** `daydream/trajectory/` and the span-side `AttemptObserver` collapse
+  into `daydream/evidence/`: each document is canonical typed JSONL (`evidence.jsonl`, `forks/*.jsonl`) of
+  strict Pydantic `EvidenceRecord`s discriminated by `kind`, with SHA-256 prefix references and an fsync'd
+  seal, and one `AttemptAccumulator` reduces each attempt's events once and projects them to an optional
+  `TraceSink`. Tracing becomes a thin `OtelTraceSink`; every OTLP destination posts protobuf over one
+  synchronous `httpx.Client` with a whole-operation deadline and a typed `AckOutcome`
+  (`AckOk | AckRejected | AckRetryable | AckFailed`). The gRPC protocol (and the `grpcio`, `grpc-stubs` and
+  `opentelemetry-exporter-otlp-proto-grpc` dependencies), the `local` trace destination and its
+  `otel-trace.jsonl` file are removed. Dataset run records move to `daydream.run.v6`, whose embedded documents
+  carry `evidence_jsonl`. `evidence` never imports `observability`, enforced by import-linter
+  ([#2063](https://github.com/existential-birds/daydream/issues/2063)).
 - **BREAKING — backends & agent:** One `SubprocessJsonlDriver` (`daydream/backends/driver.py`) runs every CLI
   adapter through pure codecs; `Backend.execute(cwd, AgentRequest)` takes a typed `OutputMode`
   (`TextOutput | JsonOutput | HostToolOutput`) and backends declare `BackendCapabilities` instead of being probed.

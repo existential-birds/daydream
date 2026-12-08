@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from daydream.config import DIAGRAM_MAX_NODES
+from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.findings import FINDINGS_SCHEMA_VERSION, write_findings_artifact
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
@@ -22,7 +23,6 @@ from daydream.review_publish.models import diagram_marker, parse_diagram_markers
 from daydream.reviews.diagrams import validate_diagram_payload
 from daydream.run_spec import DiagramKind, DiagramOnlyMode, DiscoverRepo, LocalCheckout, PinnedPRTarget, PinnedRepo
 from daydream.runner import run
-from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.harness import diagram_repos as dr
 from tests.harness.console import collapse_panel_text
 from tests.harness.diagram_repos import load_diagram_artifact as _artifact

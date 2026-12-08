@@ -8,12 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 
-from daydream import trajectory
 from daydream.agent import console
 from daydream.backends import effective_fanout_concurrency
 from daydream.config import (
     PLAN_WRITE_MAX_CONCURRENCY,
 )
+from daydream.evidence.lifecycle import maybe_fork
+from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import current_session_id, get_current_recorder
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.improve import artifacts
@@ -112,7 +114,7 @@ async def _step_select(run: ImproveRun) -> Stop | None:
     artifacts.write_artifact(
         run.improve_dir / "selected.json",
         {"mode": mode, "selected": selected},
-        phase=trajectory.DaydreamPhase.PLAN_WRITE,
+        phase=DaydreamPhase.PLAN_WRITE,
     )
     return None
 
@@ -178,7 +180,7 @@ async def _step_write_plans(run: ImproveRun) -> None:
             (run.improve_dir / artifacts.PLAN_WRITE_DIAGNOSTICS_FILENAME),
             diagnostics,
             artifact_provenance=artifacts._artifact_provenance(
-                phase=trajectory.DaydreamPhase.PLAN_WRITE
+                phase=DaydreamPhase.PLAN_WRITE
             ),
         )
         plans.write, plans.exit_code = result, 1 if selected else 0
@@ -186,7 +188,7 @@ async def _step_write_plans(run: ImproveRun) -> None:
     assert work.head_sha is not None
     prune_stale_reanchor_worktrees(work.repo, private_workspace_owner=run.session.owner)
     backend = run.session.backend_for("plan_write")
-    recorder = trajectory.get_current_recorder()
+    recorder = get_current_recorder()
     limiter = anyio.CapacityLimiter(
         effective_fanout_concurrency(PLAN_WRITE_MAX_CONCURRENCY, backend)
     )
@@ -202,7 +204,7 @@ async def _step_write_plans(run: ImproveRun) -> None:
         plans_dir,
         planned_at=planned_at,
         non_interactive_default=(plans.selection_mode in {"non-interactive-default", "automatic-publishing"}),
-        run_session_id=trajectory.current_session_id(),
+        run_session_id=current_session_id(),
         private_workspace_owner=run.session.owner,
     )
     # Numbers are claimed here, in selection order, before any writer runs, so
@@ -268,7 +270,7 @@ async def _step_write_plans(run: ImproveRun) -> None:
                 task_attempt: dict[str, Any] = attempt,
             ) -> None:
                 async with limiter:
-                    async with trajectory.maybe_fork(recorder, task_descriptor):
+                    async with maybe_fork(recorder, task_descriptor):
                         try:
                             record = await author_plan(
                                 run, backend, finding=current, prompt=task_prompt, attempt=task_attempt,
@@ -312,7 +314,7 @@ async def _step_write_plans(run: ImproveRun) -> None:
             *result["diagnostics"],
         ],
         artifact_provenance=artifacts._artifact_provenance(
-            phase=trajectory.DaydreamPhase.PLAN_WRITE
+            phase=DaydreamPhase.PLAN_WRITE
         ),
     )
     plans.write = result

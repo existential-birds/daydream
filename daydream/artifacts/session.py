@@ -53,21 +53,17 @@ from daydream.artifacts.workspace_owner import (
     validate_private_workspace_owner,
 )
 from daydream.config import DEFAULT_RETAINED_RUNS
+from daydream.evidence.documents import TrajectoryDocumentIntegrityError
+from daydream.evidence.models import partial_document_path, run_directory, run_document_path
 from daydream.git.models import GitError
 from daydream.git.repo import RUNTIME_ARTIFACTS, GitRepo
-from daydream.trajectory import (
-    TrajectoryDocumentIntegrityError,
-    partial_document_path,
-    run_directory,
-    run_document_path,
-)
 from daydream.ui import print_warning
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
     from daydream.git.snapshot import IsolatedRepo
-    from daydream.trajectory import RunWriteSnapshot, TrajectoryDocumentReference, TrajectoryDocumentSnapshot
 
 _SESSION: ContextVar[ArtifactSession | None] = ContextVar("daydream_artifact_session", default=None)
 
@@ -90,7 +86,6 @@ class ArtifactSession:
         self.repo = fs.absolute_lexical(repo)
         self.run_root = owner.runs / session_id
         self.daydream_dir, self.review_output = self.run_root / DAYDREAM, self.run_root / REVIEW_OUTPUT
-        self.otel_trace = self.run_root / "otel-trace.jsonl"
         self.state: SessionState = ActiveState()
         self._destinations: list[RoutedDestination] = []
         self._claimed: list[Path] = []
@@ -213,7 +208,7 @@ class ArtifactSession:
         return route
 
     def write_trajectory_document(
-        self, route: TrajectoryOutputRoute, document: TrajectoryDocumentSnapshot,
+        self, route: TrajectoryOutputRoute, document: TrajectoryDocumentReference,
         status: Literal["complete", "partial"],
     ) -> None:
         """Atomically replace one explicit trajectory output with the root document's accepted prefix."""

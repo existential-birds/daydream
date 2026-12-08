@@ -8,7 +8,6 @@ from daydream.backends import Backend, InputTransport
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.prompt_budget import PreparedSanctionedInputs, prepare_sanctioned_inputs
-from daydream.prompts.grounding import render_test_recipe_block
 from daydream.test_execution import (
     TestRecipe,
 )
@@ -64,3 +63,37 @@ def append_extended_facts(prompt: str, recipe: TestRecipe | None) -> str:
     if recipe is None:
         return prompt
     return f"{prompt}\n\n{render_test_recipe_block(recipe)}"
+
+
+def render_test_recipe_block(recipe: TestRecipe) -> str:
+    """Render resolved argv, package cwd, runner/interpreter, and required-suite facts.
+
+    Targeted passes never satisfy required suites. These facts do not relax review
+    restrictions on installation, downloads, or environment repair.
+    """
+    command_value = recipe.command.value
+    command = (
+        " ".join(command_value)
+        if isinstance(command_value, tuple) and command_value
+        else "unresolved (no test command is configured)"
+    )
+    suites = ", ".join(recipe.declared) if recipe.declared else "none declared"
+    candidate = ""
+    if recipe.candidate is not None:
+        candidate = (
+            "\n- Candidate check (proposed from the package manifest, NOT the "
+            f"authoritative command): `{' '.join(recipe.candidate.argv)}`"
+        )
+    return (
+        'TEST RECIPE (host-resolved facts for this run -- the answer to "what do '
+        'we run", nothing more):\n'
+        f"- Authoritative command: `{command}`\n"
+        f"- Package working directory (relative to the worktree): `{recipe.package.cwd_relative}`\n"
+        f"- Runner: `{recipe.package.runner or 'unresolved'}`\n"
+        f"- Interpreter: `{recipe.package.interpreter or 'unresolved'}`\n"
+        f"- Declared required suites: {suites}"
+        f"{candidate}\n"
+        "A passed targeted check (a `-k` selector, a single file) never satisfies a declared "
+        "required suite; only a passing run of the authoritative command does. Review turns "
+        "still do not install dependencies, download packages, or repair the environment."
+    )

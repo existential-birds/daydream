@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import httpx
@@ -32,6 +32,7 @@ from daydream.backends.codex import CodexBackend
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.backends.pi import PiBackend
 from daydream.config import BUDGET_CLEANUP_GRACE_S, RETRY_CIRCUIT_FAILURE_THRESHOLD
+from daydream.evidence.models import DaydreamPhase
 from daydream.hooks import RuleBasedToolSupervisor
 from daydream.host_tools import (
     NATIVE_SUBMIT,
@@ -47,13 +48,15 @@ from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from daydream.trajectory import DaydreamPhase, RunWriteSnapshot
 from daydream.ui.stream import AgentDisplay
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_cli_process import FakeCliScript, install_fake_cli_process
 from tests.harness.fake_clock import ControlledCancelScopes, FakeClock, patch_retry_sleep
 from tests.harness.pi_replay import make_mock_process, make_mock_process_from_fixture
 from tests.harness.trajectory import make_recorder, read_trajectory
+
+if TYPE_CHECKING:
+    from daydream.evidence.documents import RunWriteSnapshot
 
 WALL, TOOL = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION
 _RETRYABLE_FACTS = {"type": "_RetryableBackendError", "failure_class": "SERVER_ERROR", "category": None,

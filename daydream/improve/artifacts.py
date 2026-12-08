@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from daydream.artifacts.session import ArtifactSession, artifact_dir_for
-from daydream.trajectory import DaydreamPhase, get_current_recorder
+from daydream.evidence.recorder import get_current_recorder
+
+if TYPE_CHECKING:
+    from daydream.evidence.models import DaydreamPhase
 
 
 def improve_dir(target: Path, *, session: ArtifactSession) -> Path:
