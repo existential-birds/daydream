@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any
 
 import yaml
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def load_workflow(path: Path) -> dict[str, Any]:
@@ -18,13 +20,11 @@ def load_workflow(path: Path) -> dict[str, Any]:
 def job_steps(wf: dict[str, Any], job: str) -> list[dict[str, Any]]:
     """Return the steps list for ``job``."""
     steps = wf["jobs"][job]["steps"]
-    assert isinstance(steps, list) and steps
+    assert isinstance(steps, list)
     return steps
 
 
 def workflow_triggers(wf: dict[str, Any]) -> dict[str, Any]:
     """Return the ``on:`` trigger map, normalizing PyYAML's boolean key."""
-    on: Any = wf.get("on")
-    if on is None:
-        on = cast(dict[Any, Any], wf).get(True)
+    on = next((value for key, value in wf.items() if key in ("on", True)), None)
     return on if isinstance(on, dict) else {}

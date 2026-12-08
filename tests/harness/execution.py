@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import shlex
 import sys
-from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def host_test_command(directory: Path, *, mode: Literal["pass", "first", "all"] = "pass",
