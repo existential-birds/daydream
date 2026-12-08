@@ -17,7 +17,7 @@ from daydream.backends import (
     TextEvent,
 )
 from daydream.deep.review_terminal import write_findings_for
-from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
+from daydream.evidence.journal import RunWriteSnapshot, TrajectoryDocumentReference
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamRunFlow
 from daydream.findings import Handoff
 from daydream.fix.models import FixItem, FixVerdict

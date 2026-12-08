@@ -53,7 +53,7 @@ from daydream.artifacts.workspace_owner import (
     validate_private_workspace_owner,
 )
 from daydream.config import DEFAULT_RETAINED_RUNS
-from daydream.evidence.documents import TrajectoryDocumentIntegrityError
+from daydream.evidence.journal import TrajectoryDocumentIntegrityError
 from daydream.evidence.models import partial_document_path, run_directory, run_document_path
 from daydream.git.models import GitError
 from daydream.git.repo import RUNTIME_ARTIFACTS, GitRepo
@@ -62,7 +62,7 @@ from daydream.ui import print_warning
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
+    from daydream.evidence.journal import RunWriteSnapshot, TrajectoryDocumentReference
     from daydream.git.snapshot import IsolatedRepo
 
 _SESSION: ContextVar[ArtifactSession | None] = ContextVar("daydream_artifact_session", default=None)

@@ -12,7 +12,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from daydream.committed_review_model import SealedReview
 from daydream.deep import review_terminal
-from daydream.evidence.documents import RunWriteSnapshot
+from daydream.evidence.journal import RunWriteSnapshot
 from daydream.git.repo import GitRepo
 from daydream.hooks import Hooks
 from daydream.observability.config import ObservabilityConfig

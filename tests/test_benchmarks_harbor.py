@@ -21,7 +21,7 @@ from tools.harbor_export.harbor import AtifExportError, main
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.evidence.documents import RunWriteSnapshot
+    from daydream.evidence.journal import RunWriteSnapshot
     from daydream.evidence.recorder import EvidenceRecorder
 
 

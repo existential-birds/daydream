@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from daydream.artifacts.session import ArtifactSession
-    from daydream.evidence.documents import RunWriteSnapshot
+    from daydream.evidence.journal import RunWriteSnapshot
     from daydream.run_session import RunSession
 
 

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.evidence.documents import RunWriteSnapshot
+    from daydream.evidence.journal import RunWriteSnapshot
 
 DAYDREAM = ".daydream"
 REVIEW_OUTPUT = ".review-output.md"

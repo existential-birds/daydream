@@ -12,7 +12,7 @@ from opentelemetry.sdk.trace.export import SpanExportResult
 
 from daydream.observability.config import ObservabilityConfig, ObservabilityError
 from daydream.observability.exporters import honeyhive_exporter, langsmith_exporter, otlp_exporter
-from daydream.observability.privacy import PrivacyPolicy, diagnostic_scope
+from daydream.observability.runtime import PrivacyPolicy, diagnostic_scope
 from tests.harness.otlp import otlp_collector
 
 

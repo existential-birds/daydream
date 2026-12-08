@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.artifacts.models import ArtifactTreeSnapshot
-    from daydream.evidence.documents import RunWriteSnapshot
+    from daydream.evidence.journal import RunWriteSnapshot
 
 
 def write_run_bundle(run_dir: Path, *, artifacts: ArtifactTreeSnapshot, trajectories: RunWriteSnapshot) -> None:

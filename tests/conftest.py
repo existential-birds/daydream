@@ -16,8 +16,7 @@ from rich.console import Console
 
 import daydream.agent as agent_mod
 from daydream.artifacts import workspace_owner as artifact_ownership
-from daydream.evidence.documents import ACTIVE_SIGNAL_RUNS
-from daydream.evidence.recorder import CURRENT_RECORDER
+from daydream.evidence.recorder import ACTIVE_SIGNAL_RUNS, CURRENT_RECORDER
 from daydream.fix.models import ExecutionKey, ResolvedCommand, TestPassed
 from daydream.fix.testing import head_sha
 from daydream.workspace import WorkContext

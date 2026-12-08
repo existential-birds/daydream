@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import scripts.measure_finalization_memory as measure
-from daydream.evidence.documents import RunWriteSnapshot
+from daydream.evidence.journal import RunWriteSnapshot
 from daydream.evidence.models import (
     DAYDREAM_DIRNAME,
     DOCUMENT_SUFFIX,

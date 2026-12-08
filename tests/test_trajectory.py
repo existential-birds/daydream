@@ -26,11 +26,10 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.evidence.documents import flush_active_signal_recorders
 from daydream.evidence.journal import read_document_view, read_journal
 from daydream.evidence.lifecycle import dispatch_scope, fork_scope
 from daydream.evidence.models import DaydreamPhase, LifecycleStatus, RequestContextRecord, SnapshotRecord
-from daydream.evidence.recorder import EvidenceRecorder, get_current_recorder
+from daydream.evidence.recorder import EvidenceRecorder, flush_active_signal_recorders, get_current_recorder
 from daydream.json_utils import canonical_json
 from daydream.redaction import FAILED, RedactOutcome
 from tests.harness.fake_clock import sequential_iso_clock
@@ -48,7 +47,7 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from daydream.evidence.accumulator import AttemptAccumulator
-    from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
+    from daydream.evidence.journal import RunWriteSnapshot, TrajectoryDocumentReference
 
 _PI_CONTROLS = RequestControls(backend="pi", read_only=True)
 
@@ -140,23 +139,20 @@ INCOMPLETE_CONTENT = "[interrupted: call did not complete before invocation ende
 
 
 async def test_dispatch_failure_is_caught_and_run_continues(
-    recorder: EvidenceRecorder, monkeypatch: pytest.MonkeyPatch,
+    recorder: EvidenceRecorder,
 ) -> None:
     """Behavior 6: Recorder boundary catches dispatch exceptions; run continues."""
     async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
         inv.observe(TextEvent(text="before-failure"))
 
-        # Force a single dispatch failure on the next observe().
-        failures = iter([RuntimeError("simulated dispatch failure")])
-
-        def boom(_self: AttemptAccumulator, _event: AgentEvent) -> None:
-            if (failure := next(failures, None)) is not None:
-                raise failure
-
-        monkeypatch.setattr("daydream.evidence.accumulator.AttemptAccumulator._identity", boom)
+        # A malformed event raises while being reduced; observe() must catch it.
+        class ExplodingText(TextEvent):
+            @property
+            def model_name(self) -> str:
+                raise RuntimeError("simulated dispatch failure")
 
         # This call's dispatch raises; observe() must catch it.
-        inv.observe(TextEvent(text="will-fail"))
+        inv.observe(ExplodingText(text="will-fail"))
         observe_text_and_result(inv, "after-failure")
 
     traj = read_trajectory(recorder.path)

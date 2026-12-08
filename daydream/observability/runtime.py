@@ -1,17 +1,22 @@
-"""Per-run provider ownership, context propagation and bounded cleanup."""
+"""Per-run provider ownership, the content and diagnostic privacy boundary, and bounded cleanup."""
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
+import json
 import logging
 import os
+import re
 import threading
+import traceback
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from importlib.metadata import version
 from typing import TYPE_CHECKING, TypedDict
+from urllib.parse import unquote_to_bytes
 
 import anyio
 from opentelemetry.metrics import NoOpMeterProvider
@@ -19,50 +24,132 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
 
-from daydream.observability.config import ObservabilityConfig, ObservabilityError, TraceExporterFactory
-from daydream.observability.privacy import (
-    RESOURCE_DIAGNOSTIC,
-    PrivacyPolicy,
-    ResourceParseError,
-    diagnostic_scope,
-    parse_operator_resource_attributes,
-    sanitize_operator_resource_attributes,
-)
+from daydream.observability.config import ObservabilityConfig, ObservabilityError, TraceExporterFactory, has_controls
+from daydream.redaction import environment_secrets, redact
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
     from types import TracebackType
 
+    from pydantic import JsonValue
+
     from daydream.observability.spans import SpanScope
 
 _logger = logging.getLogger(__name__)
 _active_session: ContextVar[TraceSession | None] = ContextVar("daydream_trace_session", default=None)
-#: The Daydream field contract revision recorded as a resource attribute. It pins the checked-in
-#: semconv fixture manifest's source commit; the upstream schema URL is a documented omission.
+_diagnostic_policy: ContextVar[PrivacyPolicy | None] = ContextVar("daydream_telemetry_diagnostics", default=None)
+#: The Daydream field contract revision recorded as a resource attribute; it pins the checked-in
+#: semconv fixture manifest's source commit.
 CONTRACT_VERSION = "94f432d"
 _MISSING_DEPENDENCIES = (
     "Tracing dependencies are missing or incompatible. From the Daydream clone, run "
     "'uv tool install --reinstall --editable .' to refresh the installed command, "
     "or use 'uv run daydream ...' to run with the project's dependencies. "
-    "If the error persists, check 'command -v daydream' for an older installation on PATH."
-)
+    "If the error persists, check 'command -v daydream' for an older installation on PATH.")
+#: Resource keys whose values are credentials: the key is kept, the value replaced before export.
+_RESOURCE_SECRET_KEY = re.compile(r"api[_-]?key|auth|token|secret|passw(or)?d|credential|bearer|private[_-]?key", re.I)
+_RESOURCE_DIAGNOSTIC = ("OTEL_RESOURCE_ATTRIBUTES ignored: malformed, invalid, or duplicate operator resource "
+                        "settings; using Daydream defaults")
+
+
+class PrivacyPolicy:
+    """Redact structured secrets and literal credentials known to the operator."""
+
+    def __init__(self, *, capture_content: bool = True, environ: Mapping[str, str] | None = None) -> None:
+        self.capture_content = capture_content
+        self._secrets = environment_secrets(os.environ if environ is None else environ)
+
+    def text(self, value: str) -> str:
+        return redact(value, literals=self._secrets).value
+
+    def value(self, value: object) -> JsonValue:
+        """A JSON-safe sanitized copy; serialization (never repr) rejects arbitrary objects and cycles."""
+        try:
+            plain: JsonValue = json.loads(json.dumps(value, allow_nan=False))
+        except (TypeError, ValueError, RecursionError):
+            return "[UNSERIALIZABLE]"
+        return redact(plain, literals=self._secrets).value
+
+    def json(self, value: object) -> str:
+        return json.dumps(self.value(value), ensure_ascii=False, separators=(",", ":"))
+
+
+def _safe_message(record: logging.LogRecord, policy: PrivacyPolicy) -> str:
+    if not policy.capture_content:
+        return "Telemetry transport diagnostic (content capture disabled)"
+    try:
+        message = record.getMessage()
+        if record.exc_info:
+            message += "\n" + "".join(traceback.format_exception(*record.exc_info))
+        if record.stack_info:
+            message += "\n" + record.stack_info
+    except Exception:  # noqa: BLE001 - an unformattable diagnostic must not escape raw
+        return "Telemetry diagnostic could not be formatted safely"
+    return policy.text(message)
+
+
+@functools.cache
+def _install_diagnostic_boundary() -> None:
+    previous = logging.getLogRecordFactory()
+
+    def factory(*args: object, **kwargs: object) -> logging.LogRecord:
+        record = previous(*args, **kwargs)
+        policy = _diagnostic_policy.get()
+        if policy is not None and record.name.startswith(("opentelemetry", "traceloop", "requests", "urllib3")):
+            record.msg, record.args = _safe_message(record, policy), ()
+            record.exc_info = record.exc_text = record.stack_info = None
+        return record
+
+    logging.setLogRecordFactory(factory)
+
+
+@contextmanager
+def diagnostic_scope(policy: PrivacyPolicy) -> Iterator[None]:
+    """Sanitize only telemetry logs emitted in this operation/thread's context."""
+    _install_diagnostic_boundary()
+    token = _diagnostic_policy.set(policy)
+    try:
+        yield
+    finally:
+        _diagnostic_policy.reset(token)
+
+
+def _decoded(text: str) -> str:
+    """Strict OTel percent-decoding as UTF-8 without control characters."""
+    if re.search(r"%(?![0-9A-Fa-f]{2})", text):
+        raise ValueError
+    decoded = unquote_to_bytes(text).decode("utf-8")
+    if has_controls(decoded):
+        raise ValueError
+    return decoded
+
+
+def _operator_resource(policy: PrivacyPolicy) -> dict[str, str]:
+    """Sanitized ``OTEL_RESOURCE_ATTRIBUTES``; any malformed pair, escape, empty or duplicate key drops them all."""
+    attributes: dict[str, str] = {}
+    for pair in filter(None, os.environ.get("OTEL_RESOURCE_ATTRIBUTES", "").split(",")):
+        key, separator, value = pair.partition("=")
+        decoded = _decoded(key)
+        if not separator or not decoded or decoded in attributes:
+            raise ValueError
+        attributes[decoded] = _decoded(value)
+    safe = {policy.text(key): value for key, value in attributes.items()}
+    return {key: "[REDACTED_CREDENTIAL]" if _RESOURCE_SECRET_KEY.search(key) else policy.text(value)
+            for key, value in safe.items()}
 
 
 def _lazy_exporter(name: str) -> TraceExporterFactory:
-    """Import exporter transports only when a run selects them."""
-
     def build(config: ObservabilityConfig) -> SpanExporter:
-        exporters = importlib.import_module("daydream.observability.exporters")
-        factory: TraceExporterFactory = exporters.EXPORTER_FACTORIES[name]
+        factory: TraceExporterFactory = importlib.import_module(
+            "daydream.observability.exporters").EXPORTER_FACTORIES[name]
         return factory(config)
 
     return build
 
 
-#: Built-in destinations; merely naming them never initializes tracing or reads credentials.
+#: Built-in destinations; merely naming them never imports transports or reads credentials.
 BUILTIN_TRACE_EXPORTERS: Mapping[str, TraceExporterFactory] = {
-    name: _lazy_exporter(name) for name in ("langsmith", "honeyhive", "otlp")
-}
+    name: _lazy_exporter(name) for name in ("langsmith", "honeyhive", "otlp")}
 
 
 class Contained:
@@ -83,13 +170,12 @@ class Contained:
 
 
 def current_session() -> TraceSession | None:
-    """Return the owned provider for this asynchronous run, if enabled."""
+    """The owned provider for this asynchronous run, if enabled."""
     return _active_session.get()
 
 
 @contextmanager
 def bind_session(session: TraceSession | None) -> Iterator[None]:
-    """Make *session* (or explicit off) the current run's tracing session."""
     token = _active_session.set(session)
     try:
         yield
@@ -136,7 +222,7 @@ class DeliveryReport(TypedDict, total=False):
 class _SafeExporter(SpanExporter):
     """Contain extension and SDK failures, sanitize their worker diagnostics, and count delivery."""
 
-    def __init__(self, exporter: SpanExporter, policy: PrivacyPolicy, name: str = "") -> None:
+    def __init__(self, exporter: SpanExporter, policy: PrivacyPolicy, name: str) -> None:
         self.exporter, self.policy, self.name = exporter, policy, name
         self.received = self.failed = 0
         self._shutdown = False
@@ -146,18 +232,15 @@ class _SafeExporter(SpanExporter):
         result = SpanExportResult.FAILURE
         with diagnostic_scope(self.policy), Contained("Trace exporter raised an exception; review execution continues"):
             result = self.exporter.export(spans)
-            if result != SpanExportResult.SUCCESS:
-                _logger.warning("Trace export failed; review execution continues")
         if result != SpanExportResult.SUCCESS:
+            _logger.warning("Trace export failed; review execution continues")
             self.failed += len(spans)
         return result
 
     def delivery(self, ended: int) -> DeliveryReport:
-        """Spans this destination never received (queue drops, unflushed) or did not get acknowledged."""
         report: DeliveryReport = {"destination": self.name, "ended": ended, "dropped": max(0, ended - self.received),
                                   "failed": self.failed}
-        snapshot = getattr(self.exporter, "delivery_snapshot", None)
-        if callable(snapshot):
+        if callable(snapshot := getattr(self.exporter, "delivery_snapshot", None)):
             report["unverified"] = None
             with Contained("Trace delivery ledger is unavailable"):
                 ledger = snapshot()
@@ -193,43 +276,34 @@ class TraceSession:
         limits = SpanLimits(max_attributes=512, max_span_attributes=512, max_events=100000,
                             max_attribute_length=SpanLimits.UNSET, max_span_attribute_length=SpanLimits.UNSET,
                             max_event_attributes=128)
-        self.provider = TracerProvider(resource=self._build_resource(config), shutdown_on_exit=False,
-                                       span_limits=limits)
+        self.provider = TracerProvider(resource=self._resource(config), shutdown_on_exit=False, span_limits=limits)
         self.tracer = self.provider.get_tracer("daydream", version("daydream"))
 
-    def _build_resource(self, config: ObservabilityConfig) -> Resource:
-        """Build from declared sources, bypassing ambient SDK resource detectors.
-
-        Malformed operator attributes are discarded together. Application identity wins
-        reserved-key collisions, except a valid operator service.instance.id survives.
-        """
-        attributes: dict[str, str] = {"service.instance.id": self.run_id}
+    def _resource(self, config: ObservabilityConfig) -> Resource:
+        """Declared sources only (no ambient detectors); application identity wins reserved keys except
+        a valid operator ``service.instance.id``."""
+        attributes = {"service.instance.id": self.run_id}
         with diagnostic_scope(self.policy):
             try:
-                operator = parse_operator_resource_attributes(os.environ.get("OTEL_RESOURCE_ATTRIBUTES", ""))
-            except ResourceParseError:
-                _logger.warning(RESOURCE_DIAGNOSTIC)
-            else:
-                attributes.update(sanitize_operator_resource_attributes(operator, self.policy))
-        return Resource({**attributes,
-                         "service.name": self.policy.text(config.service_name),
-                         "service.version": version("daydream"),
-                         # SDK identity from the OTel resource spec's SDK-provided defaults.
-                         "telemetry.sdk.name": "opentelemetry", "telemetry.sdk.language": "python",
-                         "telemetry.sdk.version": version("opentelemetry-sdk"),
+                attributes.update(_operator_resource(self.policy))
+            except ValueError:  # UnicodeDecodeError included
+                _logger.warning(_RESOURCE_DIAGNOSTIC)
+        return Resource({**attributes, "service.name": self.policy.text(config.service_name),
+                         "service.version": version("daydream"), "telemetry.sdk.name": "opentelemetry",
+                         "telemetry.sdk.language": "python", "telemetry.sdk.version": version("opentelemetry-sdk"),
                          "daydream.observability.contract.version": CONTRACT_VERSION})
 
     def _open(self, name: str, factory: TraceExporterFactory, config: ObservabilityConfig) -> _SafeExporter:
         try:
-            raw_exporter: object = factory(config)
+            exporter: object = factory(config)
         except Exception as exc:  # noqa: BLE001 - a factory failure is reported by type, never by its text
             detail = self.policy.text(str(exc)) if isinstance(exc, ObservabilityError) else type(exc).__name__
             raise ObservabilityError(f"Trace exporter '{name}': {detail}") from None
-        if not isinstance(raw_exporter, SpanExporter):
-            if inspect.iscoroutine(raw_exporter):
-                raw_exporter.close()
+        if not isinstance(exporter, SpanExporter):
+            if inspect.iscoroutine(exporter):
+                exporter.close()
             raise ObservabilityError(f"Trace exporter '{name}' must return an OpenTelemetry SpanExporter")
-        return _SafeExporter(raw_exporter, self.policy, name)
+        return _SafeExporter(exporter, self.policy, name)
 
     def configure(self, config: ObservabilityConfig, exporters: Mapping[str, TraceExporterFactory]) -> None:
         """Resolve all names before opening any exporter; retain cleanup ownership."""
@@ -241,12 +315,10 @@ class TraceSession:
                 importlib.import_module("daydream.observability.exporters")
             except ImportError:
                 raise ObservabilityError(_MISSING_DEPENDENCIES) from None
+            self.provider.add_span_processor(self._ended)
             for name in config.destinations:
-                exporter = self._open(name, available[name], config)
-                if not self._remote:
-                    self.provider.add_span_processor(self._ended)
-                self._remote.append(exporter)
-                # The same owned processor in CLI/notebooks, with no ambient context callbacks or internal metrics.
+                self._remote.append(exporter := self._open(name, available[name], config))
+                # No ambient context callbacks or internal metrics.
                 self.provider.add_span_processor(BatchSpanProcessor(exporter, meter_provider=NoOpMeterProvider()))
 
     def _cleanup(self) -> None:
@@ -266,13 +338,11 @@ class TraceSession:
         if deadline.cancel_called:
             self.delivery = None
             _logger.warning("Remote trace delivery is unknown: cleanup exceeded its deadline and continues in the "
-                            "background; local evidence is unaffected" if self._remote else
-                            "Trace cleanup exceeded its deadline; cleanup continues in the background")
+                            "background; local evidence is unaffected")
             return
         self.delivery = [exporter.delivery(self._ended.count) for exporter in self._remote]
         for report in self.delivery:
-            undelivered = report["dropped"] + report["failed"] + (report.get("rejected") or 0)
-            if undelivered or report.get("unverified"):
+            if report["dropped"] + report["failed"] + report.get("rejected", 0) or report.get("unverified"):
                 _logger.warning(
                     "Remote trace delivery to %s is incomplete: %d of %d spans dropped before export, %d failed, "
                     "%s rejected, %s unverified; local evidence is unaffected",

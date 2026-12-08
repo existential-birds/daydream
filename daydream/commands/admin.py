@@ -13,8 +13,7 @@ from rich.console import Console
 from daydream import bot_setup
 from daydream.agent import console
 from daydream.diagnostics import sanitize_verbose_message
-from daydream.evidence.documents import verify_run_evidence
-from daydream.evidence.journal import read_document_view
+from daydream.evidence.journal import read_document_view, verify_run_evidence
 from daydream.evidence.models import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, collect_trajectory_paths
 from daydream.findings import FindingsValidationError, load_findings_artifact
 from daydream.git.github import GitHubClient

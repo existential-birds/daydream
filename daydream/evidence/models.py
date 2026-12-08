@@ -1,9 +1,9 @@
-"""Evidence vocabulary, the canonical typed record union, and the run-directory layout.
+"""Evidence vocabulary, the canonical typed record union, the run-directory layout and usage algebra.
 
-Every evidence line is one :data:`EvidenceRecord`: a strict Pydantic model selected by
-``kind`` and stamped by the journal with ``seq``, ``time_unix_nano`` and, while a span is
-active, its trace and span ids. Transcript steps and summaries stay JSON objects because
-their ATIF-shaped bodies are the consumers' contract.
+Every evidence line is one :data:`EvidenceRecord`: a strict Pydantic model selected by ``kind``
+and stamped by the journal with ``seq``, ``time_unix_nano`` and, while a span is active, its trace
+and span ids. Transcript steps and summaries stay JSON objects because their ATIF-shaped bodies
+are the consumers' contract.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 
     from daydream.backends import DiagnosticEvent, RequestEvent, ToolResultEvent, ToolStartEvent
     from daydream.evidence.accumulator import AttemptAccumulator
-
 
 JsonObject = dict[str, JsonValue]
 
@@ -202,18 +201,15 @@ type EvidenceRecord = Annotated[
     | SnapshotRecord | SealRecord, Field(discriminator="kind")]
 RECORD = TypeAdapter[EvidenceRecord](EvidenceRecord)
 
-
 # Layout: <root>/runs/<session_id>/evidence.jsonl plus <root>/runs/<session_id>/forks/<name>.jsonl,
 # shared by the live <target>/.daydream root, the public live root, bundles and hydrated indexes.
 RUNS_DIRNAME = "runs"
 DOCUMENT_SUFFIX = ".jsonl"
 RUN_DOCUMENT_NAME = "evidence" + DOCUMENT_SUFFIX
 SIBLINGS_DIRNAME = "forks"
-PARTIAL_SUFFIX = ".partial"
 DAYDREAM_DIRNAME = ".daydream"
 #: Generic backend labels replaced by the first native model name.
-GENERIC_MODEL_LABELS: frozenset[str] = frozenset(
-    {"antigravity", "claude", "codex", "osprey", "pi-native", "unknown", ""})
+GENERIC_MODEL_LABELS = frozenset({"antigravity", "claude", "codex", "osprey", "pi-native", "unknown", ""})
 
 
 def run_directory(root: Path, session_id: str) -> Path:
@@ -234,25 +230,26 @@ def sibling_document_path(run_dir: Path, name: str) -> Path:
 
 def partial_document_path(document: Path) -> Path:
     """``a.b.json`` -> ``a.b.json.partial``; the caller decides when a document is partial."""
-    return document.with_suffix(document.suffix + PARTIAL_SUFFIX)
-
-
-def _run_document_paths(run_dir: Path) -> list[Path]:
-    paths = [path for path in (run_document_path(run_dir),) if path.is_file()]
-    siblings = siblings_directory(run_dir)
-    if siblings.is_dir():
-        paths.extend(path for path in sorted(siblings.glob(f"*{DOCUMENT_SUFFIX}")) if path.is_file())
-    return paths
+    return document.with_suffix(document.suffix + ".partial")
 
 
 def collect_trajectory_paths(run_dir: Path) -> list[Path]:
     """The root document first, then its siblings; else the newest ``runs/<session_id>/`` beneath *run_dir*."""
-    paths = _run_document_paths(run_dir)
-    if not paths:
-        candidates = list(run_dir.glob(f"{RUNS_DIRNAME}/*/{RUN_DOCUMENT_NAME}"))
-        if candidates:
-            paths = _run_document_paths(max(candidates, key=lambda path: path.stat().st_mtime).parent)
-    return paths
+    def documents(directory: Path) -> list[Path]:
+        siblings = sorted(siblings_directory(directory).glob(f"*{DOCUMENT_SUFFIX}"))
+        return [path for path in (run_document_path(directory), *siblings) if path.is_file()]
+
+    candidates = list(run_dir.glob(f"{RUNS_DIRNAME}/*/{RUN_DOCUMENT_NAME}"))
+    return documents(run_dir) or (documents(max(candidates, key=lambda path: path.stat().st_mtime).parent)
+                                  if candidates else [])
+
+
+def step_id(step: JsonObject) -> int:
+    """A transcript step's integer identity."""
+    value = step.get("step_id")
+    if not isinstance(value, int):
+        raise TypeError("evidence step has no integer identity")
+    return value
 
 
 #: Ledger dimensions, their step-metric keys and their final-metric totals; the last two only reach spans.
@@ -289,16 +286,13 @@ class UsageLedger:
     def fold(self, child: UsageLedger) -> None:
         """Fold one completed fork's phase shares, and so its total, into this ledger exactly once."""
         for phase, share in child.phases.items():
-            self.charge(phase, **share.dimensions())
+            self.charge(phase, **{name: getattr(share, name) for name, _metric, _total in _DIMENSIONS})
         self.folded_forks = True
-
-    def dimensions(self) -> dict[str, float | None]:
-        return {name: getattr(self, name) for name, _metric, _total in _DIMENSIONS}
 
     def final_metrics(self, total_steps: int) -> JsonObject:
         """Project the document totals; folded fork totals carry an explicit scope label."""
         metrics: JsonObject = {total: getattr(self, name) for name, _metric, total in _DIMENSIONS
-                                   if total and getattr(self, name) is not None}
+                               if total and getattr(self, name) is not None}
         metrics["total_steps"] = total_steps
         if self.folded_forks:
             # Token and cost totals include successful forks; total_steps stays this document's own count.

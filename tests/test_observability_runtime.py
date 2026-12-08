@@ -28,15 +28,14 @@ from daydream.backends import (
     UsageEvent,
 )
 from daydream.backends.lifecycle import AttemptLifecycle
+from daydream.evidence.accumulator import accumulate
 from daydream.evidence.models import DaydreamPhase
-from daydream.evidence.recorder import accumulate
 from daydream.observability.config import (
     ObservabilityConfig,
     TraceExporterFactory,
     resolve_observability_config,
 )
-from daydream.observability.privacy import PrivacyPolicy, diagnostic_scope
-from daydream.observability.runtime import current_run_trace_id, current_session
+from daydream.observability.runtime import PrivacyPolicy, current_run_trace_id, current_session, diagnostic_scope
 from daydream.observability.spans import agent_scope, attempt_scope, step_scope, trace_run
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import ControlledCancelScopes

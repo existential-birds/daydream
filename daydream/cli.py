@@ -18,7 +18,7 @@ import anyio
 from daydream.agent import console
 from daydream.commands import admin, review, search
 from daydream.diagnostics import format_verbose_exception, sanitize_verbose_message
-from daydream.evidence.documents import flush_active_signal_recorders
+from daydream.evidence.recorder import flush_active_signal_recorders
 from daydream.git.models import WrongBranchError
 from daydream.run_context import active_backends
 from daydream.run_spec import RunSpec

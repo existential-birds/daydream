@@ -26,7 +26,7 @@ from daydream.artifacts.models import (
 from daydream.artifacts.retention import prune_runs
 from daydream.artifacts.session import ArtifactSession, assert_model_cwd_clean, open_artifact_session
 from daydream.artifacts.workspace_owner import CodeWorkspace, park_public_roots, resolve_private_workspace_owner
-from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
+from daydream.evidence.journal import RunWriteSnapshot, TrajectoryDocumentReference
 from daydream.evidence.models import run_document_path, sibling_document_path
 from tests.harness.git_helpers import commit, git
 from tests.harness.trajectory import evidence_document, read_trajectory, written_reference

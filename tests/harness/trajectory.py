@@ -11,8 +11,7 @@ from daydream.backends import (
     ResultEvent,
     TextEvent,
 )
-from daydream.evidence.documents import TrajectoryDocumentReference
-from daydream.evidence.journal import JournalWriter, read_document_view
+from daydream.evidence.journal import JournalWriter, TrajectoryDocumentReference, read_document_view
 from daydream.evidence.models import (
     RUN_DOCUMENT_NAME,
     DaydreamRunFlow,
