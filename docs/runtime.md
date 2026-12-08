@@ -416,9 +416,10 @@ definition is the function its symbol names (no snap); a block branch must cite 
 branch statement. When any element fails, one repair call receives the previous spec and the
 rejected elements with their reason codes. Ungrounded elements are then dropped; surviving
 messages, in order, are kept up to 40 while their participants fit within 10 (only participants a
-kept message uses are drawn); blocks are capped at 8; and the diagram is omitted when fewer than 3
+kept message uses are drawn); a block that does not wrap one run of consecutive messages,
+branch after branch, renders flat; blocks are capped at 8; and the diagram is omitted when fewer than 3
 messages or 2 participants survive or no surviving message lies in a changed hunk. The host
-renders Mermaid from what survives, dropping Mermaid syntax from labels and escaping HTML
+renders Mermaid from what survives, redacting credentials in labels, dropping Mermaid syntax and escaping HTML
 delimiters; the model never supplies Mermaid.
 
 Unavailable reasons take precedence in order: `not_requested`, `incomplete_review`

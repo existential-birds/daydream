@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Protocol
 from pydantic import Field
 
 from daydream.git.models import FrozenSourceRejected, TextSource
+from daydream.redaction import redact_text
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import RepoPath, is_test_path, strip_dot_slash
 from daydream.tree_sitter_index import LANGUAGE_BY_SUFFIX, Definition, index_for_path
@@ -353,20 +354,24 @@ class _Pass:
 
 
 def _remap(blocks: list[Block], position: Mapping[int, int]) -> list[Block]:
-    """Surviving message positions; an ``alt`` needs two non-empty branches, ``opt``/``loop`` keep the first."""
+    """Surviving message positions; an ``alt`` needs two non-empty branches, ``opt``/``loop`` keep the first.
+
+    A block wraps one run of consecutive messages, branch after branch; any other shape renders flat.
+    """
     result = []
     for block in blocks:
-        branches = [branch.model_copy(update={"messages": moved}) for branch in block.branches
+        branches = [branch.model_copy(update={"messages": sorted(set(moved))}) for branch in block.branches
                     if (moved := [position[i] for i in branch.messages if i in position])]
         branches = branches if block.kind == "alt" else branches[:1]
-        if len(branches) >= (2 if block.kind == "alt" else 1):
+        run = [index for branch in branches for index in branch.messages]
+        if len(branches) >= (2 if block.kind == "alt" else 1) and run == list(range(run[0], run[0] + len(run))):
             result.append(block.model_copy(update={"branches": branches}))
     return result
 
 
 def sanitize_label(raw: str, cap: int) -> str:
-    """Printable text without Mermaid syntax, whitespace folded and capped before escaping, never empty."""
-    text = "".join(ch for ch in raw if ch.isprintable() or ch.isspace())
+    """Redacted printable text without Mermaid syntax, whitespace folded and capped before escaping, never empty."""
+    text = "".join(ch for ch in redact_text(raw) if ch.isprintable() or ch.isspace())
     for char in _DROPPED:
         text = text.replace(char, "")
     while "%%" in text:  # Drops can join two percent signs into a comment opener.

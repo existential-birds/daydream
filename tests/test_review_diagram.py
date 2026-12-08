@@ -119,19 +119,22 @@ def test_a_capture_storage_failure_fails_the_read_instead_of_hiding_the_file() -
         CapturedHead(cast("IsolatedRepo", _Broken())).read("api/handlers.py")
 
 
-def test_alt_branches_render_else_and_labels_cannot_inject_mermaid() -> None:
+def test_alt_branches_render_else_and_labels_cannot_inject_mermaid_or_leak_secrets() -> None:
     branches = [{"condition": "valid", "evidence": {"file": "api/handlers.py", "line": 5}, "messages": [1]},
                 {"condition": "%%{init}%% else", "evidence": {"file": "api/handlers.py", "line": 5}, "messages": [2]},
                 {"condition": "dropped", "evidence": {"file": "api/handlers.py", "line": 5}, "messages": [9]}]
     spec = _edit("blocks.0", {"kind": "alt", "branches": branches})
-    spec["messages"][0]["label"] = '"quoted"\n```end``` %%'
+    spec["messages"][0]["label"] = '"quoted"\n```end``` %% sk-secret1234567890abcdef'
     grounding = _ground(spec)
     assert render_sequence(grounding.spec).splitlines()[5:] == [
-        "    P1->>P2: #quot;quoted#quot; end", "    alt valid", "        P2->>P3: place_order", "    else init else",
-        "        P3->>P4: save #lt;rows#gt; then commit", "    end", "    P4-->>P3: record"]
+        "    P1->>P2: #quot;quoted#quot; end REDACTED_API_KEY", "    alt valid", "        P2->>P3: place_order",
+        "    else init else", "        P3->>P4: save #lt;rows#gt; then commit", "    end", "    P4-->>P3: record"]
     # A lone surviving alt branch is no alternative: its messages render unwrapped.
     single = _ground(_edit("blocks.0", {"kind": "alt", "branches": branches[:1]})).spec
     assert (single.blocks, "alt" in render_sequence(single)) == ([], False)
+    # Interleaved branches cannot render as one block without repeating a branch: they render flat too.
+    interleaved = [{**branches[0], "messages": [1, 3]}, {**branches[1], "messages": [2]}]
+    assert _ground(_edit("blocks.0", {"kind": "alt", "branches": interleaved})).spec.blocks == []
 
 
 @pytest.mark.parametrize(("files", "graph", "expected"), [
