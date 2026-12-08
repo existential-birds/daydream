@@ -12,12 +12,13 @@ from urllib.parse import urlparse
 
 from daydream.artifacts.models import ArtifactTreeSnapshot, ArtifactVisibilityError
 from daydream.clock import now_iso_utc
+from daydream.committed_review_telemetry import ClaimProvenanceTracker, build_hosted_findings_payload
 from daydream.deep.records import item_source_uids
 from daydream.diff_parser import changed_files
 from daydream.git.models import GitError, RepoProvenance
 from daydream.git.repo import GitRepo
 from daydream.observability.runtime import current_run_trace_id
-from daydream.producer_provenance import capture_producer_provenance
+from daydream.producer_provenance import apply_telemetry_provenance, resolve_record_trace_id
 from daydream.review_publish.models import ReviewFinding
 from daydream.run_spec import flow_label
 
@@ -147,19 +148,19 @@ def capture_run_record(
                       code_workspace.run(GitRepo(code_workspace.path).head_sha))
     except (ArtifactVisibilityError, GitError):
         final_head = None
-    provenance = {"producer": capture_producer_provenance(),
-                  "repository_context": {"branch": work.head_branch, "base_branch": work.base_branch,
-                                         "source_path": str(work.source)},
-                  "effective_configuration": None if identity is None else asdict(identity),
-                  "flow": flow_label(session.spec.mode)}
-    if identity is not None:
-        provenance["profile"] = _profile_metadata(session)
-    provenance["resolved_phases"] = session.models.phase_settings(("review", "arbiter", "verify", "fix", "test"))
-    provenance["file_configuration"] = session.repo.model_dump(mode="json", by_alias=True)
-    provenance["collection_diagnostics"] = acquisition_failures
+    provenance: dict[str, Any] = {
+        "repository_context": {"branch": work.head_branch, "base_branch": work.base_branch,
+                               "source_path": str(work.source)},
+        "effective_configuration": None if identity is None else asdict(identity),
+        "flow": flow_label(session.spec.mode),
+        **({"profile": _profile_metadata(session)} if identity is not None else {}),
+        "resolved_phases": session.models.phase_settings(("review", "arbiter", "verify", "fix", "test")),
+        "file_configuration": session.repo.model_dump(mode="json", by_alias=True),
+        "collection_diagnostics": acquisition_failures,
+    }
+    apply_telemetry_provenance(provenance, telemetry := session.spec.evidence.telemetry)
     def evidence(value: Any, *, failed: bool = False, absent: str = "unproduced") -> dict[str, Any]:
-        return {"status": "available" if value is not None else "failed" if failed else absent,
-                "value": value}
+        return {"status": "available" if value is not None else "failed" if failed else absent, "value": value}
 
     documents = None if selected is None else (
         portable_evidence_document(document.validated(artifacts.session_id)[0],
@@ -168,7 +169,7 @@ def capture_run_record(
     )
     LocalRecordStore(store_path).commit_run({"schema_version": RUN_SCHEMA_VERSION,
         "run_id": artifacts.session_id, "captured_at": selected.cutoff_at if selected else now_iso_utc(),
-        "trace_id": current_run_trace_id(),
+        "trace_id": resolve_record_trace_id(current_run_trace_id(), telemetry),
         "outcome": outcome, "original_task": evidence(original_task, absent="unavailable"),
         "final_state": evidence({"head_sha": final_head, **(
             {'source_id': work.captured_source.source_id}
@@ -211,6 +212,7 @@ def build_hosted_run_record_envelope(
     cancellation: BaseException | None = None,
     unsupported: BaseException | None = None,
     is_partial: bool,
+    claim_provenance: ClaimProvenanceTracker | None = None,
 ) -> dict[str, Any]:
     """Build line 1 of a hosted committed-review ``daydream.run.v5`` record."""
     work = session.work
@@ -327,13 +329,10 @@ def build_hosted_run_record_envelope(
             "historical_context": payload["settings"].get("historical_context"),
         }
 
+    telemetry = session.spec.evidence.telemetry
     provenance: dict[str, Any] = {
-        "producer": capture_producer_provenance(),
-        "repository_context": {
-            "branch": work.head_branch,
-            "base_branch": work.base_branch,
-            "source_path": str(work.source),
-        },
+        "repository_context": {"branch": work.head_branch, "base_branch": work.base_branch,
+                               "source_path": str(work.source)},
         "effective_configuration": None if identity is None else asdict(identity),
         "flow": "committed-review",
         "profile": profile_meta,
@@ -342,29 +341,20 @@ def build_hosted_run_record_envelope(
         "immutable_input": imm_provenance,
         "collection_diagnostics": {},
     }
+    apply_telemetry_provenance(provenance, telemetry)
+    findings_value = build_hosted_findings_payload(canonical_items, payload, claim_provenance=claim_provenance)
 
     return {
         "schema_version": RUN_SCHEMA_VERSION,
         "run_id": run_id,
         "captured_at": selected.cutoff_at if selected is not None else now_iso_utc(),
-        "trace_id": current_run_trace_id(),
+        "trace_id": resolve_record_trace_id(current_run_trace_id(), telemetry),
         "outcome": outcome,
         "original_task": original_task,
-        "final_state": {
-            "status": "available",
-            "value": {"head_sha": revision["head_sha"]},
-            "reason": None,
-        },
+        "final_state": {"status": "available", "value": {"head_sha": revision["head_sha"]}, "reason": None},
         "recommended_patch": {"status": "unproduced", "value": None, "reason": None},
         "trajectories": trajectories,
-        "findings": {
-            "status": "available",
-            "value": {
-                "items": canonical_items,
-                "terminal_coverage": terminal,
-            },
-            "reason": None,
-        },
+        "findings": {"status": "available", "value": findings_value, "reason": None},
         "verification": {"status": "unproduced", "value": None, "reason": None},
         "provenance": provenance,
         "completeness": {
@@ -390,6 +380,7 @@ def stage_hosted_run_record(
     cancellation: BaseException | None = None,
     unsupported: BaseException | None = None,
     is_partial: bool,
+    claim_provenance: ClaimProvenanceTracker | None = None,
 ) -> bool:
     """Stream a hosted ``daydream.run.v5`` JSONL record to ``dst`` without LocalRecordStore or Hub.
 
@@ -399,18 +390,9 @@ def stage_hosted_run_record(
     from daydream.dataset import portable_evidence_document, write_run_record_stream
 
     envelope = build_hosted_run_record_envelope(
-        run_id=run_id,
-        payload=payload,
-        diff=diff,
-        target_dir=target_dir,
-        session=session,
-        identity=identity,
-        selected=selected,
-        capture_validation_error=capture_validation_error,
-        immutable_input=immutable_input,
-        cancellation=cancellation,
-        unsupported=unsupported,
-        is_partial=is_partial,
+        run_id=run_id, payload=payload, diff=diff, target_dir=target_dir, session=session, identity=identity,
+        selected=selected, capture_validation_error=capture_validation_error, immutable_input=immutable_input,
+        cancellation=cancellation, unsupported=unsupported, is_partial=is_partial, claim_provenance=claim_provenance,
     )
     if selected is None:
         write_run_record_stream(dst, envelope, None, max_record_bytes=None)

@@ -32,6 +32,12 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
+from daydream.backends._pi_wire import (
+    PiWireTracker,
+    compaction_metadata,
+    extract_reasoning_tokens,
+    validated_duration_ms,
+)
 from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, process_exit_message
 from daydream.backends.lifecycle import current_lifecycle
 from daydream.clock import now_iso
@@ -46,8 +52,6 @@ if TYPE_CHECKING:
 
     from daydream.backends.host_endpoint import McpHostEndpoint
 
-_RESPONSE_HEADERS = ("x-request-id", "request-id", "x-amzn-requestid", "x-amz-request-id", "cf-ray",
-                     "retry-after", "retry-after-ms")
 _MAX_PAYLOAD_BYTES = 128 * 1024
 _PEM = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
 
@@ -125,21 +129,26 @@ class PiStream:
         self._active = 0
         self._generation_started: float | None = None
         self._duration_ms: float | None = None
+        self._wire = PiWireTracker()
         self._submission: Any = None
         self._response: dict[str, Any] | None = None
         self.deadline_bound = self._totals_sent = False
         self._handlers: dict[str, Callable[[dict[str, Any]], Iterable[AgentEvent]]] = {
             "daydream_system_prompt": self._on_daydream_system_prompt,
+            "daydream_provider_request": self._on_daydream_provider_request,
             "daydream_provider_response": self._on_daydream_provider_response,
+            "daydream_provider_stream_meta": self._on_daydream_provider_stream_meta,
             "daydream_host_tools_ready": self._on_daydream_host_tools_ready,
             "daydream_host_tools_failed": self._on_daydream_host_tools_failed,
             "daydream_host_tool_fatal": self._on_daydream_host_tool_fatal,
             "turn_start": self._on_turn_start,
             "message_start": self._on_message_start,
+            "message_update": self._on_message_update,
             "message_end": self._on_message_end,
             "tool_execution_start": self._on_tool_execution_start,
             "tool_execution_end": self._on_tool_execution_end,
             "turn_end": self._on_turn_end,
+            "compaction_start": self._on_compaction_start,
             "compaction_end": self._on_compaction_end,
             "agent_settled": self._on_agent_settled,
         }
@@ -188,16 +197,22 @@ class PiStream:
         if isinstance(prompt, str) and prompt:
             yield replace(self.plan.request, system_prompt=prompt, timestamp=now_iso())
 
+    def _on_daydream_provider_request(self, event: dict[str, Any]) -> Iterator[AgentEvent]:
+        self._response = None
+        self._wire.on_request(event)
+        yield from ()
+
     def _on_daydream_provider_response(self, event: dict[str, Any]) -> Iterator[AgentEvent]:
-        status, headers = event.get("status"), event.get("headers")
-        if type(status) is not int or not 100 <= status <= 599:
+        response = self._wire.on_response(event)
+        if response is None:
             return
-        headers = headers if isinstance(headers, dict) else {}
-        selected = {name: redact_structured_text(headers[name])[:512] for name in _RESPONSE_HEADERS
-                    if isinstance(headers.get(name), str)}
-        self._response = {"status": status, "headers": selected}
+        self._response = response
         yield DiagnosticEvent(code="pi_provider_response", message="Provider HTTP response",
-                              metadata={**self._response, "observed_at_unix_ns": time.time_ns()})
+                              metadata={**response, "observed_at_unix_ns": time.time_ns()})
+
+    def _on_daydream_provider_stream_meta(self, event: dict[str, Any]) -> Iterator[AgentEvent]:
+        self._wire.on_stream_meta(event)
+        yield from ()
 
     def _on_daydream_host_tools_ready(self, _event: dict[str, Any]) -> Iterator[AgentEvent]:
         if self.endpoint is None or not self.endpoint.ready or self.binding is None:
@@ -237,6 +252,11 @@ class PiStream:
     def _on_message_start(self, event: dict[str, Any]) -> Iterator[AgentEvent]:
         if (event.get("message") or {}).get("role") == "assistant":
             self._generation_started = clock.monotonic()
+            self._wire.on_assistant_start()
+        yield from ()
+
+    def _on_message_update(self, event: dict[str, Any]) -> Iterator[AgentEvent]:
+        self._wire.on_message_update(event)
         yield from ()
 
     def _observe(self, message: dict[str, Any]) -> None:
@@ -248,6 +268,9 @@ class PiStream:
         usage = usage if isinstance(usage, dict) else {}
         counts = {key: usage[key] for key in ("input", "output", "cacheRead", "cacheWrite")
                   if type(usage.get(key)) is int}
+        reasoning = extract_reasoning_tokens(usage)
+        if reasoning is not None:
+            counts["reasoning"] = reasoning
         if "input" in counts:
             counts["input"] += counts.get("cacheRead", 0) + counts.get("cacheWrite", 0)
         for key, value in counts.items():
@@ -257,7 +280,10 @@ class PiStream:
             self._cost = (self._cost or 0.0) + cost
         if "input" not in counts or "output" not in counts:
             return None
-        return TokenUsage(counts["input"], counts["output"], counts.get("cacheRead"), counts.get("cacheWrite"))
+        return TokenUsage(
+            counts["input"], counts["output"], counts.get("cacheRead"),
+            counts.get("cacheWrite"), counts.get("reasoning"),
+        )
 
     def _on_message_end(self, event: dict[str, Any]) -> Iterator[AgentEvent]:
         message = event.get("message") or {}
@@ -267,6 +293,7 @@ class PiStream:
         if self._generation_started is not None:
             self._duration_ms = (clock.monotonic() - self._generation_started) * 1000
             self._generation_started = None
+        self._wire.finish_assistant(message, duration_ms=self._duration_ms, provider_name=self._provider)
         for block in message.get("content") or []:
             kind = block.get("type") if isinstance(block, dict) else None
             if kind == "text" and block.get("text"):
@@ -307,7 +334,8 @@ class PiStream:
         yield ToolResultEvent(id=event.get("toolCallId") or str(uuid.uuid4()), output=_tool_output(result),
                               is_error=is_error, details=_tool_details(result, keep=is_error or not submission),
                               exit_code=exit_code if type(exit_code) is int else None,
-                              cancelled=event.get("cancelled") is True)
+                              cancelled=event.get("cancelled") is True,
+                              duration_ms=validated_duration_ms(event, result))
 
     def _on_turn_end(self, event: dict[str, Any]) -> Iterator[AgentEvent]:
         message = event.get("message") or {}
@@ -321,7 +349,7 @@ class PiStream:
             yield DiagnosticEvent(code="pi_terminal_error", message=redact_structured_text(error)[:4096],
                                   metadata={"category": message_category(error), "finish_reason": "error"})
         yield TurnEndEvent(finish_reason=self.finish_reason, model_name=self._model, provider_name=self._provider,
-                           duration_ms=self._duration_ms)
+                           duration_ms=self._duration_ms, generation=self._wire.take_turn_generation())
         self._duration_ms = None
         if error is not None and (self.binding is None or self.binding.fatal_error is None):
             yield from self._totals()
@@ -330,16 +358,17 @@ class PiStream:
             raise PiError(error, category=message_category(error), status=response.get("status"),
                           retry_after=decode_retry_seconds((response.get("headers") or {}).get("retry-after")))
 
+    def _on_compaction_start(self, event: dict[str, Any]) -> Iterator[AgentEvent]:
+        yield DiagnosticEvent(code="pi_compaction", message="Pi native compaction_start",
+                              metadata=compaction_metadata(event, phase="start"))
+
     def _on_compaction_end(self, event: dict[str, Any]) -> Iterator[AgentEvent]:
         """Native compaction is billed but is not a reviewer generation; its summary is never retained."""
         native = event.get("result")
         result: dict[str, Any] = native if isinstance(native, dict) else {}
         self._count(result.get("usage"))
-        metadata = {key: result[key] for key in ("tokensBefore", "estimatedTokensAfter")
-                    if type(result.get(key)) is int}
-        metadata.update({key: event[key] for key in ("reason", "aborted", "willRetry")
-                         if type(event.get(key)) in {str, bool}})
-        yield DiagnosticEvent(code="pi_compaction", message="Pi native compaction_end", metadata=metadata)
+        yield DiagnosticEvent(code="pi_compaction", message="Pi native compaction_end",
+                              metadata=compaction_metadata(event, phase="end"))
 
     def _on_agent_settled(self, _event: dict[str, Any]) -> Iterator[AgentEvent]:
         self._settled = True
@@ -361,7 +390,8 @@ class PiStream:
         self._totals_sent = True
         usage = self._usage
         yield UsageEvent(scope="total", usage=TokenUsage(usage.get("input"), usage.get("output"),
-                                                         usage.get("cacheRead"), usage.get("cacheWrite")),
+                                                         usage.get("cacheRead"), usage.get("cacheWrite"),
+                                                         usage.get("reasoning")),
                          cost_usd=self._cost, cost_source="reported" if self._cost is not None else None,
                          model_name=self._model, provider_name=self._provider)
 

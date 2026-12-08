@@ -773,25 +773,48 @@ async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Late ToolResultEvent on a closed step updates extra redaction flags only when modified or failed."""
+    warnings: list[str] = []
+    monkeypatch.setattr("daydream.trajectory.invocation.ui.print_warning", lambda _c, msg: warnings.append(msg))
     recorder = make_recorder(tmp_path)
     async with recorder:
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
             inv.observe(TextEvent("running tools"))
             inv.observe(ToolStartEvent(id="t-clean", name="read", input={"path": "a.py"}))
             inv.observe(ToolStartEvent(id="t-secret", name="read", input={"path": "b.py"}))
+            inv.observe(ToolStartEvent(id="t-overflow", name="read", input={"path": "d.py"}))
             inv.observe(ToolStartEvent(id="t-fail", name="read", input={"path": "c.py"}))
-            inv.observe(TurnEndEvent())
+            # Compaction metadata cannot overwrite host-owned invocation_id (B6).
+            inv.observe(DiagnosticEvent(
+                code="pi_compaction", message="Pi native compaction_end",
+                metadata={"phase": "end", "tokensBefore": 1200, "invocation_id": "forged-inv"},
+            ))
+            inv.observe(TurnEndEvent(
+                message_id="resp-sk-secret123456", finish_reason="toolUse", provider_name="openrouter",
+                duration_ms=42.5,
+                generation={
+                    "upstream_provider": "Fireworks",
+                    "sampling": {"temperature": 0.1, "bad_nan": float("nan"), "nested": {"x": 1}},
+                    "prompt_token_ids": [1, 2],
+                    "token_ids": [3, 4],
+                    "logprobs": [{"token": "a", "logprob": -0.5}, {"token": "sk-secret123456", "logprob": -1.2}],
+                },
+            ))
 
-            # Clean late observation leaves closed step extra untouched.
-            inv.observe(ToolResultEvent(id="t-clean", output="clean output", is_error=False))
+            # Clean late observation with invalid NaN duration_ms falls back cleanly to monotonic ns (B5).
+            inv.observe(ToolResultEvent(id="t-clean", output="clean output", is_error=False, duration_ms=float("nan")))
             assert "redacted" not in inv.steps[0]["extra"]
 
-            # Secret in late observation sets redacted=True and surfaces=["observation"].
-            inv.observe(ToolResultEvent(id="t-secret", output="TOKEN=sk-late-obs-canary", is_error=False))
+            # Secret in late observation sets redacted=True and surfaces=["observation"]; negative duration_ms omitted.
+            inv.observe(ToolResultEvent(id="t-secret", output="TOKEN=sk-late-obs-canary", is_error=False,
+                                        duration_ms=-5.0))
             assert inv.steps[0]["extra"]["redacted"] is True
             assert inv.steps[0]["extra"]["redacted_surfaces"] == ["observation"]
             assert "redaction_failed" not in inv.steps[0]["extra"]
 
+            # Huge int duration_ms (10**400) falls back to monotonic ns without OverflowError warning.
+            inv.observe(ToolResultEvent(
+                id="t-overflow", output="overflow-ok", is_error=False, duration_ms=10**400,
+            ))
             # Failure in late observation sets redaction_failed=True without wiping prior results.
             with monkeypatch.context() as patcher:
                 patcher.setattr("daydream.redaction._redact_plain", _boom)
@@ -799,9 +822,45 @@ async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
             assert inv.steps[0]["extra"]["redacted"] is True
             assert inv.steps[0]["extra"]["redacted_surfaces"] == ["observation"]
             assert inv.steps[0]["extra"]["redaction_failed"] is True
+            inv.observe(TextEvent("overflow-turn"))
+            inv.observe(TurnEndEvent(duration_ms=10**400))
 
+    assert warnings == []
     raw = recorder.path.read_bytes()
-    assert b"sk-late-obs-canary" not in raw and b"sk-late-fail-canary" not in raw
+    assert b"sk-late-obs-canary" not in raw
+    assert b"sk-late-fail-canary" not in raw
+    assert b"sk-secret123456" not in raw
     view = read_document_view(raw)
-    results = view["steps"][0]["observation"]["results"]
-    assert [r["content"] for r in results] == ["clean output", "TOKEN=[REDACTED_ENV_VAR]", "[REDACTION_FAILED]"]
+    step, overflow_step = view["steps"]
+    results = step["observation"]["results"]
+    assert [r["content"] for r in results] == [
+        "clean output", "TOKEN=[REDACTED_ENV_VAR]", "overflow-ok", "[REDACTION_FAILED]",
+    ]
+    for res in results[:3]:
+        assert "duration_ms" not in res["extra"]
+        assert type(res["extra"]["duration_ns"]) is int
+        assert res["extra"]["duration_ns"] >= 0
+    assert "generation" not in overflow_step["extra"] and "generation_duration_ms" not in overflow_step["extra"]
+    assert step["extra"]["generation_duration_ms"] == 42.5
+    gen = step["extra"]["generation"]
+    assert gen["duration_ns"] == 42_500_000
+    assert gen["sampling"] == {"temperature": 0.1}
+    assert gen["logprobs"] == [{"token": "a", "logprob": -0.5}, {"token": "[REDACTED_API_KEY]", "logprob": -1.2}]
+    assert "[REDACTED" in gen["response_id"]
+    compaction_ev = next(ev for ev in view["extra"]["phase_events"] if ev["event"] == "compaction")
+    assert compaction_ev["metadata"]["invocation_id"] == view["extra"]["subtrajectories"][0]["invocation_id"]
+
+    # Configured non-generic alias upgrade rewrites already-appended agent steps (via ResultEvent or UsageEvent),
+    # and later multi-model steps never clobber the upgraded first model.
+    up_rec = make_recorder(tmp_path / "upgrade", agent_model_name="configured-alias",
+                           _allow_configured_model_upgrade=True)
+    async with up_rec, up_rec.invocation(phase=DaydreamPhase.REVIEW) as up_inv:
+        up_inv.observe(TextEvent("step-before-native-model"))
+        up_inv.observe(TurnEndEvent())
+        up_inv.observe(ResultEvent(structured_output=None, continuation=None, model_name="native-model-v2"))
+        up_inv.observe(TextEvent("later-model-step"))
+        up_inv.observe(UsageEvent("turn", TokenUsage(10, 5), model_name="native-model-v3", message_id="m-v3"))
+        up_inv.observe(TurnEndEvent())
+    up_view = read_document_view(up_rec.path.read_bytes())
+    assert up_view["agent"]["model_name"] == "native-model-v2"
+    assert [s["model_name"] for s in up_view["steps"]] == ["native-model-v2", "native-model-v3"]

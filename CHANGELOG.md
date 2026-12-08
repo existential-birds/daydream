@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **RL-mining telemetry & cloud identity:** Add strictly validated `ProducerProvenanceOverride`
+  (`commit`, `wheel_sha256`, `runtime_sha256`, `install_source`) and `RunTelemetryIdentity`
+  (`attempt_id`, `job_id`, `trace_id`, `producer`) wired through `HostedReviewPolicy.telemetry`,
+  `EvidenceOptions.telemetry`, line-1 `daydream.run.v5` envelope `provenance`/`trace_id`, OTLP `resource`
+  attributes, `daydream.evidence.open` `extra` (root-only `producer`), and `JournalWriter` fallback
+  `LogRecord.traceId`; add `DaydreamRunFlow.COMMITTED_REVIEW = "committed-review"` and populate
+  `open.agent_model_name` when configured/known (upgrading configured aliases and `"pi-native"` to
+  the first observed native model); project line-1 run-envelope `candidate_claims` (with originating
+  `trajectory_id`/`invocation_id` for creation, revision, salvage, and challenge verdicts,
+  `survived`, and `subsumed_by`) and sealed `confidence`/`risk` (enriched with System 1 metadata)
+  in `daydream/committed_review_telemetry.py` while staying backward-compatible with v0.44/v0.45
+  shards; extend `daydream/backends/pi_extension.ts` and `PiStream` (`_pi_codec.py` / `_pi_wire.py`)
+  to capture wire sampling (`before_provider_request`, including `max_output_tokens`, resetting
+  per-attempt state on retries), expanded case-insensitive safe response headers, `ttft_ns`,
+  `upstream_provider`, Pi 1.6.0 `usage.reasoning` and `cache_write_tokens` (reconciled without
+  fabricating zeros on unmetered turns), per-tool `duration_ns`/`started_at`/`completed_at` (with
+  validated native Pi `durationMs`), step-only redacted `extra.generation` with optional 4 MiB
+  bounded RL rollout `prompt_token_ids`/`token_ids`/`logprobs` (omitting raw `bytes`), and host
+  planner/scheduler (`review_plan`, `work_round`, `work_dispatch` with `queue_wait_ns`) plus
+  first-class `compaction` phase events
+  ([#2080](https://github.com/existential-birds/daydream/issues/2080)).
 - **lint & architectural ratchets:** Add `complexipy` (`max-complexity-allowed = 15`, baseline in
   `complexipy-snapshot.json`), `import-linter` (isolating `improve`, `training`, `eval`,
   enforcing leaf-package boundaries, and banning new sibling cycles across `daydream`), and

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, assert_never
 
 from daydream.config import PHASE_DEFAULT_EFFORT, PHASE_DEFAULT_MODELS
+from daydream.producer_provenance import RunTelemetryIdentity
 from daydream.repo_config import PhaseSettings, RepoConfig
 
 if TYPE_CHECKING:
@@ -212,6 +213,11 @@ class EvidenceOptions:
     capture: bool | None = None
     store_path: Path | None = None
     hub_repo: str | None = None
+    telemetry: RunTelemetryIdentity | None = None
+
+    def __post_init__(self) -> None:
+        if self.telemetry is not None and not isinstance(self.telemetry, RunTelemetryIdentity):
+            raise TypeError("EvidenceOptions.telemetry must be a RunTelemetryIdentity or None")
 
 
 @dataclass(frozen=True, kw_only=True)

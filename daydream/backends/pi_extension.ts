@@ -1,12 +1,108 @@
-/** Daydream's Pi extension: captured-source reads, structured output, host tools and response diagnostics. */
+/** Daydream's Pi extension: captured-source reads, structured output, host tools, and wire diagnostics. */
 import { constants, closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const emit = (value: object) =>
-  new Promise<void>(resolve => { process.stdout.write(JSON.stringify(value) + "\n", () => resolve()); });
+  new Promise<void>(resolve => {
+    try {
+      process.stdout.write(JSON.stringify(value) + "\n", err => { void err; resolve(); });
+    } catch { resolve(); }
+  });
 const text = (value: unknown) => ({ type: "text" as const, text: String(value).slice(0, 128 * 1024) });
-const HEADERS = ["x-request-id", "request-id", "x-amzn-requestid", "x-amz-request-id", "cf-ray", "retry-after", "retry-after-ms"];
+const HEADERS = new Set([
+  "x-request-id", "request-id", "x-amzn-requestid", "x-amz-request-id", "cf-ray",
+  "retry-after", "retry-after-ms", "x-openrouter-provider", "x-provider", "x-upstream-provider",
+  "x-served-by", "x-model", "x-ratelimit-remaining-requests", "x-ratelimit-remaining-tokens",
+  "openai-processing-ms", "x-envoy-upstream-service-time",
+]);
+const MAX_HEADER_VALUE_CHARS = 1024;
+const MAX_PROMPT_TOKEN_IDS = 131072;
+const MAX_TOKEN_IDS = 32768;
+const MAX_LOGPROBS = 4096;
+const MAX_TOP_LOGPROBS = 10;
+const MAX_STREAM_META_BYTES = 4 * 1024 * 1024;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+const isNonNegativeInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function extractSampling(payload: unknown): Record<string, number | boolean> {
+  if (!isRecord(payload)) return {};
+  const gc = isRecord(payload.generationConfig) ? payload.generationConfig : undefined;
+  const sampling: Record<string, number | boolean> = {};
+  const temperature = payload.temperature ?? gc?.temperature;
+  if (isFiniteNumber(temperature)) sampling.temperature = temperature;
+  const topP = payload.top_p ?? payload.topP ?? gc?.topP ?? gc?.top_p;
+  if (isFiniteNumber(topP)) sampling.top_p = topP;
+  const maxTokens =
+    payload.max_tokens ?? payload.max_completion_tokens ?? payload.max_output_tokens
+    ?? payload.maxOutputTokens ?? gc?.maxOutputTokens;
+  if (isNonNegativeInt(maxTokens)) sampling.max_tokens = maxTokens;
+  const seed = payload.seed ?? gc?.seed;
+  if (typeof seed === "number" && Number.isSafeInteger(seed)) sampling.seed = seed;
+  if (typeof payload.logprobs === "boolean" || isNonNegativeInt(payload.logprobs)) {
+    sampling.logprobs = payload.logprobs;
+  }
+  const topLogprobs = payload.top_logprobs ?? payload.topLogprobs;
+  if (isNonNegativeInt(topLogprobs)) sampling.top_logprobs = topLogprobs;
+  return sampling;
+}
+
+function extractAllowedHeaders(rawHeaders: unknown): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const accept = (name: unknown, value: unknown) => {
+    if (typeof name !== "string" || typeof value !== "string") return;
+    const lower = name.toLowerCase();
+    if (HEADERS.has(lower)) headers[lower] = value.slice(0, MAX_HEADER_VALUE_CHARS);
+  };
+  if (rawHeaders && typeof (rawHeaders as { forEach?: unknown }).forEach === "function") {
+    (rawHeaders as { forEach: (cb: (v: string, k: string) => void) => void }).forEach((v, k) => accept(k, v));
+  } else if (isRecord(rawHeaders)) {
+    for (const [name, value] of Object.entries(rawHeaders)) accept(name, value);
+  }
+  return headers;
+}
+
+function compactLogprobEntry(raw: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(raw) || typeof raw.token !== "string" || !isFiniteNumber(raw.logprob)) return undefined;
+  // Raw byte arrays are omitted so secret redaction can inspect every token string safely.
+  const entry: Record<string, unknown> = { token: raw.token.slice(0, 256), logprob: raw.logprob };
+  if (Array.isArray(raw.top_logprobs)) {
+    const top: Array<{ token: string; logprob: number }> = [];
+    for (const item of raw.top_logprobs) {
+      if (top.length >= MAX_TOP_LOGPROBS) break;
+      if (isRecord(item) && typeof item.token === "string" && isFiniteNumber(item.logprob)) {
+        top.push({ token: item.token.slice(0, 256), logprob: item.logprob });
+      }
+    }
+    if (top.length > 0) entry.top_logprobs = top;
+  }
+  return entry;
+}
+
+const fitsLimit = (meta: Record<string, unknown>): boolean =>
+  Buffer.byteLength(JSON.stringify(meta) + "\n", "utf8") <= MAX_STREAM_META_BYTES;
+
+function boundStreamMeta(meta: Record<string, unknown>): Record<string, unknown> {
+  if (fitsLimit(meta)) return meta;
+  meta.truncated = true;
+  if (Array.isArray(meta.logprobs)) {
+    meta.logprobs = meta.logprobs.map(e => (isRecord(e) ? { token: e.token, logprob: e.logprob } : e));
+    if (fitsLimit(meta)) return meta;
+    delete meta.logprobs;
+    if (fitsLimit(meta)) return meta;
+  }
+  if ("token_ids" in meta) {
+    delete meta.token_ids;
+    if (fitsLimit(meta)) return meta;
+  }
+  if ("prompt_token_ids" in meta) delete meta.prompt_token_ids;
+  return meta;
+}
 
 function readPacket(): any {
   const path = process.env.DAYDREAM_PI_PACKET;
@@ -18,8 +114,20 @@ function readPacket(): any {
     return JSON.parse(readFileSync(fd).toString("utf8"));
   } finally { closeSync(fd); }
 }
+
 export default async function (pi: ExtensionAPI) {
   let packet: any = {}, failed = false, sourceReady = false, terminalCallId: string | undefined, lastPrompt: string | undefined;
+  let upstreamProvider: string | undefined, promptTokenIds: number[] | undefined;
+  let tokenIds: number[] = [], logprobs: Array<Record<string, unknown>> = [];
+  let truncated = false, tokenIdsDropped = false;
+  const resetStreamMeta = () => {
+    upstreamProvider = undefined;
+    promptTokenIds = undefined;
+    tokenIds = [];
+    logprobs = [];
+    truncated = false;
+    tokenIdsDropped = false;
+  };
   try { packet = readPacket(); } catch { failed = true; }
   const host = packet.host, schemas: Record<string, any> = packet.schemas ?? {};
   const post = async (path: string, value: object) => {
@@ -104,11 +212,26 @@ export default async function (pi: ExtensionAPI) {
     return { action: "handled" as const };
   });
   // The complete generation decides whether structured_output was its sole call; history is never edited.
-  pi.on("message_end", event => {
-    if (event.message.role !== "assistant") return;
-    const calls = event.message.content.filter(block => block.type === "toolCall");
-    const settled = ["stop", "toolUse"].includes(event.message.stopReason);
-    terminalCallId = settled && calls.length === 1 && calls[0].name === "structured_output" ? calls[0].id : undefined;
+  pi.on("message_end", async event => {
+    if (!isRecord(event?.message) || event.message.role !== "assistant") return;
+    const content = Array.isArray(event.message.content) ? event.message.content : [];
+    const calls = content.filter(block => isRecord(block) && block.type === "toolCall");
+    const settled = typeof event.message.stopReason === "string"
+      && ["stop", "toolUse"].includes(event.message.stopReason);
+    terminalCallId = settled && calls.length === 1 && calls[0].name === "structured_output"
+      && typeof calls[0].id === "string" ? calls[0].id : undefined;
+    if (!tokenIdsDropped && tokenIds.length > 0 && logprobs.length > 0 && tokenIds.length !== logprobs.length) {
+      tokenIdsDropped = true;
+      truncated = true;
+    }
+    const meta: Record<string, unknown> = { type: "daydream_provider_stream_meta" };
+    if (upstreamProvider) meta.upstream_provider = upstreamProvider;
+    if (promptTokenIds && promptTokenIds.length > 0) meta.prompt_token_ids = promptTokenIds;
+    if (!tokenIdsDropped && tokenIds.length > 0) meta.token_ids = tokenIds;
+    if (logprobs.length > 0) meta.logprobs = logprobs;
+    if (truncated) meta.truncated = true;
+    resetStreamMeta();
+    if (Object.keys(meta).length > 1) await emit(boundStreamMeta(meta));
   });
   // Every native start is charged before it runs; host tools are admitted by their own call.
   pi.on("tool_call", async event => {
@@ -131,10 +254,76 @@ export default async function (pi: ExtensionAPI) {
       await emit({ type: "daydream_system_prompt", system_prompt: prompt });
     }
   });
+  pi.on("before_provider_request", event => {
+    resetStreamMeta();
+    // Always emit on each provider attempt so the host clears stale per-attempt wire metadata.
+    void emit({ type: "daydream_provider_request", sampling: extractSampling(event?.payload) });
+  });
   pi.on("after_provider_response", event => {
-    // Never send cookies, credentials or arbitrary gateway headers to the recorder.
-    const headers = Object.fromEntries(HEADERS.filter(name => typeof event.headers[name] === "string")
-      .map(name => [name, event.headers[name]]));
-    void emit({ type: "daydream_provider_response", status: event.status, headers });
+    // Never send cookies, credentials, or arbitrary gateway headers to the recorder.
+    void emit({
+      type: "daydream_provider_response",
+      status: event?.status,
+      headers: extractAllowedHeaders(event?.headers),
+    });
+  });
+  pi.on("provider_stream_event", event => {
+    const data = event?.data;
+    if (!isRecord(data)) return;
+    if (!upstreamProvider && typeof data.provider === "string" && data.provider.length > 0) {
+      upstreamProvider = data.provider;
+    }
+    if (promptTokenIds === undefined && Array.isArray(data.prompt_token_ids) && data.prompt_token_ids.length > 0) {
+      if (data.prompt_token_ids.length <= MAX_PROMPT_TOKEN_IDS && data.prompt_token_ids.every(isNonNegativeInt)) {
+        promptTokenIds = [...data.prompt_token_ids];
+      } else {
+        truncated = true;
+      }
+    }
+    const choice0 = Array.isArray(data.choices) && isRecord(data.choices[0]) ? data.choices[0] : undefined;
+    if (!choice0) return;
+    const rawLogprobs = isRecord(choice0.logprobs) ? choice0.logprobs : undefined;
+    const choiceTokenIds = Array.isArray(choice0.token_ids) ? choice0.token_ids : undefined;
+    const logprobTokenIds = Array.isArray(rawLogprobs?.token_ids) ? rawLogprobs.token_ids : undefined;
+    const dropTokenIds = () => {
+      tokenIds = [];
+      tokenIdsDropped = true;
+      truncated = true;
+    };
+    let rawTokenIds: unknown[] | undefined;
+    if (choiceTokenIds && logprobTokenIds && !isDeepStrictEqual(choiceTokenIds, logprobTokenIds)) {
+      dropTokenIds();
+    } else {
+      rawTokenIds = choiceTokenIds ?? logprobTokenIds;
+    }
+    const rawContent = Array.isArray(rawLogprobs?.content) ? rawLogprobs.content : undefined;
+    let chunkLogprobs: Array<Record<string, unknown>> | undefined;
+    if (rawContent) {
+      chunkLogprobs = [];
+      for (const entry of rawContent) {
+        const compact = compactLogprobEntry(entry);
+        if (compact) chunkLogprobs.push(compact);
+      }
+    }
+    if (rawTokenIds && !tokenIdsDropped) {
+      if (
+        (rawContent && (rawTokenIds.length !== rawContent.length || rawTokenIds.length !== (chunkLogprobs?.length ?? 0)))
+        || tokenIds.length + rawTokenIds.length > MAX_TOKEN_IDS
+        || !rawTokenIds.every(isNonNegativeInt)
+      ) {
+        dropTokenIds();
+      } else {
+        tokenIds.push(...rawTokenIds);
+      }
+    }
+    if (chunkLogprobs) {
+      for (const compact of chunkLogprobs) {
+        if (logprobs.length >= MAX_LOGPROBS) {
+          truncated = true;
+          break;
+        }
+        logprobs.push(compact);
+      }
+    }
   });
 }

@@ -1975,8 +1975,9 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
 ) -> None:
     """Decomposed multi-fork hosted reviews stream complete run-record.jsonl and degrade safely on cancellation."""
     from daydream.backends import ResultEvent
-    from daydream.dataset import LocalRecordStore
+    from daydream.dataset import LocalRecordStore, evidence_document_view, parse_run
     from daydream.git.snapshot import materialize_immutable_source
+    from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity
     from daydream.trajectory import read_document_view
     from tests.harness.trajectory import observe_text_and_result
     from tools.harbor_export.harbor import main as harbor_main
@@ -2029,13 +2030,38 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
                         next(iter(registry._completed.values())).path.write_bytes(b"{corrupt\n")
                     challenge_started.set()
                     await asyncio.Event().wait()
-                value: dict[str, Any] = {
-                    "verdicts": [{
-                        "uid": claim["uid"], "revision": claim["revision"], "verdict": "confirmed",
-                        "grounds": "Counterevidence search confirmed the defect.", "evidence_refs": [],
-                    } for claim in assignment["claims"]],
-                    "claims": [],
-                }
+                verdicts = []
+                synth_claims = []
+                challenge_lookup = binding.host_tools["review_source"].callback
+                for claim in assignment["claims"]:
+                    if mode == "complete" and claim["payload"]["file"] == "m01.py":
+                        verdicts.append({
+                            "uid": claim["uid"], "revision": claim["revision"], "verdict": "rejected",
+                            "grounds": "Counterevidence showed m01.py zero is harmless.", "evidence_refs": [],
+                        })
+                    elif mode == "complete" and claim["payload"]["file"] == "m00.py" and claim["revision"] == 1:
+                        part = challenge_lookup(_query(target_id="m00.py"))["target"]
+                        revised = claim_for(part, "Zero in m00")
+                        revised["uid"] = claim["uid"]
+                        revised["revision"] = claim["revision"]
+                        revised["payload"]["grounds"] = "Revised grounds verified from source."
+                        synth_claims.append(revised)
+                    else:
+                        verdicts.append({
+                            "uid": claim["uid"], "revision": claim["revision"], "verdict": "confirmed",
+                            "grounds": "Counterevidence search confirmed the defect.", "evidence_refs": [],
+                        })
+                        if (
+                            mode == "complete"
+                            and claim["payload"]["file"] == "m16.py"
+                            and not claim["source_uids"]
+                        ):
+                            part = challenge_lookup(_query(target_id="m16.py"))["target"]
+                            synth = claim_for(part, "Synthesized zero in m16")
+                            synth["source_uids"] = [claim["uid"]]
+                            synth["payload"]["claim"] = "Synthesized m16.py writes zero."
+                            synth_claims.append(synth)
+                value: dict[str, Any] = {"verdicts": verdicts, "claims": synth_claims}
             elif kind == "cross_assignment":
                 value = {"targets": [], "claims": []}
             else:
@@ -2050,6 +2076,8 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
                 for part in parts:
                     if part["file"] == "m00.py":
                         claims.append(claim_for(part, "Zero in m00"))
+                    elif mode == "complete" and kind == "discovery" and part["file"] == "m01.py":
+                        claims.append(claim_for(part, "Zero in m01"))
                     elif part["file"] == "m16.py":
                         claims.append(claim_for(part, "Zero in m16"))
                 assert ADMIT_TOOL not in binding.host_tools
@@ -2080,12 +2108,29 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", readiness)
     monkeypatch.setattr(committed_review, "agent", scripted_agent(execute))
+    telemetry = RunTelemetryIdentity(
+        attempt_id="hosted-att-42",
+        job_id="hosted-job-99",
+        trace_id="0123456789abcdef0123456789abcdef",
+        producer=ProducerProvenanceOverride(
+            commit="abc123def456",
+            wheel_sha256="a" * 64,
+            runtime_sha256="c" * 64,
+            install_source="cloud-wheel",
+        ),
+    )
     policy = replace(
         operator_policy,
         output_dir=tmp_path.resolve() / "output",
         private_base=tmp_path.resolve() / "private",
+        telemetry=telemetry,
         environment=(
-            {**operator_policy.environment, "DAYDREAM_SYSTEM1_SCORE_RISK": "1", "OPENROUTER_API_KEY": "sk-or-test"}
+            {
+                **operator_policy.environment,
+                "DAYDREAM_SYSTEM1_SCORE_RISK": "1",
+                "DAYDREAM_SYSTEM1_SCORE_CONFIDENCE": "1",
+                "OPENROUTER_API_KEY": "sk-or-test",
+            }
             if mode == "complete" else operator_policy.environment
         ),
     )
@@ -2093,8 +2138,18 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
     if mode == "complete":
         import daydream.system1 as s1_mod
 
-        def _hosted_risk_handler(req: httpx.Request) -> httpx.Response:
-            hosted_s1_risk_calls.append(json.loads(req.content.decode("utf-8")))
+        def _hosted_s1_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            if "merge_readiness" in body.get("questions", {}):
+                return httpx.Response(200, json={
+                    "model": "typesafe/jev-1.13",
+                    "answers": {
+                        "merge_readiness": {"type": "score", "score": 2.2, "probabilities": {"2": 0.8, "3": 0.2}},
+                        "prompt_injection_attempt": {"type": "noul", "noul": 0.01},
+                    },
+                    "usage": {"input_tokens": 60, "output_tokens": 5, "cached_tokens": 10, "cost": 0.0004},
+                })
+            hosted_s1_risk_calls.append(body)
             return httpx.Response(200, json={
                 "model": "typesafe/jev-1.13",
                 "answers": {
@@ -2107,7 +2162,7 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
         real_s1_client = s1_mod.System1Client
         monkeypatch.setattr(
             s1_mod, "System1Client",
-            lambda cfg: real_s1_client(cfg, transport=httpx.MockTransport(_hosted_risk_handler)),
+            lambda cfg: real_s1_client(cfg, transport=httpx.MockTransport(_hosted_s1_handler)),
         )
     request = CommittedReviewRequest(
         source, imm_dict["materialization"]["requested_base_sha"],
@@ -2115,6 +2170,14 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
         risk=mode == "complete",
         operator_instructions=hosted_guidance if mode == "complete" else None,
     )
+    if mode == "complete":
+        # Conflicting telemetry between HostedReviewPolicy and EvidenceOptions is refused before dispatch.
+        conflict_spec = RunSpec(
+            target=source,
+            evidence=EvidenceOptions(telemetry=RunTelemetryIdentity(attempt_id="other-attempt")),
+        )
+        with pytest.raises(ValueError, match="conflicting telemetry"):
+            await run_committed_review(replace(request, spec=conflict_spec))
     complete_record = policy.output_dir / "run-record.jsonl"
     partial_record = policy.output_dir / "run-record.jsonl.partial"
 
@@ -2211,9 +2274,39 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
     assert envelope["findings"]["value"]["terminal_coverage"] == value["terminal_result"]
     prov = envelope["provenance"]
     assert prov["producer"]["version"] and prov["profile"]["profile_name"] == policy.profile.name
+    assert prov["producer"]["commit"] == "abc123def456"
+    assert prov["producer"]["wheel_sha256"] == "a" * 64
+    assert prov["producer"]["runtime_sha256"] == "c" * 64
+    assert prov["producer"]["install_source"] == "cloud-wheel"
+    assert prov["attempt_id"] == "hosted-att-42"
+    assert prov["job_id"] == "hosted-job-99"
+    assert prov["external_trace_id"] == telemetry.trace_id
+    assert envelope["trace_id"] == telemetry.trace_id
     assert prov["effective_configuration"] is not None and prov["hosted_policy"]["backend"] == "pi"
     assert prov["immutable_input"]["envelope_sha256"] == hashlib.sha256(identity.json_text.encode()).hexdigest()
     assert prov["immutable_input"]["bundle_sha256"] == imm_dict["materialization"]["bundle_sha256"]
+
+    # Line-1 run-envelope candidate_claims ledger + sealed confidence (with System 1 usage) & risk.
+    findings_val = envelope["findings"]["value"]
+    candidates = {c["title"]: c for c in findings_val["candidate_claims"]}
+    assert set(candidates) == {"Zero in m00", "Zero in m01", "Zero in m16", "Synthesized zero in m16"}
+    assert candidates["Zero in m00"]["survived"] is True and candidates["Zero in m00"]["subsumed_by"] == []
+    assert candidates["Zero in m00"]["revision"] == 2
+    assert candidates["Zero in m00"]["trajectory_id"] and candidates["Zero in m00"]["invocation_id"]
+    assert candidates["Zero in m00"]["revised_trajectory_id"] != candidates["Zero in m00"]["trajectory_id"]
+    assert candidates["Zero in m00"]["revised_invocation_id"] != candidates["Zero in m00"]["invocation_id"]
+    assert candidates["Zero in m01"]["disposition"] == "rejected" and candidates["Zero in m01"]["survived"] is False
+    assert candidates["Zero in m01"]["challenge_verdicts"][0]["verdict"] == "rejected"
+    assert candidates["Zero in m01"]["challenge_verdicts"][0]["trajectory_id"]
+    assert candidates["Zero in m01"]["challenge_verdicts"][0]["invocation_id"]
+    synth = candidates["Synthesized zero in m16"]
+    assert synth["survived"] is True and synth["source_uids"] == [candidates["Zero in m16"]["uid"]]
+    assert candidates["Zero in m16"]["survived"] is False and candidates["Zero in m16"]["subsumed_by"] == [synth["uid"]]
+    assert all(c["trajectory_id"] and c["invocation_id"] for c in candidates.values())
+    assert findings_val["confidence"]["score"] == 2
+    assert findings_val["confidence"]["system1"]["score"] == 2.2
+    assert findings_val["confidence"]["system1"]["usage"]["prompt_tokens"] == 60
+    assert findings_val["risk"] == unrated_risk("scorer_failed")
     assert envelope["trajectories"]["status"] == "available"
     assert envelope["trajectories"]["value"]["status"] == "complete"
     assert "documents" not in envelope["trajectories"]["value"]
@@ -2225,6 +2318,56 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
     )
     root_view = read_document_view(docs[0]["otlp_jsonl"].encode("ascii"))
     fork_views = [read_document_view(doc["otlp_jsonl"].encode("ascii")) for doc in docs[1:]]
+    assert root_view["run_flow"] == "committed-review"
+    assert root_view["agent"]["model_name"] == policy.model
+    # Configured model aliases on open upgrade to the first observed native model on forks (B3).
+    assert all(view["agent"]["model_name"] == "pi-test" for view in fork_views)
+    assert root_view["extra"]["attempt_id"] == "hosted-att-42"
+    assert root_view["extra"]["job_id"] == "hosted-job-99"
+    assert root_view["extra"]["trace_id"] == telemetry.trace_id
+    assert root_view["extra"]["producer"]["commit"] == "abc123def456"
+    assert all(
+        "producer" not in view["extra"] and view["extra"]["attempt_id"] == "hosted-att-42"
+        for view in fork_views
+    )
+    # Every OTLP LogRecord across root and forks carries external traceId and resource attempt/job attrs.
+    for doc in docs:
+        evidence_document_view(doc)
+        for otlp_line in doc["otlp_jsonl"].splitlines():
+            rec = json.loads(otlp_line)["resourceLogs"][0]
+            res_attrs = {a["key"]: a["value"]["stringValue"] for a in rec["resource"]["attributes"]}
+            assert res_attrs["daydream.attempt.id"] == "hosted-att-42"
+            assert res_attrs["daydream.job.id"] == "hosted-job-99"
+            assert rec["scopeLogs"][0]["logRecords"][0]["traceId"] == telemetry.trace_id
+    # Planner/scheduler telemetry: review_plan, work_round, work_dispatch with queue_wait_ns.
+    root_events = root_view["extra"]["phase_events"]
+    plans = [ev for ev in root_events if ev["event"] == "review_plan"]
+    assert len(plans) == 1
+    assert plans[0]["metadata"]["decomposed"] is True and plans[0]["metadata"]["batch_count"] == 5
+    assert plans[0]["metadata"]["total_targets"] == 17 and len(plans[0]["metadata"]["planned_scopes"]) == 2
+    assert {"wall_budget_s", "investigation_s", "finalization_s", "tool_calls", "local_calls", "cross_calls"} <= (
+        plans[0]["metadata"]["budgets"].keys()
+    )
+    rounds = [ev for ev in root_events if ev["event"] == "work_round"]
+    assert {"discovery", "follow_up", "challenge"} <= {ev["metadata"]["kind"] for ev in rounds}
+    dispatches = [ev for ev in root_events if ev["event"] == "work_dispatch"]
+    assert len(dispatches) == len(value["work"])
+    dispatch_traj = {ev["metadata"]["work_id"]: ev["metadata"]["trajectory_id"] for ev in dispatches}
+    # Salvaged claims from rejected work:1 retain work:1's originating trajectory_id and invocation_id.
+    for salvaged_title in ("Zero in m00", "Zero in m01"):
+        assert candidates[salvaged_title]["work_id"] == "work:1"
+        assert candidates[salvaged_title]["trajectory_id"] == dispatch_traj["work:1"]
+        assert candidates[salvaged_title]["invocation_id"]
+    assert all(
+        type(ev["metadata"]["queue_wait_ns"]) is int and ev["metadata"]["queue_wait_ns"] >= 0
+        and ev["metadata"]["trajectory_id"] and ev["metadata"]["route"]
+        for ev in dispatches
+    )
+    parsed = parse_run(complete_record)
+    assert len(parsed["findings"]["value"]["candidate_claims"]) == 4
+    harbor_complete = tmp_path.resolve() / "harbor-complete"
+    assert harbor_main([str(complete_record), str(harbor_complete)]) == 0
+    assert json.loads((harbor_complete / "trajectory.json").read_text())["schema_version"] == "ATIF-v1.7"
     assert root_view["extra"]["immutable_input"] == imm_dict
     expected_fork_imm_ref = {
         "ref": "root",

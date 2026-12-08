@@ -55,6 +55,7 @@ class DaydreamRunFlow(str, Enum):
     PR = "pr"
     DEEP = "deep"
     CUSTOM = "custom"
+    COMMITTED_REVIEW = "committed-review"
     IMPROVE = "improve"
     DIAGRAM = "diagram"
 

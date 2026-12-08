@@ -83,6 +83,70 @@ def _tool_argument_floor(traj: dict[str, Any]) -> Any:
             total += len(json.dumps(tc["arguments"]))
     return total // 4
 
+async def _assert_subset_reconciliation(tmp_path: Path) -> None:
+    """Verify reasoning/cache_write subset merging, closed-step folding, and zero-restatement silence."""
+    sub_rec = make_recorder(tmp_path)
+    async with sub_rec:
+        async with sub_rec.invocation(phase=DaydreamPhase.REVIEW) as inv:
+            for ev in (
+                TextEvent("turn-1"),
+                UsageEvent("turn", TokenUsage(10, 5, 2, 0, 3), cost_usd=0.01, message_id="m1"),
+                UsageEvent("turn", TokenUsage(20, 4, 1, 7, 0), cost_usd=0.02, message_id="m2"),
+                TurnEndEvent(),
+                TextEvent("turn-2"),
+                UsageEvent("turn", TokenUsage(5, 2), message_id="m3"),
+                UsageEvent("total", TokenUsage(35, 11, 3, 7, 3), cost_usd=0.03),
+                TurnEndEvent(),
+            ):
+                inv.observe(ev)
+        invocations: tuple[tuple[AgentEvent, ...], ...] = (
+            # Positive total residuals merge into an open step that already carries keys.
+            (
+                TextEvent("open-merge"),
+                UsageEvent("turn", TokenUsage(10, 5, 0, 2, 3), cost_usd=0.01, message_id="m4"),
+                UsageEvent("total", TokenUsage(15, 8, 0, 4, 5), cost_usd=0.02),
+            ),
+            # Closed step + subset-only total residual folds onto the closed step without minting a step.
+            (
+                TextEvent("closed-subset-only"),
+                UsageEvent("turn", TokenUsage(100, 50), cost_usd=0.01, message_id="m5"),
+                TurnEndEvent(),
+                UsageEvent("total", TokenUsage(100, 50, 0, 14, 9), cost_usd=0.01),
+            ),
+            # Closed step + delta-0 restatement with reasoning=0/cache_write=0 mints no phantom step.
+            (
+                TextEvent("closed-zero-subset"),
+                UsageEvent("turn", TokenUsage(20, 10), cost_usd=0.01, message_id="m6"),
+                TurnEndEvent(),
+                UsageEvent("total", TokenUsage(20, 10, 0, 0, 0), cost_usd=0.01),
+            ),
+            # Closed step + cost-only residual with unplaced positive subset folds subset onto closed step.
+            (
+                TextEvent("closed-cost-plus-subset"),
+                UsageEvent("turn", TokenUsage(100, 50), cost_usd=0.01, message_id="m7"),
+                TurnEndEvent(),
+                UsageEvent("total", TokenUsage(100, 50, 0, 21, 13), cost_usd=0.03),
+            ),
+            # No closed agent step + subset-only total residual preserves both keys on a minted step.
+            (UsageEvent("total", TokenUsage(0, 0, 0, 11, 8), cost_usd=0.0),),
+        )
+        for batch in invocations:
+            async with sub_rec.invocation(phase=DaydreamPhase.REVIEW) as next_inv:
+                for event in batch:
+                    next_inv.observe(event)
+    sub_steps = read_trajectory(sub_rec.path)["steps"]
+    assert len(sub_steps) == 8
+    assert sub_steps[0]["metrics"]["extra"] == {"reasoning_tokens": 3, "cache_write_tokens": 7}
+    assert "extra" not in sub_steps[1]["metrics"]
+    assert sub_steps[2]["metrics"]["extra"] == {"reasoning_tokens": 5, "cache_write_tokens": 4}
+    assert sub_steps[3]["metrics"]["extra"] == {"reasoning_tokens": 9, "cache_write_tokens": 14}
+    assert "extra" not in sub_steps[4]["metrics"]
+    assert sub_steps[5]["metrics"]["extra"] == {"reasoning_tokens": 13, "cache_write_tokens": 21}
+    assert sub_steps[6]["metrics"]["cost_usd"] == pytest.approx(0.02)
+    assert "extra" not in sub_steps[6]["metrics"]
+    assert sub_steps[7]["metrics"] == {"extra": {"reasoning_tokens": 8, "cache_write_tokens": 11}}
+
+
 async def test_authoritative_usage_reconciles_onto_steps(tmp_path: Path) -> None:
     """Session totals reconcile per call, never cumulatively, and step sums equal final metrics."""
     traj = await _run_write_agent(tmp_path / "write", content="y" * 16_000)
@@ -121,3 +185,4 @@ async def test_authoritative_usage_reconciles_onto_steps(tmp_path: Path) -> None
     assert final["total_prompt_tokens"] == step_token_sum(traj, "prompt_tokens") == 1800
     assert final["total_completion_tokens"] == step_token_sum(traj, "completion_tokens") == 181_737
     assert final["total_cost_usd"] == pytest.approx(1.5)
+    await _assert_subset_reconciliation(tmp_path / "subsets")

@@ -95,8 +95,18 @@ async def test_issue_1126_failure_status_and_incomplete_marker(tmp_path: Path) -
     steps = [s for s in document["steps"] if s["source"] == "agent" and (s.get("observation") or {}).get("results")]
     assert steps, "no agent steps with observation results"
     failed, ok = steps[0]["observation"]["results"][:2]
-    assert failed["extra"] == {"is_error": True, "exit_code": 128, "status": "completed"}
-    assert ok["extra"] == {"is_error": False, "exit_code": 0, "status": "completed"}
+    for result, expected in (
+        (failed, {"is_error": True, "exit_code": 128, "status": "completed"}),
+        (ok, {"is_error": False, "exit_code": 0, "status": "completed"}),
+    ):
+        extra = result["extra"]
+        assert {k: extra[k] for k in expected} == expected
+        assert type(extra["duration_ns"]) is int
+        assert extra["duration_ns"] >= 0
+        assert isinstance(extra["started_at"], str)
+        assert extra["started_at"]
+        assert isinstance(extra["completed_at"], str)
+        assert extra["completed_at"]
     dangling = steps[-1]["observation"]["results"][-1]
     assert "source_call_id" not in dangling
     assert dangling["content"] == "[interrupted: call did not complete before invocation ended]"

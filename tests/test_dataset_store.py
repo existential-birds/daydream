@@ -585,8 +585,40 @@ async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatib
     reduction = (legacy_bytes - dedup_bytes) / legacy_bytes
     assert reduction >= 0.20, f"expected >=20% reduction, got {reduction:.1%} ({dedup_bytes} vs {legacy_bytes})"
 
-    # Both new deduplicated and legacy v0.44/v0.45 shards pass store, parse_run (both orders), and ATIF v1.7 export.
+    # Both new deduplicated (including v0.46 candidate_claims/confidence/risk) and legacy v0.44/v0.45 shards
+    # pass store, parse_run (both orders), and ATIF v1.7 export.
+    v46_envelope = run_record(
+        run_id,
+        trajectories={"status": "available", "value": traj_value},
+        findings={
+            "status": "available",
+            "value": {
+                "items": [],
+                "terminal_coverage": None,
+                "candidate_claims": [
+                    {
+                        "uid": f"{run_id}:claim:1", "item_uid": f"{run_id}:item:1", "id": 1, "revision": 1,
+                        "source_uids": [], "title": "Rejected candidate", "file": "a.py", "line": 1,
+                        "severity": "medium", "claim": "c", "trigger": "t", "consequence": "q", "grounds": "g",
+                        "evidence_refs": [], "disposition": "rejected", "survived": False, "subsumed_by": [],
+                        "work_id": "work:1", "revised_by": "work:1", "trajectory_id": run_id,
+                        "invocation_id": f"{run_id}:invocation:1", "revised_trajectory_id": run_id,
+                        "revised_invocation_id": f"{run_id}:invocation:1", "challenge_verdicts": [],
+                    },
+                ],
+                "confidence": {"score": 5, "rationale": "Complete review with no findings.",
+                               "scorer": {"id": "system1", "version": 1, "model": "m"}, "unscored": None},
+                "risk": {
+                    "level": "low", "rationale": "Low risk.",
+                    "scorer": {"id": "system1", "version": 1, "model": "m"}, "unrated": None,
+                },
+            },
+        },
+    )
+    v46_record_path = tmp_path / "v46.run.jsonl"
+    write_run_record_stream(v46_record_path, v46_envelope, dedup_docs)
     for label, record_path, docs in (("dedup", dedup_record_path, dedup_docs),
+                                     ("v46", v46_record_path, dedup_docs),
                                      ("legacy", legacy_record_path, legacy_docs)):
         store = LocalRecordStore(tmp_path / f"store-{label}")
         assert store.commit_run(record_path).committed

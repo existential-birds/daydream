@@ -724,3 +724,18 @@ def test_operator_literals_and_egress_gate_share_the_credential_shapes() -> None
         assert not contains_blocking_secret(json.dumps(redact_structured_text(secret))), secret
     # Keys are scanned too, not only decoded values.
     assert contains_blocking_secret(json.dumps({secrets[0]: "value"}))
+    # LLM logprob entries preserve ordinary token text while still scrubbing inline secrets;
+    # bytes arrays, non-string tokens, extra keys, and invalid logprob types remain credentials.
+    valid_lp = {"token": "hi", "logprob": -0.1, "top_logprobs": [{"token": "sk-abcdef1234567890", "logprob": -0.2}]}
+    assert redact_value(valid_lp) == {
+        "token": "hi", "logprob": -0.1, "top_logprobs": [{"token": "[REDACTED_API_KEY]", "logprob": -0.2}],
+    }
+    for bad_lp in (
+        {"token": "opaque", "logprob": -0.1, "bytes": [104, 105]},
+        {"token": {"nested": "opaque"}, "logprob": -0.1},
+        {"token": "opaque", "logprob": -0.1, "extra": 1},
+        {"token": "opaque", "logprob": True},
+        {"token": "opaque", "logprob": float("nan")},
+        {"token": "opaque", "logprob": -0.1, "top_logprobs": [{"token": "x", "logprob": -0.1, "extra": 1}]},
+    ):
+        assert "opaque" not in str(redact_value(bad_lp)), bad_lp

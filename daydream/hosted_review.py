@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from daydream.backends import AgentRequest, BackendExecutionInput, PiSettings
+from daydream.producer_provenance import RunTelemetryIdentity
 from daydream.review_profile import ResolvedProfile
 
 if TYPE_CHECKING:
@@ -130,6 +131,7 @@ class HostedReviewPolicy:
     backend: str = "pi"
     provider: str = "nous"
     model: str = "deepseek/deepseek-v4.1-flash-1017"
+    telemetry: RunTelemetryIdentity | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
@@ -165,6 +167,8 @@ class HostedReviewPolicy:
             raise UnsupportedHostedPolicy("Hosted output_dir must be initially absent; select a unique run destination")
         if not isinstance(self.profile, ResolvedProfile):
             raise UnsupportedHostedPolicy("Hosted review requires an explicitly resolved operator profile")
+        if self.telemetry is not None and not isinstance(self.telemetry, RunTelemetryIdentity):
+            raise UnsupportedHostedPolicy("Hosted review telemetry must be a RunTelemetryIdentity or None")
         environment = dict(self.environment)
         environment.update(HOME=str(self.agent_dir), PI_CODING_AGENT_DIR=str(self.agent_dir), PI_PROVIDER=self.provider)
         execution = BackendExecutionInput.from_environment(environment, backend="pi")
