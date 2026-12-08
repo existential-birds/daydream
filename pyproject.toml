@@ -161,6 +161,8 @@ combine-as-imports = true
 [tool.complexipy]
 paths = ["daydream", "packages"]
 max-complexity-allowed = 12
+# Zero allowlist: a snapshot file is never honoured (#2070).
+snapshot-ignore = true
 quiet = false
 failed = true
 
