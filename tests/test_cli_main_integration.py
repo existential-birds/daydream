@@ -16,7 +16,6 @@ from typing import Any
 import pytest
 
 from daydream import cli
-from daydream.artifacts.workspace_owner import operational_worktree_root, resolve_private_workspace_owner
 from tests.harness.git_helpers import git
 from tests.harness.stub_backend import force_interactive, install_stub_backend, silence
 

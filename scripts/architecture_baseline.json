@@ -8,7 +8,7 @@
     "daydream/training/harvest.py": 938,
     "daydream/training/labeler_signals.py": 590,
     "daydream/workspace.py": 467,
-    "packages/daydream-improve/src/daydream_improve/audit.py": 467,
+    "packages/daydream-improve/src/daydream_improve/audit.py": 461,
     "packages/daydream-improve/src/daydream_improve/models.py": 533,
     "packages/daydream-improve/src/daydream_improve/recon.py": 512
   },
@@ -16,7 +16,6 @@
     "daydream/bot_manifest.py::_ManifestListener.serve": 63,
     "daydream/bot_setup.py::_check_workflows": 61,
     "daydream/bot_setup.py::run_setup": 91,
-    "daydream/cli.py::main": 66,
     "daydream/commands/review.py::_build_main_parser": 181,
     "daydream/commands/search.py::search_repository": 66,
     "daydream/dataset.py::_run_envelope": 120,
