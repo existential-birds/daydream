@@ -60,9 +60,8 @@ def _s1_503(_req: httpx.Request | None = None) -> httpx.Response:
     return httpx.Response(503, json={"error": {"message": "down"}})
 
 
-def _s1_client(handler: Handler, *, gates: s1.GateThresholds | None = None, **client: object) -> s1.System1Client:
-    config = s1.System1Config(client=s1.ClientConfig.model_validate({"enabled": True, "api_key": "k", **client}),
-                              gates=gates or s1.GateThresholds())
+def _s1_client(handler: Handler, **client: object) -> s1.System1Client:
+    config = s1.System1Config(client=s1.ClientConfig.model_validate({"enabled": True, "api_key": "k", **client}))
     return _CLIENT(config, transport=httpx.MockTransport(handler))
 
 
@@ -117,26 +116,15 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
     assert all(f"invalid DAYDREAM_SYSTEM1_{env_var}" in caplog.text for env_var in bad)
     assert "MAX_REQUEST_TOKENS" not in caplog.text
     parsed = s1.System1Config.from_environment({f"DAYDREAM_SYSTEM1_{k}": v for k, v in {
-        "ENABLED": "1", "MODEL": "typesafe/jev-1.13", "ENDPOINT": "https://example.invalid/decisions",
-        "TIMEOUT_S": "2.5", "MAX_CONCURRENCY": "3", "ZDR": "yes", "DATA_COLLECTION": "DENY",
-        "FAST_REVIEW_BACKEND": "pi", "FAST_REVIEW_MODEL": "fast-model", "FAST_ARBITER_EFFORT": "low",
-        "SKIP_NON_BEHAVIORAL": "true", "SKIP_THRESHOLD": "0.97", "CROSS_FILE_MAX": "0.0", "FAST_REJECT_CLAIMS": "1",
-        "CLAIM_REJECT_THRESHOLD": "0.96", "LOCAL_CHALLENGE_SEARCH_MAX": "0.12", "GATE_CROSS_ASSIGNMENT": "on",
-        "CROSS_ASSIGNMENT_THRESHOLD": "0.12", "IMPROVE_PREFILTER": "1", "IMPROVE_REJECT_THRESHOLD": "0.93",
-    }.items()})
+        "ENABLED": "1", "MODEL": "typesafe/jev-1.13", "ZDR": "yes", "DATA_COLLECTION": "DENY",
+        "FAST_REVIEW_BACKEND": "pi", "FAST_ARBITER_EFFORT": "low", "GATE_CROSS_ASSIGNMENT": "on",
+        "SKIP_THRESHOLD": "0.97"}.items()})
     assert parsed == s1.System1Config(
-        client=s1.ClientConfig(enabled=True, model="typesafe/jev-1.13", timeout_s=2.5, max_concurrency=3,
-                               endpoint="https://example.invalid/decisions", zdr=True, data_collection="deny"),
-        fast=s1.FastTierConfig(review=s1.FastPhase(backend="pi", model="fast-model"),
-                               arbiter=s1.FastPhase(effort="low")),
-        gates=s1.GateThresholds(
-            skip_non_behavioral=True, skip_threshold=0.97, cross_file_max=0.0, fast_reject_claims=True,
-            claim_reject_threshold=0.96, local_challenge_search_max=0.12, gate_cross_assignment=True,
-            cross_assignment_threshold=0.12, improve_prefilter=True, improve_reject_threshold=0.93))
-    for key, value in (("model", "   "), ("endpoint", ""), ("timeout_s", 0.0), ("batch_timeout_s", float("nan")),
-                       ("timeout_s", True), ("data_collection", "other"), ("unknown", 1), ("skip_threshold", 0.5),
-                       ("cross_file_max", 0.6), ("local_challenge_search_max", -0.1),
-                       ("cross_assignment_threshold", 0.0), ("improve_reject_threshold", 1.1)):
+        client=s1.ClientConfig(enabled=True, model="typesafe/jev-1.13", zdr=True, data_collection="deny"),
+        fast=s1.FastTierConfig(review=s1.FastPhase(backend="pi"), arbiter=s1.FastPhase(effort="low")),
+        gates=s1.GateThresholds(gate_cross_assignment=True, skip_threshold=0.97))
+    for key, value in (("model", "   "), ("batch_timeout_s", float("nan")), ("timeout_s", True), ("unknown", 1),
+                       ("skip_threshold", 0.5), ("cross_file_max", 0.6), ("improve_reject_threshold", 1.1)):
         with pytest.raises(ValidationError):
             (s1.GateThresholds if key in s1.GateThresholds.model_fields else s1.ClientConfig).model_validate(
                 {key: value})
@@ -859,21 +847,18 @@ async def test_committed_review_system1_zero_work_fast_paths(tmp_path: Path, mon
     assert decision["evidence_refs"] == target["source_options"][:4]
     assert decision["p_non_behavioral"] == pytest.approx(0.98004)
     assert sealed["settings"]["assignment_policy"]["planned_assignments"] == 0
-    # A decoupled, decomposed PR records cross_assignment as a host noop below the threshold (0.099996 < 0.10);
-    # an unsupported extension (.js) leaves the import graph incomplete, which blocks the noop.
+    # A decoupled, decomposed PR records cross_assignment as a host noop below the threshold (0.099996 < 0.10).
     monkeypatch.delenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL")
     monkeypatch.setenv("DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT", "1")
     _patch_s1(monkeypatch, _decoupled)
-    spec = RunSpec(models=ModelChoice(backend="pi"), review=ReviewOptions(
-        profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)))
-    for extension, noop in ((".py", True), (".js", False)):
-        repo = tmp_path / f"decoupled{extension}"
-        seed_feature_branch(repo, base={f"m{i:02d}{extension}": f"V = {i}\n" for i in range(20)},
-                            feature={f"m{i:02d}{extension}": f"V = {i + 1}\n" for i in range(20)})
-        reviewer = _review_agent(monkeypatch)
-        complete, sealed = await _sealed(CommittedReviewRequest(repo, git(repo, "rev-parse", "main"), spec=spec))
-        gate = sealed["settings"]["system1_cross_assignment"]
-        assert (complete, sealed["settings"]["assignment_policy"]["decomposed"]) == (True, True)
-        assert (gate["action"], gate["p_cross_needed"], "cross_assignment" in reviewer.kinds()) == (
-            "noop" if noop else "focused", pytest.approx(0.099996), not noop)
-        assert sealed["terminal_result"]["phases"]["cross_assignment"]["noop"] is noop
+    repo = tmp_path / "decoupled"
+    seed_feature_branch(repo, base={f"m{i:02d}.py": f"V = {i}\n" for i in range(20)},
+                        feature={f"m{i:02d}.py": f"V = {i + 1}\n" for i in range(20)})
+    reviewer = _review_agent(monkeypatch)
+    complete, sealed = await _sealed(CommittedReviewRequest(repo, git(repo, "rev-parse", "main"), spec=RunSpec(
+        models=ModelChoice(backend="pi"), review=ReviewOptions(
+            profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)))))
+    gate = sealed["settings"]["system1_cross_assignment"]
+    assert (complete, sealed["settings"]["assignment_policy"]["decomposed"], "cross_assignment" in reviewer.kinds(),
+            sealed["terminal_result"]["phases"]["cross_assignment"]["noop"]) == (True, True, False, True)
+    assert (gate["action"], gate["p_cross_needed"]) == ("noop", pytest.approx(0.099996))

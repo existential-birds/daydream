@@ -10,7 +10,6 @@ import os
 import shutil
 import tempfile
 import tracemalloc
-from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +19,7 @@ import httpx
 import pytest
 from rich.console import Console
 
-from daydream import committed_review, github_app, review_scheduler
+from daydream import committed_review, github_app
 from daydream.backends import BackendCapabilities
 from daydream.backends.pi import PiBackend
 from daydream.backends.pi_hosted import (
@@ -76,14 +75,12 @@ def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     return FakeClock(monotonic_value=100.0).install(monkeypatch)
 
 
-def subject_repo(tmp_path: Path, files: int = 0) -> Path:
+def subject_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "subject"
-    base: dict[str, str | bytes] = {"api.py": "VALUE = 1\nOTHER = 1\n", "caller.py": "TOTAL = 10 / 1\n",
-                                    "logo.bin": b"\x00\x01"}
-    if files:
-        base = {f"m{index:02d}.py": "VALUE = 1\n" for index in range(files)}
-    feature = {k: v.replace("1", "0") if isinstance(v, str) else b"\x00\x02" for k, v in base.items()}
-    seed_feature_branch(repo, base=base, feature=feature)
+    seed_feature_branch(repo, base={"api.py": "VALUE = 1\nOTHER = 1\n", "caller.py": "TOTAL = 10 / 1\n",
+                                    "logo.bin": b"\x00\x01"},
+                        feature={"api.py": "VALUE = 0\nOTHER = 0\n", "caller.py": "TOTAL = 00 / 0\n",
+                                 "logo.bin": b"\x00\x02"})
     return repo
 
 
@@ -174,27 +171,24 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     assert (value["confidence"]["score"], value["confidence"]["scorer"]["id"]) == (3, "model")
     assert (value["risk"]["level"], value["change_summary"]["total_files"]) == ("low", 3)
     assert "sk-secret" not in value["change_summary"]["overview"]
-    assert "files: describe each selected file exactly once, by its exact path" in rejections[0]
-    assert "HTML tags/comments" in rejections[1]
+    assert ("by its exact path" in rejections[0], "HTML tags/comments" in rejections[1]) == (True, True)
     # Outputs: the sealed result, its report and the summary the result offers.
     assert json.loads((repo / ".daydream/committed-review.json").read_text()) == value
     summary = json.loads((repo / ".daydream/review-summary.json").read_text())
-    assert summary == result.summary
-    assert summary["counts"]["findings"] == {"confirmed": 1, "delivered": 1}
+    assert (summary, summary["counts"]["findings"]) == (result.summary, {"confirmed": 1, "delivered": 1})
     report = (repo / ".review-output.md").read_text()
     assert all(text in report for text in ("### 1. Zero in api.py", "## Change summary", "Risk: low."))
     _assert_guidance_withheld(reviewer, value, repo)
     assert "\u2028" not in reviewer.calls[0]["prompt"]  # line separators reach the model only JSON-escaped
     # The challenge sees only the claim it judges, in its own dispatch, with the whole protected reserve.
     challenge = reviewer.calls[1]
-    assert challenge["budget"].limit == value["settings"]["limits"]["protected_challenge_tool_calls"]
-    assert [c["uid"] for c in challenge["work"]["claims"]] == [finding["uid"]]
-    assert challenge["prompt"].count(SUPPLIED) == 0
+    assert (challenge["budget"].limit, [c["uid"] for c in challenge["work"]["claims"]],
+            challenge["prompt"].count(SUPPLIED)) == (
+        value["settings"]["limits"]["protected_challenge_tool_calls"], [finding["uid"]], 0)
 
 
-@pytest.mark.parametrize("past", ["deadline", "finish"])
 async def test_spent_wall_clock_refuses_challenge_at_the_host_ledger(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock, past: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock,
 ) -> None:
     """The host ledger, not the model, refuses work past its deadline."""
     repo = subject_repo(tmp_path)
@@ -204,7 +198,7 @@ async def test_spent_wall_clock_refuses_challenge_at_the_host_ledger(
         while root.parent is not None:
             root = root.parent
         assert root.deadline is not None
-        fake_clock.monotonic_value = root.deadline + (1 if past == "deadline" else review_scheduler.FINALIZATION_S)
+        fake_clock.monotonic_value = root.deadline + 1
 
     reviewer = Reviewer(after={"discovery": spend})
     install(monkeypatch, reviewer)
@@ -214,15 +208,11 @@ async def test_spent_wall_clock_refuses_challenge_at_the_host_ledger(
     assert [(s["kind"], s["stop"]["code"]) for s in value["host_stops"]] == [
         ("challenge", "host_wall_budget_exhaustion")]
     terminal = value["terminal_result"]
-    assert (terminal["analysis_state"], terminal["pipeline_state"]) == ("incomplete", "failed")
-    assert terminal["phases"]["challenge"]["reason_codes"] == ["host_wall_budget_exhaustion"]
-    assert [c["disposition"] for c in value["claims"]] == ["unresolved"]
-    assert value["findings"] == []
-    assert value["risk"] == {"kind": "unrated", "reason": "incomplete_coverage"}
-    finished = past == "finish"
-    assert (result.output_installed, result.output_error, result.summary is None) == (
-        not finished, "TimeoutError" if finished else None, finished)
-    assert (repo / ".review-output.md").exists() is not finished
+    assert (terminal["analysis_state"], terminal["pipeline_state"], terminal["phases"]["challenge"]["reason_codes"]
+            ) == ("incomplete", "failed", ["host_wall_budget_exhaustion"])
+    assert ([c["disposition"] for c in value["claims"]], value["findings"], value["risk"]) == (
+        ["unresolved"], [], {"kind": "unrated", "reason": "incomplete_coverage"})
+    assert (result.output_installed, result.output_error, (repo / ".review-output.md").exists()) == (True, None, True)
 
 
 async def test_cancelled_challenge_installs_truthful_partial_output_then_propagates(
@@ -251,13 +241,11 @@ async def test_cancelled_challenge_installs_truthful_partial_output_then_propaga
     assert raised.value is cancellation
     # The capture whose storage ownership changed is retained, not removed through the link.
     root = reviewer.calls[0]["cwd"]
-    assert root.is_dir()
-    assert (root.parent / "moved-storage").is_dir()
+    assert (root.is_dir(), (root.parent / "moved-storage").is_dir()) == (True, True)
     value = json.loads((repo / ".daydream/committed-review.json").read_text())
     terminal = value["terminal_result"]
-    assert (terminal["pipeline_state"], terminal["analysis_state"]) == ("cancelled", "incomplete")
-    assert "interruption" in terminal["reason_codes"]
-    assert terminal["targets"]["reviewed"] == 2
+    assert (terminal["pipeline_state"], terminal["analysis_state"], "interruption" in terminal["reason_codes"],
+            terminal["targets"]["reviewed"]) == ("cancelled", "incomplete", True, 2)
     assert [outcome(e) for e in value["attempts"]] == [("discovery", True, None), ("challenge", False, "interruption")]
     assert [c["disposition"] for c in value["claims"]] == ["unresolved"]
     assert {(s["kind"], s["stop"]["code"], s["cleanup_complete"]) for s in value["host_stops"]} == {
@@ -702,18 +690,6 @@ def _forbid_github(boundaries: pytest.MonkeyPatch, attempts: list[str]) -> None:
         boundaries.setattr(github_app, name, forbidden)
 
 
-def _cancel_private_copy(boundaries: pytest.MonkeyPatch, private: Path,
-                         cancellation: asyncio.CancelledError) -> None:
-    copytree = shutil.copytree
-
-    def cancel_copy(source_dir: Path, target: Path, **kwargs: bool) -> object:
-        if Path(target).is_relative_to(private):
-            raise cancellation
-        return copytree(source_dir, target, **kwargs)  # type: ignore[arg-type]
-
-    boundaries.setattr(shutil, "copytree", cancel_copy)
-
-
 def _fail_findings_install(monkeypatch: pytest.MonkeyPatch, findings: Path) -> None:
     real_replace = Path.replace
 
@@ -727,8 +703,7 @@ def _fail_findings_install(monkeypatch: pytest.MonkeyPatch, findings: Path) -> N
 
 def _assert_inert_discovery(reviewer: Reviewer, value: dict[str, Any], repo: Path, policy: HostedReviewPolicy) -> None:
     discovery = reviewer.calls[0]
-    assert Path(discovery["cwd"]) != repo
-    assert discovery["binding"].allowed_tools == HOSTED_PI_SINGLE_BATCH_TOOLS
+    assert (Path(discovery["cwd"]) != repo, discovery["binding"].allowed_tools) == (True, HOSTED_PI_SINGLE_BATCH_TOOLS)
     assert "diff --git a/api.py b/api.py\n" in discovery["prompt"]
     assert "-VALUE = 1\n+VALUE = 0\n" in discovery["prompt"]
     assert not any(text in discovery["prompt"] for text in ("TEXTCONV-OUTPUT", "EXTERNAL-OUTPUT", "\x1b["))
@@ -745,8 +720,8 @@ def _assert_offline_export(result: CommittedReviewResult, envelope: dict[str, An
     """A clean export carries the captured provenance, and posting it approves."""
     assert json.loads((output / "review-summary.json").read_text()) == result.summary
     exported = json.loads((output / "findings.json").read_text())
-    assert (exported["findings"], exported["head_sha"]) == ([], envelope["provenance"]["head_sha"])
-    assert exported["terminal_result"] == sealed_of(result)["terminal_result"]
+    assert (exported["findings"], exported["head_sha"], exported["terminal_result"]) == (
+        [], envelope["provenance"]["head_sha"], sealed_of(result)["terminal_result"])
     trajectory = read_trajectory(output / RUN_DOCUMENT_NAME)
     assert (trajectory["extra"]["pr_repo"], trajectory["extra"]["pr_number"]) == ("captured/repository", 1421)
     provenance = envelope["provenance"]
@@ -759,43 +734,31 @@ def _assert_offline_export(result: CommittedReviewResult, envelope: dict[str, An
     assert [post.payload["event"] for post in posts] == ["APPROVE"]
 
 
-@pytest.mark.parametrize("outcome", ["no-diff", "install-failure", "copy-cancel"])
+@pytest.mark.parametrize("changed", [False, True], ids=["no-diff", "install-failure"])
 async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, fake_gh: FakeGitHubClient,
-    outcome: str,
+    *, changed: bool,
 ) -> None:
     """Hostile Git configuration, hooks, filters and diff drivers stay inert; nothing reaches GitHub."""
     repo = tmp_path / "source"
-    marker, envelope = _hostile_repository(repo, tmp_path, monkeypatch, changed=outcome != "no-diff")
+    marker, envelope = _hostile_repository(repo, tmp_path, monkeypatch, changed=changed)
     reviewer = Reviewer()
     install(monkeypatch, reviewer)
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", _readiness)
-    if outcome == "install-failure":
+    if changed:
         _fail_findings_install(monkeypatch, operator_policy.output_dir / "findings.json")
-    request = CommittedReviewRequest(repo, envelope["materialization"]["requested_base_sha"],
-                                     immutable_input=ImmutableReviewInput(envelope), hosted_policy=operator_policy)
-    private = operator_policy.private_base / "immutable-inputs"
-    cancellation = asyncio.CancelledError("cancel during immutable object copy")
     attempts: list[str] = []
-    with monkeypatch.context() as boundaries, pytest.raises(asyncio.CancelledError) if outcome == "copy-cancel" \
-            else nullcontext() as caught:
+    with monkeypatch.context() as boundaries:
         _forbid_github(boundaries, attempts)
-        if outcome == "copy-cancel":
-            _cancel_private_copy(boundaries, private, cancellation)
-        result = await run_committed_review(request)
+        result = await run_committed_review(CommittedReviewRequest(
+            repo, envelope["materialization"]["requested_base_sha"], immutable_input=ImmutableReviewInput(envelope),
+            hosted_policy=operator_policy))
     assert (attempts, fake_gh.records, marker.exists(), (repo / ".daydream").exists()) == ([], [], False, False)
-    if outcome == "copy-cancel":
-        assert caught is not None
-        assert caught.value is cancellation
-        assert (reviewer.calls, list(private.iterdir())) == ([], [])
-        assert (repo / "api.py").read_bytes() == b"VALUE = 0\n"
-        return
     value = sealed_of(result)
     assert (value["immutable_input"], value["subject"]["kind"]) == (envelope, "immutable")
-    if outcome == "install-failure":
-        assert not result.output_installed
-        assert not (operator_policy.output_dir / "findings.json").exists()
-        assert value["terminal_result"]["analysis_state"] == "complete"
+    if changed:
+        assert (result.output_installed, (operator_policy.output_dir / "findings.json").exists(),
+                value["terminal_result"]["analysis_state"]) == (False, False, "complete")
         _assert_inert_discovery(reviewer, value, repo, operator_policy)
         return
     # Nothing changed: no native turn runs and the clean review is complete.

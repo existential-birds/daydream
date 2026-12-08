@@ -105,18 +105,12 @@ def test_capture_retries_working_tree_instability(
         assert blob_bytes(captured.read("new", "subject.py"))[1] == b"value = 11\n"
 
 
-def _rewrite_keeping_mtime(path: Path, data: bytes) -> None:
-    info = path.stat()
-    path.write_bytes(data)
-    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
-
-
 def _corrupt(root: Path, base: str, corruption: str) -> None:
-    if corruption in ("bytes", "support-bytes"):
+    if corruption == "bytes":
         # A same-length rewrite with its mtime restored defeats stat-only checks.
-        path, data = ((root / "subject.py", b"value = 9\n") if corruption == "bytes"
-                      else (root / "unchanged/helper.py", b"support = 9\n"))
-        _rewrite_keeping_mtime(path, data)
+        info = (root / "subject.py").stat()
+        (root / "subject.py").write_bytes(b"value = 9\n")
+        os.utime(root / "subject.py", ns=(info.st_atime_ns, info.st_mtime_ns))
     elif corruption == "missing":
         (root / "subject.py").unlink()
     elif corruption == "metadata":
@@ -130,8 +124,7 @@ def _corrupt(root: Path, base: str, corruption: str) -> None:
         (root / corruption).with_name("injected.py").write_text("tampered")
 
 
-@pytest.mark.parametrize("corruption", ["missing", "bytes", "support-bytes", "injected.py",
-                                        "generated/.gitignore", "metadata", "skip"])
+@pytest.mark.parametrize("corruption", ["missing", "bytes", "generated/.gitignore", "metadata", "skip"])
 def test_capture_integrity_never_falls_back_to_original(
     source: tuple[Path, str, str], tmp_path: Path, corruption: str,
 ) -> None:

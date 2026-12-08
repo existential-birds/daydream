@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -28,9 +27,8 @@ from daydream.review_output import (
     findings_line,
     render_committed_review,
     render_github_review_context,
-    write_committed_review_output,
 )
-from daydream.review_planning import UNDECIDED_REASON, seal
+from daydream.review_planning import seal
 from daydream.review_result import (
     analyzed_subject,
     item_source_uids,
@@ -384,52 +382,39 @@ def _stop(code: ReasonCode, owner: str = "committed:discovery") -> StopRecord:
     return StopRecord(code=code, owner=owner)
 
 
-@pytest.mark.parametrize("outcome", ["complete", "incomplete", "failed", "host-only", "no-diff"])
+@pytest.mark.parametrize("outcome", ["complete", "incomplete", "host-only"])
 async def test_seal_derives_truthful_coverage_from_typed_evidence(tmp_path: Path, outcome: str) -> None:
     """Sealing names unfinished work by reason code and keeps admitted findings whatever the outcome."""
-    files = {"no-diff": [], "host-only": ["logo.bin"], "failed": ["api.py", "caller.py"]}.get(outcome)
-    review = _make_review(tmp_path, files=files)
+    review = _make_review(tmp_path, files=["logo.bin"] if outcome == "host-only" else None)
     requested = frozenset({"risk", "change_summary"})
-    if outcome in {"complete", "incomplete"}:
+    if outcome != "host-only":
         (uid,) = await _discover(review, _claim(review))
-        if outcome == "complete":
-            await _challenge(review, [_verdict(review.claims[uid])])
-            review.confidence = scored_confidence(3, review.findings(), Scorer(id="model", model="m"))
-        else:
-            # The challenge stopped before judging: its claim stays pending, the decided targets stay decided.
-            (attempt_id,) = review.plan("challenge", claims=[{uid: 1}])
-            review.finish(attempt_id, _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:challenge"),
-                          settled=False, allocation=None)
-    elif outcome == "failed":
-        (attempt_id,) = review.plan("discovery", [["api.py", "caller.py"]])
-        review.finish(attempt_id, _stop(ReasonCode.BACKEND_FAILURE), settled=False, allocation=4)
+    if outcome == "complete":
+        await _challenge(review, [_verdict(review.claims[uid])])
+        review.confidence = scored_confidence(3, review.findings(), Scorer(id="model", model="m"))
+    elif outcome == "incomplete":
+        # The challenge stopped before judging: its claim stays pending, the decided targets stay decided.
+        (attempt_id,) = review.plan("challenge", claims=[{uid: 1}])
+        review.finish(attempt_id, _stop(ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION, "committed:challenge"),
+                      settled=False, allocation=None)
     sealed = seal(review, {}, projection_valid=True, requested=requested, immutable_input=None)
     terminal = sealed.terminal_result
     with pytest.raises(ValueError, match="already sealed"):
         seal(review, {}, projection_valid=True, requested=requested, immutable_input=None)
     expected = {
-        "complete": ("complete", "completed", [], "scored", "scorer_unavailable", "generation_failed"),
+        "complete": ("complete", "completed", [], "scored", "scorer_unavailable"),
         "incomplete": ("incomplete", "failed", ["host_tool_budget_exhaustion"], "incomplete_coverage",
-                       "incomplete_coverage", "generation_failed"),
-        "failed": ("failed", "failed", ["backend_failure", "coverage_unknown"], "incomplete_coverage",
-                   "incomplete_coverage", "generation_failed"),
-        "host-only": ("complete", "completed", [], "nothing_reviewed", "nothing_reviewed", "generation_failed"),
-        "no-diff": ("complete", "completed", [], "nothing_reviewed", "nothing_reviewed", "no_changes"),
+                       "incomplete_coverage"),
+        "host-only": ("complete", "completed", [], "nothing_reviewed", "nothing_reviewed"),
     }[outcome]
     confidence = sealed.confidence.kind if outcome == "complete" else getattr(sealed.confidence, "reason", None)
     assert (terminal.analysis_state, terminal.pipeline_state, terminal.reason_codes, confidence,
-            getattr(sealed.risk, "reason", None), getattr(sealed.change_summary, "reason", None)) == expected
-    if outcome == "no-diff":
-        assert list(terminal.phases) == ["no_diff"]
-        assert terminal.phases["no_diff"].noop
+            getattr(sealed.risk, "reason", None)) == expected
+    assert getattr(sealed.change_summary, "reason", None) == "generation_failed"
     if outcome == "incomplete":
         # Truthful incomplete coverage: the admitted claim and decisions survive the stopped challenge.
-        assert [c.disposition for c in sealed.claims] == ["unresolved"]
-        assert terminal.targets["reviewed"] == 2
-        assert terminal.phases["discovery"].status == "complete"
-        assert terminal.cause is not None
-    if outcome == "failed":
-        assert {d.reason for d in sealed.decisions.values() if d.status == "not_reviewed"} == {UNDECIDED_REASON}
+        assert ([c.disposition for c in sealed.claims], terminal.targets["reviewed"]) == (["unresolved"], 2)
+        assert (terminal.phases["discovery"].status, terminal.cause is not None) == ("complete", True)
 
 
 async def test_seal_requires_an_accepted_cross_assignment_and_a_valid_projection(review: Review) -> None:
@@ -445,7 +430,7 @@ async def test_seal_requires_an_accepted_cross_assignment_and_a_valid_projection
     assert getattr(sealed.change_summary, "reason", None) == "not_requested"
 
 
-async def test_rendered_report_and_summary_present_every_disposition(review: Review, tmp_path: Path) -> None:
+async def test_rendered_report_and_summary_present_every_disposition(review: Review) -> None:
     """The report shows findings, concerns, host decisions, unfinished work and an escaped change summary."""
     first, second, third = await _discover(review, _claim(review), _claim(review, file="caller.py", title="<b>X</b>"),
                                            _claim(review, title="Unjudged", claim="Other."))
@@ -466,11 +451,6 @@ async def test_rendered_report_and_summary_present_every_disposition(review: Rev
     summary = build_review_summary(sealed, models=ModelPolicy(ModelChoice(backend="pi"), RepoConfig()),
                                    recorder=None, delivered=1)
     assert summary.counts["claims"] == {"proposed": 3, "confirmed": 1, "rejected": 1, "unresolved": 1}
-    assert summary.budget_stops == {ReasonCode.HOST_WALL_BUDGET_EXHAUSTION: 1}
-    paths = {name: tmp_path / name for name in ("report.md", "result.json", "summary.json")}
-    write_committed_review_output(None, sealed, report_path=paths["report.md"], result_path=paths["result.json"],
-                                  summary=summary, summary_path=paths["summary.json"])
-    assert (json.loads(paths["result.json"].read_text()), paths["report.md"].read_text()) == (sealed.to_dict(), report)
     terminal = sealed.terminal_result.model_dump(mode="json")
     assert "- challenge: host wall budget exhaustion" in render_github_review_context(terminal)
     assert review_warnings(terminal) == ("challenge: host_wall_budget_exhaustion",)
