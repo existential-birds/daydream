@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -18,43 +18,62 @@ from tests.harness.trajectory import make_recorder, observe_text_and_result
 from tools.harbor_export.atif import TrajectoryValidator
 from tools.harbor_export.harbor import AtifExportError, main
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from daydream.evidence.documents import RunWriteSnapshot
+    from daydream.evidence.recorder import EvidenceRecorder
+
 
 def _fail_text_policy(_text: str, _literals: object = ()) -> str:
     raise RuntimeError("boom")
+
+
+async def _forked_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A finished run with a redacted fork, an empty fork and a nested challenge fork."""
+    run_dir = tmp_path / "runs" / "run"
+    recorder = make_recorder(tmp_path, path=run_document_path(run_dir), session_id="run", artifact_run_dir=run_dir)
+    async with recorder, dispatch_scope(recorder, phase=DaydreamPhase.REVIEW, descriptors=["a"]) as dispatch, \
+            fork_scope(recorder, "a", dispatch) as child:
+        async with child.invocation(phase=DaydreamPhase.REVIEW) as invocation:
+            invocation.observe(RequestEvent(
+                prompt="p", system_prompt="sys TOKEN=sk-harbor-prompt-secret",
+                tools=[{"name": "read", "description": "Read", "parameters": {"type": "object"}}],
+                controls=RequestControls(backend="pi", read_only=True)))
+            invocation.observe(UsageEvent("turn", TokenUsage(10, 2), message_id="m", model_name="model-a"))
+            observe_text_and_result(invocation, "child review OPENAI_API_KEY=sk-harbor-step-secret")
+            with monkeypatch.context() as patcher:
+                patcher.setattr("daydream.redaction._redact_plain", _fail_text_policy)
+                observe_text_and_result(invocation, "failed step sk-harbor-fail-secret")
+        async with fork_scope(child, "nested"):
+            pass  # A fork that records no step keeps no document.
+        async with fork_scope(child, "challenge") as nested, \
+                nested.invocation(phase=DaydreamPhase.CHALLENGE) as invocation:
+            observe_text_and_result(invocation, "nested challenge")
+    return run_dir
+
+
+def _validated_export(source: Path, out: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Export *source*, validate every file as ATIF, and return the root and flat subagent files."""
+    assert main([str(source), str(out)]) == 0
+    validator = TrajectoryValidator()  # type: ignore[no-untyped-call]
+    root = json.loads((out / "trajectory.json").read_text())
+    subagents = {path.name: json.loads(path.read_text()) for path in out.glob("trajectory.subagent-*.json")}
+    for document in (root, *subagents.values()):
+        assert validator.validate(document, validate_images=False), validator.errors
+    return root, subagents
 
 
 async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Forks nest under their parents for usage, exist once as flat files for traces, and validate as ATIF."""
-    run_dir = tmp_path / "runs" / "run"
-    recorder = make_recorder(tmp_path, path=run_document_path(run_dir), session_id="run", artifact_run_dir=run_dir)
-    async with recorder:
-        async with dispatch_scope(recorder, phase=DaydreamPhase.REVIEW, descriptors=["a"]) as dispatch:
-            async with fork_scope(recorder, "a", dispatch) as child:
-                async with child.invocation(phase=DaydreamPhase.REVIEW) as invocation:
-                    invocation.observe(RequestEvent(
-                        prompt="p",
-                        system_prompt="sys TOKEN=sk-harbor-prompt-secret",
-                        tools=[{"name": "read", "description": "Read", "parameters": {"type": "object"}}],
-                        controls=RequestControls(backend="pi", read_only=True),
-                    ))
-                    invocation.observe(UsageEvent("turn", TokenUsage(10, 2), message_id="m", model_name="model-a"))
-                    observe_text_and_result(invocation, "child review OPENAI_API_KEY=sk-harbor-step-secret")
-                    with monkeypatch.context() as patcher:
-                        patcher.setattr("daydream.redaction._redact_plain", _fail_text_policy)
-                        observe_text_and_result(invocation, "failed step sk-harbor-fail-secret")
-                async with fork_scope(child, "nested"):
-                    pass  # A fork that records no step keeps no document.
-                async with fork_scope(child, "challenge") as nested:
-                    async with nested.invocation(phase=DaydreamPhase.CHALLENGE) as invocation:
-                        observe_text_and_result(invocation, "nested challenge")
-    out = tmp_path / "export"
-    assert main([str(run_dir), str(out)]) == 0
-    root = json.loads((out / "trajectory.json").read_text())
-    subagents = {path.name: json.loads(path.read_text()) for path in out.glob("trajectory.subagent-*.json")}
-    assert "sk-harbor-" not in json.dumps(root) and "sk-harbor-" not in json.dumps(subagents)
-    assert root["schema_version"] == "ATIF-v1.7" and [step["llm_call_count"] for step in root["steps"]] == [0]
+    run_dir = await _forked_run(tmp_path, monkeypatch)
+    root, subagents = _validated_export(run_dir, tmp_path / "export")
+    assert "sk-harbor-" not in json.dumps(root)
+    assert "sk-harbor-" not in json.dumps(subagents)
+    assert root["schema_version"] == "ATIF-v1.7"
+    assert [step["llm_call_count"] for step in root["steps"]] == [0]
     (fork,) = root["subagent_trajectories"]
     assert [nested["trajectory_id"] for nested in fork["subagent_trajectories"]] == ["run:challenge"]
     assert sorted(document["trajectory_id"] for document in subagents.values()) == [
@@ -81,70 +100,47 @@ async def test_export_embeds_forks_once_and_writes_flat_subagent_files(
     assert "request_contexts" not in nested_exported["extra"]
     assert "redacted" not in nested_exported["steps"][0]["extra"]
 
-    # Exporting directly from multi-fork run-record.jsonl produces identical validated ATIF output.
+
+
+async def test_run_records_export_like_their_run_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A multi-fork run record exports the same ATIF; a partial one keeps completed fork steps and metrics."""
+    run_dir = await _forked_run(tmp_path, monkeypatch)
     doc_paths = [run_document_path(run_dir), *sorted(siblings_directory(run_dir).glob("*.jsonl"))]
-    portable_docs = []
-    for doc_path in doc_paths:
-        raw_bytes = doc_path.read_bytes()
-        view = read_document_view(raw_bytes)
-        portable_docs.append(portable_evidence_document(
-            raw_bytes, trajectory_id=view["trajectory_id"], session_id="run",
-        ))
+    portable_docs = [portable_evidence_document(raw, trajectory_id=str(read_document_view(raw)["trajectory_id"]),
+                                                session_id="run") for raw in (path.read_bytes() for path in doc_paths)]
     record_path = tmp_path / "run-record.jsonl"
-    write_run_record_stream(
-        record_path,
-        run_record(run_id="run", trajectories={"status": "available", "value": {
-            "root_trajectory_id": "run", "status": "complete", "cutoff_at": "2026-10-04T12:01:00Z"}}),
-        portable_docs,
-    )
-    out_from_record = tmp_path / "export-record"
-    assert main([str(record_path), str(out_from_record)]) == 0
-    validator = TrajectoryValidator()  # type: ignore[no-untyped-call]
-    rec_root = json.loads((out_from_record / "trajectory.json").read_text())
-    rec_subs = {p.name: json.loads(p.read_text()) for p in out_from_record.glob("trajectory.subagent-*.json")}
-    assert validator.validate(rec_root, validate_images=False), validator.errors
-    assert all(validator.validate(doc, validate_images=False) for doc in rec_subs.values())
+    write_run_record_stream(record_path, run_record(run_id="run", trajectories={"status": "available", "value": {
+        "root_trajectory_id": "run", "status": "complete", "cutoff_at": "2026-10-04T12:01:00Z"}}), portable_docs)
+    rec_root, rec_subs = _validated_export(record_path, tmp_path / "export-record")
     assert rec_root["schema_version"] == "ATIF-v1.7"
     assert sorted(doc["trajectory_id"] for doc in rec_subs.values()) == ["run:challenge", "run:dispatch:1:fork:1"]
     assert rec_root["final_metrics"]["total_prompt_tokens"] == 10
 
-    # Exporting a partial run-record.jsonl.partial preserves completed/aborted fork steps and metrics.
     partial_dir = tmp_path / "runs" / "partial-run"
-    snapshots = []
-    partial_rec = make_recorder(
-        tmp_path, path=run_document_path(partial_dir), session_id="partial-run",
-        artifact_run_dir=partial_dir, on_write=lambda _r, snap: snapshots.append(snap),
-    )
+    snapshots: list[RunWriteSnapshot] = []
+    partial_rec = make_recorder(tmp_path, path=run_document_path(partial_dir), session_id="partial-run",
+                                artifact_run_dir=partial_dir, on_write=lambda _r, snap: snapshots.append(snap))
     with pytest.raises(RuntimeError, match="interrupted"):
-        async with partial_rec:
-            async with dispatch_scope(partial_rec, phase=DaydreamPhase.REVIEW, descriptors=["a"]) as p_dispatch:
-                async with fork_scope(partial_rec, "a", p_dispatch) as p_child:
-                    async with p_child.invocation(phase=DaydreamPhase.REVIEW) as p_inv:
-                        p_inv.observe(UsageEvent("turn", TokenUsage(7, 3), message_id="m2", model_name="model-b"))
-                        observe_text_and_result(p_inv, "partial child")
-                raise RuntimeError("interrupted")
+        await _interrupted_fork(partial_rec)
     snap = snapshots[-1]
-    partial_docs = [
-        portable_evidence_document(d.validated("partial-run")[0], trajectory_id=d.trajectory_id,
-                                   session_id="partial-run")
-        for d in snap.documents
-    ]
+    partial_docs = [portable_evidence_document(d.validated("partial-run")[0], trajectory_id=d.trajectory_id,
+                                               session_id="partial-run") for d in snap.documents]
     partial_path = tmp_path / "run-record.jsonl.partial"
-    write_run_record_stream(
-        partial_path,
-        run_record(run_id="partial-run", outcome="interrupted", trajectories={"status": "available", "value": {
-            "root_trajectory_id": "partial-run", "status": "partial", "cutoff_at": snap.cutoff_at}}),
-        partial_docs,
-    )
-    out_partial = tmp_path / "export-partial"
-    assert main([str(partial_path), str(out_partial)]) == 0
-    part_root = json.loads((out_partial / "trajectory.json").read_text())
-    part_subs = {p.name: json.loads(p.read_text()) for p in out_partial.glob("trajectory.subagent-*.json")}
-    assert validator.validate(part_root, validate_images=False), validator.errors
-    assert all(validator.validate(doc, validate_images=False) for doc in part_subs.values())
+    write_run_record_stream(partial_path, run_record(
+        run_id="partial-run", outcome="interrupted", trajectories={"status": "available", "value": {
+            "root_trajectory_id": "partial-run", "status": "partial", "cutoff_at": snap.cutoff_at}}), partial_docs)
+    part_root, part_subs = _validated_export(partial_path, tmp_path / "export-partial")
     assert part_root["extra"]["partial"] is True
     assert part_root["final_metrics"]["total_prompt_tokens"] == 7
     assert [doc["trajectory_id"] for doc in part_subs.values()] == ["partial-run:dispatch:1:fork:1"]
-
     with pytest.raises(AtifExportError):
         main([str(tmp_path / "missing-run-record.jsonl"), str(tmp_path / "unused")])
+
+
+async def _interrupted_fork(recorder: EvidenceRecorder) -> None:
+    async with recorder, dispatch_scope(recorder, phase=DaydreamPhase.REVIEW, descriptors=["a"]) as dispatch:
+        async with fork_scope(recorder, "a", dispatch) as child, \
+                child.invocation(phase=DaydreamPhase.REVIEW) as invocation:
+            invocation.observe(UsageEvent("turn", TokenUsage(7, 3), message_id="m2", model_name="model-b"))
+            observe_text_and_result(invocation, "partial child")
+        raise RuntimeError("interrupted")

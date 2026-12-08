@@ -14,8 +14,8 @@ from daydream.hosted_review import HostedReviewPolicy, UnsupportedHostedPolicy
 from daydream.producer_provenance import (
     ProducerProvenanceOverride,
     RunTelemetryIdentity,
-    apply_telemetry_provenance,
     open_telemetry_fields,
+    telemetry_provenance,
 )
 from daydream.redaction import contains_blocking_secret
 from daydream.review_profile import ResolvedProfile, build_default_profile
@@ -37,34 +37,19 @@ def test_commit_and_dirty_unknown_on_git_error(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(GitRepo, "status_porcelain", _raise)
     monkeypatch.setattr(producer_provenance, "distribution", _missing_distribution)
     assert producer_provenance.capture_producer_provenance() == {
-        "version": daydream.__version__,
-        "install_source": "unknown",
-        "commit": "unknown",
-        "dirty": "unknown",
+        "version": daydream.__version__, "install_source": "unknown", "commit": "unknown", "dirty": "unknown",
         "container_digest": "unknown",
     }
 
     monkeypatch.setenv("DAYDREAM_IMAGE_DIGEST", "https://user:s3cr3t@registry.example.com/img@sha256:abc")
-    wheel_hex = "A" * 64
-    runtime_hex = "0123456789ABCDEF" * 4
-    override = ProducerProvenanceOverride(
-        commit="deadbeef1234",
-        wheel_sha256=wheel_hex,
-        runtime_sha256=runtime_hex,
-        install_source="cloud-wheel",
-    )
-    assert override.wheel_sha256 == wheel_hex.lower()
-    assert override.runtime_sha256 == runtime_hex.lower()
+    override = ProducerProvenanceOverride(commit="deadbeef1234", wheel_sha256="A" * 64,
+                                          runtime_sha256="0123456789ABCDEF" * 4, install_source="cloud-wheel")
     captured = producer_provenance.capture_producer_provenance(override)
     assert "s3cr3t" not in str(captured["container_digest"])
     assert "[REDACTED" in str(captured["container_digest"])
     assert {k: v for k, v in captured.items() if k != "container_digest"} == {
-        "version": daydream.__version__,
-        "install_source": "cloud-wheel",
-        "commit": "deadbeef1234",
-        "dirty": "unknown",
-        "wheel_sha256": wheel_hex.lower(),
-        "runtime_sha256": runtime_hex.lower(),
+        "version": daydream.__version__, "install_source": "cloud-wheel", "commit": "deadbeef1234",
+        "dirty": "unknown", "wheel_sha256": "a" * 64, "runtime_sha256": "0123456789abcdef" * 4,
     }
 
 
@@ -84,8 +69,7 @@ def test_telemetry_identity_validation_and_policy_wiring(
     assert identity.trace_id == trace_upper.lower()
     assert EvidenceOptions(telemetry=identity).telemetry == identity
     tel_res, tel_extra = open_telemetry_fields(identity, is_root=True)
-    prov: dict[str, object] = {}
-    apply_telemetry_provenance(prov, identity)
+    prov = telemetry_provenance(identity)
     serialized_prov = json.dumps(prov)
     for secret in ("sk-secret123456", "ghp_jobsecret123456", "sk-commitsecret123", "ghp_installsecret123456", "s3cr3t"):
         assert secret not in serialized_prov
@@ -95,30 +79,25 @@ def test_telemetry_identity_validation_and_policy_wiring(
     assert prov["attempt_id"] == tel_extra["attempt_id"] == tel_res["daydream.attempt.id"]
     assert prov["job_id"] == tel_extra["job_id"] == tel_res["daydream.job.id"]
     assert prov["producer"] == tel_extra["producer"]
+    assert prov["external_trace_id"] == tel_extra["trace_id"] == trace_upper.lower()
 
     with pytest.raises(TypeError, match="RunTelemetryIdentity"):
         EvidenceOptions(telemetry="bad")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="ProducerProvenanceOverride"):
-        RunTelemetryIdentity(producer="bad")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="ProducerProvenanceOverride"):
-        producer_provenance.capture_producer_provenance("bad")  # type: ignore[arg-type]
-
-    invalid_cases: list[tuple[type[Any], dict[str, Any], type[Exception]]] = [
-        (ProducerProvenanceOverride, {"commit": " padded "}, ValueError),
-        (ProducerProvenanceOverride, {"commit": "x" * 257}, ValueError),
-        (ProducerProvenanceOverride, {"commit": 123}, TypeError),
-        (ProducerProvenanceOverride, {"install_source": "bad\ud800surrogate"}, ValueError),
-        (ProducerProvenanceOverride, {"wheel_sha256": 123}, TypeError),
-        (ProducerProvenanceOverride, {"runtime_sha256": "z" * 64}, ValueError),
-        (RunTelemetryIdentity, {"job_id": "bad\u202ebidi"}, ValueError),
-        (RunTelemetryIdentity, {"trace_id": "0" * 32}, ValueError),
+    invalid_cases: list[tuple[type[Any], dict[str, Any]]] = [
+        (RunTelemetryIdentity, {"producer": "bad"}),
+        (ProducerProvenanceOverride, {"commit": " padded "}),
+        (ProducerProvenanceOverride, {"commit": "x" * 257}),
+        (ProducerProvenanceOverride, {"commit": 123}),
+        (ProducerProvenanceOverride, {"install_source": "bad\ud800surrogate"}),
+        (ProducerProvenanceOverride, {"runtime_sha256": "z" * 64}),
+        (RunTelemetryIdentity, {"job_id": "bad\u202ebidi"}),
+        (RunTelemetryIdentity, {"trace_id": "0" * 32}),
     ]
-    for cls, kwargs, exc_type in invalid_cases:
-        with pytest.raises(exc_type):
+    for cls, kwargs in invalid_cases:
+        with pytest.raises(ValueError):  # noqa: PT011 - each row names its own field
             cls(**kwargs)
 
-    src = tmp_path.resolve() / "src"
-    agent_dir = tmp_path.resolve() / "agent"
+    src, agent_dir = tmp_path.resolve() / "src", tmp_path.resolve() / "agent"
     src.mkdir()
     agent_dir.mkdir()
     bad_policy = HostedReviewPolicy(
