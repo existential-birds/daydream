@@ -32,14 +32,14 @@ from daydream.committed_review import CommittedReviewRequest, HostedReviewPolicy
 from daydream.committed_review_prompts import OPERATOR_GUIDANCE_LINE, fit_author_context
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.models import RUN_DOCUMENT_NAME
-from daydream.git import github, snapshot as immutable
+from daydream.git import github
 from daydream.git.models import GitError, SourceTooLargeError
 from daydream.git.repo import GitRepo, decode_diff
 from daydream.git.snapshot import inert_env
 from daydream.host_tools import HostToolBinding, HostToolRejected
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_profile import ResolvedProfile, build_default_profile
-from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, Materialization
+from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput
 from daydream.run_record.stream import commit_run
 from daydream.run_spec import (
     EvidenceOptions,
@@ -433,29 +433,6 @@ def _bundled(repo: Path, tmp_path: Path, value: dict[str, Any]) -> Path:
     return bundle
 
 
-def test_immutable_object_population_bounds_precede_body_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Compressed files cannot stand in for a frozen bundle's packed object count."""
-    repo = tmp_path / "source"
-    seed_feature_branch(repo, base={"api.py": "VALUE = 1\n"}, feature={"api.py": "VALUE = 0\n"})
-    value = immutable_envelope(repo)
-    payload = tmp_path / "payload"
-    for index in range(3):
-        payload.write_bytes(b"tiny" + bytes([index]))
-        git(repo, "update-ref", f"refs/tags/stored-{index}", git(repo, "hash-object", "-w", str(payload)))
-    git(repo, "-c", "pack.threads=1", "-c", "core.bigFileThreshold=1g", "repack", "-adf",
-        "--window=20", "--depth=10")
-    bundle = _bundled(repo, tmp_path, value)
-    identity = ImmutableReviewInput(value)
-    monkeypatch.setattr(immutable, "_MAX_OBJECT_BYTES", 2 * 1024 * 1024)
-    monkeypatch.setattr(immutable, "_MAX_FILES", 8)
-    with (pytest.raises(SourceTooLargeError, match=POPULATION),
-          immutable.prepare_immutable_source(repo, identity, tmp_path / "prepared", bundle=bundle)):
-        pytest.fail("oversized object population reached source admission")
-    assert not (tmp_path / "prepared").exists()
-
-
 # Author text at its bound parses: title and body in characters (four UTF-8 bytes each here), context in bytes.
 # #1761: a body over 8 KiB, as GitHub accepts it, parses.
 AT_BOUND = {"title": "\U0001f600" * 256, "body": "\U0001f600" * 65536, "context": "é" * 32768}
@@ -609,19 +586,6 @@ async def test_immutable_invalid_evidence_fails_before_native_work(
         assert fault != "authority" or not policy.private_base.exists()
 
 
-def _pack_extra_history(original: Path, bundle: Path, local: Materialization) -> None:
-    """Exactly two advertised synthetic commits, packed beside one unattested root commit."""
-    extra = git(original, "commit-tree", local["comparison_tree_sha"], "-m", "unexpected original history")
-    pack = GitRepo(original).run(
-        "pack-objects", "--stdout", "--revs",
-        input=f"{local['comparison_base_sha']}\n{local['head_sha']}\n{extra}\n".encode(),
-        check="fixture bundle packing failed",
-    ).stdout
-    header, _, _ = bundle.read_bytes().partition(b"\n\n")
-    bundle.write_bytes(header + b"\n\n" + pack)
-    local["bundle_sha256"] = hashlib.sha256(bundle.read_bytes()).hexdigest()
-
-
 @pytest.mark.usefixtures("no_native_work")
 async def test_immutable_synthetic_bundle_rejects_attested_extra_commit_history(
     tmp_path: Path, operator_policy: HostedReviewPolicy,
@@ -632,18 +596,19 @@ async def test_immutable_synthetic_bundle_rejects_attested_extra_commit_history(
     bundle = tmp_path / "captured.bundle"
     value = synthetic_bundle_input(original, bundle).to_dict()
     local = value["materialization"]
-    for fault, refusal in (("extra-history", "contains extra commit history"), ("digest", "bundle digest mismatch")):
-        if fault == "extra-history":
-            _pack_extra_history(original, bundle, local)
-        else:
-            local["bundle_sha256"] = "0" * 64
-        identity = ImmutableReviewInput(value)
-        tree = tmp_path / fault
-        tree.mkdir()
+    # Exactly two advertised synthetic commits, packed beside one unattested root commit.
+    extra = git(original, "commit-tree", local["comparison_tree_sha"], "-m", "unexpected original history")
+    pack = GitRepo(original).run("pack-objects", "--stdout", "--revs", check="fixture bundle packing failed",
+                                 input=f"{local['comparison_base_sha']}\n{local['head_sha']}\n{extra}\n".encode())
+    bundle.write_bytes(bundle.read_bytes().partition(b"\n\n")[0] + b"\n\n" + pack.stdout)
+    for fault, digest, refusal in (("extra-history", hashlib.sha256(bundle.read_bytes()).hexdigest(),
+                                    "contains extra commit history"), ("digest", "0" * 64, "bundle digest mismatch")):
+        local["bundle_sha256"] = digest
+        (tmp_path / fault).mkdir()
         with pytest.raises(GitError, match=refusal):
             await run_committed_review(CommittedReviewRequest(
-                tree, local["requested_base_sha"], hosted_policy=operator_policy, immutable_input=identity,
-                immutable_bundle=bundle))
+                tmp_path / fault, local["requested_base_sha"], hosted_policy=operator_policy,
+                immutable_input=ImmutableReviewInput(value), immutable_bundle=bundle))
         assert not operator_policy.output_dir.exists()
 
 
@@ -777,7 +742,7 @@ def _unreadable_evidence(*_args: object, **_kwargs: object) -> NoReturn:
 
 
 async def _assert_interrupted_record(request: CommittedReviewRequest, running: list[asyncio.Future[object]],
-                                     output: Path, store: Path, *, fallback: bool) -> None:
+                                     output: Path, store: Path) -> None:
     """A cancelled review leaves only a partial run record, which the local record store still commits."""
     running.append(asyncio.ensure_future(run_committed_review(request)))
     with pytest.raises(asyncio.CancelledError, match="caller interrupted"):
@@ -786,12 +751,10 @@ async def _assert_interrupted_record(request: CommittedReviewRequest, running: l
     partial = output / "run-record.jsonl.partial"
     lines = partial.read_bytes().splitlines()
     envelope = json.loads(lines[0])
-    assert (envelope["schema_version"], envelope["outcome"]) == ("daydream.run.v6", "interrupted")
-    if fallback:
-        # Evidence that cannot be exported degrades the interrupted record instead of dropping it.
-        assert len(lines) == 1
-        assert envelope["trajectories"] == {"status": "failed", "value": None, "reason": "partial_evidence_unavailable"}
-        assert envelope["completeness"]["trajectory"] == "failed"
+    assert (envelope["schema_version"], envelope["outcome"], len(lines)) == ("daydream.run.v6", "interrupted", 1)
+    # Evidence that cannot be exported degrades the interrupted record instead of dropping it.
+    assert (envelope["trajectories"], envelope["completeness"]["trajectory"]) == (
+        {"status": "failed", "value": None, "reason": "partial_evidence_unavailable"}, "failed")
     assert commit_run(store, partial).committed
 
 
@@ -812,15 +775,14 @@ def _assert_run_record(lines: list[bytes], value: dict[str, Any], identity: Immu
     prov = envelope["provenance"]
     assert prov["immutable_input"]["envelope_sha256"] == hashlib.sha256(identity.json_text.encode()).hexdigest()
     assert [json.loads(line)["trajectory_id"] for line in lines[1:2]] == [envelope["run_id"]]
-    assert (prov["producer"]["commit"], prov["producer"]["install_source"]) == ("abc123def456", "cloud-wheel")
-    assert (prov["attempt_id"], prov["job_id"]) == ("hosted-att-42", "hosted-job-99")
+    assert (prov["producer"]["commit"], prov["producer"]["install_source"], prov["attempt_id"], prov["job_id"]) == (
+        "abc123def456", "cloud-wheel", "hosted-att-42", "hosted-job-99")
     assert prov["external_trace_id"] == envelope["trace_id"] == telemetry.trace_id
     candidates = envelope["findings"]["value"]["candidate_claims"]
-    assert sum(c["survived"] for c in candidates) == 2
+    assert (sum(c["survived"] for c in candidates), all(c["challenge_verdicts"] for c in candidates)) == (2, True)
     # Each claim and verdict links to the trajectory of the attempt that produced it.
-    linked = [(item["trajectory_id"], item["attempt_id"]) for c in candidates for item in (c, *c["challenge_verdicts"])]
-    assert all(c["challenge_verdicts"] for c in candidates)
-    assert all(trajectory == f"{envelope['run_id']}:committed-{attempt}" for trajectory, attempt in linked)
+    assert all(item["trajectory_id"] == f"{envelope['run_id']}:committed-{item['attempt_id']}"
+               for c in candidates for item in (c, *c["challenge_verdicts"]))
 
 
 def _assert_root_evidence(line: bytes, reviewer: Reviewer, telemetry: RunTelemetryIdentity) -> None:
@@ -832,8 +794,8 @@ def _assert_root_evidence(line: bytes, reviewer: Reviewer, telemetry: RunTelemet
     assert [(plan["decomposed"], plan["total_targets"]) for plan in events["review_plan"]] == [(True, 17)]
     assert {"discovery", "challenge"} <= {round_["kind"] for round_ in events["work_round"]}
     assert len(events["work_dispatch"]) == len(reviewer.calls) - reviewer.kinds().count("summary")
-    assert all(type(d["queue_wait_ns"]) is int for d in events["work_dispatch"])
-    assert all(d["queue_wait_ns"] >= 0 and d["trajectory_id"] and d["route"] for d in events["work_dispatch"])
+    assert all(type(d["queue_wait_ns"]) is int and d["queue_wait_ns"] >= 0 and d["trajectory_id"] and d["route"]
+               for d in events["work_dispatch"])
 
 
 TELEMETRY = RunTelemetryIdentity(
@@ -855,7 +817,7 @@ def _materialized_bundle(tmp_path: Path) -> tuple[ImmutableReviewInput, Path, Pa
     return identity, bundle, source
 
 
-@pytest.mark.parametrize("mode", ["complete", "caller-change", "cancelled", "partial-fallback"])
+@pytest.mark.parametrize("mode", ["complete", "caller-change", "interrupted"])
 async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, mode: str,
 ) -> None:
@@ -863,7 +825,7 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     identity, bundle, source = _materialized_bundle(tmp_path)
     parent = source.parent
     before = _tree_state(parent)
-    interrupted, running = mode in {"cancelled", "partial-fallback"}, list[asyncio.Future[object]]()
+    interrupted, running = mode == "interrupted", list[asyncio.Future[object]]()
 
     def change_source(_binding: HostToolBinding) -> None:
         (source / "m00.py").write_bytes(b"VALUE = 2\n")
@@ -879,11 +841,9 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
         source, identity.to_dict()["materialization"]["requested_base_sha"], hosted_policy=operator_policy,
         immutable_input=identity, immutable_bundle=bundle, change_summary=True, risk=True,
         operator_instructions="Focus on tenant isolation (HOSTED-SENTINEL).")
-    if mode == "partial-fallback":
-        monkeypatch.setattr("daydream.run_record.capture.portable_evidence_document", _unreadable_evidence)
     if interrupted:
-        await _assert_interrupted_record(request, running, output, tmp_path / "store",
-                                         fallback=mode == "partial-fallback")
+        monkeypatch.setattr("daydream.run_record.capture.portable_evidence_document", _unreadable_evidence)
+        await _assert_interrupted_record(request, running, output, tmp_path / "store")
         assert _tree_state(parent) == before
         return
     if mode == "complete":

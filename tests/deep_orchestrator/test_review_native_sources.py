@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 import hashlib
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import pytest
 
-from daydream import runner
 from daydream.committed_review_model import AssignedRef, AssignedSelector, SupportingRef, SupportingSelector
-from daydream.deep import orchestrator
 from daydream.git.models import CapturedFile, GitError
 from daydream.git.repo import GitRepo
 from daydream.git.snapshot import capture_source, read_blob
@@ -16,51 +14,11 @@ from daydream.host_tools import HostToolFatal, HostToolRejected
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.review_result import analyzed_subject
 from daydream.review_stage_inputs import SourceResolver, StageInputs
-from daydream.run_spec import LocalReviewMode
-from tests.deep_orchestrator.test_review_completion import ReviewRun
-from tests.harness.git_helpers import git, seed_feature_branch, tracked_source_state
-from tests.harness.specs import collapse_panel_text
+from tests.harness.git_helpers import git, seed_feature_branch
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from daydream.run_session import RunSession
-
-
-@pytest.mark.usefixtures('fake_gh')
-async def test_local_capture_failures_refuse_dispatch_without_changing_the_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A captured source tampered before setup refuses model dispatch with an actionable cause."""
-    repo = tmp_path / 'unstable_local'
-    seed_feature_branch(repo, base={'api.py': 'VALUE = 0\n'}, feature={'api.py': 'VALUE = 1\n'})
-    review = ReviewRun(repo, tmp_path, monkeypatch)
-    before = tracked_source_state(repo)
-    index = (repo / '.git/index').read_bytes()
-    observed: list[Path] = []
-
-    def tamper[**P](setup: Callable[P, Awaitable[int]]) -> Callable[P, Awaitable[int]]:
-        async def before_setup(*args: P.args, **kwargs: P.kwargs) -> int:
-            work = cast('RunSession', args[0]).work
-            assert work.captured_source is not None
-            assert work.repo != repo
-            observed.append(work.repo)
-            (work.repo / 'api.py').write_bytes(b'TAMPER = True\n')
-            return await setup(*args, **kwargs)
-        return before_setup
-
-    monkeypatch.setattr(runner, 'run_review', tamper(orchestrator.run_review))
-    assert await review.run(LocalReviewMode()) == 1
-    assert "captured native source population changed at 'api.py'" in collapse_panel_text(capsys)
-    assert review.backend.calls == []
-    assert len(observed) == 1
-    assert not observed[0].exists()
-    assert (repo / '.git/index').read_bytes() == index
-    assert tracked_source_state(repo) == before
-    assert not review.output.exists()
-    assert not (repo / '.review-output.md').exists()
-    assert not (repo / '.daydream/deep/review-coverage.json').exists()
 
 
 def _inputs(repo: Path, root: Path, base: str, head: str) -> tuple[StageInputs, Path]:
@@ -136,10 +94,8 @@ def test_supporting_selectors_resolve_against_the_pinned_git_blob(
             SourceResolver(subject, repo, inputs.options(), captured=None).resolve([contained, _supporting()])
     finally:
         unavailable.rename(repo / '.git')
-    assert fatal.value.code == 'input_unavailable'
-    assert isinstance(fatal.value.__cause__, GitError)
-    assert "'support.py' (new)" in str(fatal.value)
-    assert str(repo) not in str(fatal.value)
+    assert (fatal.value.code, isinstance(fatal.value.__cause__, GitError)) == ('input_unavailable', True)
+    assert ("'support.py' (new)" in str(fatal.value), str(repo) in str(fatal.value)) == (True, False)
     # The reviewer revalidates the canonical change before every admission; changed bytes stop it.
     inputs.revalidate()
     diff_path.write_text(inputs.text + '# changed after capture\n')

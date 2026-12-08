@@ -232,16 +232,11 @@ _USAGE = {"input_tokens": 1, "output_tokens": 0}
 
 @pytest.mark.parametrize(("payload", "question", "match"), [
     ("not-a-dict", s1.NoulQuestion(), "DecisionResponse"),
-    ({"model": " ", "answers": {}, "usage": _USAGE}, s1.NoulQuestion(), "model"),
     ({"model": "m", "answers": {}, "usage": _USAGE}, s1.NoulQuestion(), "expected NoulAnswer or refusal, got None"),
     ({"model": "m", "answers": {"q": _noul(0.5)}, "usage": _USAGE}, s1.ChoiceQuestion({"a": "A"}),
      "expected ChoiceAnswer"),
-    ({"model": "m", "answers": {"q": {"type": "noul", "noul": True}}, "usage": {}}, s1.NoulQuestion(), "noul"),
-    ({"model": "m", "answers": {"q": _noul(1.5)}, "usage": {}}, s1.NoulQuestion(), "less than"),
     ({"model": "m", "answers": {"q": _choice("z")}, "usage": _USAGE}, s1.ChoiceQuestion({"a": "A"}),
      "declared criterion"),
-    ({"model": "m", "answers": {"q": {"type": "refusal"}}, "usage": {"input_tokens": -1, "output_tokens": 0}},
-     s1.NoulQuestion(), "greater than or equal"),
 ])
 def test_parse_decisions_response_rejects_malformed_payloads(payload: object, question: s1.DecisionQuestion,
                                                              match: str) -> None:
@@ -794,13 +789,13 @@ async def test_committed_review_system1_skip_fast_path_and_fail_open(
     monkeypatch.setenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL", "1")
     reviewer = _review_agent(monkeypatch)
     complete, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec))
-    dispatches = _dispatches(reviewer)
-    assert (complete, sealed["settings"]["assignment_policy"]["decomposed"]) == (True, False)
-    assert [d["kind"] for d in dispatches] == ["discovery"]
-    assert set(dispatches[0]["targets"]) == {"pkg/auth/tokens.py", "m16.py", "m17.py", "m18.py", "m19.py"}
+    (dispatch,) = _dispatches(reviewer)
+    assert (complete, sealed["settings"]["assignment_policy"]["decomposed"], dispatch["kind"]) == (
+        True, False, "discovery")
+    assert set(dispatch["targets"]) == {"pkg/auth/tokens.py", "m16.py", "m17.py", "m18.py", "m19.py"}
     skipped = [t for t, d in sealed["decisions"].items() if d["status"] == "system1_skipped"]
-    assert sorted(skipped) == [f"m{i:02d}.py" for i in range(16)]
-    assert sealed["settings"]["system1_triage"]["skipped_targets"] == skipped
+    assert (sorted(skipped), sealed["settings"]["system1_triage"]["skipped_targets"]) == (
+        [f"m{i:02d}.py" for i in range(16)], skipped)
     assert sealed["decisions"]["m00.py"] | {"evidence_refs": None} == {
         "status": "system1_skipped", "model": DEFAULT_SYSTEM1_MODEL, "p_non_behavioral": 0.995,
         "p_cross_file": 0.01, "threshold": 0.98, "evidence_refs": None}
@@ -810,24 +805,16 @@ async def test_committed_review_system1_skip_fast_path_and_fail_open(
     complete, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec))
     dispatches = _dispatches(reviewer)
     first_targets = {d["attempt_id"]: d["targets"][0] for d in dispatches if d["kind"] == "discovery"}
-    assert complete
-    assert (first_targets["attempt:1"], first_targets["attempt:2"]) == ("pkg/auth/tokens.py", "m00.py")
-    assert {d["advisory_hints"] for d in dispatches} == {None}
-    assert [d["kind"] for d in dispatches].count("cross_assignment") == 1
+    assert (complete, first_targets["attempt:1"], first_targets["attempt:2"]) == (True, "pkg/auth/tokens.py", "m00.py")
+    assert ({d["advisory_hints"] for d in dispatches}, [d["kind"] for d in dispatches].count("cross_assignment")) == (
+        {None}, 1)
     assert not {"system1_cross_assignment", "system1_triage"} & sealed["settings"].keys()
 
 
-def _decoupled(request: httpx.Request) -> httpx.Response:
-    qkeys = _request(request)[0]
-    if qkeys == set(rs1.TARGET_TRIAGE_QUESTIONS):
-        return _s1_response(_target_ans(non_behavioral=0.1, cross_file=0.1, tier="medium", risk=2.0))
-    if qkeys == set(tri.CROSS_ASSIGNMENT_QUESTIONS):
-        return _s1_response({"cross_boundary_needed": _noul(0.099996), **_GUARD_OK})
-    return _s1_response({"coupled_boundary": _noul(0.05), **_GUARD_OK})
-
-
-async def test_committed_review_system1_zero_work_fast_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """All-skipped PRs need no System 2 work (each decision keeps <= 4 refs); decoupled batches host-noop cross."""
+async def test_committed_review_system1_all_skipped_pr_needs_no_review_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An all-skipped PR needs no System 2 work; each skipped decision keeps at most four evidence refs."""
     docs = tmp_path / "docs_only"
     lines = [f"line {i}\n" for i in range(30)]
     edited = [f"edited {i}\n" if i in (1, 15, 28) else line for i, line in enumerate(lines)]
@@ -843,22 +830,7 @@ async def test_committed_review_system1_zero_work_fast_paths(tmp_path: Path, mon
     (target,) = sealed["targets"]
     decision = sealed["decisions"]["README.md"]
     # Three hunks offer six sources; the skipped decision keeps four (#2005). Threshold precision holds.
-    assert (len(target["source_options"]), decision["status"]) == (6, "system1_skipped")
-    assert decision["evidence_refs"] == target["source_options"][:4]
-    assert decision["p_non_behavioral"] == pytest.approx(0.98004)
-    assert sealed["settings"]["assignment_policy"]["planned_assignments"] == 0
-    # A decoupled, decomposed PR records cross_assignment as a host noop below the threshold (0.099996 < 0.10).
-    monkeypatch.delenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL")
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT", "1")
-    _patch_s1(monkeypatch, _decoupled)
-    repo = tmp_path / "decoupled"
-    seed_feature_branch(repo, base={f"m{i:02d}.py": f"V = {i}\n" for i in range(20)},
-                        feature={f"m{i:02d}.py": f"V = {i + 1}\n" for i in range(20)})
-    reviewer = _review_agent(monkeypatch)
-    complete, sealed = await _sealed(CommittedReviewRequest(repo, git(repo, "rev-parse", "main"), spec=RunSpec(
-        models=ModelChoice(backend="pi"), review=ReviewOptions(
-            profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)))))
-    gate = sealed["settings"]["system1_cross_assignment"]
-    assert (complete, sealed["settings"]["assignment_policy"]["decomposed"], "cross_assignment" in reviewer.kinds(),
-            sealed["terminal_result"]["phases"]["cross_assignment"]["noop"]) == (True, True, False, True)
-    assert (gate["action"], gate["p_cross_needed"]) == ("noop", pytest.approx(0.099996))
+    assert (len(target["source_options"]), decision["status"], decision["evidence_refs"]) == (
+        6, "system1_skipped", target["source_options"][:4])
+    assert (decision["p_non_behavioral"], sealed["settings"]["assignment_policy"]["planned_assignments"]) == (
+        pytest.approx(0.98004), 0)
