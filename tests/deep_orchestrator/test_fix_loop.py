@@ -13,7 +13,7 @@ import pytest
 from daydream import config
 from daydream.config import REVIEW_OUTPUT_FILE
 from daydream.fix.dispatch import SCOPE_REQUEST_BEGIN, SCOPE_REQUEST_END
-from daydream.fix.models import FixRetargeted
+from daydream.fix.models import FixItem, FixVerdict
 from daydream.git.models import GitError
 from daydream.run_spec import FixLoopMode, Interactive, PinnedPRTarget, PinnedRepo
 from daydream.runner import run
@@ -178,8 +178,8 @@ async def test_a_regressed_verdict_reruns_bounded_rounds_then_blocks_tests_and_c
     mute_side_effects(commit=False)
     monkeypatch.setattr("daydream.fix.finalize.commit_push", spy_commit)
 
-    async def regressed(_backend: object, _repo: object, items: list[dict[str, Any]], **_kw: object) -> list[Any]:
-        return [FixRetargeted(verdict="regressed", issue_id=item["id"], reason="new instance", path=None)
+    async def regressed(_backend: object, _repo: object, items: list[FixItem], **_kw: object) -> list[Any]:
+        return [FixVerdict(verdict="regressed", issue_id=item.id, reason="new instance", path=None)
                 for item in items]
 
     monkeypatch.setattr("daydream.fix.run.verify_fixes", regressed)

@@ -19,7 +19,8 @@ from daydream.backends import (
 from daydream.deep.review_terminal import write_findings_for
 from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamRunFlow
-from daydream.fix.models import FixResolved
+from daydream.findings import Handoff
+from daydream.fix.models import FixItem, FixVerdict
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
@@ -159,8 +160,8 @@ def test_findings_artifact_uses_the_captured_pr_without_github(
     destination = tmp_path / "private" / "runtime" / "secret" / "findings.json"
 
     assert write_findings_for(
-        GitRepo(repo), destination, [], run_info="Fixture run info", terminal_result=terminal_result(head_sha=head),
-        snapshot_diff="", captured_pr=replace(_ARTIFACT_PR, head_sha=head, base_sha=head),
+        GitRepo(repo), destination, [], captured_pr=replace(_ARTIFACT_PR, head_sha=head, base_sha=head),
+        handoff=Handoff(terminal_result(head_sha=head), "", run_info="Fixture run info"),
     ) == 0
     assert json.loads(destination.read_text())["head_sha"] == head
     output = capsys.readouterr().out
@@ -358,8 +359,8 @@ async def test_fix_cycle_failing_tests_bounded_fix_then_handoff(
     async def _no_recommendations(*_a: object, **_k: object) -> list[Any]:
         return []
 
-    async def _resolved(_backend: object, _repo: object, items: list[dict[str, Any]], **_k: object) -> list[Any]:
-        return [FixResolved(issue_id=item["id"]) for item in items]
+    async def _resolved(_backend: object, _repo: object, items: list[FixItem], **_k: object) -> list[Any]:
+        return [FixVerdict(verdict="resolved", issue_id=item.id) for item in items]
 
     async def _no_fix(*_a: object, **_k: object) -> dict[str, str]:
         return {}
