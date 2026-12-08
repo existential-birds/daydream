@@ -3,37 +3,53 @@
 import argparse
 import getpass
 import hashlib
+import json
+import os
 import sys
-from collections.abc import Callable
+import tempfile
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import anyio
+from rich.console import Console
 
-from daydream.commands import common
-from daydream.json_utils import canonical_json
+from daydream.git.github import GitHubClient
+from daydream.json_utils import atomic_write_json, canonical_json
 from daydream.run_record.model import StoreError
+from daydream.system1 import ClientConfig, System1Client, System1Config
 from daydream.ui import create_console, print_error, print_info, print_success
-from daydream_research import dataset_cli
+from daydream_research.dataset_hub import DatasetUploader, download_snapshot
 from daydream_research.observation import semantic_evidence_digest
 from daydream_research.store import LocalRecordStore, SnapshotRecords
+from daydream_research.system1_calibration import (
+    ShadowDataset,
+    load_shadow_cases_from_runs,
+    load_shadow_cases_from_store,
+    run_shadow_calibration,
+)
+from daydream_research.training import harvest
+from daydream_research.training.adjudication.cli import handle_adjudicate
+from daydream_research.training.corpus import BuildFrozenCorpusConfig, build_frozen_corpus
+from daydream_research.training.projection import SHARE_DIMENSION_NAMES, ShareCapRangeError
+from daydream_research.training.record_evidence import latest_annotation
 
 if TYPE_CHECKING:
-    from daydream.system1 import System1Config
+    from collections.abc import Callable
+
+_DEFAULT_STORE = Path.home() / ".daydream" / "dataset"
 
 
 def _add_record_inputs(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--store", type=Path, default=Path.home() / ".daydream" / "dataset",
+    parser.add_argument("--store", type=Path, default=_DEFAULT_STORE,
                         help="Private JSONL record store (default: ~/.daydream/dataset).")
     parser.add_argument("--snapshot-id", required=True,
                         help="Immutable local snapshot ID selected with dataset snapshot.")
 
 
 def _build_build_corpus_parser() -> argparse.ArgumentParser:
-    from daydream_research.training.projection import SHARE_DIMENSION_NAMES
-
     parser = argparse.ArgumentParser(
         prog="daydream-research build",
         description="Project frozen run and observation records into deterministic training examples, offline.",
@@ -50,12 +66,6 @@ def _build_build_corpus_parser() -> argparse.ArgumentParser:
 
 
 def _handle_build_corpus_command(argv: list[str]) -> int:
-    import tempfile
-    from dataclasses import replace
-
-    from daydream_research.training.corpus import BuildFrozenCorpusConfig, build_frozen_corpus
-    from daydream_research.training.projection import SHARE_DIMENSION_NAMES, ShareCapRangeError
-
     args = _build_build_corpus_parser().parse_args(argv)
     console = create_console()
     try:
@@ -94,9 +104,6 @@ def _build_harvest_parser() -> argparse.ArgumentParser:
 
 
 def _handle_harvest_command(argv: list[str]) -> int:
-    from daydream.git.github import GitHubClient
-    from daydream_research.training import harvest
-
     args = _build_harvest_parser().parse_args(argv)
     console = create_console()
     if args.gh_spacing_sec < 0.0:
@@ -124,14 +131,12 @@ def _build_label_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("session", help="Full or unique run ID prefix.")
     parser.add_argument("--outcome", required=True, choices=["accepted", "contested", "rejected", "unknown"])
-    parser.add_argument("--store", type=Path, default=Path.home() / ".daydream" / "dataset")
+    parser.add_argument("--store", type=Path, default=_DEFAULT_STORE)
     parser.add_argument("--author", default=getpass.getuser(), help="Human labeler identity.")
     return parser
 
 
 def _handle_label_command(argv: list[str]) -> int:
-    from daydream_research.training.record_evidence import latest_annotation
-
     args = _build_label_parser().parse_args(argv)
     console = create_console()
     try:
@@ -173,12 +178,6 @@ def _handle_label_command(argv: list[str]) -> int:
     return 0
 
 
-def _handle_adjudicate_command(argv: list[str]) -> int:
-    from daydream_research.training.adjudication.cli import handle_adjudicate
-
-    return handle_adjudicate(argv)
-
-
 def _build_calibrate_system1_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="daydream-research calibrate-system1",
@@ -201,51 +200,35 @@ def _build_calibrate_system1_parser() -> argparse.ArgumentParser:
 
 def _calibration_config(model: str | None) -> System1Config:
     """Host System 1 settings force-enabled for shadow calibration, with an optional validated model override."""
-    from daydream.system1 import ClientConfig, System1Config
-
     config = System1Config.from_environment()
     overrides = {"enabled": True, "api_key": config.client.api_key, **({} if model is None else {"model": model})}
     return config.model_copy(update={"client": ClientConfig.model_validate(config.client.model_dump() | overrides)})
 
 
+def _calibration_input_error(args: argparse.Namespace) -> tuple[str, str] | None:
+    if not args.run_dir and not args.store:
+        return "Calibration input required", "Pass at least one --run-dir or --store with --snapshot-id."
+    if bool(args.store) != bool(args.snapshot_id):
+        return "Invalid snapshot selection", "--store and --snapshot-id must be provided together."
+    for flag in ("target", "claim", "cross"):
+        if not 0.0 < getattr(args, f"{flag}_recall_floor") <= 1.0:
+            return f"Invalid --{flag}-recall-floor", "Recall floor must be in (0, 1]."
+    return None
+
+
 def _handle_calibrate_system1_command(argv: list[str]) -> int:
-    import json
-
-    from daydream.json_utils import atomic_write_json
-    from daydream.system1 import System1Client
-    from daydream_research.system1_calibration import (
-        ShadowDataset,
-        load_shadow_cases_from_runs,
-        load_shadow_cases_from_store,
-        run_shadow_calibration,
-    )
-
     args = _build_calibrate_system1_parser().parse_args(argv)
     console = create_console()
-    if not args.run_dir and not args.store:
-        print_error(console, "Calibration input required", "Pass at least one --run-dir or --store with --snapshot-id.")
+    if (input_error := _calibration_input_error(args)) is not None:
+        print_error(console, *input_error)
         return 2
-    if bool(args.store) != bool(args.snapshot_id):
-        print_error(console, "Invalid snapshot selection", "--store and --snapshot-id must be provided together.")
-        return 2
-    for flag, value in (
-        ("--target-recall-floor", args.target_recall_floor),
-        ("--claim-recall-floor", args.claim_recall_floor),
-        ("--cross-recall-floor", args.cross_recall_floor),
-    ):
-        if not 0.0 < value <= 1.0:
-            print_error(console, f"Invalid {flag}", "Recall floor must be in (0, 1].")
-            return 2
-
     try:
         config = _calibration_config(args.model)
         if not config.client.api_key:
             print_error(console, "Missing OpenRouter API key", "Set OPENROUTER_API_KEY to run shadow calibration.")
             return 1
-        datasets: list[ShadowDataset] = []
-        if args.run_dir:
-            datasets.append(load_shadow_cases_from_runs(args.run_dir))
-        if args.store and args.snapshot_id:
+        datasets = [load_shadow_cases_from_runs(args.run_dir)] if args.run_dir else []
+        if args.store:
             datasets.append(load_shadow_cases_from_store(args.store.expanduser(), args.snapshot_id))
         report = anyio.run(
             partial(
@@ -257,24 +240,99 @@ def _handle_calibrate_system1_command(argv: list[str]) -> int:
             ShadowDataset.merge(datasets),
             System1Client(config),
         )
-        payload = report.to_dict()
-        if args.out is not None:
+        payload = report.model_dump(mode="json")
+        if args.out is None:
+            print(json.dumps(payload, indent=2))
+        else:
             atomic_write_json(args.out.expanduser(), payload, trailing_newline=True)
             print_success(console, f"Wrote System 1 calibration report to {args.out}")
-        else:
-            print(json.dumps(payload, indent=2))
     except (OSError, ValueError, TypeError) as exc:
         print_error(console, "System 1 calibration failed", str(exc))
         return 1
     return 0
 
 
+def _dataset_summary(operation: str, args: argparse.Namespace) -> tuple[dict[str, object], bool]:
+    """Run one dataset operation and return its JSON summary and whether it failed."""
+    if operation == "download":
+        listed = download_snapshot(args.trajectory_hub_repo, args.revision, args.output).record_index()
+        return {"revision": args.revision, "runs": len(listed["runs"]),
+                "observations": len(listed["observations"])}, False
+    uploader = DatasetUploader(LocalRecordStore(args.store), args.trajectory_hub_repo)
+    status = uploader.upload() if operation == "publish" else uploader.status()
+    return asdict(status), bool(status.failed or status.error)
+
+
+def _handle_dataset_operation(argv: list[str], *, operation: str) -> int:
+    parser = argparse.ArgumentParser(prog=f"daydream-research dataset {operation}")
+    configured_repo = os.environ.get("DAYDREAM_TRAJECTORY_HUB_REPO") or None
+    parser.add_argument("--trajectory-hub-repo", default=configured_repo,
+                        required=configured_repo is None, metavar="OWNER/REPO",
+                        help="Private Hugging Face dataset; overrides DAYDREAM_TRAJECTORY_HUB_REPO.")
+    if operation == "download":
+        parser.add_argument("--revision", required=True, help="Exact 40-character Hub commit SHA.")
+        parser.add_argument("--output", type=Path, required=True, help="Fresh local record-store directory.")
+    else:
+        parser.add_argument("--store", type=Path, default=_DEFAULT_STORE,
+                            help="Private local JSONL store (default: ~/.daydream/dataset).")
+    args = parser.parse_args(argv)
+    try:
+        summary, failed = _dataset_summary(operation, args)
+    except (ValueError, OSError, RuntimeError, LookupError, TypeError) as exc:
+        # No exception payloads, repository content, credentials, or local paths.
+        code = exc.code if isinstance(exc, StoreError) else type(exc).__name__
+        print_error(create_console(), "Data Collection", f"Dataset {operation} failed ({code}).")
+        return 1
+    print(json.dumps(summary, sort_keys=True))
+    return 1 if failed else 0
+
+
+def _handle_snapshot(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="daydream-research dataset snapshot")
+    parser.add_argument("--store", type=Path, default=_DEFAULT_STORE)
+    parser.add_argument("--observed-before", required=True, help="Observe-time membership cutoff (ISO-8601).")
+    parser.add_argument("--valid-before", help="Optional valid-time eligibility cutoff (ISO-8601).")
+    args = parser.parse_args(argv)
+    try:
+        snapshot = LocalRecordStore(args.store).select_snapshot(
+            observed_before=args.observed_before, valid_before=args.valid_before)
+    except (ValueError, OSError) as exc:
+        code = exc.code if isinstance(exc, StoreError) else type(exc).__name__
+        print_error(create_console(), "Data Collection", f"Dataset snapshot failed ({code}).")
+        return 1
+    print(json.dumps(snapshot, sort_keys=True))
+    return 0
+
+
+def _dispatch(argv: list[str], subverbs: dict[str, Callable[[list[str]], int]], usage: str) -> int:
+    """Run the named sub-verb; a bare verb prints usage to stdout and an unknown one to stderr, both exiting 2."""
+    handler = subverbs.get(argv[0]) if argv else None
+    if handler is None:
+        Console(stderr=bool(argv)).print(usage)
+        return 2
+    return int(handler(argv[1:]))
+
+
+def _handle_dataset(argv: list[str]) -> int:
+    return _dispatch(
+        argv,
+        {
+            "publish": partial(_handle_dataset_operation, operation="publish"),
+            "status": partial(_handle_dataset_operation, operation="status"),
+            "download": partial(_handle_dataset_operation, operation="download"),
+            "snapshot": _handle_snapshot,
+        },
+        "usage: daydream-research dataset {publish,status,download,snapshot} ...\n"
+        "\nPublish the local queue, inspect status, download an exact private Hub commit, or freeze local membership.",
+    )
+
+
 _CORPUS_SUBVERBS: dict[str, Callable[[list[str]], int]] = {
-    "dataset": dataset_cli.handle_dataset,
+    "dataset": _handle_dataset,
     "harvest": _handle_harvest_command,
     "build": _handle_build_corpus_command,
     "label": _handle_label_command,
-    "adjudicate": _handle_adjudicate_command,
+    "adjudicate": handle_adjudicate,
     "calibrate-system1": _handle_calibrate_system1_command,
 }
 
@@ -293,7 +351,7 @@ _CORPUS_USAGE = (
 def main(argv: list[str] | None = None) -> int:
     """Dispatch one ``daydream-research`` sub-verb; an interrupt exits 130 like ``daydream``."""
     try:
-        return common._dispatch_namespace(sys.argv[1:] if argv is None else argv, _CORPUS_SUBVERBS, _CORPUS_USAGE)
+        return _dispatch(sys.argv[1:] if argv is None else argv, _CORPUS_SUBVERBS, _CORPUS_USAGE)
     except KeyboardInterrupt:
         return 130
 

@@ -268,9 +268,6 @@ class CalibrationReport(StrictModel):
     claim_fast_reject: GateCalibration
     cross_assignment_noop: GateCalibration
 
-    def to_dict(self) -> dict[str, Any]:
-        return self.model_dump(mode="json")
-
 
 def compute_brier_and_ece(samples: Sequence[tuple[float, bool]]) -> tuple[float | None, float | None]:
     """Compute Brier score and 10-bin Expected Calibration Error over (p_positive, is_positive) pairs."""

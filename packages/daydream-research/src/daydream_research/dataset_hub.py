@@ -7,25 +7,27 @@ import json
 import os
 import re
 import stat
-from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, StringConstraints, model_validator
 
 from daydream.artifacts.fs import create_private_directory, projection_path
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.json_utils import atomic_write_bytes, canonical_json
 from daydream.redaction import contains_blocking_secret
 from daydream.repo_config import StrictModel
-from daydream.run_record.model import RUN_SCHEMA_VERSION, Identity, Record, Sha256, StoreError
+from daydream.run_record.model import RUN_SCHEMA_VERSION, Identity, JsonObject, Record, Sha256, StoreError
 from daydream.run_record.store import record_name
 from daydream.run_record.stream import parse_run
-from daydream_research.hub import DatasetHub, HfDatasetHub, HubConflict, HubError, _revision
+from daydream_research.hub import HfDatasetHub, HubConflict, HubError, pinned_revision
 from daydream_research.observation import parse_observation, validate_record_targets
 from daydream_research.store import LocalRecordStore
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Iterator, Mapping, Sequence
+    from pathlib import Path
 
 MANIFEST_PATH = "manifest.json"
 _SCHEMAS = {"runs": [RUN_SCHEMA_VERSION], "observations": ["daydream.observation.v4"]}
@@ -40,7 +42,7 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _json_bytes(value: Any) -> bytes:
+def _json_bytes(value: object) -> bytes:
     return (canonical_json(value) + "\n").encode("utf-8")
 
 
@@ -103,14 +105,22 @@ class HubManifest(StrictModel):
 
 def _manifest(raw: bytes) -> Record:
     """Validate paths, schema versions and unique logical identities before any fetch."""
+    if len(raw) > _MAX_BYTES:
+        raise StoreError("invalid_or_unknown_manifest")
     try:
-        if len(raw) > _MAX_BYTES:
-            raise ValueError
         value = json.loads(raw)
         HubManifest.model_validate(value)
-        return dict(value)
-    except ValueError, TypeError, RecursionError, UnicodeError:
+    except ValueError, TypeError, RecursionError:
         raise StoreError("invalid_or_unknown_manifest") from None
+    return dict(value)
+
+
+class _Receipt(StrictModel):
+    """The last acknowledged manifest and remote revision, with a value-free error code."""
+
+    manifest: JsonObject
+    revision: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")] | None
+    error: Annotated[str, StringConstraints(pattern=r"^[a-z_]+$")] | None
 
 
 def _members(manifest: Record, kind: str) -> dict[str, str]:
@@ -122,12 +132,11 @@ def _members(manifest: Record, kind: str) -> dict[str, str]:
 def _scan(record: Record) -> None:
     """Decode JSON leaves for multiline secrets, and scan keys in serialized evidence too."""
     try:
-        if contains_blocking_secret(canonical_json(record)):
-            raise StoreError("blocking_secret_findings")
-    except StoreError:
-        raise
-    except Exception:
+        blocked = contains_blocking_secret(canonical_json(record))
+    except ValueError, RecursionError:
         raise StoreError("secret_scan_failed") from None
+    if blocked:
+        raise StoreError("blocking_secret_findings")
 
 
 def _identity(record: Record, kind: str) -> str:
@@ -172,6 +181,41 @@ class UploadStatus:
     skipped: tuple[SkippedRecord, ...] = ()
 
 
+@dataclass
+class _Packer:
+    """Pack admitted records into content-addressed shards, one kind and at most the shard limits per shard."""
+
+    max_records: int
+    max_bytes: int
+    shards: dict[str, list[Record]]
+    files: dict[str, bytes] = field(default_factory=dict)
+    kind: str = "runs"
+    batch: list[bytes] = field(default_factory=list)
+    members: list[Record] = field(default_factory=list)
+    total: int = 0
+
+    def add(self, kind: str, data: bytes, record: Record) -> None:
+        if self.batch and (kind != self.kind or len(self.batch) >= self.max_records
+                           or sum(map(len, self.batch)) + len(data) > self.max_bytes):
+            self.seal()
+        self.kind = kind
+        self.batch.append(data)
+        self.members.append({"identity": _identity(record, kind), "sha256": _sha(data[:-1])})
+        self.total += len(data)
+
+    def seal(self) -> None:
+        if not self.batch:
+            return
+        data = b"".join(self.batch)
+        digest = _sha(data)
+        path = f"{self.kind}/{digest}.jsonl"
+        self.shards[self.kind].append({"path": path, "sha256": digest, "bytes": len(data),
+                                       "count": len(self.batch), "records": list(self.members)})
+        self.files[path] = data
+        self.batch.clear()
+        self.members.clear()
+
+
 class DatasetUploader:
     """Local records are the queue; receipts acknowledge only confirmed atomic HF commits.
 
@@ -180,7 +224,7 @@ class DatasetUploader:
     validation or the scanner is left out and reported; the rest still publish.
     """
     def __init__(
-        self, store: LocalRecordStore, repo_id: str, *, backend: DatasetHub | None = None,
+        self, store: LocalRecordStore, repo_id: str, *, backend: HfDatasetHub | None = None,
         max_shard_records: int = 100, max_shard_bytes: int = 16 * 1024 * 1024, max_commit_bytes: int = _MAX_BYTES,
     ) -> None:
         if max_shard_records <= 0 or not 0 < max_shard_bytes <= min(_MAX_BYTES, max_commit_bytes):
@@ -225,15 +269,10 @@ class DatasetUploader:
         if raw is None:
             return _empty_manifest(), None, None
         try:
-            value = json.loads(raw)
-            if set(value) != {"manifest", "revision", "error"} or (
-                value["error"] is not None and not re.fullmatch(r"[a-z_]+", value["error"])
-            ):
-                raise ValueError
-            revision = None if value["revision"] is None else _revision(value["revision"])
-            return _manifest(_json_bytes(value["manifest"])), revision, value["error"]
-        except (ValueError, TypeError, KeyError, RecursionError):
+            receipt = _Receipt.model_validate_json(raw)
+        except ValueError:
             raise StoreError("invalid_upload_receipt") from None
+        return _manifest(_json_bytes(receipt.manifest)), receipt.revision, receipt.error
 
     def _status(self, index: Mapping[str, Sequence[str]], manifest: Record, revision: str | None,
                 error: str | None = None, skipped: Mapping[tuple[str, str], str] | None = None) -> UploadStatus:
@@ -256,145 +295,155 @@ class DatasetUploader:
     ) -> tuple[dict[str, bytes], bool]:
         """Seal the next commit's pending records into ``shards``, read one at a time, and say whether more remain.
 
-        A refused record is left out and recorded in ``skipped``, with any observation whose run is not among the
-        local ``runs``, was refused, or differs from its ``published`` digest. Runs precede observations, so every
-        other target run is published or sealed by then; the store validated each observation's finding target
-        against its local run when appending it, so only a local run that matches what was sent keeps it valid.
+        A refused record is left out and recorded in ``skipped``. Runs precede observations, so every
+        other target run is published or sealed by the time an observation is admitted.
         """
+        packer = _Packer(self.max_shard_records, self.max_shard_bytes, shards)
         copies: dict[str, str] = {}  # Digest of each published target run's local copy, read once per commit.
-        files: dict[str, bytes] = {}
-        batch: list[bytes] = []
-        members: list[Record] = []
-        kind, size, total = "runs", 0, 0
-
-        def seal() -> None:
-            if not batch:
-                return
-            data = b"".join(batch)
-            digest = _sha(data)
-            path = f"{kind}/{digest}.jsonl"
-            shards[kind].append({"path": path, "sha256": digest, "bytes": len(data),
-                                 "count": len(batch), "records": list(members)})
-            files[path] = data
-            batch.clear()
-            members.clear()
-
-        for record_kind, name in pending:
+        for kind, name in pending:
             try:
-                data, record = self.store.read_record(record_kind, name)
-                _scan(record)
-                if len(data) > self.max_shard_bytes:
-                    raise StoreError("record_exceeds_shard_limit")
-                run = record_name(record["run_id"])
-                if record_kind == "observations" and (run not in runs or ("runs", run) in skipped):
-                    raise StoreError("unknown_run_reference")
-                if record_kind == "observations" and run in published:
-                    if run not in copies:
-                        copies[run] = _sha(self.store.read_record("runs", run)[0][:-1])
-                    if copies[run] != published[run]:
-                        raise StoreError("run_differs_from_published")
+                data, record = self._admit(kind, name, skipped, runs, published, copies)
             except StoreError as refusal:
-                skipped[record_kind, name] = refusal.code
+                skipped[kind, name] = refusal.code
                 continue
-            if total + len(data) > self.max_commit_bytes:
-                seal()
-                return files, True
-            if batch and (record_kind != kind or len(batch) >= self.max_shard_records
-                          or size + len(data) > self.max_shard_bytes):
-                seal()
-                size = 0
-            kind = record_kind
-            batch.append(data)
-            members.append({"identity": _identity(record, kind), "sha256": _sha(data[:-1])})
-            size += len(data)
-            total += len(data)
-        seal()
-        return files, False
+            if packer.total + len(data) > self.max_commit_bytes:
+                packer.seal()
+                return packer.files, True
+            packer.add(kind, data, record)
+        packer.seal()
+        return packer.files, False
+
+    def _admit(
+        self, kind: str, name: str, skipped: Mapping[tuple[str, str], str], runs: Collection[str],
+        published: Mapping[str, str], copies: dict[str, str],
+    ) -> tuple[bytes, Record]:
+        """Read and scan one pending record; refuse an observation whose run is not local, refused or republished.
+
+        The store validated each observation's finding target against its local run when appending it,
+        so only a local run that matches what was sent keeps it valid.
+        """
+        data, record = self.store.read_record(kind, name)
+        _scan(record)
+        if len(data) > self.max_shard_bytes:
+            raise StoreError("record_exceeds_shard_limit")
+        if kind == "observations":
+            run = record_name(record["run_id"])
+            if run not in runs or ("runs", run) in skipped:
+                raise StoreError("unknown_run_reference")
+            if run in published:
+                if run not in copies:
+                    copies[run] = _sha(self.store.read_record("runs", run)[0][:-1])
+                if copies[run] != published[run]:
+                    raise StoreError("run_differs_from_published")
+        return data, record
+
+    def _commit_next(
+        self, backend: HfDatasetHub, index: Mapping[str, Sequence[str]], skipped: dict[tuple[str, str], str],
+    ) -> tuple[Record, str, bool] | None:
+        """Commit and confirm the next batch on the current head; ``None`` when the branch moved first."""
+        head = backend.private_revision(self.repo_id)
+        raw = backend.read_file(self.repo_id, MANIFEST_PATH, head)
+        merged = _empty_manifest() if raw is None else _manifest(raw)
+        known = {kind: _members(merged, kind) for kind in _SCHEMAS}
+        pending = [(kind, name) for kind in _SCHEMAS for name in index[kind]
+                   if name not in known[kind] and (kind, name) not in skipped]
+        files, more = self._seal(pending, skipped, merged["shards"], set(index["runs"]), known["runs"])
+        if files:
+            files[MANIFEST_PATH] = _json_bytes(merged)
+            _manifest(files[MANIFEST_PATH])
+            try:
+                head = backend.commit(self.repo_id, files, head)
+            except HubConflict:
+                return None
+            raw = backend.read_file(self.repo_id, MANIFEST_PATH, head)
+            if raw is None or _manifest(raw) != merged:
+                raise StoreError("publication_not_confirmed")
+        self._write(self.queue / "receipt.json", _json_bytes(
+            {"manifest": merged, "revision": head, "error": "records_skipped" if skipped else None}))
+        return merged, head, more
+
+    def _publish(
+        self, backend: HfDatasetHub, index: Mapping[str, Sequence[str]], skipped: dict[tuple[str, str], str],
+    ) -> tuple[Record, str]:
+        """Commit batches until none remain, retrying each one at most five times on a moved branch."""
+        while True:
+            committed = next(
+                (result for _ in range(5) if (result := self._commit_next(backend, index, skipped)) is not None), None
+            )
+            if committed is None:
+                raise StoreError("concurrent_update_retry_exhausted")
+            manifest, head, more = committed
+            if not more:
+                return manifest, head
 
     def upload(self) -> UploadStatus:
         """Retry from current remote membership; retain local evidence after any failure."""
         index: dict[str, list[str]] = {kind: [] for kind in _SCHEMAS}
         skipped: dict[tuple[str, str], str] = {}
-        receipt, revision = _empty_manifest(), None
         try:
             with self._locked():
                 for staged in self.queue.glob("*.jsonl"):  # Shard copies staged by earlier versions.
                     staged.unlink()
                 index = self.store.record_index()
                 _validate_repo(self.repo_id)
-                backend = self.backend or HfDatasetHub()
-                more = True
-                while more:
-                    for _attempt in range(5):
-                        head = backend.private_revision(self.repo_id)
-                        raw = backend.read_file(self.repo_id, MANIFEST_PATH, head)
-                        merged = _empty_manifest() if raw is None else _manifest(raw)
-                        known = {kind: _members(merged, kind) for kind in _SCHEMAS}
-                        pending = [(kind, name) for kind in _SCHEMAS for name in index[kind]
-                                   if name not in known[kind] and (kind, name) not in skipped]
-                        files, more = self._seal(pending, skipped, merged["shards"], set(index["runs"]), known["runs"])
-                        if files:
-                            files[MANIFEST_PATH] = _json_bytes(merged)
-                            _manifest(files[MANIFEST_PATH])
-                            try:
-                                head = backend.commit(self.repo_id, files, head)
-                            except HubConflict:
-                                continue
-                            del files
-                            raw = backend.read_file(self.repo_id, MANIFEST_PATH, head)
-                            if raw is None or _manifest(raw) != merged:
-                                raise StoreError("publication_not_confirmed")
-                        self._write(self.queue / "receipt.json", _json_bytes(
-                            {"manifest": merged, "revision": head, "error": "records_skipped" if skipped else None}))
-                        receipt, revision = merged, head
-                        break
-                    else:
-                        raise StoreError("concurrent_update_retry_exhausted")
-                return self._status(index, receipt, revision, skipped=skipped)
+                manifest, revision = self._publish(self.backend or HfDatasetHub(), index, skipped)
+                return self._status(index, manifest, revision, skipped=skipped)
         except (StoreError, HubError) as failure:
             error = failure.code
-        except Exception:
+        except (OSError, ValueError):
             error = "upload_failed"
         # Persist a value-free failure without ever discarding a prior acknowledgement.
+        manifest, revision = _empty_manifest(), None
         try:
             with self._locked():
-                receipt, revision, _ = self._receipt()
+                manifest, revision, _ = self._receipt()
                 self._write(self.queue / "receipt.json", _json_bytes(
-                    {"manifest": receipt, "revision": revision, "error": error}))
+                    {"manifest": manifest, "revision": revision, "error": error}))
         except (StoreError, OSError):
             pass
-        return self._status(index, receipt, revision, error, skipped)
+        return self._status(index, manifest, revision, error, skipped)
+
+
+def _fetch(client: HfDatasetHub, repo_id: str, revision: str, manifest: Record) -> dict[str, list[Record]]:
+    """Fetch every manifest shard at ``revision`` and validate it record by record."""
+    records: dict[str, list[Record]] = {kind: [] for kind in _SCHEMAS}
+    for kind in _SCHEMAS:
+        for shard in manifest["shards"][kind]:
+            data = client.read_file(repo_id, shard["path"], revision)
+            if data is None:
+                raise StoreError("missing_shard")
+            records[kind].extend(_validate_shard(data, shard, kind))
+    validate_record_targets(records["runs"], records["observations"])
+    return records
+
+
+def _refuse_foreign_records(store: LocalRecordStore, records: Mapping[str, list[Record]]) -> None:
+    """Do not contaminate a pinned download with unrelated local evidence on reuse."""
+    if not store.root.exists():
+        return
+    existing = store.read_records()
+    for kind in _SCHEMAS:
+        desired = {_identity(record, kind): record for record in records[kind]}
+        if any(desired.get(_identity(record, kind)) != record for record in existing[kind]):
+            raise StoreError("download_destination_conflict")
 
 
 def download_snapshot(
-    repo_id: str, revision: str, destination: Path, *, backend: DatasetHub | None = None,
+    repo_id: str, revision: str, destination: Path, *, backend: HfDatasetHub | None = None,
 ) -> LocalRecordStore:
     """Fetch exactly one private HF commit and check every shard against its manifest before exposing records."""
     _validate_repo(repo_id)
     try:
-        _revision(revision)
+        pinned_revision(revision)
         client = backend or HfDatasetHub()
         client.private_revision(repo_id)
         raw = client.read_file(repo_id, MANIFEST_PATH, revision)
         if raw is None:
             raise StoreError("missing_manifest")
         manifest = _manifest(raw)
-        records: dict[str, list[Record]] = {kind: [] for kind in _SCHEMAS}
-        for kind in _SCHEMAS:
-            for shard in manifest["shards"][kind]:
-                data = client.read_file(repo_id, shard["path"], revision)
-                if data is None:
-                    raise StoreError("missing_shard")
-                records[kind].extend(_validate_shard(data, shard, kind))
-        validate_record_targets(records["runs"], records["observations"])
+        records = _fetch(client, repo_id, revision, manifest)
         store = LocalRecordStore(destination)
-        # Do not contaminate a pinned download with unrelated local evidence on reuse.
-        if store.root.exists():
-            existing = store.read_records()
-            for kind in _SCHEMAS:
-                desired = {_identity(record, kind): record for record in records[kind]}
-                if any(desired.get(_identity(record, kind)) != record for record in existing[kind]):
-                    raise StoreError("download_destination_conflict")
+        _refuse_foreign_records(store, records)
         for record in records["runs"]:
             store.commit_run(record)
         for record in records["observations"]:
@@ -403,8 +452,8 @@ def download_snapshot(
         store.record_download_source({
             "repository": repo_id, "revision": revision, "manifest_sha256": _sha(raw), "manifest": manifest,
         }, runs=records["runs"], observations=records["observations"])
-        return store
     except HubError as error:
         raise StoreError(error.code) from None
     except (OSError, ArtifactVisibilityError):
         raise StoreError("download_persistence_failed") from None
+    return store
