@@ -245,18 +245,16 @@ class _Invocation:
             # Host acceptance is the result (result_event); native completion settles it separately.
             self.binding.native_settled = self.binding.accepted and not message.is_error
         cost = message.total_cost_usd
-        events: list[core.AgentEvent] = []
-        if cost is not None or message.usage is not None or models:
-            events.append(core.UsageEvent(scope="total", usage=_usage(message.usage), cost_usd=cost,
-                                          cost_source=None if cost is None else "reported", models=models or None,
-                                          model_name=self.last_model, provider_name=provider))
+        events: list[core.AgentEvent] = [core.UsageEvent(
+            scope="total", usage=_usage(message.usage), cost_usd=cost, cost_source=None if cost is None else "reported",
+            models=models or None, model_name=self.last_model, provider_name=provider,
+        )] if cost is not None or message.usage is not None or models else []
         self.terminal = self.result_event(message.structured_output, provider, message)
-        if not message.is_error:
-            return events
-        fatal = None if self.binding is None else self.binding.fatal_error
-        self.failure = fatal or ClaudeAgentError(
-            f"Claude agent run failed: {message.result or message.subtype or 'unknown error'}")
-        return [*events, self.terminal]
+        if message.is_error:
+            self.failure = (None if self.binding is None else self.binding.fatal_error) or ClaudeAgentError(
+                f"Claude agent run failed: {message.result or message.subtype or 'unknown error'}")
+            events.append(self.terminal)
+        return events
 
     def result_event(self, structured: JsonValue, provider: str | None,
                      message: sdk.ResultMessage | None = None) -> core.ResultEvent:
@@ -354,18 +352,21 @@ class ClaudeBackend:
         options.skills, options.plugins, options.agents = [], [], None
         options.env = _audit_cli_env(root, self._execution.child_environment())
 
-    def _options(self, cwd: Path, request: core.AgentRequest) -> tuple[ClaudeAgentOptions, ToolPolicy]:
-        host, audit = request.host_tools, self.audit_root
-        schema = request.schema if host is None and isinstance(request.output, core.JsonOutput) else None
+    def _base_options(self, cwd: Path, request: core.AgentRequest) -> ClaudeAgentOptions:
+        audit = self.audit_root
+        schema = request.schema if request.host_tools is None and isinstance(request.output, core.JsonOutput) else None
         token = request.continuation
         session = token.data.get("session_id") if token is not None and token.backend == "claude" else None
-        options = ClaudeAgentOptions(
+        return ClaudeAgentOptions(
             cwd=str(audit or cwd), permission_mode="bypassPermissions", model=self.model,
             output_format={"type": "json_schema", "schema": schema} if schema else None,
             max_buffer_size=10 * 1024 * 1024, effort=self.reasoning_effort,
             extra_args={} if request.persist_session and audit is None else {_NO_SESSION: None},
             env={**self._execution.child_environment(), **_CLI_ENV},
             resume=session if isinstance(session, str) and session else None)
+
+    def _options(self, cwd: Path, request: core.AgentRequest) -> tuple[ClaudeAgentOptions, ToolPolicy]:
+        host, audit, options = request.host_tools, self.audit_root, self._base_options(cwd, request)
         if audit is not None and self.audit_policy is not None:
             self._audit_options(options, audit)
             return options, self.audit_policy
