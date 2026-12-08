@@ -12,7 +12,7 @@ import json
 import os
 from contextlib import AsyncExitStack, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 
 import anyio
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, HookJSONOutput, HookMatcher, types as sdk
@@ -24,10 +24,12 @@ from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint, exempt
 from daydream.backends.lifecycle import current_lifecycle
 from daydream.backends.policy import Deny, ToolPolicy, evaluate_tool_call, symlink_inventory
 from daydream.config import DEFAULT_CLAUDE_MODEL, TEST_WALL_BUDGET_S
-from daydream.host_tools import _MAX_RESULT_BYTES, HostToolFatal, HostToolRejected, UnsubmittedTurn
+from daydream.host_tools import MAX_RESULT_BYTES, HostToolFatal, HostToolRejected, UnsubmittedTurn
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+
+    from pydantic import JsonValue
 
 _BASH_TIMEOUT_MS = str(int(TEST_WALL_BUDGET_S * 1000))
 # Background tasks are disabled: the host consumes final text and the CLI kills background work at turn end.
@@ -37,8 +39,10 @@ _BASH, _ORDINARY_TOOLS = {"Bash": "command"}, ["Read", "Write", "Edit", "Bash", 
 _AUDIT_TOOLS, _HOST_NATIVE_TOOLS = ["Read", "Grep", "Glob", "StructuredOutput"], ["Read", "Grep", "Glob", "Bash"]
 _HOST_PREFIX = f"mcp__{HOST_SERVER}__"
 # Offer host tools directly, never behind tool search, and keep every bounded result inline.
-_HOST_TOOL_META = {"anthropic/alwaysLoad": True, "anthropic/maxResultSizeChars": _MAX_RESULT_BYTES}
-_READY_TIMEOUT_S, _EFFORTS = 5.0, frozenset({"low", "medium", "high", "xhigh", "max"})
+_HOST_TOOL_META: dict[str, JsonValue] = {"anthropic/alwaysLoad": True, "anthropic/maxResultSizeChars": MAX_RESULT_BYTES}
+_READY_TIMEOUT_S = 5.0
+_EFFORTS: tuple[sdk.EffortLevel, ...] = ("low", "medium", "high", "xhigh", "max")
+_NO_SESSION = "no-session-persistence"
 
 
 class ClaudeAgentError(Exception):
@@ -58,34 +62,37 @@ def _audit_cli_env(root: Path, base: dict[str, str]) -> dict[str, str]:  # every
             "GIT_ALTERNATE_OBJECT_DIRECTORIES": "", "GIT_CEILING_DIRECTORIES": str(root.parent), "GIT_PREFIX": ""}
 
 
-def _usage(raw: dict[str, Any] | None, *, camel: bool = False) -> core.TokenUsage:
+def _count(value: object) -> int | None:
+    return value if isinstance(value, int) else None
+
+
+def _usage(raw: Mapping[str, object] | None, *, camel: bool = False) -> core.TokenUsage:
     """Anthropic input excludes cache reads/writes; fold both in while keeping the cached subsets."""
     keys = (("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens") if camel else
             ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
-    values = [(raw or {}).get(key) for key in keys]
-    total = None if values[0] is None else int(values[0]) + int(values[2] or 0) + int(values[3] or 0)
-    return core.TokenUsage(input_tokens=total, output_tokens=values[1], cached_tokens=values[2],
-                           cache_creation_tokens=values[3])
+    fresh, output, read, created = (_count((raw or {}).get(key)) for key in keys)
+    total = None if fresh is None else fresh + (read or 0) + (created or 0)
+    return core.TokenUsage(input_tokens=total, output_tokens=output, cached_tokens=read, cache_creation_tokens=created)
 
 
-def _model_usage(raw: dict[str, Any]) -> tuple[dict[str, core.TokenUsage], str | None]:
+def _model_usage(raw: Mapping[str, sdk.ModelUsage]) -> tuple[dict[str, core.TokenUsage], str | None]:
     """Per-model totals keyed by canonical model, and the provider when exactly one served them."""
     providers = {usage.get("provider") for usage in raw.values()} - {None}
     return ({usage.get("canonicalModel") or model: _usage(usage, camel=True) for model, usage in raw.items()},
-            str(next(iter(providers))) if len(providers) == 1 else None)
+            next(iter(providers)) if len(providers) == 1 else None)
 
 
-def _host_status(status: object) -> tuple[object, list[str]]:
-    servers = status.get("mcpServers", []) if isinstance(status, dict) else []
-    entries = [item for item in servers if isinstance(item, dict) and item.get("name") == HOST_SERVER]
-    entry: dict[str, Any] = entries[0] if len(entries) == 1 else {}
-    return entry.get("status"), sorted(str(tool.get("name")) for tool in entry.get("tools") or [])
+def _host_status(status: sdk.McpStatusResponse) -> tuple[str | None, list[str]]:
+    entries = [server for server in status.get("mcpServers", []) if server.get("name") == HOST_SERVER]
+    if len(entries) != 1:
+        return None, []
+    return entries[0].get("status"), sorted(tool["name"] for tool in entries[0].get("tools", []))
 
 
 async def _confirm_ready(client: ClaudeSDKClient, endpoint: McpHostEndpoint) -> None:
     """Before any provider request, require this exact server's tools/list and connected registration."""
     deadline = endpoint.binding.deadline
-    state: object = None
+    state: str | None = None
     names: list[str] = []
     try:
         async with asyncio.timeout(min(_READY_TIMEOUT_S, max(0.0, deadline - clock.monotonic()))):
@@ -111,9 +118,13 @@ class _Invocation:
         self.request, self.options, self.policy, self.model = request, options, policy, backend.model
         self.audited = backend.audit_root is not None
         self.binding = request.host_tools
+        self.persisted = _NO_SESSION not in options.extra_args
         self.endpoint: McpHostEndpoint | None = None
-        self.terminal, self.failure = cast(core.ResultEvent | None, None), cast(Exception | None, None)
-        self.session_id = self.stop_reason = self.last_model = cast(str | None, None)
+        self.terminal: core.ResultEvent | None = None
+        self.failure: Exception | None = None
+        self.session_id: str | None = None
+        self.stop_reason: str | None = None
+        self.last_model: str | None = None
         self.interrupted = False
         self._names: dict[str, str] = {}
         self._skipped: set[str] = set()
@@ -148,7 +159,7 @@ class _Invocation:
         """The one PreToolUse decision; it never raises, because a raising SDK hook fails open."""
         del context
         try:
-            payload = cast(dict[str, Any], input_data) if isinstance(input_data, dict) else {}
+            payload = input_data if isinstance(input_data, dict) else {}
             name, arguments = payload.get("tool_name"), payload.get("tool_input")
             if (denial := self._admit(tool_use_id, name, arguments)) is not None:
                 return _deny(denial)
@@ -164,103 +175,102 @@ class _Invocation:
 
     def request_event(self, effort: str | None) -> core.RequestEvent:
         request, options = self.request, self.options
-        native = isinstance(request.output, core.JsonOutput)
-        return core.RequestEvent(prompt=request.prompt, system_prompt=request.instructions, model_name=self.model,
-                            session_id=options.resume, reasoning_effort=effort, output_schema=request.schema,
-                            controls=core.RequestControls(
-                                backend="claude", read_only=request.read_only,
-                                persist_session="no-session-persistence" not in options.extra_args,
-                                resumed=options.resume is not None,
-                                tool_count=len(options.tools) if isinstance(options.tools, list) else None,
-                                native_schema=False if native else None, host_tools=self.binding is not None,
-                                isolation="audit_root" if self.audited else None))
+        return core.RequestEvent(
+            prompt=request.prompt, system_prompt=request.instructions, model_name=self.model,
+            session_id=options.resume, reasoning_effort=effort, output_schema=request.schema,
+            controls=core.RequestControls(
+                backend="claude", read_only=request.read_only, persist_session=self.persisted,
+                resumed=options.resume is not None,
+                tool_count=len(options.tools) if isinstance(options.tools, list) else None,
+                native_schema=False if isinstance(request.output, core.JsonOutput) else None,
+                host_tools=self.binding is not None, isolation="audit_root" if self.audited else None))
 
     def translate(self, message: object) -> list[core.AgentEvent]:
-        if isinstance(message, sdk.AssistantMessage):
-            return self._assistant(message)
-        if isinstance(message, sdk.UserMessage):
-            return self._user(message)
-        if isinstance(message, sdk.ResultMessage):
-            return self._result(message)
-        return []
+        match message:
+            case sdk.AssistantMessage():
+                return self._assistant(message)
+            case sdk.UserMessage():
+                return [event for block in message.content if isinstance(block, sdk.ToolResultBlock)
+                        if (event := self._tool_result(block)) is not None]
+            case sdk.ResultMessage():
+                return self._result(message)
+            case _:
+                return []
 
     def _assistant(self, message: sdk.AssistantMessage) -> list[core.AgentEvent]:
-        self.last_model = getattr(message, "model", None) or self.last_model
-        self.stop_reason = getattr(message, "stop_reason", None) or self.stop_reason
-        self.session_id = getattr(message, "session_id", None) or self.session_id
+        self.last_model = message.model or self.last_model
+        self.stop_reason = message.stop_reason or self.stop_reason
+        self.session_id = message.session_id or self.session_id
         events = [event for event in map(self._block, message.content) if event is not None]
-        message_id = getattr(message, "message_id", "") or ""
-        usage = _usage(getattr(message, "usage", None))
+        message_id = message.message_id or ""
+        usage = _usage(message.usage)
         if usage.input_tokens is not None and usage.output_tokens is not None:
             events.append(core.UsageEvent(scope="turn", usage=usage, model_name=self.last_model, message_id=message_id))
         return [*events, core.TurnEndEvent(message_id=message_id, model_name=self.last_model)]
 
     def _block(self, block: object) -> core.AgentEvent | None:
-        if isinstance(block, sdk.TextBlock) and block.text:
-            return core.TextEvent(text=block.text)
-        if isinstance(block, sdk.ThinkingBlock) and block.thinking:
-            return core.ThinkingEvent(text=block.thinking)
-        if not isinstance(block, sdk.ToolUseBlock):
-            return None
-        self._names[block.id] = block.name
-        if block.name == "StructuredOutput":  # the result arrives on the ResultMessage
-            self._skipped.add(block.id)
-            return None
-        return core.ToolStartEvent(id=block.id, name=block.name, input=block.input or {})
+        match block:
+            case sdk.TextBlock(text=text) if text:
+                return core.TextEvent(text=text)
+            case sdk.ThinkingBlock(thinking=thinking) if thinking:
+                return core.ThinkingEvent(text=thinking)
+            case sdk.ToolUseBlock():
+                self._names[block.id] = block.name
+                if block.name != "StructuredOutput":
+                    return core.ToolStartEvent(id=block.id, name=block.name, input=block.input or {})
+                self._skipped.add(block.id)  # the result arrives on the ResultMessage
+                return None
+            case _:
+                return None
 
-    def _user(self, message: sdk.UserMessage) -> list[core.AgentEvent]:
-        events: list[core.AgentEvent] = []
-        for block in message.content:
-            if not isinstance(block, sdk.ToolResultBlock):
-                continue
-            name = self._names.get(block.tool_use_id)
-            if self.endpoint is not None and self.endpoint.current() and not self._host_served(name):
-                # A start the CLI refused before PreToolUse still counts once; a failure is retained.
-                with suppress(HostToolFatal):
-                    self.endpoint.binding.observe_start(block.tool_use_id, name)
-            if block.tool_use_id in self._skipped:
-                continue
-            content = block.content
-            output = content if isinstance(content, str) else "" if content is None else json.dumps(
-                content, ensure_ascii=False)
-            events.append(core.ToolResultEvent(id=block.tool_use_id, output=output, is_error=bool(block.is_error)))
-        return events
+    def _tool_result(self, block: sdk.ToolResultBlock) -> core.ToolResultEvent | None:
+        name = self._names.get(block.tool_use_id)
+        if self.endpoint is not None and self.endpoint.current() and not self._host_served(name):
+            # A start the CLI refused before PreToolUse still counts once; a failure is retained.
+            with suppress(HostToolFatal):
+                self.endpoint.binding.observe_start(block.tool_use_id, name)
+        if block.tool_use_id in self._skipped:
+            return None
+        content = block.content
+        output = content if isinstance(content, str) else "" if content is None else json.dumps(content,
+                                                                                                ensure_ascii=False)
+        return core.ToolResultEvent(id=block.tool_use_id, output=output, is_error=bool(block.is_error))
 
     def _result(self, message: sdk.ResultMessage) -> list[core.AgentEvent]:
         self.session_id = message.session_id or self.session_id
-        models, provider = _model_usage(getattr(message, "model_usage", None) or {})
+        models, provider = _model_usage(message.model_usage or {})
         if self.last_model is None and len(models) == 1:
             self.last_model = next(iter(models))
-        events: list[core.AgentEvent] = []
         if self.binding is not None:
             # Host acceptance is the result (result_event); native completion settles it separately.
             self.binding.native_settled = self.binding.accepted and not message.is_error
         cost = message.total_cost_usd
+        events: list[core.AgentEvent] = []
         if cost is not None or message.usage is not None or models:
             events.append(core.UsageEvent(scope="total", usage=_usage(message.usage), cost_usd=cost,
-                                     cost_source="reported" if cost is not None else None,
-                                     model_name=self.last_model, provider_name=provider, models=models or None))
+                                          cost_source=None if cost is None else "reported", models=models or None,
+                                          model_name=self.last_model, provider_name=provider))
         self.terminal = self.result_event(message.structured_output, provider, message)
         if not message.is_error:
             return events
-        fatal = self.binding.fatal_error if self.binding is not None else None
-        detail = message.result or message.subtype or "unknown error"
-        self.failure = fatal or ClaudeAgentError(f"Claude agent run failed: {detail}")
+        fatal = None if self.binding is None else self.binding.fatal_error
+        self.failure = fatal or ClaudeAgentError(
+            f"Claude agent run failed: {message.result or message.subtype or 'unknown error'}")
         return [*events, self.terminal]
 
-    def result_event(self, structured: object, provider: str | None,
+    def result_event(self, structured: JsonValue, provider: str | None,
                      message: sdk.ResultMessage | None = None) -> core.ResultEvent:
         if self.binding is not None:
             structured = self.binding.accepted_result
-        persisted = "no-session-persistence" not in self.options.extra_args
         ok = message is None or not message.is_error
         token = (core.ContinuationToken(backend="claude", data={"session_id": self.session_id})
-                 if persisted and self.session_id and ok else None)
-        reason = getattr(message, "stop_reason", None) or self.stop_reason or (message.subtype if message else None)
+                 if self.persisted and self.session_id and ok else None)
         return core.ResultEvent(
             structured_output=structured, continuation=token, model_name=self.last_model, provider_name=provider,
-            session_id=self.session_id, finish_reason=reason, duration_ms=getattr(message, "duration_ms", None),
-            duration_api_ms=getattr(message, "duration_api_ms", None))
+            session_id=self.session_id, finish_reason=self.stop_reason if message is None else (
+                message.stop_reason or self.stop_reason or message.subtype),
+            duration_ms=None if message is None else message.duration_ms,
+            duration_api_ms=None if message is None else message.duration_api_ms)
 
     async def check(self, client: ClaudeSDKClient) -> None:
         """Raise a terminal error result; a terminal host failure interrupts the conversation, not instantly."""
@@ -294,18 +304,16 @@ class ClaudeBackend:
     def __init__(self, model: str | None = None, *, reasoning_effort: str | None = None,
                  execution_input: core.BackendExecutionInput | None = None, audit_root: Path | None = None,
                  audit_outward_symlinks: frozenset[Path] = frozenset()) -> None:
-        if reasoning_effort is not None and reasoning_effort not in _EFFORTS:
+        effort = next((level for level in _EFFORTS if level == reasoning_effort), None)
+        if reasoning_effort is not None and effort is None:
             raise ValueError(f"Claude backend does not support reasoning effort {reasoning_effort!r}; "
                              f"expected one of {sorted(_EFFORTS)}")
-        self.model = model or DEFAULT_CLAUDE_MODEL
-        self.reasoning_effort = cast(sdk.EffortLevel | None, reasoning_effort)
+        self.model, self.reasoning_effort = model or DEFAULT_CLAUDE_MODEL, effort
         self._execution = execution_input or core.BackendExecutionInput.from_environment(os.environ, backend="claude")
         self.audit_root = audit_root.resolve(strict=True) if audit_root is not None else None
-        links = frozenset(Path(os.path.abspath(path)) for path in audit_outward_symlinks)
-        if self.audit_root is None and links:
-            raise ValueError("audit_outward_symlinks requires audit_root")
-        if self.audit_root is not None and any(not path.is_relative_to(self.audit_root) for path in links):
-            raise ValueError("audit_outward_symlinks must be inside audit_root")
+        links = frozenset(Path(os.path.normpath(Path(path).absolute())) for path in audit_outward_symlinks)
+        if links and (self.audit_root is None or any(not path.is_relative_to(self.audit_root) for path in links)):
+            raise ValueError("audit_outward_symlinks require audit_root and must be inside it")
         self.audit_policy = None if self.audit_root is None else ToolPolicy(
             allowed=frozenset(_AUDIT_TOOLS), audit_root=str(self.audit_root),
             audit_symlinks=frozenset(map(str, links)) | symlink_inventory(self.audit_root))
@@ -340,37 +348,36 @@ class ClaudeBackend:
         if not request.read_only or request.continuation is not None:
             raise ClaudeAgentError("audit isolation requires read_only=True and allows no continuation")
 
+    def _audit_options(self, options: ClaudeAgentOptions, root: Path) -> None:
+        options.tools, options.allowed_tools = list(_AUDIT_TOOLS), list(_AUDIT_TOOLS)
+        options.mcp_servers, options.strict_mcp_config, options.setting_sources = {}, True, []
+        options.skills, options.plugins, options.agents = [], [], None
+        options.env = _audit_cli_env(root, self._execution.child_environment())
+
     def _options(self, cwd: Path, request: core.AgentRequest) -> tuple[ClaudeAgentOptions, ToolPolicy]:
         host, audit = request.host_tools, self.audit_root
         schema = request.schema if host is None and isinstance(request.output, core.JsonOutput) else None
-        persist = request.persist_session and audit is None
+        token = request.continuation
+        session = token.data.get("session_id") if token is not None and token.backend == "claude" else None
         options = ClaudeAgentOptions(
             cwd=str(audit or cwd), permission_mode="bypassPermissions", model=self.model,
             output_format={"type": "json_schema", "schema": schema} if schema else None,
             max_buffer_size=10 * 1024 * 1024, effort=self.reasoning_effort,
-            extra_args={} if persist else {"no-session-persistence": None},
-            env={**self._execution.child_environment(), **_CLI_ENV})
-        token = request.continuation
-        if token is not None and token.backend == "claude" and token.data.get("session_id"):
-            options.resume = token.data["session_id"]
+            extra_args={} if request.persist_session and audit is None else {_NO_SESSION: None},
+            env={**self._execution.child_environment(), **_CLI_ENV},
+            resume=session if isinstance(session, str) and session else None)
         if audit is not None and self.audit_policy is not None:
-            options.tools, options.allowed_tools = list(_AUDIT_TOOLS), list(_AUDIT_TOOLS)
-            options.mcp_servers, options.strict_mcp_config, options.setting_sources = {}, True, []
-            options.skills, options.plugins, options.agents = [], [], None
-            options.env = _audit_cli_env(audit, self._execution.child_environment())
+            self._audit_options(options, audit)
             return options, self.audit_policy
         options.allowed_tools, options.setting_sources = list(_ORDINARY_TOOLS), ["user"]
-        if host is not None:
-            # Exact host names beside the inspection tools; strict MCP config excludes user servers.
-            names = [_HOST_PREFIX + name for name in (*sorted(host.host_tools), "structured_output")]
-            options.tools, options.allowed_tools = list(_HOST_NATIVE_TOOLS), [*_HOST_NATIVE_TOOLS, *names]
-            options.strict_mcp_config, options.system_prompt = True, request.instructions
-            return options, ToolPolicy(allowed=frozenset(options.allowed_tools), shell_tools=_BASH,
-                                       read_only_shell=True)
-        if request.read_only:
-            return options, ToolPolicy(allowed=frozenset({"Read", "Grep", "Glob", "Bash", "StructuredOutput"}),
-                                       shell_tools=_BASH, read_only_shell=True)
-        return options, ToolPolicy(shell_tools=_BASH)
+        if host is None:
+            read_only = frozenset({"Read", "Grep", "Glob", "Bash", "StructuredOutput"}) if request.read_only else None
+            return options, ToolPolicy(allowed=read_only, shell_tools=_BASH, read_only_shell=request.read_only)
+        # Exact host names beside the inspection tools; strict MCP config excludes user servers.
+        names = [_HOST_PREFIX + name for name in (*sorted(host.host_tools), "structured_output")]
+        options.tools, options.allowed_tools = list(_HOST_NATIVE_TOOLS), [*_HOST_NATIVE_TOOLS, *names]
+        options.strict_mcp_config, options.system_prompt = True, request.instructions
+        return options, ToolPolicy(allowed=frozenset(options.allowed_tools), shell_tools=_BASH, read_only_shell=True)
 
     async def execute(self, cwd: Path, request: core.AgentRequest) -> AsyncGenerator[core.AgentEvent]:
         """Yield SDK events; an error raises after its terminal evidence. Only Claude tokens resume."""

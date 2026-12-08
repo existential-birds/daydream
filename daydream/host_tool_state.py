@@ -1,4 +1,4 @@
-"""The authority state of one host-tool binding and its pure transitions.
+"""Host-tool payload types, terminal outcomes and the binding's pure authority transitions.
 
 A binding is ``Closed`` between attempts, ``Open`` while an attempt serves it,
 ``Accepting`` while its one acceptance callback runs, then ``Accepted`` or ``Failed``
@@ -7,8 +7,174 @@ for good. A revocation that arrives during the callback is kept on ``Accepting``
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Literal, TypedDict
+
+from pydantic import JsonValue, ValidationError
+
+from daydream.redaction import redact_structured_text
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Set
+
+type JsonObject = dict[str, JsonValue]
+MAX_REJECTION_BYTES = 1024
+# Conservative byte/token ratio for preflight only; providers tokenize differently.
+BYTES_PER_TOKEN_ESTIMATE = 3
+# Pi 1.6.0 compaction defaults (dist/core/compaction) when native settings omit them.
+PI_DEFAULT_COMPACTION = {"reserve_tokens": 16384, "keep_recent_tokens": 20000}
+
+
+def bounded_message(message: str, *, limit: int = MAX_REJECTION_BYTES) -> str:
+    return redact_structured_text(message).encode("utf-8", errors="replace")[:limit].decode("utf-8", errors="ignore")
+
+
+class HostToolRejected(Exception):
+    """Explicitly correctable payload failure before any domain mutation."""
+
+    def __init__(self, message: str, *, code: str = "invalid_submission") -> None:
+        super().__init__(bounded_message(message))
+        self.code = bounded_message(code, limit=64)
+
+
+HostToolFailureCode = Literal[
+    "input_unavailable", "evidence_incomplete", "authority_closed", "deadline_expired", "capacity_exhausted",
+    "native_correlation", "native_readiness", "invalid_frame", "callback_failed", "invalid_result",
+    "native_capacity",
+]
+
+
+class HostToolFatal(Exception):
+    """Trusted terminal host outcome; native details cannot assert this guarantee."""
+
+    def __init__(self, message: str, *, code: HostToolFailureCode, preacceptance: bool = True) -> None:
+        suffix = (" Changing the submission cannot resolve this failure." if preacceptance else
+                  " Acceptance may already have occurred; do not resubmit.")
+        super().__init__(bounded_message(message, limit=768) + suffix)
+        self.code = code
+        # Its stop's backend category; the binding's deadline is the ledger's own limit.
+        self.category = code.upper()
+        if code == "deadline_expired":
+            self.reason_code = "host_wall_budget_exhaustion"
+        self.preacceptance = preacceptance
+        self.outcome: Literal["fatal", "indeterminate"] = "fatal" if preacceptance else "indeterminate"
+
+
+class HostToolCallBudgetExceeded(HostToolFatal):
+    """The ledger's tool-call allocation cannot authorize further work."""
+
+    reason_code = "host_tool_budget_exhaustion"
+
+    def __init__(self, message: str, *, preacceptance: bool = True) -> None:
+        super().__init__(message, code="capacity_exhausted", preacceptance=preacceptance)
+
+
+class UnsubmittedTurn(Exception):
+    """A completed native turn with nothing accepted or failed: one fresh attempt, then ``missing_output``."""
+
+    category = "STREAM_TRUNCATION"
+    max_retries = 1
+    reason_code = "missing_output"
+
+
+@dataclass(frozen=True)
+class HostTool:
+    """One charged nonterminal model tool served synchronously by the host.
+
+    The callback validates its arguments (Pydantic) before any change; a ``ValidationError``
+    or ``HostToolRejected`` is a correctable rejection. ``mutating`` callbacks install domain
+    state at the same closure-first boundary as terminal acceptance, so an unexpected
+    failure is indeterminate; read-only callbacks never change domain state.
+    """
+
+    schema: JsonObject
+    callback: Callable[[JsonObject], object]
+    mutating: bool = False
+
+
+@dataclass(frozen=True)
+class NativeCapacityRequirement:
+    """Whole-invocation bytes that must fit the native model before provider work."""
+
+    largest_tool_result_bytes: int
+    submission_bytes: int
+
+
+def encode_strict(value: object, *, sort_keys: bool = False) -> str:
+    """Strict UTF-8 JSON, or ValueError for anything that cannot round-trip."""
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=sort_keys, separators=(",", ":"))
+        encoded.encode("utf-8", errors="strict")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("not strict JSON") from exc
+    return encoded
+
+
+def rejection(name: str, error: HostToolRejected | ValidationError) -> HostToolRejected:
+    """A callback's own correction, or Pydantic's field errors without submitted values."""
+    if isinstance(error, HostToolRejected):
+        return HostToolRejected(str(error), code=error.code)
+    details = "; ".join("$" + "".join(f"[{json.dumps(part)}]" for part in item["loc"]) + f": {item['msg']}"
+                        for item in error.errors(include_url=False, include_input=False, include_context=False)[:4])
+    return HostToolRejected(f"Invalid {name} arguments at {details}")
+
+
+class BindingOptions(TypedDict, total=False):
+    """What one binding grants beyond the terminal submission."""
+
+    allowed_tools: Set[str] | None
+    host_tools: Mapping[str, HostTool] | None
+    reserves: Mapping[str, JsonValue] | None
+    native_requirement: NativeCapacityRequirement | None
+    protected_submission: bool
+    validate: Callable[[], None] | None
+
+
+def utf8_size(text: str) -> int:
+    try:
+        return len(text.encode())
+    except UnicodeError:
+        return 0
+
+
+def _field(value: object, key: str) -> object:
+    return value.get(key) if isinstance(value, dict) else None
+
+
+def _positive(value: object) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def native_capacity(reported: object, requirement: NativeCapacityRequirement | None,
+                    prompt_bytes: int) -> tuple[JsonObject, str | None]:
+    """Pi's reported model/compaction limits as evidence, and the refusal when the invocation cannot fit."""
+    model, settings = _field(reported, "model"), _field(reported, "compaction")
+    window, max_tokens = _positive(_field(model, "context_window")), _positive(_field(model, "max_tokens"))
+    enabled = _field(settings, "enabled")
+    evidence: JsonObject = {"context_window": window, "max_tokens": max_tokens,
+                            "compaction_enabled": enabled if isinstance(enabled, bool) else None}
+    reserve = 0
+    for key, default in PI_DEFAULT_COMPACTION.items():
+        value = _positive(_field(settings, key))
+        evidence[key] = reserved = default if value is None else value
+        evidence[f"{key}_source"] = "pi_1.6.0_default" if value is None else "native_settings"
+        reserve += reserved
+    if requirement is None:
+        return evidence, None
+    context = reserve + -(-(prompt_bytes + requirement.largest_tool_result_bytes + requirement.submission_bytes)
+                          // BYTES_PER_TOKEN_ESTIMATE)
+    output = -(-requirement.submission_bytes // BYTES_PER_TOKEN_ESTIMATE)
+    evidence.update(required_context_tokens=context, required_output_tokens=output)
+    if window is None or max_tokens is None:
+        return evidence, ("Native model context/output limits are unavailable before provider work; "
+                          "declare contextWindow and maxTokens in the native model registry")
+    if window >= context and max_tokens >= output:
+        return evidence, None
+    return evidence, (f"Native model limits cannot fit this review invocation: needs contextWindow >= {context} "
+                      f"(instructions, largest tool result, bounded submission, compaction reserve and kept "
+                      f"context) and maxTokens >= {output}; observed contextWindow {window} and maxTokens "
+                      f"{max_tokens}. Select a model with larger native limits or adjust native compaction settings.")
 
 
 @dataclass(frozen=True)
@@ -34,7 +200,7 @@ class Accepting:
 class Accepted:
     """One terminal submission was accepted; authority is closed for good."""
 
-    result: dict[str, Any]
+    result: dict[str, JsonValue]
     identity: tuple[str, str]
 
 
@@ -50,21 +216,21 @@ class Failed[E: Exception]:
 type BindingState[E: Exception] = Open | Accepting | Accepted | Failed[E] | Closed
 
 
-def acceptance(state: BindingState[Any]) -> Accepted | None:
+def acceptance[E: Exception](state: BindingState[E]) -> Accepted | None:
     return state if isinstance(state, Accepted) else state.accepted if isinstance(state, Failed) else None
 
 
-def possibly_accepted(state: BindingState[Any]) -> bool:
+def possibly_accepted[E: Exception](state: BindingState[E]) -> bool:
     """Unexpected callback failures cannot authorize replay of a mutation."""
     return isinstance(state, Accepting | Accepted) or (isinstance(state, Failed) and (
         state.accepting or state.accepted is not None))
 
 
-def authority_open(state: BindingState[Any]) -> bool:
+def authority_open[E: Exception](state: BindingState[E]) -> bool:
     return isinstance(state, Open) or (isinstance(state, Accepting) and state.revoked is None)
 
 
-def permanently_closed(state: BindingState[Any]) -> bool:
+def permanently_closed[E: Exception](state: BindingState[E]) -> bool:
     return isinstance(state, Accepted | Failed) or (isinstance(state, Closed) and state.final)
 
 
