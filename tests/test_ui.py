@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import os
-import re
 from contextlib import redirect_stdout
 from io import StringIO
 from typing import TYPE_CHECKING
@@ -16,7 +15,6 @@ from rich.console import Console
 from daydream.agent import run_agent
 from daydream.backends import (
     AgentEvent,
-    ResultEvent,
     TextEvent,
     ThinkingEvent,
     TokenUsage,
@@ -28,7 +26,6 @@ from daydream.evidence.models import DaydreamPhase
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.ui import print_dim, print_error, print_success, print_warning
 from daydream.ui.stream import AgentDisplay
-from tests.conftest import capture_agent_console
 from tests.harness.backend import ScriptedBackend
 
 if TYPE_CHECKING:
@@ -101,43 +98,10 @@ async def test_every_sink_redacts_whole_values_before_cutting(sink: str, capsys:
     assert all(expected in visible for expected in _SINK_EXPECTATIONS[sink]), visible
     assert "row-20" not in visible
     assert ("first line" in visible) is (sink in {"log", "live"})
+    # Buffered narration flushes, coalesced, before the next event; callbacks get one line per flush.
+    assert sink == "callback" or visible.index("narration") < visible.index("pondering") < visible.index("Bash")
+    assert sum("narration" in line.plain for line in lines) == (sink == "callback")
     _assert_no_live_display(console)
-
-
-async def test_agent_transcript_keeps_thought_order_and_coalesces_callback_text(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Live delivery preserves event order; callback delivery receives one coalesced narration line."""
-    console, output = capture_agent_console(
-        monkeypatch, force_terminal=True, no_color=False, width=120, color_system="truecolor"
-    )
-    events: list[AgentEvent] = [
-        *[ThinkingEvent(text=f"thought {i} of the stream") for i in range(3)],
-        TextEvent("I'll search **files**."),
-        ToolStartEvent("glob", "Glob", {"pattern": "**/*.py", "path": "/project"}),
-        ToolResultEvent("glob", "/project/src/main.py", is_error=False),
-        ToolStartEvent("task", "TaskOutput", {"task_id": "b0nsmwb99", "block": True}),
-        *[TextEvent(chunk) for chunk in ("B", "ash", " is", " blocked.")],
-        ResultEvent(structured_output=None, continuation=None),
-    ]
-    with bind_run_context(RunContext(InteractionPolicy())):
-        await run_agent(ScriptedBackend(events=events, model="mock-model"), tmp_path, "go", phase=DaydreamPhase.REVIEW)
-    plain = re.sub(r"\x1b\[[0-9;]*m", "", output.getvalue())
-    order = ("thought 0", "thought 2", "I'll search", "Glob **/*.py", "/project/src/main.py", "TaskOutput b0nsmwb99")
-    positions = [plain.index(value) for value in (*order, "Bash is blocked.")]
-    assert positions == sorted(positions)
-    assert "**files**" not in plain
-    _assert_no_live_display(console)
-
-    lines: list[Text] = []
-    backend = ScriptedBackend(events=events, model="mock-model")
-    result = await run_agent(backend, tmp_path, "fix", phase=DaydreamPhase.FIX, progress_callback=lines.append)
-    assert isinstance(result.output, str)
-    assert result.output.endswith("Bash is blocked.")
-    plain_lines = [line.plain for line in lines]
-    assert {"    Bash is blocked.", "    TaskOutput b0nsmwb99", "    Glob **/*.py"} <= set(plain_lines)
-    assert "    B" not in plain_lines
 
 
 async def test_cancelled_log_agent_drains_text_into_closed_pipe_without_losing_cancellation(tmp_path: Path) -> None:

@@ -23,13 +23,8 @@ if TYPE_CHECKING:
 
 
 def _silence_all(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Silence the shared agent harness plus the cli/runner gh and UI seams."""
+    """Silence the agent harness and runner banner and stub the cosmetic login lookup; provenance stays real."""
     silence(monkeypatch)
-    _silence_cli_and_runner(monkeypatch)
-
-
-def _silence_cli_and_runner(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stub the cosmetic GitHub login lookup and silence the runner banner; provenance detection stays real."""
     monkeypatch.setattr("daydream.github_app.resolve_user_identity", lambda *_a, **_k: "unknown")
     monkeypatch.setattr("daydream.runner.print_phase_hero", lambda *_a, **_kw: None)
 
@@ -42,8 +37,8 @@ def _cli_main_exit(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | N
 
 
 def _denied_observability(*_a: object, **_k: object) -> NoReturn:
-    """Injected failing observability resolver: the pre-config failure case."""
     raise RuntimeError("observability boom")
+
 
 @pytest.mark.usefixtures("fake_gh")
 def test_cli_main_only_fix_selects_fixing(
@@ -69,7 +64,7 @@ def test_cli_main_only_fix_selects_fixing(
     mute_side_effects()
     asked: list[str] = []
 
-    def answer(_console: object, message: str, *_args: object, **_kwargs: object) -> str:
+    def answer(_console: object, message: str, *_args: object) -> str:
         asked.append(message)
         return "y"
 
@@ -92,7 +87,6 @@ def test_cli_main_only_fix_selects_fixing(
 
     assert _cli_main_exit(monkeypatch, *target, "--fix", "--yes") == 0
     assert all("# fixed by the selected loop" in (tiny_diff_target / path).read_text() for path in ("api.py", *routes))
-
     # With nothing to review, a review and a selected fix loop both say so; the base-branch guard binds fixing only.
     empty = (str(git_repo),)
     capsys.readouterr()
@@ -100,9 +94,9 @@ def test_cli_main_only_fix_selects_fixing(
     monkeypatch.setattr("daydream.cli.print_error", lambda *_a, **_kw: None)
     assert _cli_main_exit(monkeypatch, *empty, "--fix", "--yes") == 1
     git(git_repo, "checkout", "-b", "unchanged")
-    assert (
-        _cli_main_exit(monkeypatch, *empty, "--fix", "--yes"), "No diff found" in capsys.readouterr().out,
-    ) == (0, True)
+    assert (_cli_main_exit(monkeypatch, *empty, "--fix", "--yes"), "No diff found" in capsys.readouterr().out) == (
+        0, True)
+
 
 @pytest.mark.usefixtures("fake_gh")
 def test_cli_main_rejects_workspace_copy_traversal(repo_with_origin: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -120,6 +114,7 @@ def test_cli_main_rejects_workspace_copy_traversal(repo_with_origin: Path, monke
     assert code == 1
     wt_root = repo_with_origin / ".daydream" / "worktrees"
     assert not wt_root.exists() or not any(wt_root.iterdir())
+
 
 def test_cli_main_pre_config_failure_diagnoses_only_with_a_real_verbose_token(
     git_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
