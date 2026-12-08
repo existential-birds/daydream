@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
     from pathlib import Path
 
+    from daydream.committed_review_model import CommittedReviewResult
     from daydream.host_tools import HostToolBinding
 
 type Handler = (Callable[[httpx.Request], httpx.Response]
@@ -700,6 +701,12 @@ def _claim(refs: dict[str, str], path: str, line: int, severity: str, title: str
     return record
 
 
+async def _sealed(request: CommittedReviewRequest) -> tuple[CommittedReviewResult, dict[str, Any]]:
+    """Run one committed review; return its result and its sealed output as raw JSON."""
+    result = await run_committed_review(request)
+    return result, result.to_dict()
+
+
 def _trajectory(workspaces_root: Path, run_id: str) -> dict[str, Any]:
     return read_trajectory(next(workspaces_root.rglob(f"{run_id}/**/{RUN_DOCUMENT_NAME}")))
 
@@ -773,9 +780,8 @@ async def test_committed_review_system1_prefetch_claim_triage_and_routing(
     spec = RunSpec(models=ModelChoice(backend="pi", model="pi-full"),
                    review=ReviewOptions(author=FrozenAuthorDescription(head_sha, "Author intent prose.")))
     reviewer = _review_agent(monkeypatch, claims_fn=_single_claims, verdicts_fn=_single_verdicts)
-    result = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=spec,
-                                                               operator_instructions=f"Focus ({operator})."))
-    sealed = result.to_dict()
+    result, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec,
+                                                          operator_instructions=f"Focus ({operator})."))
     assert result.complete, sealed["terminal_result"]
     assert operator not in json.dumps(s1_requests)
 
@@ -923,8 +929,8 @@ async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cros
     repo, base_sha, spec = decomposed
     _setenv(monkeypatch, FAST_REVIEW_MODEL="pi-fast-tier", FAST_REVIEW_EFFORT="low")
     reviewer = _review_agent(monkeypatch, defer_first_discovery=True)
-    result = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=spec))
-    sealed, discovery = result.to_dict(), _dispatches(reviewer, "discovery")
+    result, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec))
+    discovery = _dispatches(reviewer, "discovery")
     assert (result.complete, sealed["settings"]["assignment_policy"]["decomposed"]) == (True, True)
     full = [d for d in discovery if d["backend_model"] == "pi-full-tier"]
     fast = [d for d in discovery if d["backend_model"] == "pi-fast-tier"]
@@ -957,8 +963,8 @@ async def test_committed_review_system1_skip_fast_path_and_fail_open(
     repo, base_sha, spec = decomposed
     monkeypatch.setenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL", "1")
     reviewer = _review_agent(monkeypatch)
-    result = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=spec))
-    sealed, dispatches = result.to_dict(), _dispatches(reviewer)
+    result, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec))
+    dispatches = _dispatches(reviewer)
     assert (result.complete, sealed["settings"]["assignment_policy"]["decomposed"]) == (True, False)
     assert [d["kind"] for d in dispatches] == ["discovery"]
     assert set(dispatches[0]["targets"]) == {"pkg/auth/tokens.py", "m16.py", "m17.py", "m18.py", "m19.py"}
@@ -972,8 +978,8 @@ async def test_committed_review_system1_skip_fast_path_and_fail_open(
     # System 1 down: hard-denied priority, else inventory order; no hints, full cross_assignment, no fast paths.
     _patch_s1(monkeypatch, _s1_503)
     reviewer = _review_agent(monkeypatch)
-    result = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=spec))
-    sealed, dispatches = result.to_dict(), _dispatches(reviewer)
+    result, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec))
+    dispatches = _dispatches(reviewer)
     first_targets = {d["attempt_id"]: d["targets"][0] for d in dispatches if d["kind"] == "discovery"}
     assert result.complete
     assert (first_targets["attempt:1"], first_targets["attempt:2"]) == ("pkg/auth/tokens.py", "m00.py")
@@ -1003,8 +1009,7 @@ async def test_committed_review_system1_zero_work_fast_paths(tmp_path: Path, mon
     _patch_s1(monkeypatch, lambda _r: _s1_response(
         _target_ans(non_behavioral=0.98004, cross_file=0.01, tier="mechanical", risk=0.1), tokens=80))
     reviewer = _review_agent(monkeypatch)
-    result = await run_committed_review(CommittedReviewRequest(docs, git(docs, "rev-parse", "main")))
-    sealed = result.to_dict()
+    result, sealed = await _sealed(CommittedReviewRequest(docs, git(docs, "rev-parse", "main")))
     assert (result.output_installed, reviewer.calls) == (True, [])
     (target,) = sealed["targets"]
     decision = sealed["decisions"]["README.md"]
@@ -1026,8 +1031,7 @@ async def test_committed_review_system1_zero_work_fast_paths(tmp_path: Path, mon
         seed_feature_branch(repo, base={f"m{i:02d}{extension}": f"V = {i}\n" for i in range(20)},
                             feature={f"m{i:02d}{extension}": f"V = {i + 1}\n" for i in range(20)})
         reviewer = _review_agent(monkeypatch)
-        result = await run_committed_review(CommittedReviewRequest(repo, git(repo, "rev-parse", "main"), spec=spec))
-        sealed = result.to_dict()
+        result, sealed = await _sealed(CommittedReviewRequest(repo, git(repo, "rev-parse", "main"), spec=spec))
         gate = sealed["settings"]["system1_cross_assignment"]
         assert (result.complete, sealed["settings"]["assignment_policy"]["decomposed"]) == (True, True)
         assert (gate["action"], "cross_assignment" in reviewer.kinds()) == ("noop" if noop else "focused", not noop)
