@@ -18,10 +18,10 @@ from daydream_improve.plans import assess, description_finding, parse_selection
 from daydream_improve.publish import ImprovePublishError, IssuePublisher, markers
 from daydream_improve.recon import enumerate_commands, validate_commands
 from daydream_improve.render import render_plan
+from daydream_improve.services import Service
 from daydream_improve.state import ReconResult
 from daydream_improve.work_packages import package
 
-from daydream.services import Service
 from daydream.system1 import ClientConfig, GateThresholds, System1Client, System1Config
 
 if TYPE_CHECKING:

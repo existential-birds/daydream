@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import runpy
 import subprocess
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "release.py"
 _NOTES = "### Fixed\n\n- A fixture fix (#2).\n"
-Calls = list[tuple[tuple[str, ...], str | None]]
-Release = Callable[..., Calls]
-Repos = tuple[Path, Path]
+type Calls = list[tuple[tuple[str, ...], str | None]]
+type Release = Callable[..., Calls]
+type Repos = tuple[Path, Path]
+_VIEW = (("release", "view", "v0.2.0", "--json", "tagName"), None)
+_CREATE = (("release", "create", "v0.2.0", "--verify-tag", "--title", "v0.2.0", "--notes-file", "-"), _NOTES)
 _CHANGELOG = (f"# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-11-23\n\n{_NOTES}\n"
               "## [0.1.0] - 2026-11-01\n\n### Added\n\n- The first release.\n")
 
@@ -88,34 +92,31 @@ def test_a_merged_release_is_tagged_annotated_and_published_with_its_changelog_s
     assert _remote_tags(origin)["v0.2.0"] == head
     assert _git(origin, "for-each-ref", "refs/tags/v0.2.0",
                 "--format=%(objecttype) %(contents:subject) %(taggername)") == "tag Release v0.2.0 Release Bot"
-    assert calls == [(("release", "view", "v0.2.0", "--json", "tagName"), None),
-                     (("release", "create", "v0.2.0", "--verify-tag", "--title", "v0.2.0", "--notes-file", "-"),
-                      _NOTES)]
+    assert calls == [_VIEW, _CREATE]
 
 
-@pytest.mark.parametrize("published", [False, True], ids=["release-missing", "release-present"])
-@pytest.mark.parametrize("earlier", [False, True], ids=["tag-here", "tag-on-earlier-commit"])
+@pytest.mark.parametrize("scenario", ["tag-here", "tag-here-published", "tag-earlier", "tag-earlier-published"])
 def test_an_existing_tag_is_kept_and_gets_its_tagged_notes_only_when_its_release_is_missing(
-        repos: Repos, release: Release, earlier: bool, published: bool) -> None:
+        repos: Repos, release: Release, scenario: str) -> None:
     origin, work = repos
     tagged = _commit(work, "0.2.0")
     _tag(work, "v0.2.0", tagged)
-    if earlier:
+    published = scenario.endswith("published")
+    if scenario.startswith("tag-earlier"):
         # A later merge (a dependency bump) keeps the version and rewrites its section.
         _commit(work, "0.2.0", _CHANGELOG.replace(_NOTES, "### Fixed\n\n- Rewritten later.\n"))
 
     calls = release(published=published)
 
     assert _remote_tags(origin)["v0.2.0"] == tagged
-    assert calls == [(("release", "view", "v0.2.0", "--json", "tagName"), None)] + ([] if published else [
-        (("release", "create", "v0.2.0", "--verify-tag", "--title", "v0.2.0", "--notes-file", "-"), _NOTES)])
+    assert calls == ([_VIEW] if published else [_VIEW, _CREATE])
 
 
 def test_a_failed_publish_keeps_the_tag_so_a_rerun_publishes(repos: Repos, release: Release) -> None:
     origin, work = repos
     head = _commit(work, "0.2.0")
 
-    with pytest.raises(SystemExit, match="gh release create v0.2.0 failed: HTTP 403"):
+    with pytest.raises(SystemExit, match=r"gh release create v0\.2\.0 failed: HTTP 403"):
         release(create_fails=True)
 
     assert _remote_tags(origin)["v0.2.0"] == head

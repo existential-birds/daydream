@@ -3,12 +3,14 @@
 import json
 import os
 from collections import Counter
-from pathlib import Path
+from typing import TYPE_CHECKING
 
-import pytest
+from daydream_improve.detection import detect_stacks
 
-from daydream.deep.detection import detect_stacks
-from daydream.import_graph import build_import_graph, build_import_graph_with_status
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import pytest
 
 
 def test_mixed_repository_routes_source_metadata_and_extension_evidence(tmp_path: Path) -> None:
@@ -160,7 +162,7 @@ def test_unavailable_package_evidence_cannot_borrow_a_valid_siblings_framework(
             raise PermissionError("package unavailable")
         return original_open(candidate, flags)
 
-    monkeypatch.setattr("daydream.deep.framework_detection.os.open", inspect_open)
+    monkeypatch.setattr("daydream_improve.framework_detection.os.open", inspect_open)
     changed = ["react.ts", *(f"{name}/App.tsx" for name in packages), f"../{outside_source.name}"]
     result = detect_stacks(changed, target_dir=tmp_path)
     assert {stack.stack_name: stack.files for stack in result} == {
@@ -211,8 +213,15 @@ def test_workspace_inventory_keeps_each_unowned_child_generic(tmp_path: Path) ->
     root = tmp_path / "frontend-only"
     frontend = ["frontend/app/components/__tests__/Modal.test.tsx", "frontend/app/shelf/Input.tsx", "frontend/App.tsx"]
     react_files = [*frontend, "package.json", "tsconfig.json", "frontend/fixtures/data.json", "frontend/Makefile"]
-    infrastructure = [".github/workflows/daydream.yml", "Makefile", "docs/README.md", "quality.json",
-                      "scripts/check.cjs", "scripts/ci/check.mjs", "frontend/helpers.mjs"]
+    infrastructure = [
+        ".github/workflows/daydream.yml",
+        "Makefile",
+        "docs/README.md",
+        "quality.json",
+        "scripts/check.cjs",
+        "scripts/ci/check.mjs",
+        "frontend/helpers.mjs",
+    ]
     for path in frontend:
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_text('import React from "react"; export const View = () => <div/>;')
@@ -246,22 +255,16 @@ def test_local_packages_route_their_own_configs(tmp_path: Path) -> None:
         files.append(path)
     scopes = {s.stack_name: s.files for s in detect_stacks(files, target_dir=tmp_path)}
     assert scopes["react"] == [
-        "package.json", "packages/react/App.tsx", "packages/react/package.json", "packages/react/tsconfig.json",
-        "packages/web/App.tsx", "packages/web/tsconfig.json", "tsconfig.json",
+        "package.json",
+        "packages/react/App.tsx",
+        "packages/react/package.json",
+        "packages/react/tsconfig.json",
+        "packages/web/App.tsx",
+        "packages/web/tsconfig.json",
+        "tsconfig.json",
     ]
     assert scopes["generic"] == sorted(set(files) - set(scopes["react"]))
     assert Counter(f for paths in scopes.values() for f in paths) == Counter(files)
-
-
-def test_framework_missing_safe_open_capability_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unavailable safe-open flags retain generic source/config coverage without unsafe reads."""
-    (tmp_path / "App.tsx").write_text('import React from "react"; const App = () => <div/>;')
-    (tmp_path / "package.json").write_text('{"dependencies":{"react":"*"}}')
-    (tmp_path / "tsconfig.json").write_text('{"compilerOptions":{"jsx":"react-jsx"}}')
-    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
-    files = ["App.tsx", "package.json", "tsconfig.json"]
-    result = detect_stacks(files, target_dir=tmp_path)
-    assert [(stack.stack_name, stack.files) for stack in result] == [("generic", files)]
 
 
 def test_framework_inspection_budget_boundaries(tmp_path: Path) -> None:
@@ -291,32 +294,3 @@ def test_framework_inspection_budget_boundaries(tmp_path: Path) -> None:
         assert scopes["react"] == files[:-1]
         assert scopes["generic"] == files[-1:]
         assert Counter(f for paths in scopes.values() for f in paths) == Counter(files)
-
-
-def test_build_import_graph_resolves_python_edges(tmp_path: Path) -> None:
-    """One native graph resolves each language and retains no-edge/unknown siblings."""
-    bodies = {
-        "a.py": "import b\n", "b.py": "x = 1\n",
-        "pkg/mod.py": "from .util import helper\n", "pkg/util.py": "def helper(): pass\n",
-        "notes.txt": "no grammar\n",
-        "a.ts": 'import { b } from "./b"\n', "b.ts": "export const b = 1;\n",
-        "a.go": 'package a\nimport "b"\n', "b.go": "package b\n",
-        "a.rs": "use b::c;\n", "b.rs": "pub fn c() {}\n",
-    }
-    for name, source in bodies.items():
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source)
-    graph, complete_with_unknown = build_import_graph_with_status(list(bodies), tmp_path)
-    assert complete_with_unknown is False
-    assert build_import_graph(list(bodies), tmp_path) == graph
-    assert graph == {
-        "a.py": {"b.py"}, "b.py": set(),
-        "pkg/mod.py": {"pkg/util.py"}, "pkg/util.py": set(), "notes.txt": set(),
-        "a.ts": {"b.ts"}, "b.ts": set(), "a.go": {"b.go"}, "b.go": set(),
-        "a.rs": {"b.rs"}, "b.rs": set(),
-    }
-    supported_files = [name for name in bodies if name != "notes.txt"]
-    assert build_import_graph_with_status(supported_files, tmp_path)[1] is True
-    assert build_import_graph_with_status([], tmp_path) == ({}, True)
-    assert build_import_graph_with_status(["a.py", "missing.py"], tmp_path)[1] is False

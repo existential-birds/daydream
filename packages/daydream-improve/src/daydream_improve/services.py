@@ -57,7 +57,7 @@ def enumerate_services(repo_root: Path, declared: list[str]) -> list[Service]:
     repo_root = repo_root.resolve()
     if declared:
         roots = _expand_globs(repo_root, declared)
-        return _build_services(repo_root, {root: "config" for root in roots})
+        return _build_services(repo_root, dict.fromkeys(roots, "config"))
 
     discovered: dict[Path, str] = {}
     signals = (
@@ -131,21 +131,23 @@ def _build_services(repo_root: Path, discovered: dict[Path, str]) -> list[Servic
 
 
 def _expand_globs(repo_root: Path, patterns: list[str]) -> list[Path]:
-    roots: set[Path] = set()
-    for pattern in patterns:
-        if not pattern or Path(pattern).is_absolute():
-            continue
-        for match in glob.iglob(pattern, root_dir=repo_root, recursive=True):
-            relative = Path(match)
-            candidate = repo_root / relative
-            if not candidate.is_dir():
-                continue
-            try:
-                candidate.resolve().relative_to(repo_root)
-            except (OSError, ValueError):
-                continue
-            roots.add(Path(relative.as_posix().rstrip("/") or "."))
+    matches = [
+        Path(match)
+        for pattern in patterns
+        if pattern and not Path(pattern).is_absolute()
+        # pathlib rejects "." and other workspace patterns that glob accepts.
+        for match in glob.iglob(pattern, root_dir=repo_root, recursive=True)  # noqa: PTH207
+    ]
+    roots = {Path(m.as_posix().rstrip("/") or ".") for m in matches if _inside(repo_root, repo_root / m)}
     return sorted(roots, key=lambda root: root.as_posix())
+
+
+def _inside(repo_root: Path, candidate: Path) -> bool:
+    """Whether *candidate* is a directory that resolves inside the repository."""
+    try:
+        return candidate.is_dir() and candidate.resolve().is_relative_to(repo_root)
+    except OSError:
+        return False
 
 
 def _package_workspace_patterns(repo_root: Path) -> list[str]:
@@ -184,47 +186,35 @@ def _cargo_workspace_patterns(repo_root: Path) -> list[str]:
 
 
 def _go_work_patterns(repo_root: Path) -> list[str]:
-    text = _read_text_or_empty(repo_root / "go.work")
     patterns: list[str] = []
     in_use_block = False
-    for raw_line in text.splitlines():
+    for raw_line in _read_text_or_empty(repo_root / "go.work").splitlines():
         line = raw_line.split("//", 1)[0].strip()
-        if not line:
-            continue
         if in_use_block:
-            if line == ")":
-                in_use_block = False
-            else:
-                patterns.append(_unquote(line))
-            continue
-        if not line.startswith("use"):
-            continue
-        value = line.removeprefix("use").strip()
-        if value == "(":
-            in_use_block = True
-        elif value:
-            patterns.append(_unquote(value))
+            in_use_block = line != ")"
+            patterns.append(_unquote(line) if in_use_block else "")
+        elif line.startswith("use"):
+            value = line.removeprefix("use").strip()
+            in_use_block = value == "("
+            patterns.append("" if in_use_block else _unquote(value))
     return [pattern for pattern in patterns if pattern]
 
 
 def _conventional_manifest_roots(repo_root: Path) -> list[Path]:
-    roots: list[Path] = []
-    for root_name in _CONVENTIONAL_ROOTS:
-        parent = repo_root / root_name
-        try:
-            children = list(parent.iterdir())
-        except OSError:
-            continue
-        for child in children:
-            if child.is_dir() and any((child / manifest).is_file() for manifest in _SERVICE_MANIFESTS):
-                roots.append(child.relative_to(repo_root))
+    roots = [
+        child.relative_to(repo_root)
+        for root_name in _CONVENTIONAL_ROOTS
+        if (repo_root / root_name).is_dir()
+        for child in (repo_root / root_name).iterdir()
+        if child.is_dir() and any((child / manifest).is_file() for manifest in _SERVICE_MANIFESTS)
+    ]
     return sorted(roots, key=lambda root: root.as_posix())
 
 
 def _read_text_or_empty(path: Path) -> str:
     try:
         return path.read_text()
-    except (OSError, UnicodeError):
+    except OSError, UnicodeError:
         return ""
 
 

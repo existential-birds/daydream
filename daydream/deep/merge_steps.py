@@ -6,21 +6,28 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from daydream.agent import console
-from daydream.deep.review_state import DeepRun
+from daydream.deep import review_terminal
+from daydream.deep.review_terminal import findings_from_items, review_git
+from daydream.review_output import render_github_review_context, render_review_run_id
+from daydream.review_publish import models, publish
+from daydream.review_publish.models import (
+    DEFAULT_RENDERERS,
+    NoPullRequest,
+    PublishFailed,
+    render_run_info,
+)
+from daydream.review_publish.publish import LiveTarget, SealedReview
 from daydream.review_result import review_warnings
 from daydream.run_context import resolve_run_context
 from daydream.run_session import Stop
 from daydream.ui import print_warning
 
 if TYPE_CHECKING:
-    from daydream.review_publish.publish import LiveTarget
+    from daydream.deep.review_state import DeepRun
 
 
 def _live_target(ctx: DeepRun, *, comment: bool) -> LiveTarget:
     """Comment mode posts to the captured PR without asking; loop mode asks before posting to the branch's PR."""
-    from daydream.deep.review_terminal import review_git
-    from daydream.review_publish.publish import LiveTarget
-
     run, work, pinned = resolve_run_context(), ctx.session.work, ctx.input.analyzed_pr
     return LiveTarget(
         git=review_git(work), publication_dir=work.source if comment else work.repo,
@@ -37,25 +44,12 @@ async def _step_post_review(ctx: DeepRun) -> Stop | None:
     warn-and-continue the default deep flow gets (#8). Report-only review mode
     never resolves a PR or enters the posting helper.
     """
-    from daydream.deep.review_terminal import finalize_review
-
     if ctx.review.planned and not ctx.review.sealed:
-        finalize_review(ctx, "completed")
+        review_terminal.finalize_review(ctx, "completed")
     # A review without usable evidence still publishes its truthful notice, then fails the run.
     failed = ctx.review.analysis_failed
     if ctx.input.mode == "review":
         return Stop(1) if failed else None
-
-    from daydream.deep.review_terminal import findings_from_items
-    from daydream.review_output import render_github_review_context, render_review_run_id
-    from daydream.review_publish.models import (
-        DEFAULT_RENDERERS,
-        NoPullRequest,
-        PublishFailed,
-        live_usage,
-        render_run_info,
-    )
-    from daydream.review_publish.publish import SealedReview, publish_sealed_review
 
     run = resolve_run_context()
     terminal = ctx.review.terminal
@@ -69,13 +63,13 @@ async def _step_post_review(ctx: DeepRun) -> Stop | None:
     run_id = render_review_run_id(result)
     review = SealedReview(
         findings=tuple(findings_from_items(terminal.items)),
-        run_info=render_run_info(live_usage()) + "\n\n" + run_id,
+        run_info=render_run_info(models.live_usage()) + "\n\n" + run_id,
         renderers=run.hooks.comment_renderer or DEFAULT_RENDERERS, complete=result["analysis_state"] == "complete",
-        findings_readable=result["projection_valid"], approve_on_clean=ctx.session.spec.review.approve_on_clean,
+        findings_readable=result["projection_valid"] is True, approve_on_clean=ctx.session.spec.review.approve_on_clean,
         review_warnings=warnings,
         review_summary=render_github_review_context(result, review_warnings=warnings))
-    outcome = publish_sealed_review(review, _live_target(ctx, comment=comment), auth=ctx.session.github.auth,
+    outcome = publish.publish_sealed_review(review, _live_target(ctx, comment=comment), auth=ctx.session.github.auth,
                                     console=console)
-    if failed or comment and isinstance(outcome, NoPullRequest | PublishFailed):
+    if failed or (comment and isinstance(outcome, NoPullRequest | PublishFailed)):
         return Stop(1)
     return None

@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+
+from daydream.deep.report_context import render_review_context
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from pydantic import JsonValue
+
     from daydream.committed_review_model import ConfidenceResult, RiskResult
     from daydream.review_output import ReviewContext
 
@@ -13,7 +19,7 @@ _CHANGE_SUMMARY_HEADING = "## Change summary"
 _REVIEW_HEADING = "# Review"
 
 
-def _finding_line(item: dict[str, Any]) -> str:
+def _finding_line(item: Mapping[str, JsonValue]) -> str:
     """Render the canonical id and location as an unbolded numbered finding line."""
     location = item['file'] if item.get('line') is None else f"{item['file']}:{item['line']}"
     return f"{item['id']}. [{location}] {item['description']}"
@@ -69,12 +75,10 @@ def insert_change_summary_section(report_text: str, section_text: str) -> str:
 
 
 def insert_review_context(
-    report_text: str, context: ReviewContext, terminal_result: dict[str, Any] | None = None, *,
+    report_text: str, context: ReviewContext, terminal_result: Mapping[str, object] | None = None, *,
     findings_count: int = 0, confidence: ConfidenceResult | None = None, risk: RiskResult | None = None,
 ) -> str:
     """Replace the host summary while retaining warnings and finding sections."""
-    from daydream.deep.report_context import render_review_context
-
     section = render_review_context(
         context, terminal_result, findings_count=findings_count, confidence=confidence, risk=risk,
     ).split('\n')
@@ -82,18 +86,15 @@ def insert_review_context(
 
 
 def render_report(
-    items: list[dict[str, Any]], *, review_context: ReviewContext | None = None,
-    terminal_result: dict[str, Any] | None = None,
+    items: list[dict[str, JsonValue]], *, review_context: ReviewContext | None = None,
+    terminal_result: Mapping[str, object] | None = None,
 ) -> str:
     """Render the findings as one Issues group of canonical ids and plain numbered location lines."""
     sections: list[str] = ["# Review"]
     if review_context is not None:
-        from daydream.deep.report_context import render_review_context
-
         sections.append(render_review_context(review_context, terminal_result, findings_count=len(items)))
 
     if items:
         sections.append("## Issues\n" + "\n".join(_finding_line(i) for i in items))
 
-    text = "\n\n".join(sections) + "\n"
-    return text
+    return "\n\n".join(sections) + "\n"

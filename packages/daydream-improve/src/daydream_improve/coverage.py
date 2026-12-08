@@ -9,12 +9,12 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from daydream.deep.detection import GENERIC_STACK
+from daydream_improve.detection import GENERIC_STACK
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-    from daydream.services import Service
+    from daydream_improve.services import Service
 
 
 @dataclass(frozen=True)

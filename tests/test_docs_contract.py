@@ -26,9 +26,9 @@ def test_agent_document_reference_paths_exist() -> None:
         for target in links:
             if "://" not in target:
                 destination = (path.parent / target).resolve()
-                assert destination in shipped and destination.exists(), (
-                    f"broken reference {target!r} in {path.relative_to(ROOT)}"
-                )
+                message = f"broken reference {target!r} in {path.relative_to(ROOT)}"
+                assert destination in shipped, message
+                assert destination.exists(), message
 
 
 def test_observability_contract_fixtures_are_pinned_and_machine_readable() -> None:
