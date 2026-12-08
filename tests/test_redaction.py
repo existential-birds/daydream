@@ -173,6 +173,9 @@ def test_structured_text_boundaries_are_idempotent_and_identity_on_public_text()
     assert '-canary' not in collided and redact_structured_text(collided) == collided
     assert sorted(json.loads(collided).values()) == [1, 2, 3, 4]
     assert {safe: 3, safe + ' (2)': 4}.items() <= json.loads(collided).items()
+    # A key redacted on an earlier pass is a marker, not a credential name: its public value survives re-redaction.
+    marked = redact({'note sk-opaque-key-canary': 'public value'}).value
+    assert marked == {'note [REDACTED_API_KEY]': 'public value'} and redact(marked).value == marked
 
 
 _NATIVE_TAGGED_CASES = (

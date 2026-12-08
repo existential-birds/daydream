@@ -55,7 +55,7 @@ def _redact_tools(tools: list[dict[str, Any]]) -> RedactOutcome[Any]:
     """Normalize tools to finite JSON before redaction; any failure withholds them whole."""
     try:
         outcome = redact(json.loads(json.dumps(list(tools), sort_keys=True, allow_nan=False)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         outcome = RedactOutcome(None, changed=True, failed=True)
     return RedactOutcome([{"_redaction": FAILED}], changed=True, failed=True) if outcome.failed else outcome
 

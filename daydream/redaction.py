@@ -85,8 +85,8 @@ _PLACEHOLDER = re.compile(r"""(?:[A-Za-z]{0,2}["'`])?\$?\{[^{}]*\}["'`]?""")  # 
 
 
 def is_sensitive_key(key: str) -> bool:
-    """Match names ending in or segmented by a credential name: apiKey, client-secret, not tokenizer."""
-    normalized = _KEY_BOUNDARY.sub("_", key).lower().strip("_")
+    """Match names ending in or segmented by a credential name: apiKey, client-secret, not tokenizer or a marker."""
+    normalized = _KEY_BOUNDARY.sub("_", _MARKER_PATTERN.sub("", key)).lower().strip("_")
     return normalized.endswith(_SENSITIVE_NAMES) or not set(_SENSITIVE_NAMES).isdisjoint(normalized.split("_"))
 
 

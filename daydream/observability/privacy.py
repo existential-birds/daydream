@@ -126,7 +126,7 @@ class PrivacyPolicy:
             # Serialization rejects unsupported objects and detects cycles before
             # the shared redactor sees them. Never use repr/default=str.
             plain = json.loads(json.dumps(value, allow_nan=False))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return "[UNSERIALIZABLE]"
         return redact(plain, literals=self._secrets).value
 

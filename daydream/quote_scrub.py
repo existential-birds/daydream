@@ -52,8 +52,8 @@ def scrub_smart_quotes_changed_files(
     attributed = _added_lines(repo, pre_fix_ref, changed)
     scrubbed: list[str] = []
     for path in changed:
-        file_path = (repo / path).resolve() if (repo / path).is_symlink() else repo / path
         try:
+            file_path = (repo / path).resolve() if (repo / path).is_symlink() else repo / path
             decoded = file_path.read_bytes().decode("utf-8")
             if path.startswith(".daydream/") or is_generated_file(path, decoded):
                 continue
