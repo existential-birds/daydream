@@ -16,7 +16,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from daydream.bot_identity import bot_login_matches
-from daydream.git.github import GHReviewResponse, GitHubClient
+from daydream.git.github import GHComparison, GHReviewResponse, GitHubClient
 from daydream.git.models import GitError, GitHubAuth
 from daydream.review_output import render_github_review_context
 from daydream.review_publish import placement as _lookup
@@ -33,7 +33,6 @@ from daydream.review_publish.models import (
     PRInfo,
     PublishFailed,
     PublishResult,
-    ReviewEvent,
     ReviewFinding,
     ReviewRenderers,
     SummaryContext,
@@ -116,11 +115,11 @@ def submit_review(client: GitHubClient, submission: ReviewSubmission) -> Publish
     comments = [{"path": placement.finding.path, "line": placement.posted_line, "side": "RIGHT",
                  "body": submission.renderers.comment_body(placement)}
                 for placement in placements if isinstance(placement, InlineComment)]
-    event = ReviewEvent.APPROVE if submission.approve else ReviewEvent.COMMENT
+    event = "APPROVE" if submission.approve else "COMMENT"
     try:
         response = GHReviewResponse.model_validate(client.post(
             f"/repos/{pr.slug}/pulls/{pr.number}/reviews",
-            {"event": event.value, "commit_id": pr.head_sha, "body": body, "comments": comments}))
+            {"event": event, "commit_id": pr.head_sha, "body": body, "comments": comments}))
     except (GitError, ValueError):
         posted = sum(isinstance(placement, FileComment) for placement in placements)
         already = f" {posted} file-level comment(s) were already posted." if posted else ""
@@ -162,10 +161,10 @@ def superseding_notice(client: GitHubClient, pr: PRInfo, *, author: str, console
 def _github_ancestor(client: GitHubClient, pr: PRInfo, commit: str) -> bool:
     """Ask GitHub, since a posting run may have no checkout; unknown commits are not ancestors."""
     try:
-        comparison = client.get(f"/repos/{pr.slug}/compare/{commit}...{pr.head_sha}")
-    except GitError:
+        return GHComparison.model_validate(client.get(f"/repos/{pr.slug}/compare/{commit}...{pr.head_sha}")).status \
+            == "ahead"
+    except (GitError, ValueError):
         return False
-    return isinstance(comparison, dict) and comparison.get("status") == "ahead"
 
 
 @dataclass(frozen=True)

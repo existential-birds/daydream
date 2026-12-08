@@ -10,10 +10,9 @@ import hashlib
 import logging
 import re
 from dataclasses import dataclass
-from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 import daydream
 from daydream.clock import parse_iso_timestamp
@@ -24,7 +23,7 @@ from daydream.repo_config import StrictModel
 from daydream.severity import Severity, normalize_severity
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
 
 DAYDREAM_REPO_URL = "https://github.com/existential-birds/daydream"
 # Version-stable prefix: matching it (not the pinned footer) recognises any release's comments.
@@ -66,13 +65,6 @@ def compute_fingerprint(path: str, description: str, rationale: str) -> str:
     return hashlib.sha256("\n".join([path, normalized[0], anchors, normalized[1]]).encode()).hexdigest()
 
 
-class ReviewEvent(StrEnum):
-    """GitHub review event authorized by the caller."""
-
-    COMMENT = "COMMENT"
-    APPROVE = "APPROVE"
-
-
 @dataclass(frozen=True)
 class PRInfo:
     """Base repository posting target and immutable PR head.
@@ -111,24 +103,21 @@ class ReviewFinding(StrictModel):
     source_uids: tuple[str, ...] = ()
 
     @classmethod
-    def from_item(cls, item: dict[str, Any]) -> ReviewFinding | None:
+    def from_item(cls, item: Mapping[str, object]) -> ReviewFinding | None:
         """Project a canonical item; one without a nonempty file path is not postable."""
-        path, line = item.get("file"), item.get("line")
+        path, line, uid, sources = item.get("file"), item.get("line"), item.get("item_uid"), item.get("source_uids")
         if not isinstance(path, str) or not path:
             return None
-        description = str(item.get("description", "")).strip()
-        rationale = str(item.get("rationale", "")).strip()
+        description, rationale = (str(item.get(key, "")).strip() for key in ("description", "rationale"))
         severity = normalize_severity(item.get("severity"))
         confidence = str(item.get("confidence", "")).strip().upper() or None
         body = [f"**Severity:** {severity}" if severity else "", f"**Confidence:** {confidence}" if confidence else "",
                 rationale if rationale != description else ""]
-        uid, sources = item.get("item_uid"), item.get("source_uids")
         return cls(path=path, line=line if type(line) is int else None, title=description,
-                   body="\n\n".join(part for part in body if part), severity=severity, confidence=confidence,
+                   body="\n\n".join(filter(None, body)), severity=severity, confidence=confidence,
                    fingerprint=compute_fingerprint(path, description, rationale),
                    item_uid=uid if isinstance(uid, str) else None,
-                   source_uids=tuple(source for source in sources if isinstance(source, str))
-                   if isinstance(sources, list) else ())
+                   source_uids=tuple(s for s in sources if isinstance(s, str)) if isinstance(sources, list) else ())
 
     @property
     def blocks_approval(self) -> bool:
@@ -171,24 +160,36 @@ def placed_body(placement: FindingPlacement) -> str:
     return f"{body}\n\n{note}" if body else note
 
 
-def placement_entry(placement: FindingPlacement) -> dict[str, Any]:
-    """The findings-artifact entry: raw fields, placement and posted line, never rendered comments."""
+class PlacementEntry(StrictModel):
+    """A findings-artifact entry: raw fields, placement and posted line, never rendered comments."""
+
+    fingerprint: str
+    path: str
+    title: str
+    body: str
+    severity: str | None
+    confidence: str | None
+    placement: Literal["inline", "file", "body"]
+    line: int | None
+
+
+def placement_entry(placement: FindingPlacement) -> dict[str, str | int | None]:
     finding = placement.finding
-    return {"fingerprint": finding.fingerprint, "path": finding.path, "title": finding.title,
-            "body": placed_body(placement),
-            "severity": None if finding.severity is None else finding.severity.value, "confidence": finding.confidence,
-            "placement": placement.kind,
-            "line": placement.posted_line if isinstance(placement, InlineComment) else None}
+    return PlacementEntry(
+        fingerprint=finding.fingerprint, path=finding.path, title=finding.title, body=placed_body(placement),
+        severity=None if finding.severity is None else finding.severity.value, confidence=finding.confidence,
+        placement=placement.kind, line=placement.posted_line if isinstance(placement, InlineComment) else None,
+    ).model_dump()
 
 
-def placement_from_entry(entry: dict[str, Any]) -> FindingPlacement:
-    """Rebuild a validated artifact entry; its body already carries any relocation note."""
-    finding = ReviewFinding(path=entry["path"], line=entry["line"], title=entry["title"], body=entry["body"],
-                            severity=normalize_severity(entry["severity"]), confidence=entry["confidence"],
-                            fingerprint=entry["fingerprint"])
-    if entry["placement"] == "inline" and entry["line"] is not None:
-        return InlineComment(finding=finding, posted_line=entry["line"])
-    return FileComment(finding=finding) if entry["placement"] == "file" else SummaryOnly(finding=finding)
+def placement_from_entry(entry: Mapping[str, object]) -> FindingPlacement:
+    """Rebuild an artifact entry; its body already carries any relocation note."""
+    e = PlacementEntry.model_validate(entry)
+    finding = ReviewFinding(path=e.path, line=e.line, title=e.title, body=e.body, fingerprint=e.fingerprint,
+                            severity=normalize_severity(e.severity), confidence=e.confidence)
+    if e.placement == "inline" and e.line is not None:
+        return InlineComment(finding=finding, posted_line=e.line)
+    return FileComment(finding=finding) if e.placement == "file" else SummaryOnly(finding=finding)
 
 
 class PostedReview(StrictModel):
@@ -272,30 +273,59 @@ def _phase_row(phase: PhaseUsage) -> str:
             f"{max(phase.completion or 0, 0):,} | {_cost(phase.cost)} |")
 
 
-def usage_from_documents(documents: Iterable[dict[str, Any]], prices: dict[str, ModelPrice]) -> RunUsageSummary:
+class _Metrics(BaseModel):
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    cached_tokens: int | None = None
+    cost_usd: float | None = None
+
+
+class _StepExtra(BaseModel):
+    daydream_phase: str | None = None
+
+
+class _Step(BaseModel):
+    source: str | None = None
+    model_name: str | None = None
+    timestamp: str | None = None
+    metrics: _Metrics | None = None
+    extra: _StepExtra | None = None
+
+
+class _Agent(BaseModel):
+    model_name: str | None = None
+
+
+class _Document(BaseModel):
+    """The evidence-document view fields usage folding reads; everything else is ignored."""
+
+    agent: _Agent
+    steps: list[_Step]
+
+
+def usage_from_documents(documents: Iterable[Mapping[str, object]], prices: dict[str, ModelPrice]) -> RunUsageSummary:
     """Fold evidence-document views' agent-step usage by Daydream phase, one document at a time.
 
     A step without a recorded cost is priced from its (or the document's) model; unpriced stays unknown.
     """
     ledger = UsageLedger()
-    for document in documents:
-        for step in document["steps"]:
-            phase, metrics = (step.get("extra") or {}).get("daydream_phase"), step.get("metrics")
-            if step.get("source") == "agent" and isinstance(phase, str) and metrics:
-                _charge_step(ledger, phase, step, step.get("model_name") or document["agent"].get("model_name"),
-                             prices)
+    for raw in documents:
+        document = _Document.model_validate(raw)
+        for step in document.steps:
+            phase, metrics = step.extra and step.extra.daydream_phase, step.metrics
+            if step.source == "agent" and phase and metrics and metrics.model_fields_set:
+                _charge_step(ledger, phase, step, metrics, step.model_name or document.agent.model_name, prices)
     return RunUsageSummary.from_ledger(ledger)
 
 
-def _charge_step(ledger: UsageLedger, phase: str, step: dict[str, Any], model: str | None,
+def _charge_step(ledger: UsageLedger, phase: str, step: _Step, metrics: _Metrics, model: str | None,
                  prices: dict[str, ModelPrice]) -> None:
-    metrics = step["metrics"]
-    prompt = max(metrics.get("prompt_tokens") or 0, 0)
-    completion = max(metrics.get("completion_tokens") or 0, 0)
-    cached = min(max(metrics.get("cached_tokens") or 0, 0), prompt)
-    cost = metrics.get("cost_usd")
+    prompt = max(metrics.prompt_tokens or 0, 0)
+    completion = max(metrics.completion_tokens or 0, 0)
+    cached = min(max(metrics.cached_tokens or 0, 0), prompt)
+    cost = metrics.cost_usd
     if cost is None and model:
-        when = parse_iso_timestamp(step["timestamp"]).date() if step.get("timestamp") else None
+        when = parse_iso_timestamp(step.timestamp).date() if step.timestamp else None
         cost = compute_cost_from_totals(model, total_input_tokens=prompt, cached_input_tokens=cached,
                                         output_tokens=completion, prices=prices, effective_date=when)
     ledger.charge(phase, prompt=prompt, completion=completion, cached=cached, cost=cost)
