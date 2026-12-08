@@ -233,15 +233,15 @@ layers = [
     # entry points and run dispatch
     "__main__ : cli : runner",
     # flows: deep review, fix loop, committed review, run capture
-    "commands : committed_review : deep : fix : review_capture : review_planning : run_artifacts : run_record",
+    "commands : committed_review : deep : fix : review_planning : run_artifacts : run_record",
     # review program, agent runner and workspace
-    "agent : agent_attempt : bot_setup : review_engine : review_enrichments : review_scheduler : review_seal : review_system1 : review_system1_hooks : run_context : run_session : workspace",
+    "agent : agent_attempt : bot_setup : review_engine : review_enrichments : review_scheduler : review_system1 : review_system1_hooks : run_context : run_session : workspace",
     # evidence, UI, backends and review models
-    "agent_output : agent_stream : artifacts : backends : committed_review_model : committed_review_prompts : committed_review_telemetry : evidence : findings : first_message_context : hooks : hosted_review : observability : prompt_budget : reconcile : review_admission : review_output : review_publish : review_stage_inputs : run_bundle : run_spec : system1 : system1_triage : ui",
+    "agent_output : agent_stream : artifacts : backends : committed_review_model : committed_review_prompts : evidence : findings : first_message_context : hooks : observability : prompt_budget : reconcile : review_admission : review_output : review_publish : review_stage_inputs : run_bundle : run_spec : system1 : system1_triage : ui",
     # Git, GitHub, budgets, host tools and retry
     "diagnostics : generated_files : git : github_app : host_tool_state : host_tools : pricing : remote_ci : retry : review_budget : review_profile : review_result",
     # leaf utilities and configuration
-    "bot_identity : clock : config : diff_parser : file_group_budget : immutable_review : item_identity : json_utils : outage_circuit : output_schema : process_teardown : prompts : redaction : redaction_filters : repo_config : repository_paths : severity : shell_display : templates : tree_sitter_index",
+    "bot_identity : clock : config : diff_parser : file_group_budget : json_utils : outage_circuit : output_schema : process_teardown : prompts : redaction : redaction_filters : repo_config : repository_paths : severity : shell_display : templates : tree_sitter_index",
 ]
 broken_contract_guidance = "A lower layer must never import a higher one: move the shared type down a layer or invert the dependency; never add ignore_imports."
 

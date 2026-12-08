@@ -1,45 +1,36 @@
-"""Review captured source with native host tools, revision-sensitive challenge and sealed coverage.
+"""Embedder entry: review captured source on its own workspace, session, recorder and backends.
 
-``run_committed_review`` is the embedder entry: it binds the review's own workspace, artifact session,
-recorder and backends, then plans (``review_planning``), dispatches (``review_scheduler``) and seals
-(``review_seal``) one review. Limits: docs/runtime.md#committed-review-requestresult.
+Contract and limits: docs/runtime.md#committed-review-requestresult.
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import os
-import shutil
 import uuid
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 import anyio
 
-from daydream import agent, clock
+from daydream import clock
 from daydream.artifacts.session import HostedOutputDir, PublicCheckoutTarget, open_artifact_session
 from daydream.artifacts.storage import (
     ArtifactVisibilityError,
     operational_worktree_root,
     resolve_private_workspace_owner,
 )
-from daydream.backends import BackendExecutionInput
+from daydream.backends import BackendExecutionInput, PiSettings
+from daydream.backends.pi_hosted import HOSTED_PI_TOOLS, UnsupportedHostedPolicy
 from daydream.committed_review_model import CommittedReviewResult, SealedReview
-from daydream.committed_review_prompts import (
-    OperatorInstructions,
-    bounded_author_description,
-    fit_author_context,
-    validate_operator_instructions,
-)
-from daydream.committed_review_telemetry import resolve_telemetry
+from daydream.committed_review_prompts import bounded_author_description, validate_operator_instructions
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamRunFlow, partial_document_path
 from daydream.git.models import GitError
-from daydream.git.snapshot import IsolatedRepo, capture_source, prepare_immutable_source
-from daydream.hosted_review import HOSTED_PI_TOOLS, HostedReviewPolicy, UnsupportedHostedPolicy, hosted_thinking
-from daydream.immutable_review import ImmutableReviewInput
+from daydream.git.snapshot import capture_source, prepare_immutable_source
 from daydream.json_utils import canonical_json
 from daydream.observability.config import resolve_observability_config
 from daydream.observability.spans import trace_run
@@ -51,11 +42,12 @@ from daydream.review_planning import (
     bind_optional_fast_backends,
     host_tools_refusal,
     plan_review,
+    remove_capture,
     review_settings,
     validate_hosted,
 )
 from daydream.review_profile import ResolvedProfile, resolve_profile
-from daydream.review_result import analyzed_subject
+from daydream.review_result import ImmutableReviewInput, analyzed_subject
 from daydream.review_scheduler import ReviewChange, ReviewPlan
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
 from daydream.run_session import GitHubTarget, resolve_backend
@@ -68,22 +60,79 @@ from daydream.run_spec import (
     PinnedRepo,
     PRCommentMode,
     RunSpec,
+    RunTelemetryIdentity,
 )
 from daydream.workspace import WorkContext, WorkspaceRequest, open_workspace
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from daydream.artifacts.session import ArtifactSession, ArtifactTreeSnapshot
     from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.backends import Backend
     from daydream.committed_review_model import Settings
+    from daydream.committed_review_prompts import OperatorInstructions
     from daydream.evidence.recorder import EvidenceRecorder
+    from daydream.git.snapshot import IsolatedRepo
     from daydream.review_planning import ReviewProgram
     from daydream.review_result import AnalyzedSubject
     from daydream.run_artifacts import _RunWriteCapture
     from daydream.run_session import RunSession
 
-__all__ = ["CommittedReviewRequest", "CommittedReviewResult", "bounded_author_description", "fit_author_context",
-           "run_committed_review"]
+__all__ = ["CommittedReviewRequest", "HostedReviewPolicy", "run_committed_review"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class HostedReviewPolicy:
+    """Trusted operator Pi authority: isolated ``agent_dir`` config and the complete child ``environment``."""
+
+    agent_dir: Path
+    environment: Mapping[str, str] = field(repr=False, compare=False)
+    output_dir: Path
+    private_base: Path
+    profile: ResolvedProfile
+    trusted_prepared_source: bool = False
+    backend: str = "pi"
+    provider: str = "nous"
+    model: str = "deepseek/deepseek-v4.1-flash-1017"
+    telemetry: RunTelemetryIdentity | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
+
+    def execution_input(self, source: Path) -> BackendExecutionInput:
+        """Validate authority before source preparation and freeze native dispatch inputs."""
+        roots = (source, self.agent_dir, self.output_dir, self.private_base)
+        identity: tuple[object, ...] = (self.provider, self.model)
+        checks = (
+            (self.trusted_prepared_source is not True,
+             "Hosted review requires trusted_prepared_source=True: the operator must prepare and audit source staging "
+             "before invoking this API. Legacy requests additionally require audited Git configuration, checkout "
+             "hooks and filters; immutable requests use the inert Git owner."),
+            (self.backend != "pi",
+             "Hosted review supports only Pi; select the supported operator policy without switching harnesses."),
+            (any(not isinstance(value, str) or not value.strip() for value in identity),
+             "Hosted review requires nonblank operator-selected provider and model strings"),
+            (any(not path.is_absolute() or path.resolve() != path for path in roots),
+             "Hosted source/configuration/output/private roots must be canonical absolute paths"),
+            (any(a.is_relative_to(b) or b.is_relative_to(a) for i, a in enumerate(roots) for b in roots[i + 1:]),
+             "Hosted source, configuration, output and private roots must be disjoint"),
+            (not self.agent_dir.is_dir(), "Hosted agent_dir must be an existing directory; prepare isolated operator "
+             "configuration before review"),
+            (self.output_dir.exists() or self.output_dir.is_symlink(),
+             "Hosted output_dir must be initially absent; select a unique run destination"),
+            (not isinstance(self.profile, ResolvedProfile),
+             "Hosted review requires an explicitly resolved operator profile"),
+            (not isinstance(self.telemetry, RunTelemetryIdentity | None),
+             "Hosted review telemetry must be a RunTelemetryIdentity or None"),
+        )
+        if (refusal := next((message for failed, message in checks if failed), None)) is not None:
+            raise UnsupportedHostedPolicy(refusal)
+        environment = {**self.environment, "HOME": str(self.agent_dir), "PI_CODING_AGENT_DIR": str(self.agent_dir),
+                       "PI_PROVIDER": self.provider}
+        execution = BackendExecutionInput.from_environment(environment, backend="pi")
+        assert isinstance(execution.settings, PiSettings)
+        return replace(execution, settings=replace(execution.settings, hosted_read_only=True))
 
 
 @dataclass(frozen=True)
@@ -100,10 +149,6 @@ class CommittedReviewRequest:
     change_summary: bool = False
     risk: bool = False
     operator_instructions: str | None = field(default=None, repr=False)
-
-    @property
-    def requested(self) -> frozenset[str]:
-        return frozenset(name for name, on in (("change_summary", self.change_summary), ("risk", self.risk)) if on)
 
 
 async def run_committed_review(request: CommittedReviewRequest) -> CommittedReviewResult:
@@ -126,30 +171,27 @@ async def run_committed_review(request: CommittedReviewRequest) -> CommittedRevi
 
 async def _review_request(request: CommittedReviewRequest, *, started: float,
                           operator: OperatorInstructions | None) -> CommittedReviewResult:
-    if request.immutable_input is None:
+    immutable, hosted = request.immutable_input, request.hosted_policy
+    if immutable is None:
         if request.immutable_bundle is not None:
             raise ValueError("immutable bundle requires a versioned immutable input")
         return await _Run(request, started, operator).review()
-    if not isinstance(request.immutable_input, ImmutableReviewInput):
+    if not isinstance(immutable, ImmutableReviewInput):
         raise ValueError("immutable_input requires a validated ImmutableReviewInput")  # noqa: TRY004 -- public contract
-    if request.hosted_policy is None:
+    if hosted is None:
         raise UnsupportedHostedPolicy("immutable review requires explicit HostedReviewPolicy authority")
     source = request.source.resolve(strict=True)
-    # Authority admission precedes all source preparation and native work.
-    request.hosted_policy.execution_input(source)
-    if request.base != request.immutable_input.to_dict()["materialization"]["requested_base_sha"]:
+    hosted.execution_input(source)  # Authority admission precedes all source preparation and native work.
+    if request.base != immutable.to_dict()["materialization"]["requested_base_sha"]:
         raise ValueError("immutable request base differs from materialized requested base")
-    destination = request.hosted_policy.private_base / "immutable-inputs" / str(uuid.uuid4())
     # With a bundle, only Git storage is written here and the materialized source is reviewed in place.
-    with prepare_immutable_source(source, request.immutable_input, destination, bundle=request.immutable_bundle,
-                                  environment=request.hosted_policy.environment) as prepared:
+    with prepare_immutable_source(source, immutable, hosted.private_base / "immutable-inputs" / str(uuid.uuid4()),
+                                  bundle=request.immutable_bundle, environment=hosted.environment) as prepared:
         return await _Run(request, started, operator, prepared).review()
 
 
 @dataclass
 class _Outputs:
-    """Where one run stages its report, sealed result, summary and hosted-only records."""
-
     report: Path
     result: Path
     summary: Path
@@ -171,15 +213,13 @@ class _Outputs:
 
 @dataclass(frozen=True)
 class _Staged:
-    """One review's opened session, recorder and plan, staged before dispatch."""
-
     program: ReviewProgram
     session: ArtifactSession
     outputs: _Outputs
     capture: _RunWriteCapture
     run_session: RunSession
     recorder: EvidenceRecorder
-    diff: str
+    captured: IsolatedRepo
 
 
 class _Run:
@@ -193,8 +233,8 @@ class _Run:
         self.hosted_input = None if self.hosted is None else self.hosted.execution_input(self.source)
         self.backends: dict[str, Backend] = {}
         self.inputs: dict[str, BackendExecutionInput] = {}
-        self.cancellation: asyncio.CancelledError | None = None
-        self.unsupported: UnsupportedHostedPolicy | None = None
+        # The cancellation or hosted-policy refusal that ended dispatch, raised once output is finalized.
+        self.raised: asyncio.CancelledError | UnsupportedHostedPolicy | None = None
         self.models: ModelPolicy
 
     def _configuration(self) -> tuple[RepoConfig, RunSpec, ResolvedProfile]:
@@ -207,9 +247,12 @@ class _Run:
             _refuse_external_routes(spec)
             return repo, spec, profile
         assert self.hosted_input is not None
-        telemetry = EvidenceOptions(telemetry=resolve_telemetry(hosted.telemetry, spec.evidence.telemetry))
-        spec = RunSpec(models=ModelChoice(backend=hosted.backend, model=hosted.model,
-                                          reasoning_effort=hosted_thinking(self.hosted_input)), evidence=telemetry)
+        if None not in (hosted.telemetry, spec.evidence.telemetry) and hosted.telemetry != spec.evidence.telemetry:
+            raise ValueError("conflicting telemetry identities on hosted_policy and spec.evidence")
+        settings = self.hosted_input.settings
+        thinking = (settings.thinking if isinstance(settings, PiSettings) else None) or "high"
+        spec = RunSpec(models=ModelChoice(backend=hosted.backend, model=hosted.model, reasoning_effort=thinking),
+                       evidence=EvidenceOptions(telemetry=hosted.telemetry or spec.evidence.telemetry))
         return RepoConfig(), spec, ResolvedProfile(deepcopy(hosted.profile.profile), "operator")
 
     async def _bind(self, models: ModelPolicy, settings: Settings) -> None:
@@ -236,7 +279,6 @@ class _Run:
 
     async def _work(self, lifetime: AsyncExitStack, spec: RunSpec, owner: PrivateWorkspaceOwner, run_id: str,
                     historical: dict[str, str] | None) -> tuple[WorkContext, WorkContext, dict[str, str] | None]:
-        """The original checkout and the captured (or prepared immutable) work tree the model reads."""
         if self.prepared is not None:
             assert self.request.immutable_input is not None
             local = self.request.immutable_input.to_dict()["materialization"]
@@ -255,9 +297,8 @@ class _Run:
         root = operational_worktree_root(owner) / run_id
         captured = capture_source(self.source, root, base_sha=original.base_sha, head_sha=original.head_sha,
                                   local=self.request.local, exclude=list(spec.review.ignore_paths))
-        lifetime.callback(_remove_capture, captured)
-        return original, replace(original, repo=root, run_id=run_id,
-                                 captured_source=captured), historical
+        lifetime.callback(remove_capture, captured)
+        return original, replace(original, repo=root, run_id=run_id, captured_source=captured), historical
 
     async def review(self) -> CommittedReviewResult:
         """Review a pinned detached worktree; retain concerns and interrupted coverage, then propagate cancellation."""
@@ -271,27 +312,21 @@ class _Run:
             try:
                 async with staged.recorder:
                     await staged.program.dispatch(staged.recorder)
-            except asyncio.CancelledError as exc:
-                # Recorder exit retains interrupted native evidence before finalization; the caller still
-                # receives its cancellation.
-                self.cancellation = exc
-            except UnsupportedHostedPolicy as exc:
-                # Preserve admitted work and independent output/capture outcomes before surfacing the blocker.
-                self.unsupported = exc
+            except (asyncio.CancelledError, UnsupportedHostedPolicy) as exc:
+                # Recorder exit retained interrupted native evidence; admitted work and independent output and
+                # capture outcomes are finalized before the caller receives the cancellation or blocker.
+                self.raised = exc
             finally:
                 await staged.program.quiesce()
             try:
                 return self._finalize(staged)
             finally:
                 # Successful publication precedes session teardown; a failed installation leaves prior bytes intact.
-                if self.cancellation is not None:
-                    raise self.cancellation
-                if self.unsupported is not None:
-                    raise self.unsupported
+                if self.raised is not None:
+                    raise self.raised
 
     async def _stage(self, lifetime: AsyncExitStack, repo: RepoConfig, spec: RunSpec, profile: ResolvedProfile,
                      settings: Settings) -> _Staged:
-        """Capture source, open the artifact session and recorder, and plan the review inside ``lifetime``."""
         from daydream.run_artifacts import _RunArtifacts, _RunWriteCapture, open_recorder  # noqa: PLC0415
         from daydream.run_session import BackendPool, RunSession  # noqa: PLC0415
 
@@ -313,25 +348,25 @@ class _Run:
             None if hosted is None else hosted.output_dir / RUN_DOCUMENT_NAME)
         capture = _RunWriteCapture(session_id=run_id)
         artifacts = _RunArtifacts(session, owner, trajectory, capture, execution_input=self.inputs["discovery"])
-        subject, diff = self._subject(original, work)
-        captured_files = work.captured_source.files if work.captured_source is not None else ()
-        diff_path = session.write_review_input(work.repo, Path("committed/diff.patch"), diff)
+        captured = work.captured_source
+        assert captured is not None
+        diff_path = session.write_review_input(work.repo, Path("committed/diff.patch"), captured.diff)
         program = await plan_review(profile, work, self.backends, settings, ReviewPlan(
-            run_id=run_id, subject=subject, change=ReviewChange(diff_path, list(captured_files)),
+            run_id=run_id, subject=self._subject(original, captured),
+            change=ReviewChange(diff_path, list(captured.files)),
             started=self.started, historical_context=historical, immutable_input=request.immutable_input,
-            allowed_tools=None if hosted is None else HOSTED_PI_TOOLS, requested=request.requested,
+            allowed_tools=None if hosted is None else HOSTED_PI_TOOLS,
+            requested=frozenset(name for name in ("change_summary", "risk") if getattr(request, name)),
             system1_env=None if hosted is None else hosted.environment, operator=self.operator))
-        run_session = RunSession(spec=spec, repo=repo, work=work, profile=profile,
-                                 backends=BackendPool(self.models), target=target,
-                                 artifacts=session, owner=owner)
+        run_session = RunSession(spec=spec, repo=repo, work=work, profile=profile, backends=BackendPool(self.models),
+                                 target=target, artifacts=session, owner=owner)
         recorder = open_recorder(run_session, artifacts, DaydreamRunFlow.COMMITTED_REVIEW,
-                                  immutable_input=None if request.immutable_input is None
-                                  else request.immutable_input.to_dict())
+                                 immutable_input=None if request.immutable_input is None
+                                 else request.immutable_input.to_dict())
         outputs = _Outputs.register(session, hosted, immutable=request.immutable_input is not None)
-        return _Staged(program, session, outputs, capture, run_session, recorder, diff)
+        return _Staged(program, session, outputs, capture, run_session, recorder, captured)
 
     def _provenance(self, spec: RunSpec) -> tuple[GitHubTarget, dict[str, str] | None]:
-        """The pull request a review names, and an immutable input's captured author text."""
         if self.request.immutable_input is None:
             pinned = spec.github.slug if isinstance(spec.github, PinnedRepo) else None
             return GitHubTarget(repo=pinned, pr_number=spec.pinned_pr), None
@@ -339,45 +374,39 @@ class _Run:
         return (GitHubTarget(repo=provenance["repository"], pr_number=provenance["pr_number"]),
                 {key: provenance[key] for key in ("title", "body", "context")})
 
-    def _subject(self, original: WorkContext, work: WorkContext) -> tuple[AnalyzedSubject, str]:
-        """The analyzed subject and its captured diff; an immutable source must still match its materialization."""
-        captured = work.captured_source
-        if original.head_sha is None or original.base_sha is None or captured is None:
-            raise GitError("captured review source is missing its pinned revisions")
+    def _subject(self, original: WorkContext, captured: IsolatedRepo) -> AnalyzedSubject:
+        """The analyzed subject; an immutable source must still match its materialized review diff."""
+        assert original.head_sha is not None
+        assert original.base_sha is not None
         immutable = self.request.immutable_input
         kind: Literal["immutable", "local", "committed"] = (
             "immutable" if immutable is not None else "local" if captured.source_id is not None else "committed")
         subject = analyzed_subject(kind, original.head_sha, original.base_sha,
                                    hashlib.sha256(captured.diff.encode()).hexdigest(), source_id=captured.source_id)
-        if self.prepared is not None and immutable is not None and (
-                subject.head_sha, subject.merge_base_sha, subject.diff_key) != tuple(
-                immutable.to_dict()["materialization"][key] for key in ("head_sha", "comparison_base_sha",
-                                                                        "review_diff_key")):
+        if immutable is not None and subject.diff_key != immutable.to_dict()["materialization"]["review_diff_key"]:
             raise GitError("immutable source review diff changed during preparation")
-        return subject, captured.diff
+        return subject
 
     def _finalize(self, staged: _Staged) -> CommittedReviewResult:
-        program, session, outputs = staged.program, staged.session, staged.outputs
+        program, session, outputs, capture = staged.program, staged.session, staged.outputs, staged.capture
         sealed = program.seal()
         output_error, installed, summary = None, False, None
-        capture = staged.capture
         capture_state = ("failed" if capture.validation_error is not None else "complete" if capture.final is not None
                          else "partial" if capture.partial is not None else "failed")
         try:
             with anyio.CancelScope(shield=True):
                 _require_allowance(program, "output staging")
                 # A cancelled or unsupported run raises instead of returning: it hands nothing over.
-                handed_over = self.cancellation is None and self.unsupported is None
                 built = build_review_summary(sealed, models=self.models, recorder=staged.recorder,
-                                             delivered=len(sealed.findings) if handed_over else 0)
+                                             delivered=len(sealed.findings) if self.raised is None else 0)
                 write_committed_review_output(session, sealed, report_path=outputs.report, result_path=outputs.result,
                                               summary=built, summary_path=outputs.summary)
                 summary = built.model_dump(mode="json")
-                if outputs.findings is not None and (captured := staged.run_session.work.captured_source) is not None:
+                if outputs.findings is not None:
                     from daydream.findings import build_committed_findings_artifact, write_findings_artifact  # noqa: PLC0415
 
                     write_findings_artifact(outputs.findings, build_committed_findings_artifact(
-                        captured.git, sealed, snapshot_diff=staged.diff))
+                        staged.captured.git, sealed, snapshot_diff=staged.captured.diff))
                 frozen = self._freeze(sealed, staged)
                 _require_allowance(program, "installation")
                 session.finalize(frozen, action="publish")
@@ -388,24 +417,24 @@ class _Run:
                                      output_error=output_error, summary=summary)
 
     def _freeze(self, sealed: SealedReview, staged: _Staged) -> ArtifactTreeSnapshot:
-        session, outputs, capture, run_session = staged.session, staged.outputs, staged.capture, staged.run_session
+        session, outputs, capture = staged.session, staged.outputs, staged.capture
         selected = capture.final or capture.partial
         if outputs.run_record is None:
             return session.freeze(selected) if selected is not None else session.freeze_unproduced()
         from daydream.run_record.capture import HostedRun, stage_hosted_run_record  # noqa: PLC0415
 
-        run = HostedRun(sealed, staged.diff, run_session, capture.manifest_identity, selected,
+        run = HostedRun(sealed, staged.captured.diff, staged.run_session, capture.manifest_identity, selected,
                         self.request.immutable_input, staged.program.review.provenance,
-                        cancelled=self.cancellation is not None, unsupported=self.unsupported is not None,
+                        cancelled=isinstance(self.raised, asyncio.CancelledError),
+                        unsupported=isinstance(self.raised, UnsupportedHostedPolicy),
                         capture_failed=capture.validation_error is not None)
-        is_partial = run.is_partial
-        used_snapshot = stage_hosted_run_record(outputs.run_record[1] if is_partial else outputs.run_record[0], run)
+        used_snapshot = stage_hosted_run_record(outputs.run_record[run.is_partial], run)
         if selected is None or not used_snapshot:
             return session.freeze_unproduced()
         try:
             return session.freeze(selected)
         except ArtifactVisibilityError:
-            if not is_partial:
+            if not run.is_partial:
                 raise
             return session.freeze_unproduced()
 
@@ -416,21 +445,8 @@ def _require_allowance(program: ReviewProgram, step: str) -> None:
 
 
 def _refuse_external_routes(spec: RunSpec) -> None:
-    """Committed review is review-only and owns its bundle; export routes belong to entry integration."""
     if not isinstance(spec.mode, LocalReviewMode | PRCommentMode):
         raise ValueError("committed review requires a review-only mode")  # noqa: TRY004 -- public contract
     evidence = spec.evidence
     if evidence.capture or evidence.trajectory_path or isinstance(spec.archive, DumpBundle):
         raise ValueError("committed review owns its bundle; external export routes belong to entry integration")
-
-
-def _remove_capture(capture: IsolatedRepo) -> None:
-    from daydream.ui import print_warning  # noqa: PLC0415
-
-    storage = capture.root / ".git"
-    try:
-        if storage.is_symlink() or not storage.is_dir():
-            raise OSError("captured source storage was replaced")  # noqa: TRY301 -- handled as an unremovable capture
-        shutil.rmtree(capture.root)
-    except OSError:
-        print_warning(agent.console, "Captured source cleanup skipped: storage ownership changed; source retained.")

@@ -40,7 +40,6 @@ from daydream.review_publish.publish import (
 )
 from daydream.severity import Severity
 from tests.harness.git_helpers import git as _git
-from tests.harness.review_profile import sample_pr
 from tests.harness.review_result import terminal_result
 
 if TYPE_CHECKING:
@@ -64,7 +63,8 @@ def _body(pr: PRInfo, placements: tuple[SummaryOnly, ...] = (), *, renderers: Re
 
 @pytest.fixture
 def pr() -> PRInfo:
-    return sample_pr()
+    return PRInfo(number=42, head_sha="head123", base_sha="base456", base_ref="main", head_ref="feature", owner="acme",
+                  repo="widgets", url="https://github.com/acme/widgets/pull/42")
 
 
 def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(

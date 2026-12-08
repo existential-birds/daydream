@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from daydream.committed_review_prompts import HISTORICAL_PREVIEW_LABEL
 from daydream.first_message_context import HISTORICAL_PREVIEW_MAX_BYTES
 from daydream.git.repo import GitRepo
-from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES
+from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES
 from daydream.run_spec import PinnedPRTarget
 from daydream.runner import run
 from tests.harness.specs import make_spec

@@ -12,6 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from daydream import first_message_context, review_system1 as rs1, system1 as s1, system1_triage as tri
+from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
 from daydream.config import DEFAULT_SYSTEM1_MODEL
 from daydream.evidence.models import (
@@ -24,7 +25,6 @@ from daydream.evidence.models import (
 )
 from daydream.evidence.recorder import EvidenceRecorder
 from daydream.first_message_context import extract_claim_enclosing_source, preinlined_claim_blocks
-from daydream.hosted_review import UnsupportedHostedPolicy
 from daydream.repo_config import RepoConfig
 from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy, ReviewOptions, RunSpec
 from tests.harness.fake_clock import ControlledCancelScopes, FakeClock

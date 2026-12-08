@@ -217,7 +217,7 @@ confidence, lens or `related_files`. Preserve `item_uid` (the durable item), `ui
 and the fix gate refuse any other value. `line` is a head-side line or null; `file` is
 a confined repository path ([terminal check](runtime.md#terminal-review-findings-contract)). Mint
 identities only at host birth/validation, never from content. Accessors live in
-[item_identity.py](../daydream/item_identity.py).
+[review_result.py](../daydream/review_result.py).
 
 ## Boundaries
 

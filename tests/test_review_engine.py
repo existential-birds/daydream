@@ -33,8 +33,8 @@ from daydream.review_output import (
     render_github_review_context,
     write_committed_review_output,
 )
+from daydream.review_planning import UNDECIDED_REASON, seal
 from daydream.review_result import analyzed_subject, review_warnings
-from daydream.review_seal import UNDECIDED_REASON, seal
 from daydream.review_stage_inputs import StageInputs
 from daydream.run_spec import ModelChoice, ModelPolicy
 from tests.harness.fake_clock import FakeClock

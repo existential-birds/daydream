@@ -39,8 +39,8 @@ import anyio
 
 # Import lazily loaded consumers up front so stage figures exclude module loading.
 import daydream.git.snapshot
-import daydream.immutable_review
-import daydream.retry  # noqa: F401
+import daydream.retry
+import daydream.review_result  # noqa: F401
 from daydream.artifacts.session import ArtifactTreeSnapshot
 from daydream.backends import TextEvent, ToolResultEvent, ToolStartEvent, TurnEndEvent
 from daydream.evidence.journal import read_document_view

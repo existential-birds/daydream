@@ -208,7 +208,7 @@ def resolve_fast_phase_spec(models: ModelPolicy, system1_config: System1Config, 
     base_backend = models.backend(phase)
     backend = backend or base_backend
     if hosted and backend != "pi":
-        from daydream.hosted_review import UnsupportedHostedPolicy  # noqa: PLC0415 -- hosted-only refusal
+        from daydream.backends.pi_hosted import UnsupportedHostedPolicy  # noqa: PLC0415 -- hosted-only refusal
 
         raise UnsupportedHostedPolicy(
             "Hosted review supports only Pi; select the supported operator policy without switching harnesses."

@@ -27,19 +27,21 @@ from daydream.committed_review_model import (
     TargetSubmission,
     VerdictSubmission,
 )
-from daydream.host_tools import _MAX_REJECTION_BYTES, HostToolRejected
+from daydream.host_tool_state import MAX_REJECTION_BYTES, HostToolRejected
 from daydream.redaction import redact_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from daydream.committed_review_model import AttemptKind, ReviewTarget
-    from daydream.committed_review_telemetry import EvidenceContext
     from daydream.host_tools import HostToolBinding
     from daydream.review_stage_inputs import SourceResolver, StageInputs
 
 
 _VERDICT: TypeAdapter[ChallengeVerdict] = TypeAdapter(ChallengeVerdict)
+# The ``(trajectory_id, invocation_id)`` of the evidence document an admission came from.
+type EvidenceContext = tuple[str | None, str | None]
+NO_CONTEXT: EvidenceContext = (None, None)
 
 
 @dataclass
@@ -54,7 +56,11 @@ class Attempt:
     judged: set[str] = field(default_factory=set)
     admitted_claims: list[str] = field(default_factory=list)
     progress: int = 0
-    origin: Callable[[], EvidenceContext] | None = None
+    origin: Callable[[], EvidenceContext] = lambda: NO_CONTEXT
+
+    def bound(self) -> HostToolBinding:
+        assert self.binding is not None
+        return self.binding
 
 
 class ReviewTables:
@@ -94,7 +100,7 @@ class Batch:
 
         if self.refused:
             message = text(3)
-            raise HostToolRejected(message if len(message.encode()) <= _MAX_REJECTION_BYTES else text(0))
+            raise HostToolRejected(message if len(message.encode()) <= MAX_REJECTION_BYTES else text(0))
 
 
 @dataclass
@@ -217,8 +223,8 @@ def apply_verdicts(review: ReviewTables, batch: Batch) -> dict[str, Claim]:
 def apply_claims(review: ReviewTables, attempt: Attempt, batch: Batch, claims: dict[str, Claim]) -> list[str]:
     """Record new claims and revisions in *claims*; return the UIDs whose revision this attempt authored.
 
-    A semantic change resets the claim to a fresh, unresolved revision. A confirming challenge that only
-    normalizes severity to the host System 1 calibrated severity keeps its revision and verdict.
+    A semantic change resets to a fresh unresolved revision, except a confirming challenge that only
+    normalizes severity to the host System 1 calibrated severity.
     """
     revised: list[str] = []
     for submitted, payload in batch.claims:

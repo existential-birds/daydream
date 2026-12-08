@@ -35,7 +35,7 @@ from daydream.git.repo import GitRepo, decode_diff, is_runtime_artifact, literal
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
-    from daydream.immutable_review import ImmutableReviewInput
+    from daydream.review_result import ImmutableReviewInput
 
 MAX_BLOB_BYTES = 8 * 1024 * 1024
 _MAX_SOURCE_BYTES = 256 * 1024 * 1024

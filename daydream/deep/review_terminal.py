@@ -14,7 +14,7 @@ from daydream import review_planning
 from daydream.agent import console
 from daydream.artifacts.session import review_output_path_for
 from daydream.artifacts.storage import ArtifactSourceUnavailableError
-from daydream.committed_review import bounded_author_description, fit_author_context
+from daydream.committed_review_prompts import bounded_author_description, fit_author_context
 from daydream.deep.report import (
     REPORT_CONTEXT,
     collect_report_context,

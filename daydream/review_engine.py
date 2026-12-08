@@ -24,6 +24,7 @@ from daydream.committed_review_model import (
     Claim,
     ConfidenceResult,
     DiscoverySubmission,
+    DuplicateVerdict,
     HostBinaryDecision,
     HostStop,
     LookupRequest,
@@ -33,22 +34,22 @@ from daydream.committed_review_model import (
     System1SkippedDecision,
     TargetDecision,
 )
-from daydream.committed_review_prompts import oversized_submission_message
-from daydream.committed_review_telemetry import ClaimProvenance
 from daydream.first_message_context import Navigator
 from daydream.host_tools import HostTool, HostToolBinding, HostToolFatal, HostToolRejected, NativeCapacityRequirement
 from daydream.json_utils import canonical_json
 from daydream.output_schema import strict_model_schema
 from daydream.prompt_budget import SanctionedInputUnavailable
-from daydream.review_admission import Attempt, Batch, ReviewTables, apply_claims, apply_verdicts, validate
+from daydream.review_admission import NO_CONTEXT, Attempt, Batch, ReviewTables, apply_claims, apply_verdicts, validate
 from daydream.review_stage_inputs import SourceResolver
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
     from pydantic import JsonValue
 
+    from daydream.committed_review_model import ChallengeVerdict, SealedReview
+    from daydream.review_admission import EvidenceContext
     from daydream.review_budget import BudgetLedger, StopRecord
     from daydream.review_result import AnalyzedSubject, JsonObject
     from daydream.review_stage_inputs import StageInputs
@@ -63,6 +64,60 @@ BATCH_OUTPUT_BYTES = 32 * 1024
 SYSTEM1_REJECTION_PREFIX = "system1_fast_rejected: "
 
 
+def _key(uid: str, revision: int) -> str:
+    return f"{uid}@{revision}"
+
+
+class ClaimProvenance:
+    """The originating ``(trajectory_id, invocation_id)`` of each claim, latest revision and verdict."""
+
+    def __init__(self) -> None:
+        self.created: dict[str, EvidenceContext] = {}
+        self.revised: dict[str, EvidenceContext] = {}
+        self.verdicts: dict[tuple[str, int, str], EvidenceContext] = {}
+
+    def record(self, origin: EvidenceContext, attempt_id: str, verdicts: Mapping[str, ChallengeVerdict],
+               claims: Mapping[str, Claim], revised: Iterable[str]) -> None:
+        for uid, verdict in verdicts.items():
+            self.verdicts[uid, verdict.revision, attempt_id] = origin
+        for uid in revised:
+            if claims[uid].revision == 1:
+                self.created[uid] = origin
+            self.revised[uid] = origin
+
+    def candidate(self, claim: Claim, *, survived: bool) -> JsonObject:
+        """One ``candidate_claims`` entry: the claim, its disposition, its verdicts and where each originated."""
+        created, revised = self.created.get(claim.uid, NO_CONTEXT), self.revised.get(claim.uid, NO_CONTEXT)
+        latest = claim.verdicts[-1] if claim.verdicts else None
+        verdicts: list[JsonValue] = []
+        for verdict in claim.verdicts:
+            origin = self.verdicts.get((claim.uid, verdict.revision, verdict.attempt_id), NO_CONTEXT)
+            verdicts.append({**verdict.model_dump(mode="json", exclude={"uid"}),
+                             "trajectory_id": origin[0], "invocation_id": origin[1]})
+        return {**claim.model_dump(mode="json", include={"uid", "item_uid", "id", "revision", "title"}),
+                **claim.payload.model_dump(mode="json"), "disposition": claim.disposition, "survived": survived,
+                "subsumed_by": [latest.duplicate_of] if isinstance(latest, DuplicateVerdict) else [],
+                "attempt_id": claim.attempt_id, "revised_by": claim.revised_by,
+                "trajectory_id": created[0], "invocation_id": created[1],
+                "revised_trajectory_id": revised[0], "revised_invocation_id": revised[1],
+                "challenge_verdicts": verdicts}
+
+
+def hosted_findings_value(items: Sequence[JsonObject], sealed: SealedReview,
+                          provenance: ClaimProvenance | None) -> JsonObject:
+    """Line-1 run-envelope ``findings.value``: canonical items, coverage, every candidate claim and scorers."""
+    known, delivered = provenance or ClaimProvenance(), {claim.uid for claim in sealed.findings}
+    value: JsonObject = {
+        "items": list(items), "terminal_coverage": sealed.terminal_result.model_dump(mode="json"),
+        "candidate_claims": [known.candidate(claim, survived=claim.uid in delivered) for claim in sealed.claims]}
+    for name, scorer in (("confidence", sealed.confidence), ("risk", sealed.risk)):
+        dumped: JsonObject = scorer.model_dump(mode="json")
+        if isinstance(system1 := sealed.settings.get(f"system1_{name}"), dict):
+            dumped["system1"] = dict(system1)
+        value[name] = dumped
+    return value
+
+
 class Review(ReviewTables):
     """Planned targets, decisions, claims and attempts of one review; see the module docstring."""
 
@@ -74,12 +129,12 @@ class Review(ReviewTables):
         self.targets = {target.target_id: target for target in inputs.targets}
         self.files = {target.file for target in inputs.targets}
         self.decisions: dict[str, TargetDecision] = {}
+        skipped = skipped or {}
         for target in inputs.targets:
             refs: list[SourceRef] = list(target.source_options[:MAX_REFS])
-            fast = (skipped or {}).get(target.target_id)
             if target.binary:
                 self.decisions[target.target_id] = HostBinaryDecision(evidence_refs=refs)
-            elif fast is not None:
+            elif (fast := skipped.get(target.target_id)) is not None:
                 self.decisions[target.target_id] = System1SkippedDecision(
                     model=fast.model, p_non_behavioral=fast.probability, p_cross_file=fast.secondary,
                     threshold=fast.threshold, evidence_refs=refs)
@@ -109,30 +164,24 @@ class Review(ReviewTables):
     def pending(self) -> list[Claim]:
         return [claim for claim in self.claims.values() if claim.disposition == "unresolved"]
 
-    def _claim_key(self, uid: str, revision: int) -> str:
-        return f"{uid}@{revision}"
-
-    # Planning ----------------------------------------------------------------------------------
-
     def plan(self, kind: AttemptKind, groups: Iterable[Iterable[str]] = ((),),
              claims: Iterable[Mapping[str, int]] = ()) -> list[str]:
         """New attempts over undecided targets (investigation) or pending revisions (challenge) nobody holds."""
         if self.sealed:
             raise ValueError("Review is sealed")
         planned: list[tuple[tuple[str, ...], dict[str, int]]] = (
-            [(tuple(group), {}) for group in groups] if kind != "challenge"
-            else [((), dict(chunk)) for chunk in claims])
+            [((), dict(chunk)) for chunk in claims] if kind == "challenge" else [(tuple(g), {}) for g in groups])
         for targets, held in planned:
             if any(t not in self.targets or t in self.decisions or t in self.owners for t in targets) or any(
-                    self._claim_key(uid, rev) in self.owners or self.claims[uid].revision != rev
+                    _key(uid, rev) in self.owners or self.claims[uid].revision != rev
                     or self.claims[uid].disposition != "unresolved" for uid, rev in held.items()):
                 raise ValueError("attempts take only undecided targets and pending revisions no live work holds")
         identifiers = []
         for targets, held in planned:
             attempt = Attempt(f"attempt:{len(self.attempts) + 1}", kind, targets, held)
             self.attempts[attempt.attempt_id] = attempt
-            self.owners.update(dict.fromkeys(targets, attempt.attempt_id))
-            self.owners.update({self._claim_key(uid, rev): attempt.attempt_id for uid, rev in held.items()})
+            self.owners.update(dict.fromkeys([*targets, *(_key(uid, rev) for uid, rev in held.items())],
+                                             attempt.attempt_id))
             identifiers.append(attempt.attempt_id)
         return identifiers
 
@@ -150,8 +199,6 @@ class Review(ReviewTables):
         if self.undecided() or any(a.kind == "cross_assignment" for a in self.attempts.values()):
             raise ValueError("cross_assignment can be skipped only after every local target is decided")
         self.cross_noop = meta
-
-    # Admission ---------------------------------------------------------------------------------
 
     def open(self, attempt_id: str, *, budget: BudgetLedger, reserves: Mapping[str, float] | None,
              incremental: bool) -> tuple[HostToolBinding, JsonObject]:
@@ -175,18 +222,19 @@ class Review(ReviewTables):
         return binding, schema
 
     def _admit(self, attempt: Attempt, value: JsonObject, *, final: bool) -> JsonObject:
-        assert attempt.binding is not None
-        attempt.binding.ensure_open()
+        binding = attempt.bound()
+        binding.ensure_open()
         if len(canonical_json(value).encode()) > SUBMISSION_MAX_BYTES:
-            incremental = ADMIT_TOOL in attempt.binding.host_tools
-            raise HostToolRejected(oversized_submission_message(SUBMISSION_MAX_BYTES,
-                                                                incremental_admission=incremental))
+            remedy = ("split it into smaller review_admit batches and finish with a smaller structured_output batch"
+                      if ADMIT_TOOL in binding.host_tools
+                      else "reduce optional prose or selectors so structured_output fits")
+            raise HostToolRejected(f"submission exceeds {SUBMISSION_MAX_BYTES} UTF-8 bytes; {remedy}")
         model = ChallengeSubmission if attempt.kind == "challenge" else DiscoverySubmission
         sources = SourceResolver(self.subject, self.root, self.inputs.options(), captured=self.inputs.captured,
                                  worktree_snapshot=self.worktree_snapshot)
         batch = validate(self, attempt, model.model_validate(value, strict=False), sources)
         try:
-            if not attempt.binding.validated:
+            if not binding.validated:
                 self.inputs.revalidate()
         except SanctionedInputUnavailable as exc:
             raise HostToolFatal("Captured review input is unavailable", code="input_unavailable") from exc
@@ -194,8 +242,7 @@ class Review(ReviewTables):
 
     def _install(self, attempt: Attempt, batch: Batch, *, final: bool) -> JsonObject:
         """Install a validated batch with no await or I/O between its last checks and the state change."""
-        assert attempt.binding is not None
-        attempt.binding.ensure_open()
+        attempt.bound().ensure_open()
         if self.sealed:
             raise HostToolFatal("Review authority has closed", code="authority_closed")
         if any(t in self.decisions or self.owners.get(t) != attempt.attempt_id for t in batch.decisions):
@@ -206,17 +253,13 @@ class Review(ReviewTables):
             raise HostToolRejected("claims: retained claims exceed the shared byte capacity; reduce optional prose")
         self.claims = claims
         self.decisions.update(batch.decisions)
-        for target_id in batch.decisions:
-            del self.owners[target_id]
         settled = [uid for uid, verdict in batch.verdicts.items() if verdict.verdict != "unresolved"]
-        for uid in settled:
-            self.owners.pop(self._claim_key(uid, batch.verdicts[uid].revision), None)
-        for uid in revised:
-            self.owners.pop(self._claim_key(uid, claims[uid].revision - 1), None)
+        for key in [*batch.decisions, *(_key(uid, batch.verdicts[uid].revision) for uid in settled),
+                    *(_key(uid, claims[uid].revision - 1) for uid in revised)]:
+            self.owners.pop(key, None)
         attempt.judged.update(batch.verdicts)
         attempt.admitted_claims.extend(revised)
-        self.provenance.record(attempt.origin() if attempt.origin is not None else (None, None), attempt.attempt_id,
-                               batch.verdicts, claims, revised)
+        self.provenance.record(attempt.origin(), attempt.attempt_id, batch.verdicts, claims, revised)
         attempt.progress += len(batch.decisions) + len(revised) + len(settled)
         undecided = [t for t in attempt.targets if t not in self.decisions]
         return {"assignment": attempt.kind, "attempt_id": attempt.attempt_id, "final": final,
@@ -230,8 +273,7 @@ class Review(ReviewTables):
         attempt = self.attempts[attempt_id]
         if attempt.binding is not None:
             attempt.binding.close_authority()
-        for key in [key for key, owner in self.owners.items() if owner == attempt_id]:
-            del self.owners[key]
+        self.owners = {key: owner for key, owner in self.owners.items() if owner != attempt_id}
 
     def finish(self, attempt_id: str, stop: StopRecord | None, *, settled: bool, allocation: int | None,
                route: str | None = None) -> None:
@@ -245,8 +287,6 @@ class Review(ReviewTables):
 
     def host_stop(self, kind: str, stop: StopRecord, *, cleanup_complete: bool = True) -> None:
         self.log.append(HostStop(kind=kind, stop=stop, cleanup_complete=cleanup_complete))
-
-    # Projections -------------------------------------------------------------------------------
 
     def findings(self) -> list[Claim]:
         return [claim for claim in self.claims.values() if claim.disposition == "confirmed"]
@@ -279,7 +319,7 @@ class Review(ReviewTables):
         """Bounded host context for one dispatch: its responsibilities and, by kind, retained conclusions."""
         attempt = self.attempts[attempt_id]
         context: JsonObject = {"attempt_id": attempt_id, "kind": attempt.kind,
-                                   "targets": {"total": len(attempt.targets), "ids": list(attempt.targets[:256])}}
+                               "targets": {"total": len(attempt.targets), "ids": list(attempt.targets[:256])}}
         if attempt.kind == "cross_assignment":
             summaries = self.summaries(self.claims.values())
             context["retained_conclusions"] = {"claims": summaries,
@@ -311,4 +351,3 @@ class Review(ReviewTables):
     def phase_stops(self, kinds: Iterable[str]) -> list[StopRecord]:
         wanted = set(kinds)
         return [entry.stop for entry in self.log if entry.stop is not None and entry.kind in wanted]
-

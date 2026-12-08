@@ -7,10 +7,10 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES
 from daydream.json_utils import canonical_json
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
+from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES
 
 if TYPE_CHECKING:
     from daydream.run_spec import FrozenAuthorDescription
@@ -259,13 +259,6 @@ def instruction_json(value: object) -> str:
     return text
 
 
-def incremental_admission_active(kind: str, *, target_count: int, claim_count: int, supply_fallback: bool) -> bool:
-    """Expose ``review_admit`` only when one assignment can outgrow a single batch, or on a no-supply fallback."""
-    if kind == "challenge":
-        return claim_count > 16
-    return supply_fallback or target_count > 16
-
-
 def build_dispatch_instructions(kind: str, strategy_text: str, token: str, options: DispatchPromptOptions) -> str:
     """Compose constant-size standing instructions for one committed-review dispatch."""
     incremental = options.incremental_admission
@@ -283,20 +276,6 @@ def build_dispatch_instructions(kind: str, strategy_text: str, token: str, optio
         "" if operator is None else f"{OPERATOR_GUIDANCE_INSTRUCTIONS}{OPERATOR_GUIDANCE_LINE}"
                                     f"{instruction_json(operator.text)}",
         f"\n{HOST_TOKEN_FRAMING_PREFIX}{token}\n"])
-
-
-def build_dispatch_opening(kind: str, token: str, *, incremental_admission: bool) -> str:
-    """Return the first host-token-prefixed line of a committed-review first message."""
-    admit = ", admit batches with review_admit" if incremental_admission else ""
-    return (f"{token} Begin the committed review {kind} assignment. Navigate with review_source{admit} "
-            "and finish with structured_output.")
-
-
-def oversized_submission_message(max_bytes: int, *, incremental_admission: bool) -> str:
-    """Rejection text when a committed-review batch exceeds the transport byte bound."""
-    remedy = ("split it into smaller review_admit batches and finish with a smaller structured_output batch"
-              if incremental_admission else "reduce optional prose or selectors so structured_output fits")
-    return f"submission exceeds {max_bytes} UTF-8 bytes; {remedy}"
 
 
 REVIEW_CONFIDENCE_CRITERIA: tuple[str, ...] = (

@@ -35,9 +35,9 @@ if TYPE_CHECKING:
 
     from daydream.artifacts.session import ArtifactSession, ArtifactTreeSnapshot
     from daydream.committed_review_model import SealedReview
-    from daydream.committed_review_telemetry import ClaimProvenance
     from daydream.evidence.documents import RunWriteSnapshot
-    from daydream.immutable_review import ImmutableReviewInput
+    from daydream.review_engine import ClaimProvenance
+    from daydream.review_result import ImmutableReviewInput
     from daydream.run_session import RunSession
     from daydream.run_spec import ProducerProvenanceOverride, RunTelemetryIdentity
 
@@ -247,8 +247,8 @@ class _ArtifactReader:  # reads a run's review artifacts, recording each acquisi
 
     def findings(self) -> list[JsonValue] | None:
         """Canonical merged findings, or ``None`` when absent or malformed (recorded as a failure)."""
-        from daydream.item_identity import item_source_uids  # noqa: PLC0415
         from daydream.review_publish.models import ReviewFinding  # noqa: PLC0415
+        from daydream.review_result import item_source_uids  # noqa: PLC0415
 
         merged = self.optional(self.deep / "merged-items.json")
         if merged is None:
@@ -427,8 +427,8 @@ def _hosted_task(run: HostedRun) -> tuple[JsonObject, JsonValue]:
 
 def hosted_run_record_envelope(run: HostedRun) -> JsonObject:
     """Line 1 of a hosted committed-review record."""
-    from daydream.committed_review_telemetry import hosted_findings_value  # noqa: PLC0415
     from daydream.findings import classify_committed_findings  # noqa: PLC0415
+    from daydream.review_engine import hosted_findings_value  # noqa: PLC0415
 
     session, sealed, selected = run.session, run.sealed, run.selected
     task, immutable = _hosted_task(run)

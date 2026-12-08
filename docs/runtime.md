@@ -641,7 +641,7 @@ legacy committed/tracked scope labels cannot stand in for it.
 
 ### Hosted operator policy
 
-Pass `daydream.hosted_review.HostedReviewPolicy` as
+Pass `daydream.committed_review.HostedReviewPolicy` as
 `CommittedReviewRequest(..., hosted_policy=policy)` to the same
 `run_committed_review` entry point. The trusted host supplies an explicit
 `ResolvedProfile` (which also supplies the review limits), complete child
@@ -773,7 +773,7 @@ prose for paraphrases.
 
 The same embedding API accepts
 `CommittedReviewRequest(..., hosted_policy=policy, immutable_input=input)` with
-`daydream.immutable_review.ImmutableReviewInput(envelope)`. The trusted
+`daydream.review_result.ImmutableReviewInput(envelope)`. The trusted
 host supplies schema version 1; repository configuration cannot provide identity,
 source attestation or execution authority. The canonical envelope is frozen before
 model work and retained in the sealed result's `immutable_input`; the sealed result's
@@ -781,7 +781,7 @@ model work and retained in the sealed result's `immutable_input`; the sealed res
 
 ```python
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
-from daydream.immutable_review import ImmutableReviewInput
+from daydream.review_result import ImmutableReviewInput
 
 identity = ImmutableReviewInput(captured_envelope)
 # 1. Materialize: the host writes the bundle's head tree to an absent or empty directory.
