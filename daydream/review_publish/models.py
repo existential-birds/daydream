@@ -71,7 +71,6 @@ class PRInfo:
     ``base_sha`` is the diff merge base; ``pr_base_sha`` is GitHub's base tip at lookup.
     ``head_repo`` (the fork holding the head commit) only affects the reviewed-commit link.
     """
-
     number: int
     head_sha: str
     base_sha: str
@@ -90,7 +89,6 @@ class PRInfo:
 
 class ReviewFinding(StrictModel):
     """One canonical finding: stable identity, cited location, prose and gate metadata."""
-
     path: str
     line: int | None
     title: str
@@ -126,7 +124,6 @@ class ReviewFinding(StrictModel):
 
 class InlineComment(StrictModel):
     """Posted on a changed head line; ``posted_line`` may differ from the cited line."""
-
     kind: Literal["inline"] = "inline"
     finding: ReviewFinding
     posted_line: int
@@ -134,14 +131,12 @@ class InlineComment(StrictModel):
 
 class FileComment(StrictModel):
     """Posted as a file-level thread on a changed file without a usable line."""
-
     kind: Literal["file"] = "file"
     finding: ReviewFinding
 
 
 class SummaryOnly(StrictModel):
     """Folded into the review body: the file is outside the diff or its thread failed."""
-
     kind: Literal["body"] = "body"
     finding: ReviewFinding
 
@@ -161,7 +156,6 @@ def placed_body(placement: FindingPlacement) -> str:
 
 class PlacementEntry(StrictModel):
     """A findings-artifact entry: raw fields, placement and posted line, never rendered comments."""
-
     fingerprint: str
     path: str
     title: str
@@ -272,8 +266,6 @@ class _Agent(BaseModel):
 
 
 class _Document(BaseModel):
-    """The evidence-document view fields usage folding reads; everything else is ignored."""
-
     agent: _Agent
     steps: list[_Step]
 
@@ -316,14 +308,12 @@ _SEVERITY_EMOJI = {"high": "⚠️", "medium": "🔵", "low": "💡"}
 @dataclass(frozen=True)
 class FindingRenderContext:
     """Where the finding renders: ``inline``, ``file_level`` or ``summary``."""
-
     placement: str
 
 
 @dataclass(frozen=True)
 class SummaryFinding:
     """A body-only finding and its host-rendered block, which already carries its marker."""
-
     finding: ReviewFinding
     body_block: str
 
@@ -331,7 +321,6 @@ class SummaryFinding:
 @dataclass(frozen=True)
 class SummaryContext:
     """Summary-renderer input."""
-
     findings: tuple[SummaryFinding, ...]
     review_info: str
 
@@ -363,7 +352,6 @@ def default_render_summary(ctx: SummaryContext) -> str:
 @dataclass(frozen=True)
 class ReviewRenderers:
     """Comment renderers; a failing or empty custom renderer falls back to the built-in one."""
-
     finding: Callable[[ReviewFinding, FindingRenderContext], str] = default_render_finding
     summary: Callable[[SummaryContext], str] = default_render_summary
 

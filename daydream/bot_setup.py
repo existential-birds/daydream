@@ -54,7 +54,6 @@ _LEVELS = {"none": 0, "read": 1, "write": 2, "admin": 3}
 
 @dataclass(frozen=True)
 class _Scope:
-    """Where Actions secrets and variables live."""
     name: str
     kind: ClassVar[str]
 
@@ -288,7 +287,6 @@ def _app_credentials(scope: Scope, *, force: bool) -> tuple[AppCredentials, str 
 
 
 def _confirm_installation(scope: Scope, creds: AppCredentials) -> bool:
-    """Check installation, wait once for the manual Install click if needed, then re-check."""
     if _installed_on(scope.owner, creds):
         return True
     url = f"https://github.com/{f'organizations/{scope.org}/' if scope.org else ''}settings/installations"

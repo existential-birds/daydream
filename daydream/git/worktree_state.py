@@ -42,14 +42,12 @@ _RUNTIME_DIRECTORIES = frozenset({
 
 class IndexSnapshot(StrictModel):
     """A complete index tree plus the paths it changes relative to HEAD."""
-
     tree_sha: str
     paths: tuple[str, ...]
 
 
 class WorktreeRollbackSnapshot(StrictModel):
     """One round's tracked, untracked and index rollback point."""
-
     ref: str
     index: IndexSnapshot
     path_states: tuple[GitPathState, ...] = ()
@@ -59,7 +57,6 @@ class WorktreeRollbackSnapshot(StrictModel):
 @dataclass(frozen=True)
 class RawIndexSnapshot:
     """Exact index bytes, including intent-to-add and entry flags."""
-
     content: bytes | None
     mode: int | None
 
@@ -333,7 +330,6 @@ def build_recommended_patch_strict(repo: Path, base_ref: str, retained_paths: It
 @dataclass(frozen=True)
 class IndependentSnapshot:
     """A standalone writable repository and the lexical locations of its outward symlinks."""
-
     repo: Path
     outward_symlinks: frozenset[Path]
 

@@ -127,7 +127,6 @@ def read_blob(git: GitRepo, revision: str, path: str) -> CapturedFile:
 @dataclass(frozen=True)
 class IsolatedRepo:
     """Accepted source identity, its reviewed tree, and inert storage reads without live fallback."""
-
     root: Path
     git: GitRepo = field(repr=False)
     base_sha: str
@@ -338,7 +337,6 @@ def _objects(git: GitRepo) -> list[list[str]]:
 
 class _Materialization(BaseModel):
     """The local objects an immutable input names; ``ImmutableReviewInput`` already validated the envelope."""
-
     kind: Literal["exact", "synthetic"]
     head_sha: str
     requested_base_sha: str

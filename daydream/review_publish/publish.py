@@ -61,7 +61,6 @@ _UNFINISHED_NOTICE = re.compile(
 @dataclass(frozen=True)
 class ReviewSubmission:
     """One authorized review: its target, placed new findings and host-owned context."""
-
     pr: PRInfo
     placements: tuple[FindingPlacement, ...]
     run_info: str
@@ -154,7 +153,6 @@ def superseding_notice(client: GitHubClient, pr: PRInfo, *, author: str, console
 
 
 def _own_notice_on_head(client: GitHubClient, pr: PRInfo, review: GHReviewResponse, author: str) -> bool:
-    """A Daydream-footed review by ``author`` on the PR head or one of its ancestors."""
     commit = review.commit_id
     return (commit is not None and DAYDREAM_FOOTER_PREFIX in (review.body or "")
             and bot_login_matches(review.user.login if review.user else None, author)
@@ -173,7 +171,6 @@ def _github_ancestor(client: GitHubClient, pr: PRInfo, commit: str) -> bool:
 @dataclass(frozen=True)
 class PublishPolicy:
     """Who may be superseded, whether to ask first, and an optional pre-write target check."""
-
     author: str | None = None
     complete: bool = True
     has_findings: bool = False
@@ -242,7 +239,6 @@ def bot_login(explicit: str | None, console: Console) -> str | None:
 @dataclass(frozen=True)
 class SealedReview:
     """What a sealed live review publishes, before placement."""
-
     findings: tuple[ReviewFinding, ...]
     run_info: str
     renderers: ReviewRenderers = DEFAULT_RENDERERS
@@ -259,7 +255,6 @@ class LiveTarget:
 
     ``git`` holds the reviewed objects; ``publication_dir`` is the checkout PR lookups run in.
     """
-
     git: GitRepo
     publication_dir: Path
     pr_number: int | None = None

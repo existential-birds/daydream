@@ -63,7 +63,6 @@ class GitHubIdentity:
 @dataclass(frozen=True)
 class GitHubExecutionInput:
     """The run's GitHub credential; ``None`` follows the live environment (``GH_TOKEN`` or ``gh`` login)."""
-
     auth: GitHubAuth | None = field(default=None, repr=False, compare=False)
 
 
@@ -79,7 +78,6 @@ class _Account(GHModel):
 
 class Installation(GHModel):
     """One App installation and the account it is installed on."""
-
     id: int | None = None
     account: _Account = _Account()
     app_slug: str | None = None
@@ -87,7 +85,6 @@ class Installation(GHModel):
 
 class AppMetadata(GHModel):
     """The App's own slug and granted permissions."""
-
     slug: str | None = None
     permissions: dict[str, str] = Field(default_factory=dict)
 

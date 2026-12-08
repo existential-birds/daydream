@@ -50,7 +50,6 @@ _ROWS = TypeAdapter(list[dict[str, JsonValue]])
 
 class GHModel(BaseModel):
     """A GitHub response object: unknown fields are ignored, known ones are validated."""
-
     model_config = ConfigDict(extra="ignore", frozen=True)
 
 
@@ -296,7 +295,6 @@ def _listing_ended(collected: int, total: int | None, path: str, *, short_page: 
 
 def _page(value: JsonValue, envelope: str | None, path: str,
           limits: GitHubPageLimits) -> tuple[list[dict[str, JsonValue]], int | None]:
-    """One bounded page's rows and, for an envelope, its declared total."""
     shape, total = f"GitHub {path} returned an invalid page shape", None
     if envelope is not None:
         total = _parse(_Envelope, value, shape).total_count
@@ -310,7 +308,6 @@ def _page(value: JsonValue, envelope: str | None, path: str,
 
 
 def _parse[T](kind: type[T] | TypeAdapter[T], value: object, message: str, *, strict: bool = False) -> T:
-    """Validate a GitHub value, turning any shape failure into ``GitError(message)``."""
     try:
         return (kind if isinstance(kind, TypeAdapter) else TypeAdapter(kind)).validate_python(value, strict=strict)
     except ValidationError as exc:
