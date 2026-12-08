@@ -1,4 +1,4 @@
-"""Shared prompt boundaries for worktree paths, repository evidence, and test facts.
+"""Shared prompt boundaries for worktree paths and repository evidence.
 
 Agents must resolve paths from their actual cwd: a linked worktree's shared Git
 directory can belong to a different worktree.
@@ -8,10 +8,6 @@ from __future__ import annotations
 
 import shlex
 import sys
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from daydream.test_execution import TestRecipe
 
 CWD_GROUNDING_INSTRUCTION = (
     "Your working directory is {cwd}. This is a git worktree whose shared git "
@@ -74,39 +70,6 @@ READ_ONLY_PI_SEARCH_GUIDANCE = NO_SHELL_SEARCH_GUIDANCE.format(
     ),
 )
 
-def render_test_recipe_block(recipe: TestRecipe) -> str:
-    """Render resolved argv, package cwd, runner/interpreter, and required-suite facts.
-
-    Targeted passes never satisfy required suites. These facts do not relax review
-    restrictions on installation, downloads, or environment repair.
-    """
-    command_value = recipe.command.value
-    command = (
-        " ".join(command_value)
-        if isinstance(command_value, tuple) and command_value
-        else "unresolved (no test command is configured)"
-    )
-    suites = ", ".join(recipe.declared) if recipe.declared else "none declared"
-    candidate = ""
-    if recipe.candidate is not None:
-        candidate = (
-            "\n- Candidate check (proposed from the package manifest, NOT the "
-            f"authoritative command): `{' '.join(recipe.candidate.argv)}`"
-        )
-    return (
-        'TEST RECIPE (host-resolved facts for this run -- the answer to "what do '
-        'we run", nothing more):\n'
-        f"- Authoritative command: `{command}`\n"
-        f"- Package working directory (relative to the worktree): `{recipe.package.cwd_relative}`\n"
-        f"- Runner: `{recipe.package.runner or 'unresolved'}`\n"
-        f"- Interpreter: `{recipe.package.interpreter or 'unresolved'}`\n"
-        f"- Declared required suites: {suites}"
-        f"{candidate}\n"
-        "A passed targeted check (a `-k` selector, a single file) never satisfies a declared "
-        "required suite; only a passing run of the authoritative command does. Review turns "
-        "still do not install dependencies, download packages, or repair the environment."
-    )
-
 # Shared read-only Bash families; shell controls are rejected separately.
 # Claude enforces this list and inspection prompts render the same list.
 READ_ONLY_BASH_ALLOWLIST: tuple[str, ...] = (
@@ -136,5 +99,4 @@ __all__ = [
     "NO_SHELL_SEARCH_GUIDANCE",
     "READ_ONLY_BASH_ALLOWLIST",
     "render_bash_allowlist",
-    "render_test_recipe_block",
 ]

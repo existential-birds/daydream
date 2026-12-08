@@ -14,6 +14,9 @@ from daydream.agent import console
 from daydream.artifacts.models import ArtifactSourceUnavailableError
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.review_state import DeepRun, TerminalReview
+from daydream.evidence.lifecycle import phase_scope
+from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import get_current_recorder, root_usage
 from daydream.findings import (
     FindingsValidationError,
     build_findings_artifact,
@@ -30,7 +33,6 @@ from daydream.review_budget import ReasonCode, StopRecord, render_review_warning
 from daydream.review_publish.models import PRInfo, ReviewFinding, live_usage, render_run_info
 from daydream.review_result import FinalizedReview, validate_terminal_result
 from daydream.run_context import current_run_context, resolve_run_context
-from daydream.trajectory import DaydreamPhase, get_current_recorder, phase_scope, run_usage
 from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:
@@ -203,15 +205,14 @@ async def _step_committed_review(ctx: DeepRun) -> None:
 
 
 def _deliver_finalized_review(result: dict[str, Any], items: list[dict[str, Any]],
-                              *, usage: dict[str, Any] | None = None,
-                              summary: dict[str, Any] | None = None) -> None:
-    """Deliver frozen authority at the native terminal validation boundary."""
+                              *, summary: dict[str, Any] | None = None) -> None:
+    """Deliver frozen authority, with the run's usage, at the native terminal validation boundary."""
     context = current_run_context()
     handler = None if context is None else context.review_result_handler
     if handler is not None:
         validate_terminal_result(result)
-        handler(FinalizedReview(copy.deepcopy(result), copy.deepcopy(items), copy.deepcopy(usage or {}),
-                                copy.deepcopy(summary or {})))
+        usage = {} if (ledger := root_usage()) is None else ledger.usage()
+        handler(FinalizedReview(copy.deepcopy(result), copy.deepcopy(items), usage, copy.deepcopy(summary or {})))
 
 
 def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | None = None) -> int:
@@ -277,7 +278,7 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
     # Embedded evaluation consumes the same validated result as publication,
     # before optional rendering, without inventing a live GitHub PR target.
     if handed_over:
-        _deliver_finalized_review(result, items, usage=run_usage(), summary=summary)
+        _deliver_finalized_review(result, items, summary=summary)
     try:
         context = refresh_review_report(ctx, no_diff=no_diff)
     except (OSError, ValueError, TypeError, RecursionError, ArtifactSourceUnavailableError) as exc:

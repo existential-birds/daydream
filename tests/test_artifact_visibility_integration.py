@@ -16,10 +16,10 @@ from daydream import runner
 from daydream.agent import run_agent
 from daydream.artifacts.session import ArtifactSession
 from daydream.dataset import LocalRecordStore
+from daydream.evidence.models import RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, DaydreamPhase
 from daydream.improve import orchestrator as improve_orchestrator
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.run_spec import EvidenceOptions, FixLoopMode, ImproveAuditMode, ModelChoice, RunMode, RunSpec
-from daydream.trajectory import RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, DaydreamPhase, RunWriteSnapshot
 from tests.harness.blocked_mode import wait_for_entered
 from tests.harness.claude_sdk import (
     MockResultMessage,
@@ -33,6 +33,7 @@ from tests.harness.trajectory import read_trajectory
 
 if TYPE_CHECKING:
     from daydream.deep.review_state import DeepRun
+    from daydream.evidence.documents import RunWriteSnapshot
     from daydream.improve.state import ImproveRun
     from daydream.run_session import Stop
 

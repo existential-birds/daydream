@@ -962,10 +962,10 @@ submission may change only the assigned in-memory Review state.
 Trusted host writers publish `review-output.md`, `committed-review.json`, its
 [summary](#committed-review-summary) `review-summary.json`, `run-record.jsonl` (or
 `run-record.jsonl.partial` when interrupted, cancelled, or partial), and a copy of
-the root [evidence document](observability.md#local-evidence) `evidence.otlp.jsonl` (or
+the root [evidence document](observability.md#local-evidence) `evidence.jsonl` (or
 its partial counterpart) under `output_dir` using the same
 private session and conflict-safe installation. `run-record.jsonl` is a multi-line
-`daydream.run.v5` JSONL stream holding the run envelope (canonical `findings`,
+`daydream.run.v6` JSONL stream holding the run envelope (canonical `findings`,
 `original_task`, and `provenance`) on line 1 and the root plus every `forks/`
 document on subsequent lines; if a partial run's prefix fails integrity,
 `run-record.jsonl.partial` falls back to line 1 with `trajectories.status = "failed"`
@@ -1640,8 +1640,8 @@ contender names the active `PID` and `run` when it can read them and directs the
 wait or run against a separate checkout (`git worktree add <path> <ref>`). A checkout that
 tracks `.daydream/` or `.review-output.md`, or whose public roots are symlinked, is refused.
 
-A run writes into an empty private `runs/<run id>/`: its `.daydream/`, `.review-output.md`
-and the [`local` trace](observability.md#ownership-and-evidence). Finalized `.daydream/`
+A run writes into an empty private `runs/<run id>/`: its `.daydream/` and `.review-output.md`.
+Finalized `.daydream/`
 and `.review-output.md` belong to the source checkout even when work runs in an
 operational worktree. The publication target is one of `PublicCheckoutTarget`,
 `HostedOutputDir` (an initially absent directory the session creates; nothing touches the

@@ -8,7 +8,7 @@ every event before presentation, supervision and budgets can interrupt handling.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import anyio
 
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from rich.console import Console
 
     from daydream.backends.lifecycle import AttemptLifecycle, LifecycleCollector
+    from daydream.evidence.accumulator import AttemptAccumulator
     from daydream.host_tools import HostToolBinding
 
 
@@ -137,35 +138,24 @@ def measure_dispatch(request: AgentRequest, *, supported: bool, attempt: int,
 
 
 class Observers:
-    """One attempt's trace scope and optional recorder invocation, fed the same events."""
+    """One attempt's accumulator, fed every event once the effective system prompt is reconciled."""
 
-    def __init__(self, observed: Any, inv: Any, dispatch: dict[str, int | str] | None,  # noqa: ANN401 - scope objects
+    def __init__(self, attempt: AttemptAccumulator, dispatch: dict[str, int | str] | None,
                  recorded_system_prompt: Callable[[str], str] | None) -> None:
-        self.observed, self.inv, self._dispatch = observed, inv, dispatch
+        self.attempt, self._dispatch = attempt, dispatch
         self._recorded_system_prompt = recorded_system_prompt
         if dispatch is not None:
-            self.record_dispatch(dispatch)
-
-    def record_dispatch(self, dispatch: dict[str, int | str]) -> None:
-        self.observed.record_host_dispatch(dispatch)
-        if self.inv is not None:
-            self.inv.record_host_dispatch(dispatch)
+            attempt.record_host_dispatch(dispatch)
 
     def observe(self, event: AgentEvent) -> AgentEvent:
         """Reconcile dispatch bytes with the effective system prompt, redact it, then observe."""
         if isinstance(event, RequestEvent) and event.system_prompt is not None:
             if self._dispatch is not None and self._dispatch["system_disposition"] != "unsupported":
-                self.record_dispatch({**self._dispatch, "system_disposition": "supplied",
-                                      "system_utf8_bytes": len(event.system_prompt.encode("utf-8", "surrogatepass"))})
+                self.attempt.record_host_dispatch({
+                    **self._dispatch, "system_disposition": "supplied",
+                    "system_utf8_bytes": len(event.system_prompt.encode("utf-8", "surrogatepass"))})
             if self._recorded_system_prompt is not None:
                 event = replace(event, system_prompt=self._recorded_system_prompt(event.system_prompt))
-        # The sole telemetry observers run before UI callbacks, supervision and budgets.
-        self.observed.observe(event)
-        if self.inv is not None:
-            self.inv.observe(event)
+        # The sole telemetry reducer runs before UI callbacks, supervision and budgets.
+        self.attempt.observe(event)
         return event
-
-    def lifecycle(self, snapshot: AttemptLifecycle) -> None:
-        if self.inv is not None:
-            self.inv.record_backend_lifecycle(snapshot)
-        self.observed.record_backend_lifecycle(snapshot)

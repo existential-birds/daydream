@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING, Any
 from daydream.generated_files import match_suffix_glob
 
 if TYPE_CHECKING:
+    from daydream.evidence.models import DaydreamPhase
     from daydream.observability.config import TraceExporterFactory
     from daydream.review_publish.models import ReviewRenderers
-    from daydream.trajectory import DaydreamPhase
 
 
 @dataclass(frozen=True)

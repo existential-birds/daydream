@@ -7,7 +7,7 @@ import shutil
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 import pytest
@@ -19,6 +19,8 @@ from daydream.backends import (
     TextEvent,
 )
 from daydream.deep.review_terminal import write_findings_for
+from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
+from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamRunFlow
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
@@ -44,13 +46,6 @@ from daydream.run_spec import (
     ReviewOptions,
     RunSpec,
 )
-from daydream.trajectory import (
-    RUN_DOCUMENT_NAME,
-    DaydreamRunFlow,
-    EvidenceRecorder,
-    RunWriteSnapshot,
-    TrajectoryDocumentReference,
-)
 from daydream.workspace import WorkContext
 from tests.conftest import capture_agent_console
 from tests.harness.backend import ScriptedBackend, Turn
@@ -59,6 +54,9 @@ from tests.harness.specs import make_session
 from tests.harness.stub_backend import StubBackend
 from tests.harness.trajectory import make_recorder, read_trajectory
 from tests.harness.tree_manifest import public_tree
+
+if TYPE_CHECKING:
+    from daydream.evidence.recorder import EvidenceRecorder
 
 _RESULT = ResultEvent(structured_output=None, continuation=None)
 

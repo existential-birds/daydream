@@ -1,0 +1,331 @@
+"""Evidence vocabulary, the canonical typed record union, and the run-directory layout.
+
+Every evidence line is one :data:`EvidenceRecord`: a strict Pydantic model selected by
+``kind`` and stamped by the journal with ``seq``, ``time_unix_nano`` and, while a span is
+active, its trace and span ids. Transcript steps and summaries stay JSON objects because
+their ATIF-shaped bodies are the consumers' contract.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path  # noqa: TC003 - runtime layout helpers
+from typing import TYPE_CHECKING, Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+if TYPE_CHECKING:
+    from daydream.backends import DiagnosticEvent, RequestEvent, ToolResultEvent, ToolStartEvent
+    from daydream.evidence.accumulator import AttemptAccumulator
+
+
+class DaydreamPhase(StrEnum):
+    """Phase label stamped on steps (``extra.daydream_phase``); host-side phases carry duration and stop reason."""
+
+    REVIEW = "review"
+    FIX = "fix"
+    TEST = "test"
+    DEEP = "deep"
+    EXPLORATION = "exploration"
+    VERIFY = "verify"
+    CHALLENGE = "challenge"
+    RECON = "recon"
+    AUDIT = "audit"
+    VET = "vet"
+    PLAN_WRITE = "plan_write"
+    DIAGRAM = "diagram"
+    MERGE = "merge"
+    TEST_EXECUTION = "test-execution"
+    HOOK_RUN = "hook-run"
+    COMMIT = "commit"
+    PUSH = "push"
+    REMOTE_CI = "remote-ci"
+
+
+class DaydreamRunFlow(StrEnum):
+    """Run-flow label set once per recorder and stamped on every step."""
+
+    NORMAL = "normal"
+    TTT = "ttt"
+    PR = "pr"
+    DEEP = "deep"
+    CUSTOM = "custom"
+    IMPROVE = "improve"
+    DIAGRAM = "diagram"
+    COMMITTED_REVIEW = "committed-review"
+
+
+class LifecycleStatus(StrEnum):
+    """Closed terminal states for phase and dispatch lifecycle evidence."""
+
+    SUCCEEDED = "succeeded"
+    PARTIAL = "partial"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
+    SKIPPED = "skipped"
+
+
+class LifecycleReasonCode(StrEnum):
+    """Low-cardinality reasons safe to persist across evidence surfaces."""
+
+    NO_ELIGIBLE_WORK = "no_eligible_work"
+    SOME_CHILDREN_FAILED = "some_children_failed"
+    ALL_CHILDREN_FAILED = "all_children_failed"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+    DOMAIN_FAILURE = "domain_failure"
+    UNCAUGHT_EXCEPTION = "uncaught_exception"
+
+
+class _Record(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    seq: int = 0
+    time_unix_nano: int = 0
+    trace_id: str | None = None
+    span_id: str | None = None
+
+
+class OpenRecord(_Record):
+    """Run, document and backend identity; always the first record."""
+
+    kind: Literal["open"] = "open"
+    session_id: str
+    trajectory_id: str
+    descriptor: str = ""
+    parent_trajectory_id: str | None = None
+    run_flow: str
+    agent_version: str
+    agent_model_name: str
+    extra: dict[str, Any] = {}
+
+
+class StepRecord(_Record):
+    """One finished, redacted transcript step."""
+
+    kind: Literal["step"] = "step"
+    step: dict[str, Any]
+
+
+class ModelRecord(_Record):
+    """The first native model name, replacing a generic backend label."""
+
+    kind: Literal["model"] = "model"
+    model_name: str
+
+
+class PhaseRecord(_Record):
+    """A phase boundary or host event; identified scopes pair start and end by ``scope_id``."""
+
+    kind: Literal["phase_event"] = "phase_event"
+    phase: Annotated[DaydreamPhase, Field(strict=False)]
+    event: str
+    timestamp: str
+    session_id: str | None = None
+    scope_id: str | None = None
+    status: Annotated[LifecycleStatus | None, Field(strict=False)] = None
+    reason_code: Annotated[LifecycleReasonCode | None, Field(strict=False)] = None
+    metadata: dict[str, Any] | None = None
+
+    def view(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", exclude_none=True,
+                               exclude={"kind", "seq", "time_unix_nano", "trace_id", "span_id"})
+
+
+class SummaryRecord(_Record):
+    """A finished invocation's or completed fork's identity, timing and lifecycle summary."""
+
+    kind: Literal["subtrajectory"] = "subtrajectory"
+    summary: dict[str, Any]
+
+
+class RequestContextRecord(_Record):
+    """One deduplicated, redacted request context (system prompt and tools) with its digests."""
+
+    kind: Literal["request_context"] = "request_context"
+    context_sha256: str
+    system_prompt_sha256: str | None = None
+    tools_sha256: str | None = None
+    system_prompt: str | None = None
+    tools: list[Any] | None = None
+    extra: dict[str, Any] | None = None
+
+
+class ProfileRecord(_Record):
+    """The resolved review profile's attribution identity."""
+
+    kind: Literal["profile"] = "profile"
+    profile_schema_version: int
+    profile_name: str
+    profile_source_kind: str
+    profile_digest: str
+
+
+class SnapshotRecord(_Record):
+    """A signal flush's in-flight invocations, dispatches and forks at one common cutoff."""
+
+    kind: Literal["snapshot"] = "snapshot"
+    snapshot_at: str
+    active_invocations: list[dict[str, Any]] = []
+    active_dispatches: list[dict[str, Any]] = []
+    active_forks: list[dict[str, Any]] = []
+    final_metrics: dict[str, Any]
+
+
+class SealRecord(_Record):
+    """The last record: totals, completeness, and the count and SHA-256 of every preceding byte."""
+
+    kind: Literal["seal"] = "seal"
+    run_ended_at: str
+    aborted: bool = False
+    capture_complete: bool = True
+    failed_documents: list[str] = []
+    final_metrics: dict[str, Any]
+    record_count: int = 0
+    sha256: str = ""
+
+
+type EvidenceRecord = Annotated[
+    OpenRecord | StepRecord | ModelRecord | PhaseRecord | SummaryRecord | RequestContextRecord | ProfileRecord
+    | SnapshotRecord | SealRecord, Field(discriminator="kind")]
+RECORD = TypeAdapter[EvidenceRecord](EvidenceRecord)
+
+
+# Layout: <root>/runs/<session_id>/evidence.jsonl plus <root>/runs/<session_id>/forks/<name>.jsonl,
+# shared by the live <target>/.daydream root, the public live root, bundles and hydrated indexes.
+RUNS_DIRNAME = "runs"
+DOCUMENT_SUFFIX = ".jsonl"
+RUN_DOCUMENT_NAME = "evidence" + DOCUMENT_SUFFIX
+SIBLINGS_DIRNAME = "forks"
+PARTIAL_SUFFIX = ".partial"
+DAYDREAM_DIRNAME = ".daydream"
+#: Generic backend labels replaced by the first native model name.
+GENERIC_MODEL_LABELS: frozenset[str] = frozenset(
+    {"antigravity", "claude", "codex", "osprey", "pi-native", "unknown", ""})
+
+
+def run_directory(root: Path, session_id: str) -> Path:
+    return root / RUNS_DIRNAME / session_id
+
+
+def run_document_path(run_dir: Path) -> Path:
+    return run_dir / RUN_DOCUMENT_NAME
+
+
+def siblings_directory(run_dir: Path) -> Path:
+    return run_dir / SIBLINGS_DIRNAME
+
+
+def sibling_document_path(run_dir: Path, name: str) -> Path:
+    return siblings_directory(run_dir) / name
+
+
+def partial_document_path(document: Path) -> Path:
+    """``a.b.json`` -> ``a.b.json.partial``; the caller decides when a document is partial."""
+    return document.with_suffix(document.suffix + PARTIAL_SUFFIX)
+
+
+def _run_document_paths(run_dir: Path) -> list[Path]:
+    paths = [path for path in (run_document_path(run_dir),) if path.is_file()]
+    siblings = siblings_directory(run_dir)
+    if siblings.is_dir():
+        paths.extend(path for path in sorted(siblings.glob(f"*{DOCUMENT_SUFFIX}")) if path.is_file())
+    return paths
+
+
+def collect_trajectory_paths(run_dir: Path) -> list[Path]:
+    """The root document first, then its siblings; else the newest ``runs/<session_id>/`` beneath *run_dir*."""
+    paths = _run_document_paths(run_dir)
+    if not paths:
+        candidates = list(run_dir.glob(f"{RUNS_DIRNAME}/*/{RUN_DOCUMENT_NAME}"))
+        if candidates:
+            paths = _run_document_paths(max(candidates, key=lambda path: path.stat().st_mtime).parent)
+    return paths
+
+
+#: Ledger dimensions, their step-metric keys and their final-metric totals; the last two only reach spans.
+_DIMENSIONS = (("prompt", "prompt_tokens", "total_prompt_tokens"), ("completion", "completion_tokens",
+               "total_completion_tokens"), ("cached", "cached_tokens", "total_cached_tokens"),
+               ("cost", "cost_usd", "total_cost_usd"), ("reasoning", "", ""), ("cache_creation", "", ""))
+
+
+@dataclass
+class UsageLedger:
+    """Host-owned usage: one charge per observation, unknown never zero, forks folded once.
+
+    Each evidence document owns one ledger, charged per phase so the phase shares sum to the
+    total; a completed fork folds its shares into its parent once. Each attempt owns another,
+    so its span reports exactly what it charged. Cached tokens stay a subset of prompt tokens."""
+
+    prompt: int | None = None
+    completion: int | None = None
+    cached: int | None = None
+    cost: float | None = None
+    reasoning: int | None = None
+    cache_creation: int | None = None
+    folded_forks: bool = False
+    phases: dict[str, UsageLedger] = field(default_factory=dict)
+
+    def charge(self, phase: str, **values: float | None) -> None:
+        """Add each observed dimension to the total and to *phase*'s share; an absent one changes nothing."""
+        share = self.phases.setdefault(phase, UsageLedger())
+        for ledger in (self, share):
+            for name, value in values.items():
+                if value is not None:
+                    setattr(ledger, name, (getattr(ledger, name) or 0) + value)
+
+    def fold(self, child: UsageLedger) -> None:
+        """Fold one completed fork's phase shares, and so its total, into this ledger exactly once."""
+        for phase, share in child.phases.items():
+            self.charge(phase, **share.dimensions())
+        self.folded_forks = True
+
+    def dimensions(self) -> dict[str, float | None]:
+        return {name: getattr(self, name) for name, _metric, _total in _DIMENSIONS}
+
+    def final_metrics(self, total_steps: int) -> dict[str, Any]:
+        """Project the document totals; folded fork totals carry an explicit scope label."""
+        metrics: dict[str, Any] = {total: getattr(self, name) for name, _metric, total in _DIMENSIONS
+                                   if total and getattr(self, name) is not None}
+        metrics["total_steps"] = total_steps
+        if self.folded_forks:
+            # Token and cost totals include successful forks; total_steps stays this document's own count.
+            metrics["extra"] = {"daydream_metric_scope": "whole_run_including_forks",
+                                "total_steps_scope": "local_trajectory"}
+        return metrics
+
+    def usage(self) -> dict[str, Any]:
+        """The run usage handed to embedders, without elapsed time."""
+        usage: dict[str, Any] = {metric: getattr(self, name) for name, metric, _total in _DIMENSIONS
+                                 if metric and getattr(self, name) is not None}
+        if "prompt_tokens" in usage and "completion_tokens" in usage:
+            usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+        return usage
+
+
+class TraceSink:
+    """One attempt's optional span projection; this base records nothing (tracing off)."""
+
+    def request(self, event: RequestEvent) -> None:
+        """Project the effective request."""
+
+    def diagnostic(self, event: DiagnosticEvent) -> None:
+        """Project one backend diagnostic in observed order."""
+
+    def tool_started(self, event: ToolStartEvent) -> object:
+        """Open a tool span and return its handle."""
+        return event.id
+
+    def tool_finished(self, handle: object, event: ToolResultEvent | None, reason: str) -> None:
+        """Close a tool span with its result, or with *reason* when none arrived."""
+
+    def attributes(self, prefix: str, values: dict[str, Any]) -> None:
+        """Attach host measurements (lifecycle, dispatch) under *prefix*."""
+
+    def abort(self, reason: str) -> None:
+        """Mark the attempt stopped by the host."""
+
+    def finish(self, attempt: AttemptAccumulator, error: BaseException | None) -> None:
+        """Project the reduced attempt: usage, identity, transcript content and outcome."""

@@ -11,6 +11,7 @@ import math
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import unquote, urlsplit
 
 from daydream.redaction_filters import LineQuoteScanner, is_exempt_block, is_exempt_pair, redact_env_var
 
@@ -297,3 +298,26 @@ def contains_blocking_secret(serialized_json: str) -> bool:
     json.loads(serialized_json)
     texts = [serialized_json, *(json.loads(token) for token in _JSON_STRING.findall(serialized_json))]
     return any(_is_blocking(rule, match) for text in texts for rule in _BLOCKING_RULES for match in rule.finditer(text))
+
+
+#: Variables whose values are operator credentials; flag-like values protect nothing. ``AUTH`` must be a whole
+#: name segment, so author identities (``GIT_AUTHOR_NAME``) and the agent socket path stay public.
+_SECRET_ENV_NAME = re.compile(
+    r"KEY|TOKEN|SECRET|PASSWORD|HEADERS|(?<![A-Z0-9])AUTH(?:ORIZATION)?(?![A-Z0-9])(?!_SOCK)", re.IGNORECASE)
+_FLAG_VALUES = frozenset({"true", "false", "yes", "no", "on", "off", "1", "0", "enabled", "disabled", "null", "none"})
+
+
+def environment_secrets(environ: Mapping[str, str]) -> frozenset[str]:
+    """Harvest literals from secret-named variables, OTel header pairs (or fragments) and endpoint userinfo."""
+    secrets: set[str] = set()
+    for name, value in environ.items():
+        if value and value.casefold() not in _FLAG_VALUES and _SECRET_ENV_NAME.search(name):
+            fragments = (unquote(header.partition("=")[2] if "=" in header else header).strip()
+                         for header in (value.split(",") if "HEADERS" in name.upper() else ()))
+            credentials = [fragment for fragment in fragments if fragment.casefold() not in _FLAG_VALUES]
+            secrets.update((value, *credentials, *(credential.partition(" ")[2] for credential in credentials)))
+        if "ENDPOINT" in name or name.endswith("_URL"):
+            with contextlib.suppress(ValueError):
+                userinfo = (urlsplit(value).username, urlsplit(value).password)
+                secrets.update(part for item in userinfo if item for part in (item, unquote(item)))
+    return frozenset(secret for secret in secrets if secret)

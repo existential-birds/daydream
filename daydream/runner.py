@@ -35,13 +35,13 @@ from daydream.backends import Backend, BackendExecutionInput, load_adapters
 from daydream.committed_review import bounded_author_description
 from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.deep.orchestrator import run_diagram, run_review
+from daydream.evidence.documents import RunWriteSnapshot
 from daydream.git.models import GitError, WrongBranchError
 from daydream.hooks import Hooks, RuleBasedToolSupervisor
 from daydream.hub import resolve_hub_repo
 from daydream.improve.orchestrator import run_improve
 from daydream.observability.config import ObservabilityError, resolve_observability_config
-from daydream.observability.runtime import record_local_trace, trace_run
-from daydream.observability.spans import step_scope
+from daydream.observability.spans import step_scope, trace_run
 from daydream.repo_config import RepoConfig, load_repo_config
 from daydream.review_capture import capture_review_workspace
 from daydream.review_profile import ProfileError, ResolvedProfile, resolve_profile
@@ -73,7 +73,6 @@ from daydream.run_spec import (
     flow_label,
     is_improve,
 )
-from daydream.trajectory import RunWriteSnapshot
 from daydream.ui import (
     print_error,
     print_info,
@@ -280,7 +279,6 @@ async def _workspace(
             publication=PublicCheckoutTarget(hide_during_run=work.repo == work.source and not is_improve(spec.mode)),
             bundle=NoBundle() if dump is None else BundleTo(dump),
         ) as artifacts:
-            record_local_trace(artifacts.otel_trace)
             models = ModelPolicy(spec.models, repo)
             inputs = None if resolved.execution is None else resolved.execution.backends
             review_input = None if inputs is None else inputs.for_backend(models.backend("review"))

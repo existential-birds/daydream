@@ -37,11 +37,13 @@ from daydream.backends import (
 )
 from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.diagnostics import exception_text, sanitize_verbose_message
+from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import agent_scope
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
+from daydream.redaction import redact_text
 from daydream.review_budget import BudgetLedger, StopRecord
 from daydream.run_context import current_run_context, resolve_gate as resolve_gate, resolve_run_context
-from daydream.trajectory import DaydreamPhase, get_current_recorder, redact_text
 from daydream.ui import print_error
 from daydream.ui.stream import present_result
 
@@ -199,7 +201,7 @@ def _retain_stop(phase: DaydreamPhase, stop: StopRecord) -> None:
     recorder = get_current_recorder()
     if recorder is not None:
         try:
-            recorder.emit_stop(phase, stop)
+            recorder.emit_phase_event(phase, "stop", metadata=stop.to_dict())
         except Exception:  # noqa: BLE001 - telemetry must never break the run
             _logger.exception("failed to record a stop")
 

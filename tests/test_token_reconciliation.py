@@ -20,7 +20,7 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.trajectory import DaydreamPhase
+from daydream.evidence.models import DaydreamPhase
 from tests.harness.backend import ScriptedBackend
 from tests.harness.trajectory import (
     make_recorder,
@@ -129,13 +129,15 @@ async def _assert_subset_reconciliation(tmp_path: Path) -> None:
             ),
             # No closed agent step + subset-only total residual preserves both keys on a minted step.
             (UsageEvent("total", TokenUsage(0, 0, 0, 11, 8), cost_usd=0.0),),
+            # A total leaving prompt and cached usage unknown mints them as absent, never zero.
+            (UsageEvent("total", TokenUsage(None, 4), cost_usd=0.01),),
         )
         for batch in invocations:
             async with sub_rec.invocation(phase=DaydreamPhase.REVIEW) as next_inv:
                 for event in batch:
                     next_inv.observe(event)
     sub_steps = read_trajectory(sub_rec.path)["steps"]
-    assert len(sub_steps) == 8
+    assert len(sub_steps) == 9
     assert sub_steps[0]["metrics"]["extra"] == {"reasoning_tokens": 3, "cache_write_tokens": 7}
     assert "extra" not in sub_steps[1]["metrics"]
     assert sub_steps[2]["metrics"]["extra"] == {"reasoning_tokens": 5, "cache_write_tokens": 4}
@@ -145,6 +147,7 @@ async def _assert_subset_reconciliation(tmp_path: Path) -> None:
     assert sub_steps[6]["metrics"]["cost_usd"] == pytest.approx(0.02)
     assert "extra" not in sub_steps[6]["metrics"]
     assert sub_steps[7]["metrics"] == {"extra": {"reasoning_tokens": 8, "cache_write_tokens": 11}}
+    assert sub_steps[8]["metrics"] == {"completion_tokens": 4, "cost_usd": 0.01}
 
 
 async def test_authoritative_usage_reconciles_onto_steps(tmp_path: Path) -> None:

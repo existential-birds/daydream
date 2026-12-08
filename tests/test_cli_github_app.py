@@ -19,10 +19,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from daydream import cli
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
 from daydream.dataset import LocalRecordStore
+from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.review_profile import build_default_profile
 from daydream.review_publish.models import finding_marker
 from daydream.run_spec import RunSpec
-from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.harness.dataset import read_records
 from tests.harness.git_helpers import bare_remote, git
 from tests.harness.rsa import generate_rsa_pem

@@ -10,8 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from daydream.redaction import redact_value
-from daydream.trajectory import redact_text
+from daydream.redaction import redact_text, redact_value
 
 PLAN_WRITE_DIAGNOSTICS_SCHEMA_VERSION = 1
 _SAFE_ERROR_DETAIL = re.compile(r"^[A-Za-z0-9_.;=-]{1,80}$")

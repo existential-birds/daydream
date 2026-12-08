@@ -6,13 +6,14 @@ except tabs/newlines. Formatting failures produce fixed markers; nothing is emit
 
 from __future__ import annotations
 
+import os
 import re
 import traceback
 import unicodedata
 from collections.abc import Mapping
 from typing import Final
 
-from daydream.observability.privacy import PrivacyPolicy
+from daydream.redaction import environment_secrets, redact
 
 #: Fixed marker emitted when any formatting stage fails. Never rendered from
 #: the failing formatter's own exception object.
@@ -89,6 +90,11 @@ def _bounded(value: str) -> str:
     return head + VERBOSE_DIAGNOSTIC_TRUNCATED + tail
 
 
+def _scrub(text: str, environ: Mapping[str, str] | None) -> str:
+    """Redact structured secrets and the operator's literal credentials."""
+    return redact(text, literals=environment_secrets(os.environ if environ is None else environ)).value
+
+
 def sanitize_verbose_message(message: BaseException | str, *, environ: Mapping[str, str] | None = None) -> str:
     """Safely format, redact and neutralize one fatal panel message; failure yields empty.
 
@@ -96,7 +102,7 @@ def sanitize_verbose_message(message: BaseException | str, *, environ: Mapping[s
     """
     try:
         text = exception_text(message) if isinstance(message, BaseException) else message
-        return "" if text is None else _neutralize_control(PrivacyPolicy(environ=environ).text(text))
+        return "" if text is None else _neutralize_control(_scrub(text, environ))
     except Exception:  # noqa: BLE001 - fail closed to an empty panel
         return ""
 
@@ -111,6 +117,6 @@ def format_verbose_exception(exc: BaseException, *, environ: Mapping[str, str] |
     try:
         if exception_text(exc) is None:
             return VERBOSE_DIAGNOSTIC_UNAVAILABLE
-        return _bounded(PrivacyPolicy(environ=environ).text(_render_chain(exc)))
+        return _bounded(_scrub(_render_chain(exc), environ))
     except Exception:  # noqa: BLE001 - every stage fails closed to the marker
         return VERBOSE_DIAGNOSTIC_UNAVAILABLE

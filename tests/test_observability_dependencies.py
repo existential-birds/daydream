@@ -15,7 +15,7 @@ def test_missing_tracing_dependency() -> None:
                 import sys
 
                 blocked = (
-                    "opentelemetry.exporter.otlp.proto.grpc",
+                    "opentelemetry.exporter.otlp.proto.common",
                 )
 
                 class MissingDependency(importlib.abc.MetaPathFinder):
@@ -32,7 +32,8 @@ def test_missing_tracing_dependency() -> None:
 
                 import anyio
                 from daydream.observability.config import ObservabilityConfig, ObservabilityError
-                from daydream.observability.runtime import BUILTIN_TRACE_EXPORTERS, current_session, trace_run
+                from daydream.observability.runtime import BUILTIN_TRACE_EXPORTERS, current_session
+                from daydream.observability.spans import trace_run
 
                 assert set(BUILTIN_TRACE_EXPORTERS) >= {"langsmith", "honeyhive", "otlp"}
 
@@ -52,7 +53,7 @@ def test_missing_tracing_dependency() -> None:
                         assert destination == "off"
                     assert current_session() is None
 
-                for destination in ("off", "otlp", "local"):
+                for destination in ("off", "otlp", "langsmith"):
                     anyio.run(run, destination)
                 """),
         ], env={key: value for key, value in os.environ.items() if not key.startswith(("OTEL_", "_OTEL_"))},

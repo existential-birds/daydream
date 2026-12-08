@@ -15,6 +15,9 @@ from daydream import agent, ui
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.artifacts.session import ArtifactSession, artifact_dir_for, artifact_session_active
 from daydream.backends import Backend
+from daydream.evidence.lifecycle import maybe_fork
+from daydream.evidence.models import DaydreamPhase, run_directory, run_document_path, siblings_directory
+from daydream.evidence.recorder import EvidenceRecorder, get_current_recorder
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.json_utils import atomic_write_bytes
@@ -24,15 +27,6 @@ from daydream.phases.test_evidence import RepairAttemptEvidence
 from daydream.prompts.grounding import render_bash_allowlist
 from daydream.run_context import resolve_run_context
 from daydream.test_execution import redact_test_output
-from daydream.trajectory import (
-    DaydreamPhase,
-    EvidenceRecorder,
-    get_current_recorder,
-    maybe_fork,
-    run_directory,
-    run_document_path,
-    siblings_directory,
-)
 from daydream.workspace import WorkContext
 
 _logger = logging.getLogger(__name__)
@@ -72,7 +66,7 @@ def _evidence_view_path(document: Path) -> Path:
 def _write_evidence_view(recorder: EvidenceRecorder) -> None:
     """Render the live root document's accepted prefix as indented JSON; never raise."""
     try:
-        view = recorder.current_document().validated_payload(recorder.session_id)
+        view = recorder.reference().validated_payload(recorder.session_id)
         atomic_write_bytes(_evidence_view_path(recorder.path), json.dumps(view, indent=2).encode())
     except Exception as exc:  # noqa: BLE001 - the summarizer runs without this optional input
         _logger.warning("handoff evidence view unavailable (%s)", type(exc).__name__)

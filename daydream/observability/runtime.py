@@ -8,20 +8,19 @@ import logging
 import os
 import threading
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
 from importlib.metadata import version
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, Any
 
 import anyio
 from opentelemetry.metrics import NoOpMeterProvider
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, SpanProcessor, TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
 
 from daydream.observability.config import (
-    LOCAL_TRACE_DESTINATION,
     ObservabilityConfig,
     ObservabilityError,
     TraceExporterFactory,
@@ -35,8 +34,6 @@ from daydream.observability.privacy import (
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from daydream.observability.spans import SpanScope
 
 _logger = logging.getLogger(__name__)
@@ -57,9 +54,8 @@ def _lazy_exporter(name: str) -> TraceExporterFactory:
     """Import exporter transports only when a run selects them."""
 
     def build(config: ObservabilityConfig) -> SpanExporter:
-        from daydream.observability import exporters
-
-        factory: TraceExporterFactory = getattr(exporters, f"{name}_exporter")
+        factory: TraceExporterFactory = getattr(importlib.import_module("daydream.observability.exporters"),
+                                                f"{name}_exporter")
         return factory(config)
 
     return build
@@ -76,6 +72,16 @@ def current_session() -> TraceSession | None:
     return _active_session.get()
 
 
+@contextmanager
+def bind_session(session: TraceSession | None) -> Iterator[None]:
+    """Make *session* (or explicit off) the current run's tracing session."""
+    token = _active_session.set(session)
+    try:
+        yield
+    finally:
+        _active_session.reset(token)
+
+
 def current_run_trace_id() -> str | None:
     """Identify the locally created owned root, independently of export delivery."""
     try:
@@ -89,27 +95,6 @@ def current_run_trace_id() -> str | None:
         # Tracing is optional; an unavailable identity must not prevent capture.
         pass
     return None
-
-
-def associate_run_trajectory(session_id: str, *, pr_repo: str | None = None, pr_number: int | None = None) -> None:
-    """Link the early run span once its root evidence identity is available."""
-    session = current_session()
-    if session is not None and session.root_scope is not None:
-        from daydream.observability.spans import associate_trajectory_identity, session_identity_attributes
-
-        session.root_scope.attrs({
-            **session_identity_attributes(session_id), "daydream.pr_repo": pr_repo, "daydream.pr_number": pr_number,
-        })
-        # Seed descendants even without a recorder; root exit resets this context.
-        associate_trajectory_identity(session_id)
-
-
-def record_local_trace(path: Path) -> None:
-    """Start the selected ``local`` destination once the run's private directory exists."""
-    session = current_session()
-    if session is not None and session._local_trace_pending:
-        exporter = _LocalTraceExporter(path, session.policy)
-        session.provider.add_span_processor(SimpleSpanProcessor(exporter, meter_provider=NoOpMeterProvider()))
 
 
 class _EndedSpans(SpanProcessor):
@@ -181,49 +166,6 @@ class _SafeExporter(SpanExporter):
                 _logger.warning("Trace exporter shutdown failed")
 
 
-class _LocalTraceExporter(SpanExporter):
-    """Append each export as one OTLP/JSON line to a new private file; the first failure stops recording."""
-
-    def __init__(self, path: Path, policy: PrivacyPolicy) -> None:
-        self.path = path
-        self.policy = policy
-        self._lock = threading.RLock()
-        self._file: BinaryIO | None = None
-        self._stopped = False
-
-    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        with self._lock, diagnostic_scope(self.policy):
-            if self._stopped:
-                return SpanExportResult.FAILURE
-            self._stopped = True
-            try:
-                from daydream.observability.otlp_compat import encode_json_line
-
-                line = encode_json_line(spans)
-                if self._file is None:
-                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                    self._file = os.fdopen(fd, "wb")
-                self._file.write(line)
-                self._file.flush()
-                self._stopped = False
-                return SpanExportResult.SUCCESS
-            except Exception as exc:
-                _logger.warning(
-                    "Local trace evidence write failed (%s); the review continues and the local trace is incomplete",
-                    type(exc).__name__,
-                )
-                self.shutdown()
-                return SpanExportResult.FAILURE
-
-    def shutdown(self) -> None:
-        with self._lock:
-            self._stopped = True
-            file, self._file = self._file, None
-            if file is not None:
-                with suppress(OSError):
-                    file.close()
-
-
 class TraceSession:
     """One owned OTel provider; never installs globals or automatic instrumentors."""
 
@@ -232,7 +174,6 @@ class TraceSession:
         self.run_id = str(uuid.uuid4())
         self.root_scope: SpanScope | None = None
         self.cleanup_timeout_s = cleanup_timeout_s
-        self._local_trace_pending = LOCAL_TRACE_DESTINATION in config.destinations
         self._closed = False
         self._unowned: list[_SafeExporter] = []
         self._remote: list[_SafeExporter] = []
@@ -289,14 +230,12 @@ class TraceSession:
         available = {**BUILTIN_TRACE_EXPORTERS, **exporters}
         factories = []
         for name in config.destinations:
-            if name == LOCAL_TRACE_DESTINATION:
-                continue
             if name not in available:
                 raise ObservabilityError(f"Unknown trace exporter '{name}'")
             factories.append((name, available[name]))
         with diagnostic_scope(self.policy):
             try:
-                importlib.import_module("daydream.observability.otlp_compat")
+                importlib.import_module("daydream.observability.exporters")
             except ImportError:
                 raise ObservabilityError(
                     "Tracing dependencies are missing or incompatible. From the Daydream clone, run "
@@ -366,50 +305,3 @@ class TraceSession:
                     "%s rejected, %s unverified; local evidence is unaffected",
                     report["destination"], report["dropped"], report["ended"], report["failed"],
                     report.get("rejected", 0), report.get("unverified", 0))
-
-
-@asynccontextmanager
-async def trace_run(
-    config: ObservabilityConfig,
-    exporters: Mapping[str, TraceExporterFactory] | None = None,
-    *,
-    flow: str,
-    cleanup_timeout_s: float = 10,
-) -> AsyncIterator[SpanScope]:
-    """Own a run workflow and export resources, or provide a zero-export off path.
-
-    ``exporters`` adds or replaces named destinations over the built-in factories.
-    """
-    from daydream.observability.spans import SpanScope
-
-    if not config.destinations:
-        # Explicit off also isolates nested runs from an enclosing active session.
-        token = _active_session.set(None)
-        try:
-            yield SpanScope(None, "daydream.run", "run")
-        finally:
-            _active_session.reset(token)
-        return
-    session = TraceSession(config, cleanup_timeout_s=cleanup_timeout_s)
-    try:
-        try:
-            await anyio.to_thread.run_sync(session.configure, config, exporters or {})
-        except Exception as exc:
-            detail = (
-                session.policy.text(str(exc))
-                if isinstance(exc, (ObservabilityError, ValueError))
-                else type(exc).__name__
-            )
-            raise ObservabilityError(f"Cannot initialize tracing: {detail}") from None
-        token = _active_session.set(session)
-        try:
-            with SpanScope(session, "daydream.run", "run", {"daydream.flow": flow}) as root:
-                session.root_scope = root
-                try:
-                    yield root
-                finally:
-                    session.root_scope = None
-        finally:
-            _active_session.reset(token)
-    finally:
-        await session.close()

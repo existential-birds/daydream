@@ -96,23 +96,25 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
     import daydream.retry  # noqa: F401
     from daydream.artifacts.models import ArtifactTreeSnapshot
     from daydream.dataset_capture import capture_run_record
+    from daydream.evidence.journal import read_document_view
+    from daydream.evidence.lifecycle import fork_scope
+    from daydream.evidence.models import (
+        DAYDREAM_DIRNAME,
+        DOCUMENT_SUFFIX,
+        RUN_DOCUMENT_NAME,
+        DaydreamPhase,
+        DaydreamRunFlow,
+        collect_trajectory_paths,
+        run_directory,
+        run_document_path,
+    )
+    from daydream.evidence.recorder import EvidenceRecorder, accumulate
     from daydream.repo_config import RepoConfig
     from daydream.review_profile import ResolvedProfile, build_default_profile
     from daydream.review_publish.models import render_run_info, usage_from_documents
     from daydream.run_bundle import write_run_bundle
     from daydream.run_session import BackendPool, RunSession
     from daydream.run_spec import EvidenceOptions, ModelChoice, ModelPolicy, RunSpec
-    from daydream.trajectory import (
-        DOCUMENT_SUFFIX,
-        RUN_DOCUMENT_NAME,
-        DaydreamPhase,
-        DaydreamRunFlow,
-        EvidenceRecorder,
-        collect_trajectory_paths,
-        default_trajectory_path,
-        read_document_view,
-    )
-    from daydream.trajectory.scopes import fork_scope, invocation_scope
 
     body = "x" * (body_kb * 1024)
     result: dict[str, float] = {}
@@ -120,7 +122,8 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
 
     async def record(frozen: Path) -> None:
         recorder = EvidenceRecorder(
-            path=default_trajectory_path(frozen, SESSION), run_flow=DaydreamRunFlow.DEEP, target_dir=frozen,
+            path=run_document_path(run_directory(frozen / DAYDREAM_DIRNAME, SESSION)), run_flow=DaydreamRunFlow.DEEP,
+            target_dir=frozen,
             agent_model_name="synthetic", session_id=SESSION,
             on_write=lambda _recorder, snapshot: snapshots.append(snapshot),
         )
@@ -130,10 +133,10 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
             with Stage(result, "record"):
                 for index in range(forks):
                     async with fork_scope(recorder, f"reviewer-{index}") as child:
-                        async with invocation_scope(child, DaydreamPhase.REVIEW) as inv:
+                        async with accumulate(child, DaydreamPhase.REVIEW) as inv:
                             _drive(inv, turns, body)
                 for _ in range(root_invocations):
-                    async with invocation_scope(recorder, DaydreamPhase.REVIEW) as inv:
+                    async with accumulate(recorder, DaydreamPhase.REVIEW) as inv:
                         _drive(inv, turns, body)
             result["record_cpu_s"] = time.process_time() - cpu
             write.__enter__()
@@ -150,7 +153,7 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
         result["run_mib"] = sum(path.stat().st_size for path in written) / MIB
         result["largest_mib"] = max(path.stat().st_size for path in written) / MIB
         with Stage(result, "summarize"):
-            paths = collect_trajectory_paths(default_trajectory_path(frozen, SESSION).parent)
+            paths = collect_trajectory_paths(run_directory(frozen / DAYDREAM_DIRNAME, SESSION))
             render_run_info(usage_from_documents((read_document_view(path.read_bytes()) for path in paths), {}))
         (tmp / "source").mkdir()
         artifacts = ArtifactTreeSnapshot(SESSION, frozen, ())

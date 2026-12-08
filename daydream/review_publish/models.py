@@ -17,11 +17,11 @@ from pydantic import Field
 
 import daydream
 from daydream.clock import parse_iso_timestamp
+from daydream.evidence.models import UsageLedger
+from daydream.evidence.recorder import root_usage
 from daydream.pricing import ModelPrice, compute_cost_from_totals
 from daydream.repo_config import StrictModel
 from daydream.severity import Severity, normalize_severity
-from daydream.trajectory.billing import UsageLedger
-from daydream.trajectory.context import get_current_recorder
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -307,16 +307,13 @@ def _charge_step(ledger: UsageLedger, phase: str, step: dict[str, Any], model: s
         when = parse_iso_timestamp(step["timestamp"]).date() if step.get("timestamp") else None
         cost = compute_cost_from_totals(model, total_input_tokens=prompt, cached_input_tokens=cached,
                                         output_tokens=completion, prices=prices, effective_date=when)
-    ledger.charge(phase=phase, prompt_tokens=prompt, completion_tokens=completion, cached_tokens=cached,
-                  cost_usd=cost)
+    ledger.charge(phase, prompt=prompt, completion=completion, cached=cached, cost=cost)
 
 
 def live_usage() -> RunUsageSummary:
     """The active run's usage: its root ledger, completed forks folded once."""
-    recorder = get_current_recorder()
-    while recorder is not None and recorder.parent is not None:
-        recorder = recorder.parent
-    return RunUsageSummary() if recorder is None else RunUsageSummary.from_ledger(recorder.usage)
+    ledger = root_usage()
+    return RunUsageSummary() if ledger is None else RunUsageSummary.from_ledger(ledger)
 
 
 _logger = logging.getLogger(__name__)

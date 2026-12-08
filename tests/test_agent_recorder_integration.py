@@ -22,10 +22,7 @@ from daydream.backends import (
     ToolStartEvent,
 )
 from daydream.backends.claude import ClaudeAgentError
-from daydream.trajectory import (
-    DaydreamPhase,
-    DaydreamRunFlow,
-)
+from daydream.evidence.models import DaydreamPhase, DaydreamRunFlow
 from tests.harness.backend import ScriptedBackend
 from tests.harness.trajectory import make_recorder, read_trajectory
 

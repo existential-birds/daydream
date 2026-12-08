@@ -12,7 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fixture_evidence import evidence_bytes, v5_record
+from evidence import reduce
+from fixture_evidence import evidence_bytes, v6_record
 
 SCRIPT = Path(__file__).with_name("trace.py")
 
@@ -43,14 +44,14 @@ class TraceCliTests(unittest.TestCase):
                 "final_metrics": {"total_cost_usd": 5, "extra": {
                     "daydream_metric_scope": "whole_run_including_forks"}}}
         child = {"trajectory_id": "child", "steps": [steps[0]], "final_metrics": {"total_cost_usd": 3}}
-        self.record = {"schema_version": "daydream.run.v5", "run_id": "run", "outcome": "success",
+        self.record = {"schema_version": "daydream.run.v6", "run_id": "run", "outcome": "success",
                        "trajectories": {"status": "available", "value": {
                            "root_trajectory_id": "root", "documents": [child, root]}},
                        "completeness": {"trajectory": "complete"}}
-        self.path.write_text("\n" + json.dumps(v5_record(self.record)) + "\n")
+        self.path.write_text("\n" + json.dumps(v6_record(self.record)) + "\n")
 
     def save(self, *records, suffix=""):
-        self.path.write_text("\n".join(json.dumps(v5_record(record)) for record in records) + suffix)
+        self.path.write_text("\n".join(json.dumps(v6_record(record)) for record in records) + suffix)
 
     def cli(self, command, *args, ok=True):
         result = subprocess.run([sys.executable, str(SCRIPT), command, str(self.path), *args],
@@ -204,7 +205,7 @@ class TraceCliTests(unittest.TestCase):
 
     def test_physical_line_selects_duplicate_ids_without_accepting_wrong_or_invalid_records(self):
         # Cohorts deduplicate identical IDs; run-id selection alone remains ambiguous.
-        encoded = json.dumps(v5_record(self.record))
+        encoded = json.dumps(v6_record(self.record))
         self.path.write_text("\n" + encoded + "\n" + encoded + "\n")
         self.assertIn("select", self.cli("summary", "--run-id", "run", ok=False).lower())
         selected = self.cli("summary", "--run-id", "run", "--line", "3")
@@ -221,14 +222,19 @@ class TraceCliTests(unittest.TestCase):
 
     def test_standalone_evidence_and_unavailable_trajectories_are_distinguished(self):
         # Embedded evidence is read only when its lines still match their recorded digest.
-        tampered = v5_record(self.record)
+        tampered = v6_record(self.record)
         document = tampered["trajectories"]["value"]["documents"][1]
-        document["otlp_jsonl"] = document["otlp_jsonl"].replace("/repo", "/forged")
+        document["evidence_jsonl"] = document["evidence_jsonl"].replace("/repo", "/forged")
         self.path.write_text(json.dumps(tampered))
         self.assertIn("sha256", self.cli("summary", ok=False))
         root = self.record["trajectories"]["value"]["documents"][1]
         self.path.write_bytes(evidence_bytes(root, "run"))
         self.assertEqual(self.cli("summary")["document_count"], 1)
+        # Request contexts reduce into the same view Daydream's reader produces.
+        contexts = {"a" * 64: {"context_sha256": "a" * 64, "system_prompt": "Review.", "tools": [],
+                               "extra": {"redacted": True, "redacted_surfaces": ["tools"]}}}
+        with_contexts = {**root, "extra": {**root["extra"], "request_contexts": contexts}}
+        self.assertEqual(reduce(evidence_bytes(with_contexts, "run"))[0]["extra"]["request_contexts"], contexts)
         # Recorded steps may carry optional containers as null instead of omitting them.
         for nullable_path in (("extra",), ("steps", 0, "extra"), ("steps", 0, "tool_calls"),
                               ("steps", 0, "observation"),
@@ -427,7 +433,7 @@ class TraceCliTests(unittest.TestCase):
         shown = self.cli("show", "--pointer", by_gen["g-slow"]["pointer"], "--chars", "1000")
         self.assertEqual(json.loads(shown["text"])["generation_id"], "g-slow")
 
-        # Directory & cohort manifest aggregation across multiple runs, including a sibling OTLP evidence.otlp.jsonl.
+        # Directory & cohort manifest aggregation across multiple runs, including a sibling evidence.jsonl.
         zero_cross = json.loads(json.dumps(cross_doc))
         zero_cross["session_id"] = "run-2"
         zero_cross["steps"][1]["tool_calls"][1]["arguments"] = {"targets": [], "claims": []}
@@ -437,7 +443,7 @@ class TraceCliTests(unittest.TestCase):
              "finish_reason": "stop", "usage": {"output_tokens": 100},
              "choice_parts": [{"kind": "text", "text": "ok"}]}
         ]
-        second = {"schema_version": "daydream.run.v5", "run_id": "run-2", "outcome": "success",
+        second = {"schema_version": "daydream.run.v6", "run_id": "run-2", "outcome": "success",
                   "captured_at": "2026-10-17T01:00:00Z",
                   "trajectories": {"status": "available", "value": {
                       "root_trajectory_id": "root-2",
@@ -446,18 +452,21 @@ class TraceCliTests(unittest.TestCase):
                   "completeness": {"trajectory": "complete"}}
         self.record["captured_at"] = "2026-10-17T00:00:00Z"
         self.save(self.record, second)
-        # Sibling standalone OTLP evidence document in the same directory must not abort directory mode.
-        otlp_doc = json.loads(json.dumps(zero_cross))
-        otlp_doc["session_id"] = "run-otlp"
-        otlp_doc["trajectory_id"] = "otlp-root"
-        otlp_doc["parent_trajectory_id"] = None
-        (Path(self.temp.name) / "evidence.otlp.jsonl").write_bytes(evidence_bytes(otlp_doc, "run-otlp"))
+        # Sibling standalone evidence document in the same directory must not abort directory mode.
+        standalone_doc = json.loads(json.dumps(zero_cross))
+        standalone_doc["session_id"] = "run-standalone"
+        standalone_doc["trajectory_id"] = "standalone-root"
+        standalone_doc["parent_trajectory_id"] = None
+        (Path(self.temp.name) / "evidence.jsonl").write_bytes(evidence_bytes(standalone_doc, "run-standalone"))
+        # A pre-v6 capture is skipped by name rather than silently contributing nothing.
+        (Path(self.temp.name) / "legacy.jsonl").write_text(json.dumps({**second, "schema_version": "daydream.run.v5"}))
 
         dir_proc = subprocess.run([sys.executable, str(SCRIPT), "measure", self.temp.name, "--slow-turn-s", "30"],
                                   capture_output=True, text=True)
         self.assertEqual(dir_proc.returncode, 0, dir_proc.stderr)
         agg = json.loads(dir_proc.stdout)
         self.assertEqual(agg["runs_analyzed"], 3)
+        self.assertEqual([Path(entry["source"]).name for entry in agg["skipped_files"]], ["legacy.jsonl"])
         self.assertEqual(agg["cross_assignment_roi"]["runs_with_cross_assignment"], 3)
         self.assertEqual(agg["cross_assignment_roi"]["zero_claim_runs"], 2)
         self.assertEqual(agg["cross_assignment_roi"]["total_claims_proposed"], 1)
@@ -541,7 +550,7 @@ class TraceCliTests(unittest.TestCase):
             },
             "final_metrics": {"total_cost_usd": 0.18},
         }
-        rec = {"schema_version": "daydream.run.v5", "run_id": "run-dedup", "outcome": "success",
+        rec = {"schema_version": "daydream.run.v6", "run_id": "run-dedup", "outcome": "success",
                "trajectories": {"status": "available", "value": {
                    "root_trajectory_id": "dedup-root", "documents": [dedup_doc]}},
                "completeness": {"trajectory": "complete"}}

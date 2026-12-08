@@ -18,6 +18,8 @@ from daydream.deep.evidence_reuse import (
     audit_payload,
     decide_reuse,
 )
+from daydream.evidence.lifecycle import phase_scope
+from daydream.evidence.models import DaydreamPhase
 from daydream.git import worktree_state
 from daydream.git.models import GitError, GitPathState, MissingPath, RegularPath, RepoProvenance
 from daydream.git.repo import GitRepo
@@ -30,10 +32,6 @@ from daydream.phases.test_evidence import (
 )
 from daydream.run_context import resolve_run_context
 from daydream.test_execution import MissingTestCommandError, TestExecutionIdentity, TestPolicy, TestRecipe
-from daydream.trajectory import (
-    DaydreamPhase,
-    host_phase_scope,
-)
 from daydream.workspace import WorkContext
 
 
@@ -382,7 +380,7 @@ async def _do_commit(
     )
     # Issue #726 task 12: the commit is its own trajectory phase, so the
     # manifest can time it and tell it apart from test/hook/push phases.
-    async with host_phase_scope(DaydreamPhase.COMMIT):
+    async with phase_scope(DaydreamPhase.COMMIT, host=True):
         git.commit_staged(message)
     _verify_strict("post-commit")
 
@@ -394,7 +392,7 @@ async def _do_commit(
         )
         if reuse is None or not reuse.reused:
             # Record the hook's own phase in addition to test-execution events.
-            async with host_phase_scope(DaydreamPhase.HOOK_RUN):
+            async with phase_scope(DaydreamPhase.HOOK_RUN, host=True):
                 result = await _run_host_test_command(cmd, work, config, recipe=recipe)
             if not result.passed:
                 raise RuntimeError(
@@ -407,7 +405,7 @@ async def _do_commit(
         return None
     # The push + remote verification is its own trajectory phase
     # (issue #726 task 12).
-    async with host_phase_scope(DaydreamPhase.PUSH):
+    async with phase_scope(DaydreamPhase.PUSH, host=True):
         remote = "origin"
         branch = git.current_branch()
         if branch is None:

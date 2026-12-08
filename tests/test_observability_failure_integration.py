@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import base64
 import json
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
-from typing import Any
 
 import anyio
 import pytest
@@ -32,11 +30,11 @@ from daydream.backends import (
 )
 from daydream.dataset import LocalRecordStore
 from daydream.deep.review_state import DeepRun
+from daydream.evidence.models import DaydreamPhase
 from daydream.hooks import Hooks
 from daydream.observability.config import ObservabilityConfig
 from daydream.review_budget import BudgetLedger
 from daydream.run_spec import EvidenceOptions, FixLoopMode, PinnedPRTarget, PinnedRepo, RunSpec
-from daydream.trajectory import DaydreamPhase
 from tests.harness.backend import ScriptedBackend
 from tests.harness.otlp import TraceCollector, attributes, kind_of as _kind, otlp_collector
 from tests.harness.specs import install_review_probe
@@ -67,7 +65,7 @@ def _spec(make_spec: Callable[..., RunSpec], repo: Path, endpoint: str, monkeypa
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint + "/v1/traces")
     return make_spec(
         repo, FixLoopMode(),
-        evidence=EvidenceOptions(observability=ObservabilityConfig(destinations=("otlp", "local"))),
+        evidence=EvidenceOptions(observability=ObservabilityConfig(destinations=("otlp",))),
         git=PinnedPRTarget(number=7), github=PinnedRepo("octo/sample"),
     )
 
@@ -101,11 +99,11 @@ class _ActiveToolBackend:
     async def cancel(self) -> None:
         """Backend-wide shutdown is not part of this scenario."""
 
-@pytest.mark.usefixtures("fake_gh")
+@pytest.mark.usefixtures("fake_gh", "workspaces_root")
 async def test_runner_cleanup_outage_preserves_captured_root_and_review_output(
     feature_branch_repo: Path,
     make_spec: Callable[..., RunSpec], install_backend: Callable[[object], object],
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, workspaces_root: Path,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
     _probe(monkeypatch)
     install_backend(ScriptedBackend(events=[TextEvent("review completed during outage"), ResultEvent(None, None)]))
@@ -118,7 +116,6 @@ async def test_runner_cleanup_outage_preserves_captured_root_and_review_output(
         observability=ObservabilityConfig(destinations=("memory",))))
     with anyio.fail_after(15):
         assert await runner.run(spec, hooks=Hooks(trace_exporters={"memory": lambda _: exporter})) == 0
-    assert [run.joinpath("otel-trace.jsonl").exists() for run in workspaces_root.glob("*/runs/*")] == [False]
     assert "Trace exporter shutdown failed" in caplog.text
     assert json.loads((feature_branch_repo / _RESULT_FILE).read_text()) == {
         "output": "review completed during outage", "aborted": None,
@@ -207,31 +204,17 @@ class _UsageBackend(_NoCancelBackend):
         yield ResultEvent(None, None)
 
 @pytest.mark.usefixtures("fake_gh")
-async def test_runner_usage_reconciles_once_and_local_trace_matches_wire(
+async def test_runner_usage_reconciles_once(
     feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
-    install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch, workspaces_root: Path,
+    install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     collector = await _run_lifecycle_flow(feature_branch_repo, make_spec, install_backend, monkeypatch,
                                           _UsageBackend())
-    local_trace, = workspaces_root.glob("*/runs/*/otel-trace.jsonl")
-    local = [span for line in local_trace.read_text().splitlines() for resource in json.loads(line)["resourceSpans"]
-             for scope in resource["scopeSpans"] for span in scope["spans"]]
-
-    def hexed(span: dict[str, Any], key: str) -> str:
-        return base64.b64decode(span.get(key, "")).hex()
-
-    assert len(local) == len(collector.spans) and {
-        span["spanId"]: (span["traceId"], span.get("parentSpanId", ""), span["name"], attributes(span))
-        for span in local
-    } == {
-        hexed(span, "spanId"): (hexed(span, "traceId"), hexed(span, "parentSpanId"), span["name"], attributes(span))
-        for span in collector.spans
-    }
     spans = collector.spans
     attempt = _kind(spans, "attempt")[0]
     billed = attributes(attempt)
     assert billed["daydream.turn_duration_ms"] == [500.0]
-    (path,) = (feature_branch_repo / ".daydream/runs").glob("*/evidence.otlp.jsonl")
+    (path,) = (feature_branch_repo / ".daydream/runs").glob("*/evidence.jsonl")
     trajectory = read_trajectory(path)
     (diagnostic,) = [event for event in attempt["events"] if event["name"] == "daydream.backend_diagnostic"]
     wire = {key.rsplit(".", 1)[-1]: value for key, value in attributes(diagnostic).items()}

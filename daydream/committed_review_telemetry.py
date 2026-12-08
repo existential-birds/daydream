@@ -7,13 +7,13 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from daydream.trajectory.types import DaydreamPhase
+from daydream.evidence.models import DaydreamPhase
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from daydream.evidence.recorder import EvidenceRecorder
     from daydream.producer_provenance import RunTelemetryIdentity
-    from daydream.trajectory.recorder import EvidenceRecorder
 
 type EvidenceContext = tuple[str | None, str | None]
 
@@ -265,7 +265,7 @@ def emit_review_plan(recorder: EvidenceRecorder | None, plan: ReviewPlanTelemetr
     target.emit_phase_event(
         DaydreamPhase.REVIEW,
         "review_plan",
-        {
+        metadata={
             "planned_scopes": planned_scopes,
             "decomposed": plan.decomposed,
             "batch_count": len(plan.batches),
@@ -294,7 +294,7 @@ def emit_work_round(
     target.emit_phase_event(
         phase,
         "work_round",
-        {
+        metadata={
             "kind": kind,
             "work_ids": list(work_ids),
             "allocations": list(allocations),
@@ -313,7 +313,7 @@ def emit_work_dispatch(recorder: EvidenceRecorder | None, info: WorkDispatchTele
     target.emit_phase_event(
         phase,
         "work_dispatch",
-        {
+        metadata={
             "work_id": info.work_id,
             "kind": info.kind,
             "route": info.route,

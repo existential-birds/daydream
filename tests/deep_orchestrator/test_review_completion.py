@@ -22,6 +22,7 @@ from daydream.artifacts.session import ArtifactSession
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.dataset import LocalRecordStore
 from daydream.deep import review_terminal
+from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.findings import FindingsValidationError, load_findings_artifact
 from daydream.git.repo import GitRepo
 from daydream.host_tools import HostToolRejected
@@ -34,7 +35,6 @@ from daydream.run_spec import (
     PRCommentMode,
     RunMode,
 )
-from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.deep_orchestrator.empty_synthesis_support import EmptyReviewBackend, empty_review_spec
 from tests.harness.console import collapse_panel_text
 from tests.harness.dataset import read_records

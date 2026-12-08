@@ -16,23 +16,19 @@ from daydream.backends import (
     RequestEvent,
     ResultEvent,
     TextEvent,
-    ThinkingEvent,
     TokenUsage,
     ToolResultEvent,
     ToolStartEvent,
     UsageEvent,
 )
 from daydream.deep.review_state import DeepRun
+from daydream.evidence.models import DaydreamPhase
 from daydream.run_spec import FixLoopMode, RunSpec
-from daydream.trajectory import DaydreamPhase
-from tests.harness.backend import Responder, ScriptedBackend
+from tests.harness.backend import ScriptedBackend
 from tests.harness.otlp import attributes, otlp_collector
 from tests.harness.specs import install_review_probe
 
-_SECRET = "opaque-observability-credential-73951"
 _PROMPT = "Review the observability sample and return its answer."
-_SYSTEM = "Use the declared answer schema."
-_REPLY = "The sample was checked successfully."
 _SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
 
 
@@ -49,28 +45,7 @@ async def _trace_probe(run: DeepRun) -> int:
     return 0
 
 
-def _backend(*, responder: Responder | None = None) -> ScriptedBackend:
-    return ScriptedBackend(events=[
-        RequestEvent(prompt=_PROMPT, controls=RequestControls(backend="scripted"), system_prompt=_SYSTEM,
-                     output_schema=_SCHEMA, model_name="observed-model", provider_name="observed-provider"),
-        ThinkingEvent(text="Inspect the sample's return value."),
-        ToolStartEvent(id="call-one", name="read_file", input={"path": "sample.py", "api_key": _SECRET}),
-        ToolResultEvent(id="call-one", output=f"return 'safe'; credential={_SECRET}", is_error=False),
-        TextEvent(text=_REPLY), UsageEvent("turn", TokenUsage(100, 12, 20, 5), cost_usd=0.004,
-                     message_id="message-one", model_name="observed-model", provider_name="observed-provider"),
-        UsageEvent("total", TokenUsage(100, 12, 20, 5), cost_usd=0.004, cost_source="reported",
-                   model_name="observed-model", provider_name="observed-provider"),
-        ResultEvent(structured_output={"answer": "safe"}, continuation=None, model_name="observed-model",
-                    provider_name="observed-provider", session_id="native-session-one", finish_reason="stop"),
-    ], responder=responder)
-
-
 def _configure(monkeypatch: pytest.MonkeyPatch, base_url: str, destination: str) -> None:
-    monkeypatch.setenv("LANGSMITH_API_KEY", _SECRET)
-    monkeypatch.setenv("LANGSMITH_PROJECT", "daydream-wire-test")
-    monkeypatch.setenv("LANGSMITH_ENDPOINT", base_url)
-    monkeypatch.setenv("HH_API_KEY", _SECRET)
-    monkeypatch.setenv("HH_API_URL", base_url)
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", base_url)
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
     monkeypatch.setenv("DAYDREAM_TRACE_TO", destination)
@@ -124,7 +99,7 @@ async def test_invalid_destination_setup_fails_before_agent_work(
     feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
     install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    backend = _backend()
+    backend = ScriptedBackend(events=[])
     install_backend(backend)
     monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
     monkeypatch.delenv("HH_API_KEY", raising=False)
@@ -133,5 +108,3 @@ async def test_invalid_destination_setup_fails_before_agent_work(
         assert await runner.run(make_spec(feature_branch_repo)) == 1
         assert backend.calls == []
         assert destination in capsys.readouterr().out.lower()
-
-# --- P18 Task 3: sanitized resource reaches every destination identically ------

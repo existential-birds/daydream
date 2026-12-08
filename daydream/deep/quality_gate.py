@@ -12,7 +12,7 @@ import anyio
 
 from daydream.agent import console
 from daydream.deep.artifacts import DeepArtifact
-from daydream.trajectory import current_session_id
+from daydream.evidence.recorder import current_session_id
 from daydream.ui import print_warning
 
 if TYPE_CHECKING:

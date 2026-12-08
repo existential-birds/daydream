@@ -22,11 +22,12 @@ import anyio
 
 from daydream import clock
 from daydream.config import DEFAULT_SYSTEM1_MODEL, system1_flag_enabled
+from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import get_current_recorder
 from daydream.json_utils import canonical_json
 from daydream.pricing import compute_cost_from_totals
 from daydream.prompts.grounding import UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY
 from daydream.redaction import redact_structured_text
-from daydream.trajectory import DaydreamPhase, get_current_recorder
 
 if TYPE_CHECKING:
     import httpx
@@ -392,13 +393,9 @@ class DecisionUsage:
     cost_usd: float | None = None
 
     def to_usage_dict(self) -> dict[str, Any]:
-        """Canonical usage fields shared by the recorder ledger and sealed System 1 settings."""
-        return {
-            "prompt_tokens": self.input_tokens,
-            "completion_tokens": self.output_tokens,
-            "cached_tokens": self.cached_tokens,
-            "cost_usd": self.cost_usd,
-        }
+        """Canonical usage fields of the sealed System 1 settings."""
+        return {"prompt_tokens": self.input_tokens, "completion_tokens": self.output_tokens,
+                "cached_tokens": self.cached_tokens, "cost_usd": self.cost_usd}
 
 
 @dataclass(frozen=True)
@@ -665,10 +662,10 @@ def parse_decisions_response(
 
 def charge_usage_to_recorder(usage: DecisionUsage, *, phase: DaydreamPhase = DaydreamPhase.REVIEW) -> bool:
     """Record one System 1 DecisionUsage on the active EvidenceRecorder, returning whether one was active."""
-    recorder = get_current_recorder()
-    if recorder is None:
+    if (recorder := get_current_recorder()) is None:
         return False
-    recorder.usage.charge(phase=phase.value, **usage.to_usage_dict())
+    recorder.usage.charge(phase.value, prompt=usage.input_tokens, completion=usage.output_tokens,
+                          cached=usage.cached_tokens, cost=usage.cost_usd)
     return True
 
 

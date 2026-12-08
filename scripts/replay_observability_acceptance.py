@@ -45,10 +45,10 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 
 from daydream.agent import run_agent
 from daydream.backends.pi import PiBackend
+from daydream.evidence.models import DaydreamPhase
 from daydream.json_utils import atomic_write_json
 from daydream.observability.config import ObservabilityConfig
-from daydream.observability.runtime import associate_run_trajectory, trace_run
-from daydream.trajectory import DaydreamPhase
+from daydream.observability.spans import associate_run_trajectory, trace_run
 
 # Pristine host clock captured at import, before any replay pin: the restore
 # hook always reinstates THIS reference, so repeated in-process replays can

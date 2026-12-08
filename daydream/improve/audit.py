@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 
-from daydream import trajectory
 from daydream.agent import console, run_agent
 from daydream.backends import effective_fanout_concurrency
 from daydream.config import (
@@ -20,6 +19,16 @@ from daydream.config import (
     EffortTier,
 )
 from daydream.diff_parser import iter_diff_blocks
+from daydream.evidence.lifecycle import (
+    DispatchHandle,
+    PhaseScopeHandle,
+    dispatch_scope,
+    maybe_fork,
+    partial_or_failed_terminal,
+    phase_scope,
+)
+from daydream.evidence.models import DaydreamPhase, LifecycleReasonCode, LifecycleStatus
+from daydream.evidence.recorder import EvidenceRecorder, get_current_recorder
 from daydream.git.models import GitlinkPath
 from daydream.git.worktree_state import snapshot_index_paths
 from daydream.improve import artifacts
@@ -42,7 +51,7 @@ from daydream.improve.prompts import (
     build_vet_prompt,
 )
 from daydream.prompt_budget import prepare_sanctioned_inputs
-from daydream.redaction import redact_value
+from daydream.redaction import redact_text, redact_value
 from daydream.run_session import Stop
 from daydream.services import Service
 from daydream.ui import print_error
@@ -101,9 +110,9 @@ async def _run_audit_assignments(
     assignments: list[_AuditAssignment],
     branch_focus: bool,
     backend: Any,
-    recorder: trajectory.EvidenceRecorder | None,
+    recorder: EvidenceRecorder | None,
     limiter: anyio.CapacityLimiter,
-    dispatch: trajectory.DispatchHandle | None,
+    dispatch: DispatchHandle | None,
 ) -> tuple[
     dict[str, tuple[_AuditAssignment, list[dict[str, Any]]]],
     dict[str, str],
@@ -222,9 +231,7 @@ async def _run_audit_assignments(
                 ) -> None:
                     descriptor = f"audit-{current.category}-{current.group.name}"
                     async with limiter:
-                        async with trajectory.maybe_fork(
-                            recorder, descriptor, dispatch=dispatch
-                        ):
+                        async with maybe_fork(recorder, descriptor, dispatch=dispatch):
                             try:
                                 if current.group.name in preparation_errors:
                                     raise RuntimeError(preparation_errors[current.group.name])
@@ -236,7 +243,7 @@ async def _run_audit_assignments(
                                     backend,
                                     repo,
                                     task_prompt,
-                                    phase=trajectory.DaydreamPhase.AUDIT,
+                                    phase=DaydreamPhase.AUDIT,
                                     output_schema=output_schema,
                                     read_only=True,
                                     persist_session=False,
@@ -254,23 +261,21 @@ async def _run_audit_assignments(
                                 ]
                                 results[current.key] = (current, findings)
                             except Exception as exc:  # noqa: BLE001
-                                failures[current.key] = trajectory.redact_text(
-                                    f"{type(exc).__name__}: {exc}"
-                                )
+                                failures[current.key] = redact_text(f"{type(exc).__name__}: {exc}")
 
                 task_group.start_soon(_task)
     return results, failures
 
 
 def _finish_fanout(
-    phase: trajectory.PhaseScopeHandle,
-    dispatch: trajectory.DispatchHandle | None,
+    phase: PhaseScopeHandle,
+    dispatch: DispatchHandle | None,
     *,
     failed: int,
     total: int,
 ) -> None:
     """Record one terminal fan-out decision from its failed-child count."""
-    status, reason = trajectory.partial_or_failed_terminal(failed < total)
+    status, reason = partial_or_failed_terminal(failed < total)
     if dispatch is not None:
         dispatch.finish(status, reason)
     phase.finish(status, reason)
@@ -284,7 +289,7 @@ async def _step_audit(run: ImproveRun) -> Stop | None:
     branch_focus = run.branch_focus
     assignments = [_AuditAssignment(category, group) for category in categories for group in groups]
     backend = run.session.backend_for("audit")
-    recorder = trajectory.get_current_recorder()
+    recorder = get_current_recorder()
     limiter = anyio.CapacityLimiter(
         effective_fanout_concurrency(tier.max_concurrency, backend)
     )
@@ -292,10 +297,8 @@ async def _step_audit(run: ImproveRun) -> Stop | None:
         f"audit-{assignment.category}-{assignment.group.name}"
         for assignment in assignments
     )
-    async with trajectory.phase_scope(trajectory.DaydreamPhase.AUDIT) as phase:
-        async with trajectory.dispatch_scope(
-            recorder, phase=trajectory.DaydreamPhase.AUDIT, descriptors=descriptors
-        ) as dispatch:
+    async with phase_scope(DaydreamPhase.AUDIT) as phase:
+        async with dispatch_scope(recorder, phase=DaydreamPhase.AUDIT, descriptors=descriptors) as dispatch:
             results, failures = await _run_audit_assignments(
                 run,
                 assignments=assignments,
@@ -310,10 +313,7 @@ async def _step_audit(run: ImproveRun) -> Stop | None:
                     phase, dispatch, failed=len(failures), total=len(assignments)
                 )
             elif not assignments:
-                phase.finish(
-                    trajectory.LifecycleStatus.SKIPPED,
-                    trajectory.LifecycleReasonCode.NO_ELIGIBLE_WORK,
-                )
+                phase.finish(LifecycleStatus.SKIPPED, LifecycleReasonCode.NO_ELIGIBLE_WORK)
 
     run.audit.coverage = _record_audit_coverage(
         directory, partitions, groups, run.recon.omissions,
@@ -324,7 +324,7 @@ async def _step_audit(run: ImproveRun) -> Stop | None:
         artifacts.write_artifact(
             directory / "audit-findings.json",
             {"categories_run": list(categories), "failed": dict(sorted(failures.items())), "findings": []},
-            phase=trajectory.DaydreamPhase.AUDIT,
+            phase=DaydreamPhase.AUDIT,
         )
         print_error(
             console,
@@ -391,7 +391,7 @@ async def _step_audit(run: ImproveRun) -> Stop | None:
             "failed": dict(sorted(failures.items())),
             "findings": ordered,
         },
-        phase=trajectory.DaydreamPhase.AUDIT,
+        phase=DaydreamPhase.AUDIT,
     )
     run.audit.discarded_no_evidence = discarded_no_evidence
     run.audit.dropped_low_confidence = dropped_low_confidence
@@ -417,7 +417,7 @@ def _record_audit_coverage(
         submodule_references=submodule_references,
     )
     return artifacts.write_artifact(
-        directory / artifacts.COVERAGE_FILENAME, ledger, phase=trajectory.DaydreamPhase.AUDIT,
+        directory / artifacts.COVERAGE_FILENAME, ledger, phase=DaydreamPhase.AUDIT,
     )
 
 
@@ -527,7 +527,7 @@ async def _step_vet(run: ImproveRun) -> Stop | None:
     if candidates and (s1_client := resolve_system1_client()) is not None:
         from daydream.review_system1 import triage_improve_vet_candidates
 
-        async with trajectory.phase_scope(trajectory.DaydreamPhase.VET, stage="system1-vet-triage"):
+        async with phase_scope(DaydreamPhase.VET, stage="system1-vet-triage"):
             candidates, prefiltered_records = await triage_improve_vet_candidates(
                 candidates,
                 client=s1_client,
@@ -538,7 +538,7 @@ async def _step_vet(run: ImproveRun) -> Stop | None:
             artifacts.write_artifact(
                 directory / "vet-system1-prefilter.json",
                 {"prefiltered": prefiltered_records},
-                phase=trajectory.DaydreamPhase.VET,
+                phase=DaydreamPhase.VET,
             )
     run.vet.system1_prefiltered = len(prefiltered_records)
 
@@ -556,7 +556,7 @@ async def _step_vet(run: ImproveRun) -> Stop | None:
     ]
     backend = run.session.backend_for("vet")
     tier = run.tier
-    recorder = trajectory.get_current_recorder()
+    recorder = get_current_recorder()
     limiter = anyio.CapacityLimiter(
         effective_fanout_concurrency(tier.max_concurrency, backend)
     )
@@ -570,10 +570,8 @@ async def _step_vet(run: ImproveRun) -> Stop | None:
         f"vet-{category}-{index:02d}"
         for index, (category, _batch) in enumerate(batches)
     )
-    async with trajectory.phase_scope(trajectory.DaydreamPhase.VET) as phase:
-        async with trajectory.dispatch_scope(
-            recorder, phase=trajectory.DaydreamPhase.VET, descriptors=descriptors
-        ) as dispatch:
+    async with phase_scope(DaydreamPhase.VET) as phase:
+        async with dispatch_scope(recorder, phase=DaydreamPhase.VET, descriptors=descriptors) as dispatch:
             async with anyio.create_task_group() as task_group:
                 for index, (category, batch) in enumerate(batches):
                     indexed = [
@@ -599,15 +597,13 @@ async def _step_vet(run: ImproveRun) -> Stop | None:
                         task_prompt: str = prompt,
                     ) -> None:
                         async with limiter:
-                            async with trajectory.maybe_fork(
-                                recorder, descriptor, dispatch=dispatch
-                            ):
+                            async with maybe_fork(recorder, descriptor, dispatch=dispatch):
                                 try:
                                     output = (await run_agent(
                                         backend,
                                         repo,
                                         task_prompt,
-                                        phase=trajectory.DaydreamPhase.VET,
+                                        phase=DaydreamPhase.VET,
                                         output_schema=output_schema,
                                         read_only=True,
                                         persist_session=False,
@@ -650,10 +646,7 @@ async def _step_vet(run: ImproveRun) -> Stop | None:
                     phase, dispatch, failed=len(failed_slots), total=len(batches)
                 )
             elif not batches:
-                phase.finish(
-                    trajectory.LifecycleStatus.SKIPPED,
-                    trajectory.LifecycleReasonCode.NO_ELIGIBLE_WORK,
-                )
+                phase.finish(LifecycleStatus.SKIPPED, LifecycleReasonCode.NO_ELIGIBLE_WORK)
 
     kept = [finding for batch_kept, _ in results for finding in batch_kept]
     rejected = [
@@ -666,7 +659,7 @@ async def _step_vet(run: ImproveRun) -> Stop | None:
     run.vet.vetted = artifacts.write_artifact(
         (directory / artifacts.VETTED_FINDINGS_FILENAME),
         {"findings": ordered_defects},
-        phase=trajectory.DaydreamPhase.VET,
+        phase=DaydreamPhase.VET,
     )
     run.vet.previously_rejected = previously_rejected
     run.vet.rejected = len(rejected)

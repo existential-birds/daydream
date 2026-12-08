@@ -35,6 +35,7 @@ from daydream.backends.codex import (
     CodexError,
 )
 from daydream.disposable_checkout import isolated_child_environment
+from daydream.evidence.models import DaydreamPhase
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.hooks import Hooks, ToolDecision
@@ -43,7 +44,6 @@ from daydream.phases.schemas import FIX_VERIFY_VERDICTS_SCHEMA
 from daydream.retry import FailureClass, classify_failure
 from daydream.review_budget import BudgetLedger, ReasonCode
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from daydream.trajectory import DaydreamPhase
 from tests.harness.codex_replay import (
     make_mock_process,
     make_mock_process_from_fixture,

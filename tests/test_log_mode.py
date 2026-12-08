@@ -23,9 +23,9 @@ from daydream.backends import (
     TextEvent,
     ToolStartEvent,
 )
+from daydream.evidence.models import DaydreamPhase
 from daydream.phases.handoff import _emit_failure_handoff
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from daydream.trajectory import DaydreamPhase
 from daydream.ui.stream import AgentDisplay
 from daydream.workspace import WorkContext
 from tests.harness.backend import ScriptedBackend

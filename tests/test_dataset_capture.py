@@ -145,8 +145,8 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
         "fix-outcomes.json": {"status": "failed", "reason": "malformed_json", "raw_text": "{malformed"},
         "merged-items.json": {"status": "failed", "reason": "malformed_shape", "raw_json": {"items": [fileless]}},
     }
-    # A version 5 record names no routing or per-stack setting of the replaced reviewer.
-    assert raw["schema_version"] == "daydream.run.v5"
+    # A version 6 record names no routing or per-stack setting of the replaced reviewer.
+    assert raw["schema_version"] == "daydream.run.v6"
     assert not {"latency_profile", "latency_route", "latency_routing"} & raw["provenance"].keys()
     effective = raw["provenance"]["effective_configuration"]
     assert not {"skill", "per_stack_review_backend", "per_stack_review_model"} & effective.keys()
@@ -160,7 +160,7 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     assert all(document["session_id"] == raw["run_id"] for document in documents)
 
     from daydream.dataset_capture import build_hosted_run_record_envelope
-    from daydream.trajectory import RunWriteSnapshot
+    from daydream.evidence.documents import RunWriteSnapshot
     from daydream.workspace import WorkContext
 
     hosted_failed = build_hosted_run_record_envelope(

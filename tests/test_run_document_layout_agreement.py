@@ -8,24 +8,25 @@ from __future__ import annotations
 from pathlib import Path
 
 import scripts.measure_finalization_memory as measure
-from daydream.run_bundle import project_documents
-from daydream.trajectory import (
+from daydream.evidence.documents import RunWriteSnapshot
+from daydream.evidence.models import (
+    DAYDREAM_DIRNAME,
     DOCUMENT_SUFFIX,
     RUN_DOCUMENT_NAME,
     SIBLINGS_DIRNAME,
-    RunWriteSnapshot,
-    TrajectoryDocumentReference,
     collect_trajectory_paths,
-    default_trajectory_path,
+    run_directory,
+    run_document_path,
 )
-from tests.harness.trajectory import evidence_document
+from daydream.run_bundle import project_documents
+from tests.harness.trajectory import evidence_document, written_reference
 
 SESSION = "11111111-2222-3333-4444-555555555555"
 SIBLING = f"deep-python{DOCUMENT_SUFFIX}"
 
 
 def _write_run(target: Path) -> Path:
-    root_document = default_trajectory_path(target, SESSION)
+    root_document = run_document_path(run_directory(target / DAYDREAM_DIRNAME, SESSION))
     root_document.parent.mkdir(parents=True, exist_ok=True)
     root_document.write_bytes(evidence_document(SESSION, session_id=SESSION))
     sibling = root_document.parent / SIBLINGS_DIRNAME / SIBLING
@@ -40,8 +41,8 @@ def _snapshot(root_path: Path) -> RunWriteSnapshot:
     child = evidence_document("fork-1", session_id=SESSION)
     private_child.write_bytes(child)
     return RunWriteSnapshot(status="complete", cutoff_at="2026-01-01T00:00:00Z", root_trajectory_id=SESSION,
-        documents=(TrajectoryDocumentReference.written(SESSION, root_path, root_path, root_path.read_bytes()),
-            TrajectoryDocumentReference.written(
+        documents=(written_reference(SESSION, root_path, root_path, root_path.read_bytes()),
+            written_reference(
                 "fork-1", root_path.parent / SIBLINGS_DIRNAME / SIBLING, private_child, child,
             ),
         ),

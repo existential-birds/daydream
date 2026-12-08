@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from daydream.backends import TextEvent, TokenUsage, ToolResultEvent, ToolStartEvent, TurnEndEvent, UsageEvent
-from daydream.trajectory import DaydreamPhase
+from daydream.evidence.models import DaydreamPhase
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 

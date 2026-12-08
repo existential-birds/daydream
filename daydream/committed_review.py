@@ -111,6 +111,9 @@ from daydream.committed_review_telemetry import (
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE, system1_flag_enabled
 from daydream.deep.detection import StackAssignment
 from daydream.diff_parser import diff_file_stats, write_hunk_index
+from daydream.evidence.lifecycle import maybe_fork, phase_scope
+from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamPhase, DaydreamRunFlow, partial_document_path
+from daydream.evidence.recorder import get_current_recorder
 from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_bytes
 from daydream.first_message_context import (
     historical_context_preview,
@@ -138,8 +141,7 @@ from daydream.hosted_review import (
 from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput
 from daydream.json_utils import canonical_json, validate_json_schema
 from daydream.observability.config import resolve_observability_config
-from daydream.observability.runtime import record_local_trace, trace_run
-from daydream.observability.spans import record_stop
+from daydream.observability.spans import record_stop, trace_run
 from daydream.operator_instructions import (
     OperatorInstructions,
     validate_operator_instructions,
@@ -170,15 +172,6 @@ from daydream.run_spec import (
 )
 from daydream.severity import SEVERITY_RANK
 from daydream.system1_clients import resolve_system1_client, resolve_system1_standalone_client
-from daydream.trajectory import (
-    RUN_DOCUMENT_NAME,
-    DaydreamPhase,
-    DaydreamRunFlow,
-    get_current_recorder,
-    partial_document_path,
-    phase_scope,
-)
-from daydream.trajectory.lifecycle import maybe_fork
 from daydream.workspace import WorkContext, open_workspace
 
 
@@ -1680,7 +1673,6 @@ async def _run_committed_review(
             publication=PublicCheckoutTarget(hide_during_run=False) if hosted is None
             else HostedOutputDir(hosted.output_dir),
         ))
-        record_local_trace(session.otel_trace)
         report_path, result_path = session.review_output, session.daydream_dir / "committed-review.json"
         summary_path = session.daydream_dir / "review-summary.json"
         findings_path: Path | None = None

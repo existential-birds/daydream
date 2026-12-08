@@ -7,18 +7,13 @@ from typing import TYPE_CHECKING
 
 from daydream.artifacts.models import ArtifactVisibilityError, OutputLabel
 from daydream.config import REVIEW_OUTPUT_FILE
-from daydream.trajectory import (
-    DOCUMENT_SUFFIX,
-    DaydreamRunFlow,
-    run_document_path,
-    sibling_document_path,
-)
+from daydream.evidence.models import DOCUMENT_SUFFIX, DaydreamRunFlow, run_document_path, sibling_document_path
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.artifacts.models import ArtifactTreeSnapshot
-    from daydream.trajectory import RunWriteSnapshot
+    from daydream.evidence.documents import RunWriteSnapshot
 
 # DeepArtifact.DIAGRAM and DIAGRAM_MARKDOWN; deep imports this module's caller, so name them here.
 _DIAGRAM_FILES = ("diagram.json", "diagram.md")

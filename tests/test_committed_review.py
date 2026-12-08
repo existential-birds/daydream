@@ -26,6 +26,7 @@ import anyio
 import httpx
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 from rich.console import Console
 
 from daydream import (
@@ -72,6 +73,8 @@ from daydream.committed_review_prompts import (
 from daydream.committed_review_summary import build_review_summary, validate_review_summary
 from daydream.deep.detection import StackAssignment
 from daydream.diff_parser import diff_file_stats, write_hunk_index
+from daydream.evidence.models import RUN_DOCUMENT_NAME
+from daydream.evidence.recorder import get_current_recorder
 from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_bytes
 from daydream.git.models import CapturedFile, GitError, SourceTooLargeError
 from daydream.git.repo import GitRepo
@@ -92,6 +95,7 @@ from daydream.hosted_review import (
     UnsupportedHostedPolicy,
 )
 from daydream.immutable_review import ImmutableReviewInput
+from daydream.observability import runtime as observability_runtime
 from daydream.observability.config import ObservabilityConfig
 from daydream.operator_instructions import (
     OPERATOR_GUIDANCE_LINE,
@@ -115,7 +119,6 @@ from daydream.run_spec import (
     ReviewOptions,
     RunSpec,
 )
-from daydream.trajectory import RUN_DOCUMENT_NAME, get_current_recorder
 from tests.harness.backend import ScriptedBackend, scripted_agent
 from tests.harness.claude_provider import LoopbackProvider, Turn, claude_cli_env, tool
 from tests.harness.codex_lifecycle_cli import install_codex_lifecycle_cli
@@ -666,6 +669,8 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
 
         monkeypatch.setattr(json_utils, "_stage_bytes", observe_stage)
         monkeypatch.setattr(tempfile, "mkstemp", fail_allocation)
+    exporter = InMemorySpanExporter()
+    monkeypatch.setattr(observability_runtime, "BUILTIN_TRACE_EXPORTERS", {"memory": lambda _: exporter})
     review_request = CommittedReviewRequest(
         repo,
         review_inputs.revision["merge_base_sha"],
@@ -673,7 +678,7 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
             hub_repo="fixture/requested-export" if challenge == "hub-export" else None,
             profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=10),
             author=FrozenAuthorDescription(review_inputs.revision["head_sha"], author_context),
-            observability=ObservabilityConfig(destinations=("local",)),
+            observability=ObservabilityConfig(destinations=("memory",)),
         ),
         change_summary=challenge != "hub-export",
         risk=challenge != "hub-export",
@@ -804,10 +809,9 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
     assert not (repo / ".daydream/review-summary.json").exists() and result.summary is None
     assert not (repo / ".review-output.md").exists()
     # The run span reports that failure; it previously recorded success.
-    local_trace, = workspaces_root.glob("*/runs/*/otel-trace.jsonl")
-    run_span = json.loads(local_trace.read_text().splitlines()[-1])["resourceSpans"][0]["scopeSpans"][0]["spans"][-1]
-    assert run_span["status"]["code"] == 2
-    assert {"key": "daydream.exit_code", "value": {"intValue": "1"}} in run_span["attributes"]
+    *_, run_span = exporter.get_finished_spans()
+    assert run_span.parent is None and run_span.status.status_code is StatusCode.ERROR
+    assert (run_span.attributes or {})["daydream.exit_code"] == 1
     assert value["terminal_result"]["run_id"] == value["run_id"]
     assert value["analyzed_revision"]["head_sha"] == review_inputs.revision["head_sha"]
     assert value["claims"] and [e["assignment"] for e in value["execution"]] == ["discovery", "challenge"]
@@ -1976,9 +1980,9 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
     """Decomposed multi-fork hosted reviews stream complete run-record.jsonl and degrade safely on cancellation."""
     from daydream.backends import ResultEvent
     from daydream.dataset import LocalRecordStore, evidence_document_view, parse_run
+    from daydream.evidence.journal import read_document_view
     from daydream.git.snapshot import materialize_immutable_source
     from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity
-    from daydream.trajectory import read_document_view
     from tests.harness.trajectory import observe_text_and_result
     from tools.harbor_export.harbor import main as harbor_main
 
@@ -2025,9 +2029,9 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
                 if mode in {"cancelled", "partial-fallback"} and work_id == "work:7":
                     inv.observe(TextEvent(text="Interrupted challenge"))
                     if mode == "partial-fallback":
-                        registry = recorder._signal_registry
-                        assert registry is not None and registry._completed
-                        next(iter(registry._completed.values())).path.write_bytes(b"{corrupt\n")
+                        registry = recorder.registry
+                        assert registry is not None and registry.completed
+                        next(iter(registry.completed.values())).path.write_bytes(b"{corrupt\n")
                     challenge_started.set()
                     await asyncio.Event().wait()
                 verdicts = []
@@ -2200,7 +2204,7 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
         assert partial_record.is_file() and not complete_record.exists()
         lines = partial_record.read_bytes().splitlines()
         envelope = json.loads(lines[0])
-        assert envelope["schema_version"] == "daydream.run.v5" and envelope["outcome"] == "interrupted"
+        assert envelope["schema_version"] == "daydream.run.v6" and envelope["outcome"] == "interrupted"
         assert envelope["original_task"]["status"] == "available"
         assert envelope["provenance"]["immutable_input"]["bundle_sha256"] == (
             imm_dict["materialization"]["bundle_sha256"]
@@ -2256,7 +2260,7 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
     assert len(raw_lines) >= 9
     envelope = json.loads(raw_lines[0])
     docs = [json.loads(line) for line in raw_lines[1:]]
-    assert envelope["schema_version"] == "daydream.run.v5" and envelope["outcome"] == "success"
+    assert envelope["schema_version"] == "daydream.run.v6" and envelope["outcome"] == "success"
     orig = envelope["original_task"]["value"]
     assert orig["input_scope"] == "committed" and orig["untracked_files_included"] is False
     assert orig["dirty_tracked"] is False
@@ -2316,8 +2320,8 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
     assert [d["trajectory_id"] for d in docs] == sorted(
         (d["trajectory_id"] for d in docs), key=lambda tid: (tid != run_id, tid),
     )
-    root_view = read_document_view(docs[0]["otlp_jsonl"].encode("ascii"))
-    fork_views = [read_document_view(doc["otlp_jsonl"].encode("ascii")) for doc in docs[1:]]
+    root_view = read_document_view(docs[0]["evidence_jsonl"].encode("ascii"))
+    fork_views = [read_document_view(doc["evidence_jsonl"].encode("ascii")) for doc in docs[1:]]
     assert root_view["run_flow"] == "committed-review"
     assert root_view["agent"]["model_name"] == policy.model
     # Configured model aliases on open upgrade to the first observed native model on forks (B3).
@@ -2330,15 +2334,12 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
         "producer" not in view["extra"] and view["extra"]["attempt_id"] == "hosted-att-42"
         for view in fork_views
     )
-    # Every OTLP LogRecord across root and forks carries external traceId and resource attempt/job attrs.
+    # Every evidence record across root and forks carries the external trace id; every open record the attempt/job.
     for doc in docs:
         evidence_document_view(doc)
-        for otlp_line in doc["otlp_jsonl"].splitlines():
-            rec = json.loads(otlp_line)["resourceLogs"][0]
-            res_attrs = {a["key"]: a["value"]["stringValue"] for a in rec["resource"]["attributes"]}
-            assert res_attrs["daydream.attempt.id"] == "hosted-att-42"
-            assert res_attrs["daydream.job.id"] == "hosted-job-99"
-            assert rec["scopeLogs"][0]["logRecords"][0]["traceId"] == telemetry.trace_id
+        records = [json.loads(line) for line in doc["evidence_jsonl"].splitlines()]
+        assert records[0]["extra"]["attempt_id"] == "hosted-att-42" and records[0]["extra"]["job_id"] == "hosted-job-99"
+        assert {record["trace_id"] for record in records} == {telemetry.trace_id}
     # Planner/scheduler telemetry: review_plan, work_round, work_dispatch with queue_wait_ns.
     root_events = root_view["extra"]["phase_events"]
     plans = [ev for ev in root_events if ev["event"] == "review_plan"]
@@ -3164,19 +3165,14 @@ async def test_denied_over_limit_discovery_start_cannot_spend_protected_challeng
     exporter = InMemorySpanExporter()
     hooks = Hooks(trace_exporters={"memory": lambda _: exporter})
     with bind_run_context(RunContext(InteractionPolicy(), hooks=hooks)):
-        # The review owns its run session: the operator's destinations, including the local file.
+        # The review owns its run session with the operator's destinations.
         profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=10)
         result = await run_committed_review(CommittedReviewRequest(
             review_inputs.work.source, review_inputs.revision["merge_base_sha"],
-            spec=_review_spec(profile=profile, observability=ObservabilityConfig(destinations=("local", "memory")))))
+            spec=_review_spec(profile=profile, observability=ObservabilityConfig(destinations=("memory",)))))
     *_, root = exporter.get_finished_spans()
     assert root.parent is None and (root.attributes or {})["daydream.flow"] == "committed-review"
-    local_trace, = workspaces_root.glob("*/runs/*/otel-trace.jsonl")
-    *_, local_root = [span for line in local_trace.read_text().splitlines()
-                      for resource in json.loads(line)["resourceSpans"]
-                      for scope in resource["scopeSpans"] for span in scope["spans"]]
-    assert local_root["spanId"] == format(root.context.span_id, "016x")
-    assert "daydream.stop" in [event["name"] for event in local_root["events"]]
+    assert "daydream.stop" in [event.name for event in root.events]
     assert allocations == [("discovery", 5), ("challenge", 5)] and result.output_installed
     # The report names the one profile key that raises the allowance discovery ran out of.
     assert ("\nThe review used up its allowance before it finished; raise <code>reviewer_tool_call_budget</code> "

@@ -19,9 +19,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
+    from daydream.evidence.models import DaydreamPhase
     from daydream.review_result import FinalizedReview
     from daydream.run_spec import RunSpec
-    from daydream.trajectory import DaydreamPhase
 
 KEEP_ME = "KEEP_ME"
 DROP_ME = "DROP_ME"

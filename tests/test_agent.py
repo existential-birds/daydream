@@ -13,6 +13,7 @@ from daydream.agent import (
     run_agent,
 )
 from daydream.backends import InputTransport, ResultEvent, ToolStartEvent
+from daydream.evidence.models import DaydreamPhase
 from daydream.hooks import Hooks, ToolDecision
 from daydream.prompt_budget import (
     SANCTIONED_EXACT_INPUT_AGGREGATE_MAX_BYTES,
@@ -26,7 +27,6 @@ from daydream.prompt_budget import (
     prepare_sanctioned_inputs,
 )
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from daydream.trajectory import DaydreamPhase
 from tests.conftest import capture_agent_console
 from tests.harness.backend import ScriptedBackend
 

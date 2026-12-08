@@ -13,6 +13,9 @@ from daydream.backends import (
     Backend,
     effective_fanout_concurrency,
 )
+from daydream.evidence.lifecycle import dispatch_scope, maybe_fork, partial_or_failed_terminal
+from daydream.evidence.models import DaydreamPhase
+from daydream.evidence.recorder import get_current_recorder
 from daydream.file_group_budget import FileGroupBudget
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.fix_isolation import FixIsolationRound
@@ -24,13 +27,6 @@ from daydream.phases.fix import (
 )
 from daydream.review_budget import ReasonCode
 from daydream.test_execution import TestRecipe
-from daydream.trajectory import (
-    DaydreamPhase,
-    dispatch_scope,
-    finish_partial_or_failed,
-    get_current_recorder,
-    maybe_fork,
-)
 from daydream.workspace import WorkContext
 
 
@@ -131,11 +127,9 @@ async def phase_fix_parallel(
         processed = budget.items_processed
         skipped = grp_len - processed
         if recorder is not None:
-            recorder.emit_file_group_budget_exceeded(
-                file=fkey, reason=reason,
-                items_processed=processed, items_skipped=skipped,
-                elapsed_s=budget.elapsed_s(),
-            )
+            recorder.emit_phase_event(DaydreamPhase.FIX, "file_group_budget_exceeded", metadata={
+                "file": fkey, "reason": reason, "items_processed": processed, "items_skipped": skipped,
+                "elapsed_s": budget.elapsed_s()})
         async with _failures_lock:
             failures[fkey] = f"file_group_budget_exceeded: {reason}"
         async with _console_lock:
@@ -289,6 +283,6 @@ async def phase_fix_parallel(
 
                 tg.start_soon(_task)
         if dispatch is not None and failures:
-            finish_partial_or_failed(dispatch, successful_groups)
+            dispatch.finish(*partial_or_failed_terminal(successful_groups))
 
     return failures

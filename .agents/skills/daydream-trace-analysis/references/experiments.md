@@ -32,9 +32,8 @@ Reject changes that lose required findings or coverage even when faster.
 
 Reuse existing owners rather than inventing metric aggregation:
 
-- `daydream/trajectory/timing.py` and `daydream/eval/analyzer.py`: timing and
-  billing ownership; the analyzer consumes archived workspaces/snapshots rather
-  than embedded JSONL directly.
+- `daydream/committed_review_summary.py` and `daydream/evidence/models.py`
+  (`UsageLedger`): timing and billing ownership.
 
 Present the packet with recurrence, counterexamples, uncertainty, likely quality
 risk, and the rejection criterion. A valid packet is an experiment proposal;

@@ -26,15 +26,10 @@ from daydream.artifacts.models import (
 from daydream.artifacts.retention import prune_runs
 from daydream.artifacts.session import ArtifactSession, assert_model_cwd_clean, open_artifact_session
 from daydream.artifacts.workspace_owner import CodeWorkspace, park_public_roots, resolve_private_workspace_owner
-from daydream.trajectory import (
-    RunWriteSnapshot,
-    TrajectoryDocumentReference,
-    TrajectoryDocumentSnapshot,
-    run_document_path,
-    sibling_document_path,
-)
+from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
+from daydream.evidence.models import run_document_path, sibling_document_path
 from tests.harness.git_helpers import commit, git
-from tests.harness.trajectory import evidence_document, read_trajectory
+from tests.harness.trajectory import evidence_document, read_trajectory, written_reference
 from tests.harness.tree_manifest import public_tree, tree_entries
 
 if TYPE_CHECKING:
@@ -65,7 +60,7 @@ def _document(path: Path, trajectory_id: str, session_id: str) -> TrajectoryDocu
     payload = evidence_document(trajectory_id, session_id=session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
-    return TrajectoryDocumentReference.written(trajectory_id, path, path, payload)
+    return written_reference(trajectory_id, path, path, payload)
 
 
 def _snapshot(session_id: str, *documents: TrajectoryDocumentReference) -> RunWriteSnapshot:
@@ -207,7 +202,8 @@ async def test_hosted_output_dir_isolates_publication(repo: Path, tmp_path: Path
         route = session.register_trajectory_output(output / "run.json")
         assert (route.explicit, route.full.live, route.partial.write_path) == (True, True, route.partial.requested)
         live = evidence_document("run-1", session_id="run-1")
-        session.write_trajectory_document(route, TrajectoryDocumentSnapshot("run-1", Path("run.json"), live), "partial")
+        (source := tmp_path / "live.jsonl").write_bytes(live)
+        session.write_trajectory_document(route, written_reference("run-1", Path("run.json"), source, live), "partial")
         assert (route.partial.requested.read_bytes(), report.requested.exists()) == (live, False)
         session.review_output.write_bytes(b"private review\n")
         session.finalize(_freeze(session, route), action="publish")
@@ -239,7 +235,7 @@ async def test_freeze_checks_prefixes_in_place(repo: Path, capsys: pytest.Captur
     async with _session(repo, PrivateOnly()) as session:
         route = session.register_trajectory_output(None)
         root = _document(run_document_path(route.run_dir), "run-1", "run-1")
-        child = _document(sibling_document_path(route.run_dir, "child.otlp.jsonl"), "child", "run-1")
+        child = _document(sibling_document_path(route.run_dir, "child.jsonl"), "child", "run-1")
         child.private_path.write_bytes(b"changed")
         frozen = session.freeze(_snapshot("run-1", root, child))
         assert frozen.trajectories is not None

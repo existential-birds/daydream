@@ -30,10 +30,10 @@ from daydream.backends import (
 from daydream.backends.codex import CodexBackend, CodexError
 from daydream.backends.driver import StreamStalledError
 from daydream.backends.lifecycle import LifecycleCollector
+from daydream.evidence.models import DaydreamPhase
 from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 from daydream.process_teardown import ProcessCleanupTimeout
 from daydream.review_budget import BudgetLedger
-from daydream.trajectory import DaydreamPhase
 from tests.harness.codex_lifecycle_cli import LifecycleMode, install_codex_lifecycle_cli
 from tests.harness.codex_replay import make_mock_process
 from tests.harness.fake_cli_process import install_fake_cli_process, patch_stall_when_blocked

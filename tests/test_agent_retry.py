@@ -15,12 +15,12 @@ from daydream.agent import run_agent
 from daydream.backends import Backend, BackendExecutionInput
 from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
+from daydream.evidence.models import DaydreamPhase
 from daydream.observability.config import ObservabilityConfig
-from daydream.observability.runtime import trace_run
+from daydream.observability.spans import trace_run
 from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from daydream.trajectory import DaydreamPhase
 from tests.conftest import capture_agent_console
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import FakeClock, patch_retry_sleep

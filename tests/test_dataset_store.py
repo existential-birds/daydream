@@ -34,11 +34,12 @@ from daydream.dataset import (
     write_run_record_stream,
 )
 from daydream.dataset_capture import capture_run_record
+from daydream.evidence.documents import verify_run_evidence
+from daydream.evidence.journal import read_document_view
+from daydream.evidence.lifecycle import dispatch_scope, fork_scope
+from daydream.evidence.models import DaydreamPhase, run_document_path, siblings_directory
 from daydream.json_utils import canonical_json
 from daydream.run_spec import EvidenceOptions, RunSpec
-from daydream.trajectory import DaydreamPhase, dispatch_scope, read_document_view
-from daydream.trajectory.layout import run_document_path, siblings_directory
-from daydream.trajectory.verify import verify_run_evidence
 from tests.harness.dataset import observation, read_records, run_record
 from tests.harness.trajectory import make_recorder, observe_text_and_result, portable_document, write_evidence
 from tools.harbor_export.harbor import export_run_record
@@ -388,17 +389,17 @@ def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp
             short_jsonl.commit_run(source)
     assert not short_jsonl.root.exists()
 
-    # materialize_run_directory round-trips into evidence.otlp.jsonl + forks/*.otlp.jsonl safely.
+    # materialize_run_directory round-trips into evidence.jsonl + forks/*.jsonl safely.
     mat_root = tmp_path.resolve() / "mat"
     mat_root.mkdir()
     unpacked = mat_root / "unpacked"
     assert materialize_run_directory(jsonl_path, unpacked) == unpacked
     assert stat.S_IMODE(unpacked.stat().st_mode) == 0o700
     assert stat.S_IMODE(run_document_path(unpacked).stat().st_mode) == 0o600
-    fork_files = list(siblings_directory(unpacked).glob("*.otlp.jsonl"))
+    fork_files = list(siblings_directory(unpacked).glob("*.jsonl"))
     assert len(fork_files) == 1 and stat.S_IMODE(fork_files[0].stat().st_mode) == 0o600
     report = verify_run_evidence(unpacked)
-    assert report.complete and [doc.trajectory_id for doc in report.documents] == ["run-1", "run-1:child"]
+    assert report["complete"] and [doc["trajectory_id"] for doc in report["documents"]] == ["run-1", "run-1:child"]
     with pytest.raises(ValueError, match="materialization destination is not empty"):
         materialize_run_directory(jsonl_path, unpacked)
     file_dest = mat_root / "file-dest"
@@ -425,7 +426,7 @@ async def test_commit_run_preserves_request_contexts_and_step_redaction_flags(tm
                 controls=RequestControls(backend="pi", read_only=True),
             ))
             observe_text_and_result(root_inv, "root step OPENAI_API_KEY=sk-store-step-secret")
-        async with recorder.fork("child") as child:
+        async with fork_scope(recorder, "child") as child:
             async with child.invocation(phase=DaydreamPhase.FIX) as child_inv:
                 child_inv.observe(RequestEvent(
                     prompt="child",
@@ -510,7 +511,7 @@ def _legacy_pre_dedup_documents(
         cloned["extra"]["immutable_input"] = immutable
     docs: list[dict[str, Any]] = []
     for idx, cloned in enumerate(legacy_views):
-        ref = write_evidence(tmp_path / f"legacy-{idx}.otlp.jsonl", cloned, parent=cloned.get("parent_trajectory_id"))
+        ref = write_evidence(tmp_path / f"legacy-{idx}.jsonl", cloned, parent=cloned.get("parent_trajectory_id"))
         docs.append(portable_evidence_document(
             ref.read_bytes(), trajectory_id=cloned["trajectory_id"], session_id=cloned["session_id"],
         ))
@@ -529,24 +530,24 @@ async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatib
     run_dir = tmp_path / "runs" / run_id
     recorder = make_recorder(
         tmp_path / "repo", path=run_document_path(run_dir), session_id=run_id,
-        artifact_run_dir=run_dir, immutable_input=immutable,
+        artifact_run_dir=run_dir, identity={"immutable_input": immutable},
     )
     fork_names = [f"batch-{i}" for i in range(6)]
     async with recorder:
         async with dispatch_scope(recorder, phase=DaydreamPhase.REVIEW, descriptors=fork_names) as dispatch:
             for idx, name in enumerate(fork_names):
-                async with recorder.fork(name, dispatch=dispatch) as child:
+                async with fork_scope(recorder, name, dispatch) as child:
                     async with child.invocation(phase=DaydreamPhase.REVIEW) as inv:
                         inv.record_host_dispatch({"attempt": 1, "system_utf8_bytes": 512})
                         if idx == 0:
                             inv.record_retry("rate_limit")
                         _emit_fork_turns(inv, idx, turns=3)
                     if idx == 0:
-                        async with child.fork("nested-challenge") as nested:
+                        async with fork_scope(child, "nested-challenge") as nested:
                             async with nested.invocation(phase=DaydreamPhase.CHALLENGE) as ninv:
                                 _emit_fork_turns(ninv, 99, turns=2)
 
-    doc_paths = [run_document_path(run_dir), *sorted(siblings_directory(run_dir).glob("*.otlp.jsonl"))]
+    doc_paths = [run_document_path(run_dir), *sorted(siblings_directory(run_dir).glob("*.jsonl"))]
     dedup_docs: list[dict[str, Any]] = []
     dedup_views: list[dict[str, Any]] = []
     for path in doc_paths:
@@ -637,7 +638,7 @@ async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatib
     # Conflicting fork wrapper fields are still rejected across both new and legacy shards.
     bad_root = copy.deepcopy(root_view)
     bad_root["extra"]["subtrajectories"][0]["invocations"][0]["phase"] = "fix"
-    bad_root_ref = write_evidence(tmp_path / "bad-root.otlp.jsonl", bad_root)
+    bad_root_ref = write_evidence(tmp_path / "bad-root.jsonl", bad_root)
     bad_docs = [
         portable_evidence_document(bad_root_ref.read_bytes(), trajectory_id=run_id, session_id=run_id),
         *dedup_docs[1:],

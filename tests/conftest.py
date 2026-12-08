@@ -470,12 +470,12 @@ def _reset_trajectory_recorder() -> Iterator[Any]:
     """Clear recorder and signal-run state before and after each test.
 
     Lazy imports keep Pydantic-heavy trajectory modules out of collection."""
-    from daydream.trajectory.context import _RECORDER_VAR
-    from daydream.trajectory.recorder import _ACTIVE_SIGNAL_RUNS
+    from daydream.evidence.documents import ACTIVE_SIGNAL_RUNS
+    from daydream.evidence.recorder import CURRENT_RECORDER
 
     def _reset() -> None:
-        _RECORDER_VAR.set(None)
-        _ACTIVE_SIGNAL_RUNS.clear()
+        CURRENT_RECORDER.set(None)
+        ACTIVE_SIGNAL_RUNS.clear()
 
     _reset()
     yield

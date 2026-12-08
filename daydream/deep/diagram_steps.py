@@ -31,6 +31,9 @@ from daydream.deep.diagram_schema import (
 from daydream.deep.diagram_trigger import Eligibility, decide_eligibility
 from daydream.deep.diagram_types import DiagramResult, DiagramThresholds
 from daydream.deep.review_state import DeepRun
+from daydream.evidence.lifecycle import dispatch_scope, maybe_fork, partial_or_failed_terminal, phase_scope
+from daydream.evidence.models import DaydreamPhase, LifecycleReasonCode, LifecycleStatus
+from daydream.evidence.recorder import get_current_recorder
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.json_utils import atomic_write_bytes, atomic_write_json
@@ -48,22 +51,13 @@ from daydream.prompt_budget import (
 from daydream.review_budget import BudgetLedger, StopRecord, review_deadline
 from daydream.run_session import Stop
 from daydream.run_spec import DiagramOnlyMode
-from daydream.trajectory import (
-    DaydreamPhase,
-    LifecycleReasonCode,
-    LifecycleStatus,
-    dispatch_scope,
-    get_current_recorder,
-    maybe_fork,
-    partial_or_failed_terminal,
-    phase_scope,
-)
 from daydream.ui import print_error, print_info, print_warning
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.trajectory import DispatchHandle, EvidenceRecorder, PhaseScopeHandle
+    from daydream.evidence.lifecycle import DispatchHandle, PhaseScopeHandle
+    from daydream.evidence.recorder import EvidenceRecorder
 
 
 def _head_paths(repo: Path) -> list[str]:

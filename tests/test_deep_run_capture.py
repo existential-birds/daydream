@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from daydream.dataset import LocalRecordStore
+from daydream.evidence.models import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, siblings_directory
 from daydream.git.repo import GitRepo
 from daydream.repo_config import load_repo_config
 from daydream.run_spec import (
@@ -26,7 +27,6 @@ from daydream.run_spec import (
 )
 from daydream.runner import run
 from daydream.training.labeler_signals import local_commit_applied_signal
-from daydream.trajectory import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, siblings_directory
 from tests.harness.dataset import read_records
 from tests.harness.git_helpers import bare_remote, git
 from tests.harness.remote_ci import NoCIRemote

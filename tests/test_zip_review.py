@@ -14,7 +14,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 
-from daydream.trajectory import RUN_DOCUMENT_NAME
+from daydream.evidence.models import RUN_DOCUMENT_NAME
 from tests.harness.git_helpers import git, init_repo
 from tests.harness.trajectory import evidence_document
 

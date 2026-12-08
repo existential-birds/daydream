@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import gc
 import hashlib
 import json
 import os
 import signal
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import anyio
 import pytest
 
-import daydream.trajectory as trajectory_module
 from daydream import redaction as redaction_mod
 from daydream.backends import (
     AgentEvent,
@@ -30,20 +28,12 @@ from daydream.backends import (
     UsageEvent,
 )
 from daydream.cli import _signal_handler
+from daydream.evidence.documents import flush_active_signal_recorders
+from daydream.evidence.journal import read_document_view, read_journal
+from daydream.evidence.lifecycle import dispatch_scope, fork_scope
+from daydream.evidence.models import DaydreamPhase, LifecycleStatus, RequestContextRecord, SnapshotRecord
+from daydream.evidence.recorder import EvidenceRecorder, get_current_recorder
 from daydream.json_utils import canonical_json
-from daydream.trajectory import (
-    DaydreamPhase,
-    EvidenceRecorder,
-    Invocation,
-    RunWriteSnapshot,
-    TrajectoryDocumentReference,
-    TrajectoryDocumentSnapshot,
-    flush_active_signal_recorders,
-    get_current_recorder,
-)
-from daydream.trajectory.invocation import _SEEN_CONTEXTS_BY_RECORDER
-from daydream.trajectory.journal import read_journal
-from daydream.trajectory.view import REQUEST_CONTEXT_EVENT, SNAPSHOT_EVENT, read_document_view
 from tests.harness.fake_clock import sequential_iso_clock
 from tests.harness.trajectory import (
     make_recorder,
@@ -51,6 +41,10 @@ from tests.harness.trajectory import (
     read_trajectory,
 )
 from tools.harbor_export.harbor import export_views
+
+if TYPE_CHECKING:
+    from daydream.evidence.accumulator import AttemptAccumulator
+    from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
 
 _PI_CONTROLS = RequestControls(backend="pi", read_only=True)
 
@@ -77,6 +71,7 @@ async def test_diagnostic_is_json_safe_redacted_and_persisted_in_arrival_order(t
         UsageEvent("turn", TokenUsage(2, 1, 0), cost_usd=0.002, message_id="m-late"),
     )
 
+    assert inv.recorder is not None
     export_views(read_trajectory(inv.recorder.path), ())
     assert len(steps) == 2
     assert steps[0]["llm_call_count"] == 1
@@ -101,7 +96,7 @@ async def test_diagnostic_redaction_failure_persists_fixed_safe_record(tmp_path:
     def fail_redaction(value: Any, sensitive: bool = False) -> Any:
         raise RuntimeError("redaction unavailable")
 
-    monkeypatch.setattr("daydream.trajectory.invocation.redact_value", fail_redaction)
+    monkeypatch.setattr("daydream.evidence.steps.redact_value", fail_redaction)
     _, steps = await _record_events(tmp_path, DiagnosticEvent(code=secret, message=secret, metadata={"raw": secret}),
         ResultEvent(structured_output=None, continuation=None),
     )
@@ -114,7 +109,7 @@ async def test_diagnostic_redaction_failure_persists_fixed_safe_record(tmp_path:
     assert secret not in json.dumps(records)
 
 
-async def _record_events(tmp_path: Path, *events: AgentEvent) -> tuple[Invocation, list[dict[str, Any]]]:
+async def _record_events(tmp_path: Path, *events: AgentEvent) -> tuple[AttemptAccumulator, list[dict[str, Any]]]:
     """Observe *events* in one invocation; return it with its materialized steps."""
     recorder = make_recorder(tmp_path)
     async with recorder:
@@ -136,7 +131,7 @@ async def test_dispatch_failure_is_caught_and_run_continues(
             inv.observe(TextEvent(text="before-failure"))
 
             # Force a single dispatch failure on the next observe().
-            original_dispatch = inv._dispatch
+            original_dispatch = inv._observe
             call_count = {"n": 0}
 
             def boom(event: Any) -> None:
@@ -145,7 +140,7 @@ async def test_dispatch_failure_is_caught_and_run_continues(
                     raise RuntimeError("simulated dispatch failure")
                 original_dispatch(event)
 
-            monkeypatch.setattr(inv, "_dispatch", boom)
+            monkeypatch.setattr(inv, "_observe", boom)
 
             # This call's dispatch raises; observe() must catch it.
             inv.observe(TextEvent(text="will-fail"))
@@ -167,12 +162,12 @@ async def test_dispatch_body_failure_and_cancellation_own_terminal_status(tmp_pa
 
         async def dispatch_body(scope: anyio.CancelScope | None, *, recorder: Any = recorder,
                                 ending: str = ending) -> None:
-            async with trajectory_module.dispatch_scope(recorder, phase=DaydreamPhase.FIX,
+            async with dispatch_scope(recorder, phase=DaydreamPhase.FIX,
                                                          descriptors=('child',)) as dispatch:
                 assert dispatch is not None
                 if ending == 'optimistic-cancel':
-                    dispatch.finish(trajectory_module.LifecycleStatus.SUCCEEDED)
-                async with recorder.fork('child', dispatch=dispatch) as child:
+                    dispatch.finish(LifecycleStatus.SUCCEEDED)
+                async with fork_scope(recorder, 'child', dispatch) as child:
                     if ending == 'optimistic-cancel':
                         async with child.invocation(phase=DaydreamPhase.FIX) as invocation:
                             observe_text_and_result(invocation, 'before cancellation')
@@ -252,9 +247,9 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
     root = make_recorder(tmp_path, on_write=lambda _rec, snapshot: snapshots.append(snapshot))
     root.record_profile(schema_version=1, name=HOST_NAME, source_kind='file', digest='d' * 64)
     async with root:
-        async with trajectory_module.dispatch_scope(root, phase=DaydreamPhase.DEEP,
+        async with dispatch_scope(root, phase=DaydreamPhase.DEEP,
             descriptors=[label, second_label, queued]) as dispatch:
-            async with root.fork(label, dispatch=dispatch) as parent:
+            async with fork_scope(root, label, dispatch) as parent:
                 root.write_partial()
                 assert len(snapshots[-1].documents) == 2  # Entered forks exist before their first invocation.
                 async with parent.invocation(phase=DaydreamPhase.REVIEW) as invocation:
@@ -285,11 +280,11 @@ async def test_partial_graph_preserves_empty_ancestry_and_original_private_ident
                         TurnEndEvent()]
                     for event in events:
                         invocation.observe(event)
-                    async with parent.fork('completed-leaf') as leaf:
+                    async with fork_scope(parent, 'completed-leaf') as leaf:
                         async with leaf.invocation(phase=DaydreamPhase.REVIEW) as inner:
                             observe_text_and_result(inner, 'completed nested evidence')
                     completed_bytes = leaf.path.read_bytes()
-                    async with root.fork(second_label, dispatch=dispatch) as second:
+                    async with fork_scope(root, second_label, dispatch) as second:
                         async with second.invocation(phase=DaydreamPhase.REVIEW):
                             root.write_partial()
                             previous = snapshots[-1]
@@ -364,7 +359,7 @@ async def test_fork_paths_confine_public_descriptors(tmp_path: Path) -> None:
     root = make_recorder(tmp_path)
     async with root:
         with pytest.raises(ValueError, match='empty slug'):
-            async with root.fork(label):
+            async with fork_scope(root, label):
                 pass
 
 
@@ -380,11 +375,11 @@ async def test_fork_write_failure_degrades_to_truthful_incomplete_capture(
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
             observe_text_and_result(inv)
         with patch("daydream.ui.print_warning", lambda _console, message: warnings_emitted.append(message)):
-            async with recorder.fork("fail-child") as child:
+            async with fork_scope(recorder, "fail-child") as child:
                 async with child.invocation(phase=DaydreamPhase.FIX) as inv:
                     inv.observe(UsageEvent("turn", TokenUsage(5, 1), message_id="lost"))
                     observe_text_and_result(inv)
-                journal, fsync = child._journal, os.fsync
+                journal, fsync = child.journal, os.fsync
 
                 def denied(fd: int) -> None:
                     if fd == journal._fd:
@@ -405,7 +400,7 @@ async def test_fork_write_failure_degrades_to_truthful_incomplete_capture(
     root = final.documents[0].validated_payload(recorder.session_id)
     assert root["extra"]["partial"] is True and root["extra"]["snapshot_at"] == root["extra"]["run_ended_at"]
     seal = read_journal(recorder.path.read_bytes()).seal
-    assert seal is not None and seal.body["failed_documents"] == [child.trajectory_id]
+    assert seal is not None and seal.failed_documents == [child.trajectory_id]
     assert journal.failure == "OSError" and not read_journal(child.path.read_bytes()).complete
 
 
@@ -436,7 +431,7 @@ async def test_partial_writes_preserve_live_state_and_joined_steps(tmp_path: Pat
 
 def _snapshot_count(recorder: EvidenceRecorder) -> int:
     """Signal snapshots appended to one document."""
-    return sum(record.event_name == SNAPSHOT_EVENT for record in read_journal(recorder.path.read_bytes()).records)
+    return sum(isinstance(record, SnapshotRecord) for record in read_journal(recorder.path.read_bytes()).records)
 
 
 async def _hold_fork(
@@ -444,7 +439,7 @@ async def _hold_fork(
     children: dict[str, EvidenceRecorder],
 ) -> None:
     """Hold one public fork invocation open across a signal-flush barrier."""
-    async with parent.fork(descriptor) as child:
+    async with fork_scope(parent, descriptor) as child:
         children[descriptor] = child
         async with child.invocation(phase=DaydreamPhase.REVIEW) as inv:
             assert get_current_recorder() is child
@@ -469,7 +464,7 @@ async def test_signal_flush_prepare_failure_never_publishes_disconnected_snapsho
             ))
             # Holding the non-reentrant journal lock simulates a signal arriving mid-write:
             # signal flush must return non-blockingly without deadlocking or dropping the pending context.
-            with root._journal._lock:
+            with root.journal._lock:
                 flush_active_signal_recorders()
             assert snapshots == [] and warnings == []
             observe_text_and_result(root_inv, "root-done")
@@ -477,7 +472,7 @@ async def test_signal_flush_prepare_failure_never_publishes_disconnected_snapsho
         assert [ctx["system_prompt"] for ctx in root_view["extra"]["request_contexts"].values()] == [
             "pending-signal-prompt"
         ]
-        async with root.fork('active-child') as child:
+        async with fork_scope(root, 'active-child') as child:
             async with child.invocation(phase=DaydreamPhase.REVIEW) as invocation:
                 invocation.observe(TextEvent('valid previous evidence'))
                 flush_active_signal_recorders()
@@ -489,7 +484,7 @@ async def test_signal_flush_prepare_failure_never_publishes_disconnected_snapsho
 
                 invocation.observe(TextEvent(' later evidence'))
                 with monkeypatch.context() as patcher:
-                    patcher.setattr('daydream.trajectory.recorder.redact_value', lambda value: fail())
+                    patcher.setattr('daydream.evidence.recorder.redact_value', lambda value: fail())
                     flush_active_signal_recorders()
                 assert snapshots == [previous] and len(warnings) == 1
                 flush_active_signal_recorders()
@@ -502,6 +497,17 @@ async def test_signal_flush_prepare_failure_never_publishes_disconnected_snapsho
                     assert payload['extra']['snapshot_at'] == current.cutoff_at
                 assert all(document.path.read_bytes() == document.read_bytes() for document in current.documents)
                 assert {document.trajectory_id: document.read_bytes() for document in previous.documents} == saved
+
+                # A fork whose journal failed at open has accepted nothing: a partial flush omits it.
+                def refuse(*_args: Any, **_kwargs: Any) -> int:
+                    raise OSError("disk full")
+
+                with monkeypatch.context() as patcher:
+                    patcher.setattr("daydream.evidence.journal.os.open", refuse)
+                    async with fork_scope(child, "unwritable") as unwritable:
+                        flush_active_signal_recorders()
+                assert unwritable.trajectory_id not in {document.trajectory_id for document in snapshots[-1].documents}
+                assert all(document.validated_payload(root.session_id) for document in snapshots[-1].documents)
 
 
 @pytest.mark.parametrize("exit_on", ["body", "final-write"])
@@ -517,12 +523,12 @@ async def test_signal_flush_excludes_exited_child(tmp_path: Path, monkeypatch: p
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
             observe_text_and_result(inv, "ROOT_ONLY")
         with pytest.raises(SystemExit) as exc:
-            async with recorder.fork(f"exited-{exit_on}") as child:
+            async with fork_scope(recorder, f"exited-{exit_on}") as child:
                 async with child.invocation(phase=DaydreamPhase.REVIEW) as inv:
                     observe_text_and_result(inv, "EXITED_CHILD_ONLY")
                 if exit_on == "body":
                     raise SystemExit(17)
-                monkeypatch.setattr(child, "_write_final", fail_final_write)
+                monkeypatch.setattr(child, "write_final", fail_final_write)
         assert exc.value.code == (17 if exit_on == "body" else 23)
         flush_active_signal_recorders()
         assert _snapshot_count(recorder) == 1
@@ -549,7 +555,7 @@ async def test_signal_handler_flushes_siblings_despite_a_writer_failure(
             for name in entered:
                 group.start_soon(_hold_fork, recorder, name, name, entered[name], release[name], children)
                 await entered[name].wait()
-            failed = children['signal-a']._journal
+            failed = children['signal-a'].journal
 
             def write(fd: int, data: Any) -> int:
                 if fd == failed._fd:
@@ -575,7 +581,7 @@ async def test_signal_handler_flushes_siblings_despite_a_writer_failure(
 
 async def test_explicit_document_writer_failure_never_replaces_primary(tmp_path: Path) -> None:
     """A failing explicit-path document writer during finalization never replaces the body's primary error."""
-    def writer(document: TrajectoryDocumentSnapshot, status: str) -> TrajectoryDocumentReference:
+    def writer(document: TrajectoryDocumentReference, status: str) -> TrajectoryDocumentReference:
         raise OSError('secondary writer failure')
 
     recorder = make_recorder(tmp_path, document_writer=writer, explicit_path=True)
@@ -625,7 +631,7 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
             inv2.observe(RequestEvent(prompt="p4", system_prompt=raw_prompt, tools=modified_tools,
                                       controls=_PI_CONTROLS))
             observe_text_and_result(inv2, "turn 2")
-        async with recorder.fork("child") as child:
+        async with fork_scope(recorder, "child") as child:
             async with child.invocation(phase=DaydreamPhase.REVIEW) as child_inv:
                 child_inv.observe(RequestEvent(prompt="cp1", system_prompt=raw_prompt, tools=raw_tools,
                                                controls=_PI_CONTROLS))
@@ -635,7 +641,7 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
 
     root_raw = recorder.path.read_bytes()
     assert b"sk-ctx-prompt-canary" not in root_raw and b"sk-ctx-tool-canary" not in root_raw
-    root_ctx_records = [r for r in read_journal(root_raw).records if r.event_name == REQUEST_CONTEXT_EVENT]
+    root_ctx_records = [r for r in read_journal(root_raw).records if isinstance(r, RequestContextRecord)]
     assert len(root_ctx_records) == 2
 
     root_view = read_document_view(root_raw)
@@ -666,7 +672,7 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
 
     # Child fork emits its own single daydream.request.context record for the repeated pair.
     child_raw = child.path.read_bytes()
-    child_ctx_records = [r for r in read_journal(child_raw).records if r.event_name == REQUEST_CONTEXT_EVENT]
+    child_ctx_records = [r for r in read_journal(child_raw).records if isinstance(r, RequestContextRecord)]
     assert len(child_ctx_records) == 1
     child_view = read_document_view(child_raw)
     assert list(child_view["extra"]["request_contexts"]) == [expected_ctx_sha]
@@ -679,7 +685,7 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
                                            controls=_PI_CONTROLS))
             observe_text_and_result(empty_inv, "done")
     empty_raw = empty_rec.path.read_bytes()
-    assert [r for r in read_journal(empty_raw).records if r.event_name == REQUEST_CONTEXT_EVENT] == []
+    assert [r for r in read_journal(empty_raw).records if isinstance(r, RequestContextRecord)] == []
     empty_view = read_document_view(empty_raw)
     assert "request_contexts" not in empty_view["extra"]
     empty_req = empty_view["extra"]["subtrajectories"][0]["requests"][0]
@@ -734,9 +740,8 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
     assert merged_ctx["extra"] == {"redacted": True, "redacted_surfaces": ["system_prompt", "tools"]}
 
     # Redaction failure inside request context stamps redaction_failed=True on requests[] and merges onto context.
-    async def _run_fail_rec() -> tuple[int, bytes]:
+    async def _run_fail_rec() -> bytes:
         fail_rec = make_recorder(tmp_path / "fail")
-        rec_id = id(fail_rec)
         async with fail_rec:
             async with fail_rec.invocation(phase=DaydreamPhase.REVIEW) as fail_inv:
                 fail_inv.observe(RequestEvent(prompt="p0", system_prompt="[REDACTION_FAILED]", tools=None,
@@ -746,11 +751,9 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
                     fail_inv.observe(RequestEvent(prompt="p", system_prompt="secret", tools=None,
                                                   controls=_PI_CONTROLS))
                 observe_text_and_result(fail_inv, "done")
-        return rec_id, fail_rec.path.read_bytes()
+        return fail_rec.path.read_bytes()
 
-    fail_rec_id, fail_raw = await _run_fail_rec()
-    gc.collect()
-    assert fail_rec_id not in _SEEN_CONTEXTS_BY_RECORDER
+    fail_raw = await _run_fail_rec()
     fail_view = read_document_view(fail_raw)
     fail_reqs = fail_view["extra"]["subtrajectories"][0]["requests"]
     assert fail_reqs[0]["context_sha256"] == fail_reqs[1]["context_sha256"]
@@ -774,7 +777,7 @@ async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
 ) -> None:
     """Late ToolResultEvent on a closed step updates extra redaction flags only when modified or failed."""
     warnings: list[str] = []
-    monkeypatch.setattr("daydream.trajectory.invocation.ui.print_warning", lambda _c, msg: warnings.append(msg))
+    monkeypatch.setattr("daydream.evidence.accumulator.ui.print_warning", lambda _c, msg: warnings.append(msg))
     recorder = make_recorder(tmp_path)
     async with recorder:
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
@@ -852,8 +855,8 @@ async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
 
     # Configured non-generic alias upgrade rewrites already-appended agent steps (via ResultEvent or UsageEvent),
     # and later multi-model steps never clobber the upgraded first model.
-    up_rec = make_recorder(tmp_path / "upgrade", agent_model_name="configured-alias",
-                           _allow_configured_model_upgrade=True)
+    up_rec = make_recorder(tmp_path / "upgrade", agent_model_name="configured-alias")
+    up_rec.allow_configured_model_upgrade = True
     async with up_rec, up_rec.invocation(phase=DaydreamPhase.REVIEW) as up_inv:
         up_inv.observe(TextEvent("step-before-native-model"))
         up_inv.observe(TurnEndEvent())

@@ -11,11 +11,11 @@ import pytest
 
 from daydream import runner
 from daydream.backends import BackendExecutionInput
+from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.git.models import EnvTokenAuth
 from daydream.github_app import GitHubExecutionInput
 from daydream.run_session import BackendInputs
 from daydream.run_spec import EvidenceOptions, ModelChoice, RunSpec
-from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.harness.stub_backend import StubBackend
 
 if TYPE_CHECKING:

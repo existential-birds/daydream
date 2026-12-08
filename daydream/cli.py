@@ -11,11 +11,11 @@ from rich.console import Console
 from daydream.agent import console
 from daydream.commands import admin, corpus, improve, review, search
 from daydream.diagnostics import format_verbose_exception, sanitize_verbose_message
+from daydream.evidence.documents import flush_active_signal_recorders
 from daydream.git.models import WrongBranchError
 from daydream.phases import UnconfinedFindingError
 from daydream.run_context import active_backends
 from daydream.runner import run
-from daydream.trajectory import flush_active_signal_recorders
 from daydream.ui import print_error, print_warning
 
 

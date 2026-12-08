@@ -120,16 +120,18 @@ assert sys.modules["uvicorn"] is None
 
 import daydream.committed_review, daydream.dataset_capture, daydream.run_bundle  # noqa: E401
 import daydream.eval.quality, daydream.review_publish.publish, daydream.commands.admin  # noqa: E401
-from daydream.trajectory import DaydreamPhase, DaydreamRunFlow, EvidenceRecorder, default_trajectory_path
+from daydream.evidence.models import DAYDREAM_DIRNAME, DaydreamPhase, DaydreamRunFlow, run_directory, run_document_path
+from daydream.evidence.recorder import EvidenceRecorder
 
 async def record():
-    recorder = EvidenceRecorder(path=default_trajectory_path(target / "evidence", "run"), run_flow=DaydreamRunFlow.DEEP,
+    path = run_document_path(run_directory(target / "evidence" / DAYDREAM_DIRNAME, "run"))
+    recorder = EvidenceRecorder(path=path, run_flow=DaydreamRunFlow.DEEP,
                                 target_dir=target / "evidence", agent_model_name="", session_id="run")
     async with recorder:
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as invocation:
             invocation.observe(TextEvent("recorded"))
             invocation.observe(ResultEvent(structured_output=None, continuation=None))
-    return recorder.current_document().validated_payload("run")
+    return recorder.reference().validated_payload("run")
 
 assert len(asyncio.run(record())["steps"]) == 1
 

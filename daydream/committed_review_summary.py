@@ -16,18 +16,18 @@ import jsonschema
 import daydream
 from daydream.clock import parse_iso_timestamp
 from daydream.committed_review_model import RESULT_VERSIONS
+from daydream.evidence.models import DaydreamPhase, LifecycleStatus
 from daydream.json_utils import validate_json_schema
 from daydream.output_schema import strict_object
 from daydream.retry import FailureClass
 from daydream.review_budget import BUDGET_REASON_CODES
 from daydream.review_result import TERMINAL_RESULT_SCHEMA
-from daydream.trajectory.types import DaydreamPhase, LifecycleStatus
 
 if TYPE_CHECKING:
     from datetime import datetime
 
+    from daydream.evidence.recorder import EvidenceRecorder
     from daydream.run_spec import ModelPolicy
-    from daydream.trajectory.recorder import EvidenceRecorder
 
 SUMMARY_VERSION = 1
 #: Each configuration phase users set (``[phases.review]``, ``[phases.arbiter]``) and the evidence phase of its work.

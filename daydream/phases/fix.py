@@ -12,6 +12,7 @@ from daydream import agent, config as phase_config, ui
 from daydream.backends import (
     Backend,
 )
+from daydream.evidence.models import DaydreamPhase
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.generated_files import (
     GENERATED_FILES_PROMPT_RULE,
@@ -22,9 +23,6 @@ from daydream.repository_paths import (
 )
 from daydream.review_budget import BudgetLedger, StopRecord
 from daydream.test_execution import TestRecipe
-from daydream.trajectory import (
-    DaydreamPhase,
-)
 from daydream.workspace import WorkContext
 
 _FIX_CONCISE_STYLE = (
