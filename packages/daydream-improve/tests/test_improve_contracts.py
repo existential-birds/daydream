@@ -48,9 +48,12 @@ def test_only_host_verified_commands_survive_recon(tmp_path: Path) -> None:
         _command(id="claimed", evidence={**evidence, "kind": "host-derived", "verbatim_excerpt": "x"}),
         "not an object",
         _command(id="linked", working_directory="linked"),  # lexically inside, resolves outside
+        _command(id="absolute", working_directory=str(tmp_path / "pkg"), applicability={
+            **RECON_COMMANDS[0]["applicability"], "scope": {"kind": "in-scope-paths", "paths": ["./pkg"]}}),
     ]
     accepted, rejected = validate_commands(raw, tmp_path)
-    assert [item.id for item in accepted] == ["test-suite"]
+    assert [item.id for item in accepted] == ["test-suite", "absolute"]
+    assert accepted[1].applicability.scope.model_dump() == {"kind": "in-scope-paths", "paths": ["pkg"]}
     assert accepted[0].evidence.verbatim_excerpt == 'test-command = "uv run pytest"'
     assert rejected == ["RECON_MALFORMED_COMMAND@/commands/1/command", "RECON_EVIDENCE_MISMATCH@/commands/2/evidence",
                         "RECON_WORKING_DIRECTORY_INVALID@/commands/3",
@@ -59,7 +62,8 @@ def test_only_host_verified_commands_survive_recon(tmp_path: Path) -> None:
                         "RECON_WORKING_DIRECTORY_INVALID@/commands/7/working_directory"]
 
     (tmp_path / "pkg" / "Makefile").write_text("lint test: deps\n\nrelease-check:\n\techo\n")
-    (tmp_path / "pkg" / "package.json").write_text('{"scripts": {"typecheck": "tsc", "postinstall": "x"}}\n')
+    (tmp_path / "pkg" / "package.json").write_text(
+        '{"scripts": {"typecheck": "tsc", "lint:fix": "eslint --fix", "postinstall": "x"}}\n')
     (tmp_path / "pkg" / "pnpm-lock.yaml").write_text("")
     host = enumerate_commands(tmp_path, ["pkg"], reserved={"make-lint"})
     assert [(item["id"], item["command"]) for item in host] == [
@@ -125,6 +129,10 @@ def test_work_packages_join_only_mutually_compatible_findings() -> None:
     assert "Combined work-package locations" in merged.body
     assert len(packages) == 3
     assert package([a]) == [a]
+    security = _finding("Token logged", "e.py", category="security")
+    ranked = sorted([b, lone, security, a], key=Finding.rank)  # leverage, then HIGH-confidence security
+    assert ranked == [security, a, lone, b]
+    assert (a.leverage, a.priority, b.leverage, b.priority) == (3.0, "P1", 1.2, "P1")
 
 
 def _issues(output: object, selected: Finding, state: ImproveState) -> list[AssemblyIssue]:
@@ -136,7 +144,9 @@ def _issues(output: object, selected: Finding, state: ImproveState) -> list[Asse
 def test_plan_checks_report_every_issue_with_its_stage(improve_repo: Path) -> None:
     state = make_state(improve_repo, commands=[ReconCommand.model_validate(RECON_COMMANDS[0])])
     selected = description_finding("name the billing constant")
-    assert isinstance(assess(authored_plan(selected.member_ids), selected, state), PlanAuthoring)
+    spelled = authored_plan(selected.member_ids)
+    spelled["scope"]["existing_paths"][0]["path"] = "./apps/billing/api.py"  # the excerpt cites the bare spelling
+    assert isinstance(assess(spelled, selected, state), PlanAuthoring)
     assert [issue.code for issue in _issues([], selected, state)] == ["NO_STRUCTURED_OBJECT"]
 
     schema = _issues(authored_plan(selected.member_ids, test_plan={"mode": "maybe"}), selected, state)
@@ -146,7 +156,7 @@ def test_plan_checks_report_every_issue_with_its_stage(improve_repo: Path) -> No
     (improve_repo.parent / "outside.py").write_text("SECRET = 1\n")
     (improve_repo / "apps" / "linked.py").symlink_to(improve_repo.parent / "outside.py")
     broken = authored_plan(["m-other"], context_excerpts=[{
-        "path": "apps/billing/api.py", "start_line": 9, "end_line": 9, "file_role": "Beyond the end of the file."}, {
+        "path": "apps/billing/api.py", "start_line": 1, "end_line": 9, "file_role": "Ends past the end of the file."}, {
         "path": "apps/linked.py", "start_line": 1, "end_line": 1, "file_role": "A symlink out of the snapshot."}])
     broken["scope"]["new_paths"][0]["path"] = "apps/billing/api.py"  # deduplicated against existing_paths
     broken["steps"][0]["verification"] = {"recon_command_id": "missing", "appended_args": "a | b", "note": None}
@@ -156,6 +166,7 @@ def test_plan_checks_report_every_issue_with_its_stage(improve_repo: Path) -> No
         ("COVERED_IDS_MISMATCH", "/covered_ids"), ("EXCERPT_ANCHOR_INVALID", "/context_excerpts/0"),
         ("EXCERPT_ANCHOR_INVALID", "/context_excerpts/1"),
         ("CREATE_PATH_NOT_NEW", "/steps/0/changes/1/path"),
+        ("TEST_CASE_INVALID", "/test_plan/cases/0"),  # its test file is no longer declared in scope
         ("RECON_COMMAND_UNKNOWN", "/steps/0/verification/recon_command_id"),
         ("MALFORMED_APPENDED_ARGS", "/steps/0/verification/appended_args"),
         ("STOP_PATH_UNKNOWN", "/false_assumption/related_paths/0")]
@@ -202,6 +213,7 @@ def test_secrets_never_reach_a_rendered_plan(improve_repo: Path) -> None:
     assert "ghp_abcdefghijklmnop1234" not in text
     assert "sk-livesecretvalue123456" not in text
     assert text.startswith(f"# Plan 003: {plan.title}")
+    assert "`git add -- apps/billing/api.py apps/billing/test_api.py`" in text
 
 
 _ISSUES = "repos/acme/widgets/issues"
@@ -234,8 +246,16 @@ def test_issue_publication_is_idempotent_and_refuses_partial_overlap(fake_gh: Fa
         publisher.publish(package_id="grown", member_ids=["m-c", "m-d"], title="t", plan=plan)
     assert publisher.publish(package_id="p-new", member_ids=["m-e"], title="New", plan=plan)[0] == "created"
     assert publisher.publish(package_id="p-new", member_ids=["m-e"], title="New", plan=plan)[0] == "existing"
+    (tmp_path / "002-plan.md").write_bytes(b"\xff\xfe not utf-8")
+    with pytest.raises(ImprovePublishError, match="Cannot read"):
+        publisher.publish(package_id="p-other", member_ids=["m-f"], title="t", plan=tmp_path / "002-plan.md")
     assert created[0]["body"].endswith("\n\n# Plan\n")
     assert "<!-- daydream-improve-member: id=m-e -->" in created[0]["body"]
+
+    fake_gh.set_response("GET", _ISSUES, [_issue(1, "p-dup"), _issue(2, "p-dup")])  # e.g. a raced create
+    with pytest.raises(ImprovePublishError, match="partially"):
+        IssuePublisher.connect(tmp_path, slug="acme/widgets", auth=None).publish(
+            package_id="p-dup", member_ids=["m-y"], title="t", plan=plan)
 
     listed: list[dict[str, Any]] = []
     fake_gh.set_response("GET", _ISSUES, lambda _payload: listed)

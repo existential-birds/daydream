@@ -335,8 +335,9 @@ def read_source(repo: Path, path: str) -> str | None:
 
 _VERIFY = {"build", "check", "ci", "compile", "lint", "test", "tests", "typecheck", "validate", "validation", "verify",
            "verification"}
-_MUTATE = {"bootstrap", "clean", "deploy", "format", "generate", "generation", "hook", "hooks", "init", "install",
-           "postinstall", "postpublish", "preinstall", "prepare", "publish", "release", "report", "setup"}
+_MUTATE = {"bootstrap", "clean", "deploy", "fix", "format", "generate", "generation", "hook", "hooks", "init",
+           "install", "migrate", "postinstall", "postpublish", "preinstall", "prepare", "publish", "release",
+           "report", "seed", "setup", "update", "upgrade", "write"}
 
 
 def _gate_name(name: str) -> bool:

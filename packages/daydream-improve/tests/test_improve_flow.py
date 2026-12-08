@@ -161,6 +161,16 @@ async def test_isolation_preflight_and_unborn_anchors_fail_before_any_model_turn
         assert await run(_spec(make_spec, unborn, mode)) == 1
     assert backend.calls == []
 
+    # A whole-repository audit admits the unborn checkout: it runs in the snapshot, but no plan can be anchored.
+    staged = git(unborn, "diff", "--cached", "--name-status")
+    monkeypatch.setattr("daydream.run_session.create_backend", _bind_audit_root(backend))
+    backend.responders["audit"] = lambda prompt: {
+        "findings": [finding("Unbound name", "a.py")] if "## Correctness" in prompt else []}
+    assert await run(_spec(make_spec, unborn, ImproveAuditMode(effort="quick"))) == 1
+    assert git(unborn, "diff", "--cached", "--name-status") == staged  # the public index is untouched
+    [attempt] = improve_artifact(unborn, "plan-write-diagnostics.json")["attempts"]
+    assert attempt["errors"][0]["code"] == "UNBORN_PLAN_ANCHOR_UNAVAILABLE"
+
 
 async def test_branch_focus_audits_only_the_change_and_tags_provenance(
     improve_repo: Path, backend: ImproveBackend, make_spec: Callable[..., RunSpec],
@@ -186,6 +196,14 @@ def _configure(repo: Path, body: str) -> None:
 
 
 _ISSUES = "repos/acme/widgets/issues"
+
+
+def _bind_audit_root(backend: ImproveBackend) -> Callable[..., ImproveBackend]:
+    def factory(*_args: object, audit_root: Path | None = None, **_kwargs: object) -> ImproveBackend:
+        backend.audit_root = audit_root
+        return backend
+
+    return factory
 
 
 @pytest.mark.usefixtures("backend")

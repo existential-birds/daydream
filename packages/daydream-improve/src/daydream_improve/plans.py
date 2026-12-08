@@ -168,7 +168,7 @@ def _scope_issues(plan: PlanAuthoring, repo: Path) -> Iterator[_Issue]:
 def _excerpt_issues(plan: PlanAuthoring, repo: Path) -> Iterator[_Issue]:
     for index, excerpt in enumerate(plan.context_excerpts):
         lines = None if (source := read_source(repo, excerpt.path)) is None else len(source.splitlines())
-        if lines is None or not excerpt.start_line <= excerpt.end_line or excerpt.start_line > lines:
+        if lines is None or not excerpt.start_line <= excerpt.end_line or excerpt.end_line > lines:
             yield "EXCERPT_ANCHOR_INVALID", f"/context_excerpts/{index}", f"the file has {lines or 0} readable lines"
 
 
@@ -201,7 +201,8 @@ def _test_issues(plan: PlanAuthoring, repo: Path) -> Iterator[_Issue]:
             yield ("TEST_REFERENCE_INVALID", f"/test_plan/{field}/{index}",
                    "cite an existing test path and its exact declared symbol")
     if test_plan.mode == "new-or-updated-tests":
-        yield from _case_issues(test_plan.cases, repo)
+        scope = {entry.path for entry in (*plan.scope.existing_paths, *plan.scope.new_paths)}
+        yield from _case_issues(test_plan.cases, repo, scope)
 
 
 def _non_test_issues(kinds: set[str]) -> Iterator[_Issue]:
@@ -211,12 +212,13 @@ def _non_test_issues(kinds: set[str]) -> Iterator[_Issue]:
         yield "NON_TEST_VERIFICATION_REQUIRED", "/done_criteria", "add a static-invariant or step-gate criterion"
 
 
-def _case_issues(cases: Sequence[CaseSpec], repo: Path) -> Iterator[_Issue]:
+def _case_issues(cases: Sequence[CaseSpec], repo: Path, scope: set[str]) -> Iterator[_Issue]:
     seen: set[tuple[str, str]] = set()
     for index, case in enumerate(cases):
-        if not path_is_confined(repo, case.test_file) or (case.test_file, case.test_symbol) in seen:
-            yield ("TEST_CASE_INVALID", f"/test_plan/cases/{index}",
-                   "use a confined test file and one symbol per behavior (parameterize same-behavior cases)")
+        if (not path_is_confined(repo, case.test_file) or case.test_file not in scope
+                or (case.test_file, case.test_symbol) in seen):
+            yield ("TEST_CASE_INVALID", f"/test_plan/cases/{index}", "use a confined test file declared in scope "
+                   "and one symbol per behavior (parameterize same-behavior cases)")
         seen.add((case.test_file, case.test_symbol))
 
 
@@ -390,6 +392,9 @@ async def step_write_plans(state: ImproveState) -> None:
     if work.is_unborn or work.head_sha is None:
         issue = AssemblyIssue(code="UNBORN_PLAN_ANCHOR_UNAVAILABLE", pointer="/planned_at", stage="transport")
         state.attempts = [BlockedPlan(finding=finding, number=None, issues=[issue]) for finding in state.selected]
+        state.write("plan-write-diagnostics.json", {"attempts": [_diagnostic(finding, "blocked", [issue], None)
+                                                             for finding in state.selected]},
+                    phase=DaydreamPhase.PLAN_WRITE)
         state.exit_code = 1 if state.selected else 0
         return
     planned_at = work.head_sha

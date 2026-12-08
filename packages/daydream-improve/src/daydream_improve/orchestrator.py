@@ -56,8 +56,6 @@ class _ImproveMode(FlowMode):
     models_in_snapshot: ClassVar[bool] = True
     model_defaults: ClassVar[PhaseTable] = _MODELS
     effort_defaults: ClassVar[PhaseTable] = _EFFORT
-    effort: str
-    scope: str | None
 
     def posts_to_github(self, repo: RepoConfig) -> bool:
         return repo.improve.github.publish_issues
@@ -109,8 +107,7 @@ def preflight_audit_isolation(session: RunSession) -> None:
 async def step_report(state: ImproveState) -> Stop | None:
     """Persist the plan index (rejections included) and the operator report; surface the exit code."""
     save_index(state)
-    (state.improve_dir / "report.md").write_text(render_report(state, run_id=current_session_id()),
-                                                 encoding="utf-8")
+    (state.improve_dir / "report.md").write_text(render_report(state, run_id=current_session_id()), encoding="utf-8")
     if state.exit_code:
         print_error(console, "Improve planning or issue publishing failed",
                     "see .daydream/improve/report.md and plan-write-diagnostics.json")
@@ -169,9 +166,9 @@ async def run_improve(session: RunSession, mode: ImproveAuditMode | ImprovePlanM
                         f"provide strict audit isolation ({exc.reason}). Use backend 'claude' for every improve "
                         "model phase.")
             return 1
+        publishing = "enabled" if state.publish_issues else "disabled"
         for line in (f"Target directory: {work.repo}", f"Effort: {mode.effort}", f"Focus: {state.focus or 'all'}",
-                     f"GitHub issue publishing: {'enabled' if state.publish_issues else 'disabled'}",
-                     f"Model: {state.session.backend_for('recon').model}",
+                     f"GitHub issue publishing: {publishing}", f"Model: {state.session.backend_for('recon').model}",
                      f"GitHub identity: {session.target.identity}"):
             print_info(console, line)
         steps = _AUDIT_STEPS if isinstance(mode, ImproveAuditMode) else _AUDIT_STEPS[:1]

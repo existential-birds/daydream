@@ -13,11 +13,15 @@ import re
 from dataclasses import dataclass, replace
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import Field, StringConstraints, ValidationError, model_validator
+from pydantic import AfterValidator, Field, StringConstraints, ValidationError, model_validator
 
 from daydream.redaction import redact_text
 from daydream.repo_config import StrictModel
-from daydream.repository_paths import REPOSITORY_FILE_PATH_MAX_LENGTH as _PATH_MAX, REPOSITORY_FILE_PATH_SEGMENTS
+from daydream.repository_paths import (
+    REPOSITORY_FILE_PATH_MAX_LENGTH as _PATH_MAX,
+    REPOSITORY_FILE_PATH_SEGMENTS,
+    strip_dot_slash,
+)
 
 AUDIT_CATEGORIES = ("correctness", "security", "performance", "tests", "tech-debt", "dependencies", "dx", "docs")
 
@@ -48,10 +52,11 @@ type Signal = Literal["overengineered_structure", "reuse_existing", "hand_rolled
                       "self_evident_comment", "dead_code"]
 type ChangeShape = Literal["delete", "reuse", "consolidate", "neutral", "additive", "unknown"]
 type Provenance = Literal["introduced", "inherited"]
+_ONE_SPELLING = AfterValidator(strip_dot_slash)  # a leading ``./`` is accepted but dropped before host checks
 type RepoPath = Annotated[str, StringConstraints(
-    min_length=1, max_length=_PATH_MAX, pattern=rf"^(?:\./)?{REPOSITORY_FILE_PATH_SEGMENTS}$")]
+    min_length=1, max_length=_PATH_MAX, pattern=rf"^(?:\./)?{REPOSITORY_FILE_PATH_SEGMENTS}$"), _ONE_SPELLING]
 type DirScope = Annotated[str, StringConstraints(
-    min_length=1, max_length=_PATH_MAX, pattern=rf"^(?:\./)?{REPOSITORY_FILE_PATH_SEGMENTS}/?$")]
+    min_length=1, max_length=_PATH_MAX, pattern=rf"^(?:\./)?{REPOSITORY_FILE_PATH_SEGMENTS}/?$"), _ONE_SPELLING]
 
 
 def _text(low: int, high: int, description: str | None = None) -> Any:  # noqa: ANN401 - a Field

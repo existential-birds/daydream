@@ -7,7 +7,10 @@
     "daydream/host_tools.py": 681,
     "daydream/training/harvest.py": 938,
     "daydream/training/labeler_signals.py": 590,
-    "daydream/workspace.py": 467
+    "daydream/workspace.py": 467,
+    "packages/daydream-improve/src/daydream_improve/audit.py": 467,
+    "packages/daydream-improve/src/daydream_improve/models.py": 533,
+    "packages/daydream-improve/src/daydream_improve/recon.py": 512
   },
   "function_loc": {
     "daydream/bot_manifest.py::_ManifestListener.serve": 63,
@@ -41,7 +44,9 @@
     "daydream/training/harvest_types.py::HarvestRow.from_mapping": 61,
     "daydream/training/record_evidence.py::sessions_from_snapshot": 139,
     "daydream/workspace.py::open_audit_workspace": 89,
-    "daydream/workspace.py::open_workspace": 108
+    "daydream/workspace.py::open_workspace": 108,
+    "packages/daydream-improve/src/daydream_improve/render.py::render_plan": 119,
+    "packages/daydream-improve/src/daydream_improve/render.py::render_report": 74
   },
   "jsonschema_imports": [
     "daydream/dataset.py::jsonschema",
@@ -59,7 +64,9 @@
     "daydream/eval/system1_calibration.py::GateCalibration",
     "daydream/review_budget.py::BudgetLedger",
     "daydream/training/harvest_types.py::HarvestRow",
-    "daydream/workspace.py::WorkContext"
+    "daydream/workspace.py::WorkContext",
+    "packages/daydream-backend-antigravity/src/daydream_backend_antigravity/codec.py::AgyCodec",
+    "packages/daydream-improve/src/daydream_improve/state.py::ImproveState"
   ],
   "raw_schema_dicts": [
     "daydream/deep/review_terminal.py::_CANONICAL_ITEMS_SCHEMA",

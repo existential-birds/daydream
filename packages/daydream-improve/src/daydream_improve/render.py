@@ -7,6 +7,7 @@ menu, excerpts are re-read from the snapshot, and the boilerplate gates are the 
 from __future__ import annotations
 
 import re
+import shlex
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -72,12 +73,12 @@ def _target_checks(changes: Sequence[Change]) -> str:
         for change in changes)
 
 
-def _step_verify(command: dict[str, Any] | None, changes: Sequence[Change]) -> str:
+def _step_verify(command: dict[str, Any] | None, changes: Sequence[Change], scope: list[str]) -> str:
     if command is None:
         return ("No repository command was verified during planning for this step. Confirm every target state "
                 f"by hand:\n\n{_target_checks(changes)}\n\nFrom the repository root run `git status --porcelain`. "
-                f"Expected: the only paths listed are {_paths([change.path for change in changes])}. A failed check "
-                'is a failed verification: apply the "repeated-verification-failure" STOP condition.')
+                f"Expected: every listed path is one of {_paths(scope)}, earlier steps' edits included. A failed "
+                'check is a failed verification: apply the "repeated-verification-failure" STOP condition.')
     return (f"Confirm every target state before running the repository gate:\n\n{_target_checks(changes)}\n\n"
             "Run this now, before starting the next step.\n\n" + "\n".join(_command_lines(command, "")))
 
@@ -163,7 +164,7 @@ def render_plan(plan: PlanAuthoring, finding: Finding, state: ImproveState, *, n
     """One self-contained executor handoff; every repository fact is re-read by the host."""
     commands, repo, run_id = {command.id: command for command in state.commands}, state.audit_repo, current_session_id()
     scope = [entry.path for entry in (*plan.scope.existing_paths, *plan.scope.new_paths)]
-    branch = f"improve/{plan_slug(plan.title)}"
+    branch, quoted = f"improve/{plan_slug(plan.title)}", " ".join(shlex.quote(path) for path in scope)
     excerpts = []
     for entry in plan.context_excerpts:
         lines = (repo / entry.path).read_text(encoding="utf-8", errors="replace").splitlines()
@@ -179,7 +180,7 @@ def render_plan(plan: PlanAuthoring, finding: Finding, state: ImproveState, *, n
         f"### Step {index}: {step.title}\n\n" + "\n".join(
             f"- `{change.path}` — `{change.symbol}` ({change.operation}): {change.instruction} Target state: "
             f"{change.target_state}" for change in step.changes)
-        + "\n\n**Verify**\n\n" + _step_verify(expand(step.verification, commands), step.changes)
+        + "\n\n**Verify**\n\n" + _step_verify(expand(step.verification, commands), step.changes, scope)
         for index, step in enumerate(plan.steps, start=1))
     done = "\n".join(
         f"- [ ] **done-{index} ({kind})**: {description}\n" + (
@@ -211,7 +212,7 @@ this plan edits matter, which check 3 covers.
 1. `git cat-file -e {planned_at}^{{commit}}` — expected: exit 0 and no output. Otherwise this clone lacks
    the planned-at commit; stop and report.
 2. `git status --porcelain` — expected: no output. Otherwise stop and report the output.
-3. `git diff --name-only {planned_at} HEAD -- {' '.join(scope)}` — expected: no output. A listed path
+3. `git diff --name-only {planned_at} HEAD -- {quoted}` — expected: no output. A listed path
    changed since planning: re-read its quoted range before editing; a mismatch is the `drift` STOP condition.
 4. `git switch --create {branch}` — expected: `Switched to a new branch '{branch}'`. If the branch
    exists, stop and report; do not reuse or delete it.
@@ -271,9 +272,10 @@ If any of these happens, stop immediately and report it; never work around it.
 
 ## Finishing
 
-1. Stage exactly the in-scope paths (never `git add -A` or `git add .`): `git add {' '.join(scope)}`
-2. `git status --porcelain` — expected: every line is one of {_paths(scope)}.
-3. `git commit -m "{workflow.commit_message_example}"`, following the commit boundaries above.
+1. Make one commit per commit boundary above, staging only that commit's in-scope paths with `git add -- <paths>`
+   (never `git add -A` or `git add .`). For a single commit: `git add -- {quoted}`, then
+   `git commit -m "{workflow.commit_message_example}"`.
+2. `git status --porcelain` — expected: no output.
 4. Do not push and do not open a pull request.
 """
     return redact_text(text)

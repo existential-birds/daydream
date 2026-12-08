@@ -57,7 +57,6 @@ if TYPE_CHECKING:
 
     from daydream.backends import Backend
     from daydream.system1 import Decided
-    from daydream_improve.models import EffortTier
     from daydream_improve.recon import PartitionGroup
     from daydream_improve.state import ImproveState
 
@@ -70,13 +69,6 @@ PACKAGE_MAX_MEMBERS = 5
 PACKAGE_MAX_PATHS = 8
 _CORRECTABLE = ("impact", "effort", "risk", "confidence", "path", "line", "maintenance_signals", "change_shape",
                 "provenance")
-
-
-def resolve_categories(tier: EffortTier, focus: str | None) -> tuple[str, ...]:
-    """A single-category focus narrows the audit; otherwise the tier's categories, else all."""
-    if focus in {"security", "performance", "tests"}:
-        return (focus,)
-    return tier.categories or AUDIT_CATEGORIES
 
 
 def _reuse_target(value: str | None) -> str | None:
@@ -220,7 +212,9 @@ def _cap(findings: list[Finding], limit: int | None, counts: dict[str, int]) -> 
 
 async def step_audit(state: ImproveState) -> Stop | None:
     """Fan out every category over every owned group, then keep grounded, tier-eligible findings."""
-    state.categories = resolve_categories(state.tier, state.focus)
+    focus = state.focus  # a single-category focus narrows the audit; otherwise the tier's categories, else all
+    state.categories = (focus,) if focus in {"security", "performance", "tests"} else (
+        state.tier.categories or AUDIT_CATEGORIES)
     assignments = [(category, group) for category in state.categories for group in state.groups]
     backend = state.session.backend_for("audit")
     with (tempfile.TemporaryDirectory(prefix=".daydream-audit-inputs-", dir=state.audit_repo) as spill,

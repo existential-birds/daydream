@@ -59,8 +59,7 @@ class IssuePublisher:
         try:
             return cls(client, repository, list_issues(client, repository, state="all"))
         except GitError as exc:
-            raise ImprovePublishError("Cannot safely reconcile existing Improve issues; no issues were created") \
-                from exc
+            raise ImprovePublishError("Cannot safely reconcile existing Improve issues; none were created") from exc
 
     def _existing(self, package: str, members: list[str]) -> GHIssue | None:
         """The one issue covering this package exactly; any other overlap is refused."""
@@ -77,7 +76,7 @@ class IssuePublisher:
         package, members = markers(package_id, member_ids)
         try:
             text = plan.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, ValueError) as exc:  # an undecodable plan is unreadable too
             raise ImprovePublishError(f"Cannot read Improve plan {plan.name}: {exc}") from exc
         if (existing := self._existing(package, members)) is not None:
             return "existing", existing.html_url
@@ -143,10 +142,9 @@ async def step_publish(state: ImproveState) -> None:
         publication["failed"] += [{**identity, "stage": "github", "error": error} for identity, _ in candidates]
         print_error(console, "Improve issue publishing failed", error)
         candidates, publisher = [], None
-    if publisher is not None:
-        publication["repository"] = publisher.repository.slug
     for identity, plan in candidates:
-        assert publisher is not None
+        assert publisher is not None  # connected whenever there are candidates
+        publication["repository"] = publisher.repository.slug
         try:
             disposition, url = publisher.publish(package_id=identity["package_id"], member_ids=identity["member_ids"],
                                                  title=identity["title"], plan=plan)
