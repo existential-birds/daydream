@@ -4313,6 +4313,7 @@ async def test_committed_review_completes_through_native_host_tools(
     )
     expected_marker = f"{OPERATOR_GUIDANCE_LINE}[withheld: {len(guidance)} characters, sha256 {guidance_digest}]"
     req_contexts = list((trajectory["extra"].get("request_contexts") or {}).values())
+    assert all("[REDACTED_CREDENTIAL]" not in (ctx.get("system_prompt") or "") for ctx in req_contexts)
     assert any(
         expected_marker in text and "\nReview strategy:\n" in text
         for text in (ctx.get("system_prompt") or "" for ctx in req_contexts)

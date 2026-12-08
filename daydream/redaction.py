@@ -17,6 +17,13 @@ from daydream.credential_patterns import (
     _TOKEN_ONLY_USERINFO_PATTERN,
     _URL_CREDENTIAL_PATTERN,
 )
+from daydream.redaction_filters import (
+    LineQuoteScanner,
+    bare_value_redactable,
+    exempt_pair_resume_pos,
+    redact_env_var,
+    redactable_block_end,
+)
 
 # Stages: auth headers/schemes, flat rules, then structured key/value pairs.
 # Headers consume shaped credentials whole; URL and env rules precede API keys
@@ -90,7 +97,7 @@ _REDACTION_RULES: tuple[tuple[Any, str | Callable[[re.Match[str]], str]], ...] =
     (_QUERY_CREDENTIAL_PATTERN, r"\1\2=[REDACTED_CREDENTIAL]"),
     (_PEM_KEY_PATTERN, _PEM_KEY_REDACTED_MARKER),
     (_PEM_KEY_TAIL_PATTERN, _PEM_KEY_REDACTED_MARKER),
-    (_ENV_VAR_PATTERN, r"\1=[REDACTED_ENV_VAR]"),
+    (_ENV_VAR_PATTERN, redact_env_var),
     (_API_KEY_PATTERN, "[REDACTED_API_KEY]"),
     (_JWT_PATTERN, "[REDACTED_JWT]"),
     (_USERNAME_PATH_PATTERN, r"\1[REDACTED_USER]"),
@@ -288,7 +295,7 @@ def _redact_structured_key_value(match: re.Match[str], text: str) -> str:
     if value is None or value == "":
         return match.group(0)
     if match.group(8) is not None:
-        if not _bare_value_redactable(sep, text, match.end()):
+        if not bare_value_redactable(sep, text, match.end(), _is_sensitive_key):
             return match.group(0)
         # Flat credential rules leave statement delimiters outside the secret.
         # Preserve only complete marker values followed by those delimiters;
@@ -305,23 +312,6 @@ def _redact_structured_key_value(match: re.Match[str], text: str) -> str:
         return f"{wrapped_key}{sep}{safe}"
     quote = '"' if (match.group(4) is not None or match.group(8) is not None) else "'"
     return f"{wrapped_key}{sep}{quote}{safe}{quote}"
-
-
-def _bare_value_redactable(sep: str, text: str, end: int) -> bool:
-    """Redact bare assignments; colon text needs a boundary or next sensitive pair.
-
-    This preserves prose such as "the token: is now available"."""
-    if "=" in sep:
-        return True
-    if not text[end:] or re.match(r"[^\S\n\r]*[,}\]\r\n]", text[end:]) is not None:
-        return True
-    # A later explicit sensitive pair establishes a statement boundary; an
-    # arbitrary prose clause after a delimiter does not make colon text a secret.
-    next_pair = re.match(
-        r"[^\S\n\r]*[;&]+[^\S\n\r]*(['\"]?)([A-Za-z_][A-Za-z0-9_.\-]*)\1[^\S\n\r]*[:=]",
-        text[end:],
-    )
-    return next_pair is not None and _is_sensitive_key(next_pair.group(2))
 
 
 def _redact_structured_key_values(text: str) -> str:
@@ -484,6 +474,7 @@ def _redact_structured_pairs(text: str) -> str:
     skip. Separator anchoring avoids per-character retries on long keys or values."""
     out: list[str] = []
     pos = 0
+    quotes = LineQuoteScanner(text)
     while True:
         separator = _STRUCTURED_SEPARATOR_PATTERN.search(text, pos)
         if separator is None:
@@ -510,6 +501,11 @@ def _redact_structured_pairs(text: str) -> str:
                 pos = value_start
                 continue
             match = suffix
+        skip_to = exempt_pair_resume_pos(text, match, quotes)
+        if skip_to is not None:
+            out.append(text[pos:skip_to])
+            pos = skip_to
+            continue
         out.append(text[pos : match.start()])
         out.append(_redact_structured_key_value(match, text))
         pos = match.end()
@@ -547,7 +543,7 @@ def _redact_structured_blocks(text: str) -> str:
             candidates = ((match,) if _is_sensitive_key(match.group(2)) else
                           _sensitive_suffix_matches(text, match, _BLOCK_VALUE_PATTERN))
             for candidate in candidates:
-                block_end = _block_value_end(text, candidate.end())
+                block_end = redactable_block_end(text, candidate, _block_value_end)
                 if block_end == candidate.end():
                     continue
                 out.append(text[pos : candidate.start()])

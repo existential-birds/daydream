@@ -67,6 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **remote CI:** A PR with no configured CI could be reported `missing` at the discovery deadline when
   float rounding of the elapsed time fell one ulp short of the deadline; the deadline verdict now counts
   the full span ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
+- **redaction:** Preserve Daydream's ephemeral anti-prompt-injection host delimiter framing
+  (`This dispatch's host token: <nonce>`) and non-literal code expressions (function/method calls
+  such as `token = prompt.split(" ", 1)[0]`, subscripts, attribute access, template interpolations,
+  scalar type annotations, closing string quotes, and Python compound block headers) during
+  trajectory and request-context redaction while keeping fail-closed redaction intact for secret
+  literals, API keys, bearer tokens, env vars, and private keys
+  ([#2078](https://github.com/existential-birds/daydream/issues/2078)).
 
 ## [0.45.0] - 2026-12-07
 

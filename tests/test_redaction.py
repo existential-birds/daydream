@@ -221,6 +221,113 @@ def test_structured_text_boundaries_are_bounded_idempotent_and_identity_on_publi
         ('apiKey: {"unbalanced": "opaque-canary"', 'apiKey: "[REDACTED_CREDENTIAL]"'),
     ):
         assert redact_structured_text(source) == expected
+    _assert_host_token_and_code_expression_boundaries()
+
+
+def _assert_host_token_and_code_expression_boundaries() -> None:
+    """Host-token framing lines and non-literal code expressions stay intact without weakening secrets."""
+    nonce = "1854586a2514c562d3d437defe81bd18"
+    unchanged = (
+        f"This dispatch's host token: {nonce}\n",
+        f"{nonce} This dispatch's host token: {nonce}\n",
+        f'This dispatch\'s host token: "{nonce}"',
+        f"This dispatch's host token: '{nonce}'",
+        f"This dispatch's host token: `{nonce}`",
+        r"\nThis dispatch\'s host token: 0000" + "\n# System Prompt",
+        "This dispatch's host token: <token>",
+        'This dispatch\'s host token: "<32-char hex nonce>"',
+        'This dispatch\'s host token: "{token}"',
+        r'f"\nThis dispatch\'s host token: {token}\n"',
+        'token = prompt.split(" ", 1)[0]',
+        'AUTH_TOKEN = prompt.split(" ", 1)[0]',
+        'API_KEY = os.environ["API_KEY"]',
+        "API_KEY=get_key()",
+        "SECRET_KEY = config.secret_key",
+        "HOST_TOKEN = None",
+        'token = data["token"]',
+        "token = base64.b64encode(raw)",
+        "token = self._token",
+        "token = obj?.auth",
+        "token = get_token()",
+        "token = prefix + suffix",
+        "token = cached or fallback",
+        "token = raw if raw else default",
+        "token = await fetch_token()",
+        "token = None",
+        "token = []",
+        "token = {}",
+        "def foo(token: str, auth: bool) -> None:",
+        "    token: str",
+        'standing, _, token = d["system"].rpartition("\\nThis dispatch\'s host token: ")',
+        "line.startswith(r'token: ')",
+        "'token: ' + value",
+        "line.startswith('token: ')",
+        's.split("token: ", 1)',
+        '"token: " in line',
+        "class AppCredentials:\n    app_id: int\n",
+        "def check(token: str) -> str:\n    if token:\n        return token\n",
+        "gh_api(target_dir, url, auth=auth)",
+        'f"token: {token!r}"',
+    )
+    for sample in unchanged:
+        assert redact_structured_text(sample) == sample, sample
+
+    must_redact = (
+        ("This dispatch's host token: sk-real-secret-123456", "sk-real-secret-123456"),
+        ("This dispatch's host token: Bearer opaque-real-secret", "opaque-real-secret"),
+        ("This dispatch's host token: opaque-real-secret", "opaque-real-secret"),
+        ('This dispatch\'s host token: "opaque-real-secret"', "opaque-real-secret"),
+        (f"This dispatch's host token: {nonce};opaque-tail", "opaque-tail"),
+        ('token = "opaque-real-secret"', "opaque-real-secret"),
+        ("token = 'opaque-real-secret'", "opaque-real-secret"),
+        ("token = opaque-real-secret", "opaque-real-secret"),
+        ("token = v1.a9f8e7d6c5b4", "a9f8e7d6c5b4"),
+        ("token = live.secret123", "secret123"),
+        ("token = key.aBcDeFgHiJkLmN", "aBcDeFgHiJkLmN"),
+        ("token = key.xxYyyZzzMmmNnnPpp", "xxYyyZzzMmmNnnPpp"),
+        ("token = deadbeef + x", "deadbeef"),
+        ("API_KEY = v1.a9f8e7d6c5b4", "a9f8e7d6c5b4"),
+        ("DB_PASSWORD=p4ssw0rd(secret)", "p4ssw0rd"),
+        ("token = secret1234(x)", "secret1234"),
+        ("API_KEY=mykey(1)tail", "mykey"),
+        ('API_KEY = "real-secret-literal"', "real-secret-literal"),
+        ('token = make_token(secret="nested-secret")', "nested-secret"),
+        ('API_KEY = get("sk-nested-key-123456")', "sk-nested-key-123456"),
+        ("User's config has token='opaque-apostrophe-secret'", "opaque-apostrophe-secret"),
+        ("users' token='opaque-plural-secret'", "opaque-plural-secret"),
+        ('error: unmatched " in input; token="real-unmatched-secret"', "real-unmatched-secret"),
+        ('error: unmatched " in input; token="in-secret-value"', "in-secret-value"),
+        ("log: password=hunter2 and status=401", "hunter2"),
+        ("log: password = mysecret or try again", "mysecret"),
+        ('Client(password="password")', '"password"'),
+        ("curl -d password=password", "=password"),
+        ("apiKey: {secret: opaque-canary}", "opaque-canary"),
+        ('"apiKey":\n  nested: opaque-quoted-yaml\n', "opaque-quoted-yaml"),
+        ('if token:\n    password = "nested-in-if-secret"\n', "nested-in-if-secret"),
+        ("x" * 300 + " if token:\n    nested: opaque-long-line-canary\n", "opaque-long-line-canary"),
+    )
+    for sample, canary in must_redact:
+        redacted = redact_structured_text(sample)
+        assert canary not in redacted, sample
+        assert redact_structured_text(redacted) == redacted, sample
+    # Closing-quote preservation still redacts trailing secrets on the same line, and host-token keeps its nonce.
+    for sample, expected in (
+        ('x = "token: "; secret="tail"', 'x = "token: "; secret="[REDACTED_CREDENTIAL]"'),
+        (
+            f"This dispatch's host token: {nonce}; api_key=tail",
+            f'This dispatch\'s host token: {nonce}; api_key="[REDACTED_CREDENTIAL]"',
+        ),
+    ):
+        assert redact_structured_text(sample) == expected
+        assert redact_structured_text(expected) == expected
+    # Committed-review step with host-token + code expression stays unflagged (#2078).
+    code_step = _agent_step(
+        message=f'{nonce} This dispatch\'s host token: {nonce}\nChecked `token = prompt.split(" ", 1)[0]`.',
+        reasoning_content='Checking f"\\nThis dispatch\'s host token: {token}\\n".',
+        observation={"results": [{"source_call_id": "r1", "content": 'token = prompt.split(" ", 1)[0]\n'}]},
+    )
+    code_out = redact_step(code_step)
+    assert code_out["message"] == code_step["message"] and "redacted" not in code_out["extra"]
 
 
 _NATIVE_TAGGED_CASES = (
