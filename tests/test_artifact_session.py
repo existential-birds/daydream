@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
-from daydream import runner
+from daydream import run_artifacts, runner
+from daydream.agent import run_agent
 from daydream.artifacts.models import (
     ArtifactSourceUnavailableError,
     ArtifactTreeSnapshot,
@@ -29,6 +32,8 @@ from daydream.artifacts.workspace_owner import CodeWorkspace, park_public_roots,
 from daydream.backends import ResultEvent
 from daydream.deep.orchestrator import run_deep
 from daydream.trajectory import (
+    DaydreamPhase,
+    DaydreamRunFlow,
     RunWriteSnapshot,
     TrajectoryDocumentReference,
     TrajectoryDocumentSnapshot,
@@ -136,8 +141,7 @@ async def test_crash_recovery_and_competing_tree_refusal(repo: Path) -> None:
         async with _session(repo, PrivateOnly()):
             pass
     assert (repo / ".daydream/competing.txt").read_bytes() == b"user bytes\n"
-    (repo / ".daydream/competing.txt").unlink()
-    (repo / ".daydream").rmdir()
+    shutil.rmtree(repo / ".daydream")
     async with _session(repo, PrivateOnly()):
         assert public_tree(repo) == before
 
@@ -148,8 +152,7 @@ async def test_publication_refuses_a_tree_that_appeared_while_parked(repo: Path)
         (repo / ".daydream").mkdir()
         with pytest.raises(ArtifactVisibilityError, match="appeared while"):
             session.finalize(frozen, action="publish")
-        assert list((repo / ".daydream").iterdir()) == []
-        (repo / ".daydream").rmdir()
+        (repo / ".daydream").rmdir()  # still empty: nothing was published into it
     # Closing returns the parked tree once the competing one is gone.
     assert (repo / ".daydream/deep/prior.txt").read_bytes() == PRIOR[".daydream/deep/prior.txt"]
 
@@ -213,13 +216,10 @@ async def test_hosted_output_dir_isolates_publication(repo: Path, tmp_path: Path
         report.write_path.parent.mkdir(parents=True)
         report.write_path.write_bytes(b"hosted report\n")
         route = session.register_trajectory_output(output / "run.json")
-        assert route.explicit
-        assert route.full.live
-        assert route.partial.write_path == route.partial.requested
+        assert (route.explicit, route.full.live, route.partial.write_path) == (True, True, route.partial.requested)
         live = evidence_document("run-1", session_id="run-1")
         session.write_trajectory_document(route, TrajectoryDocumentSnapshot("run-1", Path("run.json"), live), "partial")
-        assert route.partial.requested.read_bytes() == live
-        assert not report.requested.exists()
+        assert (route.partial.requested.read_bytes(), report.requested.exists()) == (live, False)
         session.review_output.write_bytes(b"private review\n")
         session.finalize(_freeze(session, route), action="publish")
     assert report.requested.read_bytes() == b"hosted report\n"
@@ -239,13 +239,11 @@ async def test_bundle_and_findings_publish_only_at_finalization(repo: Path, tmp_
         route.write_path.parent.mkdir(parents=True)
         route.write_path.write_bytes(b"{}\n")
         frozen = _freeze(session)
-        (session.bundle_stage(frozen) / "bundle.txt").write_bytes(b"bundle\n")
-        assert not findings.exists()
-        assert not (dump / "bundle.txt").exists()
+        (session.bundle_stage(frozen) / "bundle.txt").write_bytes(b"x")
+        assert not any(path.exists() for path in (findings, dump / "bundle.txt"))
         session.finalize(frozen, action="publish")
     assert findings.read_bytes() == b"{}\n"
-    assert {path.name: path.read_bytes() for path in dump.iterdir()} == {"unrelated.txt": b"keep\n",
-                                                                         "bundle.txt": b"bundle\n"}
+    assert {path.name: path.read_bytes() for path in dump.iterdir()} == {"unrelated.txt": b"keep\n", "bundle.txt": b"x"}
 
 
 async def test_freeze_checks_prefixes_in_place(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -266,18 +264,11 @@ async def test_freeze_checks_prefixes_in_place(repo: Path, capsys: pytest.Captur
             session.freeze(_snapshot("run-2", root))
 
 
-def test_code_workspace_reports_loss_and_replacement(git_repo: Path, tmp_path: Path) -> None:
+def test_code_workspace_reports_loss_and_replacement(git_repo: Path) -> None:
     code = CodeWorkspace(git_repo)
-    moved = tmp_path.parent / f"{tmp_path.name}-moved"
     with pytest.raises(ArtifactSourceUnavailableError):
-        code.run(lambda: git_repo.rename(moved))
-    git_repo.mkdir()
-    with pytest.raises(ArtifactVisibilityError, match="replaced"):
-        code.validate()
-    # A checkout deleted and recreated in place cannot reuse the guarded inode.
-    code = CodeWorkspace(git_repo)
-    git_repo.rmdir()
-    git_repo.mkdir()
+        code.run(lambda: shutil.rmtree(git_repo))
+    git_repo.mkdir()  # a checkout recreated in place cannot reuse the guarded inode
     with pytest.raises(ArtifactVisibilityError, match="replaced"):
         code.validate()
 
@@ -295,13 +286,23 @@ def test_retention_keeps_the_newest_runs_and_never_follows_links(tmp_path: Path)
     assert prune_runs(tmp_path / "absent" / "runs", current="current", retained=1) == 0
 
 
-async def test_standalone_routing_refuses_an_active_session(
+async def test_standalone_routing_is_explicit_and_refuses_an_active_session(
     tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, make_config: Callable[..., RunConfig],
 ) -> None:
     repo, config = tiny_diff_target, make_config(tiny_diff_target)
+    standalone = partial(run_artifacts._open_recorder, config=config, target_dir=repo, work=None,  # noqa: SLF001
+                         flow_kind=DaydreamRunFlow.CUSTOM)
+    with pytest.raises(ArtifactVisibilityError, match="allow_standalone=True"):
+        standalone()
+    async with standalone(allow_standalone=True) as recorder:
+        await run_agent(ScriptedBackend(events=[ResultEvent(structured_output=None, continuation=None)]), repo,
+                        "Record one standalone turn.", phase=DaydreamPhase.REVIEW)
+    assert read_trajectory(recorder.path)["session_id"] == recorder.session_id
     backend = ScriptedBackend(events=[ResultEvent(structured_output=None, continuation=None)])
     monkeypatch.setattr(runner, "create_backend", lambda *_args, **_kwargs: backend)
     async with _session(repo, session_id="bound") as session:
+        with pytest.raises(ArtifactVisibilityError, match="inside an active artifact session"):
+            standalone(allow_standalone=True)
         work = WorkContext(repo=repo, source=repo, base_branch="main", base_sha=git(repo, "rev-parse", "main"),
                            head_branch="feature", head_sha=git(repo, "rev-parse", "HEAD"), is_ephemeral=False,
                            run_id="bound")

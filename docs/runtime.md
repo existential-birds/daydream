@@ -1609,8 +1609,9 @@ and session states), `workspace_owner.py` (private root, lock, parking, checkout
 publication) and `retention.py`.
 
 Each checkout owns one private root, `~/.daydream/workspaces/<sha256(source, git common
-dir)>/`, holding `runs/`, operational `worktrees/`, any parked public roots and
-`.artifact.lock`. One checkout runs one session at a time: opening takes a non-blocking
+dir)>/`, holding `runs/`, operational `worktrees/`, the `parked` record and
+`.artifact.lock`. The lock is per private base: hosted runs use their own base and never
+touch the checkout's public roots. One checkout runs one session at a time: opening takes a non-blocking
 `fcntl.flock` on that lock (opened with `O_NOFOLLOW`, mode `0o600`, never `O_TRUNC`) and
 records the holder's `pid`, `session_id` and `started_at`, cleared before release. A
 contender names the active `PID` and `run` when it can read them and directs the caller to
@@ -1624,8 +1625,9 @@ operational worktree. The publication target is one of `PublicCheckoutTarget`,
 `HostedOutputDir` (an initially absent directory the session creates; nothing touches the
 checkout) or `PrivateOnly`. Only an in-place run whose models work in the checkout (in-place
 `--fix`, `--diagram-only`, custom flows) hides the public roots: opening renames them into
-the private root (beside the checkout when no rename reaches it) after recording where in
-`parked`. The next open returns a tree a crashed run left parked. A tree that appears in the
+the private root's `parked-roots/`, or into the checkout's Git common directory
+(`daydream-parked/`) when only that is on the checkout's filesystem, after recording the
+location in `parked`; with neither, the run is refused. The next open returns a tree a crashed run left parked. A tree that appears in the
 checkout while one is parked keeps both and refuses, naming both paths.
 
 Explicit outputs (`--findings-out`, a `--trajectory` inside the checkout) are written
@@ -1636,8 +1638,9 @@ refusal) and never installs into a replacement. It returns any parked tree, then
 rolls back, which is only that unparking, or publishes: each produced file replaces its
 destination atomically (`mkstemp`, `fsync`, `os.replace`), preserving files the run did not
 produce, and the run's `.daydream/runs/<run id>/` evidence is installed with one directory
-rename. Symlinked destinations are refused. A run whose publication fails leaves earlier
-outputs in place and records the failure.
+rename. Symlinked destinations are refused. Each file is atomic, the set is not: a run whose
+publication fails or is killed midway keeps the files already installed, leaves the rest
+as they were, and records the failure; no journal reconciles it later.
 
 `CodeWorkspace` checks a checkout's directory identity and its `.git` link before and
 after each guarded Git operation, so a lost or redirected checkout is reported rather than

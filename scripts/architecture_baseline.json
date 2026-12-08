@@ -55,7 +55,7 @@
     "daydream/trajectory/invocation.py": 735,
     "daydream/trajectory/lifecycle.py": 460,
     "daydream/trajectory/recorder.py": 696,
-    "daydream/workspace.py": 480
+    "daydream/workspace.py": 479
   },
   "function_loc": {
     "daydream/agent.py::_run_agent": 513,
@@ -231,7 +231,7 @@
     "daydream/trajectory/scopes.py::fork_scope": 87,
     "daydream/trajectory/view.py::reduce_journal": 95,
     "daydream/workspace.py::open_audit_workspace": 93,
-    "daydream/workspace.py::open_workspace": 110
+    "daydream/workspace.py::open_workspace": 108
   },
   "jsonschema_imports": [
     "daydream/committed_review.py::jsonschema",

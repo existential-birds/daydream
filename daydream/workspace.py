@@ -21,6 +21,7 @@ from daydream.artifacts.models import ArtifactVisibilityError, PrivateWorkspaceO
 from daydream.artifacts.workspace_owner import (
     CodeWorkspace,
     operational_worktree_root,
+    remove_operational_worktree,
     resolve_private_workspace_owner,
     validate_private_workspace_owner,
 )
@@ -157,9 +158,7 @@ async def open_workspace(
         return
 
     is_ephemeral = force_ephemeral or branch is not None
-    operational_root = (
-        operational_worktree_root(private_owner) if is_ephemeral else None
-    )
+    operational_root = operational_worktree_root(private_owner) if is_ephemeral else None
 
     if is_ephemeral:
         # Fetch from the source -- the ephemeral worktree does not exist yet.
@@ -217,7 +216,7 @@ async def open_workspace(
             from daydream.ui import print_warning
 
             try:
-                source_code.run(lambda: git_ops.worktree_remove(source, worktree_path, force=True))
+                remove_operational_worktree(private_owner, source_code, worktree_path)
             except ArtifactVisibilityError:
                 print_warning(console, "Worktree cleanup skipped: original source is unavailable or changed.")
             except GitError:

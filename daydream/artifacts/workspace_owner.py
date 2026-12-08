@@ -69,6 +69,18 @@ def operational_worktree_root(owner: PrivateWorkspaceOwner) -> Path:
     return owner.worktrees
 
 
+def remove_operational_worktree(owner: PrivateWorkspaceOwner, source_code: CodeWorkspace, path: Path) -> None:
+    """Remove *path* through the held Git common directory, never rediscovering it by pathname."""
+    try:
+        common = os.open(owner.git_common_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise ArtifactSourceUnavailableError("source Git directory is unavailable") from exc
+    try:
+        source_code.run(lambda: git_ops.worktree_remove(source_code.path, path, force=True, git_directory_fd=common))
+    finally:
+        os.close(common)
+
+
 def _open_lock(owner: PrivateWorkspaceOwner) -> int:
     try:
         # Never O_TRUNC: a contender must not wipe the holder's metadata before flock fails.

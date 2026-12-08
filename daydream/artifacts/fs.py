@@ -82,7 +82,7 @@ def publish_file(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     try:
-        with source.open("rb") as reader, os.fdopen(descriptor, "wb") as writer:
+        with os.fdopen(descriptor, "wb") as writer, source.open("rb") as reader:
             shutil.copyfileobj(reader, writer)
             writer.flush()
             os.fsync(writer.fileno())
