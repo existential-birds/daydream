@@ -1,7 +1,6 @@
-"""Reconnaissance: audit partitions and their coverage ledger, and host-verified repository commands.
+"""Reconnaissance: services, stacks, planned audit coverage, and host-verified repository commands.
 
-Every file has one primary owner group, so agent budgets count only the files it audits. A
-repository command reaches a plan only after the host re-reads its evidence: a model may claim
+A repository command reaches a plan only after the host re-reads its evidence: a model may claim
 only ``literal-command`` evidence whose slice contains the exact command, and Make targets and
 package scripts are host-derived declarations.
 """
@@ -11,15 +10,14 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from collections import Counter
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from daydream.agent import console, run_agent
 from daydream.config import DEFAULT_WALL_BUDGET_S
-from daydream.deep.detection import GENERIC_STACK, StackAssignment, detect_stacks
 from daydream.diff_parser import changed_files, iter_diff_blocks
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
@@ -35,159 +33,20 @@ from daydream.repository_paths import (
 )
 from daydream.review_budget import BudgetLedger
 from daydream.run_session import Stop
-from daydream.services import Service, enumerate_services, filter_scope
 from daydream.ui import print_error, print_warning
+from daydream_improve.coverage import Coverage, Partition, PartitionGroup, build_partitions, group_partitions
+from daydream_improve.detection import GENERIC_STACK, StackAssignment, detect_stacks
 from daydream_improve.models import AuthoredCommand, Discovery, ReconCommand
 from daydream_improve.prompts import build_recon_prompt
+from daydream_improve.services import Service, enumerate_services, filter_scope
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Iterable, Iterator
     from pathlib import Path
 
     from daydream_improve.state import ImproveState
 
 PARTITION_MAX_FILES = 400
-
-
-@dataclass(frozen=True)
-class Partition:
-    """A bounded, disjoint file slice named for its service or directory; root ``.`` is residue."""
-
-    name: str
-    root: str
-    service: str | None
-    files: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class PartitionGroup:
-    """A stack-homogeneous bundle of owned partition slices for one audit agent."""
-
-    name: str
-    stack: str
-    partitions: tuple[Partition, ...]
-
-    @property
-    def primary_files(self) -> tuple[str, ...]:
-        return tuple(sorted(path for partition in self.partitions for path in partition.files))
-
-    @property
-    def roots(self) -> tuple[str, ...]:
-        return tuple(sorted(partition.root for partition in self.partitions))
-
-
-def _split(root: str, files: Sequence[str], limit: int) -> list[tuple[str, tuple[str, ...]]]:
-    """Split one subtree by child directory until each chunk fits; a flat oversized directory stays whole."""
-    children: dict[str, list[str]] = defaultdict(list)
-    direct: list[str] = []
-    for path in sorted(files):
-        head, separator, _ = path[len(root) + 1:].partition("/") if root else path.partition("/")
-        (children[head] if separator else direct).append(path)
-    if len(files) <= limit or not children:
-        return [(root, tuple(sorted(files)))]
-    chunks = [(root, tuple(direct))] if direct else []
-    for child in sorted(children):
-        chunks.extend(_split(f"{root}/{child}" if root else child, children[child], limit))
-    return chunks
-
-
-def _owner(path: str, ordered: Sequence[Service]) -> tuple[str, str | None] | None:
-    """The deepest service root owning ``path``, else its top directory; ``None`` for root-level residue."""
-    for service in ordered:
-        root = service.root.as_posix()
-        if root == "." or path.startswith(f"{root}/"):
-            return root, service.name
-    top, separator, _ = path.partition("/")
-    return (top, None) if separator else None
-
-
-def _chunks(base: str, service: str | None, paths: list[str], limit: int) -> Iterator[Partition]:
-    """One owner's bounded chunks, named by service and relative subtree, else by directory."""
-    for chunk, files in _split(base, paths, limit):
-        relative = chunk[len(base):].lstrip("/")
-        name = (f"{service}/{relative}" if relative else service) if service else chunk
-        yield Partition(name, chunk or ".", service, files)
-
-
-def build_partitions(files: Sequence[str], services: Sequence[Service], *, limit: int) -> list[Partition]:
-    """Cover every file once: the deepest service root owns it, else its top directory, else residue."""
-    ordered = sorted(services, key=lambda service: -len(service.root.parts))
-    owned: dict[tuple[str, str | None], list[str]] = defaultdict(list)
-    residue: list[str] = []
-    for path in sorted(set(files)):
-        owner = _owner(path, ordered)
-        (residue if owner is None else owned[owner]).append(path)
-    partitions = [partition for (root, service), paths in sorted(owned.items(), key=lambda item: item[0][0])
-                  for partition in _chunks("" if root == "." else root, service, paths, limit)]
-    return [*partitions, *([Partition("residue", ".", None, tuple(residue))] if residue else [])]
-
-
-def group_partitions(partitions: Sequence[Partition], stack_of: dict[str, str], *, limit: int,
-                     max_groups: int | None) -> tuple[list[PartitionGroup], list[tuple[Partition, str]]]:
-    """Pack stack slices first-fit in sibling order; past ``max_groups`` the smallest bins are omitted."""
-    slices: dict[str, list[Partition]] = defaultdict(list)
-    for partition in partitions:
-        by_stack: dict[str, list[str]] = defaultdict(list)
-        for path in partition.files:
-            by_stack[stack_of.get(path, GENERIC_STACK)].append(path)
-        for stack, paths in by_stack.items():
-            slices[stack].append(replace(partition, files=tuple(paths)))
-    bins: list[tuple[str, list[Partition]]] = []
-    for stack in sorted(slices):
-        stack_bins: list[list[Partition]] = []
-        for part in sorted(slices[stack], key=lambda item: (item.root.rpartition("/")[0], -len(item.files))):
-            target = next((members for members in stack_bins
-                           if sum(len(member.files) for member in members) + len(part.files) <= limit), None)
-            if target is None:
-                stack_bins.append(target := [])
-            target.append(part)
-        bins.extend((stack, members) for members in stack_bins)
-    by_size = sorted(range(len(bins)), key=lambda i: -sum(len(part.files) for part in bins[i][1]))
-    keep = set(by_size[:max_groups] if max_groups else by_size)
-    groups = [PartitionGroup(f"group-{number:02d}", stack, tuple(sorted(members, key=lambda part: part.name)))
-              for number, (stack, members) in enumerate((bins[i] for i in sorted(keep)), start=1)]
-    return groups, [(part, bins[i][0]) for i in range(len(bins)) if i not in keep for part in bins[i][1]]
-
-
-@dataclass(frozen=True)
-class Coverage:
-    """Owned files per partition, the audit groups, and the slices the group ceiling omitted."""
-
-    partitions: tuple[Partition, ...]
-    groups: tuple[PartitionGroup, ...]
-    omitted: tuple[tuple[Partition, str], ...] = ()
-
-    def ledger(self, categories: Sequence[str] = (), failures: dict[str, str] | None = None,
-               submodules: dict[str, str] | None = None) -> dict[str, Any]:
-        """Planned before dispatch; afterwards a group is audited only if every category succeeded."""
-        failures = failures or {}
-        groups = [self._group_entry(group, categories, failures) for group in self.groups]
-        incomplete = [entry for partition in self.partitions
-                      if (entry := self._incomplete_entry(partition, groups)) is not None]
-        return {"artifact_type": "daydream.improve-coverage", "stage": "audited" if categories else "planned",
-                "categories_run": list(categories), "groups": groups, "incomplete": incomplete,
-                "failed_assignments": dict(sorted(failures.items())),
-                "unavailable_submodule_contents": [{"path": path, "commit": commit} for path, commit
-                                                   in sorted((submodules or {}).items())]}
-
-    @staticmethod
-    def _group_entry(group: PartitionGroup, categories: Sequence[str], failures: dict[str, str]) -> dict[str, Any]:
-        failed = [category for category in categories if f"{category}:{group.name}" in failures]
-        status = "planned" if not categories else "failed" if len(failed) == len(categories) else (
-            "partial" if failed else "audited")
-        return {"name": group.name, "stack": group.stack, "file_count": len(group.primary_files),
-                "primary_files": list(group.primary_files), "status": status, "failed_categories": failed,
-                "partitions": [part.name for part in group.partitions]}
-
-    def _incomplete_entry(self, partition: Partition, groups: list[dict[str, Any]]) -> dict[str, Any] | None:
-        omitted = [stack for part, stack in self.omitted if part.name == partition.name]
-        failed = [entry["name"] for entry in groups
-                  if entry["failed_categories"] and partition.name in entry["partitions"]]
-        if not (omitted or failed):
-            return None
-        reason = "group-ceiling-and-failed" if omitted and failed else "group-ceiling" if omitted else "group-failed"
-        return {"partition": partition.name, "root": partition.root, "file_count": len(partition.files),
-                "reason": reason, "omitted_stacks": omitted, "failed_groups": failed}
 
 
 def _plan_coverage(state: ImproveState, files: list[str], services: list[Service],
@@ -427,19 +286,19 @@ def _branch_diff(state: ImproveState, services: list[Service]) -> str:
 async def _discover(state: ImproveState, tracked: list[str]) -> None:
     """The one combined survey turn, then host validation of its commands plus host-enumerated ones."""
     repo = state.audit_repo
-    roots = sorted({root for group in state.groups for root in group.roots if root != "."})
+    roots = sorted({root for group in state.recon.groups for root in group.roots if root != "."})
     async with phase_scope(DaydreamPhase.RECON, stage="combined"):
         output = (await run_agent(
             state.session.backend_for("recon"), repo,
-            build_recon_prompt(repo, [f"{s.name}: {s.root.as_posix()}" for s in state.services], roots, tracked),
+            build_recon_prompt(repo, [f"{s.name}: {s.root.as_posix()}" for s in state.recon.services], roots, tracked),
             phase=DaydreamPhase.RECON, output_schema=strict_model_schema(Discovery), read_only=True,
             persist_session=False, validate_structured_output=False,
             budget=BudgetLedger("recon", wall_s=DEFAULT_WALL_BUDGET_S, limit=50))).output
     facts = redact_value(output) if isinstance(output, dict) else {}
     commands, errors = validate_commands(facts.get("commands") if facts else None, repo)
     candidates = len(facts["commands"]) if isinstance(facts.get("commands"), list) else 0
-    directories = [".", *sorted({part.root for group in state.groups for part in group.partitions} - {"."}
-                                | {s.root.as_posix() for s in state.services} - {"."})]
+    directories = [".", *sorted({part.root for group in state.recon.groups for part in group.partitions} - {"."}
+                                | {s.root.as_posix() for s in state.recon.services} - {"."})]
     try:
         cited = {(c.command, canonicalize_working_directory(repo, c.working_directory)) for c in commands}
         host = [record for record in enumerate_commands(repo, directories, {c.id for c in commands})
@@ -449,8 +308,8 @@ async def _discover(state: ImproveState, tracked: list[str]) -> None:
                                f"{type(exc).__name__}: {exc}")
         host, errors = [], [*errors, "HOST_COMMAND_ENUMERATION_FAILED@/host_commands"]
     host_commands, host_errors = validate_commands(host, repo, host=True)
-    state.commands, errors = [*commands, *host_commands], [*errors, *host_errors]
-    state.facts = {key: value for key in ("languages", "conventions", "intent_docs", "guidelines")
+    state.recon.commands, errors = [*commands, *host_commands], [*errors, *host_errors]
+    state.recon.facts = {key: value for key in ("languages", "conventions", "intent_docs", "guidelines")
                    if isinstance(value := facts.get(key), list) and all(isinstance(item, str) for item in value)}
     _record_commands(state, candidates + len(host), errors)
 
@@ -458,55 +317,65 @@ async def _discover(state: ImproveState, tracked: list[str]) -> None:
 def _record_commands(state: ImproveState, candidates: int, errors: list[str]) -> None:
     reasons = Counter(error.partition("@")[0] for error in errors)
     rejections = [{"code": code, "pointer": pointer} for code, _, pointer in (e.partition("@") for e in errors)]
-    state.write("recon.json", {"artifact_type": "daydream.improve-recon", **state.facts,
-                               "commands": [command.model_dump() for command in state.commands],
+    state.write("recon.json", {"artifact_type": "daydream.improve-recon", **state.recon.facts,
+                               "commands": [command.model_dump() for command in state.recon.commands],
                                "command_rejections": rejections}, phase=DaydreamPhase.RECON)
     if (recorder := get_current_recorder()) is not None:
         recorder.emit_phase_event(DaydreamPhase.RECON, "command_validation", metadata={"counts": {
-            "total_candidates": candidates, "accepted": len(state.commands),
-            "rejected": candidates - len(state.commands)}, "reasons": dict(sorted(reasons.items()))})
-    if not state.commands:
+            "total_candidates": candidates, "accepted": len(state.recon.commands),
+            "rejected": candidates - len(state.recon.commands)}, "reasons": dict(sorted(reasons.items()))})
+    if not state.recon.commands:
         summary = ", ".join(f"{code}: {count}" for code, count in sorted(reasons.items())) or "none returned"
         print_warning(console, f"No repository command survived validation ({candidates} candidates; {summary}). "
                                "Audit and planning continue without executable verification commands; see "
                                "`command_rejections` in .daydream/improve/recon.json.")
 
 
+def _plan_audit(state: ImproveState, files: list[str], services: list[Service]) -> None:
+    """Detect stacks (restricted to the service scope), then plan and record audit coverage."""
+    recon = state.recon
+    recon.stacks = detect_stacks(files, target_dir=state.audit_repo)
+    if state.scope:
+        recon.stacks = [StackAssignment(stack.stack_name, kept, stack.is_docs_only) for stack in recon.stacks
+                        if (kept := [path for path in stack.files if any(s.contains(path) for s in services)])]
+        files = sorted({path for stack in recon.stacks for path in stack.files})
+    recon.coverage = _plan_coverage(state, files, services, recon.stacks)
+    recon.groups = list(recon.coverage.groups)
+    state.write("coverage.json", recon.coverage.ledger(), phase=DaydreamPhase.RECON)
+
+
+def _tracked(state: ImproveState, *, required: bool) -> list[str]:
+    """Tracked snapshot files; a branch or description run continues without them."""
+    try:
+        return GitRepo(state.audit_repo).ls_files()
+    except Exception:
+        if required:
+            raise
+        return []
+
+
 async def step_recon(state: ImproveState) -> Stop | None:
     """Enumerate services and stacks, plan audit coverage, and survey conventions and commands."""
-    work, branch = state.session.work, state.focus == "branch"
+    work, branch, recon = state.session.work, state.focus == "branch", state.recon
     if branch and work.head_branch is not None and work.head_branch == work.base_branch:
         print_error(console, "Branch Focus Requires a Feature Branch",
                     f"cwd is on the base branch {work.base_branch!r} -- there are no branch changes to audit.")
         return Stop(1)
     describing = state.description is not None
-    state.all_services = [] if describing else enumerate_services(state.audit_repo,
-                                                                    state.session.repo.improve.service_roots)
-    services = _scoped_services(state, state.all_services)
+    recon.all_services = [] if describing else enumerate_services(state.audit_repo,
+                                                                  state.session.repo.improve.service_roots)
+    services = _scoped_services(state, recon.all_services)
     if services is None:
         return Stop(1)
     branch_files: list[str] = []
     if branch:
-        state.branch_diff = _branch_diff(state, services)
-        branch_files = changed_files(state.branch_diff)
+        recon.branch_diff = _branch_diff(state, services)
+        branch_files = changed_files(recon.branch_diff)
         services = [s for s in services if any(s.contains(path) for path in branch_files)] or services
         state.tier = replace(state.tier, categories=None)
-    state.services = services
-    try:
-        tracked = GitRepo(state.audit_repo).ls_files()
-    except Exception:
-        if not (branch or describing):
-            raise
-        tracked = []
+    recon.services = services
+    tracked = _tracked(state, required=not (branch or describing))
     if not describing:
-        files = branch_files if branch else tracked
-        state.stacks = detect_stacks(files, target_dir=state.audit_repo)
-        if state.scope:
-            state.stacks = [StackAssignment(stack.stack_name, kept, stack.is_docs_only) for stack in state.stacks
-                            if (kept := [path for path in stack.files if any(s.contains(path) for s in services)])]
-            files = sorted({path for stack in state.stacks for path in stack.files})
-        state.coverage = _plan_coverage(state, files, services, state.stacks)
-        state.groups = list(state.coverage.groups)
-        state.write("coverage.json", state.coverage.ledger(), phase=DaydreamPhase.RECON)
+        _plan_audit(state, branch_files if branch else tracked, services)
     await _discover(state, tracked)
     return None

@@ -1,15 +1,17 @@
 """The suite-wide GitHub guard and the fake's unowned-request and schema contracts."""
 
 import subprocess
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from daydream.git.github import GitHubClient
 from daydream.git.models import EnvTokenAuth, GitError
 from daydream.github_app import resolve_user_identity
-from tests.harness import github_schema
-from tests.harness.fake_gh import install_fake_gh, install_gh_guard
+from tests.harness.fake_gh import install_fake_gh, install_gh_guard, unknown_query_fields
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_gh_guard_and_fake_gh_fail_unowned_calls(
@@ -41,4 +43,4 @@ def test_gh_guard_and_fake_gh_fail_unowned_calls(
       } } }
     }
     """
-    assert {"side", "startSide", "isResolvedBy", "isBot", "type"} <= github_schema.unknown_query_fields(bad)
+    assert {"side", "startSide", "isResolvedBy", "isBot", "type"} <= unknown_query_fields(bad)

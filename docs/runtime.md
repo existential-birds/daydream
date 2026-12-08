@@ -398,7 +398,7 @@ selector still requires a UTF-8 file. Changed canonical bytes are refused, never
 
 The remaining targets pack, in canonical order, into batches of at most four files within
 64 KiB of diff, keeping directly importing changed files
-([`import_graph.py`](../daydream/import_graph.py)) adjacent. One conversation holds at
+([`tree_sitter_index.py`](../daydream/tree_sitter_index.py)) adjacent. One conversation holds at
 most four batches (`REVIEWER_BATCHES_PER_ALLOWANCE`), so the review splits into one local
 discovery attempt per batch when:
 
@@ -425,7 +425,7 @@ the host re-plans it once with nothing supplied and `review_admit` exposed, so i
 with `review_source`; both attempt records are kept. Each supplied target is followed by
 bounded context the host reads from the captured head tree alone, with no model or network
 call, when its file has a tree-sitter language (`LANGUAGE_BY_SUFFIX` in
-[`tree_sitter_index/languages.py`](../daydream/tree_sitter_index/languages.py)): the
+[`tree_sitter_index.py`](../daydream/tree_sitter_index.py)): the
 innermost definition enclosing each hunk's added lines, the file's top-level import block,
 and the path of the first conventionally named test file that exists and is not a changed
 file. Each block names `target_id`, `context` and, for source lines, the `path`,
@@ -641,7 +641,7 @@ legacy committed/tracked scope labels cannot stand in for it.
 
 ### Hosted operator policy
 
-Pass `daydream.hosted_review.HostedReviewPolicy` as
+Pass `daydream.committed_review.HostedReviewPolicy` as
 `CommittedReviewRequest(..., hosted_policy=policy)` to the same
 `run_committed_review` entry point. The trusted host supplies an explicit
 `ResolvedProfile` (which also supplies the review limits), complete child
@@ -716,7 +716,7 @@ other-harness/CLI integration boundaries still apply.
 `CommittedReviewRequest.operator_instructions` (`repr=False`, default `None`) accepts optional
 operator-configured review focus guidance on any committed-review request (with no CLI option,
 no config-file key, and no field on `RunSpec`, `RepoConfig`, `ImmutableReviewInput`, or `ReviewProfile`).
-[`operator_instructions`](../daydream/operator_instructions.py) validates the input at the top of
+[`operator_instructions`](../daydream/committed_review_prompts.py) validates the input at the top of
 `run_committed_review` before tracing, source preparation, or any model call:
 
 - `None` counts as absent. Non-strings, inputs exceeding `OPERATOR_INSTRUCTIONS_MAX_CHARS`
@@ -773,7 +773,7 @@ prose for paraphrases.
 
 The same embedding API accepts
 `CommittedReviewRequest(..., hosted_policy=policy, immutable_input=input)` with
-`daydream.immutable_review.ImmutableReviewInput(envelope)`. The trusted
+`daydream.review_result.ImmutableReviewInput(envelope)`. The trusted
 host supplies schema version 1; repository configuration cannot provide identity,
 source attestation or execution authority. The canonical envelope is frozen before
 model work and retained in the sealed result's `immutable_input`; the sealed result's
@@ -781,12 +781,10 @@ model work and retained in the sealed result's `immutable_input`; the sealed res
 
 ```python
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
-from daydream.git.snapshot import materialize_immutable_source
-from daydream.immutable_review import ImmutableReviewInput
+from daydream.review_result import ImmutableReviewInput
 
 identity = ImmutableReviewInput(captured_envelope)
-# 1. Materialize: verify the bundle and write its head tree to an absent or empty directory.
-materialize_immutable_source(identity, frozen_bundle, source_tree, environment=policy.environment)
+# 1. Materialize: the host writes the bundle's head tree to an absent or empty directory.
 # 2. Protect: optionally make source_tree read-only and lock its parents until teardown.
 # 3. Review that tree in place.
 result = await run_committed_review(CommittedReviewRequest(
@@ -799,10 +797,10 @@ result = await run_committed_review(CommittedReviewRequest(
 ```
 
 When `bundle_sha256` is set, `immutable_bundle` supplies the frozen bytes and `source`
-is the tree `materialize_immutable_source` wrote: the head tree's raw blobs, modes and
-symlink targets plus an empty `.git` directory, with which stock `grep` applies the
-tree's `.gitignore`. The materializer runs no native or model process and leaves no
-Git storage behind. The review restores the bundle into private Git storage under
+is the materialized head tree: the head tree's raw blobs, modes and symlink targets plus
+an empty `.git` directory, with which stock `grep` applies the tree's `.gitignore`. The
+host materializes it (Daydream ships no materializer) without running a native or model
+process and without leaving Git storage behind. The review restores the bundle into private Git storage under
 `private_base/immutable-inputs/`, checks the identities below, and verifies that
 `source` holds exactly that tree, all before resolving a backend. It then reviews
 `source` itself, never writing, renaming or removing anything in it or in its parent,
@@ -825,8 +823,9 @@ The envelope has two strict groups:
 
 `requested_base_sha` is the captured base tip; `comparison_base_sha` is the resolved
 comparison/merge base. They can differ. Validated commits and trees establish
-source identity. Compute `review_diff_key` from `immutable_review_diff` for the
-current execution; it binds the patch actually reviewed, without requiring a
+source identity. `review_diff_key` is the SHA-256 of the current execution's
+`git diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/` between the
+comparison base and head, read with the head's tracked attributes (`--attr-source=<head>`); it binds the patch actually reviewed, without requiring a
 saved rendered-diff checksum to survive Daydream upgrades. The inert Git owner
 uses an independent Git view with the captured head's tracked attributes,
 ignoring ambient/local configuration and `.git/info/attributes`.
@@ -1339,18 +1338,17 @@ and, after an aborted heal, `handoff.md`; `recommended.patch` sits beside `deep/
 
 Remote CI ([`daydream/remote_ci/`](../daydream/remote_ci/)) reads branch protection, active
 rulesets and the workflow inventory once, then polls the pull request and the pushed SHA's
-check runs and statuses as Pydantic REST rows. Each complete poll is a
-`RemoteCIOutcome = CIPending | CIPassed | CINoCI | CIFailed | CIMissingOrTimedOut |
-CIUnavailableOrAborted`, recorded in `remote-ci-verdict.json`. Required contexts pinned to an
+check runs and statuses as Pydantic REST rows. Each complete poll is one
+`RemoteCIOutcome` whose `status` is `pending`, `passed`, `no_ci`, `failed`, `missing`,
+`timed_out`, `unavailable`, `superseded` or `cancelled`, recorded in `remote-ci-verdict.json`. Required contexts pinned to an
 app match only that app's check runs; with no required contexts every reported observation
 must finish; no CI is concluded only after discovery and stable polls with no active workflow.
 
 ## Artifacts and recovery
 
-[`daydream/artifacts/`](../daydream/artifacts/) owns run artifacts: `models.py` (vocabulary
-and session states), `workspace_owner.py` (private root, lock, parking, checkout guards),
-`session.py` (routing, freeze, finalization), `fs.py` (no-follow checks and atomic
-publication) and `retention.py`.
+[`daydream/artifacts/`](../daydream/artifacts/) owns run artifacts: `storage.py` (vocabulary,
+private root, lock, parking, checkout guards, no-follow checks, atomic publication and
+retention) and `session.py` (routes, publication targets, routing, freeze, finalization).
 
 Each checkout owns one private root, `~/.daydream/workspaces/<sha256(source, git common
 dir)>/`, holding `runs/`, operational `worktrees/`, the `parked` record and

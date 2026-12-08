@@ -8,17 +8,18 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import pytest
 from daydream_research.store import LocalRecordStore
-from daydream_research.system1_calibration import (
+from daydream_research.system1_calibration import run_shadow_calibration
+from daydream_research.system1_cases import (
     ShadowCase,
     ShadowDataset,
     discover_run_dirs,
     load_shadow_cases_from_runs,
     load_shadow_cases_from_store,
-    run_shadow_calibration,
 )
 
 from daydream.config import DEFAULT_SYSTEM1_MODEL
-from daydream.system1_questions import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS, TARGET_TRIAGE_QUESTIONS
+from daydream.review_system1 import TARGET_TRIAGE_QUESTIONS
+from daydream.system1_triage import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS
 from research_tests.harness.cli import cli_main
 from research_tests.harness.record_projection import projection_run
 from tests.harness.dataset import run_record

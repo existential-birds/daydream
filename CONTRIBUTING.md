@@ -73,13 +73,13 @@ The focused targets, all run from the repo root:
 
 | Command | What it does |
 |---|---|
-| `make lint` | Ruff over the `Makefile` lint paths, configured in `[tool.ruff]` in [pyproject.toml](pyproject.toml) + shrinking `scripts/ruff_legacy_baseline.toml` |
+| `make lint` | Ruff over the `Makefile` lint paths, configured in `[tool.ruff]` in [pyproject.toml](pyproject.toml) with no grandfathered ignores |
 | `make typecheck` | mypy over the `Makefile` typecheck paths, configured in `[tool.mypy]` in [pyproject.toml](pyproject.toml) |
 | `make test` | `pytest -n logical` (one worker per logical CPU) with coverage; the branch-coverage floor (`fail_under` in `pyproject.toml`) is enforced here, not in global addopts — a bare or targeted `pytest` run stays plain |
 | `make deadcode` | vulture dead-code scan over the package and its tests |
-| `make complexity` | `complexipy` cognitive complexity ratchet against `complexipy-snapshot.json` (`[tool.complexipy]` in [pyproject.toml](pyproject.toml)) |
-| `make import-lint` | `import-linter` package-boundary and acyclic-siblings contracts (`[tool.importlinter]` in [pyproject.toml](pyproject.toml)) |
-| `make arch-lint` | AST anti-slop ratchets and prod-only `vulture` via `scripts/check_architecture.py` against `scripts/architecture_baseline.json` |
+| `make complexity` | `complexipy` cognitive complexity cap with no snapshot allowlist (`[tool.complexipy]` in [pyproject.toml](pyproject.toml)) |
+| `make import-lint` | `import-linter` package-boundary, layers and acyclic-siblings contracts (`[tool.importlinter]` in [pyproject.toml](pyproject.toml)) |
+| `make arch-lint` | AST anti-slop rules and prod-only `vulture` via `scripts/check_architecture.py` (its baseline `scripts/architecture_baseline.json` is empty) |
 | `make coverage-report` | checks that `coverage.xml` exists after `make test`; the measurement + ratchet procedure is in [docs/coverage.md](docs/coverage.md) |
 | `make actionlint` | actionlint over `.github/workflows/*.yml` plus the packaged workflow templates |
 | `make lockcheck` | `uv lock --check` — fails if `uv.lock` is out of sync with `pyproject.toml` |
@@ -126,7 +126,7 @@ select the operator's dataset or credentials. Production defaults are unchanged.
 
 ## Conventions
 
-- **Ruff, complexity, boundaries & AST ratchets** — rules, complexity caps, and import contracts live in [pyproject.toml](pyproject.toml) and `scripts/check_architecture.py`; pre-existing debt is grandfathered in shrinking baselines (`scripts/ruff_legacy_baseline.toml`, `complexipy-snapshot.json`, `scripts/architecture_baseline.json`). After removing legacy debt, run `uv run python scripts/check_architecture.py --shrink-baseline`.
+- **Ruff, complexity, boundaries & AST ratchets** — rules, complexity caps, and import contracts live in [pyproject.toml](pyproject.toml) and `scripts/check_architecture.py`. Every ratchet is at zero debt: no Ruff per-file ignores, no complexipy snapshot, no import-linter `ignore_imports`, no explicit `Any` in `daydream/`, and an empty `scripts/architecture_baseline.json`. Fix a violation instead of allowlisting it.
   `tools/harbor_export/atif/**` is vendored Harbor code outside the lint and type-check paths (see
   [tools/harbor_export/atif/NOTICE](tools/harbor_export/atif/NOTICE)); make only mechanical edits
   there.

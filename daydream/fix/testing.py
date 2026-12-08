@@ -41,79 +41,58 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from daydream.fix.models import CommandSource, UnresolvedReason
+    from daydream.fix.models import CommandSource
     from daydream.repo_config import TestConfig
 
 # Values shorter than this are not secret-shaped (``SHLVL=1``) and collide with ordinary output.
 _MIN_REDACTED_ENV_VALUE_LENGTH = 8
 _OUTPUT_LIMIT_CHARS = 512 * 1024
 _DRAIN_S = 5.0
-_MANIFESTS = ("pyproject.toml", "setup.cfg", "setup.py")
 _LOCKFILES = (("uv.lock", "uv"), ("poetry.lock", "poetry"), ("Pipfile.lock", "pipenv"), ("requirements.txt", "pip"))
 TAIL_LINES = 100
 
 
-def _argv(raw: str | None) -> tuple[str, ...] | UnresolvedReason:
-    if not raw:
-        return "missing"
-    if not raw.strip():
-        return "blank"
+def resolve_command(raw: str | None, source: CommandSource, *, cwd: Path) -> TestCommand:
+    """Parse configured text into argv and check host executability without running anything."""
+    if not raw or not raw.strip():
+        return UnresolvedCommand(reason="blank" if raw else "missing", source=source)
     try:
         argv = tuple(shlex.split(raw))
     except ValueError:
-        return "malformed"
-    return argv if argv and argv[0].strip() and not any("\0" in arg for arg in argv) else "empty-argv"
-
-
-def resolve_command(raw: str | None, source: CommandSource, *, cwd: Path) -> TestCommand:
-    """Parse configured text into argv and check host executability without running anything."""
-    argv = _argv(raw)
-    if isinstance(argv, str):
-        return UnresolvedCommand(reason=argv, source=source)
-    if not _executable(argv[0], cwd):
-        return UnresolvedCommand(reason="unavailable", source=source)
-    return ResolvedCommand(argv=argv, source=source)
-
-
-def _executable(name: str, cwd: Path) -> bool:
-    """A path-bearing name must be an executable file; a bare name must be on PATH as seen from ``cwd``."""
-    if "/" in name:
-        path = cwd / name
-        return path.is_file() and os.access(path, os.X_OK)
-    # Relative PATH entries resolve from the suite cwd, as exec does.
-    search = os.pathsep.join(str(cwd / part) for part in os.get_exec_path())
-    return shutil.which(name, path=search) is not None
+        return UnresolvedCommand(reason="malformed", source=source)
+    if not argv or not argv[0].strip() or any("\0" in arg for arg in argv):
+        return UnresolvedCommand(reason="empty-argv", source=source)
+    # A path-bearing name must be an executable file; a bare name is searched on PATH as seen from ``cwd``.
+    found = (os.access(cwd / argv[0], os.X_OK) and (cwd / argv[0]).is_file() if "/" in argv[0] else
+             shutil.which(argv[0], path=os.pathsep.join(str(cwd / part) for part in os.get_exec_path())) is not None)
+    return ResolvedCommand(argv=argv, source=source) if found else UnresolvedCommand(reason="unavailable",
+                                                                                     source=source)
 
 
 def _interpreter(root: Path) -> str | None:
-    """``.python-version`` first, then the manifest's ``requires-python``."""
+    """``.python-version`` first, then the manifest's ``requires-python``; unreadable input is unknown."""
     try:
         if (root / ".python-version").exists():
             return (root / ".python-version").read_text(encoding="utf-8").strip() or None
-        if (root / "pyproject.toml").exists():
-            value = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get(
-                "project", {}).get("requires-python")
-            return value.strip() if isinstance(value, str) and value.strip() else None
+        project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
     except (OSError, ValueError):  # TOMLDecodeError and UnicodeDecodeError are ValueErrors
         return None
-    return None
+    value = project.get("requires-python")
+    return value.strip() or None if isinstance(value, str) else None
 
 
 def package_facts(root: Path) -> PackageFacts:
     """Hash the present manifests, the first lockfile and the Python pin; unreadable input voids the digest."""
-    lock = next(((name, runner) for name, runner in _LOCKFILES if (root / name).exists()), None)
-    names = sorted({*(name for name in _MANIFESTS if (root / name).exists()),
-                    *(() if lock is None else (lock[0],)),
-                    *((".python-version",) if (root / ".python-version").exists() else ())})
-    runner = None if lock is None else lock[1]
-    entries: dict[str, str] = {}
-    for name in names:
-        try:
-            entries[name] = hashlib.sha256(name.encode() + b"\0" + (root / name).read_bytes()).hexdigest()
-        except OSError:
-            return PackageFacts(runner=runner, interpreter=_interpreter(root), config_digest=None)
-    digest = hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return PackageFacts(runner=runner, interpreter=_interpreter(root), config_digest=digest)
+    lock = next(((name, runner) for name, runner in _LOCKFILES if (root / name).exists()), (None, None))
+    names = sorted(name for name in {"pyproject.toml", "setup.cfg", "setup.py", ".python-version", lock[0]}
+                   if name is not None and (root / name).exists())
+    try:
+        entries = {name: hashlib.sha256(name.encode() + b"\0" + (root / name).read_bytes()).hexdigest()
+                   for name in names}
+        digest: str | None = hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
+    except OSError:
+        digest = None
+    return PackageFacts(runner=lock[1], interpreter=_interpreter(root), config_digest=digest)
 
 
 def resolve_recipe(cli_command: str | None, config: TestConfig, *, repo: Path) -> TestRecipe:
@@ -128,12 +107,11 @@ def recipe_prompt(prompt: str, recipe: TestRecipe) -> str:
     """Append the host-resolved recipe facts a fix or verify turn may rely on."""
     command = (" ".join(recipe.command.argv) if isinstance(recipe.command, ResolvedCommand)
                else "unresolved (no test command is configured)")
-    suites = ", ".join(recipe.required_suites) or "none declared"
     return (f"{prompt}\n\nTEST RECIPE (host-resolved facts for this run):\n"
             f"- Authoritative command: `{command}`\n"
             f"- Runner: `{recipe.package.runner or 'unresolved'}`\n"
             f"- Interpreter: `{recipe.package.interpreter or 'unresolved'}`\n"
-            f"- Declared required suites: {suites}\n"
+            f"- Declared required suites: {', '.join(recipe.required_suites) or 'none declared'}\n"
             "A passed targeted check (a `-k` selector, a single file) never satisfies a declared required "
             "suite; only a passing run of the authoritative command does. Turns still do not install "
             "dependencies, download packages, or repair the environment.")
@@ -158,7 +136,6 @@ def redact_test_output(output: str, env: dict[str, str] | None = None) -> str:
 @dataclass(frozen=True)
 class Execution:
     """One bounded host command: exit status, timeout, capped output."""
-
     exit_status: int
     timed_out: bool
     output: str
@@ -170,19 +147,14 @@ class Execution:
 
 
 async def _pump(stream: asyncio.StreamReader | None, chunks: list[str]) -> bool:
-    """Decode one pipe into the shared capped buffer; return whether output was dropped."""
-    if stream is None:
-        return False
-    decoder, dropped = codecs.getincrementaldecoder("utf-8")(errors="replace"), False
-    while True:
+    decoder, dropped, data = codecs.getincrementaldecoder("utf-8")(errors="replace"), False, b"-"
+    while stream is not None and data:
         data = await stream.read(64 * 1024)
         text = decoder.decode(data, final=not data)
         room = _OUTPUT_LIMIT_CHARS - sum(map(len, chunks))
         dropped = dropped or len(text) > room
-        if text[:room]:
-            chunks.append(text[:room])
-        if not data:
-            return dropped
+        chunks.append(text[:room])
+    return dropped
 
 
 async def run_command(argv: tuple[str, ...], *, cwd: Path, wall_s: float) -> Execution:
@@ -193,11 +165,10 @@ async def run_command(argv: tuple[str, ...], *, cwd: Path, wall_s: float) -> Exe
                                                     stderr=asyncio.subprocess.PIPE, start_new_session=True)
         chunks: list[str] = []
         pumps = asyncio.gather(_pump(proc.stdout, chunks), _pump(proc.stderr, chunks))
-        timed_out = False
         try:
-            status = await asyncio.wait_for(proc.wait(), wall_s)
+            status, timed_out = await asyncio.wait_for(proc.wait(), wall_s), False
         except TimeoutError:
-            timed_out = True
+            timed_out, phase.stop_reason = True, "timed_out"
             with contextlib.suppress(ProcessCleanupTimeout):  # still a timed-out run, not a spawn failure
                 await terminate_process(proc)
             status = -1 if proc.returncode is None else proc.returncode
@@ -209,8 +180,6 @@ async def run_command(argv: tuple[str, ...], *, cwd: Path, wall_s: float) -> Exe
             dropped = any(await asyncio.wait_for(pumps, timeout=_DRAIN_S))
         except TimeoutError:
             dropped = True
-        if timed_out:
-            phase.stop_reason = "timed_out"
         return Execution(status, timed_out, redact_test_output("".join(chunks), env), dropped)
 
 
@@ -224,10 +193,7 @@ def head_sha(repo: Path) -> str:
 
 async def run_suite(repo: Path, recipe: TestRecipe, *, session_id: str, tree_key: Callable[[], str]) -> TestRun:
     """Run the canonical command once and bind the outcome to the tree it ran over."""
-    before = tree_key()
-    command = recipe.command
-    if isinstance(command, ResolvedCommand):
-        command = resolve_command(shlex.join(command.argv), command.source, cwd=repo)
+    before, command = tree_key(), recipe.command
     if isinstance(command, UnresolvedCommand):
         return TestBlocked(command=command, tree_key=before)
     key = ExecutionKey(session_id=session_id, argv=command.argv, package=recipe.package, tree_key=before,
@@ -236,8 +202,7 @@ async def run_suite(repo: Path, recipe: TestRecipe, *, session_id: str, tree_key
         result = await run_command(command.argv, cwd=repo, wall_s=recipe.wall_s)
     except (OSError, ValueError):
         return TestBlocked(command=UnresolvedCommand(reason="spawn-failed", source=command.source), tree_key=before)
-    after = tree_key()
     if result.passed:
-        return TestPassed(key=key, output_tree_key=after, truncated=result.truncated)
-    return TestFailed(key=key, output_tree_key=after, output=result.output,
+        return TestPassed(key=key, output_tree_key=tree_key(), truncated=result.truncated)
+    return TestFailed(key=key, output_tree_key=tree_key(), output=result.output,
                       outcome="timed-out" if result.timed_out else "truncated" if result.truncated else "failed")

@@ -15,7 +15,6 @@ dependencies = [
     "pydantic>=2.14.4",
     "httpx>=0.29.0",
     "PyJWT>=2.15.0",
-    "jsonschema>=4.0",
     # Held at 0.25.2: 0.26.0 has a native Point-getter use-after-free that
     # SIGSEGVs the process (py-tree-sitter#472); the fix (py-tree-sitter#466) is
     # merged upstream but not yet released. Loosen this pin once a fixed version
@@ -25,7 +24,6 @@ dependencies = [
     "tree-sitter-typescript==0.23.2",
     "tree-sitter-go==0.25.0",
     "tree-sitter-rust==0.24.2",
-    "pyyaml>=6.0.4",
     "opentelemetry-api>=1.45.2,<2",
     "opentelemetry-sdk>=1.42,<2",
     "opentelemetry-exporter-otlp-proto-common>=1.42,<2",
@@ -40,7 +38,7 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "pytest-xdist>=3.6",
     "ruff>=0.17.6",
-    "types-jsonschema>=4.26.0.20261006",  # tracked to jsonschema 4.26.x
+    "pyyaml>=6.0.4",  # workflow-template tests parse YAML; runtime YAML lives in daydream-improve
     "types-pyyaml>=6.0.12.20261113",
     "types-protobuf>=7.35.1.20261122",
     "pytest-cov==7.1.0",  # exact pin: fail_under comparisons depend on reproducible coverage tool behavior (#932)
@@ -80,6 +78,8 @@ include = [
 
 [tool.mypy]
 python_version = "3.14"
+# Typed Pydantic __init__ signatures, so model classes carry no implicit explicit-Any (#2070).
+plugins = ["pydantic.mypy"]
 strict = true
 warn_unreachable = true
 enable_error_code = [
@@ -100,6 +100,15 @@ mypy_path = [
     "packages/daydream-research/tests",
 ]
 
+
+[tool.pydantic-mypy]
+init_typed = true
+init_forbid_extra = true
+
+[[tool.mypy.overrides]]
+# Core is fully typed: no explicit Any in daydream (#2070).
+module = ["daydream", "daydream.*"]
+disallow_any_explicit = true
 
 [[tool.mypy.overrides]]
 # No types-huggingface_hub exists on PyPI (verified); boundary stays Any-typed.
@@ -125,7 +134,6 @@ module = [
 disallow_untyped_defs = false
 
 [tool.ruff]
-extend = "scripts/ruff_legacy_baseline.toml"
 target-version = "py314"
 line-length = 120
 
@@ -138,12 +146,12 @@ select = [
 ignore = ["TRY003", "PLR2004"]
 
 [tool.ruff.lint.mccabe]
-max-complexity = 10
+max-complexity = 8
 
 [tool.ruff.lint.pylint]
-max-branches = 10
+max-branches = 8
 max-args = 6
-max-statements = 45
+max-statements = 40
 max-returns = 5
 
 [tool.ruff.lint.flake8-type-checking]
@@ -156,7 +164,9 @@ combine-as-imports = true
 
 [tool.complexipy]
 paths = ["daydream", "packages"]
-max-complexity-allowed = 15
+max-complexity-allowed = 12
+# Zero allowlist: a snapshot file is never honoured (#2070).
+snapshot-ignore = true
 quiet = false
 failed = true
 
@@ -214,16 +224,26 @@ type = "acyclic_siblings"
 ancestors = ["daydream"]
 depth = 0
 broken_contract_guidance = "Break the import cycle by moving shared types to a leaf module or inverting the dependency; never add new ignore_imports."
-ignore_imports = [
-    # Wave 1: core run API (#2059)
-    "daydream.run_context -> daydream.agent",  # #2059
-    # Wave 1: UI simplification (#2061)
-    "daydream.ui.stream -> daydream.backends",  # #2061/#2062
-    "daydream.ui.stream -> daydream.run_context",  # #2061
-    # Wave 2: backends, host tools, agent (#2062)
-    "daydream.hosted_review -> daydream.backends",  # #2062
-    "daydream.review_budget -> daydream.backends.lifecycle",  # #2062/#2065
+
+[[tool.importlinter.contracts]]
+name = "core layers are unidirectional"
+type = "layers"
+containers = ["daydream"]
+layers = [
+    # entry points and run dispatch
+    "__main__ : cli : runner",
+    # flows: deep review, fix loop, committed review, run capture
+    "commands : committed_review : deep : fix : review_planning : run_artifacts : run_record",
+    # review program, agent runner and workspace
+    "agent : agent_attempt : bot_setup : review_engine : review_enrichments : review_scheduler : review_system1 : review_system1_hooks : run_context : run_session : workspace",
+    # evidence, UI, backends and review models
+    "agent_stream : artifacts : backends : committed_review_model : committed_review_prompts : evidence : findings : first_message_context : hooks : observability : prompt_budget : reconcile : review_admission : review_output : review_publish : review_stage_inputs : run_spec : system1 : system1_triage : ui",
+    # Git, GitHub, budgets, host tools and retry
+    "diagnostics : generated_files : git : github_app : host_tool_state : host_tools : pricing : remote_ci : retry : review_budget : review_profile : review_result",
+    # leaf utilities and configuration
+    "bot_identity : clock : config : diff_parser : file_group_budget : json_utils : output_schema : process_teardown : prompts : redaction : redaction_filters : repo_config : repository_paths : severity : templates : tree_sitter_index",
 ]
+broken_contract_guidance = "A lower layer must never import a higher one: move the shared type down a layer or invert the dependency; never add ignore_imports."
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "packages"]
@@ -255,8 +275,8 @@ relative_files = true
 source = ["daydream", "daydream_backend_antigravity", "daydream_improve", "daydream_research"]
 
 [tool.coverage.report]
-# measured 90.59% at 060e463f on 2026-10-12; ratchet via docs/coverage.md
-fail_under = 90
+# measured 93.40% at db9512a5 on 2026-12-08 (linux, CPython 3.14.10, make test); ratchet via docs/coverage.md
+fail_under = 93
 
 [tool.coverage.xml]
 output = "coverage.xml"

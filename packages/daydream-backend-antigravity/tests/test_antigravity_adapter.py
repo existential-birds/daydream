@@ -32,14 +32,16 @@ from daydream.backends import (
     UsageEvent,
     create_backend,
 )
-from daydream.backends.lifecycle import LifecycleCollector
+from daydream.backends.driver import LifecycleCollector
 from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from pydantic import JsonValue
+
 _FORMAT = ("--input-format", "stream-json", "--output-format", "stream-json")
-_SCHEMA = {
+_SCHEMA: dict[str, JsonValue] = {
     "type": "object",
     "properties": {"bug_found": {"type": "boolean"}, "line": {"type": "integer"}, "summary": {"type": "string"}},
     "required": ["bug_found", "line", "summary"], "additionalProperties": False,
@@ -410,10 +412,8 @@ async def test_host_tool_turn_settles_on_the_accepted_submission(
 
     result = events[-1]
     assert isinstance(result, ResultEvent)
-    assert result.structured_output == {"accepted": True}
-    assert accepted == [submission]
-    assert binding.native_settled
-    assert binding.cleanup_complete
+    assert (result.structured_output, accepted) == ({"accepted": True}, [submission])
+    assert (binding.native_settled, binding.cleanup_complete) == (True, True)
     # The rejected and accepted host calls and agy's three own reads; the transcript's host call is not charged again.
     assert (binding.calls, binding.rejections, binding.budget.charged) == (2, 1, 5)
     snapshot = lifecycle.finalize()
@@ -427,8 +427,7 @@ async def test_host_tool_turn_settles_on_the_accepted_submission(
     files, environment = replay.run_files[0], replay.spawner.kwargs[1]["env"]
     bearer = json.loads(files[".agents/mcp_config.json"])["mcpServers"]["daydream"]["headers"]["Authorization"]
     token = bearer.removeprefix("Bearer ")
-    assert token
-    assert token != bearer
+    assert token not in ("", bearer)
     exposed = (*argv, *environment.values(), replay.spawner.procs[1].stdin.data.decode(),
                *(text for name, text in files.items() if name != ".agents/mcp_config.json"))
     assert not any(token in text for text in exposed)

@@ -27,9 +27,8 @@ from daydream.backends import (
     RequestControls,
     RequestEvent,
 )
-from daydream.backends.driver import SpawnSpec, SubprocessJsonlDriver, selection_identity
+from daydream.backends.driver import SpawnSpec, SubprocessJsonlDriver, current_lifecycle, selection_identity
 from daydream.backends.host_endpoint import McpHostEndpoint, exempt_loopback_from_proxy
-from daydream.backends.lifecycle import current_lifecycle
 from daydream.prompts.grounding import NO_SHELL_SEARCH_GUIDANCE
 from daydream_backend_antigravity.codec import AgyCodec, AntigravityError
 from daydream_backend_antigravity.run_directory import MCP_PERMISSION_SETTINGS, McpServer, create_run_directory

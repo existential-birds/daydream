@@ -20,7 +20,7 @@ from daydream.git.models import (
 )
 
 if TYPE_CHECKING:
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 
 def _budget() -> GitHubRequestBudget:
@@ -66,7 +66,7 @@ def test_client_maps_failures_retries_only_reads_and_follows_links(monkeypatch: 
     assert seen[-2:] == ["GET /list?per_page=100", "GET /list?page=2"]
 
 
-async def test_bounded_reads_fail_closed_at_shape_and_limit_boundaries(fake_gh: FakeGh) -> None:
+async def test_bounded_reads_fail_closed_at_shape_and_limit_boundaries(fake_gh: FakeGitHubClient) -> None:
     """Pagination limits, envelopes, capacity, budgets and absence are never read as a complete or empty answer."""
     client = GitHubClient()
     with pytest.raises(GitError, match="pagination limits must be positive"):
@@ -75,7 +75,7 @@ async def test_bounded_reads_fail_closed_at_shape_and_limit_boundaries(fake_gh: 
     with pytest.raises(DeadlineExpired):
         await client.aget("user", budget=GitHubRequestBudget(deadline=0.0, per_request_seconds=1.0,
                                                              monotonic=lambda: 1.0))
-    assert fake_gh.requests() == []
+    assert fake_gh.records == []
 
     for index, (response, expected_error) in enumerate([
         ({"total_count": 2, "workflows": [{"id": 1}]}, "incomplete"),
@@ -86,7 +86,7 @@ async def test_bounded_reads_fail_closed_at_shape_and_limit_boundaries(fake_gh: 
         fake_gh.set_response("GET", endpoint, response)
         with pytest.raises(GitError, match=expected_error):
             await client.bounded_pages(endpoint, envelope="workflows", limits=GitHubPageLimits(), budget=_budget())
-        assert len(fake_gh.requests()) == index + 1
+        assert len(fake_gh.records) == index + 1
 
     endpoint = "repos/acme/widgets/commits/" + "f" * 40 + "/statuses"
     for page in (1, 2):
@@ -94,7 +94,7 @@ async def test_bounded_reads_fail_closed_at_shape_and_limit_boundaries(fake_gh: 
     with pytest.raises(GitError, match="pagination limit"):
         await client.bounded_pages(endpoint, envelope=None, limits=GitHubPageLimits(per_page=2, max_pages=2),
                                    budget=_budget())
-    assert len(fake_gh.requests()) == 6
+    assert len(fake_gh.records) == 6
 
     # The async read maps statuses through the same typed errors as the sync client.
     protection = "repos/acme/widgets/branches/main/protection/required_status_checks"

@@ -16,7 +16,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from daydream.bot_identity import bot_login_matches
-from daydream.git.github import GHReviewResponse, GitHubClient
+from daydream.git.github import GHComparison, GHReviewResponse, GitHubClient
 from daydream.git.models import GitError, GitHubAuth
 from daydream.review_output import render_github_review_context
 from daydream.review_publish import placement as _lookup
@@ -33,7 +33,6 @@ from daydream.review_publish.models import (
     PRInfo,
     PublishFailed,
     PublishResult,
-    ReviewEvent,
     ReviewFinding,
     ReviewRenderers,
     SummaryContext,
@@ -62,7 +61,6 @@ _UNFINISHED_NOTICE = re.compile(
 @dataclass(frozen=True)
 class ReviewSubmission:
     """One authorized review: its target, placed new findings and host-owned context."""
-
     pr: PRInfo
     placements: tuple[FindingPlacement, ...]
     run_info: str
@@ -116,11 +114,11 @@ def submit_review(client: GitHubClient, submission: ReviewSubmission) -> Publish
     comments = [{"path": placement.finding.path, "line": placement.posted_line, "side": "RIGHT",
                  "body": submission.renderers.comment_body(placement)}
                 for placement in placements if isinstance(placement, InlineComment)]
-    event = ReviewEvent.APPROVE if submission.approve else ReviewEvent.COMMENT
+    event = "APPROVE" if submission.approve else "COMMENT"
     try:
         response = GHReviewResponse.model_validate(client.post(
             f"/repos/{pr.slug}/pulls/{pr.number}/reviews",
-            {"event": event.value, "commit_id": pr.head_sha, "body": body, "comments": comments}))
+            {"event": event, "commit_id": pr.head_sha, "body": body, "comments": comments}))
     except (GitError, ValueError):
         posted = sum(isinstance(placement, FileComment) for placement in placements)
         already = f" {posted} file-level comment(s) were already posted." if posted else ""
@@ -146,32 +144,33 @@ def superseding_notice(client: GitHubClient, pr: PRInfo, *, author: str, console
     except (GitError, ValueError) as exc:
         print_warning(console, f"Could not check earlier review notices; an unfinished notice may remain ({exc}).")
         return None
-    for review in sorted(reviews, key=lambda item: item.id, reverse=True):
-        body, commit = review.body or "", review.commit_id
-        if (commit is None or DAYDREAM_FOOTER_PREFIX not in body
-                or not bot_login_matches(review.user.login if review.user else None, author)):
-            continue
-        if commit == pr.head_sha or _github_ancestor(client, pr, commit):
-            if not _UNFINISHED_NOTICE.search(body):
-                return None
-            return (f"✅ **Review complete.** No findings in the complete review of `{pr.head_sha[:7]}`; "
-                    f"this supersedes the earlier unfinished review notice for `{commit[:7]}`.")
-    return None
+    latest = next((review for review in sorted(reviews, key=lambda item: item.id, reverse=True)
+                   if _own_notice_on_head(client, pr, review, author)), None)
+    if latest is None or latest.commit_id is None or not _UNFINISHED_NOTICE.search(latest.body or ""):
+        return None
+    return (f"✅ **Review complete.** No findings in the complete review of `{pr.head_sha[:7]}`; "
+            f"this supersedes the earlier unfinished review notice for `{latest.commit_id[:7]}`.")
+
+
+def _own_notice_on_head(client: GitHubClient, pr: PRInfo, review: GHReviewResponse, author: str) -> bool:
+    commit = review.commit_id
+    return (commit is not None and DAYDREAM_FOOTER_PREFIX in (review.body or "")
+            and bot_login_matches(review.user.login if review.user else None, author)
+            and (commit == pr.head_sha or _github_ancestor(client, pr, commit)))
 
 
 def _github_ancestor(client: GitHubClient, pr: PRInfo, commit: str) -> bool:
     """Ask GitHub, since a posting run may have no checkout; unknown commits are not ancestors."""
     try:
-        comparison = client.get(f"/repos/{pr.slug}/compare/{commit}...{pr.head_sha}")
-    except GitError:
+        return GHComparison.model_validate(client.get(f"/repos/{pr.slug}/compare/{commit}...{pr.head_sha}")).status \
+            == "ahead"
+    except (GitError, ValueError):
         return False
-    return isinstance(comparison, dict) and comparison.get("status") == "ahead"
 
 
 @dataclass(frozen=True)
 class PublishPolicy:
     """Who may be superseded, whether to ask first, and an optional pre-write target check."""
-
     author: str | None = None
     complete: bool = True
     has_findings: bool = False
@@ -191,6 +190,12 @@ def publish_review(client: GitHubClient, submission: ReviewSubmission, policy: P
             print_info(console, f"No new findings to post on PR #{pr.number}.")
             return NothingToPost()
         submission = replace(submission, review_summary=notice)
+    return _confirm_and_submit(client, submission, policy, console)
+
+
+def _confirm_and_submit(client: GitHubClient, submission: ReviewSubmission, policy: PublishPolicy,
+                        console: Console) -> PublishResult:
+    pr = submission.pr
     kinds = Counter(placement.kind for placement in submission.placements)
     print_info(console, f"PR #{pr.number}: {kinds['inline']} inline, {kinds['file']} file-level, "
                         f"{kinds['body']} folded into body" + (" — will post event: APPROVE"
@@ -234,7 +239,6 @@ def bot_login(explicit: str | None, console: Console) -> str | None:
 @dataclass(frozen=True)
 class SealedReview:
     """What a sealed live review publishes, before placement."""
-
     findings: tuple[ReviewFinding, ...]
     run_info: str
     renderers: ReviewRenderers = DEFAULT_RENDERERS
@@ -251,7 +255,6 @@ class LiveTarget:
 
     ``git`` holds the reviewed objects; ``publication_dir`` is the checkout PR lookups run in.
     """
-
     git: GitRepo
     publication_dir: Path
     pr_number: int | None = None

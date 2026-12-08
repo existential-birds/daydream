@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import logging
 import tomllib
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -35,8 +34,6 @@ type Positive = Annotated[int, Field(gt=0)]
 
 
 class StrictModel(BaseModel):
-    """Frozen, closed, non-coercing configuration model."""
-
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
@@ -75,8 +72,6 @@ class TestConfig(StrictModel):
 
 
 class ImproveGitHubConfig(StrictModel):
-    """Improve issue publication requires an explicit opt-in."""
-
     publish_issues: bool = False
 
 
@@ -116,7 +111,7 @@ class RepoConfig(StrictModel):
     workspace: WorkspaceConfig = WorkspaceConfig()
 
 
-def load_toml_or_empty(path: Path) -> dict[str, Any]:
+def load_toml_or_empty(path: Path) -> dict[str, object]:
     """Read optional TOML for lenient callers (pricing, manifests): absent or malformed files give {}."""
     try:
         return _load_toml(path)
@@ -125,7 +120,7 @@ def load_toml_or_empty(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _load_toml(path: Path) -> dict[str, Any]:
+def _load_toml(path: Path) -> dict[str, object]:
     if not path.is_file():
         return {}
     try:
@@ -135,24 +130,24 @@ def _load_toml(path: Path) -> dict[str, Any]:
         raise ValueError(f"Malformed TOML in {path.name}: {exc}") from exc
 
 
-def _merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+def _table(value: object) -> dict[str, object]:
+    return value if isinstance(value, dict) else {}
+
+
+def _merge(base: dict[str, object], override: dict[str, object]) -> dict[str, object]:
     """Merge tables recursively; any non-table value in ``override`` replaces the base value."""
     merged = dict(base)
     for key, value in override.items():
         current = merged.get(key)
-        if isinstance(value, Mapping) and isinstance(current, Mapping):
-            merged[key] = _merge(current, value)
-        else:
-            merged[key] = value
+        both = isinstance(value, dict) and isinstance(current, dict)
+        merged[key] = _merge(_table(current), _table(value)) if both else value
     return merged
 
 
 def load_repo_config(root: Path) -> RepoConfig:
     """Parse ``root``'s policy once; neither file present yields the defaults."""
-    tool = _load_toml(root / "pyproject.toml").get("tool", {})
-    base = tool.get("daydream", {}) if isinstance(tool, dict) else {}
-    settings = _merge(base if isinstance(base, dict) else {}, _load_toml(root / ".daydream.toml"))
+    base = _table(_table(_load_toml(root / "pyproject.toml").get("tool")).get("daydream"))
     try:
-        return RepoConfig.model_validate(settings)
+        return RepoConfig.model_validate(_merge(base, _load_toml(root / ".daydream.toml")))
     except ValidationError as exc:
         raise ValueError(f"Invalid daydream settings in .daydream.toml or [tool.daydream]: {exc}") from exc

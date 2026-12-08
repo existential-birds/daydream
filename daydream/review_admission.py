@@ -5,6 +5,7 @@ A rejected batch changes nothing and names each distinct violation; an installed
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, assert_never
 
 from pydantic import TypeAdapter
@@ -26,20 +27,21 @@ from daydream.committed_review_model import (
     TargetSubmission,
     VerdictSubmission,
 )
-from daydream.host_tools import _MAX_REJECTION_BYTES, HostToolRejected
+from daydream.host_tool_state import MAX_REJECTION_BYTES, HostToolRejected
 from daydream.redaction import redact_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from daydream.committed_review_model import AttemptKind, ReviewTarget
-    from daydream.committed_review_telemetry import EvidenceContext
     from daydream.host_tools import HostToolBinding
-    from daydream.review_source_refs import SourceResolver
-    from daydream.review_stage_inputs import StageInputs
+    from daydream.review_stage_inputs import SourceResolver, StageInputs
 
 
 _VERDICT: TypeAdapter[ChallengeVerdict] = TypeAdapter(ChallengeVerdict)
+# The ``(trajectory_id, invocation_id)`` of the evidence document an admission came from.
+type EvidenceContext = tuple[str | None, str | None]
+NO_CONTEXT: EvidenceContext = (None, None)
 
 
 @dataclass
@@ -54,7 +56,11 @@ class Attempt:
     judged: set[str] = field(default_factory=set)
     admitted_claims: list[str] = field(default_factory=list)
     progress: int = 0
-    origin: Callable[[], EvidenceContext] | None = None
+    origin: Callable[[], EvidenceContext] = lambda: NO_CONTEXT
+
+    def bound(self) -> HostToolBinding:
+        assert self.binding is not None
+        return self.binding
 
 
 class ReviewTables:
@@ -79,127 +85,128 @@ class Batch:
     claims: list[tuple[ClaimSubmission, ClaimPayload]] = field(default_factory=list)
     refused: dict[str, list[str]] = field(default_factory=dict)
 
-    def check(self, label: str, run: object) -> None:
+    def check(self, label: str, run: Callable[[], None]) -> None:
         """Run one item's check; a rejection is counted under its message, never stopping the others."""
         try:
-            run()  # type: ignore[operator]
+            run()
         except HostToolRejected as exc:
             self.refused.setdefault(str(exc), []).append(repr(redact_text(label)[:160]))
 
     def raise_refused(self) -> None:
-        if not self.refused:
-            return
-
         def text(ids: int) -> str:
             return "; ".join(f"{message} ({len(items)} item{'s' * (len(items) > 1)}"
                              f"{': ' + ', '.join(items[:ids]) if ids else ''})"
                              for message, items in self.refused.items())
 
-        message = text(3)
-        raise HostToolRejected(message if len(message.encode()) <= _MAX_REJECTION_BYTES else text(0))
+        if self.refused:
+            message = text(3)
+            raise HostToolRejected(message if len(message.encode()) <= MAX_REJECTION_BYTES else text(0))
+
+
+@dataclass
+class _Validation:
+    review: ReviewTables
+    attempt: Attempt
+    sources: SourceResolver
+    batch: Batch = field(default_factory=Batch)
+    updated: set[str] = field(default_factory=set)
+
+    def decide(self, submitted: TargetSubmission) -> None:
+        target_id, attempt_id = submitted.target_id, self.attempt.attempt_id
+        if target_id not in self.attempt.targets:
+            raise HostToolRejected("targets.target_id: decide only this assignment's targets; a file split into "
+                                   "hunks is decided by its part ids")
+        if target_id in self.batch.decisions or target_id in self.review.decisions:
+            raise HostToolRejected("targets.target_id: already decided; each target is decided once and earlier "
+                                   "decisions are final")
+        if submitted.status == "not_reviewed":
+            if not submitted.reason.strip():
+                raise HostToolRejected("targets.reason: explain unfinished work")
+            self.batch.decisions[target_id] = NotReviewedDecision(reason=submitted.reason, attempt_id=attempt_id)
+            return
+        options = self.review.targets[target_id].source_options
+        selectors = submitted.evidence_refs or [AssignedSelector(source_id=ref.source_id, basis="supplied_diff",
+                                                                 source_range=None) for ref in options[:MAX_REFS]]
+        refs = self.sources.resolve(selectors, own=frozenset(ref.source_id for ref in options))
+        self.batch.decisions[target_id] = ReviewedDecision(reason=submitted.reason, evidence_refs=refs,
+                                                           attempt_id=attempt_id)
+
+    def judge(self, submitted: VerdictSubmission) -> None:
+        uid, duplicate_of = submitted.uid, submitted.duplicate_of
+        claim = self.review.claims.get(uid)
+        if (claim is None or uid in self.batch.verdicts or uid in self.attempt.judged
+                or self.attempt.claims.get(uid) != submitted.revision or claim.revision != submitted.revision):
+            raise HostToolRejected("verdicts: judge each assigned uid at its current revision at most once")
+        if not submitted.grounds.strip():
+            raise HostToolRejected("verdicts.grounds: retain substantive counterevidence or uncertainty")
+        if (submitted.verdict == "duplicate") != (duplicate_of is not None):
+            raise HostToolRejected("verdicts.duplicate_of: name the retained claim a duplicate restates, and only then")
+        if duplicate_of is not None and (duplicate_of not in self.review.claims or uid in self._chain(duplicate_of)):
+            raise HostToolRejected("verdicts.duplicate_of: name another retained claim that is not itself its "
+                                   "duplicate")
+        refs = self.sources.resolve(submitted.evidence_refs) if submitted.evidence_refs else claim.payload.evidence_refs
+        self.batch.verdicts[uid] = _VERDICT.validate_python({
+            "verdict": submitted.verdict, "uid": uid, "revision": submitted.revision, "grounds": submitted.grounds,
+            "evidence_refs": refs, "attempt_id": self.attempt.attempt_id,
+            **({} if duplicate_of is None else {"duplicate_of": duplicate_of})})
+
+    def _chain(self, uid: str) -> set[str]:
+        """*uid* and every claim its duplicate verdicts lead to, counting this batch's verdicts as recorded."""
+        chain: set[str] = set()
+        current: str | None = uid
+        while current is not None and current not in chain:
+            chain.add(current)
+            claim = self.review.claims[current]
+            latest = self.batch.verdicts.get(current) or (claim.verdicts[-1] if claim.disposition == "duplicate"
+                                                          else None)
+            current = latest.duplicate_of if isinstance(latest, DuplicateVerdict) else None
+        return chain
+
+    def claim(self, submitted: ClaimSubmission) -> None:
+        proposed = submitted.payload
+        if proposed.file not in self.review.files:
+            raise HostToolRejected("claim.payload.file: choose a file from the changed-target inventory")
+        refs = self.sources.resolve(proposed.evidence_refs)
+        payload = ClaimPayload(**{**proposed.model_dump(exclude={"evidence_refs"}), "evidence_refs": refs})
+        if payload.line is not None and not any(ref.path == payload.file and ref.source_range is not None
+                                                and ref.source_range.covers(payload.line) for ref in refs):
+            raise HostToolRejected("claim.payload.line: choose a line inside a cited source_range of the claim's file")
+        if submitted.uid:
+            self._revision(submitted)
+        elif submitted.revision != 0:
+            raise HostToolRejected('claims: a new claim uses uid="" and revision=0')
+        elif any(retained.payload == payload for retained in self.review.claims.values()) or any(
+                pending == payload for _, pending in self.batch.claims):
+            raise HostToolRejected("claim.payload: a retained claim already states exactly this claim; omit it")
+        self.batch.claims.append((submitted, payload))
+
+    def _revision(self, submitted: ClaimSubmission) -> None:
+        existing = self.review.claims.get(submitted.uid)
+        if (submitted.uid in self.updated or existing is None or existing.revision != submitted.revision
+                or self.attempt.claims.get(submitted.uid) != submitted.revision):
+            raise HostToolRejected("claim.uid/revision: revise a claim assigned to this work at its current "
+                                   "revision, at most once per submission")
+        self.updated.add(submitted.uid)
 
 
 def validate(review: ReviewTables, attempt: Attempt, submission: DiscoverySubmission | ChallengeSubmission,
              sources: SourceResolver) -> Batch:
     """Check every item of a submission against current review state and the frozen sources."""
-    batch = Batch()
+    run = _Validation(review, attempt, sources)
+    batch = run.batch
     match submission:
         case DiscoverySubmission(targets=targets):
             for target in targets:
-                batch.check(target.target_id, lambda t=target: _decide(review, attempt, t, sources, batch))
+                batch.check(target.target_id, partial(run.decide, target))
         case ChallengeSubmission(verdicts=verdicts):
             for verdict in verdicts:
-                batch.check(verdict.uid, lambda v=verdict: _judge(review, attempt, v, sources, batch))
+                batch.check(verdict.uid, partial(run.judge, verdict))
         case _:
             assert_never(submission)
-    updated: set[str] = set()
     for index, claim in enumerate(submission.claims):
-        batch.check(claim.uid or f"claims[{index}]",
-                    lambda c=claim: _claim(review, attempt, c, sources, batch, updated))
+        batch.check(claim.uid or f"claims[{index}]", partial(run.claim, claim))
     batch.raise_refused()
     return batch
-
-
-def _decide(review: ReviewTables, attempt: Attempt, submitted: TargetSubmission, sources: SourceResolver,
-            batch: Batch) -> None:
-    target_id = submitted.target_id
-    if target_id not in attempt.targets:
-        raise HostToolRejected("targets.target_id: decide only this assignment's targets; a file split into hunks "
-                               "is decided by its part ids")
-    if target_id in batch.decisions or target_id in review.decisions:
-        raise HostToolRejected("targets.target_id: already decided; each target is decided once and earlier "
-                               "decisions are final")
-    if submitted.status == "not_reviewed":
-        if not submitted.reason.strip():
-            raise HostToolRejected("targets.reason: explain unfinished work")
-        batch.decisions[target_id] = NotReviewedDecision(reason=submitted.reason, attempt_id=attempt.attempt_id)
-        return
-    options = review.targets[target_id].source_options
-    selectors = submitted.evidence_refs or [AssignedSelector(source_id=ref.source_id, basis="supplied_diff",
-                                                             source_range=None) for ref in options[:MAX_REFS]]
-    refs = sources.resolve(selectors, own=frozenset(ref.source_id for ref in options))
-    batch.decisions[target_id] = ReviewedDecision(reason=submitted.reason, evidence_refs=refs,
-                                                  attempt_id=attempt.attempt_id)
-
-
-def _judge(review: ReviewTables, attempt: Attempt, submitted: VerdictSubmission, sources: SourceResolver,
-           batch: Batch) -> None:
-    uid = submitted.uid
-    claim = review.claims.get(uid)
-    if (claim is None or uid in batch.verdicts or uid in attempt.judged
-            or attempt.claims.get(uid) != submitted.revision or claim.revision != submitted.revision):
-        raise HostToolRejected("verdicts: judge each assigned uid at its current revision at most once")
-    if not submitted.grounds.strip():
-        raise HostToolRejected("verdicts.grounds: retain substantive counterevidence or uncertainty")
-    if (submitted.verdict == "duplicate") != (submitted.duplicate_of is not None):
-        raise HostToolRejected("verdicts.duplicate_of: name the retained claim a duplicate restates, and only then")
-    if submitted.duplicate_of is not None and (submitted.duplicate_of not in review.claims
-                                               or uid in _duplicate_chain(review, batch, submitted.duplicate_of)):
-        raise HostToolRejected("verdicts.duplicate_of: name another retained claim that is not itself its duplicate")
-    refs = sources.resolve(submitted.evidence_refs) if submitted.evidence_refs else claim.payload.evidence_refs
-    batch.verdicts[uid] = _VERDICT.validate_python({
-        "verdict": submitted.verdict, "uid": uid, "revision": submitted.revision, "grounds": submitted.grounds,
-        "evidence_refs": refs, "attempt_id": attempt.attempt_id,
-        **({"duplicate_of": submitted.duplicate_of} if submitted.duplicate_of is not None else {})})
-
-
-def _duplicate_chain(review: ReviewTables, batch: Batch, uid: str) -> set[str]:
-    """*uid* and every claim its duplicate verdicts lead to, counting this batch's verdicts as recorded."""
-    chain: set[str] = set()
-    current: str | None = uid
-    while current is not None and current not in chain:
-        chain.add(current)
-        claim = review.claims[current]
-        latest = batch.verdicts.get(current) or (claim.verdicts[-1] if claim.disposition == "duplicate" else None)
-        current = latest.duplicate_of if isinstance(latest, DuplicateVerdict) else None
-    return chain
-
-
-def _claim(review: ReviewTables, attempt: Attempt, submitted: ClaimSubmission, sources: SourceResolver, batch: Batch,
-           updated: set[str]) -> None:
-    proposed = submitted.payload
-    if proposed.file not in review.files:
-        raise HostToolRejected("claim.payload.file: choose a file from the changed-target inventory")
-    refs = sources.resolve(proposed.evidence_refs)
-    payload = ClaimPayload(**{**proposed.model_dump(exclude={"evidence_refs"}), "evidence_refs": refs})
-    line = payload.line
-    if line is not None and not any(ref.path == payload.file and ref.source_range is not None
-                                    and ref.source_range.start <= line <= ref.source_range.end for ref in refs):
-        raise HostToolRejected("claim.payload.line: choose a line inside a cited source_range of the claim's file")
-    if not submitted.uid:
-        if submitted.revision != 0:
-            raise HostToolRejected('claims: a new claim uses uid="" and revision=0')
-        if any(retained.payload == payload for retained in review.claims.values()) or any(
-                pending == payload for _, pending in batch.claims):
-            raise HostToolRejected("claim.payload: a retained claim already states exactly this claim; omit it")
-    else:
-        existing = review.claims.get(submitted.uid)
-        if (submitted.uid in updated or existing is None or attempt.claims.get(submitted.uid) != submitted.revision
-                or existing.revision != submitted.revision):
-            raise HostToolRejected("claim.uid/revision: revise a claim assigned to this work at its current "
-                                   "revision, at most once per submission")
-        updated.add(submitted.uid)
-    batch.claims.append((submitted, payload))
 
 
 def apply_verdicts(review: ReviewTables, batch: Batch) -> dict[str, Claim]:
@@ -216,8 +223,8 @@ def apply_verdicts(review: ReviewTables, batch: Batch) -> dict[str, Claim]:
 def apply_claims(review: ReviewTables, attempt: Attempt, batch: Batch, claims: dict[str, Claim]) -> list[str]:
     """Record new claims and revisions in *claims*; return the UIDs whose revision this attempt authored.
 
-    A semantic change resets the claim to a fresh, unresolved revision. A confirming challenge that only
-    normalizes severity to the host System 1 calibrated severity keeps its revision and verdict.
+    A semantic change resets to a fresh unresolved revision, except a confirming challenge that only
+    normalizes severity to the host System 1 calibrated severity.
     """
     revised: list[str] = []
     for submitted, payload in batch.claims:
@@ -232,15 +239,12 @@ def apply_claims(review: ReviewTables, attempt: Attempt, batch: Batch, claims: d
         uid, existing = submitted.uid, claims[submitted.uid]
         if existing.revision != submitted.revision:
             raise HostToolRejected(f"claims: claim {uid} changed before installation; revise its current revision")
-        verdict = batch.verdicts.get(uid)
-        normalized = (isinstance(verdict, ConfirmedVerdict)
+        normalized = (isinstance(batch.verdicts.get(uid), ConfirmedVerdict)
                       and payload.model_copy(update={"severity": existing.payload.severity}) == existing.payload
                       and review.calibrated.get((uid, existing.revision)) == payload.severity)
-        if payload == existing.payload or normalized:
-            claims[uid] = existing.model_copy(update={"title": submitted.title, "payload": payload})
-            continue
-        claims[uid] = existing.model_copy(update={
-            "revision": existing.revision + 1, "payload": payload, "title": submitted.title,
-            "disposition": "unresolved", "revised_by": attempt.attempt_id})
-        revised.append(uid)
+        update: dict[str, object] = {"title": submitted.title, "payload": payload}
+        if payload != existing.payload and not normalized:
+            update |= {"revision": existing.revision + 1, "disposition": "unresolved", "revised_by": attempt.attempt_id}
+            revised.append(uid)
+        claims[uid] = existing.model_copy(update=update)
     return revised

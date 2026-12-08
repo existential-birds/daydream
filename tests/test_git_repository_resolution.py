@@ -1,9 +1,13 @@
 """Local github.com identity: grammar, selection order and credential-free provenance."""
-from pathlib import Path
+
+from typing import TYPE_CHECKING
 
 from daydream.git.github import resolve_repository
 from daydream.git.models import RepoId, RepoProvenance
 from tests.harness.git_helpers import git
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _ACME = RepoId(owner="acme", name="widgets")
 

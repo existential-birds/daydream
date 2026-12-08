@@ -1,52 +1,160 @@
-"""Plan one committed review on caller-owned backends: settings, native bindings, targets and the schedule."""
+"""Freeze, plan and seal one review on caller-owned backends.
+
+A local review captures the working tree; a PR comment or findings export captures the committed PR head
+against its pinned merge base, held through artifact finalization. Planning computes the complete target
+population and its schedule before any model work; sealing records every target's decision once, the phase
+outcomes, the terminal result and the enrichments.
+"""
 from __future__ import annotations
 
+import json
 import math
 import os
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+import shutil
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal
 
 import anyio
+from pydantic import JsonValue, TypeAdapter
 
-from daydream.committed_review_model import ADMIT_TOOL, LOOKUP_TOOL, HostStop, SealedReview
+from daydream.agent import console
+from daydream.artifacts.storage import operational_worktree_root
+from daydream.backends.pi_hosted import UnsupportedHostedPolicy
+from daydream.committed_review_model import (
+    ADMIT_TOOL,
+    COVERED_STATUSES,
+    HOST_STATUSES,
+    LOOKUP_TOOL,
+    AttemptRecord,
+    HostStop,
+    NotReviewedDecision,
+    SealedReview,
+    UnavailableChangeSummary,
+    UnratedRisk,
+    UnscoredConfidence,
+    section,
+)
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE, system1_flag_enabled
+from daydream.first_message_context import CATALOG_PAGE_MAX_BYTES, LOOKUP_PAGE_MAX_BYTES
+from daydream.git.github import GitHubClient
 from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
+from daydream.git.snapshot import capture_source
 from daydream.review_budget import ReasonCode, StopRecord, review_scale_for_diff
 from daydream.review_engine import SUBMISSION_MAX_BYTES, Review
-from daydream.review_navigation import CATALOG_PAGE_MAX_BYTES, LOOKUP_PAGE_MAX_BYTES
 from daydream.review_profile import ResolvedProfile, build_default_profile
+from daydream.review_publish import placement
+from daydream.review_result import PhaseOutcome, TerminalResult
 from daydream.review_scheduler import FINALIZATION_S, ReviewPlan, Schedule, Window
-from daydream.review_seal import seal
 from daydream.review_stage_inputs import StageInputs
 from daydream.review_system1_hooks import triage_skips
+from daydream.run_spec import FindingsExportMode, FixLoopMode, LocalReviewMode, PRCommentMode, RunSpec
+from daydream.ui import print_info, print_warning
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import AsyncIterator, Mapping
     from pathlib import Path
 
+    from daydream import github_app
+    from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.backends import Backend, BackendExecutionInput
+    from daydream.committed_review_model import ChangeSummaryResult, ConfidenceResult, RiskResult, Settings
+    from daydream.evidence.recorder import EvidenceRecorder
+    from daydream.git.snapshot import IsolatedRepo
+    from daydream.review_publish.models import PRInfo
+    from daydream.review_result import JsonObject
+    from daydream.run_session import GitHubTarget
     from daydream.run_spec import ModelPolicy
     from daydream.workspace import WorkContext
 
+_JSON_OBJECT: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 # Each required kind of work and the configuration phase that selects its backend.
 REVIEW_PHASES = (("discovery", "review"), ("challenge", "arbiter"))
+_FAST_PHASES: tuple[tuple[str, str, Literal["review", "arbiter"]], ...] = (
+    ("discovery_fast", "review_fast", "review"), ("challenge_fast", "arbiter_fast", "arbiter"))
+UNDECIDED_REASON = "unsubmitted: no admitted decision before this review ended; unfinished"
+_PHASE_KINDS = {"discovery": ("discovery", "follow_up", "cross_assignment"), "cross_assignment": ("cross_assignment",),
+                "challenge": ("challenge",)}
+type Pipeline = Literal["completed", "failed", "cancelled"]
 
 
-def review_settings(profile: ResolvedProfile) -> dict[str, Any]:
+def remove_capture(capture: IsolatedRepo) -> None:
+    """Remove a private capture, retaining it when its Git storage was replaced."""
+    storage = capture.root / ".git"
+    try:
+        if storage.is_symlink() or not storage.is_dir():
+            raise OSError("captured source storage was replaced")  # noqa: TRY301 -- handled as an unremovable capture
+        shutil.rmtree(capture.root)
+    except OSError:
+        print_warning(console, "Captured source cleanup skipped: storage ownership changed; source retained.")
+
+
+@asynccontextmanager
+async def capture_review_workspace(
+    work: WorkContext, spec: RunSpec, owner: PrivateWorkspaceOwner,
+    github: github_app.GitHubExecutionInput, target: GitHubTarget,
+) -> AsyncIterator[WorkContext]:
+    """Hold accepted review bytes through execution and artifact finalization; fixing reads the live checkout."""
+    mode = spec.mode
+    if not isinstance(mode, LocalReviewMode | PRCommentMode | FindingsExportMode):
+        if isinstance(mode, FixLoopMode) and GitRepo(work.repo).has_worktree_edits():
+            print_info(console, "Fixing reviews the checkout as is: its tracked uncommitted edits are reviewed "
+                                "with the commits and committed with the fixes.")
+        yield work
+        return
+    assert work.head_sha is not None
+    pr = None if isinstance(mode, LocalReviewMode) else pinned_pr(work, spec, github, target)
+    if pr is None:
+        head, base = work.head_sha, GitRepo(work.repo).resolve_diff_merge_base(work.base_branch, work.head_sha)
+    else:
+        head, base = pr.head_sha, pr.base_sha
+        if GitRepo(work.source).status_porcelain().strip():
+            print_info(console, "Committed PR review excludes local tracked and untracked edits.")
+    destination = operational_worktree_root(owner) / f"review-capture-{uuid.uuid4().hex}"
+    captured = capture_source(work.repo, destination, base_sha=base, head_sha=head, local=pr is None,
+                              exclude=list(spec.review.ignore_paths))
+    try:
+        captured.validate()
+        yield replace(work, repo=captured.root, captured_source=captured, review_pr=pr,
+                      head_sha=head, base_sha=base, base_branch=base)
+    finally:
+        remove_capture(captured)
+
+
+def pinned_pr(work: WorkContext, spec: RunSpec, github: github_app.GitHubExecutionInput,
+              target: GitHubTarget) -> PRInfo:
+    """The committed PR a comment or findings export reviews, with its base pinned to the merge base."""
+    client = GitHubClient(github.auth)
+    pr = (placement.find_open_pr(work.source, client=client, branch=spec.branch) if target.pr_number is None
+          else placement.find_pr_by_number(work.source, target.pr_number, client=client))
+    if pr is None:
+        raise GitError("No target PR found; select the committed PR before rerunning the review.")
+    tip = pr.pr_base_sha
+    if isinstance(spec.mode, PRCommentMode) and tip is None:
+        raise GitError("The target PR base could not be pinned; fetch its refs and rerun.")
+    try:
+        base = GitRepo(work.repo).resolve_diff_merge_base(spec.git.base or tip or pr.base_sha, pr.head_sha)
+    except GitError as exc:
+        raise GitError("The pinned PR comparison objects are unavailable; fetch its refs and rerun.") from exc
+    return replace(pr, base_sha=base, pr_base_sha=tip)
+
+
+def review_settings(profile: ResolvedProfile) -> Settings:
     """Validate the resolved profile's allowances; return the recorded settings."""
     pipeline = profile.profile.pipeline
-    investigation_s, wall_s, tool_calls = (pipeline.reviewer_investigation_budget_s, pipeline.review_wall_budget_s,
-                                           pipeline.reviewer_tool_call_budget)
-    if min(investigation_s + FINALIZATION_S, wall_s) <= FINALIZATION_S:
+    if min(pipeline.reviewer_investigation_budget_s + FINALIZATION_S, pipeline.review_wall_budget_s) <= FINALIZATION_S:
         raise ValueError("profile investigation and wall allowances cannot preserve finalization capacity")
-    if tool_calls < 2:
+    if pipeline.reviewer_tool_call_budget < 2:
         raise ValueError("pipeline.reviewer_tool_call_budget must preserve both discovery and challenge "
                          "submission capacity")
     strategies = build_default_profile().strategies | profile.profile.strategies
     return {
         "profile_name": profile.name, "profile_digest": profile.digest, "profile_source": profile.source_kind,
         "permissions": "read_only",
-        "limits": {"investigation_s": investigation_s, "finalization_s": FINALIZATION_S, "tool_calls": tool_calls},
+        "limits": {"investigation_s": pipeline.reviewer_investigation_budget_s, "finalization_s": FINALIZATION_S,
+                   "tool_calls": pipeline.reviewer_tool_call_budget},
         "native_contexts": {},
         "navigation": {"lookup_tool": LOOKUP_TOOL, "admission_tool": ADMIT_TOOL,
                        "catalog_page_max_bytes": CATALOG_PAGE_MAX_BYTES, "lookup_page_max_bytes": LOOKUP_PAGE_MAX_BYTES,
@@ -61,15 +169,25 @@ def host_tools_refusal(kind: str, name: str) -> str:
             f"{name!r} does not serve them")
 
 
-def bind_native_context(settings: dict[str, Any], kind: str, phase: str, name: str, backend: Backend,
+def bind_native_context(settings: Settings, kind: str, phase: str, name: str, backend: Backend,
                         source: Path) -> None:
     """Refuse a backend without host tools, else record its opaque native configuration identity."""
     if not backend.capabilities.host_tools:
         raise ValueError(host_tools_refusal(kind, name))
-    settings["native_contexts"][kind] = {"backend": name, **backend.bind_review_context(source), "phase": phase}
+    identity = _JSON_OBJECT.validate_python(backend.bind_review_context(source))
+    section(settings, "native_contexts")[kind] = {"backend": name, **identity, "phase": phase}
 
 
-async def bind_optional_fast_backends(models: ModelPolicy, settings: dict[str, Any], backends: dict[str, Any],
+async def validate_hosted(backend: Backend) -> None:
+    """Hosted review is Pi-only: its backend must accept the operator policy before any source preparation."""
+    from daydream.backends.pi import PiBackend  # noqa: PLC0415 -- adapters stay lazy
+
+    if not isinstance(backend, PiBackend):
+        raise UnsupportedHostedPolicy("Hosted review supports only Pi")
+    await backend.validate_hosted_policy()
+
+
+async def bind_optional_fast_backends(models: ModelPolicy, settings: Settings, backends: dict[str, Backend],
                                       source: Path, *, env: Mapping[str, str] | None = None,
                                       hosted_input: BackendExecutionInput | None = None) -> None:
     """Bind optional fast discovery/arbiter backends when System 1 tier routing is configured."""
@@ -81,10 +199,9 @@ async def bind_optional_fast_backends(models: ModelPolicy, settings: dict[str, A
     from daydream.system1 import System1Config  # noqa: PLC0415
 
     config = System1Config.from_environment(effective_env)
-    for kind, label, phase in (("discovery_fast", "review_fast", "review"),
-                               ("challenge_fast", "arbiter_fast", "arbiter")):
+    for kind, label, phase in _FAST_PHASES:
         # resolve_fast_phase_spec already refuses a hosted non-Pi harness.
-        spec = resolve_fast_phase_spec(models, config, phase, hosted=hosted_input is not None)  # type: ignore[arg-type]
+        spec = resolve_fast_phase_spec(models, config, phase, hosted=hosted_input is not None)
         if spec is None:
             continue
         name, model, effort = spec
@@ -92,10 +209,10 @@ async def bind_optional_fast_backends(models: ModelPolicy, settings: dict[str, A
             execution = hosted_input or BackendExecutionInput.from_environment(dict(effective_env), backend=name)
         except ValueError:
             raise ValueError(host_tools_refusal(kind, name)) from None
-        backend: Any = create_backend(name, model, reasoning_effort=effort, execution_input=execution, cwd=source)
+        backend = create_backend(name, model, reasoning_effort=effort, execution_input=execution, cwd=source)
         bind_native_context(settings, kind, label, name, backend, source)
         if hosted_input is not None:
-            await backend.validate_hosted_policy()
+            await validate_hosted(backend)
         backends[kind] = backend
 
 
@@ -105,12 +222,12 @@ class ReviewProgram:
 
     review: Review
     schedule: Schedule
-    settings: dict[str, Any]
-    backends: dict[str, Any]
+    settings: Settings
+    backends: dict[str, Backend]
     finish: float
-    immutable_input: dict[str, Any] | None = None
+    immutable_input: JsonObject | None = None
 
-    async def dispatch(self, recorder: Any) -> None:  # noqa: ANN401 -- the active evidence recorder
+    async def dispatch(self, recorder: EvidenceRecorder | None) -> None:
         if self.review.targets:
             await self.schedule.run(recorder)
 
@@ -130,12 +247,11 @@ class ReviewProgram:
 
     def seal(self, *, projection_valid: bool = True) -> SealedReview:
         """Freeze coverage once; a reviewed source that changed makes every phase unfinished."""
-        captured = self.review.inputs.captured
-        if captured is not None:
-            try:
-                captured.validate()
-            except (GitError, OSError):
-                self.fail(StopRecord(code=ReasonCode.EVIDENCE_INCOMPLETE, owner="source_integrity"))
+        try:
+            if self.review.inputs.captured is not None:
+                self.review.inputs.captured.validate()
+        except (GitError, OSError):
+            self.fail(StopRecord(code=ReasonCode.EVIDENCE_INCOMPLETE, owner="source_integrity"))
         return seal(self.review, self.settings, projection_valid=projection_valid,
                     requested=self.schedule.plan.requested, immutable_input=self.immutable_input)
 
@@ -144,11 +260,10 @@ class ReviewProgram:
         return any(isinstance(entry, HostStop) and entry.kind == "source_integrity" for entry in self.review.log)
 
 
-async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dict[str, Any], settings: dict[str, Any],
+async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dict[str, Backend], settings: Settings,
                       plan: ReviewPlan) -> ReviewProgram:
     """Plan the complete target population, its allowances and its schedule before any model work."""
-    pipeline = profile.profile.pipeline
-    change = plan.change
+    pipeline, change = profile.profile.pipeline, plan.change
     graph, graph_complete = (change.import_graph if change.import_graph is not None
                              else await anyio.to_thread.run_sync(_import_graph, change.files, work.repo))
     # Full captured-source checks run off-loop so host-tool timers are never starved.
@@ -163,17 +278,17 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
     tier = review_scale_for_diff(inputs.text)
     scale = max(tier, math.ceil(len(batches) / REVIEWER_BATCHES_PER_ALLOWANCE))
     tool_calls = pipeline.reviewer_tool_call_budget * scale
-    settings["limits"].update(scale=scale, effective_tool_calls=tool_calls)
+    section(settings, "limits").update(scale=scale, effective_tool_calls=tool_calls)
     finish = plan.started + min(pipeline.reviewer_investigation_budget_s * scale + FINALIZATION_S,
                                 pipeline.review_wall_budget_s * (tier if profile.source_kind == "default" else 1))
     if review.navigator.descriptor is not None:
         # Assignments and the sealed result carry what review_source serves, never the text itself.
         settings["historical_context"] = review.navigator.descriptor
     if plan.operator is not None:
-        settings["operator_instructions"] = plan.operator.descriptor
+        settings["operator_instructions"] = dict(plan.operator.descriptor)
     schedule = Schedule(review, backends, settings, plan, system1,
                         Window(plan.started, finish - FINALIZATION_S, tool_calls, batches))
-    immutable = None if plan.immutable_input is None else plan.immutable_input.to_dict()
+    immutable: JsonObject | None = None if plan.immutable_input is None else json.loads(plan.immutable_input.json_text)
     return ReviewProgram(review, schedule, settings, backends, finish, immutable)
 
 
@@ -181,8 +296,127 @@ def _import_graph(files: list[str], repo: Path) -> tuple[dict[str, set[str]], bo
     if not files:
         return {}, True
     try:
-        from daydream.import_graph import build_import_graph_with_status  # noqa: PLC0415
+        from daydream.tree_sitter_index import build_import_graph_with_status  # noqa: PLC0415
 
         return build_import_graph_with_status(list(files), repo)
     except Exception:  # noqa: BLE001 -- an unknown graph only loses batching precision
         return {}, False
+
+
+def _outcome(*, complete: bool, stops: list[StopRecord]) -> PhaseOutcome:
+    if complete:
+        return PhaseOutcome(status="complete")
+    codes = {ReasonCode(stop.code) for stop in stops} or {ReasonCode.EVIDENCE_INCOMPLETE}
+    return PhaseOutcome(status="incomplete", reason_codes=sorted(codes))
+
+
+def _phases(review: Review, *, decomposed: bool, global_stops: list[StopRecord]) -> dict[str, PhaseOutcome]:
+    if not review.targets:
+        return {"no_diff": PhaseOutcome(status="complete", noop=True)}
+    covered = all(review.decisions[t].status in COVERED_STATUSES for t in review.targets)
+    phases = {"discovery": _outcome(complete=covered and not global_stops,
+                                    stops=[*review.phase_stops(_PHASE_KINDS["discovery"]), *global_stops]),
+              "cross_assignment": PhaseOutcome(status="complete", noop=True)}
+    if decomposed and review.cross_noop is None:
+        accepted = any(isinstance(e, AttemptRecord) and e.kind == "cross_assignment" and e.accepted and e.stop is None
+                       for e in review.log)
+        phases["cross_assignment"] = _outcome(complete=accepted and not global_stops,
+                                              stops=[*review.phase_stops(("cross_assignment",)), *global_stops])
+    upstream = [stop for name, outcome in phases.items() if outcome.status != "complete"
+                for stop in review.phase_stops(_PHASE_KINDS[name])]
+    settled = all(claim.judged_fresh() or claim.host_judged()
+                  for claim in review.claims.values() if claim.disposition != "unresolved")
+    challenged = "challenge" in review.executed() or all(claim.host_judged() for claim in review.claims.values())
+    phases["challenge"] = _outcome(
+        complete=all(o.status == "complete" for o in phases.values()) and not review.pending()
+        and settled and challenged and not global_stops,
+        stops=[*review.phase_stops(("challenge",)), *upstream, *global_stops])
+    return phases
+
+
+def _close(review: Review) -> list[StopRecord]:
+    """Close every attempt's authority for good, record undecided targets, and return the run-wide stops."""
+    if review.sealed:
+        raise ValueError("Review is already sealed")
+    for attempt in review.attempts.values():
+        if attempt.binding is not None:
+            attempt.binding.close_authority()
+    review.sealed = True
+    for target_id in review.undecided():
+        review.decisions[target_id] = NotReviewedDecision(reason=UNDECIDED_REASON)
+    global_stops = [entry.stop for entry in review.log if isinstance(entry, HostStop) and entry.kind not in
+                    {"discovery", "follow_up", "cross_assignment", "challenge"}]
+    if review.targets and not review.investigated() and not global_stops and any(
+            d.status not in HOST_STATUSES for d in review.decisions.values()):
+        global_stops.append(StopRecord(code=ReasonCode.EVIDENCE_INCOMPLETE, owner="investigation"))
+    return global_stops
+
+
+def seal(review: Review, settings: Settings, *, projection_valid: bool, requested: frozenset[str],
+         immutable_input: JsonObject | None) -> SealedReview:
+    """Called after native contexts and host callbacks have quiesced; current evidence decides completion."""
+    global_stops = _close(review)
+    policy = settings.get("assignment_policy")
+    phases = _phases(review, decomposed=isinstance(policy, dict) and policy.get("decomposed") is True,
+                     global_stops=global_stops)
+    stops = [entry.stop for entry in review.log if entry.stop is not None]
+    pipeline: Pipeline = ("cancelled" if any(stop.code == ReasonCode.INTERRUPTION for stop in stops)
+                          else "failed" if global_stops or any(o.status != "complete" for o in phases.values())
+                          else "completed")
+    terminal = _terminal(review, phases, pipeline, projection_valid=projection_valid,
+                         cause=next(iter(stops), None) if pipeline != "completed" else None)
+    confidence, risk, summary = _enrichments(review, terminal, requested)
+    return SealedReview(
+        run_id=review.run_id, subject=review.subject, planned_work_id=review.planned_work_id(),
+        targets=list(review.inputs.targets), decisions=dict(review.decisions), claims=list(review.claims.values()),
+        findings=review.findings(), attempts=[e for e in review.log if isinstance(e, AttemptRecord)],
+        host_stops=[e for e in review.log if isinstance(e, HostStop)], terminal_result=terminal,
+        confidence=confidence, risk=risk, change_summary=summary, settings=settings, immutable_input=immutable_input)
+
+
+def _terminal(review: Review, phases: dict[str, PhaseOutcome], pipeline: Pipeline, *, projection_valid: bool,
+              cause: StopRecord | None) -> TerminalResult:
+    """Aggregate state and reasons; failed when the projection is invalid or no validated evidence was retained."""
+    decisions = review.decisions.values()
+    usable = not review.targets or bool(review.claims) or any(d.status != "not_reviewed" for d in decisions)
+    reasons = {reason for outcome in phases.values() for reason in outcome.reason_codes}
+    reasons |= {code for code, hit in ((ReasonCode.MALFORMED_ARTIFACT, not projection_valid),
+                                       (ReasonCode.INTERRUPTION, pipeline == "cancelled"),
+                                       (ReasonCode.COVERAGE_UNKNOWN, not usable)) if hit}
+    if cause is not None:
+        reasons.add(ReasonCode(cause.code))
+    if pipeline == "failed" and not reasons:
+        reasons.add(ReasonCode.UNEXPECTED_ANALYSIS_FAILURE)
+    complete = pipeline == "completed" and not reasons and all(o.status == "complete" for o in phases.values())
+    return TerminalResult(
+        run_id=review.run_id, analyzed_revision=review.subject, pipeline_state=pipeline, reason_codes=sorted(reasons),
+        analysis_state="failed" if not projection_valid or not usable else "complete" if complete else "incomplete",
+        projection_valid=projection_valid, cause=cause, phases=phases,
+        targets={status: sum(d.status == status for d in decisions)
+                 for status in ("reviewed", "not_reviewed", *HOST_STATUSES)})
+
+
+def _enrichments(review: Review, terminal: TerminalResult,
+                 requested: frozenset[str]) -> tuple[ConfidenceResult, RiskResult, ChangeSummaryResult]:
+    """Scorers stand only on complete reviewed coverage; the summary only on an uninterrupted review of changes."""
+    gate: Literal["incomplete_coverage", "nothing_reviewed"] | None = (
+        "incomplete_coverage" if terminal.analysis_state != "complete"
+        else None if review.investigated() else "nothing_reviewed")
+    confidence = review.confidence or UnscoredConfidence(reason="scorer_unavailable")
+    risk = review.risk or UnratedRisk(reason="scorer_unavailable")
+    if gate is not None:
+        confidence, risk = UnscoredConfidence(reason=gate), UnratedRisk(reason=gate)
+    if "risk" not in requested:
+        risk = UnratedRisk(reason="not_requested")
+    return confidence, risk, _summary(review, terminal, requested)
+
+
+def _summary(review: Review, terminal: TerminalResult, requested: frozenset[str]) -> ChangeSummaryResult:
+    interrupted = terminal.pipeline_state == "cancelled" or any(
+        isinstance(e, HostStop) and e.kind == "source_integrity" for e in review.log)
+    reason: Literal["not_requested", "incomplete_review", "no_changes"] | None = (
+        "not_requested" if "change_summary" not in requested else "incomplete_review" if interrupted
+        else None if review.targets else "no_changes")
+    if reason is not None:
+        return UnavailableChangeSummary(reason=reason)
+    return review.change_summary or UnavailableChangeSummary(reason="generation_failed")

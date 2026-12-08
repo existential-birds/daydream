@@ -1,221 +1,204 @@
-"""Review commands and their argument parsing."""
+"""The review command's parser plus the run flags it shares with plugin run commands."""
+
+from __future__ import annotations
 
 import argparse
-import sys
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
-from daydream.commands import common
+from daydream.evidence.models import RUN_DOCUMENT_NAME, RUNS_DIRNAME
+from daydream.observability.config import ObservabilityConfig, ObservabilityError, resolve_observability_config
 from daydream.run_spec import (
     BranchTarget,
+    DiscoverRepo,
+    DumpBundle,
+    EvidenceOptions,
     FindingsExportMode,
     FixLoopMode,
     GitTarget,
+    Interactive,
     LocalCheckout,
     LocalReviewMode,
+    ModelChoice,
+    NoArchive,
     PinnedPRTarget,
     PRCommentMode,
+    Presentation,
     ReviewOptions,
     RunMode,
     RunSpec,
+    Unattended,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+type Helper = Callable[[str], str]
+
+
+def helper(full_help: bool) -> Helper:  # noqa: FBT001 - one switch selects the help tier
+    """Show advanced help text only in full help; the flag parses identically either way."""
+    return (lambda text: text) if full_help else (lambda _text: argparse.SUPPRESS)
+
+
+def add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = True) -> None:
+    """Add flags shared by review and plugin run commands.
+
+    CLI globals outrank file phase overrides, file globals, and backend defaults; per-phase
+    settings live in [tool.daydream.phases.<phase>]. With full_help=False, advanced flags
+    still parse but hide their help until --help-all.
+    """
+    advanced = helper(full_help)
+    tracing = parser.add_mutually_exclusive_group()
+    tracing.add_argument("--trace-to", action="append", default=None, metavar="NAME", help=advanced(
+        "Export OpenLLMetry traces to a destination (langsmith, honeyhive, otlp, or a Hooks exporter); repeatable"))
+    tracing.add_argument("--no-tracing", action="store_true",
+                         help=advanced("Disable tracing, including DAYDREAM_TRACE_TO"))
+    parser.add_argument("--trace-content", choices=("full", "metadata"), default=None, help=advanced(
+        "Trace content: full captures redacted messages and tools; metadata omits content"))
+    parser.add_argument("--trajectory", metavar="PATH", type=Path, dest="trajectory_path", help=advanced(
+        "Copy the run's root evidence document (typed JSONL records) to PATH (default: publish "
+        f"<target>/.daydream/{RUNS_DIRNAME}/<session_id>/{RUN_DOCUMENT_NAME} with its sibling documents after "
+        "finalization; explicit external paths receive live updates)"))
+    parser.add_argument("--capture-data", action="store_true", dest="dataset_capture", help=advanced(
+        "Capture validated run evidence in the private local JSONL store (opt-in)"))
+    parser.add_argument("--no-capture-data", action="store_true", dest="dataset_capture_disabled",
+                        help=advanced("Disable local JSONL run-record capture"))
+    parser.add_argument("--dataset-store", type=Path, dest="dataset_store_path", metavar="DIR", help=advanced(
+        "Local JSONL store directory (default: ~/.daydream/dataset); enables data capture"))
+    parser.add_argument("--dump-artifacts", metavar="DIR", help=advanced(
+        "Merge the finalized run bundle (evidence documents, review output, deep artifacts, diffs, findings) "
+        "into DIR for CI upload. Preserves unrelated destination files. Always copies exact assembled bytes, "
+        "including credentials and binary files, without scanning or sanitizing. Works on every flow."))
+    _add_agent_arguments(parser, advanced)
+
+
+def _add_agent_arguments(parser: argparse.ArgumentParser, advanced: Helper) -> None:
+    parser.add_argument("--review-profile", metavar="PATH", dest="review_profile_path", help=(
+        "Explicit review-profile TOML path (highest-precedence source; beats DAYDREAM_REVIEW_PROFILE, "
+        "the repo-committed review_profile setting, and the packaged default)"))
+    parser.add_argument("--backend", "-b", choices=["claude", "codex", "pi", "antigravity"], help=(
+        "Agent backend: claude, codex, pi, or antigravity (default: config file, then claude)"))
+    parser.add_argument("--model", "-m", metavar="MODEL", help=(
+        "Global default model across phases (default: config file, then the per-backend table). "
+        "This global --model takes precedence over any per-phase config-file override."))
+    parser.add_argument("--reasoning-effort", metavar="EFFORT", help=(
+        "Global reasoning-effort override (e.g. low, medium, high). Consumed by every backend through its "
+        "native knob: Codex as -c model_reasoning_effort=<EFFORT>, Claude as --effort, Pi as --thinking, "
+        "Antigravity as --effort. Takes precedence over any per-phase config-file override."))
+    parser.add_argument("--non-interactive", action="store_true", help=advanced(
+        "Run without prompting; take each prompt's safe default (decline a fix gate, exit the test/heal loop)."))
+    parser.add_argument("--verbose", action="store_true", dest="log_mode", help=advanced(
+        "Bypass Rich UI and emit redacted agent events as plain text to stdout; on unexpected fatal errors, "
+        "additionally write redacted chained diagnostics to stderr."))
+    parser.add_argument("--yes", action="store_const", const="yes", dest="assume", help=(
+        "Auto-answer every yes/no gate with yes (apply fixes, commit). Orthogonal to --non-interactive: "
+        "--yes pre-decides the answer, --non-interactive controls whether we may block on stdin."))
+
+
+def _resolve_cli_observability(parser: argparse.ArgumentParser, args: argparse.Namespace) -> ObservabilityConfig:
+    """Turn invalid operator settings into the same actionable CLI errors as invalid flags."""
+    try:
+        return resolve_observability_config(
+            destinations=args.trace_to, disabled=args.no_tracing, content=args.trace_content)
+    except ObservabilityError as exc:
+        parser.error(str(exc))
+
+
+def spec_from_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, mode: RunMode, *,
+    git: GitTarget | None = None, review: ReviewOptions | None = None,
+) -> RunSpec:
+    """Build the run request from shared flags; repository policy loads in the runner after target resolution."""
+    capture = not args.dataset_capture_disabled and (args.dataset_capture or args.dataset_store_path is not None)
+    return RunSpec(
+        mode=mode,
+        target=Path(args.target) if args.target else None,
+        git=git or LocalCheckout(),
+        interaction=Unattended(args.assume) if args.non_interactive else Interactive(args.assume),
+        models=ModelChoice(backend=args.backend, model=args.model, reasoning_effort=args.reasoning_effort),
+        review=replace(review or ReviewOptions(), profile_path=(
+            Path(args.review_profile_path) if args.review_profile_path else None)),
+        evidence=EvidenceOptions(observability=_resolve_cli_observability(parser, args),
+                                 trajectory_path=args.trajectory_path, capture=capture,
+                                 store_path=args.dataset_store_path),
+        archive=DumpBundle(Path(args.dump_artifacts)) if args.dump_artifacts else NoArchive(),
+        presentation=Presentation(log_mode=args.log_mode, cleanup=getattr(args, "cleanup", None)),
+        github=DiscoverRepo(),
+    )
 
 
 class _HelpAllAction(argparse.Action):
-    """Rebuild and print full help while preserving the ordinary parser semantics."""
-
-    def __call__(
-        self,
-        parser: argparse.ArgumentParser,
-        _namespace: argparse.Namespace,
-        _values: Any,
-        _option_string: str | None = None,
-    ) -> None:
+    def __call__(self, parser: argparse.ArgumentParser, *_args: object) -> None:
         _build_main_parser(full_help=True).print_help()
         parser.exit()
 
 
 def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
-    """Build review arguments with identical parsing in both help modes; full_help affects visibility
-    only.
-    """
+    """Build review arguments with identical parsing in both help modes; full_help affects visibility only."""
     parser = argparse.ArgumentParser(
-        prog="daydream",
-        description="Automated code review and fix loop.",
-        epilog=(
-            "Phase A emission: `daydream --review --findings-out PATH` writes a "
-            "strict-schema findings artifact (fingerprints + comment placement) "
-            "for the privileged `daydream post-findings` poster."
-        ) if full_help else None,
+        prog="daydream", description="Automated code review and fix loop.",
+        epilog="Phase A emission: `daydream --review --findings-out PATH` writes a strict-schema findings "
+               "artifact (fingerprints + comment placement) for the privileged `daydream post-findings` poster."
+        if full_help else None,
     )
-
-    parser.add_argument(
-        "--help-all",
-        action=_HelpAllAction,
-        nargs=0,
-        default=argparse.SUPPRESS,
-        help="Show all flags, including advanced ones, then exit.",
-    )
-
-    parser.add_argument(
-        "target",
-        nargs="?",
-        metavar="TARGET",
-        help="Target directory (default: prompt interactively).",
-    )
-
-    # Output mode (mutually exclusive; default = report-only review)
-    output_group = parser.add_mutually_exclusive_group()
-    output_group.add_argument(
-        "--fix",
-        action="store_true",
-        help="Review, then offer fixes, test, commit and push.",
-    )
-    output_group.add_argument(
-        "--comment",
-        action="store_true",
-        help="Review and post inline PR comments, then exit (no fix, no test).",
-    )
-    output_group.add_argument(
-        "--review",
-        action="store_true",
-        help="Review and write a report to terminal/markdown, then exit (the default).",
-    )
-
-    # Selection
-    parser.add_argument(
-        "--branch",
-        metavar="BRANCH",
-        help="Branch to review (default: cwd's local HEAD).",
-    )
-    parser.add_argument(
-        "--base",
-        metavar="BASE",
-        help="Base ref to compare against (default: the target PR's base with --comment, or "
-             "with --findings-out; else the base of --branch's open PR, "
-             "if any; otherwise origin/HEAD, else main, else master).",
-    )
-
-    # Modifiers
-    parser.add_argument(
-        "--worktree",
-        action="store_true",
-        dest="force_worktree",
-        help="Force ephemeral worktree even when --branch is omitted." if full_help else argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--test-command",
-        help="Canonical test command (issue #726), split with shell-style quoting "
-             "and run without a shell from the repository root, so pipes, &&, "
-             "globs and VAR=value prefixes are not interpreted; wrap them in a "
-             "script. Its exit status is the pass/fail signal. Also "
-             "settable via [test] command in .daydream.toml or "
-             "[tool.daydream.test] in pyproject.toml. Missing or invalid commands "
-             "stop actionable fix runs with configuration guidance before "
-             "tests or repairs execute."
-        if full_help else argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--approve-on-clean",
-        action="store_true",
-        help="Approve the PR when every finding of a complete review is low severity "
-             "(issue #343): post event: 'APPROVE' instead of 'COMMENT'."
-        if full_help else argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--copy",
-        action="append",
-        default=[],
-        metavar="PATH",
-        dest="extra_copy",
-        type=Path,
-        help="Extra path to copy into ephemeral worktree (repeatable)." if full_help else argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--findings-out",
-        metavar="PATH",
-        help="Write a strict-schema findings artifact (Phase A emission for "
-             "`daydream post-findings`; works with the default deep review flow or --review)."
-        if full_help else argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--pr-number",
-        type=int,
-        metavar="N",
-        help="Pin the target PR number (trajectory metadata and the --findings-out "
-             "artifact target; default: auto-detect from the current branch)."
-        if full_help else argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--approved-head-sha",
-        help="Pin the maintainer-approved PR head SHA."
-        if full_help else argparse.SUPPRESS,
-    )
-
-    # Change summary (opt-in)
-    summary_group = parser.add_mutually_exclusive_group()
-    summary_group.add_argument(
-        "--summary",
-        action="store_true",
-        default=None,
-        dest="change_summary",
-        help="Generate a bounded change summary in the sealed review and report (opt-in; "
-             "also settable via [tool.daydream] change_summary).",
-    )
-    summary_group.add_argument(
-        "--no-summary",
-        action="store_false",
-        dest="change_summary",
-        help="Disable change summary generation, overriding a config-file default."
-        if full_help else argparse.SUPPRESS,
-    )
-
-    # Review risk level (opt-in)
-    risk_group = parser.add_mutually_exclusive_group()
-    risk_group.add_argument(
-        "--risk",
-        action="store_true",
-        default=None,
-        dest="risk",
-        help="Rate the inherent risk level of the reviewed change in the sealed review and report (opt-in; "
-             "also settable via [tool.daydream] risk).",
-    )
-    risk_group.add_argument(
-        "--no-risk",
-        action="store_false",
-        dest="risk",
-        help="Disable review risk rating, overriding a config-file default."
-        if full_help else argparse.SUPPRESS,
-    )
-
-    # Cleanup
-    cleanup_group = parser.add_mutually_exclusive_group()
-    cleanup_group.add_argument(
-        "--cleanup",
-        action="store_true",
-        default=None,
-        help="Cleanup review output after completion" if full_help else argparse.SUPPRESS,
-    )
-    cleanup_group.add_argument(
-        "--no-cleanup",
-        action="store_false",
-        dest="cleanup",
-        help="Keep review output after completion" if full_help else argparse.SUPPRESS,
-    )
-
-    parser.add_argument(
-        "--ignore-path",
-        action="append",
-        default=[],
-        metavar="PATH",
-        dest="ignore_paths",
-        help="Exclude path from diff (repeatable, e.g. --ignore-path .planning --ignore-path vendor)"
-        if full_help else argparse.SUPPRESS,
-    )
-
-    common.add_shared_arguments(parser, full_help=full_help)
-
+    parser.add_argument("--help-all", action=_HelpAllAction, nargs=0, default=argparse.SUPPRESS,
+                        help="Show all flags, including advanced ones, then exit.")
+    parser.add_argument("target", nargs="?", metavar="TARGET", help="Target directory (default: prompt interactively).")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--fix", action="store_true", help="Review, then offer fixes, test, commit and push.")
+    output.add_argument("--comment", action="store_true",
+                        help="Review and post inline PR comments, then exit (no fix, no test).")
+    output.add_argument("--review", action="store_true",
+                        help="Review and write a report to terminal/markdown, then exit (the default).")
+    parser.add_argument("--branch", metavar="BRANCH", help="Branch to review (default: cwd's local HEAD).")
+    parser.add_argument("--base", metavar="BASE", help=(
+        "Base ref to compare against (default: the target PR's base with --comment, or with --findings-out; "
+        "else the base of --branch's open PR, if any; otherwise origin/HEAD, else main, else master)."))
+    _add_review_modifiers(parser, helper(full_help))
+    add_shared_arguments(parser, full_help=full_help)
     return parser
+
+
+def _add_review_modifiers(parser: argparse.ArgumentParser, advanced: Helper) -> None:
+    """Selection modifiers and opt-in switches; advanced ones are hidden until --help-all."""
+    parser.add_argument("--worktree", action="store_true", dest="force_worktree",
+                        help=advanced("Force ephemeral worktree even when --branch is omitted."))
+    parser.add_argument("--test-command", help=advanced(
+        "Canonical test command (issue #726), split with shell-style quoting and run without a shell from the "
+        "repository root, so pipes, &&, globs and VAR=value prefixes are not interpreted; wrap them in a script. "
+        "Its exit status is the pass/fail signal. Also settable via [test] command in .daydream.toml or "
+        "[tool.daydream.test] in pyproject.toml. Missing or invalid commands stop actionable fix runs with "
+        "configuration guidance before tests or repairs execute."))
+    parser.add_argument("--approve-on-clean", action="store_true", help=advanced(
+        "Approve the PR when every finding of a complete review is low severity (issue #343): "
+        "post event: 'APPROVE' instead of 'COMMENT'."))
+    parser.add_argument("--copy", action="append", default=[], metavar="PATH", dest="extra_copy", type=Path,
+                        help=advanced("Extra path to copy into ephemeral worktree (repeatable)."))
+    parser.add_argument("--findings-out", metavar="PATH", help=advanced(
+        "Write a strict-schema findings artifact (Phase A emission for `daydream post-findings`; "
+        "works with the default deep review flow or --review)."))
+    parser.add_argument("--pr-number", type=int, metavar="N", help=advanced(
+        "Pin the target PR number (trajectory metadata and the --findings-out artifact target; "
+        "default: auto-detect from the current branch)."))
+    parser.add_argument("--approved-head-sha", help=advanced("Pin the maintainer-approved PR head SHA."))
+    for name, dest, on_help, off_help in (
+        ("summary", "change_summary", "Generate a bounded change summary in the sealed review and report (opt-in; "
+         "also settable via [tool.daydream] change_summary).",
+         advanced("Disable change summary generation, overriding a config-file default.")),
+        ("risk", "risk", "Rate the inherent risk level of the reviewed change in the sealed review and report "
+         "(opt-in; also settable via [tool.daydream] risk).",
+         advanced("Disable review risk rating, overriding a config-file default.")),
+        ("cleanup", "cleanup", advanced("Cleanup review output after completion"),
+         advanced("Keep review output after completion")),
+    ):
+        switch = parser.add_mutually_exclusive_group()
+        switch.add_argument(f"--{name}", action="store_true", default=None, dest=dest, help=on_help)
+        switch.add_argument(f"--no-{name}", action="store_false", dest=dest, help=off_help)
+    parser.add_argument("--ignore-path", action="append", default=[], metavar="PATH", dest="ignore_paths",
+                        help=advanced("Exclude path from diff (repeatable, e.g. --ignore-path .planning "
+                                      "--ignore-path vendor)"))
 
 
 def _review_mode(args: argparse.Namespace) -> RunMode:
@@ -234,19 +217,13 @@ def _git_target(args: argparse.Namespace) -> GitTarget:
     return LocalCheckout(base=args.base, worktree=args.force_worktree)
 
 
-def _review_only_flag(args: argparse.Namespace) -> str | None:
-    """The review-only flag a stray ``--yes`` would be paired with, if any."""
-    flags = (("--comment", args.comment), ("--review", args.review),
-             ("--findings-out", args.findings_out is not None))
-    return next((flag for flag, selected in flags if selected), None)
-
-
 def _refuse_conflicts(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Reject the flag combinations argparse groups cannot express; each message names accepted flags."""
     # ``--yes`` answers the gates of a fixing run; it never selects fixing.
     if args.assume == "yes" and not args.fix:
-        review_only = _review_only_flag(args)
-        hint = f"it does not apply to {review_only}" if review_only is not None else "add --fix"
+        flags = (("--comment", args.comment), ("--review", args.review), ("--findings-out", args.findings_out))
+        review_only = next((flag for flag, selected in flags if selected), None)
+        hint = "add --fix" if review_only is None else f"it does not apply to {review_only}"
         parser.error(f"--yes only answers the gates of a fixing run; {hint}")
     # Unattended, the fix gate declines: a requested fix would end as a successful review.
     if args.fix and args.non_interactive and args.assume != "yes":
@@ -255,17 +232,16 @@ def _refuse_conflicts(parser: argparse.ArgumentParser, args: argparse.Namespace)
         parser.error("--findings-out exports review findings; it cannot follow --comment or --fix")
 
 
-def _parse_args(argv: list[str] | None = None) -> RunSpec:
-    """Parse target, run mode, branch/worktree selection and modifiers into one run request."""
-    raw_argv = sys.argv[1:] if argv is None else list(argv)
-    # Strip explicit review so it parses identically to the default verb.
-    if raw_argv and raw_argv[0] == "review":
-        raw_argv = raw_argv[1:]
+def parse_args(argv: list[str]) -> RunSpec:
+    """Parse target, run mode, branch/worktree selection and modifiers into one run request.
+
+    An explicit leading ``review`` verb parses identically to the default.
+    """
     parser = _build_main_parser()
-    args = parser.parse_args(raw_argv)
+    args = parser.parse_args(argv[1:] if argv[:1] == ["review"] else argv)
     _refuse_conflicts(parser, args)
     review = ReviewOptions(
         ignore_paths=tuple(args.ignore_paths), approved_head_sha=args.approved_head_sha,
         change_summary=args.change_summary, risk=args.risk, approve_on_clean=args.approve_on_clean,
     )
-    return common.spec_from_args(parser, args, _review_mode(args), git=_git_target(args), review=review)
+    return spec_from_args(parser, args, _review_mode(args), git=_git_target(args), review=review)

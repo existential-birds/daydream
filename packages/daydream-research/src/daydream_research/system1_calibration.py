@@ -1,27 +1,20 @@
 """Offline shadow-calibration harness for Jev / System 1 review gates.
 
-Replays historical targets, proposed claims, and decomposed cross-assignment
-boundaries from archived Daydream runs or frozen ``LocalRecordStore`` snapshots
-through :class:`~daydream.system1.System1Client`, computes calibration error
-(ECE, Brier score) and threshold sweeps against confirmed findings, and
-recommends safe abstain thresholds without altering live review behavior.
-Live triage and shadow calibration share the rubrics in ``daydream.system1_questions``
-and the wire states built by ``daydream.system1_triage`` / ``daydream.system1_cross``.
+Replays :mod:`daydream_research.system1_cases` through :class:`~daydream.system1.System1Client`,
+computes calibration error (ECE, Brier score) and threshold sweeps against confirmed findings,
+and recommends safe abstain thresholds without altering live review behavior. Live triage and
+shadow calibration share the rubrics in ``daydream.review_system1`` and ``daydream.system1_triage``.
 """
 
 from __future__ import annotations
 
-import json
 import math
-from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from daydream.diff_parser import iter_diff_blocks
-from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repo_config import StrictModel
-from daydream.review_system1 import SKIP_TIER_RISK_SCORE_MAX
+from daydream.review_system1 import SKIP_TIER_RISK_SCORE_MAX, TARGET_TRIAGE_QUESTIONS
 from daydream.system1 import (
     Decided,
     DecisionOutcome,
@@ -29,200 +22,19 @@ from daydream.system1 import (
     FallbackError,
     System1Client,
     injection_detected,
-    path_is_hard_denied,
 )
-from daydream.system1_cross import CROSS_SUMMARY_DIFF_PER_BATCH_BYTES, build_cross_assignment_state
-from daydream.system1_questions import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS, TARGET_TRIAGE_QUESTIONS
-from daydream.system1_triage import build_claim_triage_state
-from daydream_research.store import LocalRecordStore
+from daydream.system1_triage import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Callable, Mapping, Sequence
 
-    from daydream.system1_config import GateThresholds
+    from daydream.system1 import GateThresholds
+    from daydream_research.system1_cases import ShadowCase, ShadowDataset
 
 TARGET_SKIP_THRESHOLDS: tuple[float, ...] = (0.70, 0.80, 0.85, 0.90, 0.95, 0.98, 0.99)
 CLAIM_REJECT_THRESHOLDS: tuple[float, ...] = (0.70, 0.80, 0.85, 0.90, 0.95, 0.98, 0.99)
 CROSS_NOOP_THRESHOLDS: tuple[float, ...] = (0.02, 0.05, 0.10, 0.15, 0.20, 0.30, 0.50)
 _ECE_BINS = 10
-
-
-class ShadowCase(StrictModel):
-    """One replayable System 1 question: the live wire state, its ground truth, and data-side eligibility.
-
-    ``gateable`` is False for hard-denied target paths and for cross-assignment boundaries with
-    unfinished targets or recorded cross-batch import edges, which live gating never skips.
-    """
-
-    run_id: str
-    state: dict[str, Any]
-    positive: bool
-    gateable: bool = True
-
-
-class ShadowDataset(StrictModel):
-    run_ids: tuple[str, ...] = ()
-    targets: tuple[ShadowCase, ...] = ()
-    claims: tuple[ShadowCase, ...] = ()
-    cross_assignments: tuple[ShadowCase, ...] = ()
-
-    @classmethod
-    def merge(cls, datasets: Sequence[ShadowDataset]) -> ShadowDataset:
-        return cls(
-            run_ids=tuple(r for ds in datasets for r in ds.run_ids),
-            targets=tuple(t for ds in datasets for t in ds.targets),
-            claims=tuple(c for ds in datasets for c in ds.claims),
-            cross_assignments=tuple(x for ds in datasets for x in ds.cross_assignments),
-        )
-
-
-def _records(value: object) -> list[Mapping[str, Any]]:
-    """Mapping entries of an archived JSON list; anything else is ignored."""
-    return [item for item in value if isinstance(item, Mapping)] if isinstance(value, list) else []
-
-
-def _diff_blocks_by_file(diff_text: str) -> dict[str, str]:
-    blocks: dict[str, list[str]] = {}
-    for path, block in iter_diff_blocks(diff_text):
-        blocks.setdefault(path, []).append(block)
-    return {path: "".join(parts) for path, parts in blocks.items()}
-
-
-def _target_cases(run_id: str, diff_by_file: Mapping[str, str], confirmed_files: set[str]) -> list[ShadowCase]:
-    cases: list[ShadowCase] = []
-    for path, block in sorted(diff_by_file.items()):
-        lines = block.splitlines()
-        if any(ln.startswith("Binary files ") for ln in lines) and not any(ln.startswith("@@ ") for ln in lines):
-            continue
-        cases.append(
-            ShadowCase(
-                run_id=run_id,
-                state={"path": path, "diff": block},
-                positive=path in confirmed_files,
-                gateable=not path_is_hard_denied(path),
-            )
-        )
-    return cases
-
-
-def _claim_cases(run_id: str, claims: Sequence[Mapping[str, Any]], diff_by_file: Mapping[str, str]) -> list[ShadowCase]:
-    cases: list[ShadowCase] = []
-    for claim in claims:
-        disposition = claim.get("disposition")
-        if disposition not in ("confirmed", "rejected"):
-            continue
-        payload = claim.get("payload") or {}
-        cited_diff = diff_by_file.get(str(payload.get("file") or ""), "")
-        state = build_claim_triage_state({"title": claim.get("title"), "payload": payload}, cited_diff=cited_diff)
-        cases.append(ShadowCase(run_id=run_id, state=state, positive=disposition == "confirmed"))
-    return cases
-
-
-def _cross_case(run_id: str, sealed: Mapping[str, Any], diff_by_file: Mapping[str, str]) -> ShadowCase:
-    """Replay the decomposed run's discovery batches as the live PR-level cross-assignment state."""
-    attempts = _records(sealed.get("attempts"))
-    attempt_kind = {str(a.get("attempt_id")): str(a.get("kind")) for a in attempts}
-    targets = _records(sealed.get("targets"))
-    target_file = {str(t["target_id"]): str(t["file"]) for t in targets if t.get("target_id") and t.get("file")}
-    batch_files = [
-        list(dict.fromkeys(target_file.get(str(tid), str(tid)) for tid in (a.get("targets") or [])))
-        for a in attempts
-        if a.get("kind") == "discovery"
-    ]
-    batch_excerpts = [
-        truncate_utf8_to_budget(
-            "\n".join(diff_by_file[f] for f in files if f in diff_by_file), CROSS_SUMMARY_DIFF_PER_BATCH_BYTES
-        )
-        for files in batch_files
-    ]
-    local_claims = [
-        c for c in _records(sealed.get("claims")) if attempt_kind.get(str(c.get("attempt_id"))) != "cross_assignment"
-    ]
-    decisions = sealed.get("decisions")
-    unfinished = any(
-        isinstance(d, Mapping) and d.get("status") == "not_reviewed"
-        for d in (decisions.values() if isinstance(decisions, Mapping) else ())
-    )
-    cross_meta = (sealed.get("settings") or {}).get("system1_cross_assignment")
-    edges = cross_meta.get("cross_batch_edges") if isinstance(cross_meta, Mapping) else None
-    return ShadowCase(
-        run_id=run_id,
-        state=build_cross_assignment_state(batch_files, batch_excerpts, {}, local_claims),
-        positive=any(
-            attempt_kind.get(str(item.get("attempt_id"))) == "cross_assignment"
-            for item in _records(sealed.get("findings"))
-        ),
-        gateable=not unfinished and not (type(edges) is int and edges > 0),
-    )
-
-
-def _find_existing(*candidates: Path) -> Path | None:
-    return next((candidate for candidate in candidates if candidate.is_file()), None)
-
-
-def _find_committed_review(run_dir: Path) -> Path | None:
-    return _find_existing(run_dir / "deep" / "committed-review.json", run_dir / "committed-review.json")
-
-
-def discover_run_dirs(paths: Sequence[Path]) -> list[Path]:
-    """Resolve explicit run directories or archive roots into sorted, unique run directories."""
-    found: set[Path] = set()
-    for root in paths:
-        resolved = root.expanduser().resolve()
-        if not resolved.is_dir():
-            continue
-        if _find_committed_review(resolved) is not None:
-            found.add(resolved)
-            continue
-        for match in sorted(resolved.rglob("committed-review.json")):
-            found.add(match.parent.parent if match.parent.name == "deep" else match.parent)
-    return sorted(found)
-
-
-def _load_run(run_dir: Path) -> ShadowDataset:
-    review_path = _find_committed_review(run_dir)
-    if review_path is None:
-        return ShadowDataset()
-    sealed = json.loads(review_path.read_text(encoding="utf-8"))
-    run_id = str(sealed.get("run_id") or run_dir.name)
-    diff_path = _find_existing(run_dir / "diff.patch", run_dir / "committed" / "diff.patch")
-    diff_by_file = _diff_blocks_by_file(diff_path.read_text(encoding="utf-8")) if diff_path is not None else {}
-    confirmed_files = {
-        item["payload"]["file"]
-        for item in _records(sealed.get("findings"))
-        if isinstance(item.get("payload"), Mapping) and item["payload"].get("file")
-    }
-    decomposed = ((sealed.get("settings") or {}).get("assignment_policy") or {}).get("decomposed")
-    return ShadowDataset(
-        run_ids=(run_id,),
-        targets=tuple(_target_cases(run_id, diff_by_file, confirmed_files)),
-        claims=tuple(_claim_cases(run_id, _records(sealed.get("claims")), diff_by_file)),
-        cross_assignments=(_cross_case(run_id, sealed, diff_by_file),) if decomposed else (),
-    )
-
-
-def load_shadow_cases_from_runs(paths: Sequence[Path]) -> ShadowDataset:
-    """Extract target, claim, and cross-assignment calibration cases from archived review runs."""
-    return ShadowDataset.merge([_load_run(run_dir) for run_dir in discover_run_dirs(paths)])
-
-
-def load_shadow_cases_from_store(store_dir: Path, snapshot_id: str) -> ShadowDataset:
-    """Extract target shadow cases from a frozen ``LocalRecordStore`` snapshot."""
-    datasets: list[ShadowDataset] = []
-    for run in LocalRecordStore(store_dir).read_snapshot(snapshot_id).runs:
-        task_ev = run.get("original_task") or {}
-        findings_ev = run.get("findings") or {}
-        if task_ev.get("status") != "available" or findings_ev.get("status") != "available":
-            continue
-        diff_text = (task_ev.get("value") or {}).get("diff")
-        if not isinstance(diff_text, str) or not diff_text.strip():
-            continue
-        run_id = str(run["run_id"])
-        items = _records((findings_ev.get("value") or {}).get("items"))
-        confirmed_files = {str(item["file"]) for item in items if item.get("file")}
-        targets = _target_cases(run_id, _diff_blocks_by_file(diff_text), confirmed_files)
-        datasets.append(ShadowDataset(run_ids=(run_id,), targets=tuple(targets)))
-    return ShadowDataset.merge(datasets)
 
 
 class CalibrationPoint(StrictModel):
@@ -268,9 +80,6 @@ class CalibrationReport(StrictModel):
     claim_fast_reject: GateCalibration
     cross_assignment_noop: GateCalibration
 
-    def to_dict(self) -> dict[str, Any]:
-        return self.model_dump(mode="json")
-
 
 def compute_brier_and_ece(samples: Sequence[tuple[float, bool]]) -> tuple[float | None, float | None]:
     """Compute Brier score and 10-bin Expected Calibration Error over (p_positive, is_positive) pairs."""
@@ -298,6 +107,8 @@ def _percentile_ms(latencies_s: Sequence[float], quantile: float) -> float | Non
 
 # (gate probability, positive-class probability, model-side live eligibility) from one decided outcome.
 type _Signal = tuple[float, float, bool]
+# (gate probability, positive, live gate eligibility) of one usable case.
+type _Scored = tuple[float, bool, bool]
 
 
 def _target_signal(outcome: Decided, gates: GateThresholds) -> _Signal | None:
@@ -342,7 +153,7 @@ class _Gate:
     gate_when_below: bool = False
 
 
-def _sweep_point(gate: _Gate, scored: Sequence[tuple[float, bool, bool]], threshold: float) -> CalibrationPoint:
+def _sweep_point(gate: _Gate, scored: Sequence[_Scored], threshold: float) -> CalibrationPoint:
     gated = [
         positive
         for value, positive, eligible in scored
@@ -361,10 +172,10 @@ def _sweep_point(gate: _Gate, scored: Sequence[tuple[float, bool, bool]], thresh
     )
 
 
-def _calibrate_gate(gate: _Gate, outcomes: Sequence[DecisionOutcome]) -> GateCalibration:
-    """Score usable outcomes, sweep thresholds, and recommend the recall-floored, most conservative best."""
+def _score(gate: _Gate, outcomes: Sequence[DecisionOutcome]) -> tuple[list[_Scored], list[tuple[float, bool]], int]:
+    """Return usable (gate probability, positive, live-eligible) triples, Brier samples and injection count."""
     injections = 0
-    scored: list[tuple[float, bool, bool]] = []
+    scored: list[_Scored] = []
     brier_samples: list[tuple[float, bool]] = []
     for case, outcome in zip(gate.cases, outcomes, strict=True):
         signal = gate.signal(outcome) if isinstance(outcome, Decided) else None
@@ -375,19 +186,26 @@ def _calibrate_gate(gate: _Gate, outcomes: Sequence[DecisionOutcome]) -> GateCal
         injections += injected
         scored.append((gate_prob, case.positive, case.gateable and eligible and not injected))
         brier_samples.append((pos_prob, case.positive))
-    total = len(gate.cases)
-    sweep = tuple(_sweep_point(gate, scored, threshold) for threshold in gate.thresholds)
-    sufficient_coverage = bool(scored) and len(scored) * 2 >= total and any(p for _, p, _ in scored)
-    # Break ties toward the more conservative threshold (higher for >= gates, lower for < gates).
-    best = max(
-        (
-            p
-            for p in sweep
-            if sufficient_coverage and p.recall is not None and p.recall >= gate.recall_floor and p.gated_count > 0
-        ),
+    return scored, brier_samples, injections
+
+
+def _recommend(gate: _Gate, sweep: Sequence[CalibrationPoint], scored: Sequence[_Scored]) -> CalibrationPoint | None:
+    """Pick the widest recall-floored point; ties break toward the more conservative threshold."""
+    if not scored or len(scored) * 2 < len(gate.cases) or not any(p for _, p, _ in scored):
+        return None
+    return max(
+        (p for p in sweep if p.recall is not None and p.recall >= gate.recall_floor and p.gated_count > 0),
         key=lambda p: (p.gated_fraction, p.recall or 0.0, -p.threshold if gate.gate_when_below else p.threshold),
         default=None,
     )
+
+
+def _calibrate_gate(gate: _Gate, outcomes: Sequence[DecisionOutcome]) -> GateCalibration:
+    """Score usable outcomes, sweep thresholds, and recommend the recall-floored, most conservative best."""
+    scored, brier_samples, injections = _score(gate, outcomes)
+    total = len(gate.cases)
+    sweep = tuple(_sweep_point(gate, scored, threshold) for threshold in gate.thresholds)
+    best = _recommend(gate, sweep, scored)
     brier, ece = compute_brier_and_ece(brier_samples)
     return GateCalibration(
         name=gate.name,

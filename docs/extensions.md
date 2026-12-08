@@ -59,7 +59,7 @@ order. A step returns `None`, or `Stop(exit_code)` (an exit code inside the fix 
 the run; step exceptions propagate unchanged. Every step runs in its own observability span
 after the runner has resolved the workspace, identity, diff and recorder. Review state is
 typed in [review_state.py](../daydream/deep/review_state.py) (`ReviewInput`, `ReviewState`,
-`DeepRun`); the fix loop's state is [`FixRun`](../daydream/fix/run.py), which `deep` builds
+`DeepRun`); the fix loop's state is [`FixRun`](../daydream/fix/loop.py), which `deep` builds
 from the sealed items and hands to [`daydream.fix`](../daydream/fix/), which never imports `deep`.
 
 [`run_review`](../daydream/deep/orchestrator.py) serves `LocalReviewMode`,
@@ -86,7 +86,7 @@ the `daydream.commands` entry-point group, and its `ImproveAuditMode` and `Impro
 subclass the core `FlowMode` seam in [run_spec.py](../daydream/run_spec.py); core never imports
 it. Steps: recon → audit → vet → select-plans → write-plans → publish-improve-issues →
 improve-report; a plan run skips audit, vet and select-plans. Read
-[service discovery](../daydream/services.py). All model phases require Claude's independent
+[service discovery](../packages/daydream-improve/src/daydream_improve/services.py). All model phases require Claude's independent
 snapshot-root guard. Model output schemas are generated from the plugin's Pydantic models.
 Primary manifests define assignment ownership, not reads. Gitlinks carry path/commit
 references, not captured nested content; retain explicit unavailable coverage. Plans land in
@@ -99,7 +99,7 @@ existing issues before creation.
 
 [`Healer`](../daydream/fix/heal.py) runs the canonical suite and, after a failure, at most
 the repair turns the operator allows (`--yes` allows one). Every turn is classified in memory
-as `RepairTurnResult = RepairTurnDone | RepairBudgetCut | RepairAborted`; a host
+as one `RepairTurn` whose `kind` is `done`, `budget_cut` or `aborted`; a host
 [stop](runtime.md#budget-ledger) outranks model claims. Every outcome is confined before
 anything reruns. A completed turn reruns the suite; a budget cut earns exactly one bounded rerun
 of its confined partial work; an aborted turn, a second cut, or a red suite with no repair left
@@ -217,7 +217,7 @@ confidence, lens or `related_files`. Preserve `item_uid` (the durable item), `ui
 and the fix gate refuse any other value. `line` is a head-side line or null; `file` is
 a confined repository path ([terminal check](runtime.md#terminal-review-findings-contract)). Mint
 identities only at host birth/validation, never from content. Accessors live in
-[item_identity.py](../daydream/item_identity.py).
+[review_result.py](../daydream/review_result.py).
 
 ## Boundaries
 

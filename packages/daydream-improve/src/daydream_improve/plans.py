@@ -26,17 +26,15 @@ from daydream.redaction import redact_value
 from daydream.repository_paths import is_test_path, path_is_confined
 from daydream.run_context import resolve_run_context
 from daydream.ui import print_info, print_success, print_warning
-from daydream_improve.models import (
+from daydream_improve.models import Finding, PlanAuthoring, digest
+from daydream_improve.outcomes import (
     AssemblyIssue,
     BlockedPlan,
-    Finding,
     PlanAttemptResult,
-    PlanAuthoring,
     PlanEntry,
     PlanIndex,
     SkippedPlan,
     WrittenPlan,
-    digest,
     validation_issues,
 )
 from daydream_improve.prompts import build_plan_prompt, build_repair_prompt
@@ -49,7 +47,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.backends import Backend
-    from daydream_improve.models import CaseSpec, Change, CoverageRef, Exemplar
+    from daydream.run_context import RunContext
+    from daydream_improve.models import CaseSpec, Change, CoverageRef, Exemplar, Scope
     from daydream_improve.state import ImproveState
 
 INDEX_FILENAME = ".index.json"
@@ -69,10 +68,11 @@ def load_index(plans_dir: Path) -> PlanIndex:
 def save_index(state: ImproveState) -> None:
     """Write the index, then its generated README view."""
     state.plans_dir.mkdir(exist_ok=True)
-    (state.plans_dir / INDEX_FILENAME).write_text(state.index.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    (state.plans_dir / "README.md").write_text(render_readme(
-        state.index, run_id=current_session_id(),
-        unattended=state.selection_mode in {"non-interactive-default", "automatic-publishing"}), encoding="utf-8")
+    index, unattended = state.result.index, state.result.selection_mode in {"non-interactive-default",
+                                                                            "automatic-publishing"}
+    (state.plans_dir / INDEX_FILENAME).write_text(index.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    (state.plans_dir / "README.md").write_text(render_readme(index, run_id=current_session_id(),
+                                                             unattended=unattended), encoding="utf-8")
 
 
 def parse_selection(raw: str, *, total: int) -> list[int] | None:
@@ -90,28 +90,31 @@ def parse_selection(raw: str, *, total: int) -> list[int] | None:
     return selected
 
 
+def _ask(context: RunContext, findings: list[Finding], numbers: list[int]) -> list[int]:
+    """The operator's choice, asked twice at most; the default stands after a second invalid answer."""
+    default = f"1-{len(numbers)}" if len(numbers) > 1 else "1"
+    prompt = f"Choose findings to turn into plans (comma-separated numbers or ranges).\n\n{findings_table(findings)}"
+    for question in (prompt, "Invalid selection; try once more"):
+        answer = context.choice(question, default=default, safe_default=default, console=console)
+        if (parsed := parse_selection(answer, total=len(findings))) is not None:
+            return parsed
+    return numbers
+
+
 async def step_select(state: ImproveState) -> None:
     """Record the operator's selection, or the unattended default (every finding when publishing)."""
-    findings, context = state.findings, resolve_run_context()
-    interactive = context.policy.interactive
+    result, context = state.result, resolve_run_context()
+    findings, interactive = result.findings, context.policy.interactive
     publish_all = not interactive and state.publish_issues
     numbers = list(range(1, (len(findings) if publish_all else min(5, len(findings))) + 1))
-    state.selection_mode = "interactive" if interactive else (
+    result.selection_mode = "interactive" if interactive else (
         "automatic-publishing" if publish_all else "non-interactive-default")
     if not findings:
         print_success(console, "No vetted defect findings -- done.")
     elif interactive:
-        default = f"1-{len(numbers)}" if len(numbers) > 1 else "1"
-        prompt = ("Choose findings to turn into plans (comma-separated numbers or ranges).\n\n"
-                  f"{findings_table(findings)}")
-        for question in (prompt, "Invalid selection; try once more"):
-            parsed = parse_selection(context.choice(question, default=default, safe_default=default, console=console),
-                                     total=len(findings))
-            if parsed is not None:
-                numbers = parsed
-                break
-    state.selected = [findings[number - 1] for number in numbers]
-    state.write("selected.json", {"mode": state.selection_mode, "selected": [item.id for item in state.selected]},
+        numbers = _ask(context, findings, numbers)
+    result.selected = [findings[number - 1] for number in numbers]
+    state.write("selected.json", {"mode": result.selection_mode, "selected": [item.id for item in result.selected]},
                 phase=DaydreamPhase.PLAN_WRITE)
 
 
@@ -157,6 +160,10 @@ def _scope_issues(plan: PlanAuthoring, repo: Path) -> Iterator[_Issue]:
             yield "EXISTING_PATH_MISSING", pointer, "name an existing, confined repository file"
         elif entry.path not in quoted:
             yield "EXISTING_PATH_NOT_QUOTED", pointer, "anchor the lines this plan changes in context_excerpts"
+    yield from _undeclared_path_issues(scope, repo)
+
+
+def _undeclared_path_issues(scope: Scope, repo: Path) -> Iterator[_Issue]:
     for index, entry in enumerate(scope.new_paths):
         if not path_is_confined(repo, entry.path) or (repo / entry.path).exists():
             yield "NEW_PATH_ALREADY_EXISTS", f"/scope/new_paths/{index}/path", "a new path must be confined and absent"
@@ -243,7 +250,7 @@ def check_plan(plan: PlanAuthoring, finding: Finding, state: ImproveState) -> li
     repo = state.audit_repo
     found = [*covered, *_scope_issues(plan, repo), *_excerpt_issues(plan, repo),
              *_change_issues(plan), *_test_issues(plan, repo),
-             *_reference_issues(plan, {command.id for command in state.commands})]
+             *_reference_issues(plan, {command.id for command in state.recon.commands})]
     return [AssemblyIssue(code=code, pointer=pointer, stage="semantic", hint=hint) for code, pointer, hint in found]
 
 
@@ -289,7 +296,7 @@ async def _generate(state: ImproveState, backend: Backend, prompt: str) -> tuple
 async def author(state: ImproveState, backend: Backend, finding: Finding,
                  diagnostics: list[dict[str, Any]]) -> PlanAuthoring | list[AssemblyIssue]:
     """Generate, then one complete repair naming every issue; the second failure blocks the plan."""
-    original = build_plan_prompt(finding=finding, recon=state.recon_summary(), commands=state.commands,
+    original = build_plan_prompt(finding=finding, recon=state.recon_summary(), commands=state.recon.commands,
                                  cwd=state.audit_repo)
     prompt = original
     for repair in (True, False):
@@ -307,16 +314,16 @@ async def author(state: ImproveState, backend: Backend, finding: Finding,
 def reserve(state: ImproveState, finding: Finding, next_number: list[int]) -> tuple[int | None, PlanEntry | None]:
     """A new or reused number, or ``None`` with the existing entry when the finding is planned or rejected."""
     members = set(finding.member_ids)
-    covering = [entry for entry in state.index.plans if members <= set(entry.member_ids)]
+    covering = [entry for entry in state.result.index.plans if members <= set(entry.member_ids)]
     retryable = [entry for entry in covering if not entry.slug and entry.status.startswith("BLOCKED (PLAN_")]
-    durable = {i for entry in state.index.plans if entry not in retryable for i in entry.member_ids}
-    if members <= durable | {rejection.id for rejection in state.index.rejected}:
+    durable = {i for entry in state.result.index.plans if entry not in retryable for i in entry.member_ids}
+    if members <= durable | {rejection.id for rejection in state.result.index.rejected}:
         landed = [entry for entry in covering if entry not in retryable]
         return None, landed[0] if len(landed) == 1 else None
     if retryable:  # fileless host-blocked attempts are retried under their lowest number
         number = min(entry.number for entry in retryable)
-        state.index = state.index.model_copy(update={"plans": [
-            entry for entry in state.index.plans if entry not in retryable or entry.number == number]})
+        state.result.index = state.result.index.model_copy(update={"plans": [
+            entry for entry in state.result.index.plans if entry not in retryable or entry.number == number]})
         return number, None
     next_number[0] += 1
     return next_number[0], None
@@ -341,8 +348,8 @@ def _land(state: ImproveState, finding: Finding, number: int, result: PlanAuthor
                       title=result.title if isinstance(result, PlanAuthoring) else finding.title,
                       package_id=finding.id, member_ids=finding.member_ids, priority=finding.priority,
                       effort=finding.effort)
-    plans = sorted([*(e for e in state.index.plans if e.number != number), entry], key=lambda e: e.number)
-    state.index = state.index.model_copy(update={"plans": plans})
+    plans = sorted([*(e for e in state.result.index.plans if e.number != number), entry], key=lambda e: e.number)
+    state.result.index = state.result.index.model_copy(update={"plans": plans})
     save_index(state)
     if path:
         print_success(console, f"Plan {number:03d} written to daydream_plans/{path}.")
@@ -387,30 +394,31 @@ def _attempt(finding: Finding, number: int | None, existing: PlanEntry | None,
 async def step_write_plans(state: ImproveState) -> None:
     """Reserve numbers in selection order, then land each plan as its writer finishes."""
     if state.description is not None:
-        state.selected, state.selection_mode = [description_finding(state.description)], "description"
+        state.result.selected, state.result.selection_mode = [description_finding(state.description)], "description"
     work = state.session.work
+    selected = state.result.selected
     if work.is_unborn or work.head_sha is None:
         issue = AssemblyIssue(code="UNBORN_PLAN_ANCHOR_UNAVAILABLE", pointer="/planned_at", stage="transport")
-        state.attempts = [BlockedPlan(finding=finding, number=None, issues=[issue]) for finding in state.selected]
+        state.result.attempts = [BlockedPlan(finding=finding, number=None, issues=[issue]) for finding in selected]
         state.write("plan-write-diagnostics.json", {"attempts": [_diagnostic(finding, "blocked", [issue], None)
-                                                             for finding in state.selected]},
+                                                             for finding in selected]},
                     phase=DaydreamPhase.PLAN_WRITE)
-        state.exit_code = 1 if state.selected else 0
+        state.exit_code = 1 if selected else 0
         return
     planned_at = work.head_sha
     state.plans_dir.mkdir(exist_ok=True)
     on_disk = [int(m.group(1)) for p in state.plans_dir.glob("*.md") if (m := _PLAN_FILE.match(p.name))]
-    next_number = [max([*on_disk, *(entry.number for entry in state.index.plans)], default=0)]
-    reservations = [reserve(state, finding, next_number) for finding in state.selected]
+    next_number = [max([*on_disk, *(entry.number for entry in state.result.index.plans)], default=0)]
+    reservations = [reserve(state, finding, next_number) for finding in selected]
     backend, diagnostics = state.session.backend_for("plan_write"), list[dict[str, Any]]()
     jobs = [(f"plan-{plan_slug(finding.title)}-{index:03d}",
              partial(_write_one, state, backend, finding, number, planned_at, diagnostics))
-            for index, (finding, (number, _)) in enumerate(zip(state.selected, reservations, strict=True), start=1)
+            for index, (finding, (number, _)) in enumerate(zip(selected, reservations, strict=True), start=1)
             if number is not None]
     results = iter(await fanout_phase(DaydreamPhase.PLAN_WRITE, jobs, limit=effective_fanout_concurrency(
         PLAN_WRITE_MAX_CONCURRENCY, backend), incomplete=lambda result: isinstance(result, BlockedPlan)))
-    state.attempts = attempts = [_attempt(finding, number, existing, results)
-                                 for finding, (number, existing) in zip(state.selected, reservations, strict=True)]
+    state.result.attempts = attempts = [_attempt(finding, number, existing, results)
+                                        for finding, (number, existing) in zip(selected, reservations, strict=True)]
     save_index(state)
     state.write("plan-write-diagnostics.json", {"attempts": diagnostics}, phase=DaydreamPhase.PLAN_WRITE)
     skipped = sum(attempt.status == "skipped" for attempt in attempts)

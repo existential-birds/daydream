@@ -267,7 +267,7 @@ def _project_resolution(session: Mapping[str, object], index: int, resolution: o
     """Project one resolution into its record and, for a task-only tier, its adjudication entry."""
     session_id = session["session_id"]
     if not isinstance(resolution, Mapping):
-        raise ValueError(
+        raise TypeError(
             f"project_findings: session {session_id!r} resolutions[{index}] "
             f"is not a mapping (got {type(resolution).__name__})"
         )
@@ -329,7 +329,7 @@ def project_findings(session: Mapping[str, object]) -> tuple[list[Record], list[
             raise ValueError(f"project_findings: session missing required key {name!r}")
     resolutions = session["resolutions"]
     if not isinstance(resolutions, list):
-        raise ValueError(
+        raise TypeError(
             f"project_findings: session {session['session_id']!r} key 'resolutions' "
             f"must be a list, got {type(resolutions).__name__}"
         )

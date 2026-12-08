@@ -5,13 +5,12 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Iterator
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Unpack, cast
 
 import pytest
-from daydream_research.store import LocalRecordStore, reply_evidence_digest, semantic_evidence_digest
+from daydream_research.observation import reply_evidence_digest, semantic_evidence_digest
+from daydream_research.store import LocalRecordStore
 
 from daydream.backends import (
     RequestControls,
@@ -25,8 +24,7 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.evidence.documents import verify_run_evidence
-from daydream.evidence.journal import read_document_view
+from daydream.evidence.journal import read_document_view, verify_run_evidence
 from daydream.evidence.lifecycle import dispatch_scope, fork_scope
 from daydream.evidence.models import DaydreamPhase, run_document_path, siblings_directory
 from daydream.json_utils import canonical_json
@@ -38,6 +36,13 @@ from research_tests.harness.dataset import observation, read_records
 from tests.harness.dataset import run_record
 from tests.harness.trajectory import make_recorder, observe_text_and_result, portable_document, write_evidence
 from tools.harbor_export.harbor import export_run_record
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+    from daydream.evidence.accumulator import AttemptAccumulator
+    from tests.harness.trajectory import DocumentFields
 
 
 @pytest.fixture
@@ -94,7 +99,7 @@ def test_download_source_refuses_symlink_without_touching_target(store: LocalRec
     assert outside.read_text() == "operator data"
     source_path.unlink()
     source_path.write_text("[]")
-    with pytest.raises(StoreError, match="invalid_download_source|unsafe_storage_path"):
+    with pytest.raises(StoreError, match=r"invalid_download_source|unsafe_storage_path"):
         store.select_snapshot(observed_before="2100-01-01T00:00:00Z")
 
 
@@ -113,7 +118,8 @@ def test_invalid_mutations_are_withheld(store: LocalRecordStore) -> None:
     ):
         with pytest.raises(StoreError, match=diagnostic) as error:
             (store.commit_run if kind == "run" else store.append_observation)(raw)
-        assert "password" not in str(error.value).lower() and "private" not in str(error.value).lower()
+        assert "password" not in str(error.value).lower()
+        assert "private" not in str(error.value).lower()
         read = read_records(store)
         assert len(read.runs) == len(read.observations) == 1
 
@@ -159,7 +165,8 @@ def test_unsafe_storage_is_refused(tmp_path: Path, store: LocalRecordStore) -> N
     with pytest.raises(StoreError, match="record_too_large"):
         small.commit_run(run_record(trajectories={"status": "available", "value": {
             "root_trajectory_id": "run-1", "status": "complete", "cutoff_at": "2026-10-04T12:01:00Z"}}), documents)
-    assert next(documents) == {} and list((small.root / "runs").iterdir()) == []
+    assert next(documents) == {}
+    assert list((small.root / "runs").iterdir()) == []
     real = tmp_path / "real"
     real.mkdir()
     alias = tmp_path / "alias"
@@ -167,7 +174,8 @@ def test_unsafe_storage_is_refused(tmp_path: Path, store: LocalRecordStore) -> N
     for unsafe in ("alias", "missing/.."):
         with pytest.raises(StoreError, match="unsafe_storage_path"):
             LocalRecordStore(tmp_path / unsafe / "records").commit_run(run_record())
-        assert not (real / "records").exists() and not (tmp_path / "missing").exists()
+        assert not (real / "records").exists()
+        assert not (tmp_path / "missing").exists()
     (real / "operator.tmp").write_text("preserve me")
     (store.root / "unowned").symlink_to(real, target_is_directory=True)
     store.commit_run(run_record("retry"))
@@ -177,9 +185,8 @@ def test_unsafe_storage_is_refused(tmp_path: Path, store: LocalRecordStore) -> N
     owned = SimpleNamespace(source=source, repo=source, root=tmp_path / "artifacts" / "root")
     with pytest.raises(ValueError, match="overlaps a run-owned namespace"):
         capture_run_record(
-            artifacts=cast("Any", owned),
-            artifact_session=cast("Any", None),
-            selected=None,
+            artifacts=cast("Any", SimpleNamespace(**vars(owned), trajectories=None)),
+            artifact_session=cast("Any", SimpleNamespace(owner=owned)),
             original_task=None,
             identity=None,
             outcome="success",
@@ -212,7 +219,7 @@ def test_failed_commit_is_not_visible_and_abandoned_staging_recovers_privately(
         assert "credentials" not in str(error.value)
     assert [run["run_id"] for run in read_records(store).runs] == ["run-1"]
     now_epoch = 1_760_000_000.0
-    monkeypatch.setattr("daydream.run_record.store.time", SimpleNamespace(time=lambda: now_epoch))
+    monkeypatch.setattr("daydream.run_record.stream.time", SimpleNamespace(time=lambda: now_epoch))
     abandoned = store.root / "runs" / "record-abandoned.tmp"
     abandoned.write_bytes(b'{"partial":')
     os.utime(abandoned, (0, 0))
@@ -222,20 +229,22 @@ def test_failed_commit_is_not_visible_and_abandoned_staging_recovers_privately(
     def documents() -> Iterator[dict[str, Any]]:
         """Stream while the store lock is free; another committer's recovery keeps this live stage,
         even where a held lock is granted to another descriptor, as on Docker Desktop bind mounts (#1883)."""
-        with open(store.root / ".lock", "rb") as lock:
+        with (store.root / ".lock").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         live, = (store.root / "runs").glob("*.tmp")
         os.utime(live, (now_epoch, now_epoch))
         with monkeypatch.context() as shared:
-            shared.setattr(fcntl, "flock", lambda descriptor, operation: None)
-            assert store.commit_run(run_record("concurrent")).diagnostics == () and live.exists()
+            shared.setattr(fcntl, "flock", lambda _descriptor, _operation: None)
+            assert store.commit_run(run_record("concurrent")).diagnostics == ()
+            assert live.exists()
         assert {run["run_id"] for run in read_records(store).runs} == {"run-1", "retry", "concurrent"}
         yield _document("streamed", "streamed")
     streamed = run_record("streamed", trajectories={"status": "available", "value": {
         "root_trajectory_id": "streamed", "status": "complete", "cutoff_at": "2026-10-04T12:01:00Z"}})
     assert store.commit_run(streamed, documents()).committed
     assert {run["run_id"] for run in read_records(store).runs} == {"run-1", "retry", "concurrent", "streamed"}
-    assert not abandoned.exists() and stat.S_IMODE(store.root.stat().st_mode) == 0o700
+    assert not abandoned.exists()
+    assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
     assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in (store.root / "runs").iterdir())
 
 
@@ -263,13 +272,26 @@ def test_snapshot_reads_validate_only_pinned_shards(tmp_path: Path) -> None:
             store.read_snapshot(identity)
 
 
-def _document(session_id: str, trajectory_id: str, *, steps: tuple[dict[str, Any], ...] = (
-        {"step_id": 1, "source": "user", "message": "review"},), **fields: Any) -> dict[str, Any]:
+def _document(session_id: str, trajectory_id: str, **fields: Unpack[DocumentFields]) -> dict[str, Any]:
     """One captured evidence document, with one step unless the caller supplies its own."""
-    return portable_document(trajectory_id, session_id=session_id, steps=steps, **fields)
+    fields.setdefault("steps", ({"step_id": 1, "source": "user", "message": "review"},))
+    return portable_document(trajectory_id, session_id=session_id, **fields)
 
 
-def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp_path: Path) -> None:
+class _Captured(NamedTuple):
+    """One interrupted run as an envelope, the same run with inline documents, and its canonical shard text."""
+
+    envelope: dict[str, Any]
+    raw: dict[str, Any]
+    documents: list[dict[str, Any]]
+    restored: dict[str, Any]
+    expected: str
+    child: dict[str, Any]
+    summary: dict[str, Any]
+    value: dict[str, Any]
+
+
+def _captured_run() -> _Captured:
     field = "trajectories"
     raw = parse_run(run_record())
     raw[field] = {"status": "available", "value": {}}
@@ -286,11 +308,17 @@ def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp
     envelope = run_record(outcome="interrupted", trajectories={"status": "available", "value": value})
     raw = run_record(outcome="interrupted", trajectories={"status": "available", "value": {
         **value, "documents": documents}})
-    restored = parse_run(raw)
+    restored: dict[str, Any] = parse_run(raw)
     assert restored["outcome"] == "interrupted"
     assert restored["trajectories"]["value"]["documents"] == documents
-    # Capture's one-shot document stream and a whole mapping commit the same canonical bytes.
     expected = json.dumps(restored, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+    return _Captured(envelope, raw, documents, restored, expected, child, summary, value)
+
+
+def _assert_streamed_commits(tmp_path: Path, run: _Captured) -> None:
+    envelope, raw, documents, expected, child, summary, value = (
+        run.envelope, run.raw, run.documents, run.expected, run.child, run.summary, run.value)
+    # Capture's one-shot document stream and a whole mapping commit the same canonical bytes.
     streamed, mapped = LocalRecordStore(tmp_path / "streamed"), LocalRecordStore(tmp_path / "mapped")
     assert streamed.commit_run(envelope, (document for document in documents)).committed
     assert mapped.commit_run(raw).committed
@@ -325,7 +353,11 @@ def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp
         faulted.commit_run(envelope, iter(absent))
     assert list((faulted.root / "runs").iterdir()) == []
 
-    # Multi-line run-record.jsonl (bytes and Path) commits identically to envelope+documents.
+
+
+def _assert_serialized_inputs(tmp_path: Path, run: _Captured) -> tuple[bytes, Path]:
+    """Multi-line JSONL and pretty-printed single JSON (str, bytes, Path) commit to the identical shard."""
+    envelope, raw, documents, restored, expected = run.envelope, run.raw, run.documents, run.restored, run.expected
     jsonl_lines = [envelope, *documents]
     jsonl_bytes = (
         "\n".join(json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False) for item in jsonl_lines)
@@ -333,15 +365,16 @@ def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp
     ).encode("utf-8")
     jsonl_path = tmp_path / "run-record.jsonl"
     jsonl_path.write_bytes(jsonl_bytes)
-    assert parse_run(jsonl_bytes) == restored and parse_run(jsonl_path) == restored
+    assert parse_run(jsonl_bytes) == restored
+    assert parse_run(jsonl_path) == restored
     bytes_store = LocalRecordStore(tmp_path / "jsonl-bytes")
     path_store = LocalRecordStore(tmp_path / "jsonl-path")
-    assert bytes_store.commit_run(jsonl_bytes).committed and path_store.commit_run(jsonl_path).committed
-    assert not bytes_store.commit_run(jsonl_bytes).committed and not path_store.commit_run(jsonl_path).committed
+    assert bytes_store.commit_run(jsonl_bytes).committed
+    assert path_store.commit_run(jsonl_path).committed
+    assert not bytes_store.commit_run(jsonl_bytes).committed
+    assert not path_store.commit_run(jsonl_path).committed
     assert next((bytes_store.root / "runs").iterdir()).read_text(encoding="utf-8") == expected
     assert next((path_store.root / "runs").iterdir()).read_text(encoding="utf-8") == expected
-
-    # Indented/pretty-printed single JSON inputs (str, bytes, Path) parse and commit to the identical shard.
     pretty_env_str = json.dumps(envelope, indent=2)
     pretty_env_bytes = pretty_env_str.encode("utf-8")
     pretty_env_path = tmp_path / "pretty-envelope.json"
@@ -359,8 +392,13 @@ def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp
         pretty_store = LocalRecordStore(tmp_path / f"pretty-{label}")
         assert pretty_store.commit_run(pretty_env_source, documents).committed
         assert next((pretty_store.root / "runs").iterdir()).read_text(encoding="utf-8") == expected
+    return jsonl_bytes, jsonl_path
 
-    # Multi-line JSONL negative cases: missing child, bad sha256, truncated line, blank interior line, trailing docs.
+
+def _assert_malformed_jsonl_refused(tmp_path: Path, run: _Captured, jsonl_bytes: bytes, jsonl_path: Path) -> None:
+    """Missing child, bad sha256, truncated line, blank interior line, trailing docs, symlink and size cap."""
+    faulted = LocalRecordStore(tmp_path / "faulted-jsonl")
+    root, envelope, child = run.documents[0], run.envelope, run.child
     no_traj_line = json.dumps(run_record(trajectories={"status": "unproduced"})).encode("utf-8")
     root_line = json.dumps(root, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     missing_child_root = _document("run-1", "run-1", subtrajectories=({
@@ -396,7 +434,10 @@ def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp
             short_jsonl.commit_run(source)
     assert not short_jsonl.root.exists()
 
-    # materialize_run_directory round-trips into evidence.jsonl + forks/*.jsonl safely.
+
+def _assert_materialized_round_trip(tmp_path: Path, jsonl_path: Path) -> None:
+    """materialize_run_directory round-trips into evidence.jsonl + forks/*.jsonl safely."""
+    no_traj_line = json.dumps(run_record(trajectories={"status": "unproduced"})).encode("utf-8")
     mat_root = tmp_path.resolve() / "mat"
     mat_root.mkdir()
     unpacked = mat_root / "unpacked"
@@ -404,9 +445,11 @@ def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp
     assert stat.S_IMODE(unpacked.stat().st_mode) == 0o700
     assert stat.S_IMODE(run_document_path(unpacked).stat().st_mode) == 0o600
     fork_files = list(siblings_directory(unpacked).glob("*.jsonl"))
-    assert len(fork_files) == 1 and stat.S_IMODE(fork_files[0].stat().st_mode) == 0o600
+    assert len(fork_files) == 1
+    assert stat.S_IMODE(fork_files[0].stat().st_mode) == 0o600
     report = verify_run_evidence(unpacked)
-    assert report["complete"] and [doc["trajectory_id"] for doc in report["documents"]] == ["run-1", "run-1:child"]
+    assert report["complete"]
+    assert [doc["trajectory_id"] for doc in report["documents"]] == ["run-1", "run-1:child"]
     with pytest.raises(ValueError, match="materialization destination is not empty"):
         materialize_run_directory(jsonl_path, unpacked)
     file_dest = mat_root / "file-dest"
@@ -421,6 +464,14 @@ def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp
         materialize_run_directory(no_traj_line + b"\n", mat_root / "no-docs")
 
 
+def test_run_sections_require_complete_semantic_payload_and_bound_membership(tmp_path: Path) -> None:
+    run = _captured_run()
+    _assert_streamed_commits(tmp_path, run)
+    jsonl_bytes, jsonl_path = _assert_serialized_inputs(tmp_path, run)
+    _assert_malformed_jsonl_refused(tmp_path, run, jsonl_bytes, jsonl_path)
+    _assert_materialized_round_trip(tmp_path, jsonl_path)
+
+
 async def test_commit_run_preserves_request_contexts_and_step_redaction_flags(tmp_path: Path) -> None:
     """LocalRecordStore _TrajectoryChecks admits and preserves request_contexts and step redaction flags."""
     recorder = make_recorder(tmp_path / "rec", session_id="run-ctx")
@@ -433,17 +484,16 @@ async def test_commit_run_preserves_request_contexts_and_step_redaction_flags(tm
                 controls=RequestControls(backend="pi", read_only=True),
             ))
             observe_text_and_result(root_inv, "root step OPENAI_API_KEY=sk-store-step-secret")
-        async with fork_scope(recorder, "child") as child:
-            async with child.invocation(phase=DaydreamPhase.FIX) as child_inv:
-                child_inv.observe(RequestEvent(
-                    prompt="child",
-                    system_prompt="child prompt",
-                    tools=[{"name": "find", "description": "Bearer sk-store-tool-secret",
-                            "parameters": {"type": "object"}}],
-                    controls=RequestControls(backend="pi", read_only=True),
-                ))
-                child_inv.observe(TextEvent("child step clean"))
-                child_inv.observe(ResultEvent(structured_output=None, continuation=None))
+        async with fork_scope(recorder, "child") as child, child.invocation(phase=DaydreamPhase.FIX) as child_inv:
+            child_inv.observe(RequestEvent(
+                prompt="child",
+                system_prompt="child prompt",
+                tools=[{"name": "find", "description": "Bearer sk-store-tool-secret",
+                        "parameters": {"type": "object"}}],
+                controls=RequestControls(backend="pi", read_only=True),
+            ))
+            child_inv.observe(TextEvent("child step clean"))
+            child_inv.observe(ResultEvent(structured_output=None, continuation=None))
 
     documents = [
         portable_evidence_document(recorder.path.read_bytes(), trajectory_id="run-ctx", session_id="run-ctx"),
@@ -458,8 +508,8 @@ async def test_commit_run_preserves_request_contexts_and_step_redaction_flags(tm
     stored = store.read_records()["runs"][0]
     root_doc, child_doc = stored["trajectories"]["value"]["documents"]
     assert "sk-store-" not in json.dumps(stored)
-    root_view = evidence_document_view(root_doc)
-    child_view = evidence_document_view(child_doc)
+    root_view: dict[str, Any] = evidence_document_view(root_doc)
+    child_view: dict[str, Any] = evidence_document_view(child_doc)
 
     assert len(root_view["extra"]["request_contexts"]) == 1
     root_req = root_view["extra"]["subtrajectories"][0]["requests"][0]
@@ -492,7 +542,7 @@ def _sample_immutable_input() -> dict[str, Any]:
     }
 
 
-def _emit_fork_turns(inv: Any, fork_index: int, turns: int) -> None:
+def _emit_fork_turns(inv: AttemptAccumulator, fork_index: int, turns: int) -> None:
     """Record realistic multi-turn reasoning, text and tool calls with per-turn and total usage."""
     for turn in range(turns):
         args: dict[str, Any] = {"path": f"src/module_{fork_index}.py",
@@ -525,15 +575,8 @@ def _legacy_pre_dedup_documents(
     return docs
 
 
-async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatibility(tmp_path: Path) -> None:
-    """Issue #2079: forks reference the root's immutable input, shrinking shards while legacy shards stay valid."""
-    immutable = _sample_immutable_input()
-    expected_imm_ref = {
-        "ref": "root",
-        "envelope_sha256": hashlib.sha256(canonical_json(immutable).encode("utf-8")).hexdigest(),
-        "schema_version": 1,
-    }
-    run_id = "run-dedup-2079"
+async def _record_forks(tmp_path: Path, run_id: str, immutable: dict[str, Any]) -> list[bytes]:
+    """Record six review forks (one with a nested challenge) and return each document's raw bytes."""
     run_dir = tmp_path / "runs" / run_id
     recorder = make_recorder(
         tmp_path / "repo", path=run_document_path(run_dir), session_id=run_id,
@@ -549,19 +592,20 @@ async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatib
                         inv.record_retry("rate_limit")
                     _emit_fork_turns(inv, idx, turns=3)
                 if idx == 0:
-                    async with fork_scope(child, "nested-challenge") as nested:
-                        async with nested.invocation(phase=DaydreamPhase.CHALLENGE) as ninv:
-                            _emit_fork_turns(ninv, 99, turns=2)
+                    async with (fork_scope(child, "nested-challenge") as nested,
+                                nested.invocation(phase=DaydreamPhase.CHALLENGE) as ninv):
+                        _emit_fork_turns(ninv, 99, turns=2)
 
     doc_paths = [run_document_path(run_dir), *sorted(siblings_directory(run_dir).glob("*.jsonl"))]
-    dedup_docs: list[dict[str, Any]] = []
-    dedup_views: list[dict[str, Any]] = []
-    for path in doc_paths:
-        raw = path.read_bytes()
-        view = read_document_view(raw)
-        dedup_views.append(view)
-        dedup_docs.append(portable_evidence_document(raw, trajectory_id=view["trajectory_id"], session_id=run_id))
+    return [path.read_bytes() for path in doc_paths]
 
+
+def _assert_fork_views(dedup_views: list[dict[str, Any]], immutable: dict[str, Any]) -> None:
+    expected_imm_ref = {
+        "ref": "root",
+        "envelope_sha256": hashlib.sha256(canonical_json(immutable).encode("utf-8")).hexdigest(),
+        "schema_version": 1,
+    }
     root_view = dedup_views[0]
     fork_views = dedup_views[1:]
     assert root_view["extra"]["immutable_input"] == immutable
@@ -579,22 +623,11 @@ async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatib
         for wrapper in root_fork_wrappers for inv in wrapper["invocations"]
     )
 
-    traj_value = {"root_trajectory_id": run_id, "status": "complete", "cutoff_at": "2026-10-04T12:01:00Z"}
-    envelope = run_record(run_id, trajectories={"status": "available", "value": traj_value})
-    dedup_record_path = tmp_path / "dedup.run.jsonl"
-    write_run_record_stream(dedup_record_path, envelope, dedup_docs)
-    legacy_docs = _legacy_pre_dedup_documents(tmp_path / "legacy-raw", dedup_views, immutable)
-    legacy_record_path = tmp_path / "legacy.run.jsonl"
-    write_run_record_stream(legacy_record_path, envelope, legacy_docs)
 
-    dedup_bytes = dedup_record_path.stat().st_size
-    legacy_bytes = legacy_record_path.stat().st_size
-    reduction = (legacy_bytes - dedup_bytes) / legacy_bytes
-    assert reduction >= 0.20, f"expected >=20% reduction, got {reduction:.1%} ({dedup_bytes} vs {legacy_bytes})"
 
-    # Both new deduplicated (including v0.46 candidate_claims/confidence/risk) and legacy v0.44/v0.45 shards
-    # pass store, parse_run (both orders), and ATIF v1.7 export.
-    v46_envelope = run_record(
+def _v46_envelope(run_id: str, traj_value: dict[str, Any]) -> dict[str, Any]:
+    """A deduplicated v0.46 shard carrying candidate claims, confidence and risk."""
+    return run_record(
         run_id,
         trajectories={"status": "available", "value": traj_value},
         findings={
@@ -622,6 +655,36 @@ async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatib
             },
         },
     )
+
+
+async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatibility(tmp_path: Path) -> None:
+    """Issue #2079: forks reference the root's immutable input, shrinking shards while legacy shards stay valid."""
+    immutable = _sample_immutable_input()
+    run_id = "run-dedup-2079"
+    raws = await _record_forks(tmp_path, run_id, immutable)
+    dedup_views: list[dict[str, Any]] = [read_document_view(raw) for raw in raws]
+    dedup_docs = [
+        portable_evidence_document(raw, trajectory_id=view["trajectory_id"], session_id=run_id)
+        for raw, view in zip(raws, dedup_views, strict=True)
+    ]
+    _assert_fork_views(dedup_views, immutable)
+    root_view = dedup_views[0]
+    traj_value = {"root_trajectory_id": run_id, "status": "complete", "cutoff_at": "2026-10-04T12:01:00Z"}
+    envelope = run_record(run_id, trajectories={"status": "available", "value": traj_value})
+    dedup_record_path = tmp_path / "dedup.run.jsonl"
+    write_run_record_stream(dedup_record_path, envelope, dedup_docs)
+    legacy_docs = _legacy_pre_dedup_documents(tmp_path / "legacy-raw", dedup_views, immutable)
+    legacy_record_path = tmp_path / "legacy.run.jsonl"
+    write_run_record_stream(legacy_record_path, envelope, legacy_docs)
+
+    dedup_bytes = dedup_record_path.stat().st_size
+    legacy_bytes = legacy_record_path.stat().st_size
+    reduction = (legacy_bytes - dedup_bytes) / legacy_bytes
+    assert reduction >= 0.20, f"expected >=20% reduction, got {reduction:.1%} ({dedup_bytes} vs {legacy_bytes})"
+
+    # Both new deduplicated (including v0.46 candidate_claims/confidence/risk) and legacy v0.44/v0.45 shards
+    # pass store, parse_run (both orders), and ATIF v1.7 export.
+    v46_envelope = _v46_envelope(run_id, traj_value)
     v46_record_path = tmp_path / "v46.run.jsonl"
     write_run_record_stream(v46_record_path, v46_envelope, dedup_docs)
     for label, record_path, docs in (("dedup", dedup_record_path, dedup_docs),

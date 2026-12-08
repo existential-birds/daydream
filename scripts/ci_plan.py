@@ -15,10 +15,12 @@ import os
 import re
 import subprocess
 import zipfile
-from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _BASE_REFS = {"refs/heads/main", "refs/heads/master"}
@@ -30,9 +32,18 @@ def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], text=True, timeout=30).strip()
 
 
-def api(endpoint: str, *, binary: bool = False) -> Any:
-    result = subprocess.check_output(["gh", "api", endpoint], timeout=15)
-    return result if binary else json.loads(result)
+def api_bytes(endpoint: str) -> bytes:
+    return subprocess.check_output(["gh", "api", endpoint], timeout=15)
+
+
+def api(endpoint: str) -> dict[str, Any]:
+    value: dict[str, Any] = json.loads(api_bytes(endpoint))
+    return value
+
+
+def api_list(endpoint: str) -> list[dict[str, Any]]:
+    value: list[dict[str, Any]] = json.loads(api_bytes(endpoint))
+    return value
 
 
 def queue_identity(group: dict[str, Any]) -> bool:
@@ -73,7 +84,7 @@ def proofs(repo: str, base_ref: str) -> Iterator[tuple[dict[str, Any], str]]:
         artifact = next((a for a in artifacts if a["name"] == "ci-proof" and not a["expired"]), None)
         if artifact is None or artifact["size_in_bytes"] > 4096:
             continue
-        archive = api(f"repos/{repo}/actions/artifacts/{artifact['id']}/zip", binary=True)
+        archive = api_bytes(f"repos/{repo}/actions/artifacts/{artifact['id']}/zip")
         with zipfile.ZipFile(io.BytesIO(archive)) as z:
             if z.namelist() != ["proof.json"] or z.getinfo("proof.json").file_size > 4096:
                 continue
@@ -115,44 +126,52 @@ def queue_without_bypass(repo: str, rule: dict[str, Any]) -> bool:
     )
 
 
+def _plan_pull_request(event: dict[str, Any], repo: str) -> tuple[str, str]:
+    base = event["pull_request"]["base"]
+    if base["repo"]["full_name"] == repo and f"refs/heads/{base['ref']}" in _BASE_REFS:
+        # This endpoint returns effective active rules, excluding disabled
+        # and evaluate-only rulesets, including inherited organization rules.
+        rules = api_list(f"repos/{repo}/rules/branches/{base['ref']}?per_page=100")
+        queue = [rule for rule in rules if rule["type"] == "merge_queue"]
+        check = any(
+            required["context"] == "check" and required["integration_id"] == _ACTIONS_APP_ID
+            for rule in rules if rule["type"] == "required_status_checks"
+            for required in rule["parameters"]["required_status_checks"]
+        )
+        if queue and check and all(queue_without_bypass(repo, rule) for rule in queue):
+            return "basic", "Active rules require merge queue without bypass and the Actions check before merge."
+    return "full", "Merge queue without bypass is not verified active; run the complete PR gate."
+
+
+def _plan_push(event: dict[str, Any], repo: str) -> tuple[str, str]:
+    sha = os.environ["GITHUB_SHA"]
+    if git("rev-parse", "HEAD") != sha or event["after"] != sha:
+        return "full", "Push checkout identity differs; run the complete gate."
+    current = git("rev-parse", "HEAD^{tree}")
+    if not any(
+        pr["merged_at"] and pr["merge_commit_sha"] == sha
+        and pr["base"]["repo"]["full_name"] == repo
+        and event["ref"] == f"refs/heads/{pr['base']['ref']}"
+        for pr in api_list(f"repos/{repo}/commits/{sha}/pulls")
+    ):
+        return "full", "No matching merged PR for this push; run the complete gate."
+    for proof, url in proofs(repo, event["ref"]):
+        # Direct pushes cannot borrow an unrelated successful queue tree:
+        # require the event's old branch tip to be in the tested history.
+        if (
+            proof["tree"] == current
+            and verify_commit(proof)
+            and git("merge-base", "--is-ancestor", event["before"], proof["commit"]) == ""
+        ):
+            return "reuse", f"Exact pushed tree already passed full merge-queue CI: {url}"
+    return "full", "Run the complete root gate."
+
+
 def plan(event_name: str, event: dict[str, Any], repo: str) -> tuple[str, str]:
     if event_name == "pull_request":
-        base = event["pull_request"]["base"]
-        if base["repo"]["full_name"] == repo and f"refs/heads/{base['ref']}" in _BASE_REFS:
-            # This endpoint returns effective active rules, excluding disabled
-            # and evaluate-only rulesets, including inherited organization rules.
-            rules = api(f"repos/{repo}/rules/branches/{base['ref']}?per_page=100")
-            queue = [rule for rule in rules if rule["type"] == "merge_queue"]
-            check = any(
-                required["context"] == "check" and required["integration_id"] == _ACTIONS_APP_ID
-                for rule in rules if rule["type"] == "required_status_checks"
-                for required in rule["parameters"]["required_status_checks"]
-            )
-            if queue and check and all(queue_without_bypass(repo, rule) for rule in queue):
-                return "basic", "Active rules require merge queue without bypass and the Actions check before merge."
-        return "full", "Merge queue without bypass is not verified active; run the complete PR gate."
+        return _plan_pull_request(event, repo)
     if event_name == "push" and event["ref"] in _BASE_REFS:
-        sha = os.environ["GITHUB_SHA"]
-        if git("rev-parse", "HEAD") != sha or event["after"] != sha:
-            return "full", "Push checkout identity differs; run the complete gate."
-        current = git("rev-parse", "HEAD^{tree}")
-        merged = api(f"repos/{repo}/commits/{sha}/pulls")
-        if not any(
-            pr["merged_at"] and pr["merge_commit_sha"] == sha
-            and pr["base"]["repo"]["full_name"] == repo
-            and event["ref"] == f"refs/heads/{pr['base']['ref']}"
-            for pr in merged
-        ):
-            return "full", "No matching merged PR for this push; run the complete gate."
-        for proof, url in proofs(repo, event["ref"]):
-            # Direct pushes cannot borrow an unrelated successful queue tree:
-            # require the event's old branch tip to be in the tested history.
-            if (
-                proof["tree"] == current
-                and verify_commit(proof)
-                and git("merge-base", "--is-ancestor", event["before"], proof["commit"]) == ""
-            ):
-                return "reuse", f"Exact pushed tree already passed full merge-queue CI: {url}"
+        return _plan_push(event, repo)
     return "full", "Run the complete root gate."
 
 
@@ -200,7 +219,7 @@ def main() -> None:
         return
     try:
         mode, reason = plan(os.environ["GITHUB_EVENT_NAME"], event, repo)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - every reader failure falls back to the full gate
         # Cost evidence never authorizes weaker checks when its reader fails.
         mode, reason = "full", f"CI evidence unavailable ({type(exc).__name__}); run the complete gate."
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:

@@ -10,14 +10,15 @@ from typing import TYPE_CHECKING
 
 from daydream.output_schema import strict_model_schema
 from daydream.prompts.grounding import CWD_GROUNDING_INSTRUCTION, UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY
-from daydream.prompts.schema_block import schema_block
 from daydream_improve.models import AuditFindings, Discovery, PlanAuthoring, VetVerdicts
+from daydream_improve.schema_block import schema_block
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from daydream_improve.models import AssemblyIssue, EffortTier, Finding, ReconCommand
+    from daydream_improve.models import EffortTier, Finding, ReconCommand
+    from daydream_improve.outcomes import AssemblyIssue
 
 PLAYBOOKS: dict[str, str] = {
     "correctness": """## Correctness / Bugs

@@ -1,10 +1,7 @@
-"""The resolved run: spec, repository policy, workspace and run-owned capabilities.
+"""The resolved run handed to the orchestrator: spec, repository policy, workspace and run-owned capabilities.
 
-The runner builds one ``RunSession`` after it owns the workspace, artifact
-session and GitHub identity, then hands it to the selected orchestrator. GitHub
-execution input is a capability excluded from repr; never copy it into artifacts.
-A session without an artifact session is a standalone run that writes to the
-public checkout, which callers must construct deliberately.
+GitHub execution input is a capability excluded from repr; never copy it into artifacts. A session
+without an artifact session is a standalone run that writes the public checkout, built deliberately.
 """
 
 from __future__ import annotations
@@ -16,10 +13,10 @@ from typing import TYPE_CHECKING, assert_never
 from daydream import github_app
 from daydream.backends import Backend, BackendExecutionInput, create_backend
 from daydream.git.github import GitHubClient, open_pull_requests, resolve_repository
-from daydream.git.models import GitError, GitHubAuth, RepoId
+from daydream.git.models import GitError, RepoId
 from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
-from daydream.review_profile import Pipeline, ResolvedProfile, build_default_profile
+from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.run_spec import (
     DiscoverRepo,
     FindingsExportMode,
@@ -36,12 +33,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
-    from daydream.artifacts.models import PrivateWorkspaceOwner
     from daydream.artifacts.session import ArtifactSession
+    from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.repo_config import RepoConfig
     from daydream.workspace import AuditWorkspace, WorkContext
-
-type _CacheKey = tuple[str, str | None, str | None, Path | None]
 
 
 @dataclass(frozen=True)
@@ -52,6 +47,7 @@ class BackendInputs:
     by_backend: Mapping[str, BackendExecutionInput | None] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """Snapshot the caller's mapping read-only: later caller mutation never changes a run's inputs."""
         object.__setattr__(self, "by_backend", MappingProxyType(dict(self.by_backend)))
 
     def for_backend(self, name: str) -> BackendExecutionInput | None:
@@ -64,18 +60,16 @@ class BackendPool:
 
     policy: ModelPolicy
     inputs: BackendInputs | None = None
-    cache: dict[_CacheKey, Backend] = field(default_factory=dict, repr=False)
+    cache: dict[tuple[str, str | None, str | None, Path | None], Backend] = field(default_factory=dict, repr=False)
 
     def get(self, phase: str, *, cwd: Path | None = None, audit: AuditWorkspace | None = None) -> Backend:
         """Return this pool's backend for ``phase``; ``cwd`` only resolves Pi's configured default model."""
-        name, model, effort = self.policy.backend(phase), self.policy.model(phase), self.policy.reasoning_effort(phase)
-        audit_root = audit.repo.resolve(strict=True) if audit is not None else None
-        key = (name, model, effort, audit_root)
+        name = self.policy.backend(phase)
+        key = (name, self.policy.model(phase), self.policy.reasoning_effort(phase),
+               None if audit is None else audit.repo.resolve(strict=True))
         if key not in self.cache:
-            self.cache[key] = resolve_backend(
-                self.policy, phase, cwd=cwd, audit=audit,
-                execution_input=None if self.inputs is None else self.inputs.for_backend(name),
-            )
+            self.cache[key] = resolve_backend(self.policy, phase, cwd=cwd, audit=audit, execution_input=(
+                None if self.inputs is None else self.inputs.for_backend(name)))
         return self.cache[key]
 
     def fresh(self) -> BackendPool:
@@ -88,13 +82,11 @@ def resolve_backend(
     execution_input: BackendExecutionInput | None = None,
 ) -> Backend:
     """Construct one uncached phase backend from the resolved policy."""
-    name = policy.backend(phase)
     return create_backend(
-        name, policy.model(phase), reasoning_effort=policy.reasoning_effort(phase),
+        policy.backend(phase), policy.model(phase), reasoning_effort=policy.reasoning_effort(phase),
         audit_root=None if audit is None else audit.repo.resolve(strict=True),
         audit_outward_symlinks=frozenset() if audit is None else audit.outward_symlinks,
-        cwd=cwd,
-        execution_input=execution_input,
+        cwd=cwd, execution_input=execution_input,
     )
 
 
@@ -110,18 +102,18 @@ class GitHubTarget:
 def posts_to_github(spec: RunSpec, repo: RepoConfig) -> bool:
     """Whether the run may write to GitHub, which decides whether an App session mints a token."""
     match spec.mode:
+        case FlowMode():
+            return spec.mode.posts_to_github(repo)
         case PRCommentMode() | FixLoopMode():
             return True
         case LocalReviewMode() | FindingsExportMode():
             return False
-        case FlowMode() as flow:
-            return flow.posts_to_github(repo)
-        case unreachable:
+        case unreachable:  # a new mode must decide explicitly
             assert_never(unreachable)
 
 
 def resolve_github_session(
-    target_dir: Path, spec: RunSpec, repo: RepoConfig, execution: github_app.GitHubExecutionInput | None,
+    target_dir: Path, spec: RunSpec, repo: RepoConfig, execution: GitHubExecutionInput | None,
 ) -> github_app.ResolvedGitHubSession:
     """Resolve the active GitHub identity after source ownership; embedders keep their supplied auth."""
     if execution is not None:
@@ -131,36 +123,28 @@ def resolve_github_session(
     return github_app.resolve_run_identity(target_dir, pinned, is_posting=posts_to_github(spec, repo))
 
 
+def resolve_github_target(target_dir: Path, spec: RunSpec, session: github_app.ResolvedGitHubSession) -> GitHubTarget:
+    """Pinned provenance wins; the CLI follows gh's selected base repository and the branch's open PR."""
+    slug = spec.github.slug if isinstance(spec.github, PinnedRepo) else _discovered_slug(target_dir)
+    pr_number = spec.pinned_pr
+    discover = isinstance(spec.github, DiscoverRepo) and spec.branch is None and not isinstance(spec.mode, FlowMode)
+    branch = GitRepo(target_dir).current_branch() if discover and pr_number is None else None
+    if slug is not None and branch is not None:
+        try:
+            pulls = open_pull_requests(GitHubClient(session.execution.auth), RepoId.require(slug), branch)
+        except GitError:
+            pulls = []
+        pr_number = pulls[0].number if pulls else None
+    return GitHubTarget(repo=slug, pr_number=pr_number, identity=session.identity.login)
+
+
 def _discovered_slug(target_dir: Path) -> str | None:
-    """The base repository gh would select, resolved from local Git configuration."""
+    """The base repository gh would select, from local Git configuration."""
     try:
         repository = resolve_repository(target_dir)
     except GitError:
         return None
     return None if repository is None else repository.slug
-
-
-def _branch_pr_number(target_dir: Path, slug: str | None, auth: GitHubAuth | None) -> int | None:
-    """The first open PR for the checked-out branch, when GitHub shows one."""
-    branch = GitRepo(target_dir).current_branch()
-    if slug is None or branch is None:
-        return None
-    try:
-        pulls = open_pull_requests(GitHubClient(auth), RepoId.require(slug), branch)
-    except GitError:
-        return None
-    return pulls[0].number if pulls else None
-
-
-def resolve_github_target(target_dir: Path, spec: RunSpec, session: github_app.ResolvedGitHubSession) -> GitHubTarget:
-    """Pinned provenance wins; the CLI follows gh's selected base repository and the branch's open PR."""
-    auth = session.execution.auth
-    discover = isinstance(spec.github, DiscoverRepo)
-    slug = spec.github.slug if isinstance(spec.github, PinnedRepo) else _discovered_slug(target_dir)
-    pr_number = spec.pinned_pr
-    if discover and pr_number is None and spec.branch is None and not isinstance(spec.mode, FlowMode):
-        pr_number = _branch_pr_number(target_dir, slug, auth)
-    return GitHubTarget(repo=slug, pr_number=pr_number, identity=session.identity.login)
 
 
 @dataclass(kw_only=True)
@@ -184,7 +168,6 @@ class RunSession:
 
     @property
     def allow_standalone_artifacts(self) -> bool:
-        """A session without a host artifact session may write the public checkout."""
         return self.artifacts is None
 
     def backend_for(self, phase: str) -> Backend:
@@ -196,26 +179,20 @@ class RunSession:
 
     def strategy(self, stage: str, default: str | None = None) -> str:
         """The resolved profile's strategy text, else ``default`` or the packaged core default."""
-        strategies = self.profile.profile.strategies
-        if stage in strategies:
-            return strategies[stage].content
+        if (strategy := self.profile.profile.strategies.get(stage)) is not None:
+            return strategy.content
         return default if default is not None else build_default_profile().strategies[stage].content
-
-    def pipeline(self) -> Pipeline:
-        return self.profile.profile.pipeline
 
     @property
     def change_summary(self) -> bool:
-        """CLI ``--summary``/``--no-summary`` over the repository default."""
+        """CLI switch over the repository default, as for ``risk``."""
         cli = self.spec.review.change_summary
         return self.repo.change_summary if cli is None else cli
 
     @property
     def risk(self) -> bool:
-        """CLI ``--risk``/``--no-risk`` over the repository default."""
         cli = self.spec.review.risk
         return self.repo.risk if cli is None else cli
-
 
 
 @dataclass(frozen=True)
@@ -223,4 +200,3 @@ class Stop:
     """End the orchestrated run now with ``exit_code``."""
 
     exit_code: int
-

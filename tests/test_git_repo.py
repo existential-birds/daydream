@@ -12,8 +12,7 @@ import pytest
 from daydream.git.models import GitError, SnapshotPreparationError
 from daydream.git.repo import GitRepo, clone
 from daydream.git.worktree_state import snapshot_index, writable_copy
-from tests.conftest import _make_repo_with_main
-from tests.harness.git_helpers import bare_remote, commit, git, init_repo, write_and_stage
+from tests.harness.git_helpers import bare_remote, commit, git, init_repo, repo_with_main, write_and_stage
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -25,12 +24,15 @@ def _identity(repo: Path) -> tuple[str, str, bytes, str]:
             git(repo, "for-each-ref", "--format=%(refname) %(objectname)"))
 
 
-def test_run_redacts_failures_and_retries_only_timeouts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Credentials in Git diagnostics never reach errors; reads retry timeouts, mutations never replay."""
-    calls: list[list[str]] = []
+def test_run_and_clone_redact_credentials_and_retry_only_read_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Credentials never reach argv or errors (a clone token travels only in Git's environment);
+    reads retry timeouts, mutations never replay."""
+    calls: list[tuple[list[str], dict[str, str]]] = []
 
     def failing(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:  # noqa: ANN401 -- run double
-        calls.append(cmd)
+        calls.append((cmd, kwargs["env"] or {}))
         if cmd[1] == "slow":
             raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
         stderr = b"fatal: unable to access 'https://user:ghp_canaryfake123@unreachable.invalid/o/r.git/'"
@@ -38,29 +40,28 @@ def test_run_redacts_failures_and_retries_only_timeouts(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(subprocess, "run", failing)
     repo = GitRepo(tmp_path)
-    with pytest.raises(GitError) as raised:
-        repo.run("fetch", check="git fetch failed")
-    assert "ghp_canaryfake123" not in str(raised.value)
-    calls.clear()
-    with pytest.raises(GitError, match="timed out"):
-        repo.read("slow")
-    assert len(calls) == 3
-    calls.clear()
-    with pytest.raises(GitError, match="timed out"):
-        repo.run("slow")
-    assert len(calls) == 1
+    for attempt in (lambda: repo.run("fetch", check="git fetch failed"),
+                    lambda: clone("https://github.com/o/r.git", tmp_path / "out", token="ghp_canaryfake123")):
+        with pytest.raises(GitError) as raised:
+            attempt()
+        assert "ghp_canaryfake123" not in str(raised.value)
+    argv, env = calls[-1]
+    assert "ghp_canaryfake123" not in " ".join(argv)
+    assert b64encode(b"x-access-token:ghp_canaryfake123").decode() in env["GIT_CONFIG_VALUE_0"]
+    for operation, attempts in ((repo.read, 3), (repo.run, 1)):
+        calls.clear()
+        with pytest.raises(GitError, match="timed out"):
+            operation("slow")
+        assert len(calls) == attempts
 
 
 def test_ref_remote_and_base_queries_fail_closed(tmp_path: Path, git_repo: Path) -> None:
     """Dash-leading or missing refs never reach Git as options, PR bases resolve only from agreeing remotes,
     remote reads and upstream merge bases follow configuration, and failed enumeration never reads as empty."""
     repo = GitRepo(git_repo)
-    assert repo.ref_exists("-not-a-ref") is False
-    assert repo.ref_exists("--exec=evil") is False
-    assert repo.is_ancestor("missing") is False
-    assert repo.is_ancestor("-not-a-ref") is False
-    assert repo.merge_base("-no-such-ref") is None
-    assert repo.merge_base("main", "-no-such-ref") is None
+    assert (repo.ref_exists("-not-a-ref"), repo.ref_exists("--exec=evil"), repo.is_ancestor("missing"),
+            repo.is_ancestor("-not-a-ref"), repo.merge_base("-no-such-ref"), repo.merge_base("main", "-no-such")) == (
+        False, False, False, False, None, None)
     for head in ("HEAD", "f" * 40):
         with pytest.raises(GitError, match="exact PR head"):
             repo.resolve_pr_merge_base([], "refs/heads/main", head)
@@ -78,11 +79,9 @@ def test_ref_remote_and_base_queries_fail_closed(tmp_path: Path, git_repo: Path)
     with pytest.raises(GitError, match="fetch/align the base remote"):
         repo.resolve_pr_merge_base(["refs/remotes/one/main", "refs/remotes/absent/main", "refs/remotes/two/main"],
                                    "refs/heads/main", head)
-    assert repo.remote_urls() == {}
-    assert repo.remote_url() is None
+    assert (repo.remote_urls(), repo.remote_url()) == ({}, None)
     git(git_repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
-    assert repo.remote_url() == "https://github.com/acme/widgets.git"
-    assert repo.remote_url("absent") is None
+    assert (repo.remote_url(), repo.remote_url("absent")) == ("https://github.com/acme/widgets.git", None)
     # A base whose upstream is ahead measures the feature against that upstream, not the stale local branch.
     upstream = git(git_repo, "commit-tree", git(git_repo, "rev-parse", "HEAD^{tree}"), "-p", head, "-m", "upstream")
     git(git_repo, "update-ref", "refs/remotes/origin/main", upstream)
@@ -107,7 +106,7 @@ def test_ref_remote_and_base_queries_fail_closed(tmp_path: Path, git_repo: Path)
 
 def test_update_refs_rejects_injectable_ref_names_before_shell_out(tmp_path: Path) -> None:
     """Invalid refs and OIDs never inject extra update-ref stdin commands; one bad ref aborts the batch."""
-    repo = GitRepo(_make_repo_with_main(tmp_path, name="update_refs_inject"))
+    repo = GitRepo(repo_with_main(tmp_path, name="update_refs_inject"))
     oid = repo.head_sha()
     good = {f"refs/heads/{name}": oid for name in ("unlock", "release/9.9", "topic.LOCK")}
     repo.update_refs(good)
@@ -124,7 +123,7 @@ def test_update_refs_rejects_injectable_ref_names_before_shell_out(tmp_path: Pat
 
 def test_feature_history_diff_and_publication_follow_the_same_commit_window(tmp_path: Path) -> None:
     """A real branch advances through empty, divergent and published states with one diff decoding."""
-    path = _make_repo_with_main(tmp_path)
+    path = repo_with_main(tmp_path)
     repo = GitRepo(path)
     git(path, "remote", "add", "origin", str(bare_remote(tmp_path / "remote.git")))
     original = [f"line {n}" for n in range(1, 31)]
@@ -132,11 +131,9 @@ def test_feature_history_diff_and_publication_follow_the_same_commit_window(tmp_
     common = commit(path, "shared baseline")
     git(path, "push", "origin", "main")
     repo.create_branch("feat/slash-name")
-    assert repo.upstream_ahead_count("feat/slash-name") == 0
-    assert not repo.branch_exists("absent")
-    assert repo.sha(git(path, "rev-parse", "HEAD^{tree}")) is None
-    assert repo.log_shas("main", "HEAD") == []
-    assert repo.log_shas("main", "absent") is None
+    assert (repo.upstream_ahead_count("feat/slash-name"), repo.branch_exists("absent"),
+            repo.sha(git(path, "rev-parse", "HEAD^{tree}")), repo.log_shas("main", "HEAD"),
+            repo.log_shas("main", "absent")) == (0, False, None, [], None)
     feature = original.copy()
     feature[14] = "line 15 FEAT"
     write_and_stage(path, "shared.txt", "\n".join(feature) + "\n")
@@ -153,9 +150,8 @@ def test_feature_history_diff_and_publication_follow_the_same_commit_window(tmp_
     write_and_stage(path, "shared.txt", "\n".join(main) + "\n")
     commit(path, "advance main")
     git(path, "checkout", "feat/slash-name")
-    assert repo.merge_base("main") == common
-    assert repo.is_ancestor(common, tip)
-    assert not repo.is_ancestor(tip, common)
+    assert (repo.merge_base("main"), repo.is_ancestor(common, tip), repo.is_ancestor(tip, common)) == (
+        common, True, False)
     direct = repo.diff("main..HEAD", paths=["shared.txt"])
     assert "-line 15 MAIN" in direct
     assert "+line 15 FEAT" in direct
@@ -183,23 +179,6 @@ def test_pre_push_hook_discovery(tmp_path: Path, git_repo: Path) -> None:
     custom.mkdir()
     git(git_repo, "config", "core.hooksPath", str(custom))
     assert not repo.has_executable_pre_push_hook()
-
-
-def test_clone_keeps_tokens_out_of_argv_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The clone token reaches Git only through its environment; argv and failure text never carry it."""
-    seen: dict[str, Any] = {}
-
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:  # noqa: ANN401 -- run double
-        seen.update(cmd=cmd, env=kwargs["env"])
-        return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: https://user:ghp_canaryfake123@host/o/r failed")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    with pytest.raises(GitError) as raised:
-        clone("https://github.com/o/r.git", tmp_path / "out", token="ghp_canaryfake123", blobless=True)
-    assert "ghp_canaryfake123" not in " ".join(seen["cmd"])
-    assert "ghp_canaryfake123" not in str(raised.value)
-    assert any("ghp_canaryfake123" in value or b64encode(b"x-access-token:ghp_canaryfake123").decode() in value
-               for value in seen["env"].values())
 
 
 def test_writable_copy_preserves_mixed_index_and_worktree_and_refuses_symlinked_parents(

@@ -4,6 +4,8 @@ Claude evaluates it in a PreToolUse hook; plugin adapters serialize its fields f
 out-of-process hook. Evaluation never raises: a malformed call or
 policy is a denial. The shell rules are a backstop for runaway turns, not a sandbox;
 quoted ``$``/backticks still expand in Bash, so read-only commands are an allowlist.
+Codex's ``/bin/<shell> -lc`` wrappers are decoded here too, so the UI and tool
+supervisors read commands without loading the adapter.
 """
 
 from __future__ import annotations
@@ -50,6 +52,8 @@ _DANGEROUS = re.compile(rf"(?s){_PREFIX}(?:find\s+/(\s|$)|grep\b.*\s/\s*$"
 _BACKGROUND = re.compile(r"""^(?:[^&'"\\|<>]|\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|&&|&>|[|<>]&?+)*+&""")
 _CONTROL_TOKENS = frozenset({"|", ";", "&", "`", "$", "<", ">"})
 _SINGLE_QUOTED = re.compile(r"'[^']*'")
+_SHELL_LC_PREFIX = re.compile(r"^/bin/(?:zsh|bash|sh)\s+-lc\s+")
+_CD_PREFIX = re.compile(r"^cd\s+\S+\s*&&\s*")
 _AUDIT_FIELDS: Mapping[str, frozenset[str]] = {
     "Read": frozenset({"file_path", "offset", "limit"}),
     "Grep": frozenset({"pattern", "path", "output_mode", "-n", "-i", "multiline", "head_limit", "offset"}),
@@ -65,7 +69,6 @@ class Allow:
 @dataclass(frozen=True)
 class Deny:
     """The call is refused with a model-visible reason."""
-
     reason: str
 
 
@@ -82,7 +85,6 @@ class ToolPolicy:
     may name. ``audit_root`` confines Read/Grep/Glob to one snapshot, refusing Glob
     across ``audit_symlinks``. ``mcp_server`` is the only server ``mcp_tool`` may call.
     """
-
     allowed: frozenset[str] | None = None
     shell_tools: Mapping[str, str] | None = None
     read_only_shell: bool = False
@@ -92,6 +94,28 @@ class ToolPolicy:
     audit_root: str | None = None
     audit_symlinks: frozenset[str] = frozenset()
     mcp_server: tuple[str, str] | None = None  # (tool name, server name)
+
+
+def unwrap_shell_command(command: str) -> str:
+    """Decode /bin/{zsh,bash,sh} -lc payloads without changing replayable command bytes.
+
+    A single shlex payload is returned verbatim, including leading cd; a bare multi-word
+    payload keeps its raw remainder so embedded quotes survive. Anything else (unknown
+    wrappers, malformed quoting, quoted payloads with extra arguments) is returned unchanged.
+    """
+    argv = _tokens(command, posix=True) or []
+    if len(argv) < 3 or argv[0] not in ("/bin/zsh", "/bin/bash", "/bin/sh") or argv[1] != "-lc":
+        return command
+    if len(argv) == 3:
+        return argv[2]
+    wrapper = _SHELL_LC_PREFIX.match(command)
+    payload = command[wrapper.end():] if wrapper is not None else ""
+    return payload if payload[:1] not in ("", "'", '"') else command
+
+
+def display_shell_command(command: str) -> str:
+    """Decode a shell wrapper and strip one leading ``cd <dir> &&`` for display."""
+    return _CD_PREFIX.sub("", unwrap_shell_command(command), count=1)
 
 
 def split_chained_commands(command: str) -> list[str]:
@@ -124,15 +148,7 @@ def _expands(tokens: list[str]) -> bool:
     return any(("$" in token or "`" in token) and not _SINGLE_QUOTED.fullmatch(token) for token in tokens)
 
 
-def is_read_only_command(command: str) -> bool:
-    """One allowlisted command without shell controls, leading subshells or Git output writes."""
-    stripped = command.strip()
-    controls = _tokens(stripped, posix=False) if stripped and not {"\n", "\r"} & set(command) else None
-    argv = _tokens(stripped, posix=True) if controls else None
-    if not controls or not argv or controls[0] in {"(", ")"} or _CONTROL_TOKENS & set(controls):
-        return False
-    if _expands(controls):
-        return False
+def _allowlisted(argv: list[str]) -> bool:
     for family in READ_ONLY_BASH_ALLOWLIST:
         words = shlex.split(family)
         if argv[:len(words)] == words:
@@ -140,6 +156,16 @@ def is_read_only_command(command: str) -> bool:
             rest = rest[:rest.index("--")] if "--" in rest else rest
             return not (family.startswith("git ") and any(t == "--output" or t.startswith("--output=") for t in rest))
     return False
+
+
+def is_read_only_command(command: str) -> bool:
+    """One allowlisted command without shell controls, leading subshells or Git output writes."""
+    stripped = command.strip()
+    controls = _tokens(stripped, posix=False) if stripped and not {"\n", "\r"} & set(command) else None
+    argv = _tokens(stripped, posix=True) if controls else None
+    if not controls or not argv or controls[0] in {"(", ")"} or _CONTROL_TOKENS & set(controls):
+        return False
+    return not _expands(controls) and _allowlisted(argv)
 
 
 def _strings(value: object) -> Iterator[str]:

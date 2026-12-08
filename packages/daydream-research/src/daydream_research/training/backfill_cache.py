@@ -123,27 +123,16 @@ class BackfillCache:
             return set()
         current_version = models.LABELER_POLICY_VERSION
         cutoff = time.time() - CACHE_TTL_SECONDS
-        out: set[str] = set()
         with self.progress_path.open("r", encoding="utf-8") as f:
-            for raw in f:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                sid = row.get("session_id")
-                if not (isinstance(sid, str) and row.get("labeler_policy_version") == current_version):
-                    continue
-                completed_at = row.get("completed_at")
-                if not isinstance(completed_at, str):
-                    continue
-                try:
-                    stamped = datetime.fromisoformat(completed_at)
-                except ValueError:
-                    continue
-                if stamped.timestamp() < cutoff:
-                    continue
-                out.add(sid)
-        return out
+            return {sid for line in f if (sid := _fresh_session(line, current_version, cutoff)) is not None}
+
+
+def _fresh_session(line: str, version: str, cutoff: float) -> str | None:
+    """The session of a well-formed marker for ``version`` completed at or after ``cutoff``."""
+    try:
+        row = json.loads(line)
+        sid, completed_at = row.get("session_id"), datetime.fromisoformat(row.get("completed_at"))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    fresh = completed_at.timestamp() >= cutoff and row.get("labeler_policy_version") == version
+    return sid if isinstance(sid, str) and fresh else None

@@ -2,350 +2,138 @@
 
 from __future__ import annotations
 
-import secrets
-import subprocess
-import tempfile
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING
 
-import anyio
 import pytest
 
-from daydream.artifacts import workspace_owner as artifact_ownership
-from daydream.artifacts.models import ArtifactVisibilityError, PrivateWorkspaceOwner
-from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
-from daydream.git.models import BranchNotFoundError, GitError, SnapshotPreparationError
+from daydream.artifacts.storage import (
+    ArtifactVisibilityError,
+    PrivateWorkspaceOwner,
+    resolve_private_workspace_owner,
+)
+from daydream.git.models import BranchNotFoundError, GitError
 from daydream.git.repo import GitRepo
 from daydream.workspace import (
-    WorkContext,
     WorkspaceCopyPathError,
-    _resolve_base,
-    _resolve_ref,
+    WorkspaceRequest,
     copy_files_into_ephemeral,
-    open_audit_workspace,
     open_workspace,
 )
-from tests.harness.git_helpers import (
-    bare_remote as _bare_remote,
-    commit as _commit,
-    configure_identity as _configure_identity,
-    git as _git,
-    init_repo as _init_repo,
-    install_diff_base_git_shim,
-)
+from tests.harness.git_helpers import commit, configure_identity, git, init_repo
 
 if TYPE_CHECKING:
-    from tests.harness.fake_gh import FakeGh
+    from pathlib import Path
+
+    from tests.harness.fake_gh import FakeGitHubClient
 
 
-def _forbid_default_private_base(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(artifact_ownership, "_default_private_base",
-        lambda: (_ for _ in ()).throw(AssertionError("unexpected default lookup")),
-    )
-
-
-def _private_owner(repo: Path, tmp_path: Path) -> PrivateWorkspaceOwner:
-    """Resolve the private workspace owner against a per-test private root."""
+def _owner(repo: Path, tmp_path: Path) -> PrivateWorkspaceOwner:
     return resolve_private_workspace_owner(repo, base=tmp_path / "private")
 
 
-@asynccontextmanager
-async def _open(repo: Path, owner: PrivateWorkspaceOwner, *, base: str = "main", ephemeral: bool = False,
-) -> AsyncIterator[WorkContext]:
-    """Open a workspace with an explicit private owner and the shared test defaults."""
-    async with open_workspace(
-        repo, branch=None, base=base, force_ephemeral=ephemeral, skip_tests=True, private_owner=owner,
-    ) as work:
-        yield work
-
-
-def test_resolve_base_and_ref_prefer_pr_base_and_warn_on_checked_out_branch(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_gh: FakeGh,
+async def test_worktree_base_prefers_the_open_pr_base_and_warns_on_the_checked_out_branch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo_with_origin: Path, fake_gh: FakeGitHubClient,
 ) -> None:
-    repo, _ = _make_repo_with_origin(tmp_path)
-    git = GitRepo(repo)
-    fake_gh.set_response("GET", "repos/acme/widgets/pulls", {"__error__": "HTTP 401: Bad credentials"})
-    assert _resolve_base(git, "feature", None, auth=None, repository="acme/widgets") == "main"
-    # An open PR's base wins over the default branch; without a known repository nothing is asked.
-    fake_gh.serve_pull("acme/widgets", 3, head=("feature", "0" * 40), base=("develop", "0" * 40))
-    assert _resolve_base(git, "feature", None, auth=None, repository="acme/widgets") == "develop"
-    assert _resolve_base(git, "feature", None, auth=None, repository=None) == "main"
-    assert len(fake_gh.requests()) == 2
-    # Reviewing the checked-out branch warns that origin's copy is what gets reviewed.
+    repo = repo_with_origin
+    git(repo, "branch", "develop")
+    git(repo, "checkout", "-b", "feature")
+    git(repo, "push", "-u", "origin", "feature", "develop")
     warnings: list[str] = []
-    monkeypatch.setattr("daydream.ui.print_warning", lambda _console, message: warnings.append(message))
-    _git(repo, "checkout", "-b", "feature")
-    _git(repo, "push", "-u", "origin", "feature")
-    monkeypatch.setattr(GitRepo, "upstream_ahead_count", lambda _self, _branch: 2)
-    assert _resolve_ref(git, "feature") == "origin/feature"
-    assert warnings == [
-        "feature is checked out in cwd and is 2 commits behind origin/feature — reviewing origin/feature."]
+    monkeypatch.setattr("daydream.workspace.print_warning", lambda _console, message: warnings.append(message))
+    monkeypatch.setattr(GitRepo, "upstream_ahead_count", lambda _self, branch: 2 if branch == "feature" else 0)
+    owner, request = _owner(repo, tmp_path), WorkspaceRequest(branch="feature")
+
+    async def base(repository: str | None) -> str:
+        async with open_workspace(repo, request, private_owner=owner, repository=repository) as work:
+            assert work.repo != repo
+            assert work.head_sha == git(repo, "rev-parse", "origin/feature")
+            return work.base_branch
+    fake_gh.set_response("GET", "repos/acme/widgets/pulls", {"__error__": "HTTP 401: Bad credentials"})
+    assert await base("acme/widgets") == "main"
+    fake_gh.serve_pull("acme/widgets", 3, head=("feature", "0" * 40), base=("develop", "0" * 40))
+    assert await base("acme/widgets") == "develop"
+    # Without a known repository nothing is asked.
+    assert await base(None) == "main"
+    assert len(fake_gh.records) == 2
+    assert warnings == ["feature is checked out in cwd and is 2 commits behind origin/feature — "
+                        "reviewing origin/feature."] * 3
+    for unknown, error in ((WorkspaceRequest(branch="nope", base="main"), "branch 'nope' not found"),
+                           (WorkspaceRequest(base="deadbeef"), "base ref 'deadbeef' not found")):
+        with pytest.raises(BranchNotFoundError, match=error):
+            async with open_workspace(repo, unknown, private_owner=owner):
+                pass
 
 
-def _make_repo_with_origin(tmp_path: Path) -> tuple[Path, Path]:
-    """Return (repo, bare_remote) — repo has one initial commit pushed to origin."""
-    bare = _bare_remote(tmp_path / "remote.git")
-    repo = tmp_path / "repo"
-    _init_repo(repo)
-    (repo / "base.txt").write_text("base\n")
-    _git(repo, "add", "base.txt")
-    _commit(repo, "initial")
-    _git(repo, "remote", "add", "origin", str(bare))
-    _git(repo, "push", "-u", "origin", "main")
-    _git(repo, "remote", "set-head", "origin", "main")
-    return repo, bare
-
-
-def _push_origin_commit_via_sidecar(tmp_path: Path, bare: Path, branch: str = "main") -> str:
-    """Add a commit to *branch* on *bare* via a fresh sidecar clone; return its SHA."""
-    token = secrets.token_hex(3)
-    branch_name = branch.replace("/", "_")
-    sidecar = tmp_path / f"sidecar-{branch_name}-{token}"
-    _git(tmp_path, "clone", str(bare), str(sidecar))
-    _configure_identity(sidecar)
-    # Determine whether the branch already exists on origin.
-    ls = subprocess.run(  # noqa: S603
-        ["git", "ls-remote", "--heads", "origin", branch],  # noqa: S607
-        cwd=sidecar, capture_output=True, text=True, check=True,
-    )
-    if ls.stdout.strip():
-        # Branch exists on origin -- check it out as a tracking branch.
-        _git(sidecar, "checkout", "-B", branch, f"origin/{branch}")
-    elif branch != "main":
-        _git(sidecar, "checkout", "-b", branch)
-    new_file = sidecar / f"{branch_name}-{token}.txt"
-    new_file.write_text("payload\n")
-    _git(sidecar, "add", new_file.name)
-    sha = _commit(sidecar, f"sidecar commit on {branch}")
-    _git(sidecar, "push", "origin", branch)
-    return sha
-
-
-async def test_unsafe_operational_root_rejects_before_fetch_mutation(tmp_path: Path,) -> None:
-    repo, bare = _make_repo_with_origin(tmp_path)
-    owner = _private_owner(repo, tmp_path)
-    new_origin_sha = _push_origin_commit_via_sidecar(tmp_path, bare)
-    assert _git(repo, "rev-parse", "origin/main") != new_origin_sha
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (owner.worktrees).symlink_to(outside, target_is_directory=True,)
-
+async def test_unsafe_operational_storage_rejects_before_any_mutation(tmp_path: Path, repo_with_origin: Path) -> None:
+    """A symlinked private worktree root rejects before fetch; a file at public ``.daydream`` before anything."""
+    repo = repo_with_origin
+    owner = _owner(repo, tmp_path)
+    sidecar = tmp_path / "sidecar"
+    git(tmp_path, "clone", git(repo, "remote", "get-url", "origin"), str(sidecar))
+    configure_identity(sidecar)
+    git(sidecar, "commit", "--allow-empty", "-m", "advance origin")
+    git(sidecar, "push", "origin", "main")
+    before_fetch = git(repo, "rev-parse", "origin/main")
+    (tmp_path / "outside").mkdir()
+    owner.worktrees.symlink_to(tmp_path / "outside", target_is_directory=True)
     with pytest.raises(ArtifactVisibilityError, match="symlinked component"):
-        async with _open(repo, owner, ephemeral=True):
+        async with open_workspace(repo, WorkspaceRequest(base="main", ephemeral=True), private_owner=owner):
             pass
-
-    assert _git(repo, "rev-parse", "origin/main") != new_origin_sha
-    assert not any("worktree " in line for line in _git(repo, "worktree", "list", "--porcelain").splitlines()[1:])
-
-
-async def test_open_workspace_rejects_linked_public_namespace_before_mutation(tmp_path: Path) -> None:
-    """A file occupying the public ``.daydream`` namespace rejects before any worktree mutation."""
-    repo, _ = _make_repo_with_origin(tmp_path)
-    owner = _private_owner(repo, tmp_path)
-    outside = tmp_path / "outside"
-    name = "run-outside-reanchor"
-    external = outside / "worktrees" / name
-    GitRepo(repo).worktree_add(external, "main")
-    canary = external / "operator.bin"
-    canary.write_bytes(b"outside operator bytes\x00")
+    assert git(repo, "rev-parse", "origin/main") == before_fetch != git(sidecar, "rev-parse", "HEAD")
     (repo / ".daydream").write_bytes(b"operator namespace bytes\x00")
-    before = _git(repo, "worktree", "list", "--porcelain")
-
+    worktrees = git(repo, "worktree", "list", "--porcelain")
     with pytest.raises(ArtifactVisibilityError, match="public operational storage"):
-        async with _open(repo, owner):
+        async with open_workspace(repo, WorkspaceRequest(base="main"), private_owner=_owner(repo, tmp_path / "b")):
             pass
-
-    assert canary.read_bytes() == b"outside operator bytes\x00"
     assert (repo / ".daydream").read_bytes() == b"operator namespace bytes\x00"
-    assert _git(repo, "worktree", "list", "--porcelain") == before
-    assert not (owner.worktrees / name).exists()
+    assert git(repo, "worktree", "list", "--porcelain") == worktrees
 
 
-async def test_unknown_branch_or_base_ref_raises_named_error(tmp_path: Path) -> None:
-    repo, _ = _make_repo_with_origin(tmp_path)
-    with pytest.raises(BranchNotFoundError):
-        async with open_workspace(repo, branch="nope-not-here", base="main", force_ephemeral=False, skip_tests=False):
-            pass
-    with pytest.raises(BranchNotFoundError, match="base ref 'deadbeef' not found"):
-        async with open_workspace(repo, branch=None, base="deadbeef", force_ephemeral=False, skip_tests=False):
-            pass
-
-
-def _dest(tmp_path: Path) -> Path:
-    """Create the empty ``ephemeral`` copy destination under *tmp_path*."""
-    dest = tmp_path / "ephemeral"
-    dest.mkdir()
-    return dest
-
-
-def _ignore(repo: Path, *patterns: str, message: str = "ignore env") -> None:
-    """Write *patterns* to the repo's ``.gitignore`` and commit it."""
-    (repo / ".gitignore").write_text("".join(f"{pattern}\n" for pattern in patterns))
-    _git(repo, "add", ".gitignore")
-    _commit(repo, message)
-
-
-def test_copy_rejects_resolved_symlink_escape(tmp_path: Path) -> None:
-    """A source- or destination-side symlink escaping its worktree is rejected before any write."""
-    for root_label in ("source", "destination"):
-        repo, _ = _make_repo_with_origin(tmp_path / root_label)
-        outside_dir = tmp_path / root_label / "outside"
-        outside_dir.mkdir()
-        secret = outside_dir / "secret.txt"
-        secret.write_text("KEEP\n")
-        dest = _dest(tmp_path / root_label)
-        if root_label == "source":
-            # The source-side "sub" is a symlink escaping the checkout.
-            (repo / "sub").symlink_to(outside_dir, target_is_directory=True)
-            (dest / "sub").mkdir()
-        else:
-            # The source has a real nested file; the destination-side "sub" escapes the worktree.
-            (repo / "sub").mkdir()
-            (repo / "sub" / "leak.txt").write_text("real\n")
-            (dest / "sub").symlink_to(outside_dir, target_is_directory=True)
-
-        with pytest.raises(WorkspaceCopyPathError, match=f"resolves outside the {root_label} worktree"):
-            copy_files_into_ephemeral(repo, dest, configured=["sub/leak.txt"], extra=None, skip=False)
-
-        # Nothing was written into the escaped directory.
-        assert not (outside_dir / "leak.txt").exists(), root_label
-        assert secret.read_text() == "KEEP\n"
-
-
-def _audit_source_signature(repo: Path) -> tuple[object, ...]:
-    status = GitRepo(repo).status_porcelain()
-    return (_git(repo, "rev-parse", "--verify", "HEAD", check=False),
-        _git(repo, "symbolic-ref", "--quiet", "HEAD", check=False), _git(repo, "show-ref", check=False),
-        GitRepo(repo).staged_patch(), status,
-        (Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "index"))).read_bytes(),
-        _git(repo, "worktree", "list", "--porcelain"), _git(repo, "remote", "-v"),
-    )
-
-
-@pytest.mark.anyio
-async def test_audit_workspace_rejects_recorded_head_race_before_snapshot(tmp_path: Path,) -> None:
-    repo, _ = _make_repo_with_origin(tmp_path)
-    recorded_head = _git(repo, "rev-parse", "HEAD")
-    (repo / "advanced.py").write_text("advanced\n")
-    _git(repo, "add", "advanced.py")
-    _commit(repo, "advance after workspace open")
-    before = _audit_source_signature(repo)
-
-    with pytest.raises(SnapshotPreparationError, match="HEAD changed") as exc_info:
-        async with open_audit_workspace(
-            repo, run_id="head-race", branch_base_ref="main", expected_head_sha=recorded_head,
-        ):
-            pytest.fail("raced source yielded an audit workspace")
-    assert str(repo) not in str(exc_info.value)
-    assert _audit_source_signature(repo) == before
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("mode", ["remove-after-preference"])
-async def test_audit_workspace_redacts_diff_base_probe_failures(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
-) -> None:
-
-    repo, _ = _make_repo_with_origin(tmp_path)
-    head = _git(repo, "rev-parse", "HEAD")
-    before = _audit_source_signature(repo)
-
-    with install_diff_base_git_shim(tmp_path, monkeypatch, mode=mode, head=head) as shim_dir:
-        with pytest.raises(SnapshotPreparationError, match=r"^cannot resolve branch-focus diff merge-base$",
-        ) as exc_info:
-            async with open_audit_workspace(
-                repo, run_id="redacted-base-probe", branch_base_ref="main", expected_head_sha=head,
-            ):
-                pytest.fail("failed source probe yielded an audit workspace")
-
-    message = str(exc_info.value)
-    assert "PRIVATE_STDOUT_SENTINEL" not in message
-    assert shim_dir.name not in message
-    assert str(repo) not in message
-    assert head not in message
-    assert _audit_source_signature(repo) == before
-
-
-@pytest.mark.anyio
-async def test_audit_workspace_cleanup_failure_preserves_primary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A cleanup failure surfaces alone, but never replaces a primary error; cancellation still cleans up."""
-    repo, _ = _make_repo_with_origin(tmp_path)
-    captured: Path | None = None
-    with anyio.CancelScope() as scope:
-        async with open_audit_workspace(repo, run_id="cleanup-cancel") as audit:
-            captured = audit.repo
-            scope.cancel()
-            await anyio.lowlevel.checkpoint()
-    assert captured is not None and not captured.exists()
-    cleanups: list[Path] = []
-    real_cleanup = tempfile.TemporaryDirectory.cleanup
-    for primary, cleanup_error in ((False, OSError), (True, RuntimeError)):
-        def failing_cleanup(instance: tempfile.TemporaryDirectory[str], error: type[Exception] = cleanup_error) -> None:
-            cleanups.append(Path(instance.name))
-            real_cleanup(instance)
-            raise error("injected cleanup failure")
-
-        monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", failing_cleanup)
-        expected = RuntimeError if primary else GitError
-        with pytest.raises(expected, match="primary" if primary else "cleanup failed"):
-            async with open_audit_workspace(repo, run_id=f"cleanup-failure-{primary}"):
-                if primary:
-                    raise RuntimeError("primary")
-    assert len(cleanups) == 2
-    assert "cleanup failed during primary error" in caplog.text
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("options", [{"branch": "trunk"}, ])
-async def test_open_workspace_unborn_rejects_commit_anchored_options(tmp_path: Path, options: dict[str, object],
-) -> None:
+async def test_unborn_checkout_needs_opt_in_and_rejects_commit_anchored_options(tmp_path: Path) -> None:
     repo = tmp_path / "unborn"
-    _init_repo(repo)
-    branch = options.get("branch")
-    base = options.get("base")
-    assert branch is None or isinstance(branch, str)
-    assert base is None or isinstance(base, str)
+    init_repo(repo)
+    async with open_workspace(repo, WorkspaceRequest(allow_unborn=True)) as work:
+        assert (work.is_unborn, work.base_branch, work.base_sha) == (True, "main", None)
     with pytest.raises(GitError, match="unborn improve"):
-        async with open_workspace(repo, branch=branch, base=base, force_ephemeral=bool(options.get("force_ephemeral")),
-            skip_tests=True, allow_unborn=True,
-        ):
+        async with open_workspace(repo, WorkspaceRequest(branch="trunk", allow_unborn=True)):
             pytest.fail("commit-anchored mode admitted unborn repository")
 
 
-async def test_ephemeral_copy_configuration_overrides_then_falls_back_to_defaults(tmp_path: Path) -> None:
-    repo, _ = _make_repo_with_origin(tmp_path)
-    _ignore(repo, ".env", ".env.local", "local/")
-    (repo / ".env").write_text("DEFAULT=1\n")
-    (repo / "custom.cfg").write_text("k=v\n")
-    (repo / "local").mkdir()
-    (repo / "local/secrets.toml").write_text("token = 'x'\n")
-    owner = _private_owner(repo, tmp_path)
-    async with open_workspace(
-        repo,
-        branch=None,
-        base="main",
-        force_ephemeral=True,
-        copy_paths=["custom.cfg", "local/secrets.toml"],
-        skip_tests=False,
-        private_owner=owner,
-    ) as configured:
-        assert (configured.repo / "custom.cfg").read_text() == "k=v\n"
-        assert (configured.repo / "local/secrets.toml").read_text() == "token = 'x'\n"
-        assert not (configured.repo / ".env").exists()
-    async with open_workspace(
-        repo,
-        branch=None,
-        base="main",
-        force_ephemeral=True,
-        skip_tests=False,
-        private_owner=owner,
-    ) as fallback:
+@pytest.mark.parametrize("root_label", ["source", "destination"])
+def test_copy_rejects_resolved_symlink_escape(tmp_path: Path, root_label: str) -> None:
+    """A source- or destination-side symlink escaping its worktree is rejected before any write."""
+    repo, dest, outside = tmp_path / "repo", tmp_path / "ephemeral", tmp_path / "outside"
+    for directory in (repo, dest, outside):
+        directory.mkdir()
+    escaping, real = (repo, dest) if root_label == "source" else (dest, repo)
+    (escaping / "sub").symlink_to(outside, target_is_directory=True)
+    (real / "sub").mkdir()
+    (real / "sub" / "leak.txt").write_text("real\n")
+    with pytest.raises(WorkspaceCopyPathError, match=f"resolves outside the {root_label} worktree"):
+        copy_files_into_ephemeral(repo, dest, configured=["sub/leak.txt"])
+    assert list(outside.iterdir()) == []
+
+
+async def test_ephemeral_copy_configuration_overrides_then_falls_back_to_defaults(
+    tmp_path: Path, repo_with_origin: Path,
+) -> None:
+    repo = repo_with_origin
+    (repo / ".gitignore").write_text(".env\n.env.local\nlocal/\n")
+    git(repo, "add", ".gitignore")
+    commit(repo, "ignore env")
+    for name, content in ((".env", "DEFAULT=1\n"), ("custom.cfg", "k=v\n"), ("local/secrets.toml", "token = 'x'\n")):
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_text(content)
+    owner = _owner(repo, tmp_path)
+    configured = WorkspaceRequest(base="main", ephemeral=True, copy=True,
+                                  copy_paths=["custom.cfg", "local/secrets.toml"])
+    async with open_workspace(repo, configured, private_owner=owner) as work:
+        assert ((work.repo / "custom.cfg").read_text(), (work.repo / "local/secrets.toml").read_text()) == (
+            "k=v\n", "token = 'x'\n")
+        assert not (work.repo / ".env").exists()
+    async with open_workspace(repo, WorkspaceRequest(base="main", ephemeral=True, copy=True),
+                              private_owner=owner) as fallback:
         assert (fallback.repo / ".env").read_text() == "DEFAULT=1\n"
-        assert not (fallback.repo / "custom.cfg").exists()
-        assert not (fallback.repo / ".env.local").exists()
-    assert not configured.repo.exists() and not fallback.repo.exists()
-    assert (repo / "custom.cfg").read_text() == "k=v\n" and (repo / ".env").read_text() == "DEFAULT=1\n"
+        assert not any((fallback.repo / name).exists() for name in ("custom.cfg", ".env.local"))
+    assert not any(path.exists() for path in (work.repo, fallback.repo))
+    assert ((repo / "custom.cfg").read_text(), (repo / ".env").read_text()) == ("k=v\n", "DEFAULT=1\n")

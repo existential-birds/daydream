@@ -24,7 +24,7 @@ typecheck:
 deadcode:
 	uv run vulture daydream tests packages
 
-# Cognitive complexity ratchet (#2057), configured in [tool.complexipy] + complexipy-snapshot.json.
+# Cognitive complexity cap (#2057, #2070), configured in [tool.complexipy] with no snapshot allowlist.
 complexity:
 	uv run complexipy
 
@@ -32,7 +32,7 @@ complexity:
 import-lint:
 	uv run lint-imports
 
-# AST anti-slop ratchets and prod-only vulture gate (#2057) against scripts/architecture_baseline.json.
+# AST anti-slop rules and prod-only vulture gate (#2057, #2070); scripts/architecture_baseline.json stays empty.
 arch-lint:
 	uv run python scripts/check_architecture.py
 

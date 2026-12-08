@@ -9,7 +9,8 @@ from __future__ import annotations
 import codecs
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from itertools import pairwise
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -33,23 +34,15 @@ def unquote_git_path(quoted: str) -> str:
 
 @dataclass(frozen=True)
 class Hunk:
-    """One hunk's inclusive old/new bounds and its added/removed line counts."""
-
-    old_start: int
-    old_end: int
+    """One hunk's inclusive head-side bounds."""
     new_start: int
     new_end: int
-    added: int = 0
-    removed: int = 0
 
 
 @dataclass
 class FileDiff:
-    """One file's head-side hunks, totals, and added lines (new line → (hunk ordinal, text))."""
-
+    """One file's head-side hunks and added lines (new line → (hunk ordinal, text))."""
     hunks: list[Hunk] = field(default_factory=list)
-    added_total: int = 0
-    removed_total: int = 0
     added_text: dict[int, tuple[int, str]] = field(default_factory=dict)
 
     @property
@@ -64,74 +57,46 @@ class FileDiff:
 def _header_path(raw: str) -> str | None:
     """The ``+++`` path without quoting, ``b/`` or trailing tab; None for a deletion."""
     tail = unquote_git_path(raw[4:].rstrip("\t"))
-    if tail == "/dev/null":
-        return None
-    return tail.removeprefix("b/")
+    return None if tail == "/dev/null" else tail.removeprefix("b/")
 
 
-class _Parser:
-    def __init__(self) -> None:
-        self.files: dict[str, FileDiff] = {}
-        self.current: FileDiff | None = None
-        self.hunk: list[int] | None = None  # old_start, old_end, new_start, new_end, added, removed
-        self.new_line = 0
-
-    def close_hunk(self) -> None:
-        if self.current is not None and self.hunk is not None:
-            self.current.hunks[-1] = Hunk(*self.hunk)
-
-    def start_hunk(self, header: re.Match[str]) -> None:
-        self.close_hunk()
-        old_start, new_start = int(header[1]), int(header[3])
-        old_count, new_count = int(header[2] or 1), int(header[4] or 1)
-        self.new_line, self.hunk = new_start, None
-        if new_count and self.current is not None:  # a pure deletion has no head-side range
-            self.hunk = [old_start, old_start + old_count - 1, new_start, new_start + new_count - 1, 0, 0]
-            self.current.hunks.append(Hunk(*self.hunk))
-
-    def body(self, raw: str, current: FileDiff) -> None:
-        if raw.startswith("+"):
-            current.added_total += 1
-            if self.hunk is not None:
-                self.hunk[4] += 1
-                current.added_text[self.new_line] = (len(current.hunks) - 1, raw[1:])
-            self.new_line += 1
-        elif raw.startswith("-"):
-            current.removed_total += 1
-            if self.hunk is not None:
-                self.hunk[5] += 1
-        elif raw.startswith(" "):
-            self.new_line += 1
-
-    def feed(self, raw: str, *, after_old_header: bool) -> None:
-        if raw.startswith("+++ ") and after_old_header:
-            self.close_hunk()
-            path = _header_path(raw)
-            self.current = None if path is None else self.files.setdefault(path, FileDiff())
-            self.hunk, self.new_line = None, 0
-        elif self.current is not None:
-            header = HUNK_HEADER.match(raw)
-            if header is not None:
-                self.start_hunk(header)
-            else:
-                self.body(raw, self.current)
+def _file_bodies(diff_text: str) -> Iterator[tuple[str, list[str]]]:
+    """Each head-side file's path and following lines; a ``+++`` header counts only right after ``---``."""
+    path: str | None = None
+    body: list[str] = []
+    for previous, raw in pairwise(["", *diff_text.split("\n")]):
+        if raw.startswith("+++ ") and previous.startswith("--- "):
+            if path is not None:
+                yield path, body
+            path, body = _header_path(raw), []
+        else:
+            body.append(raw)
+    if path is not None:
+        yield path, body
 
 
 def parse_diff(diff_text: str) -> dict[str, FileDiff]:
     """Parse files that have a head-side ``+++`` path, in diff order; deletions and binaries are absent.
 
-    A ``+++`` header counts only right after a ``---`` header; Git hunks split on LF only.
+    Git hunks split on LF only, and a pure-deletion hunk has no head-side range.
     """
-    parser = _Parser()
-    after_old_header = False
-    for raw in diff_text.split("\n"):
-        if raw.startswith("--- "):
-            after_old_header = True
-            continue
-        parser.feed(raw, after_old_header=after_old_header)
-        after_old_header = False
-    parser.close_hunk()
-    return parser.files
+    files: dict[str, FileDiff] = {}
+    for path, body in _file_bodies(diff_text):
+        _read_hunks(files.setdefault(path, FileDiff()), body)
+    return files
+
+
+def _read_hunks(current: FileDiff, body: list[str]) -> None:
+    new_line, in_range = 0, False
+    for raw in body:
+        if header := HUNK_HEADER.match(raw):
+            new_line, count = int(header[3]), int(header[4] or 1)
+            if in_range := count > 0:
+                current.hunks.append(Hunk(new_line, new_line + count - 1))
+        elif raw.startswith(("+", " ")):
+            if raw.startswith("+") and in_range:
+                current.added_text[new_line] = (len(current.hunks) - 1, raw[1:])
+            new_line += 1
 
 
 def _block_path(block: str) -> str | None:
@@ -145,9 +110,13 @@ def _block_path(block: str) -> str | None:
     # Unquoted paths may contain spaces or " b/"; symmetric halves resolve unchanged identities.
     header = block.partition("\n")[0].removeprefix("diff --git ")
     middle = len(header) // 2
-    before, after = header[:middle], header[middle + 1:]
-    if (header[middle:middle + 1] == " " and before.startswith("a/") and after.startswith("b/")
-            and before[2:] == after[2:]):
+    before, after = header[:middle], header[middle + 1 :]
+    if (
+        header[middle : middle + 1] == " "
+        and before.startswith("a/")
+        and after.startswith("b/")
+        and before[2:] == after[2:]
+    ):
         return after[2:]
     git = _GIT_HEADER.match(block)
     return unquote_git_path(git[2]).removeprefix("b/") if git else None
@@ -170,30 +139,19 @@ def range_distance(line: int, start: int, end: int) -> int:
     return 0 if start <= line <= end else start - line if line < start else line - end
 
 
-def assignment_file_sets(assignments: Sequence[Mapping[str, Any]]) -> tuple[set[str], set[str]]:
-    """``(changed_files, binary_files)`` of planned review assignments."""
-    return {part["file"] for part in assignments}, {part["file"] for part in assignments if part.get("binary")}
-
-
-def churn_key(row: Mapping[str, Any]) -> tuple[int, str]:
-    """Order diff-stat rows by descending changed lines, then path."""
-    return -(row["added_lines"] + row["removed_lines"]), row["path"]
-
-
-def diff_file_stats(diff: str, assignments: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Per assigned file: added/removed lines and binary flag, ordered by ``churn_key``.
+def diff_file_stats(diff: str, assignments: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """Per assigned file: added/removed lines and binary flag, by descending churn, then path.
 
     Blocks, not ``+++`` files, so pure deletions and binary or mode-only changes still count.
     """
-    changed, binary = assignment_file_sets(assignments)
-    counts = {path: [0, 0] for path in changed}
+    binary = {part["file"] for part in assignments if part.get("binary")}
+    counts = {str(part["file"]): [0, 0] for part in assignments}
     for path, block in iter_diff_blocks(diff):
         if path in counts and path not in binary:
             body = block.split("\n")
             start = next((index for index, line in enumerate(body) if HUNK_HEADER.match(line)), len(body))
             counts[path][0] += sum(line.startswith("+") for line in body[start:])
             counts[path][1] += sum(line.startswith("-") for line in body[start:])
-    rows = [{"path": path, "added_lines": added, "removed_lines": removed, "binary": path in binary}
-            for path, (added, removed) in counts.items()]
-    return sorted(rows, key=churn_key)
-
+    rows = sorted(counts.items(), key=lambda row: (-sum(row[1]), row[0]))
+    return [{"path": path, "added_lines": added, "removed_lines": removed, "binary": path in binary}
+            for path, (added, removed) in rows]  # fmt: skip

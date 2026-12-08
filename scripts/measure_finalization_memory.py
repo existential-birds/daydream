@@ -33,7 +33,42 @@ import time
 import tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING
+
+import anyio
+
+# Import lazily loaded consumers up front so stage figures exclude module loading.
+import daydream.git.snapshot
+import daydream.retry
+import daydream.review_result  # noqa: F401
+from daydream.artifacts.session import ArtifactTreeSnapshot
+from daydream.backends import TextEvent, ToolResultEvent, ToolStartEvent, TurnEndEvent
+from daydream.evidence.accumulator import accumulate
+from daydream.evidence.journal import read_document_view
+from daydream.evidence.lifecycle import fork_scope
+from daydream.evidence.models import (
+    DAYDREAM_DIRNAME,
+    DOCUMENT_SUFFIX,
+    RUN_DOCUMENT_NAME,
+    DaydreamPhase,
+    DaydreamRunFlow,
+    collect_trajectory_paths,
+    run_directory,
+    run_document_path,
+)
+from daydream.evidence.recorder import EvidenceRecorder
+from daydream.repo_config import RepoConfig
+from daydream.review_profile import ResolvedProfile, build_default_profile
+from daydream.review_publish.models import render_run_info, usage_from_documents
+from daydream.run_artifacts import write_run_bundle
+from daydream.run_record.capture import capture_run_record
+from daydream.run_record.stream import commit_run
+from daydream.run_session import BackendPool, RunSession
+from daydream.run_spec import EvidenceOptions, ModelChoice, ModelPolicy, RunSpec
+
+if TYPE_CHECKING:
+    from daydream.evidence.accumulator import AttemptAccumulator
+    from daydream.evidence.journal import RunWriteSnapshot
 
 MIB = 1024 * 1024
 SESSION = "0d1714aa-0000-4000-8000-000000000000"
@@ -75,9 +110,7 @@ class Stage:
         self.result[f"{self.name}_read"] = (_proc_value("/proc/self/io", "rchar") - self.read) / MIB
 
 
-def _drive(inv: Any, turns: int, body: str) -> None:
-    from daydream.backends import TextEvent, ToolResultEvent, ToolStartEvent, TurnEndEvent
-
+def _drive(inv: AttemptAccumulator, turns: int, body: str) -> None:
     for turn in range(turns):
         inv.observe(TextEvent(text=f"turn {turn}"))
         inv.observe(ToolStartEvent(id=f"t{turn}", name="Read", input={"file_path": f"f{turn}.py"}))
@@ -85,45 +118,15 @@ def _drive(inv: Any, turns: int, body: str) -> None:
         inv.observe(TurnEndEvent(message_id=f"m{turn}"))
 
 
-def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> dict[str, float]:
-    import anyio
+def _record(frozen: Path, forks: int, turns: int, root_invocations: int, body: str,
+            result: dict[str, float]) -> RunWriteSnapshot:
+    """Record the synthetic run into *frozen* and return the root's final write snapshot."""
+    snapshots: list[RunWriteSnapshot] = []
 
-    # Import lazily loaded consumers up front so stage figures exclude module loading.
-    import daydream.git.snapshot  # noqa: F401
-    import daydream.immutable_review  # noqa: F401
-    import daydream.producer_provenance  # noqa: F401
-    import daydream.retry  # noqa: F401
-    from daydream.artifacts.models import ArtifactTreeSnapshot
-    from daydream.evidence.journal import read_document_view
-    from daydream.evidence.lifecycle import fork_scope
-    from daydream.evidence.models import (
-        DAYDREAM_DIRNAME,
-        DOCUMENT_SUFFIX,
-        RUN_DOCUMENT_NAME,
-        DaydreamPhase,
-        DaydreamRunFlow,
-        collect_trajectory_paths,
-        run_directory,
-        run_document_path,
-    )
-    from daydream.evidence.recorder import EvidenceRecorder, accumulate
-    from daydream.repo_config import RepoConfig
-    from daydream.review_profile import ResolvedProfile, build_default_profile
-    from daydream.review_publish.models import render_run_info, usage_from_documents
-    from daydream.run_bundle import write_run_bundle
-    from daydream.run_record.capture import capture_run_record
-    from daydream.run_session import BackendPool, RunSession
-    from daydream.run_spec import EvidenceOptions, ModelChoice, ModelPolicy, RunSpec
-
-    body = "x" * (body_kb * 1024)
-    result: dict[str, float] = {}
-    snapshots: list[Any] = []
-
-    async def record(frozen: Path) -> None:
+    async def record() -> None:
         recorder = EvidenceRecorder(
             path=run_document_path(run_directory(frozen / DAYDREAM_DIRNAME, SESSION)), run_flow=DaydreamRunFlow.DEEP,
-            target_dir=frozen,
-            agent_model_name="synthetic", session_id=SESSION,
+            target_dir=frozen, agent_model_name="synthetic", session_id=SESSION,
             on_write=lambda _recorder, snapshot: snapshots.append(snapshot),
         )
         write = Stage(result, "write")
@@ -131,9 +134,9 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
             cpu = time.process_time()
             with Stage(result, "record"):
                 for index in range(forks):
-                    async with fork_scope(recorder, f"reviewer-{index}") as child:
-                        async with accumulate(child, DaydreamPhase.REVIEW) as inv:
-                            _drive(inv, turns, body)
+                    async with fork_scope(recorder, f"reviewer-{index}") as child, \
+                            accumulate(child, DaydreamPhase.REVIEW) as inv:
+                        _drive(inv, turns, body)
                 for _ in range(root_invocations):
                     async with accumulate(recorder, DaydreamPhase.REVIEW) as inv:
                         _drive(inv, turns, body)
@@ -141,40 +144,51 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
             write.__enter__()
         write.__exit__()
 
+    anyio.run(record)
+    return snapshots[-1]
+
+
+def _consume(tmp: Path, frozen: Path, final: RunWriteSnapshot, result: dict[str, float]) -> None:
+    """Measure the summarize, bundle and capture consumers over the written run."""
+    with Stage(result, "summarize"):
+        paths = collect_trajectory_paths(run_directory(frozen / DAYDREAM_DIRNAME, SESSION))
+        render_run_info(usage_from_documents((read_document_view(path.read_bytes()) for path in paths), {}))
+    (tmp / "source").mkdir()
+    artifacts = ArtifactTreeSnapshot(SESSION, frozen, (), final)
+    bundle = tmp / "bundle"
+    with Stage(result, "bundle"):
+        write_run_bundle(bundle, artifacts=artifacts, trajectories=final)
+    assert (bundle / RUN_DOCUMENT_NAME).is_file()
+    # identity=None skips review sidecars; a captured source supplies the final head without Git.
+    work = SimpleNamespace(source=tmp / "source", repo=tmp / "source", head_sha="0" * 40, head_branch="main",
+                           base_branch="main", captured_source=SimpleNamespace(source_id=None))
+    with Stage(result, "capture"):
+        capture_run_record(
+            artifacts=artifacts,
+            artifact_session=SimpleNamespace(code_workspace=None, owner=SimpleNamespace(root=tmp / "owner")),  # type: ignore[arg-type]
+            original_task=None, identity=None, outcome="success",
+            session=RunSession(
+                spec=RunSpec(evidence=EvidenceOptions(store_path=tmp / "store")), repo=RepoConfig(),
+                work=work,  # type: ignore[arg-type]
+                profile=ResolvedProfile(build_default_profile(), "default"),
+                backends=BackendPool(ModelPolicy(ModelChoice(), RepoConfig())),
+            ),
+        )
+    assert len(list((tmp / "store" / "runs").glob("*.jsonl"))) == 1
+
+
+def scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> dict[str, float]:
+    result: dict[str, float] = {}
     with tempfile.TemporaryDirectory() as raw:
         tmp = Path(raw).resolve()  # macOS temp dirs sit under the /var symlink
         frozen = tmp / "run" / "frozen"  # the dataset store must not overlap the frozen tree's parent
         tracemalloc.start()
-        anyio.run(record, frozen)
-        final = snapshots[-1]
+        final = _record(frozen, forks, turns, root_invocations, "x" * (body_kb * 1024), result)
         written = sorted(frozen.glob(f".daydream/runs/*/**/*{DOCUMENT_SUFFIX}"))
         result["docs"] = len(final.documents)
         result["run_mib"] = sum(path.stat().st_size for path in written) / MIB
         result["largest_mib"] = max(path.stat().st_size for path in written) / MIB
-        with Stage(result, "summarize"):
-            paths = collect_trajectory_paths(run_directory(frozen / DAYDREAM_DIRNAME, SESSION))
-            render_run_info(usage_from_documents((read_document_view(path.read_bytes()) for path in paths), {}))
-        (tmp / "source").mkdir()
-        artifacts = ArtifactTreeSnapshot(SESSION, frozen, ())
-        bundle = tmp / "bundle"
-        with Stage(result, "bundle"):
-            write_run_bundle(bundle, artifacts=artifacts, trajectories=final)
-        assert (bundle / RUN_DOCUMENT_NAME).is_file()
-        # identity=None skips review sidecars; a captured source supplies the final head without Git.
-        work = SimpleNamespace(source=tmp / "source", repo=tmp / "source", head_sha="0" * 40, head_branch="main",
-                               base_branch="main", captured_source=SimpleNamespace(source_id=None))
-        with Stage(result, "capture"):
-            capture_run_record(
-                artifacts=artifacts, artifact_session=SimpleNamespace(code_workspace=None),  # type: ignore[arg-type]
-                selected=final, original_task=None, identity=None, outcome="success",
-                session=RunSession(
-                    spec=RunSpec(evidence=EvidenceOptions(store_path=tmp / "store")), repo=RepoConfig(),
-                    work=work,  # type: ignore[arg-type]
-                    profile=ResolvedProfile(build_default_profile(), "default"),
-                    backends=BackendPool(ModelPolicy(ModelChoice(), RepoConfig())),
-                ),
-            )
-        assert len(list((tmp / "store" / "runs").glob("*.jsonl"))) == 1
+        _consume(tmp, frozen, final, result)
         tracemalloc.stop()
     result["maxrss"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     return result
@@ -189,13 +203,11 @@ def main() -> None:
     parser.add_argument("--scenario", nargs=2, type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.scenario:
-        from daydream.run_record.store import commit_run
-
         store_defaults = commit_run.__kwdefaults__
         assert store_defaults is not None
         store_defaults["max_record_bytes"] = 1 << 34  # admit every scenario
         forks, body_kb = args.scenario
-        print(json.dumps(_scenario(forks, body_kb, args.turns, args.root_invocations)))
+        print(json.dumps(scenario(forks, body_kb, args.turns, args.root_invocations)))
         return
     header = ["forks", "body KB", "docs", "run MiB", "largest MiB"]
     header += [f"{stage} {kind}" for stage in STAGES for kind in ("peak MiB", "RSS MiB", "s")]

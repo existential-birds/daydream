@@ -84,7 +84,6 @@ class RateLimitError(GitHubHTTPError):
 
 class MissingPath(StrictModel):
     """The path does not exist."""
-
     state: Literal["missing"] = "missing"
     path: str
     mode: None = None
@@ -93,7 +92,6 @@ class MissingPath(StrictModel):
 
 class RegularPath(StrictModel):
     """A regular file: its exact permission bits and Git blob id."""
-
     state: Literal["regular"] = "regular"
     path: str
     mode: int
@@ -102,7 +100,6 @@ class RegularPath(StrictModel):
 
 class SymlinkPath(StrictModel):
     """A symbolic link whose target is stored as a Git blob."""
-
     state: Literal["symlink"] = "symlink"
     path: str
     mode: Literal[0o120000] = 0o120000
@@ -111,7 +108,6 @@ class SymlinkPath(StrictModel):
 
 class GitlinkPath(StrictModel):
     """A submodule pinned at a commit."""
-
     state: Literal["gitlink"] = "gitlink"
     path: str
     mode: Literal[0o160000] = 0o160000
@@ -135,7 +131,6 @@ def path_state(path: str, mode: int, oid: str) -> GitPathState:
 
 class TextSource(StrictModel):
     """A regular blob whose bytes decode as UTF-8."""
-
     kind: Literal["text"] = "text"
     oid: str
     content: bytes
@@ -143,7 +138,6 @@ class TextSource(StrictModel):
 
 class BinarySource(StrictModel):
     """A regular blob that is not UTF-8 text."""
-
     kind: Literal["binary"] = "binary"
     oid: str
     content: bytes
@@ -151,7 +145,6 @@ class BinarySource(StrictModel):
 
 class TooLargeSource(StrictModel):
     """A regular blob over the bounded retrieval limit; its bytes are never read."""
-
     kind: Literal["too-large"] = "too-large"
     oid: str
     size: int
@@ -159,7 +152,6 @@ class TooLargeSource(StrictModel):
 
 class MissingSource(StrictModel):
     """No regular blob exists at the selector: absent, or a directory, symlink or submodule."""
-
     kind: Literal["missing"] = "missing"
     absent: bool
 
@@ -206,7 +198,6 @@ def _url_path(url: str, ssh: bool) -> str | None:  # noqa: FBT001 - mirrors from
 
 class RepoId(StrictModel):
     """One GitHub ``owner/name`` identity; every slug and URL is parsed here."""
-
     owner: str
     name: str
 
@@ -240,7 +231,6 @@ class RepoId(StrictModel):
 
 class RepoProvenance(StrictModel):
     """Credential-free provenance for any remote; ``repository`` is set only for github.com."""
-
     url: str
     repository: RepoId | None
 
@@ -268,14 +258,12 @@ class RepoProvenance(StrictModel):
 
 class EnvTokenAuth(StrictModel):
     """A token supplied by the session environment (``GH_TOKEN``/``GITHUB_TOKEN``)."""
-
     kind: Literal["env"] = "env"
     token: str = Field(repr=False)
 
 
 class GhCliTokenAuth(StrictModel):
     """The interactive ``gh auth token`` credential, resolved once on first request."""
-
     kind: Literal["gh-cli"] = "gh-cli"
     _token: str | None = PrivateAttr(default=None)
 
@@ -287,7 +275,6 @@ class GhCliTokenAuth(StrictModel):
 
 class AppInstallationAuth(StrictModel):
     """A repository-scoped App installation token, refreshed before expiry under a lock."""
-
     kind: Literal["app"] = "app"
     app_id: int
     private_key: str = Field(repr=False)
@@ -312,7 +299,6 @@ type GitHubAuth = Annotated[EnvTokenAuth | GhCliTokenAuth | AppInstallationAuth,
 @dataclass(frozen=True)
 class GitHubRequestBudget:
     """Shared absolute deadline and per-request cap for bounded GitHub reads."""
-
     deadline: float
     per_request_seconds: float
     monotonic: Callable[[], float] = field(repr=False)
@@ -328,7 +314,6 @@ class GitHubRequestBudget:
 @dataclass(frozen=True)
 class GitHubPageLimits:
     """Manual pagination limits for bounded collection reads."""
-
     per_page: int = 100
     max_pages: int = 10
 

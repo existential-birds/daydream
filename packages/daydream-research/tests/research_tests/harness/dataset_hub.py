@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING
 
-from daydream_research.hub import HubConflict, HubError
+from daydream_research.hub import HfDatasetHub, HubConflict, HubError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
 
 
-class FakeDatasetHub:
+class FakeDatasetHub(HfDatasetHub):
     """Store bytes at content-derived commits; inject only external HF failures."""
 
-    def __init__(self) -> None:
+    def __init__(self) -> None:  # The SDK client is never constructed offline.
         self.fail_before = False
         self.before_commit: Callable[[], None] | None = None
         self.commits: list[str] = []

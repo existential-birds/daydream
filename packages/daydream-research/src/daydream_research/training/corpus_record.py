@@ -6,7 +6,7 @@ from pydantic import StringConstraints
 
 from daydream.repo_config import StrictModel
 from daydream.run_record.model import Identity, JsonObject, Omittable, Sha256
-from daydream_research.store import Correction, ReplyCapture
+from daydream_research.observation import Correction, ReplyCapture
 
 Split = Literal["train", "validation", "holdout"]
 DecisiveDisposition = Literal["accepted", "rejected"]

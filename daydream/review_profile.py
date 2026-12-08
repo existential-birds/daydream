@@ -1,10 +1,7 @@
-"""Strict, versioned review policy resolved once per run and identified by content digest.
+"""Strict, versioned TOML review policy resolved once per run and identified by content digest.
 
-Profiles are TOML parsed into frozen Pydantic models. Invalid profiles fail with their
-source named; they never fall back to lower-precedence policy. Packaged strategies
-retain provenance for their original text.
+Invalid profiles fail naming their source; they never fall back to lower-precedence policy.
 """
-
 from __future__ import annotations
 
 import hashlib
@@ -25,8 +22,6 @@ if TYPE_CHECKING:
 
 
 class ProfileError(Exception):
-    """Invalid profile field (kind) and source, both included in the error message."""
-
     def __init__(self, kind: str, source: str):
         self.kind = kind
         self.source = source
@@ -46,23 +41,17 @@ HOST_OWNED_KEYS: frozenset[str] = frozenset({
 
 
 class Strategy(StrictModel):
-    """Stage strategy text and its copied/authored provenance."""
-
     content: str = ""
     source: str = ""
 
 
 class Pipeline(StrictModel):
-    """Bounded pipeline policy with production defaults."""
-
     review_wall_budget_s: Count = 4500
     reviewer_investigation_budget_s: Count = 2400
     reviewer_tool_call_budget: Count = REVIEWER_TOOL_CALL_BUDGET
 
 
 class ReviewProfile(StrictModel):
-    """Versioned per-run strategies and pipeline policy."""
-
     schema_version: Annotated[int, Field(ge=1, le=1)] = 1  # only version 1 exists
     name: str = ""
     strategies: dict[str, Strategy] = Field(default_factory=dict)
@@ -111,7 +100,6 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
 
 
 def build_default_profile() -> ReviewProfile:
-    """Build packaged strategies with nonempty production text and copied/authored provenance."""
     return ReviewProfile(name="default", strategies={
         key: Strategy(content=content, source=source)
         for key, (content, source) in _DEFAULT_STRATEGIES.items()
@@ -133,11 +121,7 @@ def _describe(exc: ValidationError) -> str:
 
 
 def parse_profile(toml_text: str, *, source: str = "<string>") -> ReviewProfile:
-    """Parse TOML strictly; omitted fields receive defaults before digesting.
-
-    Invalid keys, types, values or host-owned keys raise ProfileError with the
-    source. Failure never falls through to a lower-precedence profile.
-    """
+    """Parse TOML strictly; omitted fields receive defaults before digesting."""
     try:
         return ReviewProfile.model_validate(tomllib.loads(toml_text))
     except tomllib.TOMLDecodeError as exc:
@@ -148,7 +132,7 @@ def parse_profile(toml_text: str, *, source: str = "<string>") -> ReviewProfile:
 
 @dataclass(frozen=True)
 class ResolvedProfile:
-    """Profile with source kind (explicit/env/repo/default) and optional source path."""
+    """Profile with source kind (explicit/env/repo/default/operator) and optional source path."""
 
     profile: ReviewProfile
     source_kind: str
@@ -160,7 +144,6 @@ class ResolvedProfile:
 
     @property
     def name(self) -> str:
-        """Human-readable name of the resolved profile (delegates to the value)."""
         return self.profile.name
 
 
@@ -173,11 +156,7 @@ def _resolved_file(path: Path, source_kind: str) -> ResolvedProfile:
 
 
 def _guard_repo_path(path: Path, repo_root: Path | None) -> Path:
-    """Confine repository-configured paths beneath repo_root (default cwd).
-
-    Resolve user expansion, absolute paths and symlinks before containment checks:
-    untrusted repository config must not select an evaluator outside its checkout.
-    """
+    """Confine an untrusted repository-configured path beneath repo_root (default cwd), after resolving it."""
     root = Path.cwd() if repo_root is None else Path(repo_root)
     candidate = (root / path.expanduser()).resolve()
     if not candidate.is_relative_to(root.resolve()):
@@ -194,10 +173,7 @@ def resolve_profile(
     env: Mapping[str, str] | None = None,
     repo_root: Path | None = None,
 ) -> ResolvedProfile:
-    """Resolve CLI path, normal environment, ``review_profile`` repository policy, then packaged default.
-
-    An invalid higher-precedence source raises; only repository paths are confined to ``repo_root``.
-    """
+    """Resolve CLI path, environment, confined ``review_profile`` repository policy, then packaged default."""
     if explicit_path is not None:
         return _resolved_file(Path(explicit_path), "explicit")
     env_value = (os.environ if env is None else env).get("DAYDREAM_REVIEW_PROFILE")

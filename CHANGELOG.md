@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING — final convergence & zero-debt ratchets:** Every static ratchet now runs with an empty allowlist:
+  Ruff (`max-complexity`/`max-branches` 8, `max-statements` 40) with no legacy per-file ignores, complexipy capped at
+  12 with no snapshot (a snapshot file is never honoured), mypy `disallow_any_explicit` across `daydream.*` with the
+  Pydantic plugin's typed `__init__`, import-linter with no `ignore_imports` plus a six-band unidirectional `layers`
+  contract, and an empty `scripts/architecture_baseline.json` (narrow `ALLOWED_FRAMEWORK_OVERRIDES` for stdlib/OTel
+  override methods). `jsonschema` is gone: findings, immutable inputs, canonical items, host-tool submissions and
+  repository paths validate through Pydantic models and strict generated schemas. `pyyaml` moves to
+  `daydream-improve` with the Improve-only stack/framework detection, service discovery and schema-block modules.
+  System 1 consolidates into `system1`, `system1_triage`, `review_system1` and `review_system1_hooks` (the
+  reviewer-model fallback is unchanged; `Abstained` folds into a fail-closed `Decided`). Pi and Codex parse their
+  wire formats with Pydantic models (`backends/_pi_wire.py`, `backends/driver.py`); `fix/` merges `footprint`,
+  `isolation` and `commit_push` into `confine`, `dispatch` and `finalize`, with one `FixVerdict`, `RepairTurn`,
+  `CIObservation` and `RemoteCIOutcome` carrying a `Literal` status; `redaction` keeps its exemption rules in a
+  slimmed `redaction_filters`; the run-record shard name and `Record` move to `daydream_research.run_shards`.
+  `daydream.git.snapshot.materialize_immutable_source` and `immutable_review_diff` are removed: hosts materialize
+  the frozen head tree and compute `review_diff_key` themselves ([docs/runtime.md](docs/runtime.md#immutable-pr-inputs))
+  ([#2070](https://github.com/existential-birds/daydream/issues/2070)).
+- **BREAKING — deep-module consolidation (#2070 pass 2):** Single-caller modules fold into their owners, with no
+  behaviour or CLI change: `artifacts.{models,fs,retention,workspace_owner}` → `artifacts.storage` (an artifact
+  session's `bundle` is now `Path | None`); `deep.{render,report_context}` → `deep.report`, `deep.merge_steps` →
+  `deep.review_terminal`, `deep.artifacts` → `deep.review_state`; `hosted_review`, `immutable_review`,
+  `item_identity`, `review_capture`, `review_seal` and `committed_review_telemetry` → `committed_review`,
+  `review_result`, `review_planning`, `review_engine`, `review_scheduler` and `review_admission`
+  (`committed_review` no longer re-exports `bounded_author_description`/`fit_author_context`);
+  `import_graph` and the `tree_sitter_index` package → `tree_sitter_index`, `review_navigation` →
+  `first_message_context`, `review_source_refs` → `review_stage_inputs`, `quote_scrub` → `generated_files`;
+  `producer_provenance` → `run_spec` and `run_record.capture`, `run_record.{store,hosted}` →
+  `run_record.{stream,capture}`; `disposable_checkout` → `backends.codex`; `backends.{settings,lifecycle,wire}` →
+  `backends` and `backends.driver`, `outage_circuit` → `retry`, `shell_display` → `backends.policy`,
+  `agent_output` → `agent_stream`; `run_bundle` → `run_artifacts`, `ui.console` → `ui`, `commands.common` →
+  `commands.review`; `evidence.documents` → `evidence.journal`/`evidence.recorder`, `observability.privacy` →
+  `observability.runtime`; `fix.run` → `fix.loop`, `remote_ci.wait` → `remote_ci`. `open_audit_workspace` moves
+  into `daydream-improve`. `scripts/check_architecture.py` drops `--init-baseline`/`--shrink-baseline` (the
+  baseline is empty and fix-only). The test suite is pruned with per-test coverage evidence to one proof per
+  contract.
 - **BREAKING — fix loop & remote CI:** `daydream/phases/` and the deep fix, verify, repair and remote-CI step modules
   dissolve into `daydream/fix/` (`loop`, `run`, `finalize`, `dispatch`, `verify`, `heal`, `confine`, `footprint`,
   `isolation`, `testing`, `commit_push`, `models`), breaking the `deep`↔`phases` import cycle. Repair jobs and their
@@ -49,7 +84,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Run, observation, snapshot, Hub-manifest, harvest-row, rubric and calibration records validate as Pydantic
   `StrictModel` unions instead of JSON Schema while keeping byte-identical canonical JSON, and the corpus
   `schema.json` is generated from the record model. `daydream setup` is one module with `RepoScope | OrgScope`
-  targets and `CheckPassed | CheckFailed | CheckSkipped` results (the App-manifest handshake moves to
+  targets and one `Check(name, status, detail)` result (the App-manifest handshake moves to
   `github_app`), and `--verify` requires each installed workflow to match the packaged template at its pinned
   commit.
   ([#2069](https://github.com/existential-birds/daydream/issues/2069)).

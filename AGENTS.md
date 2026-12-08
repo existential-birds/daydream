@@ -43,6 +43,9 @@ make check      # lockcheck + install + static + test + coverage-report (the gat
 The pre-push hook checks signatures and runs this gate. Follow
 [CONTRIBUTING.md's setup and focused checks](CONTRIBUTING.md#everyday-commands-and-the-required-gate).
 Follow [the coverage ratchet](docs/coverage.md) without lowering it.
+Every static ratchet is at zero debt (no Ruff per-file ignores, complexipy snapshot,
+import-linter `ignore_imports`, explicit `Any` in `daydream/`, or architecture-baseline
+entries): fix a violation instead of allowlisting it.
 
 ## Testing standard (mandatory)
 
@@ -105,16 +108,15 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `hooks.py` | The one customization seam: frozen `Hooks` passed to `runner.run` |
 | `deep/`, `packages/daydream-improve` | Orchestrators calling their steps in order; typed run state in `deep/review_state.py` and `daydream_improve/state.py`. Plugin flows subclass `run_spec.FlowMode` and register commands under the `daydream.commands` entry-point group; core never imports them |
 | `fix/`, `remote_ci/` | The fix loop behind the fix gate (`fix/loop.py`), confinement, test-and-heal, `commit_push` with one `TreeGuard`; exact-SHA remote CI as typed observations and outcomes. `fix/` never imports `deep/` |
-| `agent.py`, `agent_attempt.py`, `agent_output.py`, `retry.py` | `run_agent` and its attempt ladder, the `AgentOutcome` union and result selection, the one retry policy |
-| `committed_review*`, `review_*.py`, `system1*.py` | Explicit committed-review request/result and its typed records; `review_engine` state with `review_admission` (semantic claim revisions, mandatory fresh challenge), `review_scheduler` flat attempts, `review_enrichments` judges, `review_seal` and `review_output`; optional advisory System 1 behind `review_system1_hooks` |
+| `agent.py`, `agent_attempt.py`, `agent_stream.py`, `retry.py` | `run_agent` and its attempt ladder, the `AgentOutcome` union and result selection, the one retry policy |
+| `committed_review*`, `review_*.py`, `system1*.py` | Explicit committed-review request/result and its typed records; `review_engine` state with `review_admission` (semantic claim revisions, mandatory fresh challenge), `review_scheduler` flat attempts, `review_enrichments` judges, `review_planning` sealing and `review_output`; optional advisory System 1 behind `review_system1_hooks` |
 | `backends/`, `packages/daydream-backend-*` | The common `Backend` / `AgentRequest` / `AgentEvent` contract, the one `SubprocessJsonlDriver`, the shared loopback host endpoint and `ToolPolicy`; out-of-tree adapters register under the `daydream.backends` entry-point group |
 | `evidence/`, `observability/` | Typed local evidence records, the attempt accumulator and usage billing; per-run tracing as a one-way `TraceSink` projection |
 | `artifacts/`, `workspace.py` | Private workspace root and lock, run sessions, parking/publication/retention, and operational worktrees |
 | `git/` | The Git subprocess boundary (`GitRepo`), the one `IsolatedRepo` snapshot engine, worktree state, and the httpx `GitHubClient` |
 | `review_publish/`, `diff_parser.py`, `findings.py`, `reconcile.py` | One `ReviewFinding` model and its placements, the one unified-diff parser, the findings handoff artifact, prior-comment reconciliation and review publication |
-| `run_record/` | The typed `daydream.run.v6` wire format (`model`), streaming JSONL (`stream`), the run-shard store protocol (`store`) and local/hosted capture (`capture`, `hosted`) |
+| `run_record/` | The typed `daydream.run.v6` wire format (`model`), streaming JSONL and the run-shard store protocol (`stream`), and local/hosted capture with producer provenance (`capture`) |
 | `packages/daydream-research` | Offline record store, Hub exchange, harvest, adjudication, corpus projection and System 1 calibration; depends on core one way (import-linter enforced) |
-| `run_bundle.py` | The `--dump-artifacts` bundle of one frozen run |
 
 ### Runtime invariants
 
@@ -201,7 +203,7 @@ and the relevant contracts below.
 - No turn limits; bound invocations with the host ledger's absolute deadline and tool
   limit ([budget ledger](docs/runtime.md#budget-ledger)). Read defaults from
   `config.py` and `retry_policy_from_environment` in `retry.py`.
-- Adapters emit native events; `agent_output.py` selects final-turn output and the
+- Adapters emit native events; `agent_stream.py` selects final-turn output and the
   committed-review program admits review results through host tools. Retain
   raw events as evidence. Report transport gaps only from public evidence; never
   invent missing tool calls or invocation-wide coverage warnings.
@@ -215,10 +217,10 @@ rules in these owners rather than expanding this file with defaults and inventor
 |--------|--------------------|
 | Run modes, step order, hooks, configuration | [Customization and flow contract](docs/extensions.md), [repository policy](daydream/repo_config.py); defaults in `config.py`, precedence in `run_spec.ModelPolicy` |
 | Review program, host tools, budgets/retries | [Committed review](docs/runtime.md#committed-review-requestresult), [review assignments](daydream/review_stage_inputs.py), [budget ledger](docs/runtime.md#budget-ledger), [retry policy](daydream/retry.py) |
-| Finding identity | [Finding identity](docs/extensions.md#finding-identity), [built-in flow steps](docs/extensions.md#built-in-flows-and-steps); `item_identity.py` owns item identity |
+| Finding identity | [Finding identity](docs/extensions.md#finding-identity), [built-in flow steps](docs/extensions.md#built-in-flows-and-steps); `review_result.py` owns item identity |
 | Fix, verify, test, commit, remote CI | [Flow gates](docs/extensions.md#built-in-flows-and-steps), [validation contracts](docs/runtime.md#validation-and-repair), [repair turns](docs/extensions.md#repair-turns-test-step) |
 | Artifacts, sanctioned inputs, recovery | [Working artifact paths](docs/extensions.md#working-artifact-paths), [artifact contracts](docs/runtime.md#artifacts-and-recovery), [terminal findings](docs/runtime.md#terminal-review-findings-contract) |
 | Tracing, timing, billing | [Observability](docs/observability.md); tracing is operator-controlled and owns a per-run provider, never a global provider or `Traceloop.init()` |
-| Improve audit/plans | [Improve implementation](packages/daydream-improve/src/daydream_improve/), [Improve flow](docs/extensions.md#improve); `services.py` owns shared service discovery |
+| Improve audit/plans | [Improve implementation](packages/daydream-improve/src/daydream_improve/), [Improve flow](docs/extensions.md#improve); `daydream_improve/services.py` owns service discovery |
 | Capture, harvest, adjudication, dataset publication, corpus projection | [Research](README.md#research), [record dataset workflow](docs/runbooks/record-dataset.md); preserve immutable evidence, repository provenance, and C5 benchmark isolation |
 | Bot/workflow publication or CI policy | [Packaged workflows](daydream/templates/workflows/README.md), [self-hosted bot](docs/self-hosted-bot-setup.md), [CI spend policy](.github/workflows/README.md#ci-spend-policy) |

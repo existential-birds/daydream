@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from daydream_improve.models import EFFORT_TIERS
@@ -15,11 +15,7 @@ from daydream_improve.state import ImproveState
 from daydream.backends import AgentEvent, AgentRequest, InputTransport, ResultEvent
 from daydream.workspace import AuditWorkspace, WorkContext
 from tests.conftest import (  # noqa: F401 - the root suite's autouse isolation applies here too
-    _hermetic_skill_availability,
-    _isolate_github_app_env,
-    _isolate_github_cli,
-    _isolate_trace_environment,
-    _reset_trajectory_recorder,
+    _hermetic_environment,
     dataset_store,
     fake_gh,
     make_spec,
@@ -31,6 +27,8 @@ from tests.harness.specs import make_session
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from pydantic import JsonValue
 
 type Responder = Callable[[str], object]
 
@@ -132,7 +130,7 @@ class ImproveBackend:
         output = self.responders[phase](prompt)
         if isinstance(output, BaseException):
             raise output
-        yield ResultEvent(structured_output=output, continuation=None)
+        yield ResultEvent(structured_output=cast("JsonValue", output), continuation=None)
 
     def execute(self, _cwd: Path, request: AgentRequest) -> AsyncIterator[AgentEvent]:
         return self._turn(request.prompt)
@@ -202,7 +200,7 @@ def improve_artifact(repo: Path, name: str) -> dict[str, Any]:
 def make_state(repo: Path, **fields: Any) -> ImproveState:  # noqa: ANN401
     """An Improve state whose audit snapshot is ``repo`` itself, for host-only steps."""
     work = WorkContext(repo=repo, source=repo, base_branch="main", base_sha="1" * 40, head_branch="feature",
-                       head_sha="2" * 40, is_ephemeral=False, run_id="run-1")
+                       head_sha="2" * 40, run_id="run-1")
     session = replace(make_session(work), audit_workspace=AuditWorkspace(repo=repo, outward_symlinks=frozenset()))
     (repo / ".improve").mkdir(exist_ok=True)
     return ImproveState(session=session, improve_dir=repo / ".improve", tier=EFFORT_TIERS["standard"],

@@ -1,4 +1,4 @@
-"""Pure Markdown views: handoff plans, the plan index README, the findings table and the run report.
+"""Pure Markdown views: handoff plans, the plan index README and the findings table.
 
 A plan is rendered from validated authoring plus host facts only: commands come from the recon
 menu, excerpts are re-read from the snapshot, and the boilerplate gates are the host's.
@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -17,15 +16,10 @@ from daydream.redaction import redact_text
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
-    from daydream_improve.models import (
-        Change,
-        CommandRef,
-        Finding,
-        PlanAuthoring,
-        PlanIndex,
-        ReconCommand,
-    )
+    from daydream_improve.models import Change, CommandRef, Finding, PlanAuthoring, ReconCommand
+    from daydream_improve.outcomes import PlanIndex
     from daydream_improve.state import ImproveState
 
 
@@ -160,35 +154,7 @@ def _stop_conditions(plan: PlanAuthoring, scope: list[str]) -> str:
                      + (f" (paths: {_paths(paths)})" if paths else "") for kind, condition, evidence, paths in rows)
 
 
-def render_plan(plan: PlanAuthoring, finding: Finding, state: ImproveState, *, number: int, planned_at: str) -> str:
-    """One self-contained executor handoff; every repository fact is re-read by the host."""
-    commands, repo, run_id = {command.id: command for command in state.commands}, state.audit_repo, current_session_id()
-    scope = [entry.path for entry in (*plan.scope.existing_paths, *plan.scope.new_paths)]
-    branch, quoted = f"improve/{plan_slug(plan.title)}", " ".join(shlex.quote(path) for path in scope)
-    excerpts = []
-    for entry in plan.context_excerpts:
-        lines = (repo / entry.path).read_text(encoding="utf-8", errors="replace").splitlines()
-        excerpts.append(f"- `{entry.path}:{entry.start_line}-{entry.end_line}` — {entry.file_role}\n\n```text\n"
-                        f"{redact_text(chr(10).join(lines[entry.start_line - 1:entry.end_line]))}\n```")
-    used = list({command["command"]: command for command in (
-        expand(ref, commands) for _, ref in plan.command_refs()) if command is not None}.values())
-    table = "\n".join(["| Purpose | Run from | Command | Expected on success |", "|---|---|---|---|", *(
-        f"| {cell(command['purpose'])} | {_run_from(command['working_directory'])} | `{command['command']}` | "
-        f"exit 0; {cell(command['observable_result'])} |" for command in used)]) if used else \
-        "No host-verified repository commands were available during planning."
-    steps = "\n\n".join(
-        f"### Step {index}: {step.title}\n\n" + "\n".join(
-            f"- `{change.path}` — `{change.symbol}` ({change.operation}): {change.instruction} Target state: "
-            f"{change.target_state}" for change in step.changes)
-        + "\n\n**Verify**\n\n" + _step_verify(expand(step.verification, commands), step.changes, scope)
-        for index, step in enumerate(plan.steps, start=1))
-    done = "\n".join(
-        f"- [ ] **done-{index} ({kind})**: {description}\n" + (
-            "\n".join(_command_lines(command, "  ")) if (command := expand(ref, commands))
-            else f"  - {_criterion_check(kind, scope)}")
-        for index, (kind, description, ref) in enumerate(_done_criteria(plan, scope), start=1))
-    why, workflow = plan.why_this_matters, plan.git_workflow
-    text = f"""# Plan {number:03d}: {plan.title}
+_PLAN = """# Plan {number:03d}: {plan.title}
 
 > **Executor instructions**: Do the "Before you start" checks first, then work through the Steps in
 > order. After each step run its **Verify** block and confirm the expected result before the next step.
@@ -201,9 +167,9 @@ def render_plan(plan: PlanAuthoring, finding: Finding, state: ImproveState, *, n
 - **Effort**: {finding.effort}
 - **Risk**: {finding.risk}
 - **Category**: {finding.category}
-- **Covered findings**: {_paths(plan.covered_ids)}
-- **Planned at**: commit `{planned_at}`, {datetime.now(UTC).date().isoformat()}
-{f"{chr(10)}Daydream run: `{run_id}`{chr(10)}" if run_id else ""}
+- **Covered findings**: {covered}
+- **Planned at**: commit `{planned_at}`, {today}
+{run_line}
 ## Before you start
 
 This plan was written against commit `{planned_at}`; a HEAD that has moved on is normal. Only the files
@@ -225,7 +191,7 @@ this plan edits matter, which check 3 covers.
 
 ## Current state
 
-{chr(10).join(excerpts) or "No excerpts were needed."}
+{excerpts}
 
 ## Commands you will need
 
@@ -235,13 +201,11 @@ this plan edits matter, which check 3 covers.
 
 **In scope**
 
-{chr(10).join([*(f"- `{e.path}` (existing) — {e.role}" for e in plan.scope.existing_paths),
-               *(f"- `{e.path}` (create) — {e.role}" for e in plan.scope.new_paths)])}
+{in_scope}
 
 **Out of scope**
 
-{chr(10).join([*(f"- `{e.path}` — {e.reason}" for e in plan.scope.out_of_scope_paths),
-               *(f"- {e.behavior} — {e.reason}" for e in plan.scope.out_of_scope_behaviors)])}
+{out_of_scope}
 
 ## Git workflow
 
@@ -256,7 +220,7 @@ this plan edits matter, which check 3 covers.
 
 ## Test plan
 
-{_test_plan(plan, commands)}
+{test_plan}
 
 ## Done criteria
 
@@ -268,7 +232,7 @@ Every box must be checked before the plan is done.
 
 If any of these happens, stop immediately and report it; never work around it.
 
-{_stop_conditions(plan, scope)}
+{stop}
 
 ## Finishing
 
@@ -278,7 +242,60 @@ If any of these happens, stop immediately and report it; never work around it.
 2. `git status --porcelain` — expected: no output.
 4. Do not push and do not open a pull request.
 """
-    return redact_text(text)
+
+
+def _excerpts(plan: PlanAuthoring, repo: Path) -> str:
+    excerpts = []
+    for entry in plan.context_excerpts:
+        lines = (repo / entry.path).read_text(encoding="utf-8", errors="replace").splitlines()
+        excerpts.append(f"- `{entry.path}:{entry.start_line}-{entry.end_line}` — {entry.file_role}\n\n```text\n"
+                        f"{redact_text(chr(10).join(lines[entry.start_line - 1:entry.end_line]))}\n```")
+    return "\n".join(excerpts) or "No excerpts were needed."
+
+
+def _command_table(plan: PlanAuthoring, commands: dict[str, ReconCommand]) -> str:
+    used = list({command["command"]: command for command in (
+        expand(ref, commands) for _, ref in plan.command_refs()) if command is not None}.values())
+    if not used:
+        return "No host-verified repository commands were available during planning."
+    return "\n".join(["| Purpose | Run from | Command | Expected on success |", "|---|---|---|---|", *(
+        f"| {cell(command['purpose'])} | {_run_from(command['working_directory'])} | `{command['command']}` | "
+        f"exit 0; {cell(command['observable_result'])} |" for command in used)])
+
+
+def _steps(plan: PlanAuthoring, commands: dict[str, ReconCommand], scope: list[str]) -> str:
+    return "\n\n".join(
+        f"### Step {index}: {step.title}\n\n" + "\n".join(
+            f"- `{change.path}` — `{change.symbol}` ({change.operation}): {change.instruction} Target state: "
+            f"{change.target_state}" for change in step.changes)
+        + "\n\n**Verify**\n\n" + _step_verify(expand(step.verification, commands), step.changes, scope)
+        for index, step in enumerate(plan.steps, start=1))
+
+
+def _done(plan: PlanAuthoring, commands: dict[str, ReconCommand], scope: list[str]) -> str:
+    return "\n".join(
+        f"- [ ] **done-{index} ({kind})**: {description}\n" + (
+            "\n".join(_command_lines(command, "  ")) if (command := expand(ref, commands))
+            else f"  - {_criterion_check(kind, scope)}")
+        for index, (kind, description, ref) in enumerate(_done_criteria(plan, scope), start=1))
+
+
+def render_plan(plan: PlanAuthoring, finding: Finding, state: ImproveState, *, number: int, planned_at: str) -> str:
+    """One self-contained executor handoff; every repository fact is re-read by the host."""
+    commands, run_id = {command.id: command for command in state.recon.commands}, current_session_id()
+    scope = [entry.path for entry in (*plan.scope.existing_paths, *plan.scope.new_paths)]
+    branch, quoted = f"improve/{plan_slug(plan.title)}", " ".join(shlex.quote(path) for path in scope)
+    in_scope = [*(f"- `{e.path}` (existing) — {e.role}" for e in plan.scope.existing_paths),
+                *(f"- `{e.path}` (create) — {e.role}" for e in plan.scope.new_paths)]
+    out_of_scope = [*(f"- `{e.path}` — {e.reason}" for e in plan.scope.out_of_scope_paths),
+                    *(f"- {e.behavior} — {e.reason}" for e in plan.scope.out_of_scope_behaviors)]
+    return redact_text(_PLAN.format(
+        number=number, plan=plan, finding=finding, covered=_paths(plan.covered_ids), planned_at=planned_at,
+        today=datetime.now(UTC).date().isoformat(), run_line=f"\nDaydream run: `{run_id}`\n" if run_id else "",
+        quoted=quoted, branch=branch, why=plan.why_this_matters, excerpts=_excerpts(plan, state.audit_repo),
+        table=_command_table(plan, commands), in_scope="\n".join(in_scope), out_of_scope="\n".join(out_of_scope),
+        workflow=plan.git_workflow, steps=_steps(plan, commands, scope), test_plan=_test_plan(plan, commands),
+        done=_done(plan, commands, scope), stop=_stop_conditions(plan, scope)))
 
 
 def render_readme(index: PlanIndex, *, run_id: str | None, unattended: bool) -> str:
@@ -306,122 +323,3 @@ def findings_table(findings: Sequence[Finding], *, start: int = 1) -> str:
                  f"{'<br>'.join(cell(entry) for entry in item.evidence) or '—'} |"
                  for number, item in enumerate(findings, start=start))
     return "\n".join(lines if findings else [*lines, "| — | No vetted findings. | — | — | — | — | — | — | — |"])
-
-
-def _publication(publication: dict[str, Any] | None) -> str:
-    if publication is None or not publication["enabled"]:
-        return "- Automatic issue publishing was disabled."
-    dispositions = Counter(entry["disposition"] for entry in publication["published"])
-    stages = Counter(entry["stage"] for entry in publication["failed"])
-    return (f"- Issues created: {dispositions['created']}\n- Existing issues reused: {dispositions['existing']}\n"
-            f"- Ambiguous creates reconciled: {dispositions['reconciled']}\n"
-            f"- Packages without a validated local plan: {sum(stages.values()) - stages['github']}\n"
-            f"- GitHub publication failures: {stages['github']}")
-
-
-def _plans(state: ImproveState) -> str:
-    statuses = Counter(attempt.status for attempt in state.attempts)
-    blocked = [f"  - **{cell(attempt.finding.title)}** — " + ", ".join(
-        f"`{issue.code}` at `{issue.pointer}` ({issue.stage})" for issue in attempt.issues)
-        for attempt in state.attempts if attempt.status == "blocked"]
-    return (f"- Plans written: {statuses['written']}\n- Findings skipped as already planned or rejected: "
-            f"{statuses['skipped']}\n- Plans blocked: {statuses['blocked']}\n"
-            + ("\n".join(["- Blocked attempts (see `.daydream/improve/plan-write-diagnostics.json`):", *blocked])
-               if blocked else ""))
-
-
-def _coverage(state: ImproveState) -> str:
-    ledger = state.coverage.ledger(state.categories, state.failed_assignments, state.submodules) \
-        if state.coverage else {"incomplete": [], "unavailable_submodule_contents": []}
-    lines = [f"  - **{entry['partition']}** — `{entry['root']}` ({entry['file_count']} files; {entry['reason']})"
-             for entry in ledger["incomplete"]]
-    text = ("- Partitions not fully audited (raise `max-partition-groups` for ceiling omissions):\n"
-            + "\n".join(lines)) if lines else "- Every planned partition was audited."
-    if submodules := ledger["unavailable_submodule_contents"]:
-        text += "\n- Submodule contents were not audited:\n" + "\n".join(
-            f"  - `{entry['path']}` at `{entry['commit']}`" for entry in submodules)
-    return text
-
-
-def _report_table(findings: Sequence[Finding], *, branch: bool) -> str:
-    if not branch:
-        return findings_table(findings)
-    introduced = [item for item in findings if item.provenance == "introduced"]
-    return (f"### Introduced by this branch\n\n{findings_table(introduced)}\n\n### Inherited from the base\n\n"
-            f"{findings_table([i for i in findings if i not in introduced], start=len(introduced) + 1)}")
-
-
-def render_report(state: ImproveState, *, run_id: str | None) -> str:
-    """The operator report: findings, pressure, coverage truthfully incomplete, filtering, plans and issues."""
-    provenance = f"\nDaydream run: `{run_id}`\n" if run_id else ""
-    if state.description is not None:
-        return (f"# Improve Report\n{provenance}\n## What ran\n\n- Read-only repository reconnaissance\n"
-                f"- Targeted plan writing from the supplied description\n\n## Plan writing\n\n{_plans(state)}\n\n"
-                f"## GitHub issues\n\n{_publication(state.publication)}\n")
-    findings, counts = state.findings, Counter(state.counts)
-    table = _report_table(findings, branch=state.focus == "branch")
-    shapes = Counter(item.change_shape for item in findings)
-    owners: dict[str, float] = defaultdict(float)
-    for finding, owner in ((item, owner) for item in findings
-                           for owner in dict.fromkeys([*item.services, *([item.partition] if item.partition else [])])):
-        owners[owner] += finding.leverage
-    unaudited = [service for service in state.all_services if service not in state.services] if state.scope else []
-    return f"""# Improve Report
-{provenance}
-## Findings
-
-{table}
-
-## Cleanup pressure
-
-- Subtractive packages (delete/reuse/consolidate): {shapes['delete'] + shapes['reuse'] + shapes['consolidate']}
-- Neutral or unknown packages: {shapes['neutral'] + shapes['unknown']}
-- Additive packages: {shapes['additive']}
-
-## Services
-
-{chr(10).join(f"- **{s.name}** — `{s.root.as_posix()}`" for s in state.services) or "- No service roots detected."}
-
-## Top offenders
-
-{chr(10).join(f"- **{name}** — summed leverage {total:.2f}" for name, total in
-              sorted(owners.items(), key=lambda item: (-item[1], item[0]))) or "- No findings were located."}
-
-## Stacks
-
-{chr(10).join(f"- **{stack.stack_name}**" for stack in state.stacks) or "- No stacks detected."}
-
-## What ran
-
-- Read-only repository reconnaissance
-- Read-only audits across {len(state.categories)} categories ({state.effort} effort)
-
-## What was not audited
-
-- {f"Service scope `{state.scope}`; not audited: " + (", ".join(f"`{s.name}`" for s in unaudited) or "none")
-   if state.scope else "No explicit service scope slicing was requested."}
-{_coverage(state)}
-
-### Failed audit assignments
-
-{chr(10).join(f"- **{key.replace(':', ' / ')}** — {reason}" for key, reason in
-              sorted(state.failed_assignments.items())) or "- None."}
-
-## Audit filtering
-
-- Findings without `path:line` evidence discarded: {counts['discarded_no_evidence']}
-- Findings rejected during vetting: {counts['rejected']}
-- Findings dropped without a usable vet verdict: {counts['undecided']}
-- Findings prefiltered by System 1 triage: {counts['system1_prefiltered']}
-- Non-HIGH-confidence findings dropped by tier: {counts['dropped_low_confidence']}
-- Lowest-leverage findings dropped by tier cap: {counts['dropped_by_cap']}
-- Previously rejected findings suppressed: {counts['previously_rejected']}
-
-## Plan writing
-
-{_plans(state)}
-
-## GitHub issues
-
-{_publication(state.publication)}
-"""

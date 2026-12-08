@@ -1,18 +1,22 @@
-"""Per-run provider ownership, context propagation and bounded cleanup."""
+"""Per-run provider ownership, the content and diagnostic privacy boundary, and bounded cleanup."""
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
+import json
 import logging
 import os
+import re
 import threading
+import traceback
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from importlib.metadata import version
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, TypedDict
+from urllib.parse import unquote_to_bytes
 
 import anyio
 from opentelemetry.metrics import NoOpMeterProvider
@@ -20,61 +24,158 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
 
-from daydream.observability.config import (
-    ObservabilityConfig,
-    ObservabilityError,
-    TraceExporterFactory,
-)
-from daydream.observability.privacy import (
-    RESOURCE_DIAGNOSTIC,
-    PrivacyPolicy,
-    diagnostic_scope,
-    parse_operator_resource_attributes,
-    sanitize_operator_resource_attributes,
-)
+from daydream.observability.config import ObservabilityConfig, ObservabilityError, TraceExporterFactory, has_controls
+from daydream.redaction import environment_secrets, redact
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping, Sequence
+    from types import TracebackType
+
+    from pydantic import JsonValue
+
     from daydream.observability.spans import SpanScope
 
 _logger = logging.getLogger(__name__)
 _active_session: ContextVar[TraceSession | None] = ContextVar("daydream_trace_session", default=None)
-
-#: SDK identity from the OTel resource spec's SDK-provided defaults; the pinned
-#: distribution version comes from importlib.metadata, never an invented value.
-_SDK_NAME = "opentelemetry"
-_SDK_LANGUAGE = "python"
-
-#: The Daydream field contract revision recorded as a resource attribute. It
-#: pins the checked-in semconv fixture manifest's source commit; the upstream
-#: schema URL is a documented omission (dev snapshot, not a released schema).
+_diagnostic_policy: ContextVar[PrivacyPolicy | None] = ContextVar("daydream_telemetry_diagnostics", default=None)
+#: The Daydream field contract revision recorded as a resource attribute; it pins the checked-in
+#: semconv fixture manifest's source commit.
 CONTRACT_VERSION = "94f432d"
+_MISSING_DEPENDENCIES = (
+    "Tracing dependencies are missing or incompatible. From the Daydream clone, run "
+    "'uv tool install --reinstall --editable .' to refresh the installed command, "
+    "or use 'uv run daydream ...' to run with the project's dependencies. "
+    "If the error persists, check 'command -v daydream' for an older installation on PATH.")
+#: Resource keys whose values are credentials: the key is kept, the value replaced before export.
+_RESOURCE_SECRET_KEY = re.compile(r"api[_-]?key|auth|token|secret|passw(or)?d|credential|bearer|private[_-]?key", re.I)
+_RESOURCE_DIAGNOSTIC = ("OTEL_RESOURCE_ATTRIBUTES ignored: malformed, invalid, or duplicate operator resource "
+                        "settings; using Daydream defaults")
+
+
+class PrivacyPolicy:
+    """Redact structured secrets and literal credentials known to the operator."""
+
+    def __init__(self, *, capture_content: bool = True, environ: Mapping[str, str] | None = None) -> None:
+        self.capture_content = capture_content
+        self._secrets = environment_secrets(os.environ if environ is None else environ)
+
+    def text(self, value: str) -> str:
+        return redact(value, literals=self._secrets).value
+
+    def value(self, value: object) -> JsonValue:
+        """A JSON-safe sanitized copy; serialization (never repr) rejects arbitrary objects and cycles."""
+        try:
+            plain: JsonValue = json.loads(json.dumps(value, allow_nan=False))
+        except (TypeError, ValueError, RecursionError):
+            return "[UNSERIALIZABLE]"
+        return redact(plain, literals=self._secrets).value
+
+    def json(self, value: object) -> str:
+        return json.dumps(self.value(value), ensure_ascii=False, separators=(",", ":"))
+
+
+def _safe_message(record: logging.LogRecord, policy: PrivacyPolicy) -> str:
+    if not policy.capture_content:
+        return "Telemetry transport diagnostic (content capture disabled)"
+    try:
+        message = record.getMessage()
+        if record.exc_info:
+            message += "\n" + "".join(traceback.format_exception(*record.exc_info))
+        if record.stack_info:
+            message += "\n" + record.stack_info
+    except Exception:  # noqa: BLE001 - an unformattable diagnostic must not escape raw
+        return "Telemetry diagnostic could not be formatted safely"
+    return policy.text(message)
+
+
+@functools.cache
+def _install_diagnostic_boundary() -> None:
+    previous = logging.getLogRecordFactory()
+
+    def factory(*args: object, **kwargs: object) -> logging.LogRecord:
+        record = previous(*args, **kwargs)
+        policy = _diagnostic_policy.get()
+        if policy is not None and record.name.startswith(("opentelemetry", "traceloop", "requests", "urllib3")):
+            record.msg, record.args = _safe_message(record, policy), ()
+            record.exc_info = record.exc_text = record.stack_info = None
+        return record
+
+    logging.setLogRecordFactory(factory)
+
+
+@contextmanager
+def diagnostic_scope(policy: PrivacyPolicy) -> Iterator[None]:
+    """Sanitize only telemetry logs emitted in this operation/thread's context."""
+    _install_diagnostic_boundary()
+    token = _diagnostic_policy.set(policy)
+    try:
+        yield
+    finally:
+        _diagnostic_policy.reset(token)
+
+
+def _decoded(text: str) -> str:
+    """Strict OTel percent-decoding as UTF-8 without control characters."""
+    if re.search(r"%(?![0-9A-Fa-f]{2})", text):
+        raise ValueError
+    decoded = unquote_to_bytes(text).decode("utf-8")
+    if has_controls(decoded):
+        raise ValueError
+    return decoded
+
+
+def _operator_resource(policy: PrivacyPolicy) -> dict[str, str]:
+    """Sanitized ``OTEL_RESOURCE_ATTRIBUTES``; any malformed pair, escape, empty or duplicate key drops them all."""
+    attributes: dict[str, str] = {}
+    for pair in filter(None, os.environ.get("OTEL_RESOURCE_ATTRIBUTES", "").split(",")):
+        key, separator, value = pair.partition("=")
+        decoded = _decoded(key)
+        if not separator or not decoded or decoded in attributes:
+            raise ValueError
+        attributes[decoded] = _decoded(value)
+    safe = {policy.text(key): value for key, value in attributes.items()}
+    return {key: "[REDACTED_CREDENTIAL]" if _RESOURCE_SECRET_KEY.search(key) else policy.text(value)
+            for key, value in safe.items()}
 
 
 def _lazy_exporter(name: str) -> TraceExporterFactory:
-    """Import exporter transports only when a run selects them."""
-
     def build(config: ObservabilityConfig) -> SpanExporter:
-        factory: TraceExporterFactory = getattr(importlib.import_module("daydream.observability.exporters"),
-                                                f"{name}_exporter")
+        factory: TraceExporterFactory = importlib.import_module(
+            "daydream.observability.exporters").EXPORTER_FACTORIES[name]
         return factory(config)
 
     return build
 
 
-#: Built-in destinations; merely naming them never initializes tracing or reads credentials.
+#: Built-in destinations; merely naming them never imports transports or reads credentials.
 BUILTIN_TRACE_EXPORTERS: Mapping[str, TraceExporterFactory] = {
-    name: _lazy_exporter(name) for name in ("langsmith", "honeyhive", "otlp")
-}
+    name: _lazy_exporter(name) for name in ("langsmith", "honeyhive", "otlp")}
+
+
+class Contained:
+    """Contain an extension, exporter or SDK failure as one warning; tracing never changes execution."""
+
+    def __init__(self, warning: str) -> None:
+        self.warning = warning
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, _type: type[BaseException] | None, exc: BaseException | None, _tb: TracebackType | None,
+                 ) -> bool:
+        if isinstance(exc, Exception):
+            _logger.warning(self.warning)
+            return True
+        return False
 
 
 def current_session() -> TraceSession | None:
-    """Return the owned provider for this asynchronous run, if enabled."""
+    """The owned provider for this asynchronous run, if enabled."""
     return _active_session.get()
 
 
 @contextmanager
 def bind_session(session: TraceSession | None) -> Iterator[None]:
-    """Make *session* (or explicit off) the current run's tracing session."""
     token = _active_session.set(session)
     try:
         yield
@@ -84,17 +185,14 @@ def bind_session(session: TraceSession | None) -> Iterator[None]:
 
 def current_run_trace_id() -> str | None:
     """Identify the locally created owned root, independently of export delivery."""
-    try:
-        session = current_session()
-        root = None if session is None else session.root_scope
-        if root is not None and root.span is not None:
-            context = root.span.get_span_context()
-            if context.is_valid and 0 < context.trace_id < (1 << 128):
-                return format(context.trace_id, "032x")
-    except Exception:
-        # Tracing is optional; an unavailable identity must not prevent capture.
-        pass
-    return None
+    session = current_session()
+    span = None if session is None or session.root_scope is None else session.root_scope.span
+    context = None
+    with Contained("Trace identity is unavailable; capture continues without it"):
+        context = None if span is None else span.get_span_context()
+    if context is None or not context.is_valid or not 0 < context.trace_id < (1 << 128):
+        return None
+    return format(context.trace_id, "032x")
 
 
 class _EndedSpans(SpanProcessor):
@@ -105,65 +203,60 @@ class _EndedSpans(SpanProcessor):
         self._lock = threading.Lock()
 
     def on_end(self, span: ReadableSpan) -> None:
+        del span
         with self._lock:
             self.count += 1
+
+
+class DeliveryReport(TypedDict, total=False):
+    """One destination's delivery after cleanup: spans dropped before export, failed, rejected, unverified."""
+
+    destination: str
+    ended: int
+    dropped: int
+    failed: int
+    rejected: int
+    unverified: int | None
 
 
 class _SafeExporter(SpanExporter):
     """Contain extension and SDK failures, sanitize their worker diagnostics, and count delivery."""
 
-    def __init__(self, exporter: SpanExporter, policy: PrivacyPolicy, name: str = "") -> None:
-        self.exporter = exporter
-        self.policy = policy
-        self.name = name
-        self.received = 0
-        self.failed = 0
+    def __init__(self, exporter: SpanExporter, policy: PrivacyPolicy, name: str) -> None:
+        self.exporter, self.policy, self.name = exporter, policy, name
+        self.received = self.failed = 0
         self._shutdown = False
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         self.received += len(spans)
-        with diagnostic_scope(self.policy):
-            try:
-                result = self.exporter.export(spans)
-                if result != SpanExportResult.SUCCESS:
-                    self.failed += len(spans)
-                    _logger.warning("Trace export failed; review execution continues")
-                return result
-            except Exception:
-                self.failed += len(spans)
-                _logger.warning("Trace exporter raised an exception; review execution continues")
-                return SpanExportResult.FAILURE
+        result = SpanExportResult.FAILURE
+        with diagnostic_scope(self.policy), Contained("Trace exporter raised an exception; review execution continues"):
+            if (result := self.exporter.export(spans)) != SpanExportResult.SUCCESS:
+                _logger.warning("Trace export failed; review execution continues")
+        if result != SpanExportResult.SUCCESS:
+            self.failed += len(spans)
+        return result
 
-    def delivery(self, ended: int) -> dict[str, Any]:
-        """Spans this destination never received (queue drops, unflushed) or did not get acknowledged."""
-        report: dict[str, Any] = {"destination": self.name, "ended": ended, "dropped": max(0, ended - self.received),
+    def delivery(self, ended: int) -> DeliveryReport:
+        report: DeliveryReport = {"destination": self.name, "ended": ended, "dropped": max(0, ended - self.received),
                                   "failed": self.failed}
-        snapshot = getattr(self.exporter, "delivery_snapshot", None)
-        if callable(snapshot):
-            try:
+        if callable(snapshot := getattr(self.exporter, "delivery_snapshot", None)):
+            report["unverified"] = None
+            with Contained("Trace delivery ledger is unavailable"):
                 ledger = snapshot()
-                report.update(rejected=ledger.get("rejected", 0), unverified=ledger.get("unverified", 0))
-            except Exception:
-                report["unverified"] = None
+                report["rejected"], report["unverified"] = ledger.get("rejected", 0), ledger.get("unverified", 0)
         return report
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
-        with diagnostic_scope(self.policy):
-            try:
-                return self.exporter.force_flush(timeout_millis)
-            except Exception:
-                _logger.warning("Trace exporter flush failed")
-                return False
+        with diagnostic_scope(self.policy), Contained("Trace exporter flush failed"):
+            return self.exporter.force_flush(timeout_millis)
+        return False
 
     def shutdown(self) -> None:
-        if self._shutdown:
-            return
-        self._shutdown = True
-        with diagnostic_scope(self.policy):
-            try:
+        if not self._shutdown:
+            self._shutdown = True
+            with diagnostic_scope(self.policy), Contained("Trace exporter shutdown failed"):
                 self.exporter.shutdown()
-            except Exception:
-                _logger.warning("Trace exporter shutdown failed")
 
 
 class TraceSession:
@@ -175,131 +268,81 @@ class TraceSession:
         self.root_scope: SpanScope | None = None
         self.cleanup_timeout_s = cleanup_timeout_s
         self._closed = False
-        self._unowned: list[_SafeExporter] = []
         self._remote: list[_SafeExporter] = []
         self._ended = _EndedSpans()
         #: Per-destination delivery once the session closes; ``None`` when cleanup outlived its deadline.
-        self.delivery: list[dict[str, Any]] | None = []
-        self.provider = TracerProvider(
-            resource=self._build_resource(config),
-            shutdown_on_exit=False,
-            # Hydration must not inherit ambient OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT.
-            span_limits=SpanLimits(
-                max_attributes=512,
-                max_span_attributes=512,
-                max_events=100000,
-                max_attribute_length=SpanLimits.UNSET,
-                max_span_attribute_length=SpanLimits.UNSET,
-                max_event_attributes=128,
-            ),
-        )
+        self.delivery: list[DeliveryReport] | None = []
+        # Hydration must not inherit ambient OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT.
+        limits = SpanLimits(max_attributes=512, max_span_attributes=512, max_events=100000,
+                            max_attribute_length=SpanLimits.UNSET, max_span_attribute_length=SpanLimits.UNSET,
+                            max_event_attributes=128)
+        self.provider = TracerProvider(resource=self._resource(config), shutdown_on_exit=False, span_limits=limits)
         self.tracer = self.provider.get_tracer("daydream", version("daydream"))
 
-    def _build_resource(self, config: ObservabilityConfig) -> Resource:
-        """Build from declared sources, bypassing ambient SDK resource detectors.
-
-        Malformed operator attributes are discarded together. Application identity wins
-        reserved-key collisions, except a valid operator service.instance.id survives.
-        """
-        attributes: dict[str, str] = {}
-        raw = os.environ.get("OTEL_RESOURCE_ATTRIBUTES", "")
+    def _resource(self, config: ObservabilityConfig) -> Resource:
+        """Declared sources only (no ambient detectors); application identity wins reserved keys except
+        a valid operator ``service.instance.id``."""
+        attributes = {"service.instance.id": self.run_id}
         with diagnostic_scope(self.policy):
             try:
-                operator = parse_operator_resource_attributes(raw)
-            except Exception:
-                _logger.warning(RESOURCE_DIAGNOSTIC)
-            else:
-                attributes.update(sanitize_operator_resource_attributes(operator, self.policy))
-        reserved_overrides = {
-            "service.name": self.policy.text(config.service_name),
-            "service.version": version("daydream"),
-            "telemetry.sdk.name": _SDK_NAME,
-            "telemetry.sdk.language": _SDK_LANGUAGE,
-            "telemetry.sdk.version": version("opentelemetry-sdk"),
-            "daydream.observability.contract.version": CONTRACT_VERSION,
-        }
-        for key, value in reserved_overrides.items():
-            attributes.pop(key, None)
-            attributes[key] = value
-        if "service.instance.id" not in attributes:
-            attributes["service.instance.id"] = self.run_id
-        return Resource(attributes)
+                attributes.update(_operator_resource(self.policy))
+            except ValueError:  # UnicodeDecodeError included
+                _logger.warning(_RESOURCE_DIAGNOSTIC)
+        return Resource({**attributes, "service.name": self.policy.text(config.service_name),
+                         "service.version": version("daydream"), "telemetry.sdk.name": "opentelemetry",
+                         "telemetry.sdk.language": "python", "telemetry.sdk.version": version("opentelemetry-sdk"),
+                         "daydream.observability.contract.version": CONTRACT_VERSION})
+
+    def _open(self, name: str, factory: TraceExporterFactory, config: ObservabilityConfig) -> _SafeExporter:
+        try:
+            exporter: object = factory(config)
+        except Exception as exc:  # noqa: BLE001 - a factory failure is reported by type, never by its text
+            detail = self.policy.text(str(exc)) if isinstance(exc, ObservabilityError) else type(exc).__name__
+            raise ObservabilityError(f"Trace exporter '{name}': {detail}") from None
+        if not isinstance(exporter, SpanExporter):
+            if inspect.iscoroutine(exporter):
+                exporter.close()
+            raise ObservabilityError(f"Trace exporter '{name}' must return an OpenTelemetry SpanExporter")
+        return _SafeExporter(exporter, self.policy, name)
 
     def configure(self, config: ObservabilityConfig, exporters: Mapping[str, TraceExporterFactory]) -> None:
         """Resolve all names before opening any exporter; retain cleanup ownership."""
         available = {**BUILTIN_TRACE_EXPORTERS, **exporters}
-        factories = []
-        for name in config.destinations:
-            if name not in available:
-                raise ObservabilityError(f"Unknown trace exporter '{name}'")
-            factories.append((name, available[name]))
+        if unknown := next((name for name in config.destinations if name not in available), None):
+            raise ObservabilityError(f"Unknown trace exporter '{unknown}'")
         with diagnostic_scope(self.policy):
             try:
                 importlib.import_module("daydream.observability.exporters")
             except ImportError:
-                raise ObservabilityError(
-                    "Tracing dependencies are missing or incompatible. From the Daydream clone, run "
-                    "'uv tool install --reinstall --editable .' to refresh the installed command, "
-                    "or use 'uv run daydream ...' to run with the project's dependencies. "
-                    "If the error persists, check 'command -v daydream' for an older installation on PATH."
-                ) from None
+                raise ObservabilityError(_MISSING_DEPENDENCIES) from None
+            self.provider.add_span_processor(self._ended)
+            for name in config.destinations:
+                self._remote.append(exporter := self._open(name, available[name], config))
+                # No ambient context callbacks or internal metrics.
+                self.provider.add_span_processor(BatchSpanProcessor(exporter, meter_provider=NoOpMeterProvider()))
 
-            for name, factory in factories:
-                try:
-                    raw_exporter: object = factory(config)
-                except Exception as exc:
-                    detail = self.policy.text(str(exc)) if isinstance(exc, ObservabilityError) else type(exc).__name__
-                    raise ObservabilityError(f"Trace exporter '{name}': {detail}") from None
-                if not isinstance(raw_exporter, SpanExporter):
-                    if inspect.iscoroutine(raw_exporter):
-                        raw_exporter.close()
-                    raise ObservabilityError(f"Trace exporter '{name}' must return an OpenTelemetry SpanExporter")
-                exporter = _SafeExporter(raw_exporter, self.policy, name)
-                self._unowned.append(exporter)
-                if not self._remote:
-                    self.provider.add_span_processor(self._ended)
-                self._remote.append(exporter)
-                # Use the same owned processor in CLI/notebooks, with no ambient
-                # Traceloop context callbacks or enabled internal metrics.
-                processor = BatchSpanProcessor(exporter, meter_provider=NoOpMeterProvider())
-                self.provider.add_span_processor(processor)
-                self._unowned.remove(exporter)
+    def _cleanup(self) -> None:
+        with diagnostic_scope(self.policy):
+            with Contained("Trace processor flush failed"):
+                self.provider.force_flush(timeout_millis=max(1, int(self.cleanup_timeout_s * 1000)))
+            with Contained("Trace processor shutdown failed"):
+                self.provider.shutdown()
 
     async def close(self) -> None:
         """Bound waiting once; a worker owns eventual exactly-once shutdown."""
         if self._closed:
             return
         self._closed = True
-
-        def cleanup() -> None:
-            with diagnostic_scope(self.policy):
-                try:
-                    self.provider.force_flush(timeout_millis=max(1, int(self.cleanup_timeout_s * 1000)))
-                except Exception:
-                    _logger.warning("Trace processor flush failed")
-                finally:
-                    try:
-                        self.provider.shutdown()
-                    except Exception:
-                        _logger.warning("Trace processor shutdown failed")
-                    finally:
-                        for exporter in self._unowned:
-                            exporter.shutdown()
-
         with anyio.move_on_after(self.cleanup_timeout_s, shield=True) as deadline:
-            await anyio.to_thread.run_sync(cleanup, abandon_on_cancel=True)
+            await anyio.to_thread.run_sync(self._cleanup, abandon_on_cancel=True)
         if deadline.cancel_called:
             self.delivery = None
-            if self._remote:
-                _logger.warning("Remote trace delivery is unknown: cleanup exceeded its deadline and continues in the "
-                                "background; local evidence is unaffected")
-            else:
-                _logger.warning("Trace cleanup exceeded its deadline; cleanup continues in the background")
+            _logger.warning("Remote trace delivery is unknown: cleanup exceeded its deadline and continues in the "
+                            "background; local evidence is unaffected")
             return
         self.delivery = [exporter.delivery(self._ended.count) for exporter in self._remote]
         for report in self.delivery:
-            undelivered = report["dropped"] + report["failed"] + (report.get("rejected") or 0)
-            if undelivered or report.get("unverified"):
+            if report["dropped"] + report["failed"] + report.get("rejected", 0) or report.get("unverified"):
                 _logger.warning(
                     "Remote trace delivery to %s is incomplete: %d of %d spans dropped before export, %d failed, "
                     "%s rejected, %s unverified; local evidence is unaffected",

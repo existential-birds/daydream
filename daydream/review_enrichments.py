@@ -7,48 +7,61 @@ pre-recording ``scorer_failed`` makes a cancelled judge seal as a failure, not a
 from __future__ import annotations
 
 import logging
+import re
 import secrets
+from collections import Counter
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated
 
 from pydantic import Field, ValidationError
 
 from daydream import agent, clock
+from daydream.backends.pi_hosted import HOSTED_PI_SUBMISSION_TOOLS
 from daydream.committed_review_model import (
     CHANGE_SUMMARY_MAX_FILES,
-    REVIEW_CONFIDENCE_CRITERIA,
-    REVIEW_RISK_CRITERIA,
-    REVIEW_RISK_INSTRUCTION,
     BuiltChangeSummary,
+    Bullet,
+    Claim,
+    Description,
+    Overview,
+    RatedRisk,
     RepoPath,
+    RiskLevel,
+    ScoredConfidence,
     Scorer,
     SummaryFile,
     UnratedRisk,
     UnscoredConfidence,
-    rated_risk,
-    scored_confidence,
-    summary_text_error,
 )
-from daydream.committed_review_prompts import instruction_json
+from daydream.committed_review_prompts import (
+    REVIEW_CONFIDENCE_CRITERIA,
+    REVIEW_RISK_CRITERIA,
+    REVIEW_RISK_INSTRUCTION,
+    instruction_json,
+)
+from daydream.diagnostics import has_unicode_controls
 from daydream.diff_parser import diff_file_stats
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.host_tools import HostToolBinding, HostToolRejected
-from daydream.hosted_review import HOSTED_PI_SUBMISSION_TOOLS
 from daydream.output_schema import strict_model_schema
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.redaction import redact_structured_text
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.repo_config import StrictModel
-from daydream.severity import SEVERITY_RANK
-from daydream.system1_clients import resolve_system1_standalone_client
+from daydream.review_system1_hooks import resolve_system1_client
+from daydream.severity import SEVERITY_RANK, Severity
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
+
+    from pydantic import JsonValue
 
     from daydream.backends import Backend
+    from daydream.committed_review_model import Settings
     from daydream.review_budget import BudgetLedger
     from daydream.review_engine import Review
+    from daydream.review_result import JsonObject
     from daydream.system1 import System1Client
 
 logger = logging.getLogger(__name__)
@@ -63,6 +76,7 @@ _SUMMARY_RULES = (
     "truncation. Write single-line plain text only: no Markdown, HTML, comments, angle brackets (write 'Vec of "
     "String', not 'Vec<String>'), fences, links, newlines or control/bidi characters. Cover every file in "
     "selected_files once, by its exact path, and no other paths.")
+_SUMMARY_MARKUP = re.compile(r"--!?>|```|~~~|!\[|\][(:]|<[A-Za-z/!?]")
 
 
 class _ScoreAnswer(StrictModel):
@@ -70,18 +84,42 @@ class _ScoreAnswer(StrictModel):
 
 
 class _RiskAnswer(StrictModel):
-    level: Literal["low", "medium", "high", "critical"]
+    level: RiskLevel
 
 
 class _FileAnswer(StrictModel):
     path: RepoPath
-    description: Annotated[str, Field(min_length=1, max_length=200)]
+    description: Description
 
 
 class _SummaryAnswer(StrictModel):
-    overview: Annotated[str, Field(min_length=1, max_length=600)]
-    key_changes: Annotated[list[Annotated[str, Field(min_length=1, max_length=240)]], Field(min_length=1, max_length=8)]
+    overview: Overview
+    key_changes: Annotated[list[Bullet], Field(min_length=1, max_length=8)]
     files: Annotated[list[_FileAnswer], Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_FILES)]
+
+
+class _Stat(StrictModel):
+    path: str
+    added_lines: int
+    removed_lines: int
+    binary: bool
+
+
+def scored_confidence(score: int, findings: Sequence[Claim], scorer: Scorer) -> ScoredConfidence:
+    if score == 5:
+        return ScoredConfidence(score=5, rationale="Complete review with no findings.", scorer=scorer)
+    counts = Counter[str](finding.payload.severity for finding in findings)
+    breakdown = ", ".join(f"{counts[level]} {level}" for level in Severity if counts[level])
+    label, total = REVIEW_CONFIDENCE_CRITERIA[score].split(":", 1)[0], len(findings)
+    return ScoredConfidence(score=score, scorer=scorer,
+                            rationale=f"{label}: {total} finding{'' if total == 1 else 's'} to resolve ({breakdown}).")
+
+
+def rated_risk(level: RiskLevel, stats: tuple[int, int, int], scorer: Scorer) -> RatedRisk:
+    files, added, removed = stats
+    summary = REVIEW_RISK_CRITERIA[level].split(" (", 1)[0]
+    return RatedRisk(level=level, scorer=scorer,
+                     rationale=f"{summary} ({files} file{'' if files == 1 else 's'}, +{added}/-{removed} lines).")
 
 
 @dataclass(frozen=True)
@@ -91,21 +129,18 @@ class _Judge[A: StrictModel, T]:
     label: str
     answer: type[A]
     rubric: str
-    packet: Mapping[str, Any]
+    packet: JsonObject
     build: Callable[[A, Scorer], T]
     backend: Backend | None
     phase: DaydreamPhase = DaydreamPhase.CHALLENGE
-    system1: Callable[[System1Client], Awaitable[tuple[A, dict[str, Any]] | None]] | None = None
-    system1_flag: str = ""
+    system1_field: str = ""  # The answer field a standalone System 1 scorer fills; empty when it has none.
 
 
 @dataclass
 class Enrichments:
-    """The enrichment judges of one review, after its required work."""
-
     review: Review
     backends: Mapping[str, Backend]
-    settings: dict[str, Any]
+    settings: Settings
     ledger: BudgetLedger
     env: Mapping[str, str] | None
     requested: frozenset[str]
@@ -115,106 +150,101 @@ class Enrichments:
     def _reviewer(self) -> Backend | None:  # Hosted policy grants the reviewer model no enrichment work.
         return None if self.settings.get("hosted_policy") else self.backends["challenge"]
 
-    def _stats(self) -> list[dict[str, Any]]:
-        return diff_file_stats(self.review.inputs.text, [t.model_dump() for t in self.review.inputs.targets])
+    def _stats(self) -> list[_Stat]:
+        rows = diff_file_stats(self.review.inputs.text, [t.model_dump() for t in self.review.inputs.targets])
+        return [_Stat.model_validate(row) for row in rows]
 
     async def run(self) -> None:
         review = self.review
         if not review.unfinished():
-            await self._confidence()
+            review.confidence = UnscoredConfidence(reason="scorer_failed")
+            review.confidence = await self._confidence()
             if "risk" in self.requested and review.investigated():
                 review.risk = failed = UnratedRisk(reason="scorer_failed")
                 review.risk = await self._judge(self._risk_judge(), failed)
         if "change_summary" in self.requested and review.targets:
             review.change_summary = await self._judge(self._summary_judge())
 
-    async def _confidence(self) -> None:
+    async def _confidence(self) -> ScoredConfidence | UnscoredConfidence | None:
         review, findings = self.review, self.review.findings()
-        client = resolve_system1_standalone_client(self.env, flag="DAYDREAM_SYSTEM1_SCORE_CONFIDENCE")
-        if not findings and (client is not None or self._reviewer is not None):
-            model = client.config.model if client is not None else self._reviewer.model  # type: ignore[union-attr]
-            review.confidence = scored_confidence(5, [], Scorer(id="system1" if client else "model", model=model))
-            return
+        client = resolve_system1_client(self.env, flag="DAYDREAM_SYSTEM1_SCORE_CONFIDENCE")
+        reviewer = self._reviewer
+        if not findings and client is not None:
+            return scored_confidence(5, [], Scorer(id="system1", model=client.config.model))
+        if not findings and reviewer is not None:
+            return scored_confidence(5, [], Scorer(id="model", model=reviewer.model))
         ordered = sorted(findings, key=lambda f: SEVERITY_RANK[f.payload.severity])
-        packet = {"change": {"changed_files": len(review.files), "planned_targets": len(review.targets)},
-                  "findings": [{"severity": f.payload.severity, "line": f.payload.line, "title": _cut(f.title),
-                                **{k: _cut(getattr(f.payload, k)) for k in ("file", "claim", "trigger", "consequence")}}
-                               for f in ordered[:_FINDINGS_MAX]],
-                  "omitted_findings": max(0, len(ordered) - _FINDINGS_MAX)}
-
-        async def system1(client: System1Client) -> tuple[_ScoreAnswer, dict[str, Any]] | None:
-            from daydream.review_system1 import score_review_confidence  # noqa: PLC0415 -- load only when enabled
-
-            scored = await score_review_confidence(client=client, packet=packet, session_id=review.run_id,
-                                                   remaining_s=self.ledger.remaining_s())
-            return None if scored is None else (_ScoreAnswer(score=scored[0]), scored[1])
-
+        rows: list[JsonValue] = [{"severity": f.payload.severity, "line": f.payload.line, "title": _cut(f.title),
+                                  "file": _cut(f.payload.file), "claim": _cut(f.payload.claim),
+                                  "trigger": _cut(f.payload.trigger), "consequence": _cut(f.payload.consequence)}
+                                 for f in ordered[:_FINDINGS_MAX]]
+        packet: JsonObject = {"change": {"changed_files": len(review.files), "planned_targets": len(review.targets)},
+                              "findings": rows, "omitted_findings": max(0, len(ordered) - _FINDINGS_MAX)}
         levels = "\n".join(f"{level}. {criterion}" for level, criterion in enumerate(REVIEW_CONFIDENCE_CRITERIA))
-        review.confidence = failed = UnscoredConfidence(reason="scorer_failed")
-        review.confidence = await self._judge(_Judge(
+        return await self._judge(_Judge(
             "confidence", _ScoreAnswer, f"Rate how ready this reviewed change is to merge, given the review's "
             f"confirmed findings, as an integer score 0 to 4:\n{levels}", packet,
-            lambda answer, scorer: scored_confidence(answer.score, findings, scorer), self._reviewer,
-            system1=system1, system1_flag="DAYDREAM_SYSTEM1_SCORE_CONFIDENCE"), failed)
+            lambda answer, scorer: scored_confidence(answer.score, findings, scorer), reviewer,
+            system1_field="score"), UnscoredConfidence(reason="scorer_failed"))
 
-    def _risk_judge(self) -> _Judge[_RiskAnswer, Any]:
+    def _risk_judge(self) -> _Judge[_RiskAnswer, RatedRisk]:
         stats = self._stats()
-        packet = _diff_packet([r for r in stats if not r["binary"]][:_RISK_MAX_FILES], stats, self.diff_by_file)
-        totals = (len(stats), sum(r["added_lines"] for r in stats), sum(r["removed_lines"] for r in stats))
-
-        async def system1(client: System1Client) -> tuple[_RiskAnswer, dict[str, Any]] | None:
-            from daydream.review_system1 import score_review_risk  # noqa: PLC0415 -- load only when enabled
-
-            rated = await score_review_risk(client=client, packet=packet, session_id=self.review.run_id,
-                                            remaining_s=self.ledger.remaining_s())
-            return None if rated is None else (_RiskAnswer.model_validate({"level": rated[0]}), rated[1])
-
+        packet = _diff_packet([row for row in stats if not row.binary][:_RISK_MAX_FILES], stats, self.diff_by_file)
+        totals = (len(stats), sum(row.added_lines for row in stats), sum(row.removed_lines for row in stats))
         levels = "\n".join(f"- {level}: {criterion}" for level, criterion in REVIEW_RISK_CRITERIA.items())
         return _Judge("risk", _RiskAnswer, f"{REVIEW_RISK_INSTRUCTION}\nLevels:\n{levels}", packet,
                       lambda answer, scorer: rated_risk(answer.level, totals, scorer), self._reviewer,
-                      system1=system1, system1_flag="DAYDREAM_SYSTEM1_SCORE_RISK")
+                      system1_field="level")
 
     def _summary_judge(self) -> _Judge[_SummaryAnswer, BuiltChangeSummary]:
         stats = self._stats()
         selected = stats[:CHANGE_SUMMARY_MAX_FILES]
-        backend = self.backends["discovery"]
 
         def build(answer: _SummaryAnswer, scorer: Scorer) -> BuiltChangeSummary:
             described = {item.path: _plain(f"files[{item.path}]", item.description, 200) for item in answer.files}
-            if len(described) != len(answer.files) or set(described) != {row["path"] for row in selected}:
+            if len(described) != len(answer.files) or set(described) != {row.path for row in selected}:
                 raise HostToolRejected("files: describe each selected file exactly once, by its exact path")
             return BuiltChangeSummary(
                 overview=_plain("overview", answer.overview, 600), total_files=len(stats), generator=scorer,
                 key_changes=[_plain(f"key_changes[{i}]", b, 240) for i, b in enumerate(answer.key_changes)],
-                files=[SummaryFile(**row, description=described[row["path"]]) for row in selected])
+                files=[SummaryFile(**row.model_dump(), description=described[row.path]) for row in selected])
 
         return _Judge("summary", _SummaryAnswer, _SUMMARY_RULES, _diff_packet(selected, stats, self.diff_by_file),
-                      build, backend, phase=DaydreamPhase.REVIEW)
+                      build, self.backends["discovery"], phase=DaydreamPhase.REVIEW)
 
     async def _judge[A: StrictModel, T](self, judge: _Judge[A, T], failed: T | None = None) -> T | None:
         """System 1 first when its flag enables it, else the reviewer model.
 
         ``failed`` when a scorer could run but none answered usably; ``None`` when no scorer can run.
         """
-        client = (resolve_system1_standalone_client(self.env, flag=judge.system1_flag)
-                  if judge.system1 is not None else None)
-        if client is not None and judge.system1 is not None:
-            async with phase_scope(judge.phase, stage=f"system1-{judge.label}"):
-                scored = await judge.system1(client)
-            if scored is not None:
-                self.settings[f"system1_{judge.label}"] = scored[1]
-                return judge.build(scored[0], Scorer(id="system1", model=client.config.model))
-        backend = judge.backend
-        if backend is None:
+        flag = f"DAYDREAM_SYSTEM1_SCORE_{judge.label.upper()}"
+        client = resolve_system1_client(self.env, flag=flag) if judge.system1_field else None
+        if client is not None and (scored := await self._system1(judge, client)) is not None:
+            return scored
+        if judge.backend is None:
             return None if client is None else failed
         if self.ledger.expired() or (self.ledger.remaining_tool_calls or 0) < 1:
             return failed
-        return await self._ask(judge, backend) or failed
+        return await self._ask(judge, judge.backend) or failed
+
+    async def _system1[A: StrictModel, T](self, judge: _Judge[A, T], client: System1Client) -> T | None:
+        from daydream import review_system1  # noqa: PLC0415 -- load only when enabled
+
+        score = (review_system1.score_review_confidence if judge.label == "confidence"
+                 else review_system1.score_review_risk)
+        async with phase_scope(judge.phase, stage=f"system1-{judge.label}"):
+            scored = await score(client=client, packet=judge.packet, session_id=self.review.run_id,
+                                 remaining_s=self.ledger.remaining_s())
+        if scored is None:
+            return None
+        self.settings[f"system1_{judge.label}"] = scored[1]
+        answer = judge.answer.model_validate({judge.system1_field: scored[0]})
+        return judge.build(answer, Scorer(id="system1", model=client.config.model))
 
     async def _ask[A: StrictModel, T](self, judge: _Judge[A, T], backend: Backend) -> T | None:
         accepted: list[T] = []
 
-        def accept(value: object) -> dict[str, str]:
+        def accept(value: object) -> JsonObject:
             try:
                 answer = judge.answer.model_validate(value, strict=False)
             except ValidationError as exc:
@@ -254,27 +284,32 @@ def _cut(text: str) -> str:
 
 
 def _plain(field: str, raw: str, limit: int) -> str:
-    cleaned = redact_structured_text(raw.strip())
-    if error := summary_text_error(cleaned, limit):
-        raise HostToolRejected(f"{field}: {error}")
-    return cleaned
+    """Redacted single-line plain text within *limit* characters, or a correctable rejection."""
+    value = redact_structured_text(raw.strip())
+    for failed, error in ((not value.strip(), "must not be blank"), (len(value) > limit, f"exceeds {limit} characters"),
+                          (has_unicode_controls(value), "must be single-line plain text without control or bidi "
+                                                        "characters"),
+                          (_SUMMARY_MARKUP.search(value) is not None, "must be plain text without HTML tags/comments, "
+                                                                      "code fences, or Markdown links/images")):
+        if failed:
+            raise HostToolRejected(f"{field}: {error}")
+    return value
 
 
-def _diff_packet(selected: Sequence[Mapping[str, Any]], stats: Sequence[Mapping[str, Any]],
-                 diff_by_file: Mapping[str, str]) -> dict[str, Any]:
+def _diff_packet(selected: Sequence[_Stat], stats: Sequence[_Stat], diff_by_file: Mapping[str, str]) -> JsonObject:
     """Selected files with excerpts water-filled smallest first within one budget, and change totals."""
-    raw = {row["path"]: diff_by_file.get(row["path"], "") for row in selected if not row["binary"]}
+    raw = {row.path: diff_by_file.get(row.path, "") for row in selected if not row.binary}
     excerpts, left = dict[str, str](), _EXCERPTS_MAX_BYTES
     for index, path in enumerate(sorted(raw, key=lambda p: (len(raw[p].encode()), p))):
         excerpts[path] = truncate_utf8_to_budget(raw[path], left // (len(raw) - index))
         left -= len(excerpts[path].encode())
-    chosen = {row["path"] for row in selected}
-    rest = [row["path"] for row in stats if row["path"] not in chosen]
+    chosen = {row.path for row in selected}
+    rest: list[JsonValue] = [row.path for row in stats if row.path not in chosen]
+    files: list[JsonValue] = [{**row.model_dump(), "diff_excerpt": excerpts.get(row.path),
+                               "truncated": row.path in raw and excerpts[row.path] != raw[row.path]}
+                              for row in selected]
     return {"change": {"total_files": len(stats), "more_files": len(rest),
-                       "total_added_lines": sum(row["added_lines"] for row in stats),
-                       "total_removed_lines": sum(row["removed_lines"] for row in stats)},
-            "selected_files": [{**row, "diff_excerpt": excerpts.get(row["path"]),
-                                "truncated": row["path"] in raw and excerpts[row["path"]] != raw[row["path"]]}
-                               for row in selected],
-            "other_files_sample": rest[:_OTHER_FILES_SAMPLE],
+                       "total_added_lines": sum(row.added_lines for row in stats),
+                       "total_removed_lines": sum(row.removed_lines for row in stats)},
+            "selected_files": files, "other_files_sample": rest[:_OTHER_FILES_SAMPLE],
             "other_files_omitted": max(0, len(rest) - _OTHER_FILES_SAMPLE)}

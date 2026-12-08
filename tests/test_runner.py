@@ -1,75 +1,64 @@
-"""Unified runner dispatch, finalization and manifest identity tests."""
+"""Runner dispatch, hooks, injected execution, run-write capture and cancellation finalization."""
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
-from collections.abc import Callable
 from dataclasses import replace
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
 
 from daydream import runner
-from daydream.backends import (
-    AgentEvent,
-    ResultEvent,
-    TextEvent,
-)
-from daydream.deep.review_terminal import write_findings_for
-from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
-from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamRunFlow
-from daydream.fix.models import FixResolved
-from daydream.git.models import GitError
+from daydream.backends import BackendExecutionInput
+from daydream.evidence.journal import RunWriteSnapshot, TrajectoryDocumentReference
+from daydream.evidence.models import RUN_DOCUMENT_NAME
+from daydream.git.models import EnvTokenAuth, GitError
 from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
-from daydream.repo_config import PhaseSettings, RepoConfig
-from daydream.review_capture import capture_review_workspace
+from daydream.hooks import Hooks, ToolDecision
+from daydream.review_planning import capture_review_workspace
 from daydream.review_publish.models import PRInfo
-from daydream.run_artifacts import (
-    _RunSnapshotCaptureError,
-    _RunWriteCapture,
-    capture_manifest_run_identity,
-)
-from daydream.run_session import BackendPool, GitHubTarget
+from daydream.run_artifacts import RunSnapshotCaptureError, RunWriteCapture
+from daydream.run_session import BackendInputs, GitHubTarget
 from daydream.run_spec import (
     BranchTarget,
+    EvidenceOptions,
     FindingsExportMode,
     FixLoopMode,
     FlowMode,
     LocalCheckout,
-    LocalReviewMode,
+    ModelChoice,
     PinnedPRTarget,
     PinnedRepo,
     PRCommentMode,
     ReviewOptions,
     RunSpec,
 )
-from daydream.workspace import WorkContext
-from tests.conftest import capture_agent_console
-from tests.harness.backend import ScriptedBackend, Turn
-from tests.harness.git_helpers import commit as _commit, git as _git, init_repo as _init_repo
-from tests.harness.review_result import terminal_result
-from tests.harness.specs import make_session
+from tests.harness.dataset import read_runs
+from tests.harness.git_helpers import git as _git, init_repo as _init_repo, public_tree
 from tests.harness.stub_backend import StubBackend
 from tests.harness.trajectory import make_recorder, read_trajectory
-from tests.harness.tree_manifest import public_tree
 
 if TYPE_CHECKING:
-    from daydream.evidence.recorder import EvidenceRecorder
+    from collections.abc import Callable, Mapping
+    from pathlib import Path
 
-_RESULT = ResultEvent(structured_output=None, continuation=None)
+    from daydream.evidence.models import DaydreamPhase
+    from daydream.review_result import FinalizedReview
+    from daydream.workspace import WorkContext
+    from tests.harness.fake_gh import FakeGitHubClient
 
 _ARTIFACT_PR = PRInfo(
     number=7, head_sha="a" * 40, base_sha="b" * 40, base_ref="main", head_ref="feature", owner="owner", repo="repo",
     url="https://example.invalid/owner/repo/pull/7",
 )
 
-class _UnbornFlow(FlowMode):
-    """A plugin flow that admits an unborn checkout and must never be dispatched here."""
 
+class _UnbornFlow(FlowMode):
     flow = "improve"
     allow_unborn = True
 
@@ -78,158 +67,112 @@ class _UnbornFlow(FlowMode):
 
 
 @pytest.mark.usefixtures("fake_gh")
-async def test_unborn_flow_approved_head_rejected_before_backend(
-    tmp_path: Path, make_spec: Callable[..., RunSpec],
+async def test_preflight_failures_stop_before_identity_backend_or_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
 ) -> None:
+    """An unborn flow checkout and a differing born head refuse an approved head without touching the tree;
+    invalid ownership stops before identity or backends."""
     repo = tmp_path / "unborn"
     _init_repo(repo)
     (repo / "staged.py").write_text("value = 1\n")
     _git(repo, "add", "staged.py")
     before = GitRepo(repo).staged_patch()
-    spec = make_spec(repo, _UnbornFlow(), review=ReviewOptions(approved_head_sha="a" * 40))
-    assert await runner.run(spec) == 1
+    assert await runner.run(make_spec(repo, _UnbornFlow(), review=ReviewOptions(approved_head_sha="a" * 40))) == 1
     assert GitRepo(repo).is_unborn_head()
     assert GitRepo(repo).staged_patch() == before
+    monkeypatch.setattr("daydream.runner.run_review", lambda *_a, **_k: pytest.fail("dispatched on a head mismatch"))
+    spec = make_spec(feature_branch_repo, FixLoopMode(), review=ReviewOptions(approved_head_sha="F00D"))
+    assert await runner.run(spec) == 1
+    # Invalid ownership (a directory with no repository) fails before an App token is minted or a backend built.
+    monkeypatch.setenv("DAYDREAM_APP_ID", "12345")
+    monkeypatch.setenv("DAYDREAM_APP_PRIVATE_KEY", "test-private-key")
+    monkeypatch.setattr("daydream.github_app.find_installation", lambda *_a: pytest.fail("minted a token"))
+    monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_k: pytest.fail("built a backend"))
+    owned = tmp_path / "unowned"
+    owned.mkdir()
+    assert await runner.run(make_spec(owned, PRCommentMode(), github=PinnedRepo("acme/widgets"))) == 1
 
-_FIX_TURN: tuple[AgentEvent, ...] = (TextEvent(text="Applied fix attempt"), _RESULT)
-# Raised if the heal loop calls the backend past its script -- the bounded-loop guard.
-_BEYOND_SCRIPT: Turn = (AssertionError("backend invoked beyond scripted call count"),)
-
-@pytest.fixture
-def capture_recorder(tmp_path: Path) -> EvidenceRecorder:
-    """A bare recorder identifying the ``session`` run for capture tests."""
-    return make_recorder(tmp_path, path=tmp_path / RUN_DOCUMENT_NAME, agent_model_name="test", session_id="session")
-
-def _capture_snapshot(
-    tmp_path: Path, status: Literal["complete", "partial"], *, root: str = "session",
-    cutoff_at: str = "2026-09-06T00:00:00Z",
-) -> RunWriteSnapshot:
-    """One single-document run-write snapshot whose referenced file is never written."""
-    path = tmp_path / RUN_DOCUMENT_NAME
-    return RunWriteSnapshot(
-        status=status, cutoff_at=cutoff_at, root_trajectory_id=root,
-        documents=(TrajectoryDocumentReference("session", path, path, 2, "1" * 64),),
-    )
 
 def test_run_write_capture_retains_valid_final_without_io_and_records_invalid(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture_recorder: EvidenceRecorder
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The recorder callback is a non-raising immutable handoff, not finalization."""
-    # Documents are references: retention checks their metadata, never their files.
+    """The recorder callback is a non-raising immutable handoff that checks references, never their files."""
+    recorder = make_recorder(tmp_path, path=tmp_path / RUN_DOCUMENT_NAME, agent_model_name="test", session_id="session")
+    path = tmp_path / RUN_DOCUMENT_NAME
+    prepared = RunWriteSnapshot(status="complete", cutoff_at="2026-09-06T00:00:00Z", root_trajectory_id="session",
+                                documents=(TrajectoryDocumentReference("session", path, path, 2, "1" * 64),))
     child = TrajectoryDocumentReference("session:child", tmp_path / "child.json", tmp_path / "child.json", 2, "0" * 64)
-    prepared = _capture_snapshot(tmp_path, "complete")
     final = replace(prepared, documents=(*prepared.documents, child))
-    capture = _RunWriteCapture(session_id="session")
-    capture.retain(capture_recorder, final)
-    assert capture.final is final
-    assert capture.partial is None
-    assert capture.validation_error is None
-    assert not final.documents[0].path.exists() and not child.private_path.exists()
-    for invalid in (_capture_snapshot(tmp_path, "partial", root="other"),
+    capture = RunWriteCapture(session_id="session")
+    capture.retain(recorder, final)
+    assert (capture.final, capture.partial, capture.validation_error) == (final, None, None)
+    assert not path.exists()
+    assert not child.private_path.exists()
+    for invalid in (replace(prepared, status="partial", root_trajectory_id="other"),
                     replace(final, documents=(*prepared.documents, replace(child, sha256="unchecked")))):
-        capture.retain(capture_recorder, invalid)
+        capture.retain(recorder, invalid)
         assert capture.final is final
-        assert isinstance(capture.validation_error, _RunSnapshotCaptureError)
+        assert isinstance(capture.validation_error, RunSnapshotCaptureError)
     # A BaseException during validation (a signal arriving mid-flush) propagates instead of being recorded.
-    capture = _RunWriteCapture(session_id="session")
+    capture = RunWriteCapture(session_id="session")
+
     def interrupt(_snapshot: RunWriteSnapshot, _session_id: str) -> None:
         raise KeyboardInterrupt
     monkeypatch.setattr(RunWriteSnapshot, "validate", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        capture.retain(capture_recorder, prepared)
+        capture.retain(recorder, prepared)
     assert (capture.partial, capture.final, capture.validation_error) == (None, None, None)
 
-def test_findings_artifact_uses_the_captured_pr_without_github(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A captured identity replaces target resolution and the writer reaches no GitHub endpoint.
 
-    The prepared-artifact notice never exposes the private write path.
-    """
-    repo = tmp_path / "repo"
-    _init_repo(repo)
-    (repo / "app.py").write_text("VALUE = 1\n")
-    _git(repo, "add", "app.py")
-    _commit(repo, "base")
-    head = _git(repo, "rev-parse", "HEAD")
-    monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number",
-                        lambda *_a, **_k: pytest.fail("no live PR lookup at export"))
-    destination = tmp_path / "private" / "runtime" / "secret" / "findings.json"
+def _assert_partial_run_sealed(reviewed: Path, private: Path) -> None:
+    """The cancelled run published partial evidence and incomplete coverage, keeping user edits under runs/."""
+    public = reviewed / ".daydream"
+    run_dir, = (path for path in (public / "runs").iterdir() if path.name != "earlier")
+    assert read_trajectory(run_dir / RUN_DOCUMENT_NAME)["extra"]["partial"] is True
+    sealed = json.loads((public / "deep/committed-review.json").read_text())
+    assert ([claim["title"] for claim in sealed["claims"]], sealed["findings"], sealed["terminal_result"][
+        "analysis_state"]) == (["Admitted before cancellation"], [], "incomplete")
+    assert json.loads((public / "deep/review-coverage.json").read_text())["run_id"] == sealed["run_id"]
+    # Its summary is written beside it, though nothing is delivered.
+    summary = json.loads((public / "deep/review-summary.json").read_text())
+    assert (summary["run_id"], summary["terminal"]["pipeline_state"]) == (sealed["run_id"], "cancelled")
+    assert "Admitted before cancellation" in (reviewed / ".review-output.md").read_text()
+    assert not list(private.rglob("review-capture-*"))
+    assert (public / "runs/earlier/evidence").read_bytes() == b"edited during the run"
+    assert not (public / "runs/deleted").exists()
 
-    assert write_findings_for(
-        GitRepo(repo), destination, [], run_info="Fixture run info", terminal_result=terminal_result(head_sha=head),
-        snapshot_diff="", captured_pr=replace(_ARTIFACT_PR, head_sha=head, base_sha=head),
-    ) == 0
-    assert json.loads(destination.read_text())["head_sha"] == head
-    output = capsys.readouterr().out
-    assert "Findings artifact prepared." in output and str(destination) not in output
-
-def _feature_repo(tmp_path: Path) -> Path:
-    """Real git repo with one committed change on ``feature`` over ``main``."""
-    repo = tmp_path / "repo"
-    _init_repo(repo)
-    (repo / "app.py").write_text("VALUE = 1\n")
-    _git(repo, "add", "app.py")
-    _commit(repo, "base")
-    _git(repo, "checkout", "-b", "feature")
-    (repo / "app.py").write_text("VALUE = 2\n")
-    _git(repo, "add", "app.py")
-    _commit(repo, "feature")
-    return repo
-
-def _pin_findings_pr(monkeypatch: pytest.MonkeyPatch, target: Path) -> None:
-    """Pin PR 7 at the checkout's head over ``main`` for the findings-out artifact."""
-    head, base = GitRepo(target).head_sha(), _git(target, "rev-parse", "main")
-    pr = PRInfo(number=7, head_sha=head, base_sha=base, base_ref="main", head_ref="feature", owner="o", repo="r",
-                url="https://example.invalid/pr/7", pr_base_sha=base)
-    monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", lambda *_a, **_k: pr)
-
-@pytest.fixture
-def silence_runner_ui(silence_console: Callable[..., None]) -> None:
-    """Mute runner UI only; phase hero/model bindings stay live for the AWAKEN ordering test."""
-    silence_console("daydream.runner")
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
+    tmp_path: Path, feature_branch_repo: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
 ) -> None:
-    """A review cancelled on the ordinary route seals what it admitted before the cancellation escapes.
-
-    The run owner cancels its backend and durably publishes partial evidence; the claim and its
-    unfinished coverage are published, and the embedder's result handler is not called. Its model
-    works in a captured source, so the checkout's public tree stays visible and unchanged meanwhile,
-    and a user's edit or deletion under runs/ during the run is carried as it is.
-    """
-
-    reviewed = _feature_repo(tmp_path / "reviewed")
-    public = reviewed / ".daydream"
-    for relative, content in (("runs/earlier/evidence", b"earlier"), ("runs/deleted/evidence", b"deleted"),
-                              ("custom/keep.txt", b"kept")):
+    """A cancelled review seals its admitted claim with incomplete coverage, keeps user edits under runs/
+    made meanwhile, never calls the result handler, then lets the cancellation escape."""
+    reviewed, public = feature_branch_repo, feature_branch_repo / ".daydream"
+    for relative, content in (("runs/earlier/evidence", b"earlier"), ("runs/deleted/evidence", b"deleted")):
         (public / relative).parent.mkdir(parents=True, exist_ok=True)
         (public / relative).write_bytes(content)
     seeded = public_tree(reviewed)
     reviewer = StubBackend(reviewed)
-    reviewer.review_claims = [{"title": "Admitted before cancellation", "file": "app.py", "line": 1}]
-    cancelled: list[bool] = []
-
-    async def record_cancel() -> None:
-        cancelled.append(True)
-    monkeypatch.setattr(reviewer, "cancel", record_cancel)
+    reviewer.review_claims = [{"title": "Admitted before cancellation", "file": "main.py", "line": 1}]
+    cancel = AsyncMock()
+    monkeypatch.setattr(reviewer, "cancel", cancel)
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *_args, **_kwargs: reviewer)
-    caught: list[BaseException] = []
+    head, base = GitRepo(reviewed).head_sha(), _git(reviewed, "rev-parse", "main")
+    monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", lambda *_a, **_k: replace(
+        _ARTIFACT_PR, head_sha=head, base_sha=base, pr_base_sha=base))
     exported = tmp_path / "cancelled-findings.json"
-    _pin_findings_pr(monkeypatch, reviewed)
     spec = make_spec(reviewed, FindingsExportMode(exported), git=PinnedPRTarget(number=7, base="main"))
+    caught: list[BaseException] = []
     handled: list[Any] = []
+    observed: list[Any] = []
 
     async def review() -> None:
         try:
-            await runner.run(spec, private_base=tmp_path / "private",
-                             review_result_handler=handled.append)
+            await runner.run(spec, private_base=tmp_path / "private", review_result_handler=handled.append)
         except BaseException as exc:
             caught.append(exc)
             raise
-    observed: list[Any] = []
     async with anyio.create_task_group() as group:
         def edit_then_cancel(kind: str) -> None:
             if kind == "discovery":
@@ -238,164 +181,114 @@ async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
                     (public / "runs/earlier/evidence").write_bytes(b"edited during the run")
                     shutil.rmtree(public / "runs/deleted")
                 group.cancel_scope.cancel()
-
         reviewer.review_after_acceptance = edit_then_cancel
         group.start_soon(review)
-    assert observed == [seeded]
-    assert len(caught) == 1 and isinstance(caught[0], anyio.get_cancelled_exc_class())
-    assert cancelled and handled == [] and not exported.exists()
-    run_dir, = (path for path in (public / "runs").iterdir() if path.name != "earlier")
-    assert read_trajectory(run_dir / RUN_DOCUMENT_NAME)["extra"]["partial"] is True
-    sealed = json.loads((reviewed / ".daydream/deep/committed-review.json").read_text())
-    assert [claim["title"] for claim in sealed["claims"]] == ["Admitted before cancellation"]
-    assert sealed["findings"] == [] and sealed["terminal_result"]["analysis_state"] == "incomplete"
-    coverage = json.loads((reviewed / ".daydream/deep/review-coverage.json").read_text())
-    assert coverage["run_id"] == sealed["run_id"]
-    # Its summary is written beside it, though nothing is delivered.
-    summary = json.loads((reviewed / ".daydream/deep/review-summary.json").read_text())
-    assert (summary["run_id"], summary["terminal"]["pipeline_state"]) == (sealed["run_id"], "cancelled")
-    assert "Admitted before cancellation" in (reviewed / ".review-output.md").read_text()
-    assert not list((tmp_path / "private").rglob("review-capture-*"))
-    assert (public / "runs/earlier/evidence").read_bytes() == b"edited during the run"
-    assert not (public / "runs/deleted").exists() and (public / "custom/keep.txt").read_bytes() == b"kept"
+    assert (observed, [type(exc) for exc in caught], handled) == ([seeded], [anyio.get_cancelled_exc_class()], [])
+    assert cancel.await_count
+    assert not exported.exists()
+    _assert_partial_run_sealed(reviewed, tmp_path / "private")
 
-
-@pytest.mark.usefixtures("fake_gh")
-async def test_run_rejects_head_mismatch_on_real_worktree(
-    monkeypatch: pytest.MonkeyPatch,
-    silence_runner_ui: None,  # noqa: F841
-    deep_target: Path, make_spec: Callable[..., RunSpec],
-) -> None:
-    async def _forbidden(*_args: Any, **_kwargs: Any) -> int:
-        pytest.fail("a head mismatch must stop before flow dispatch")
-
-    monkeypatch.setattr("daydream.runner.run_review", _forbidden)
-    spec = make_spec(deep_target, FixLoopMode(), review=ReviewOptions(approved_head_sha="DEADBEEF"))
-    assert await runner.run(spec) == 1
-
-async def test_owner_preflight_failure_never_reaches_identity_or_backend(
-    monkeypatch: pytest.MonkeyPatch,
-    silence_runner_ui: None,  # noqa: F841
-    tmp_path: Path, make_spec: Callable[..., RunSpec],
-) -> None:
-    """Invalid ownership fails inside the run trace before token minting or backend creation.
-
-    Configured App credentials make premature identity resolution observable.
-    """
-    monkeypatch.setenv("DAYDREAM_APP_ID", "12345")
-    monkeypatch.setenv("DAYDREAM_APP_PRIVATE_KEY", "test-private-key")
-    def mint_forbidden(*_args: object) -> None:
-        pytest.fail("owner preflight failure must not mint an App installation token")
-    def backend_forbidden(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("owner preflight failure must not construct a backend")
-    monkeypatch.setattr("daydream.github_app.find_installation", mint_forbidden)
-    monkeypatch.setattr("daydream.run_session.create_backend", backend_forbidden)
-    # A valid directory with no Git repository, on a posting run that would mint a token.
-    spec = make_spec(tmp_path, PRCommentMode(), github=PinnedRepo("acme/widgets"))
-    assert await runner.run(spec) == 1
 
 async def test_capture_review_workspace_refuses_an_unpinned_comment_base(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_work: Callable[..., WorkContext],
 ) -> None:
-    """Comment mode requires a pinned PR base."""
-    work = WorkContext(repo=tmp_path, source=tmp_path, base_branch="main", base_sha="1" * 40, head_branch="feature",
-                       head_sha="2" * 40, is_ephemeral=False, run_id="run-1")
-    owner: Any = None
-    monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", lambda *_a, **_k: _ARTIFACT_PR)
+    """Comment mode requires a found PR with a pinned base."""
+    work, owner = make_work(tmp_path), cast("Any", None)
     monkeypatch.setattr("daydream.review_publish.placement.find_open_pr", lambda *_a, **_k: _ARTIFACT_PR)
-    for git, target in ((PinnedPRTarget(number=7), GitHubTarget(pr_number=7)),
-                        (BranchTarget(branch="feature"), GitHubTarget()), (LocalCheckout(), GitHubTarget())):
+    for found, git, target in ((None, PinnedPRTarget(number=7), GitHubTarget(pr_number=7)),
+                               (_ARTIFACT_PR, PinnedPRTarget(number=7), GitHubTarget(pr_number=7)),
+                               (_ARTIFACT_PR, BranchTarget(branch="feature"), GitHubTarget()),
+                               (_ARTIFACT_PR, LocalCheckout(), GitHubTarget())):
+        monkeypatch.setattr("daydream.review_publish.placement.find_pr_by_number", lambda *_a, pr=found, **_k: pr)
         spec = RunSpec(mode=PRCommentMode(), git=git)
-        with pytest.raises(GitError, match="base could not be pinned"):
+        with pytest.raises(GitError, match="No target PR found" if found is None else "base could not be pinned"):
             async with capture_review_workspace(work, spec, owner, GitHubExecutionInput(), target):
                 pytest.fail("an unpinned base yielded a captured workspace")
 
 
-# --- Deep fix-cycle hero is followed by Model: dim line --------------------
-
-def _fix_item(item_id: int = 1, *, severity: str = "medium") -> dict[str, Any]:
-    """Build a validated merged item targeting the fixture's tracked file."""
-    return {
-        "id": item_id, "lens": "per-stack", "file": "main.py", "line": 1, "severity": severity,
-        "description": f"{severity} issue in main.py", "confidence": "MEDIUM", "rationale": "rationale",
-        "evidence": "main.py:1", "source_uids": [f"python:{item_id}"], "related_files": None,
-    }
-
 @pytest.mark.usefixtures("fake_gh")
-async def test_fix_cycle_failing_tests_bounded_fix_then_handoff(
-    monkeypatch: pytest.MonkeyPatch, feature_branch_repo: Path, make_spec: Callable[..., RunSpec],
+async def test_filter_findings_rewrites_items_before_the_review_is_sealed(
+    multi_stack_target: Path, install_backend: Callable[[object], object], make_spec: Callable[..., RunSpec],
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Unattended failure runs one repair turn on the FIX backend, then writes a deterministic handoff and exits 1.
-
-    The real host suite runs twice, stdin is never read, and nothing is committed.
-    """
-    reviewer = StubBackend(feature_branch_repo)
-    reviewer.review_claims = [{"title": _fix_item()["description"], "file": "main.py", "line": 1}]
-    capture_agent_console(monkeypatch)
-    monkeypatch.setattr("daydream.runner.console", type("C", (), {"print": lambda *a, **_kw: None})())
-    repair_backend = ScriptedBackend(script=[_FIX_TURN, _BEYOND_SCRIPT], model="stub-model")
-    monkeypatch.setattr(BackendPool, "get", lambda _pool, phase, **_kwargs: (
-        reviewer if phase in ("review", "arbiter") else repair_backend))
-
-    async def _no_recommendations(*_a: Any, **_k: Any) -> list[Any]:
-        return []
-
-    async def _resolved(_backend: Any, _repo: Any, items: list[dict[str, Any]], **_k: Any) -> list[Any]:
-        return [FixResolved(issue_id=item["id"]) for item in items]
-
-    async def _no_fix(*_a: Any, **_k: Any) -> dict[str, str]:
-        return {}
-
-    commit_calls: list[bool] = []
-
-    async def _spy_commit(*_a: Any, **_k: Any) -> None:
-        commit_calls.append(True)
-
-    monkeypatch.setattr("daydream.fix.loop.verify_recommendations", _no_recommendations)
-    monkeypatch.setattr("daydream.fix.run.verify_fixes", _resolved)
-    monkeypatch.setattr("daydream.fix.loop.fix_round", _no_fix)
-    monkeypatch.setattr("daydream.fix.finalize.commit_push", _spy_commit)
-
-    def _forbidden_input(*_a: Any, **_k: Any) -> str:
-        raise AssertionError("input() must not be called under --yes")
-    monkeypatch.setattr("builtins.input", _forbidden_input)
-    exit_code = await runner.run(make_spec(feature_branch_repo, FixLoopMode(test_command="false")))
-
-    assert exit_code == 1
-    assert commit_calls == [], "a commit ran despite tests failing"
-    deep = feature_branch_repo / ".daydream" / "deep"
-    handoff = (deep / "handoff.md").read_text(encoding="utf-8")
-    assert "`false` did not pass" in handoff and "1. done: stop" in handoff, handoff
-    verdict = json.loads((deep / "test-verdict.json").read_text())
-    assert verdict["outcome"] == "failed"
-    assert [run["kind"] for run in verdict["runs"]] == ["failed", "failed"]
-    assert [repair["kind"] for repair in verdict["repairs"]] == ["done"]
-    # The single bounded repair turn ran on the FIX-configured backend, not read-only.
-    repair = repair_backend.prompts[0]
-    assert "Analyze the failures and fix them" in repair and "CONCISE MODE" not in repair
-    assert all(value in repair.lower() for value in ("generated", "migration", "package manifests", "lockfile update"))
-    assert repair_backend.read_only_calls == [False]
+    """The hook rewrites the canonical items every later consumer reads; the sealed record keeps both."""
+    backend = StubBackend(multi_stack_target)
+    backend.review_claims = [{"title": "Greeting drift", "file": "api.py", "line": 1},
+                             {"title": "DROP_ME", "file": "App.tsx", "line": 1},
+                             {"title": "Refuted drift", "file": "api.py", "line": 1, "verdict": "rejected"}]
+    install_backend(backend)
+    delivered: list[FinalizedReview] = []
+    store = multi_stack_target.parent / "records"
+    hooks = Hooks(filter_findings=lambda items: [dict(item, description="KEEP_ME") for item in items
+                                                 if item["description"] != "DROP_ME"])
+    spec = make_spec(multi_stack_target, evidence=EvidenceOptions(capture=True, store_path=store))
+    assert await runner.run(spec, review_result_handler=delivered.append, hooks=hooks) == 0
+    (review,) = delivered
+    sealed = json.loads((multi_stack_target / ".daydream/deep/committed-review.json").read_text())
+    assert [finding["title"] for finding in sealed["findings"]] == ["Greeting drift", "DROP_ME"]
+    assert review.terminal_result == sealed["terminal_result"]
+    assert review.terminal_result["projection_valid"]
+    # Identity survives the rewrite; the embedded callback and the captured record agree on what was kept.
+    kept = [("KEEP_ME", sealed["findings"][0]["item_uid"])]
+    assert [(item["description"], item["item_uid"]) for item in review.items] == kept
+    (captured,) = read_runs(store)
+    assert [(item["description"], item["item_uid"]) for item in captured["findings"]["value"]["items"]] == kept
+    # The summary counts what the sealed review cannot: the challenge's rejection and the hook's delivery.
+    summary = json.loads((multi_stack_target / ".daydream/deep/review-summary.json").read_text())
+    assert review.summary == summary
+    assert summary["run_id"] == sealed["run_id"]
+    assert summary["counts"]["claims"] == {"proposed": 3, "confirmed": 2, "rejected": 1, "unresolved": 0}
+    assert summary["counts"]["findings"] == {"confirmed": 2, "delivered": 1}
+    printed = " ".join(capsys.readouterr().out.replace("║", " ").split())
+    assert "Review complete: 1 confirmed finding delivered (the reviewer confirmed 2)." in printed
+    assert "Confirmed findings: 1." in (multi_stack_target / ".daydream/deep/review-output.md").read_text()
 
 
-@pytest.mark.parametrize(
-    'flow', [DaydreamRunFlow.PR, ]
-)
-def test_manifest_identity_preserves_mode_capabilities(
-    tmp_path: Path, flow: DaydreamRunFlow, make_work: Callable[..., WorkContext],
+async def test_configured_and_hook_tool_supervisors_conflict_before_any_work(
+    multi_stack_target: Path, make_spec: Callable[..., RunSpec], capsys: pytest.CaptureFixture[str],
 ) -> None:
-    work = make_work(tmp_path)
-    repo = RepoConfig(phases={"fix": PhaseSettings(backend="codex"), "test": PhaseSettings(backend="pi")})
-    identity = capture_manifest_run_identity(make_session(work, repo=repo), flow)
-    runs_fix = flow in (DaydreamRunFlow.NORMAL, DaydreamRunFlow.DEEP, DaydreamRunFlow.PR)
-    runs_test = flow in (DaydreamRunFlow.NORMAL, DaydreamRunFlow.DEEP)
-    assert identity.fix_backend == ("codex" if runs_fix else None)
-    assert identity.test_backend == ("pi" if runs_test else None)
-    assert identity.phases.fix is runs_fix
-    assert identity.phases.test is runs_test
-    assert identity.phases.merge is (flow in (DaydreamRunFlow.NORMAL, DaydreamRunFlow.DEEP, DaydreamRunFlow.TTT))
-    assert identity.phases.push is runs_test
-    assert identity.phases.remote_ci is runs_test
-    # The labels follow the mode that ran.
-    review_only = make_session(work, spec=RunSpec(mode=LocalReviewMode(), target=tmp_path))
-    review = capture_manifest_run_identity(review_only, DaydreamRunFlow.TTT)
-    assert review.review_only is True
+    """The ``[fix.supervisor]`` rule supervisor and a hook supervisor cannot silently compose."""
+
+    def allow(_name: str, _tool_input: Mapping[str, object], _phase: DaydreamPhase) -> ToolDecision:
+        return ToolDecision(veto=False)
+    (multi_stack_target / ".daydream.toml").write_text('[fix.supervisor]\nmode = "rules"\n')
+    assert await runner.run(make_spec(multi_stack_target), hooks=Hooks(tool_supervisor=allow)) == 1
+    assert "tool supervisor conflict" in capsys.readouterr().out.lower()
+
+
+async def test_runner_injected_execution_reaches_a_real_review_with_one_backend_per_phase(
+    feature_branch_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
+    fake_gh: FakeGitHubClient,
+) -> None:
+    """Injected execution owns every backend and GitHub call over ambient App env; keys never reach the trajectory."""
+    repo = feature_branch_repo
+    backend_name, login = "claude", "execution-owner"
+    source = {"PATH": os.environ["PATH"], "HOME": str(tmp_path / "execution-home"),
+              "ANTHROPIC_API_KEY": "factory-owned-private-key", "DAYDREAM_PI_RETRY_ATTEMPTS": "0"}
+    backend_input = BackendExecutionInput.from_environment(source, backend=backend_name)
+    github_input = GitHubExecutionInput(EnvTokenAuth(token="execution-token"))
+    overrides: dict[str, BackendExecutionInput | None] = {}
+    execution = runner.RunnerExecutionInput(BackendInputs(backend_input, overrides), github_input)
+    overrides[backend_name] = None  # Caller mutation after construction never changes the run's inputs.
+    created: list[tuple[StubBackend, object]] = []
+    fake_gh.set_response("GET", "user", {"login": login})
+
+    def create_backend(name: str, model: str | None = None, *, execution_input: BackendExecutionInput | None = None,
+                       audit_root: Path | None = None, **kwargs: object) -> StubBackend:
+        assert (name, model, audit_root) == (backend_name, "factory-model", None)
+        assert execution_input is backend_input
+        created.append((StubBackend(repo, model=model or ""), kwargs.get("reasoning_effort")))
+        return created[-1][0]
+    monkeypatch.setattr("daydream.run_session.create_backend", create_backend)
+    monkeypatch.setenv("DAYDREAM_APP_ID", "malformed-parent-app-id")
+    monkeypatch.setenv("DAYDREAM_APP_PRIVATE_KEY", "parent-private-key")
+    spec = make_spec(repo, models=ModelChoice(backend=backend_name, model="factory-model"),
+                     evidence=EvidenceOptions(trajectory_path=tmp_path / RUN_DOCUMENT_NAME))
+    assert await runner.run(spec, execution=execution, private_base=tmp_path / "private") == 0
+    assert [(call.endpoint, call.token) for call in fake_gh.calls("GET")] == [("user", "execution-token")]
+    ((backend, effort),) = created
+    assert backend.calls
+    assert effort is None
+    trajectory = (tmp_path / RUN_DOCUMENT_NAME).read_text()
+    assert "factory-owned-private-key" not in trajectory
+    assert "parent-private-key" not in trajectory

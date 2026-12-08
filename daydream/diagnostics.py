@@ -10,13 +10,14 @@ import os
 import re
 import traceback
 import unicodedata
-from collections.abc import Mapping
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from daydream.redaction import environment_secrets, redact
 
-#: Fixed marker emitted when any formatting stage fails. Never rendered from
-#: the failing formatter's own exception object.
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+#: Emitted when any formatting stage fails, never rendered from the failing formatter's exception.
 VERBOSE_DIAGNOSTIC_UNAVAILABLE = "[VERBOSE_DIAGNOSTIC_UNAVAILABLE]"
 #: Fixed marker inserted exactly once when a diagnostic exceeds the size bound.
 VERBOSE_DIAGNOSTIC_TRUNCATED = "[VERBOSE_DIAGNOSTIC_TRUNCATED]"
@@ -27,8 +28,6 @@ _CSI_SEQUENCE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
 # The interpreter's chain wording, adapted to newest-first pages: effect on top, cause below.
 _DIRECT_CAUSE_LINK = "\nThe above exception was directly caused by the following exception:\n\n"
 _CONTEXT_LINK = "\nThe above exception occurred while handling the following exception:\n\n"
-
-
 _CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 
 
@@ -41,10 +40,7 @@ def has_unicode_controls(value: str) -> bool:
 
 
 def exception_text(exc: BaseException) -> str | None:
-    """Read untrusted exception text; None means its formatter failed.
-
-    Callers must still redact and neutralize this text before displaying it.
-    """
+    """Read untrusted exception text, which callers must still redact and neutralize; None means it failed."""
     try:
         return str(exc)
     except Exception:  # noqa: BLE001 - formatting must not replace the original failure
@@ -91,15 +87,11 @@ def _bounded(value: str) -> str:
 
 
 def _scrub(text: str, environ: Mapping[str, str] | None) -> str:
-    """Redact structured secrets and the operator's literal credentials."""
     return redact(text, literals=environment_secrets(os.environ if environ is None else environ)).value
 
 
 def sanitize_verbose_message(message: BaseException | str, *, environ: Mapping[str, str] | None = None) -> str:
-    """Safely format, redact and neutralize one fatal panel message; failure yields empty.
-
-    Exception conversion occurs inside the boundary because __str__ may raise.
-    """
+    """Safely format, redact and neutralize one fatal panel message; any failure, even in __str__, yields empty."""
     try:
         text = exception_text(message) if isinstance(message, BaseException) else message
         return "" if text is None else _neutralize_control(_scrub(text, environ))

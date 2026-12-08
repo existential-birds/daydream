@@ -1,68 +1,46 @@
 """Harvest immutable bronze signals into bitemporal outcome-label annotations.
 
 One ``_HarvestPass`` holds a run's pinned records, store identity index, GitHub
-client and response cache; build_annotation reduces a validated row and frozen
-evidence without I/O. Qualifying decisive reply time pins PR outcomes, falling
-back to merge time; local outcomes have no valid-time pin.
-
-Each pass reads selected frozen run records. The record store deduplicates
-unchanged evidence and policy; changed evidence appends immutable observations.
-Dry-run suppresses all writes. A disposable response cache can skip completed
-rows; exhausted rate limits abort without losing already persisted evidence.
-PR/base enrichment is append-only and leaves captured records sealed.
-Exact reply text is retained separately from semantic evidence and its digest.
+client and response cache. Unchanged evidence and policy deduplicate; changed
+evidence appends immutable observations, and PR/base enrichment leaves captured
+records sealed. Dry-run suppresses all writes; exhausted rate limits abort
+without losing already persisted evidence.
 """
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
 import time
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import anyio
 
-from daydream.git.models import GitError, GitHubHTTPError, RateLimitError, RepoProvenance
+from daydream.git.models import GitError, RateLimitError, RepoProvenance
 from daydream.git.repo import GitRepo, clone
 from daydream.json_utils import canonical_json
 from daydream.redaction import redact_text as _redact_text
+from daydream.run_record.stream import record_name
 from daydream.ui import create_console, print_warning
-from daydream_research.store import (
-    LocalRecordStore,
-    SnapshotRecords,
-    record_name,
-    reply_evidence_digest,
-    semantic_evidence_digest,
-)
+from daydream_research.observation import reply_evidence_digest, semantic_evidence_digest
+from daydream_research.store import LocalRecordStore, SnapshotRecords
 from daydream_research.training import models
 from daydream_research.training.backfill_cache import BackfillCache
-from daydream_research.training.harvest_types import HarvestRow, PrLink
-from daydream_research.training.labeler_signals import (
-    CommentResolutionSignal,
-    FixAppliedSignal,
-    LocalCommitAppliedSignal,
-    PerFindingResolution,
-    PRMergeSignal,
-    comment_resolution_signal,
-    fix_applied_signal,
-    index_pr_review_comments,
-    local_commit_applied_signal,
-    per_finding_resolution_signal,
-    pr_link_signal,
-    pr_merge_signal,
-    reviewer_logins_signal,
+from daydream_research.training.harvest_evidence import (
+    AnnotationPayload,
+    acquire_harvest_evidence,
+    build_annotation,
+    is_benign_pr_absence,
 )
-from daydream_research.training.models import record_evidence_digest
+from daydream_research.training.harvest_types import HarvestRow, PrLink, latest_enrichment, raw_row
+from daydream_research.training.labeler_signals import pr_link_signal
 from daydream_research.training.record_evidence import section_value, validate_output_path
-from daydream_research.training.rubric import LocalBranchRubric, PrReviewRubric, Rubric, derive_outcome_label
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from pathlib import Path
 
     from rich.console import Console
@@ -103,35 +81,6 @@ def _github_with_retry(client: GitHubClient, endpoint: str, *, paginate: bool = 
 def _now_iso() -> str:
     """Observation wall clock; the ``+00:00`` microsecond format is part of persisted bytes."""
     return datetime.now(UTC).isoformat()
-
-
-# Git reads for the applied-change signals; an unanswerable query is empty.
-
-
-def _diff_names(repo: Path, base: str, head: str) -> list[str]:
-    try:
-        return GitRepo(repo).changed_paths(f"{base}..{head}")
-    except GitError:
-        return []
-
-
-def _file_at(repo: Path, path: str, sha: str) -> str:
-    try:
-        return GitRepo(repo).show(sha, path).decode("utf-8", errors="replace")
-    except GitError:
-        return ""
-
-
-# HTTP statuses meaning the PR/commit is genuinely absent (fork/deleted PR 404,
-# unpushed-SHA 422) so a row may degrade to its local posterior; every other gh
-# failure, including rate limits, is transient and must propagate so resume
-# retries, not mislabel (#166).
-_BENIGN_PR_ABSENCE_STATUSES = (404, 422)
-
-
-def _is_benign_pr_absence(exc: GitError) -> bool:
-    """Recognize HTTP 404/422 as absent; unknown statuses propagate as transient failures."""
-    return isinstance(exc, GitHubHTTPError) and exc.status in _BENIGN_PR_ABSENCE_STATUSES
 
 
 @dataclass(frozen=True)
@@ -260,269 +209,6 @@ class _HarvestPass:
         )
 
 
-def _latest_enrichment(records: SnapshotRecords) -> dict[str, dict[str, dict[str, Any]]]:
-    """Fold eligible available PR/base enrichment per run; the latest observation wins."""
-    latest: dict[str, dict[str, dict[str, Any]]] = {}
-    for observation in sorted(
-        records.eligible_observations,
-        key=lambda o: (datetime.fromisoformat(o["observed_at"]), o["observation_id"]),
-    ):
-        payload = observation["payload"]
-        if payload["type"] != "enrichment":
-            continue
-        if payload["evidence"]["status"] == "available" and payload["evidence"]["value"]:
-            latest.setdefault(observation["run_id"], {})[payload["kind"]] = payload["evidence"]["value"]
-    return latest
-
-
-def _raw_row(run: dict[str, Any], enrichment: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Project one captured run plus its later PR/base enrichment into harvest row fields."""
-    task = section_value(run, "original_task") or {}
-    repo = task.get("repository") or {}
-    revision = task.get("analyzed_revision") or {}
-    pr = enrichment.get("pr") or task.get("pr") or {}
-    base = (
-        enrichment["base"]["base_sha"]
-        if "base" in enrichment
-        else (revision.get("pr_base_sha") or revision.get("merge_base_sha"))
-    )
-    context = run.get("provenance", {}).get("repository_context", {})
-    return {
-        "session_id": run["run_id"],
-        "repo_slug": repo.get("repo_slug"),
-        "remote_url": repo.get("remote_url"),
-        "pr_repo": pr.get("repo"),
-        "pr_number": pr.get("number"),
-        "branch": context.get("branch"),
-        "base_branch": context.get("base_branch"),
-        "source_path": context.get("source_path"),
-        "head_sha": revision.get("head_sha"),
-        "base_sha": base,
-        "changed_files": task.get("changed_files", []),
-        "findings_fingerprints": [
-            item["fingerprint"] for item in (section_value(run, "findings") or {}).get("items", [])
-        ],
-        "recommended_patch": (section_value(run, "recommended_patch") or {}).get("patch", ""),
-    }
-
-
-# Rubric assembly — PR vs local branch.
-
-
-_FIX_APPLIED_STUB = FixAppliedSignal(
-    verdict="unknown",
-    hunks_applied=0,
-    hunks_total=0,
-    window_commits=[],
-)
-"""Returned when the fix-applied cascade cannot run (missing captured recommendation,
-empty changed_files, or any subprocess error). The rubric still
-carries the field for schema stability; outcome derivation does not depend on
-it for the PR-review path."""
-
-
-def _safe_fix_applied(row: HarvestRow, *, repo_clone: Path) -> FixAppliedSignal:
-    """Check recommended hunks; missing data or an empty changed-file set returns _FIX_APPLIED_STUB."""
-    if not row.changed_files:
-        return _FIX_APPLIED_STUB
-    try:
-        return fix_applied_signal(
-            row.as_signal_row(),
-            changed_files=list(row.changed_files),
-            repo_clone=repo_clone,
-            diff_fetcher=_diff_names,
-            commits_in_window_fetcher=lambda repo, head, base: list(reversed(GitRepo(repo).log_shas(head, base) or [])),
-            file_at_fetcher=_file_at,
-        )
-    except FileNotFoundError, OSError, GitError:
-        return _FIX_APPLIED_STUB
-
-
-def _build_rubric_pr(
-    row: HarvestRow,
-    *,
-    harvest: _HarvestPass,
-    repo_clone: Path,
-    pr_merge: PRMergeSignal,
-) -> Rubric:
-    """Combine a fetched PR state with scoped comment, fix, and finding signals.
-
-    Fetch review comments once: both resolution signals and reviewer discovery
-    reuse the index. PR/review author sets govern decisive reply eligibility."""
-    signal_row = row.as_signal_row()
-    fingerprints = list(row.findings_fingerprints)
-    threads = index_pr_review_comments(signal_row, gh_api=harvest.github, session_fingerprints=fingerprints)
-    reviewer_logins: list[str] = []
-    try:
-        reviewer_logins = reviewer_logins_signal(
-            signal_row, gh_api=harvest.github, comments=threads.comments if threads else []
-        )
-    except RateLimitError:
-        raise
-    except GitError:
-        pass
-    per_finding = per_finding_resolution_signal(
-        signal_row,
-        recorded_fingerprints=fingerprints,
-        gh_api=harvest.github,
-        threads=threads,
-        pr_author_logins=frozenset({pr_merge.author_login}) if pr_merge.author_login else frozenset(),
-        review_author_logins=frozenset(reviewer_logins),
-    )
-    return PrReviewRubric(
-        pr_merge=pr_merge,
-        fix_applied=_safe_fix_applied(row, repo_clone=repo_clone),
-        comment_resolution=comment_resolution_signal(signal_row, gh_api=harvest.github, threads=threads),
-        per_finding_resolutions=per_finding if fingerprints else None,
-    )
-
-
-def _build_rubric_local(row: HarvestRow, *, repo_clone: Path | None) -> Rubric:
-    """Build local-branch signals, forcing unknown when no clone was resolved.
-
-    An unresolved repository cannot establish that a fix was rejected.
-    """
-    # Invariant: the local-commit posterior is valid ONLY for PR-less runs. A
-    # degraded PR row's merge evidence was merely unavailable, so emit "unknown"
-    # rather than risk a "rejected" false negative.
-    local = LocalCommitAppliedSignal(verdict="unknown")
-    if row.pr is None and repo_clone is not None:
-        with contextlib.suppress(OSError):
-            local = local_commit_applied_signal(
-                row.as_signal_row(),
-                repo_clone=repo_clone,
-                commits_since_fetcher=lambda repo, branch, since: GitRepo(repo).log_shas(since, branch),
-                file_at_fetcher=_file_at,
-            )
-    return LocalBranchRubric(
-        pr_merge=PRMergeSignal(merged=False, merged_at=None),
-        fix_applied=_FIX_APPLIED_STUB,
-        comment_resolution=CommentResolutionSignal(total=0, replied=0, unresolved=0),
-        local_commit_applied=local,
-        per_finding_resolutions=[
-            PerFindingResolution(
-                fingerprint=fingerprint,
-                comment_id=None,
-                disposition="missing",
-                evidence_digest=reply_evidence_digest([]),
-            )
-            for fingerprint in row.findings_fingerprints
-        ],
-    )
-
-
-def _pr_state_for_rubric(rubric: Rubric) -> str | None:
-    """Return None for local runs; preserve the live open/closed state for unmerged PRs."""
-    if rubric.posterior_source != "pr_review":
-        return None
-    if rubric.pr_merge.merged:
-        return "merged"
-    return rubric.pr_merge.state if rubric.pr_merge.state in ("open", "closed") else "closed"
-
-
-# Per-run annotation builder
-
-
-@dataclass(frozen=True)
-class AnnotationPayload:
-    """One run's complete annotation, retained in a typed observation.
-
-    Unknown labels become []; evidence_sha is the captured head. valid_at is
-    decisive PR reply time, then merge time, or None for local outcomes (the
-    writer maps None to observed_at). rubric_json preserves acquisition-time
-    provenance. Reply classifier version and combined evidence digest pin the dedup axis;
-    no reply evidence yields a None digest."""
-
-    labels: list[str]
-    pr_state: str | None
-    valid_at: str | None
-    evidence_sha: str | None
-    rubric_json: str | None
-    reply_classifier_version: str | None = None
-    reply_evidence_digest: str | None = None
-
-
-def acquire_harvest_evidence(
-    row: HarvestRow,
-    *,
-    harvest: _HarvestPass,
-    repo_resolution: Path | None,
-) -> Rubric:
-    """Acquire one row's complete external evidence in established order."""
-    pr_merge = None
-    if row.pr is not None:
-        try:
-            pr_merge = pr_merge_signal(row.as_signal_row(), gh_api=harvest.github)
-        except GitError as exc:
-            if not _is_benign_pr_absence(exc):
-                raise
-    if pr_merge is None:
-        return _build_rubric_local(row, repo_clone=repo_resolution)
-    return _build_rubric_pr(
-        row,
-        harvest=harvest,
-        repo_clone=repo_resolution or harvest.config.store_dir,
-        pr_merge=pr_merge,
-    )
-
-
-def build_annotation(row: HarvestRow, rubric: Rubric) -> AnnotationPayload:
-    """Purely reduce a validated row and its acquired rubric into an annotation."""
-    outcome_label = derive_outcome_label(rubric)
-    labels = [outcome_label] if outcome_label != "unknown" else []
-
-    return AnnotationPayload(
-        labels=labels,
-        pr_state=_pr_state_for_rubric(rubric),
-        valid_at=_rubric_valid_at(rubric),
-        evidence_sha=row.head_sha,
-        rubric_json=rubric.to_json(),
-        reply_classifier_version=models.REPLY_CLASSIFIER_VERSION,
-        reply_evidence_digest=record_evidence_digest(
-            [resolution.evidence for resolution in rubric.per_finding_resolutions or []]
-        ),
-    )
-
-
-def _rubric_valid_at(rubric: Rubric) -> str | None:
-    """PR evidence time, falling back to merge time; local labels have no pin."""
-    if rubric.posterior_source != "pr_review":
-        return None
-    decisive = _decisive_evidence_valid_at(rubric)
-    if decisive is not None:
-        return decisive
-    return rubric.pr_merge.merged_at if rubric.pr_merge.merged else None
-
-
-def _decisive_evidence_valid_at(rubric: Rubric) -> str | None:
-    """Return the earliest qualifying reply timestamp supporting a decisive disposition.
-
-    Exclude excluded:* authors and classifier labels that differ from the finding's
-    accepted/rejected outcome. Skip missing/blank timestamps; absent decisive time
-    lets the caller fall back to merge time or None.
-    """
-    stamps = [
-        entry["created_at"]
-        for resolution in rubric.per_finding_resolutions or []
-        if resolution.disposition in ("accepted", "rejected")
-        for entry in resolution.evidence
-        if _decides(entry, resolution.disposition)
-    ]
-    return min(stamps) if stamps else None
-
-
-def _decides(entry: Mapping[str, Any], disposition: str) -> bool:
-    """A qualifying, timestamped reply whose own classification matches the finding's disposition."""
-    reason, created_at = entry.get("reason"), entry.get("created_at")
-    return (
-        isinstance(reason, str)
-        and not reason.startswith("excluded:")
-        and entry.get("classifier_label") == disposition
-        and isinstance(created_at, str)
-        and bool(created_at)
-    )
-
-
 # Repo resolution — source_path first, then identity-based clone (issue #981):
 # the archived remote_url is only ever normalized to a credential-free HTTPS
 # identity; hosts outside the allowlist fail closed.
@@ -534,8 +220,8 @@ def _resolve_repo(row: HarvestRow, harvest: _HarvestPass, console: Console) -> P
     Return None without a source/cache. Dry-run only reuses existing trees.
     """
     config = harvest.config
-    if row.source_path and (row.source_path / ".git").exists():
-        return row.source_path
+    if row.source_dir and (row.source_dir / ".git").exists():
+        return row.source_dir
     clone_cache = config.repo_clone_root or (config.cache_dir / "repos" if config.cache_dir else None)
     # HarvestRow already validated repo_slug as a safe owner/repo pair.
     cached_repo = clone_cache / row.repo_slug if clone_cache is not None and row.repo_slug else None
@@ -586,7 +272,7 @@ def _relink_orphan(row: HarvestRow, harvest: _HarvestPass, console: Console) -> 
     try:
         link = pr_link_signal(row.as_signal_row(), gh_api=harvest.github)
     except GitError as exc:
-        if not _is_benign_pr_absence(exc):
+        if not is_benign_pr_absence(exc):
             raise
         print_warning(
             console,
@@ -599,7 +285,7 @@ def _relink_orphan(row: HarvestRow, harvest: _HarvestPass, console: Console) -> 
     number, slug = link
     if not harvest.config.dry_run:
         harvest.append_enrichment(row.session_id, "pr", {"number": number, "repo": slug})
-    return replace(row, pr=PrLink(slug, number))
+    return row.linked(PrLink(slug, number))
 
 
 def collect_annotation(
@@ -616,7 +302,9 @@ def collect_annotation(
     _materialize_base_sha(row, harvest, repo_resolution, console)
     if row.pr is None:
         row = _relink_orphan(row, harvest, console)
-    rubric = acquire_harvest_evidence(row, harvest=harvest, repo_resolution=repo_resolution)
+    rubric = acquire_harvest_evidence(
+        row, gh_api=harvest.github, repo_resolution=repo_resolution, fallback_clone=harvest.config.store_dir
+    )
     return row, build_annotation(row, rubric)
 
 
@@ -666,7 +354,7 @@ def _append_annotation(row: HarvestRow, harvest: _HarvestPass, payload: Annotati
 
 def _validated_queue(harvest: _HarvestPass, console: Console) -> tuple[list[HarvestRow], int]:
     """Validate every selected run before any acquisition; invalid rows are counted, not fatal."""
-    enrichment = _latest_enrichment(harvest.records)
+    enrichment = latest_enrichment(harvest.records)
     prefix = harvest.config.session_filter
     selected = [
         run
@@ -677,7 +365,7 @@ def _validated_queue(harvest: _HarvestPass, console: Console) -> tuple[list[Harv
     invalid_rows = 0
     for row_number, run in enumerate(selected, start=1):
         try:
-            raw = _raw_row(run, enrichment.get(run["run_id"], {}))
+            raw = raw_row(run, enrichment.get(run["run_id"], {}))
             queue.append(HarvestRow.from_mapping(raw, row_number=row_number))
         except ValueError as exc:
             invalid_rows += 1

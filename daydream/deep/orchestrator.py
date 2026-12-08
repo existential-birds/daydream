@@ -18,41 +18,37 @@ from daydream import clock
 from daydream.agent import console
 from daydream.artifacts.session import artifact_dir_for, review_output_path_for
 from daydream.config import REVIEW_OUTPUT_FILE
-from daydream.deep.artifacts import DeepArtifact, deep_dir, diff_key
-from daydream.deep.merge_steps import _step_post_review
-from daydream.deep.review_state import DeepMode, DeepRun, ImportGraph, ReviewInput
+from daydream.deep.review_state import DeepArtifact, DeepMode, DeepRun, ReviewInput, deep_dir, diff_key
 from daydream.deep.review_terminal import (
-    _step_committed_review,
     finalize_review,
     plan_committed_review,
     refresh_review_report,
+    step_committed_review,
+    step_post_review,
 )
 from daydream.diff_parser import changed_files
 from daydream.evidence.models import DaydreamRunFlow
-from daydream.fix.loop import run_fix_loop
-from daydream.fix.run import FixRun
+from daydream.fix.loop import FixRun, run_fix_loop
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, GitTimeoutError
 from daydream.git.repo import GitRepo
-from daydream.import_graph import build_import_graph_with_status
-from daydream.item_identity import stamp_item_uids
 from daydream.observability.spans import step_scope
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.review_budget import StopRecord
 from daydream.review_publish import placement
-from daydream.review_result import AnalyzedSubject, analyzed_subject, capture_revision
+from daydream.review_result import AnalyzedSubject, analyzed_subject, capture_revision, stamp_item_uids
 from daydream.run_artifacts import open_recorder
 from daydream.run_context import resolve_run_context
+from daydream.run_record.capture import original_task_value
 from daydream.run_session import Stop
 from daydream.run_spec import FixLoopMode, PRCommentMode
 from daydream.severity import severity_sorted
+from daydream.tree_sitter_index import build_import_graph_with_status
 from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from daydream.review_publish.models import PRInfo
-    from daydream.run_artifacts import _RunArtifacts
+    from daydream.run_artifacts import RunArtifacts
     from daydream.run_session import RunSession
     from daydream.workspace import WorkContext
 
@@ -68,7 +64,7 @@ class _Captured:
     head: str
     base: str
     pr: PRInfo | None
-    pr_base_sha: str | None
+    pr_base_sha: str | None = None
     tracked_edits: bool = False
 
     def subject(self) -> AnalyzedSubject:
@@ -88,55 +84,32 @@ def _git_failure(exc: GitError, title: str = "Git Error", prefix: str = "") -> i
     return 1
 
 
-def _findings_target(session: RunSession, head: str, base: str) -> PRInfo | None:
+def _export_target(session: RunSession, head: str, base: str) -> PRInfo | int:
     """Resolve the PR that owns a findings export, rejecting a head that moved."""
-    work, client = session.work, GitHubClient(session.github.auth)
-    pr_number = session.target.pr_number
-    pr = (placement.find_pr_by_number(work.repo, pr_number, client=client) if pr_number is not None
-          else placement.find_open_pr(work.repo, client=client))
+    work, client, pr_number = session.work, GitHubClient(session.github.auth), session.target.pr_number
+    try:
+        pr = (placement.find_pr_by_number(work.repo, pr_number, client=client) if pr_number is not None
+              else placement.find_open_pr(work.repo, client=client))
+    except GitError as exc:
+        return _git_failure(exc, prefix="Unable to resolve pull request for findings export: ")
     if pr is None or pr.head_sha != head:
         detail = ("no pull request matches the analyzed checkout" if pr is None
                   else f"analyzed {head[:12]}, PR now points at {pr.head_sha[:12]}")
         print_error(console, "Findings Artifact",
                     f"Target PR does not match the analyzed checkout ({detail}); "
                     "re-run against the new head, or check out and review the superseded commit deliberately.")
-        return None
+        return 1
     return replace(pr, base_sha=base)
-
-
-def _live_diff(session: RunSession, base: str, head: str) -> tuple[WorkContext, str, bool]:
-    """Diff the checkout; findings export reviews the committed head, other runs freeze tracked edits.
-
-    Raises ``_FreezeError`` when tracked edits cannot be frozen, so ranges never measure moving lines.
-    """
-    work, git = session.work, GitRepo(session.work.repo)
-    ignore = list(session.spec.review.ignore_paths)
-    paths = [".", *(f":(exclude){p.rstrip('/')}" for p in ignore)]
-    if session.spec.findings_out is not None:
-        return work, git.diff(f"{base}..{head}", paths=paths), False
-    tracked = git.has_worktree_edits()
-    if tracked:
-        try:
-            work = replace(work, reviewed_worktree=git.stash_create())
-        except GitError as exc:
-            raise _FreezeError(str(exc)) from exc
-    if work.reviewed_worktree is None:
-        return work, git.branch_diff(work.base_branch, exclude=ignore), tracked
-    return work, git.diff(f"{base}..{work.reviewed_worktree}", paths=paths), tracked
-
-
-class _FreezeError(Exception):
-    """Tracked working edits could not be frozen for review."""
 
 
 def _capture(session: RunSession) -> _Captured | int:
     """Freeze the endpoints and diff once, before any model work."""
-    work = session.work
+    work, pr = session.work, session.work.review_pr
     source = work.captured_source
     try:
         if source is not None:
+            # The embedder-frozen source, validated before any model work.
             source.validate()
-            pr = work.review_pr
             return _Captured(work=work, diff=source.diff, head=source.head_sha, base=source.base_sha,
                              pr=pr, pr_base_sha=None if pr is None else pr.pr_base_sha)
         git = GitRepo(work.repo)
@@ -144,56 +117,53 @@ def _capture(session: RunSession) -> _Captured | int:
         base = git.resolve_diff_merge_base(work.base_branch, head)
     except GitError as exc:
         return _git_failure(exc)
-    pr = work.review_pr
     if session.spec.findings_out is not None:
-        try:
-            pr = _findings_target(session, head, base)
-        except GitError as exc:
-            return _git_failure(exc, prefix="Unable to resolve pull request for findings export: ")
-        if pr is None:
-            return 1
+        target = _export_target(session, head, base)
+        if isinstance(target, int):
+            return target
+        pr = target
+    return _freeze_live(session, head, base, pr)
+
+
+def _freeze_live(session: RunSession, head: str, base: str, pr: PRInfo | None) -> _Captured | int:
+    """Diff the checkout: a findings export reviews the committed head; other runs freeze tracked edits first,
+    so ranges never measure moving lines."""
+    work, git, tracked = session.work, GitRepo(session.work.repo), False
+    ignore = list(session.spec.review.ignore_paths)
+    paths = [".", *(f":(exclude){p.rstrip('/')}" for p in ignore)]
     try:
-        work, diff, tracked = _live_diff(session, base, head)
-    except _FreezeError as exc:
-        print_error(console, "Git Error", f"Reviewed working edits could not be frozen: {exc}")
-        return 1
+        if session.spec.findings_out is not None:
+            diff = git.diff(f"{base}..{head}", paths=paths)
+        else:
+            if tracked := git.has_worktree_edits():
+                try:
+                    work = replace(work, reviewed_worktree=git.stash_create())
+                except GitError as exc:
+                    print_error(console, "Git Error", f"Reviewed working edits could not be frozen: {exc}")
+                    return 1
+            diff = (git.branch_diff(work.base_branch, exclude=ignore) if work.reviewed_worktree is None
+                    else git.diff(f"{base}..{work.reviewed_worktree}", paths=paths))
     except GitTimeoutError as exc:
         return _git_failure(exc)
     except GitError:
         print_error(console, "Git Error", "Unable to determine base branch for diff")
         return 1
-    return _Captured(work=work, diff=diff, head=head, base=base, pr=pr, pr_base_sha=None,
-                     tracked_edits=tracked)
+    return _Captured(work=work, diff=diff, head=head, base=base, pr=pr, tracked_edits=tracked)
 
 
-def _retain_task(session: RunSession, run_artifacts: _RunArtifacts, captured: _Captured) -> None:
+def _retain_task(session: RunSession, run_artifacts: RunArtifacts, captured: _Captured) -> None:
     if not session.spec.evidence.capture:
         return
-    from daydream.run_record.capture import original_task_value
-
     try:
         run_artifacts.capture.original_task = original_task_value(
-            replace(session, work=captured.work),
-            analyzed_revision=capture_revision(captured.subject()),
-            diff=captured.diff,
-        )
-    except Exception as exc:
+            replace(session, work=captured.work), analyzed_revision=capture_revision(captured.subject()),
+            diff=captured.diff)
+    except Exception as exc:  # noqa: BLE001 - evidence retention is best effort and never fails the review
         print_warning(console, f"Original run evidence could not be retained ({type(exc).__name__}).")
 
 
-def _import_graph(changed: list[str], root: Path) -> ImportGraph:
-    """One changed-file import graph for review batching; never fails the run."""
-    if not changed:
-        return ImportGraph(complete=True)
-    try:
-        edges, complete = build_import_graph_with_status(changed, root)
-    except Exception:
-        return ImportGraph()
-    return ImportGraph(edges=edges, complete=complete)
-
-
 def _review_input(session: RunSession, captured: _Captured, mode: DeepMode) -> ReviewInput:
-    """Write the diff and a fresh deep directory."""
+    """Write the diff and a fresh deep directory, and build the changed-file import graph for batching."""
     root, artifacts = captured.work.repo, session.artifacts
     daydream_dir = artifact_dir_for(root, session=artifacts, allow_standalone=artifacts is None)
     daydream_dir.mkdir(exist_ok=True)
@@ -205,58 +175,56 @@ def _review_input(session: RunSession, captured: _Captured, mode: DeepMode) -> R
     DeepArtifact.DIFF_KEY.at(dd).write_text(diff_key(captured.diff), encoding="utf-8")
     source = captured.work.captured_source
     changed = list(source.files) if source is not None else changed_files(captured.diff)
-    return ReviewInput(
-        mode=mode, snapshot_diff=captured.diff, diff_path=diff_path,
-        changed_files=tuple(changed), graph=_import_graph(changed, root), dd=dd,
-        analyzed_pr=captured.pr, findings_out=session.spec.findings_out,
-    )
-
-
-def _git_branch(cwd: Path) -> str:
-    """The current branch name, or empty text when detection fails."""
-    try:
-        return GitRepo(cwd).current_branch() or ""
-    except GitError:
-        return ""
+    graph: tuple[dict[str, set[str]], bool] = ({}, True)
+    if changed:
+        try:
+            graph = build_import_graph_with_status(changed, root)
+        except Exception:  # noqa: BLE001 - batching falls back to an incomplete graph, never failing the run
+            graph = ({}, False)
+    return ReviewInput(mode=mode, snapshot_diff=captured.diff, diff_path=diff_path, changed_files=tuple(changed),
+                       graph=graph, dd=dd, analyzed_pr=captured.pr, findings_out=session.spec.findings_out)
 
 
 def _print_preamble(session: RunSession, work: WorkContext) -> None:
+    branch = work.head_branch
+    if not branch:
+        try:
+            branch = GitRepo(work.repo).current_branch() or ""
+        except GitError:
+            branch = ""
     console.print()
     print_info(console, f"Target directory: {work.repo}")
-    print_info(console, f"Branch: {work.head_branch or _git_branch(work.repo)}")
+    print_info(console, f"Branch: {branch}")
     print_info(console, f"Default backend: {session.models.default_backend()}")
     print_info(console, f"GitHub identity: {session.target.identity}")
     console.print()
 
 
-async def _once(run: DeepRun, name: str, step: _Step) -> Stop | None:
-    """Run one step inside its observability span; ``Stop`` ends the run."""
+async def _once(run: DeepRun, name: str, step: _Step) -> int | None:
+    """Run one step inside its observability span; return the exit code of a ``Stop``."""
     with step_scope(name, phase=name) as observed:
         signal = await step(run)
         observed.finish(signal.exit_code if signal is not None else 0)
-        return signal
-
-
-async def _fix(run: DeepRun) -> int:
-    """Hand the sealed review's canonical items, uid-stamped and severity-ordered, to the fix loop."""
-    assert run.review.terminal is not None, "the fix gate follows the sealed review"
-    items = copy.deepcopy(run.review.terminal.items)
-    stamp_item_uids(items)
-    return await run_fix_loop(FixRun(session=run.session, dd=run.input.dd, reviewed=frozenset(run.input.changed_files),
-                                     items=severity_sorted(items)))
+        return None if signal is None else signal.exit_code
 
 
 async def _review_steps(run: DeepRun) -> int:
-    signal = await _once(run, "review", _step_committed_review)
-    if signal is not None:
-        return signal.exit_code
+    stopped = await _once(run, "review", step_committed_review)
+    if stopped is not None:
+        return stopped
     if run.input.findings_out is not None:
         # A findings export ends with the artifact: it never posts or fixes.
         return 0
-    signal = await _once(run, "post-review", _step_post_review)
-    if signal is not None:
-        return signal.exit_code
-    return await _fix(run) if run.input.mode == "loop" else 0
+    stopped = await _once(run, "post-review", step_post_review)
+    if stopped is not None or run.input.mode != "loop":
+        return stopped or 0
+    assert run.review.terminal is not None, "the fix gate follows the sealed review"
+    # The fix loop takes the sealed review's canonical items, uid-stamped and severity-ordered.
+    items = copy.deepcopy(run.review.terminal.items)
+    stamp_item_uids(items)
+    ordered = severity_sorted(items)
+    return await run_fix_loop(FixRun(session=run.session, dd=run.input.dd, reviewed=frozenset(run.input.changed_files),
+                                     items=ordered))
 
 
 async def _plan(run: DeepRun, captured: _Captured, recorder_id: str, started: float) -> bool:
@@ -266,7 +234,7 @@ async def _plan(run: DeepRun, captured: _Captured, recorder_id: str, started: fl
         print_error(console, "Review Plan", str(exc))
         return False
     assert run.review.program is not None
-    planned = run.review.program.settings["assignment_policy"]["planned_assignments"]
+    planned = run.review.program.schedule.planned_assignments
     print_info(console, f"Review: {len(run.input.changed_files)} changed file(s) in {planned} discovery "
                         "assignment(s), then a fresh challenge of every claim.")
     if run.input.mode == "loop":
@@ -285,7 +253,7 @@ def _seal_interrupted(run: DeepRun, exc: BaseException) -> None:
             finalize_review(run, "failed", stop=StopRecord.of(exc, "pipeline"))
         else:
             finalize_review(run, "cancelled")
-    except Exception as final_exc:
+    except Exception as final_exc:  # noqa: BLE001 - noted on the escaping failure, which still propagates
         exc.add_note(f"Terminal review finalization failed: {type(final_exc).__name__}")
         print_warning(console, f"Terminal review finalization failed: {type(final_exc).__name__}")
 
@@ -305,16 +273,6 @@ def _finish_review(run: DeepRun, exit_code: int) -> int:
             run.review.report_diagnostic = f"Review report unavailable: {type(exc).__name__}"
             print_warning(console, run.review.report_diagnostic)
     return exit_code
-
-
-def _review_mode(session: RunSession) -> DeepMode:
-    match session.spec.mode:
-        case FixLoopMode():
-            return "loop"
-        case PRCommentMode():
-            return "comment"
-        case _:
-            return "review"
 
 
 async def _execute_review(run: DeepRun) -> int:
@@ -348,10 +306,11 @@ async def perform_cleanup(run: DeepRun) -> None:
         print_success(console, f"Cleaned up {REVIEW_OUTPUT_FILE}")
 
 
-async def run_review(session: RunSession, run_artifacts: _RunArtifacts) -> int:
+async def run_review(session: RunSession, run_artifacts: RunArtifacts) -> int:
     """Review the frozen diff, then post, export or fix as the run mode selects; return the exit code."""
     started = clock.monotonic()
-    mode = _review_mode(session)
+    mode: DeepMode = ("loop" if isinstance(session.spec.mode, FixLoopMode)
+                      else "comment" if isinstance(session.spec.mode, PRCommentMode) else "review")
     captured = _capture(session)
     if isinstance(captured, int):
         return captured
@@ -370,4 +329,3 @@ async def run_review(session: RunSession, run_artifacts: _RunArtifacts) -> int:
         if no_diff:
             return finalize_review(run, "completed")
         return await _execute_review(run)
-

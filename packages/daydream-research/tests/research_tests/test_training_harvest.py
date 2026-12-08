@@ -5,23 +5,31 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, Unpack
 
 import httpx
 import pytest
 from daydream_research.store import LocalRecordStore
 from daydream_research.training import models
 from daydream_research.training.harvest_types import HarvestRow
+from daydream_research.training.record_evidence import sessions_from_snapshot
 
 from daydream.git.models import GitError, RateLimitError
 from daydream.review_publish.models import DAYDREAM_FOOTER, finding_marker
 from research_tests.harness.adjudication import snapshot_id
 from research_tests.harness.cli import cli_main
 from research_tests.harness.record_projection import projection_run
+from tests.harness.fake_clock import sequential_iso_clock
+from tests.harness.git_helpers import commit, git, repo_with_main
+from tests.harness.trajectory import diff_adding
+
+type GitHubResponder = Callable[..., Any]
 
 
-def serve_github(monkeypatch: pytest.MonkeyPatch, request: Any) -> None:
+def serve_github(monkeypatch: pytest.MonkeyPatch, request: GitHubResponder) -> None:
     """Answer harvest's GitHub reads from ``request(repo, endpoint, paginate=...)``; raised errors become statuses."""
     def handle(http: httpx.Request) -> httpx.Response:
         endpoint = http.url.raw_path.decode().split("?")[0].lstrip("/")
@@ -37,24 +45,23 @@ def serve_github(monkeypatch: pytest.MonkeyPatch, request: Any) -> None:
     monkeypatch.setattr("daydream.git.github.TRANSPORT", httpx.MockTransport(handle))
 
 
-def store_run(
-    root: Path,
-    run_id: str = "run-1",
-    *,
-    number: int | None = 1,
-    dispositions: tuple[str, ...] = ("unanswered",),
-    repo: str = "owner/repo",
-    source_path: Path | None = None,
-    remote_url: str | None = None,
-    head_sha: str | None = None,
-    recommended_patch: str | None = None,
-) -> LocalRecordStore:
+class RunShape(TypedDict, total=False):
+    number: int | None
+    dispositions: tuple[str, ...]
+    source_path: Path
+    remote_url: str
+    head_sha: str
+    recommended_patch: str
+
+
+def store_run(root: Path, run_id: str = "run-1", **shape: Unpack[RunShape]) -> LocalRecordStore:
     store = LocalRecordStore(root)
-    run = projection_run(run_id, dispositions=dispositions, repo_slug=repo)
-    run["original_task"]["value"]["repository"]["remote_url"] = remote_url
-    if head_sha is not None:
+    repo, number, source_path = "owner/repo", shape.get("number", 1), shape.get("source_path")
+    run = projection_run(run_id, dispositions=shape.get("dispositions", ("unanswered",)), repo_slug=repo)
+    run["original_task"]["value"]["repository"]["remote_url"] = shape.get("remote_url")
+    if head_sha := shape.get("head_sha"):
         run["original_task"]["value"]["analyzed_revision"]["head_sha"] = head_sha
-    if recommended_patch is not None:
+    if (recommended_patch := shape.get("recommended_patch")) is not None:
         run["recommended_patch"] = {
             "status": "available",
             "value": {
@@ -73,6 +80,16 @@ def store_run(
     return store
 
 
+def _thread(index: int, fingerprint: str, reply: str | None) -> list[dict[str, Any]]:
+    """One top-level Daydream comment and, when ``reply`` is set, an owner's reply to it."""
+    top = {"id": index, "user": {"login": "daydream-runner"},
+           "body": f"Finding\n{finding_marker(fingerprint)}\n{DAYDREAM_FOOTER}"}
+    return [top] if reply is None else [top, {
+        "id": 100 + index, "in_reply_to_id": index, "user": {"login": "alice"}, "author_association": "OWNER",
+        "body": reply, "created_at": "2026-10-04T11:00:00Z", "updated_at": "2026-10-05T12:00:00Z",
+    }]
+
+
 def github(
     store: LocalRecordStore,
     replies: tuple[str | None, ...] = (None,),
@@ -80,42 +97,23 @@ def github(
     state: str = "merged",
     merged_at: str = "2026-10-04T13:00:00Z",
     run_id: str | None = None,
-) -> Any:
+) -> GitHubResponder:
     runs = store.read_records()["runs"]
     run = next(run for run in runs if run["run_id"] == run_id) if run_id is not None else runs[0]
-    items = run["findings"]["value"]["items"]
-    comments = []
-    for index, (item, reply) in enumerate(zip(items, replies), start=1):
-        comments.append(
-            {
-                "id": index,
-                "user": {"login": "daydream-runner"},
-                "body": f"Finding\n{finding_marker(item['fingerprint'])}\n{DAYDREAM_FOOTER}",
-            }
-        )
-        if reply is not None:
-            comments.append(
-                {
-                    "id": 100 + index,
-                    "in_reply_to_id": index,
-                    "user": {"login": "alice"},
-                    "author_association": "OWNER",
-                    "body": reply,
-                    "created_at": "2026-10-04T11:00:00Z",
-                    "updated_at": "2026-10-05T12:00:00Z",
-                }
-            )
+    comments = [
+        comment
+        for index, (item, reply) in enumerate(zip(run["findings"]["value"]["items"], replies, strict=False), start=1)
+        for comment in _thread(index, item["fingerprint"], reply)
+    ]
+    pull = {"merged": state == "merged", "state": state if state != "merged" else "closed", "merged_at": merged_at}
 
-    def response(repo: str, endpoint: str, **kwargs: Any) -> Any:
-        if "/license" in endpoint:
-            raise AssertionError(f"harvest requested removed license endpoint: {endpoint}")
+    def response(_repo: str, endpoint: str, **_kwargs: object) -> object:
+        assert "/license" not in endpoint, f"harvest requested removed license endpoint: {endpoint}"
         if endpoint.endswith("/comments"):
             return comments
         if endpoint.endswith("/reviews"):
             return [{"user": {"login": "alice"}}]
-        if "/commits/" in endpoint:
-            return []
-        return {"merged": state == "merged", "state": state if state != "merged" else "closed", "merged_at": merged_at}
+        return [] if "/commits/" in endpoint else pull
 
     return response
 
@@ -172,19 +170,17 @@ def test_cli_harvest_retains_every_scoped_reply_and_explicit_content_availabilit
         "101", "102", "103", "201", "202", "203", "204", "301", "302", "303", "304", "305",
     }
     by_id = {capture["source_reply_id"]: capture for capture in captures}
-    assert by_id["101"]["text"] == "Applied\nπ 👩🏽‍💻\n"
-    assert by_id["101"]["created_at"] == "2026-10-04T11:00:00Z"
     assert judgments["item:0"]["valid_at"] == "2026-10-04T13:00:00Z"
-    assert by_id["101"]["updated_at"] == "2026-10-05T12:00:00Z"
-    assert by_id["101"]["html_url"] == "https://github.com/owner/repo/pull/1#discussion_r101"
-    assert by_id["103"]["text"] == "Applied by visitor\n"
-    assert by_id["201"]["status"] == "available" and by_id["201"]["text"] == ""
-    assert by_id["201"]["captured_sha256"] == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    for reply_id, status, reason in [("202", "unproduced", "reply_body_missing"),
-                                      ("203", "unavailable", "reply_body_malformed"),
-                                      ("204", "unproduced", "reply_body_missing")]:
-        assert by_id[reply_id]["status"] == status and by_id[reply_id]["reason"] == reason
-        assert by_id[reply_id]["text"] is None and by_id[reply_id]["captured_sha256"] is None
+    assert [by_id["101"][key] for key in ("text", "created_at", "updated_at", "html_url")] == [
+        "Applied\nπ 👩🏽‍💻\n", "2026-10-04T11:00:00Z", "2026-10-05T12:00:00Z",
+        "https://github.com/owner/repo/pull/1#discussion_r101"]
+    assert (by_id["103"]["text"], by_id["201"]["status"], by_id["201"]["text"], by_id["201"]["captured_sha256"]) == (
+        "Applied by visitor\n", "available", "", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert {reply_id: [by_id[reply_id][key] for key in ("status", "reason", "text", "captured_sha256")]
+            for reply_id in ("202", "203", "204")} == {
+        "202": ["unproduced", "reply_body_missing", None, None],
+        "203": ["unavailable", "reply_body_malformed", None, None],
+        "204": ["unproduced", "reply_body_missing", None, None]}
     for judgment in judgments.values():
         assert len(judgment["evidence_digest"]) == 64
         assert set(judgment["evidence_digest"]) <= set("0123456789abcdef")
@@ -192,12 +188,14 @@ def test_cli_harvest_retains_every_scoped_reply_and_explicit_content_availabilit
             source = next(reply for reply in judgment["semantic_evidence"]
                           if str(reply["reply_id"]) == capture["source_reply_id"])
             assert source["body_sha256"] == capture["body_sha256"]
-            assert "text" not in source and "updated_at" not in source
+            assert "text" not in source
+            assert "updated_at" not in source
     annotations = [o for o in store.read_records()["observations"] if o["payload"]["type"] == "harvest-annotation"]
     assert "reply_captures" not in annotations[0]["semantic_evidence"]["rubric_json"]
     frozen = store.read_records()
     comments.reverse()
-    assert harvest_cli(store, tmp_path / "fresh-cache") == 0 and store.read_records() == frozen
+    assert harvest_cli(store, tmp_path / "fresh-cache") == 0
+    assert store.read_records() == frozen
     assert store.read_records()["runs"] == before
 
 
@@ -222,8 +220,8 @@ def test_cli_invalid_reply_binding_is_row_isolated_without_fabricating_content(
         endpoint = f"repos/owner/repo/pulls/{number}/comments"
         responses[endpoint] = github(store, ("applied",), run_id=run_ids[number - 1])("owner/repo", endpoint)
         responses[endpoint][1]["id"] = reply_id
-    for number, status in ((5, 404), (6, 422), (7, 401), (8, 500)):
-        responses[f"repos/owner/repo/pulls/{number}"] = GitError(f"HTTP {status}")
+    responses.update({f"repos/owner/repo/pulls/{n}": GitError(f"HTTP {code}") for n, code in
+                      ((5, 404), (6, 422), (7, 401), (8, 500))})
     for number, state in ((9, "open"), (10, "closed")):
         responses[f"repos/owner/repo/pulls/{number}"].update(merged=False, state=state)
     reviewer = "repos/owner/repo/pulls/12"
@@ -231,7 +229,7 @@ def test_cli_invalid_reply_binding_is_row_isolated_without_fabricating_content(
         "owner/repo", reviewer + "/comments",
     )
     responses[reviewer + "/reviews"] = GitError("HTTP 503")
-    def request(repo: str, endpoint: str, **kwargs: Any) -> Any:
+    def request(_repo: str, endpoint: str, **_kwargs: object) -> object:
         result = responses[endpoint]
         if isinstance(result, Exception):
             raise result
@@ -264,7 +262,7 @@ def test_cli_invalid_reply_binding_is_row_isolated_without_fabricating_content(
         "merged": ([], "merged", merge_time), "reviewer": (["accepted"], "merged", reply_time),
     }
     judgments = {o["run_id"]: o for o in history if o["payload"]["type"] == "finding-judgment"}
-    assert len(history) == 12 and set(judgments) == {"404", "422", "open", "closed", "merged", "reviewer"}
+    assert (len(history), set(judgments)) == (12, {"404", "422", "open", "closed", "merged", "reviewer"})
     assert [(c["source_reply_id"], c["text"]) for c in judgments["reviewer"]["reply_captures"]] == [("101", "applied")]
     assert {o["valid_at"] for o in history if o["run_id"] == "merged"} == {merge_time}
     assert sorted(json.loads(line)["session_id"] for line in (cache / "progress.jsonl").read_text().splitlines()) == [
@@ -282,7 +280,7 @@ def test_cli_interruption_keeps_captured_replies_and_resumes_remaining_rows(
     first = github(store, ("applied\nFirst reply π",), run_id="one")
     second = github(store, ("not applicable\nSecond reply",), run_id="two")
 
-    def interrupted(repo: str, endpoint: str, **kwargs: Any) -> Any:
+    def interrupted(repo: str, endpoint: str, **kwargs: object) -> object:
         if "/pulls/2" in endpoint:
             raise KeyboardInterrupt
         return first(repo, endpoint, **kwargs)
@@ -291,7 +289,8 @@ def test_cli_interruption_keeps_captured_replies_and_resumes_remaining_rows(
     serve_github(monkeypatch, interrupted)
     assert harvest_cli(store, cache) == 130
     completed = [o for o in store.read_records()["observations"] if o["payload"]["type"] == "finding-judgment"]
-    assert len(completed) == 1 and completed[0]["run_id"] == "one"
+    assert len(completed) == 1
+    assert completed[0]["run_id"] == "one"
     assert completed[0]["reply_captures"][0]["text"] == "applied\nFirst reply π"
     progress = [json.loads(line) for line in (cache / "progress.jsonl").read_text().splitlines()]
     assert [entry["session_id"] for entry in progress] == ["one"]
@@ -299,11 +298,13 @@ def test_cli_interruption_keeps_captured_replies_and_resumes_remaining_rows(
     serve_github(monkeypatch, second)
     assert harvest_cli(store, cache) == 0
     judgments = [o for o in store.read_records()["observations"] if o["payload"]["type"] == "finding-judgment"]
-    assert len(judgments) == 2 and completed[0] in judgments
+    assert len(judgments) == 2
+    assert completed[0] in judgments
     later = next(o for o in judgments if o["run_id"] == "two")
     assert later["reply_captures"][0]["text"] == "not applicable\nSecond reply"
     frozen = store.read_records()
-    assert harvest_cli(store, cache) == 0 and store.read_records() == frozen
+    assert harvest_cli(store, cache) == 0
+    assert store.read_records() == frozen
     assert store.read_records()["runs"] == original
 
 
@@ -313,7 +314,7 @@ def test_harvest_record_idempotence_policy_bump_and_dry_run(
     store = store_run(tmp_path / "records")
     respond, requests = github(store, ("applied",)), []
 
-    def recorded(repo: str, endpoint: str, **kwargs: Any) -> Any:
+    def recorded(repo: str, endpoint: str, **_kwargs: object) -> object:
         requests.append(endpoint)
         return respond(repo, endpoint)
 
@@ -327,7 +328,7 @@ def test_harvest_record_idempotence_policy_bump_and_dry_run(
     assert not (tmp_path / "dry-run-cache").exists()
     with monkeypatch.context() as patch:
         # Appends dedup against the pass's identity index, never a full store re-read.
-        patch.setattr(LocalRecordStore, "read_records", lambda self: pytest.fail("harvest re-read the store"))
+        patch.setattr(LocalRecordStore, "read_records", lambda _self: pytest.fail("harvest re-read the store"))
         assert harvest_cli(store, tmp_path / "first-cache") == 0
     assert "'annotated': 1" in capsys.readouterr().out
     before = store.read_records()
@@ -357,18 +358,19 @@ def test_harvest_rate_limit_preserves_successful_record_progress(
     original = store.read_records()["runs"]
     successful = github(store, ("applied\nCaptured before rate limit",), run_id="one")
 
-    def request(repo: str, endpoint: str, **kwargs: Any) -> Any:
+    def request(repo: str, endpoint: str, **kwargs: object) -> object:
         if "/pulls/2" in endpoint:
             raise RateLimitError("rate_limit", status=429, retry_after=0)
         return successful(repo, endpoint, **kwargs)
 
     serve_github(monkeypatch, request)
-    monkeypatch.setattr("daydream_research.training.harvest.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("daydream_research.training.harvest.time.sleep", lambda _seconds: None)
     assert harvest_cli(store, tmp_path / "cache") == 1
     progress = (tmp_path / "cache" / "progress.jsonl").read_text().splitlines()
     assert [json.loads(line)["session_id"] for line in progress] == ["one"]
     judgments = [o for o in store.read_records()["observations"] if o["payload"]["type"] == "finding-judgment"]
-    assert len(judgments) == 1 and judgments[0]["run_id"] == "one"
+    assert len(judgments) == 1
+    assert judgments[0]["run_id"] == "one"
     assert judgments[0]["reply_captures"][0]["text"] == "applied\nCaptured before rate limit"
     assert store.read_records()["runs"] == original
 
@@ -398,7 +400,7 @@ def test_cli_orphan_relink_is_enrichment_without_rewriting_capture(
     original = store.read_records()["runs"]
     responder = github(store, ("applied",))
 
-    def request(repo: str, endpoint: str, **kwargs: Any) -> Any:
+    def request(repo: str, endpoint: str, **kwargs: object) -> object:
         return (
             [{"number": 7, "head": {"sha": head}}] if "/commits/" in endpoint else responder(repo, endpoint, **kwargs)
         )
@@ -414,81 +416,64 @@ def test_cli_orphan_relink_is_enrichment_without_rewriting_capture(
     assert store.read_records()["runs"] == original
 
 
-def test_cli_local_commit_signal_labels_without_pr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from tests.conftest import _make_repo_with_main
-    from tests.harness.git_helpers import commit, git
-    from tests.harness.trajectory import diff_adding
-
-    for index, landed in enumerate((True, False)):
-        root = tmp_path / f"case-{index}"
-        root.mkdir()
-        with monkeypatch.context() as patch:
-            repo = _make_repo_with_main(root)
-            (repo / "app.py").write_text("existing\n")
-            git(repo, "add", "app.py")
-            head = commit(repo, "app baseline")
-            git(repo, "checkout", "-b", "feature")
-            if landed:
-                (repo / "app.py").write_text("existing\nguarded = True\n")
-                git(repo, "add", "app.py")
-                commit(repo, "apply suggested guard")
-            store = store_run(
-                root / "records",
-                number=None,
-                source_path=repo,
-                head_sha=head,
-                recommended_patch=diff_adding("guarded = True"),
-            )
-            serve_github(patch, lambda repo, endpoint, **kwargs: [])
-            assert harvest_cli(store, root / "cache") == 0
-            annotation = next(
-                o["payload"]["annotation"]
-                for o in store.read_records()["observations"]
-                if o["payload"]["type"] == "harvest-annotation"
-            )
-            assert annotation["labels"] == (["accepted"] if landed else ["rejected"])
+@pytest.mark.parametrize("landed", [True, False])
+def test_cli_local_commit_signal_labels_without_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, landed: bool
+) -> None:
+    repo = repo_with_main(tmp_path)
+    (repo / "app.py").write_text("existing\n")
+    git(repo, "add", "app.py")
+    head = commit(repo, "app baseline")
+    git(repo, "checkout", "-b", "feature")
+    if landed:
+        (repo / "app.py").write_text("existing\nguarded = True\n")
+        git(repo, "add", "app.py")
+        commit(repo, "apply suggested guard")
+    store = store_run(
+        tmp_path / "records", number=None, source_path=repo, head_sha=head,
+        recommended_patch=diff_adding("guarded = True"),
+    )
+    serve_github(monkeypatch, lambda *_args, **_kwargs: [])
+    assert harvest_cli(store, tmp_path / "cache") == 0
+    annotation = next(
+        o["payload"]["annotation"]
+        for o in store.read_records()["observations"]
+        if o["payload"]["type"] == "harvest-annotation"
+    )
+    assert annotation["labels"] == (["accepted"] if landed else ["rejected"])
 
 
-def test_cli_clone_uses_allowed_credential_free_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import shutil
+@pytest.mark.parametrize(("remote", "clone_root", "expected"), [
+    ("https://token-value@github.com/owner/repo.git", "clones", Path("clones/owner/repo")),
+    ("https://evil.example/owner/repo.git", None, None),
+])
+def test_cli_clone_uses_allowed_credential_free_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote: str, clone_root: str | None, expected: Path | None,
+) -> None:
+    repo = repo_with_main(tmp_path)
+    store = store_run(tmp_path / "records", remote_url=remote)
+    destinations = []
 
-    from tests.conftest import _make_repo_with_main
+    def clone(url: str, target: Path, *, token: str | None, **_kwargs: object) -> None:
+        assert (url, token) == ("https://github.com/owner/repo", "out-of-band-token")
+        destinations.append(target)
+        shutil.copytree(repo, target)
 
-    for index, (remote, clone_root, expected) in enumerate((
-        ("https://token-value@github.com/owner/repo.git", "clones", Path("clones/owner/repo")),
-        ("https://evil.example/owner/repo.git", None, None),
-    )):
-        root = tmp_path / f"case-{index}"
-        root.mkdir()
-        with monkeypatch.context() as patch:
-            repo = _make_repo_with_main(root)
-            store = store_run(root / "records", remote_url=remote)
-            destinations = []
-
-            def clone(url: str, target: Path, *, token: str | None, **kwargs: Any) -> None:
-                assert url == "https://github.com/owner/repo" and token == "out-of-band-token"
-                destinations.append(target)
-                shutil.copytree(repo, target)
-
-            patch.setenv("DAYDREAM_GIT_TOKEN", "out-of-band-token")
-            patch.setattr("daydream_research.training.harvest.clone", clone)
-            serve_github(patch, github(store, ("applied",)))
-            extra = ("--repo-clone-root", str(root / clone_root)) if clone_root is not None else ()
-            assert harvest_cli(store, root / "cache", *extra) == 0
-            assert destinations == ([root / expected] if expected is not None else [])
-            if expected is not None:
-                assert (root / expected / ".git").is_dir()
-            if "evil.example" in remote:
-                assert not (root / "cache" / "repos" / "owner" / "repo").exists()
+    monkeypatch.setenv("DAYDREAM_GIT_TOKEN", "out-of-band-token")
+    monkeypatch.setattr("daydream_research.training.harvest.clone", clone)
+    serve_github(monkeypatch, github(store, ("applied",)))
+    extra = ("--repo-clone-root", str(tmp_path / clone_root)) if clone_root is not None else ()
+    assert harvest_cli(store, tmp_path / "cache", *extra) == 0
+    assert destinations == ([tmp_path / expected] if expected is not None else [])
+    if expected is not None:
+        assert (tmp_path / expected / ".git").is_dir()
+    else:
+        assert not (tmp_path / "cache" / "repos" / "owner" / "repo").exists()
 
 
 def test_cli_edited_automatic_evidence_becomes_new_generation_and_requeues_old_human_label(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from daydream_research.training.record_evidence import sessions_from_snapshot
-
-    from tests.harness.fake_clock import sequential_iso_clock
-
     monkeypatch.setattr("daydream_research.training.harvest._now_iso", sequential_iso_clock())
     store = store_run(tmp_path / "records")
     serve_github(monkeypatch, github(store, ("Needs investigation.",)))
@@ -536,9 +521,11 @@ def test_cli_edited_automatic_evidence_becomes_new_generation_and_requeues_old_h
     selected = store.read_snapshot(snapshot_id(store))
     digests = {o["payload"]["disposition"]: o["evidence_digest"] for o in selected.observations
                if o["role"] == "automatic" and o["payload"]["type"] == "finding-judgment"}
-    assert set(digests) == {"ambiguous", "accepted", "rejected"} and len(set(digests.values())) == 3
+    assert set(digests) == {"ambiguous", "accepted", "rejected"}
+    assert len(set(digests.values())) == 3
     resolution = sessions_from_snapshot(selected)[0]["resolutions"][0]
-    assert resolution["disposition"] == "rejected" and not resolution["conflict"]
+    assert resolution["disposition"] == "rejected"
+    assert not resolution["conflict"]
     assert sessions_from_snapshot(store.read_snapshot(old_snapshot))[0]["resolutions"][0]["disposition"] == "accepted"
     assert (
         cli_main(
@@ -556,4 +543,6 @@ def test_cli_edited_automatic_evidence_becomes_new_generation_and_requeues_old_h
         == 0
     )
     queue = json.loads((state / "queue.json").read_text())
-    assert len(queue) == 1 and queue[0]["status"] == "reopened" and queue[0]["prior_disposition"] == "accepted"
+    assert len(queue) == 1
+    assert queue[0]["status"] == "reopened"
+    assert queue[0]["prior_disposition"] == "accepted"

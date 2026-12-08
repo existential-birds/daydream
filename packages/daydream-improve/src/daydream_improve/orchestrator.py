@@ -8,37 +8,45 @@ A step returns ``Stop`` to end the run; step exceptions propagate unchanged.
 from __future__ import annotations
 
 import argparse
+import logging
+import tempfile
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
 from daydream.agent import console
 from daydream.artifacts.session import artifact_dir_for
 from daydream.backends import AuditIsolationError
-from daydream.commands import common
+from daydream.commands import review
 from daydream.config import DEFAULT_CLAUDE_MODEL, DEFAULT_CODEX_MODEL
 from daydream.evidence.models import DaydreamRunFlow
 from daydream.evidence.recorder import current_session_id
+from daydream.git.models import GitError, SnapshotPreparationError
+from daydream.git.repo import GitRepo
+from daydream.git.worktree_state import IndependentSnapshot, writable_copy
 from daydream.observability.spans import step_scope
 from daydream.run_artifacts import open_recorder
 from daydream.run_session import Stop
 from daydream.run_spec import FlowMode, PhaseTable, RunSpec
 from daydream.ui import print_error, print_info, print_success
-from daydream.workspace import open_audit_workspace
+from daydream.workspace import AuditWorkspace
 from daydream_improve.audit import step_audit, step_vet
 from daydream_improve.models import EFFORT_TIERS
 from daydream_improve.plans import load_index, save_index, step_select, step_write_plans
 from daydream_improve.publish import step_publish
 from daydream_improve.recon import step_recon
-from daydream_improve.render import render_report
+from daydream_improve.report import render_report
 from daydream_improve.state import ImproveState
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from daydream.repo_config import RepoConfig
-    from daydream.run_artifacts import _RunArtifacts
+    from daydream.run_artifacts import RunArtifacts
     from daydream.run_session import RunSession
 
+_logger = logging.getLogger(__name__)
 MODEL_PHASES = ("recon", "audit", "vet", "plan_write")
 # Plan authoring uses max effort because later executors depend on the plan alone.
 _EFFORT: PhaseTable = {backend: {"recon": "low", "audit": "high", "vet": "xhigh", "plan_write": "max"}
@@ -60,7 +68,7 @@ class _ImproveMode(FlowMode):
     def posts_to_github(self, repo: RepoConfig) -> bool:
         return repo.improve.github.publish_issues
 
-    async def run(self, session: RunSession, run_artifacts: _RunArtifacts) -> int:
+    async def run(self, session: RunSession, run_artifacts: RunArtifacts) -> int:
         assert isinstance(self, ImproveAuditMode | ImprovePlanMode)
         return await run_improve(session, self, run_artifacts)
 
@@ -113,8 +121,8 @@ async def step_report(state: ImproveState) -> Stop | None:
                     "see .daydream/improve/report.md and plan-write-diagnostics.json")
         return Stop(state.exit_code)
     print_success(console, "Description plan complete." if state.description is not None else
-                  f"Improve audit complete: {len(state.services)} services, {len(state.stacks)} stacks, "
-                  f"{len(state.findings)} vetted findings.")
+                  f"Improve audit complete: {len(state.recon.services)} services, {len(state.recon.stacks)} stacks, "
+                  f"{len(state.result.findings)} vetted findings.")
     return None
 
 
@@ -137,11 +145,96 @@ async def _run_steps(state: ImproveState, steps: tuple[tuple[str, _Step], ...]) 
     return 0
 
 
+def _isolated(state: ImproveState) -> bool:
+    """Run the audit-isolation preflight, reporting a refused backend."""
+    try:
+        preflight_audit_isolation(state.session)
+    except AuditIsolationError as exc:
+        print_error(console, "Improve Audit Isolation",
+                    f"Phase {exc.phase or 'unknown'!r} selected backend {exc.backend_name!r}, which cannot "
+                    f"provide strict audit isolation ({exc.reason}). Use backend 'claude' for every improve "
+                    "model phase.")
+        return False
+    return True
+
+
+@asynccontextmanager
+async def open_audit_workspace(
+    source: Path, *, run_id: str, branch_base_ref: str | None = None, expected_head_sha: str | None = None,
+) -> AsyncIterator[AuditWorkspace]:
+    """Open an outside-source snapshot of tracked state with independent objects, index and refs.
+
+    This isolates Git storage, not host filesystem access: the backend enforces the tool-root
+    boundary. ``branch_base_ref`` and ``expected_head_sha`` come together; the source's
+    remote-preferred diff base is resolved before cloning and both commits are attested in the
+    clone. The temporary directory is removed on every exit; a cleanup failure surfaces only
+    when no primary error is active, otherwise it is logged.
+    """
+    if (branch_base_ref is None) != (expected_head_sha is None):
+        raise SnapshotPreparationError("audit snapshot branch-base inputs must be paired")
+    source = source.resolve(strict=True)
+    GitRepo(source).assert_is_worktree()
+    temporary = tempfile.TemporaryDirectory(prefix=f"daydream-audit-{run_id}-")
+    try:
+        base_sha = None if branch_base_ref is None or expected_head_sha is None else _source_branch_base(
+            GitRepo(source), branch_base_ref, expected_head_sha)
+        snapshot = _outside_snapshot(source, Path(temporary.name).resolve())
+        if base_sha is not None and expected_head_sha is not None:
+            _attest_snapshot(GitRepo(snapshot.repo), base_sha, expected_head_sha)
+        yield AuditWorkspace(repo=snapshot.repo, outward_symlinks=snapshot.outward_symlinks, branch_base_sha=base_sha)
+    except BaseException:
+        _cleanup(temporary, primary=True)
+        raise
+    _cleanup(temporary, primary=False)
+
+
+def _cleanup(temporary: tempfile.TemporaryDirectory[str], *, primary: bool) -> None:
+    try:
+        temporary.cleanup()
+    except Exception as exc:
+        if not primary:
+            raise GitError(f"audit snapshot cleanup failed: {type(exc).__name__}") from exc
+        _logger.warning("audit snapshot cleanup failed during primary error: %s", type(exc).__name__)
+
+
+def _outside_snapshot(source: Path, root: Path) -> IndependentSnapshot:
+    if source.is_relative_to(root) or root.is_relative_to(source):
+        raise SnapshotPreparationError("audit temporary directory must be outside source")
+    return writable_copy(source, root / "repo", include_untracked=False)
+
+
+def _source_branch_base(git: GitRepo, base_ref: str, expected_head: str) -> str:
+    try:
+        base = git.resolve_diff_merge_base(base_ref, expected_head) if git.head_sha() == expected_head else None
+    except GitError as exc:
+        raise SnapshotPreparationError("cannot resolve branch-focus diff merge-base") from exc
+    if base is None:
+        raise SnapshotPreparationError("source HEAD changed after workspace resolution")
+    return base
+
+
+def _attest_snapshot(git: GitRepo, base_sha: str, expected_head: str) -> None:
+    try:
+        head_matches = git.head_sha() == expected_head
+        present = git.sha(base_sha) is not None
+        ancestor = present and git.is_ancestor(base_sha, expected_head)
+    except GitError as exc:
+        raise SnapshotPreparationError("cannot verify branch-focus commits in audit snapshot") from exc
+    if not head_matches:
+        raise SnapshotPreparationError("audit snapshot HEAD does not match the recorded source HEAD")
+    if not present:
+        raise SnapshotPreparationError("branch-focus diff base object is missing from audit snapshot")
+    if not ancestor:
+        raise SnapshotPreparationError("branch-focus diff base is not an ancestor of audit snapshot HEAD")
+
+
 async def run_improve(session: RunSession, mode: ImproveAuditMode | ImprovePlanMode,
-                      run_artifacts: _RunArtifacts) -> int:
+                      run_artifacts: RunArtifacts) -> int:
     """Audit the repository, or plan one described change, inside an independent snapshot."""
-    work, branch = session.work, isinstance(mode, ImproveAuditMode) and mode.focus == "branch"
-    if work.is_unborn and (branch or isinstance(mode, ImprovePlanMode)):
+    auditing = isinstance(mode, ImproveAuditMode)
+    focus, description = (mode.focus, None) if isinstance(mode, ImproveAuditMode) else (None, mode.description)
+    work, branch = session.work, focus == "branch"
+    if work.is_unborn and (branch or not auditing):
         print_error(console, "Unborn Improve Unsupported", "--focus branch and improve plan need a commit anchor; "
                                                            "create the initial commit first.")
         return 1
@@ -154,24 +247,17 @@ async def run_improve(session: RunSession, mode: ImproveAuditMode | ImprovePlanM
         work.repo, run_id=work.run_id, branch_base_ref=base, expected_head_sha=work.head_sha if base else None,
     ) as audit:
         state = ImproveState(session=replace(session, audit_workspace=audit), improve_dir=directory,
-                             tier=EFFORT_TIERS[mode.effort], effort=mode.effort, scope=mode.scope,
-                             focus=mode.focus if isinstance(mode, ImproveAuditMode) else None,
-                             description=mode.description if isinstance(mode, ImprovePlanMode) else None)
-        state.index = load_index(state.plans_dir)
-        try:
-            preflight_audit_isolation(state.session)
-        except AuditIsolationError as exc:
-            print_error(console, "Improve Audit Isolation",
-                        f"Phase {exc.phase or 'unknown'!r} selected backend {exc.backend_name!r}, which cannot "
-                        f"provide strict audit isolation ({exc.reason}). Use backend 'claude' for every improve "
-                        "model phase.")
+                             tier=EFFORT_TIERS[mode.effort], effort=mode.effort, scope=mode.scope, focus=focus,
+                             description=description)
+        state.result.index = load_index(state.plans_dir)
+        if not _isolated(state):
             return 1
         publishing = "enabled" if state.publish_issues else "disabled"
         for line in (f"Target directory: {work.repo}", f"Effort: {mode.effort}", f"Focus: {state.focus or 'all'}",
                      f"GitHub issue publishing: {publishing}", f"Model: {state.session.backend_for('recon').model}",
                      f"GitHub identity: {session.target.identity}"):
             print_info(console, line)
-        steps = _AUDIT_STEPS if isinstance(mode, ImproveAuditMode) else _AUDIT_STEPS[:1]
+        steps = _AUDIT_STEPS if auditing else _AUDIT_STEPS[:1]
         return await _run_steps(state, (*steps, *_CLOSING_STEPS))
 
 
@@ -193,7 +279,7 @@ def _parser(*, plan: bool) -> argparse.ArgumentParser:
     parser.add_argument("--scope", metavar="SERVICE_OR_GLOB", help=(
         "Restrict the audit to one service, a glob over service roots, or a named group from "
         "[tool.daydream.improve.service_groups]"))
-    common.add_shared_arguments(parser)
+    review.add_shared_arguments(parser)
     return parser
 
 
@@ -204,4 +290,4 @@ def command(argv: list[str]) -> RunSpec:
     args = parser.parse_args(argv[1:] if plan else argv)
     mode = ImprovePlanMode(description=args.description, effort=args.effort, scope=args.scope) if plan \
         else ImproveAuditMode(effort=args.effort, focus=args.focus, scope=args.scope)
-    return common.spec_from_args(parser, args, mode)
+    return review.spec_from_args(parser, args, mode)

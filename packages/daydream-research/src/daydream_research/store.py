@@ -1,4 +1,4 @@
-"""Typed observation and snapshot records and the private local record store over core run shards."""
+"""The private local record store over core run shards, with observations and pinned snapshots."""
 
 from __future__ import annotations
 
@@ -9,271 +9,30 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
-
-from pydantic import Field, JsonValue, StringConstraints, model_validator
+from typing import TYPE_CHECKING
 
 from daydream.json_utils import atomic_write_bytes, canonical_json
-from daydream.repo_config import StrictModel
-from daydream.run_record.model import (
-    JSON,
-    REJECTED,
-    AbsentEvidence,
-    AvailableEvidence,
-    EvidenceSection,
-    Identity,
-    InvalidRecord,
-    JsonObject,
-    Omittable,
-    Record,
-    Sha256,
-    StoreError,
-    invalid,
-    timestamp,
-)
-from daydream.run_record.store import (
+from daydream.run_record.model import REJECTED, StoreError, timestamp
+from daydream.run_record.stream import (
     DEFAULT_MAX_RECORD_BYTES,
-    RECORD_NAME,
     CommitResult,
+    RawRecord,
     commit_run,
+    parse_run,
     record_name,
     store_lock,
 )
-from daydream.run_record.stream import parse_run
+from daydream_research.observation import (
+    SNAPSHOT_SCHEMA_VERSION,
+    SnapshotSource,
+    parse_observation,
+    parse_snapshot,
+    validate_record_targets,
+)
+from daydream_research.run_shards import RECORD_NAME, Record
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
-
-OBSERVATION_SCHEMA_VERSION = "daydream.observation.v4"
-SNAPSHOT_SCHEMA_VERSION = "daydream.snapshot.v2"
-MODEL_AUTHOR_RE = re.compile(
-    r"(?i)(?:^|[-_/])(?:claude|gpt|llm|model|classifier|anthropic|openai|codex|gemini|deepseek|qwen|llama|mistral|grok|glm)"
-    r"(?:$|[-_/.0-9])"
-)
-Availability = Literal["available", "unavailable", "unproduced", "withheld", "failed"]
-
-
-def reply_evidence_digest(replies: list[dict[str, Any]]) -> str:
-    """SHA-256 of canonical reply evidence sorted by stringified ``reply_id`` (else ``id``), body defaulting to ""."""
-    normalized = [
-        {**reply, "body": reply.get("body", "")}
-        for reply in sorted(replies, key=lambda r: str(r.get("reply_id", r.get("id", ""))))
-    ]
-    return hashlib.sha256(json.dumps(normalized, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-
-
-def semantic_evidence_digest(value: Any) -> str:  # noqa: ANN401 - any JSON value
-    JSON.validate_python(value)
-    return hashlib.sha256(canonical_json(value).encode()).hexdigest()
-
-
-class _Content(StrictModel):
-    """Retained reply text: available content carries its verified digest, absent content carries none."""
-
-    status: Availability
-    source_reply_id: Identity
-    text: str | None = None
-    captured_sha256: Sha256 | None = None
-    redaction_provenance: Omittable[JsonObject] = None
-    reason: str | None = None
-
-    @model_validator(mode="after")
-    def _captured(self) -> Self:
-        if self.status == "available":
-            if self.text is None or hashlib.sha256(self.text.encode()).hexdigest() != self.captured_sha256:
-                raise ValueError("invalid captured correction")
-        elif self.text is not None or self.captured_sha256 is not None:
-            raise ValueError("absent correction contains captured content")
-        return self
-
-
-class Correction(_Content):
-    body_sha256: Sha256 | None = None
-
-
-class ReplyCapture(_Content):
-    body_sha256: Sha256
-    created_at: Omittable[str] = None
-    updated_at: Omittable[str] = None
-    html_url: Omittable[str] = None
-    in_reply_to_id: Omittable[Identity] = None
-
-
-class RunLabelPayload(StrictModel):
-    type: Literal["run-label"]
-    label: Literal["accepted", "rejected", "contested", "unknown"]
-
-
-class FindingJudgmentPayload(StrictModel):
-    type: Literal["finding-judgment"]
-    disposition: Literal["accepted", "rejected", "ambiguous", "unanswered", "missing", "unknown"]
-    rationale: Identity
-    record_id: Sha256 | None = None
-
-
-class EnrichmentPayload(StrictModel):
-    type: Literal["enrichment"]
-    kind: Literal["pr", "base"]
-    evidence: EvidenceSection[JsonValue]
-
-
-class HarvestAnnotation(StrictModel):
-    labels: list[str]
-    pr_state: str | None
-    valid_at: str | None
-    evidence_sha: str | None
-    rubric_json: str | None
-    reply_classifier_version: str | None
-    reply_evidence_digest: Sha256 | None
-
-
-class HarvestAnnotationPayload(StrictModel):
-    type: Literal["harvest-annotation"]
-    annotation: HarvestAnnotation
-    labeler_policy_version: Identity
-
-
-type ObservationPayload = Annotated[
-    RunLabelPayload | FindingJudgmentPayload | EnrichmentPayload | HarvestAnnotationPayload, Field(discriminator="type")
-]
-
-
-class Observation(StrictModel):
-    """One immutable ``daydream.observation.v4`` judgment, annotation or enrichment of a captured run."""
-
-    schema_version: Literal["daydream.observation.v4"]
-    observation_id: Identity
-    run_id: Identity
-    item_uid: str | None = None
-    valid_at: str
-    observed_at: str
-    source: Identity
-    author: Identity
-    role: Literal["rater", "adjudicator", "model-suggested", "automatic"]
-    policy_version: Identity
-    rubric_version: Identity
-    classifier_version: str | None = None
-    evidence_digest: Sha256
-    semantic_evidence: JsonValue
-    correction: Correction | None = None
-    reply_captures: Omittable[list[ReplyCapture]] = None
-    evidence_digest_scheme: Omittable[Literal["canonical-json-v1", "reply-evidence-v1"]] = None
-    review_required: Omittable[bool] = None
-    payload: ObservationPayload
-
-    @model_validator(mode="after")
-    def _bound(self) -> Self:
-        timestamp(self.valid_at)
-        timestamp(self.observed_at)
-        captures = self.reply_captures or []
-        contents: list[_Content] = [*([self.correction] if self.correction else []), *captures]
-        if len({capture.source_reply_id for capture in captures}) != len(captures):
-            raise ValueError("duplicate source reply capture")
-        reply_bound = self.evidence_digest_scheme == "reply-evidence-v1"
-        if captures and (self.payload.type != "finding-judgment" or not reply_bound):
-            raise ValueError("reply captures require source-bound finding evidence")
-        evidence = self.semantic_evidence
-        if reply_bound:
-            if not isinstance(evidence, list) or not all(isinstance(reply, dict) for reply in evidence):
-                raise ValueError("reply semantic evidence must be a list of objects")
-            replies: list[dict[str, Any]] = [reply for reply in evidence if isinstance(reply, dict)]
-            expected = reply_evidence_digest(replies)
-            for content in contents:
-                matching = [
-                    reply
-                    for reply in replies
-                    if str(reply.get("reply_id", reply.get("id", ""))) == content.source_reply_id
-                ]
-                if len(matching) != 1 or matching[0].get("body_sha256") != getattr(content, "body_sha256", None):
-                    raise ValueError("correction conflicts with source evidence")
-        else:
-            expected = semantic_evidence_digest(evidence)
-        if expected != self.evidence_digest:
-            raise ValueError("semantic evidence digest mismatch")
-        if self.payload.type == "finding-judgment":
-            if evidence is None or not self.item_uid:
-                raise ValueError("finding judgment requires evidence and an item target")
-        elif self.item_uid is not None:
-            raise ValueError("run-level observation cannot target a finding")
-        if self.role in ("rater", "adjudicator") and MODEL_AUTHOR_RE.search(self.author):
-            raise ValueError("model author cannot hold a human role")
-        return self
-
-
-class SnapshotMember(StrictModel):
-    identity: Identity
-    record_digest: Sha256
-    shard: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}\.jsonl$")]
-    shard_digest: Sha256
-
-
-class SnapshotSource(StrictModel):
-    repository: Identity
-    revision: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{40}$")]
-    manifest_sha256: Sha256 | None
-
-
-class Snapshot(StrictModel):
-    """Observe-time membership pinned by content digests; valid-time only controls eligibility."""
-
-    schema_version: Literal["daydream.snapshot.v2"]
-    snapshot_id: Sha256
-    observed_before: str
-    valid_before: str | None
-    runs: list[SnapshotMember]
-    observations: list[SnapshotMember]
-    source: SnapshotSource | None
-
-    @model_validator(mode="after")
-    def _unique(self) -> Self:
-        timestamp(self.observed_before)
-        if self.valid_before is not None:
-            timestamp(self.valid_before)
-        for members in (self.runs, self.observations):
-            if len({member.identity for member in members}) != len(members):
-                raise ValueError("duplicate snapshot members")
-        return self
-
-
-def _parse_typed(
-    raw: Mapping[str, Any] | str | bytes,
-    model: type[Observation | Snapshot],
-    version: str,
-    name: str,
-) -> Record:
-    """Decode, version-gate and validate ``raw``, returning its canonical value."""
-    with invalid(name):
-        value = json.loads(raw) if isinstance(raw, (str, bytes)) else dict(raw)
-    if not isinstance(value, dict) or value.get("schema_version") != version:
-        raise InvalidRecord(f"invalid {name}: {'schema_version' if isinstance(value, dict) else 'record'}")
-    with invalid(name):
-        JSON.validate_python(value)
-        model.model_validate(value)
-        if value.get("role") == "model-suggested":
-            value["review_required"] = True
-        return dict(json.loads(canonical_json(value)))
-
-
-def parse_observation(raw: Mapping[str, Any] | str | bytes) -> Record:
-    return _parse_typed(raw, Observation, OBSERVATION_SCHEMA_VERSION, "ObservationRecord")
-
-
-def parse_snapshot(raw: Mapping[str, Any] | str | bytes) -> Record:
-    return _parse_typed(raw, Snapshot, SNAPSHOT_SCHEMA_VERSION, "Snapshot")
-
-
-def validate_record_targets(runs: Sequence[Record], observations: Sequence[Record]) -> None:
-    """Validate observation references against a complete collection of typed runs."""
-    targets = {
-        run["run_id"]: {item["item_uid"] for item in (run["findings"]["value"] or {}).get("items", [])} for run in runs
-    }
-    for record in observations:
-        items = targets.get(record["run_id"])
-        if items is None:
-            raise StoreError("unknown_run_reference")
-        if record.get("item_uid") is not None and record["item_uid"] not in items:
-            raise StoreError("orphan_finding_reference")
-
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
 @dataclass(frozen=True)
 class SnapshotRecords:
@@ -282,6 +41,8 @@ class SnapshotRecords:
     observations: tuple[Record, ...]
     eligible_observations: tuple[Record, ...]
     diagnostics: tuple[str, ...] = ()
+
+_REPOSITORY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 
 def _sha(value: bytes) -> str:
@@ -299,29 +60,29 @@ class LocalRecordStore:
 
     def commit_run(
         self,
-        record: Mapping[str, Any] | str | bytes | os.PathLike[str],
-        documents: Iterable[Mapping[str, Any]] | None = None,
+        record: RawRecord,
+        documents: Iterable[Mapping[str, object]] | None = None,
     ) -> CommitResult:
         """Commit one immutable run through the core shard protocol; an identical retry is a no-op."""
         self._check_size(record)
         return commit_run(self.root, record, documents, max_record_bytes=self.max_record_bytes)
 
-    def append_observation(self, record: Mapping[str, Any] | str | bytes) -> CommitResult:
+    def append_observation(self, record: Mapping[str, object] | str | bytes) -> CommitResult:
         """Append history without overwriting prior decisions or source evidence."""
-        parsed = self._parse(record, run=False)
+        parsed = self._parse(record, parse_observation)
         identity = parsed["observation_id"]
         data = self._payload(parsed)
         with store_lock(self.root) as diagnostics:
             path = self.root / "observations" / record_name(identity)
             if path.exists():
                 previous = self._read_bytes(path)
-                self._parse(previous, run=False)
+                self._parse(previous, parse_observation)
                 if previous == data:
-                    return CommitResult(identity, _sha(data[:-1]), False, diagnostics)
+                    return CommitResult(identity, _sha(data[:-1]), committed=False, diagnostics=diagnostics)
                 raise StoreError("immutable_identity_conflict")
             self._validate_target(parsed)
             self._atomic_write(path, data)
-            return CommitResult(identity, _sha(data[:-1]), True, diagnostics)
+            return CommitResult(identity, _sha(data[:-1]), committed=True, diagnostics=diagnostics)
 
     def read_records(self) -> dict[str, tuple[Record, ...]]:
         """Read all validated current history without applying a temporal cutoff."""
@@ -349,7 +110,7 @@ class LocalRecordStore:
             raise StoreError("persistence_failed") from None
 
     def record_download_source(
-        self, source: Mapping[str, Any], *, runs: Sequence[Record], observations: Sequence[Record]
+        self, source: Mapping[str, object], *, runs: Sequence[Record], observations: Sequence[Record]
     ) -> None:
         """Persist download provenance only while exact validated membership still matches."""
         with store_lock(self.root):
@@ -374,12 +135,13 @@ class LocalRecordStore:
             return None
         try:
             value = json.loads(self._read_bytes(path))
-            if not isinstance(value, dict) or not re.fullmatch(
-                r"[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*", str(value.get("repository"))
-            ):
-                raise ValueError
+        except ValueError, RecursionError:
+            raise StoreError("invalid_download_source") from None
+        if not isinstance(value, dict) or not _REPOSITORY.fullmatch(str(value.get("repository"))):
+            raise StoreError("invalid_download_source")
+        try:
             return SnapshotSource.model_validate({key: value.get(key) for key in SnapshotSource.model_fields})
-        except ValueError, UnicodeError, RecursionError:
+        except ValueError:
             raise StoreError("invalid_download_source") from None
 
     def _check_size(self, value: object) -> None:
@@ -391,10 +153,10 @@ class LocalRecordStore:
         if isinstance(value, bytes) and len(value) > self.max_record_bytes:
             raise StoreError("record_too_large")
 
-    def _parse(self, value: Any, *, run: bool) -> Record:  # noqa: ANN401 - untrusted input
+    def _parse[V: Mapping[str, object] | str | bytes](self, value: V, parse: Callable[[V], Record]) -> Record:
         self._check_size(value)
         try:
-            return parse_run(value) if run else parse_observation(value)
+            return parse(value)
         except REJECTED:
             raise StoreError("invalid_or_unknown_record_schema") from None
 
@@ -442,7 +204,7 @@ class LocalRecordStore:
             _sha(data) != expected["shard_digest"] or _sha(data[:-1]) != expected["record_digest"]
         ):
             raise StoreError("snapshot_record_digest_mismatch")
-        record = self._parse(data, run=kind == "runs")
+        record = self._parse(data, parse_run if kind == "runs" else parse_observation)
         identity = record["run_id" if kind == "runs" else "observation_id"]
         if path.name != record_name(identity) or (expected is not None and identity != expected["identity"]):
             raise StoreError("conflicting_record_identity")
@@ -519,22 +281,7 @@ class LocalRecordStore:
         if not isinstance(raw_id, str) or not re.fullmatch(r"[0-9a-f]{64}", raw_id):
             raise StoreError("invalid_snapshot_identity")
         with store_lock(self.root) as diagnostics:
-            path = self.root / "snapshots" / (snapshot_id + ".jsonl")
-            if not path.exists():
-                raise StoreError("unknown_snapshot")
-            try:
-                value = json.loads(self._read_bytes(path))
-                if not isinstance(value, dict) or "diagnostics" in value:
-                    raise StoreError("malformed_snapshot")
-                if value.pop("snapshot_id") != snapshot_id or _sha(canonical_json(value).encode()) != snapshot_id:
-                    raise StoreError("snapshot_digest_mismatch")
-                if value["schema_version"] != SNAPSHOT_SCHEMA_VERSION:
-                    raise StoreError("unknown_snapshot_schema")
-                pinned = parse_snapshot({"snapshot_id": snapshot_id, **value})
-            except (TypeError, KeyError, ValueError, RecursionError) as error:
-                if isinstance(error, StoreError):
-                    raise
-                raise StoreError("malformed_snapshot") from None
+            pinned = self._pinned(snapshot_id)
             runs = tuple(
                 self._load("runs", self.root / "runs" / member["shard"], member)[1] for member in pinned["runs"]
             )
@@ -542,15 +289,12 @@ class LocalRecordStore:
                 self._load("observations", self.root / "observations" / member["shard"], member)[1]
                 for member in pinned["observations"]
             )
-        selected_runs = {run["run_id"]: run for run in runs}
         cutoff = timestamp(pinned["observed_before"])
-        if any(timestamp(run["captured_at"]) > cutoff for run in runs):
+        run_ids = {run["run_id"] for run in runs if timestamp(run["captured_at"]) <= cutoff}
+        if len(run_ids) != len(runs) or any(timestamp(record["observed_at"]) > cutoff for record in observations):
             raise StoreError("snapshot_temporal_membership_conflict")
-        for record in observations:
-            if timestamp(record["observed_at"]) > cutoff:
-                raise StoreError("snapshot_temporal_membership_conflict")
-            if record["run_id"] not in selected_runs:
-                raise StoreError("orphan_snapshot_observation")
+        if any(record["run_id"] not in run_ids for record in observations):
+            raise StoreError("orphan_snapshot_observation")
         validate_record_targets(runs, observations)
         valid_cutoff = timestamp(pinned["valid_before"]) if pinned["valid_before"] else None
         eligible = tuple(
@@ -558,21 +302,24 @@ class LocalRecordStore:
         )
         return SnapshotRecords({**pinned, "diagnostics": diagnostics}, runs, observations, eligible, diagnostics)
 
-
-__all__ = [
-    "AbsentEvidence",
-    "AvailableEvidence",
-    "CommitResult",
-    "LocalRecordStore",
-    "Observation",
-    "Snapshot",
-    "SnapshotRecords",
-    "StoreError",
-    "parse_observation",
-    "parse_run",
-    "parse_snapshot",
-    "record_name",
-    "reply_evidence_digest",
-    "semantic_evidence_digest",
-    "validate_record_targets",
-]
+    def _pinned(self, snapshot_id: str) -> Record:
+        """Load a saved snapshot whose content still hashes to ``snapshot_id``."""
+        path = self.root / "snapshots" / (snapshot_id + ".jsonl")
+        if not path.exists():
+            raise StoreError("unknown_snapshot")
+        try:
+            value = json.loads(self._read_bytes(path))
+        except StoreError:
+            raise
+        except ValueError, RecursionError:
+            raise StoreError("malformed_snapshot") from None
+        if not isinstance(value, dict) or "diagnostics" in value or not {"snapshot_id", "schema_version"} <= set(value):
+            raise StoreError("malformed_snapshot")
+        if value.pop("snapshot_id") != snapshot_id or _sha(canonical_json(value).encode()) != snapshot_id:
+            raise StoreError("snapshot_digest_mismatch")
+        if value["schema_version"] != SNAPSHOT_SCHEMA_VERSION:
+            raise StoreError("unknown_snapshot_schema")
+        try:
+            return parse_snapshot({"snapshot_id": snapshot_id, **value})
+        except REJECTED:
+            raise StoreError("malformed_snapshot") from None

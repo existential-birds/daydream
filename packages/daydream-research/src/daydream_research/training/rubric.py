@@ -12,10 +12,9 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, InstanceOf
 
 from daydream.repo_config import StrictModel
+from daydream_research.training.applied_signals import FixAppliedSignal, LocalCommitAppliedSignal
 from daydream_research.training.labeler_signals import (
     CommentResolutionSignal,
-    FixAppliedSignal,
-    LocalCommitAppliedSignal,
     PerFindingResolution,
     PRMergeSignal,
     resolution_to_dict,

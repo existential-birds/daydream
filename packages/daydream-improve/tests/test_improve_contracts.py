@@ -10,21 +10,25 @@ import httpx
 import pytest
 from conftest import RECON_COMMANDS, authored_plan, finding, make_state
 from daydream_improve import audit
-from daydream_improve.audit import ground, package, triage
-from daydream_improve.models import AssemblyIssue, AuditFinding, Finding, PlanAuthoring, ReconCommand, member_id
+from daydream_improve.audit import ground, triage
+from daydream_improve.coverage import Coverage, build_partitions, group_partitions
+from daydream_improve.models import AuditFinding, Finding, PlanAuthoring, ReconCommand, member_id
 from daydream_improve.orchestrator import ImproveAuditMode, ImprovePlanMode, command
 from daydream_improve.plans import assess, description_finding, parse_selection
 from daydream_improve.publish import ImprovePublishError, IssuePublisher, markers
-from daydream_improve.recon import Coverage, build_partitions, enumerate_commands, group_partitions, validate_commands
+from daydream_improve.recon import enumerate_commands, validate_commands
 from daydream_improve.render import render_plan
+from daydream_improve.services import Service
+from daydream_improve.state import ReconResult
+from daydream_improve.work_packages import package
 
-from daydream.services import Service
 from daydream.system1 import ClientConfig, GateThresholds, System1Client, System1Config
 
 if TYPE_CHECKING:
+    from daydream_improve.outcomes import AssemblyIssue
     from daydream_improve.state import ImproveState
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 
 def _command(**overrides: Any) -> dict[str, Any]:  # noqa: ANN401
@@ -95,7 +99,7 @@ def test_grounding_requires_confined_in_range_evidence_and_identity_resists_rewo
     (tmp_path / "apps").mkdir()
     (tmp_path / "apps" / "a.py").write_text("one\ntwo\n")
     (tmp_path / "escape.py").symlink_to(tmp_path.parent / "outside.py")
-    state = make_state(tmp_path, services=[Service("apps", Path("apps"), "test")])
+    state = make_state(tmp_path, recon=ReconResult(services=[Service("apps", Path("apps"), "test")]))
     raw = AuditFinding.model_validate(finding("Leak", "apps/a.py", evidence=["`apps/a.py:2` returns the token"],
                                               reuse_target="not a target", maintenance_signals=["dead_code"] * 2))
     grounded = ground(raw, "security", state)
@@ -142,7 +146,7 @@ def _issues(output: object, selected: Finding, state: ImproveState) -> list[Asse
 
 
 def test_plan_checks_report_every_issue_with_its_stage(improve_repo: Path) -> None:
-    state = make_state(improve_repo, commands=[ReconCommand.model_validate(RECON_COMMANDS[0])])
+    state = make_state(improve_repo, recon=ReconResult(commands=[ReconCommand.model_validate(RECON_COMMANDS[0])]))
     selected = description_finding("name the billing constant")
     spelled = authored_plan(selected.member_ids)
     spelled["scope"]["existing_paths"][0]["path"] = "./apps/billing/api.py"  # the excerpt cites the bare spelling
@@ -201,7 +205,7 @@ def test_test_plan_modes_gate_coverage_claims(improve_repo: Path) -> None:
 
 def test_secrets_never_reach_a_rendered_plan(improve_repo: Path) -> None:
     (improve_repo / "apps" / "billing" / "api.py").write_text('API_TOKEN = "ghp_abcdefghijklmnop1234"\n')
-    state = make_state(improve_repo, commands=[ReconCommand.model_validate(RECON_COMMANDS[0])])
+    state = make_state(improve_repo, recon=ReconResult(commands=[ReconCommand.model_validate(RECON_COMMANDS[0])]))
     selected = description_finding("rotate sk-livesecretvalue123456")
     plan = assess(authored_plan(selected.member_ids, title="Rotate the sk-livesecretvalue123456 key",
                                 context_excerpts=[{
@@ -225,7 +229,7 @@ def _issue(number: int, package_id: str, members: tuple[str, ...] = ()) -> dict[
             "html_url": f"https://github.com/acme/widgets/issues/{number}"}
 
 
-def test_issue_publication_is_idempotent_and_refuses_partial_overlap(fake_gh: FakeGh, tmp_path: Path) -> None:
+def test_issue_publication_is_idempotent_and_refuses_partial_overlap(fake_gh: FakeGitHubClient, tmp_path: Path) -> None:
     plan = tmp_path / "001-plan.md"
     plan.write_text("# Plan\n")
     with pytest.raises(ImprovePublishError, match="identities"):

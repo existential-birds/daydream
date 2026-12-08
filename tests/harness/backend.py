@@ -1,42 +1,30 @@
-"""Recording Backend fake for orchestration tests.
-
-Each execute consumes one scripted turn; the final turn repeats. Turns contain
-events and exceptions, allowing partial output before failure. Schema matching
-and responders support fan-out independent of completion order. Prompt-based
-review/fix routing belongs to StubBackend."""
+"""Recording Backend fake: each execute consumes one scripted turn (the last repeats) of events and exceptions."""
 
 from __future__ import annotations
 
 import inspect
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Sequence
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from daydream import agent
 from daydream.backends import AgentEvent, AgentRequest, BackendCapabilities, InputTransport, ResultEvent
 from daydream.retry import RetryPolicy, retry_policy_from_environment
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 Turn = Sequence[AgentEvent | BaseException]
 
-# A per-call hook: returns a ``Turn`` to yield, an async iterator to stream,
-# ``None`` to fall through to schema/script selection, or an awaitable of any
-# of those (awaited before the turn — the rendezvous shape).
-Responder = Callable[..., "Turn | AsyncIterator[AgentEvent] | None | Awaitable[Any]"]
+# A per-call hook returning a turn, an async iterator, None (use the script), or an awaitable of those.
+Responder = Callable[..., "Turn | AsyncIterator[AgentEvent] | Awaitable[Any] | None"]
 
-# The default turn: a bare terminal ResultEvent. This is what the ~20 fakes that
-# only existed to satisfy the protocol (model-line spies, minimal runner stubs)
-# yielded.
 _DEFAULT_TURN: Turn = (ResultEvent(structured_output=None, continuation=None),)
 
 
 def harness_capabilities(backend: object) -> BackendCapabilities:
-    """Capabilities a fake declares through plain attributes, so tests can toggle them per instance.
-
-    ``retry_policy`` wins; otherwise ``retry_attempts``/``retry_base_delay_s``/``retry_max_delay_s``
-    fill in the ambient policy, as the production defaults would.
-    """
+    """Capabilities from plain attributes; ``retry_policy`` wins over ``retry_*`` overrides of the ambient policy."""
     retry = getattr(backend, "retry_policy", None)
     if retry is None:
         ambient = retry_policy_from_environment(os.environ, backend="default")
@@ -55,7 +43,7 @@ def harness_capabilities(backend: object) -> BackendCapabilities:
 
 def scripted_agent(run: Callable[..., Awaitable[tuple[Any, Any, Any]]]) -> SimpleNamespace:
     """An ``agent`` module stand-in whose fake ``run_agent`` returns ``(output, continuation, stop)``."""
-    async def run_agent(*args: Any, **kwargs: Any) -> agent.AgentOutcome:
+    async def run_agent(*args: object, **kwargs: object) -> agent.AgentOutcome:
         output, continuation, stop = await run(*args, **kwargs)
         return (agent.Completed(output, continuation) if stop is None
                 else agent.Stopped(stop, output, continuation))
@@ -63,40 +51,21 @@ def scripted_agent(run: Callable[..., Awaitable[tuple[Any, Any, Any]]]) -> Simpl
     return SimpleNamespace(run_agent=run_agent, console=agent.console, stop_of=agent.stop_of)
 
 
-def turn_arguments(request: AgentRequest, *, host: bool = False) -> dict[str, Any]:
-    """A request as the keyword arguments the fakes record; ``host`` adds instructions and the binding."""
-    arguments: dict[str, Any] = {"output_schema": request.schema, "continuation": request.continuation,
-                                 "read_only": request.read_only, "persist_session": request.persist_session}
-    if host:
-        arguments.update(review_instructions=request.instructions, host_tools=request.host_tools)
-    return arguments
-
-
 class ScriptedBackend:
-    """Record execute arguments in calls and expose ordered prompt, schema and
-    read-only projections. Count cancellation separately."""
+    """Record execute arguments in ``calls`` and count cancellation separately."""
 
     input_transport = InputTransport.EXACT_PATHS
 
     def __init__(self, script: Sequence[Turn] | None = None, *, events: Turn | None = None,
-        responses_by_schema: Sequence[tuple[dict[str, Any] | None, Turn]] | None = None,
-        responder: Responder | None = None, model: str | None = "test-model", fanout_concurrency: int = 4, **attrs: Any,
+        responder: Responder | None = None, model: str | None = "test-model", fanout_concurrency: int = 4,
+        **attrs: object,
     ) -> None:
-        """Choose either per-call script turns or an events turn repeated on every call.
-
-        Selection order: responder, first equal non-None schema, None-schema fallback,
-        then script. Schemas compare by equality without hashing. A responder receives
-        all seven execute arguments and may return a turn, async iterator, None, or an
-        awaitable of those. Async iterators close with their consumer. With no script,
-        emit a bare ResultEvent. Extra attrs advertise optional Backend capabilities."""
+        """``script`` turns per call or ``events`` every call; a responder goes first; attrs set capabilities."""
         if script is not None and events is not None:
             raise ValueError("pass either script= or events=, not both")
         if events is not None:
             script = [events]
         self._script: list[Turn] = [list(turn) for turn in script] if script else [list(_DEFAULT_TURN)]
-        self._responses_by_schema: list[tuple[dict[str, Any] | None, Turn]] = [
-            (schema, list(turn)) for schema, turn in (responses_by_schema or [])
-        ]
         self._responder = responder
         self.model: Any = model
         self.fanout_concurrency = fanout_concurrency
@@ -104,8 +73,6 @@ class ScriptedBackend:
             setattr(self, name, value)
         self.calls: list[dict[str, Any]] = []
         self.cancel_calls = 0
-
-    # --- Observables ---------------------------------------------------------
 
     @property
     def call_count(self) -> int:
@@ -116,47 +83,26 @@ class ScriptedBackend:
         return [call["prompt"] for call in self.calls]
 
     @property
-    def last_prompt(self) -> str:
-        """The most recent prompt, or ``""`` if never called."""
-        return self.calls[-1]["prompt"] if self.calls else ""
-
-    @property
-    def schemas(self) -> list[dict[str, Any] | None]:
-        return [call["output_schema"] for call in self.calls]
-
-    @property
     def read_only_calls(self) -> list[bool]:
         return [call["read_only"] for call in self.calls]
-
-    # --- Backend surface -----------------------------------------------------
 
     capabilities = property(harness_capabilities)
 
     def bind_review_context(self, _original_source: Path) -> dict[str, object]:
         return {"configuration_identity": "0" * 64}
 
-    async def execute(self, cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent, None]:
+    async def execute(self, cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
         prompt, output_schema, continuation = request.prompt, request.schema, request.continuation
         read_only, persist_session = request.read_only, request.persist_session
         self.calls.append({"cwd": cwd, "prompt": prompt, "output_schema": output_schema, "continuation": continuation,
-                "read_only": read_only, "persist_session": persist_session, "request": request,
-            }
-        )
-        index = min(len(self.calls) - 1, len(self._script) - 1)
+                           "read_only": read_only, "persist_session": persist_session, "request": request})
         responded: Any = None
         if self._responder is not None:
-            responded = self._responder(
-                cwd, prompt, output_schema, continuation, read_only, persist_session
-            )
+            responded = self._responder(cwd, prompt, output_schema, continuation, read_only, persist_session)
             if inspect.isawaitable(responded):
                 responded = await responded
         if responded is None:
-            turn = self._turn_for_schema(output_schema)
-            if turn is None:
-                turn = self._script[index]
-            async for item in self._raise_or_yield(turn):
-                yield item
-            return
+            responded = self._script[min(len(self.calls), len(self._script)) - 1]
         if isinstance(responded, AsyncIterator):
             try:
                 async for event in responded:
@@ -171,22 +117,10 @@ class ScriptedBackend:
 
     @staticmethod
     async def _raise_or_yield(turn: Iterable[AgentEvent | BaseException]) -> AsyncIterator[AgentEvent]:
-        """Raise scripted exceptions at their exact position in either selected or
-        responder-provided turns."""
         for item in turn:
             if isinstance(item, BaseException):
                 raise item
             yield item
-
-    def _turn_for_schema(self, output_schema: dict[str, Any] | None) -> Turn | None:
-        """Select the first equal schema, then the None-key fallback; otherwise use the script."""
-        for schema, turn in self._responses_by_schema:
-            if schema is not None and schema == output_schema:
-                return turn
-        for schema, turn in self._responses_by_schema:
-            if schema is None:
-                return turn
-        return None
 
     async def cancel(self) -> None:
         self.cancel_calls += 1

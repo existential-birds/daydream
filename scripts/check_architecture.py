@@ -14,8 +14,8 @@ Every check compares the live tree against ``scripts/architecture_baseline.json`
      unreachable code (exempting dataclass/Pydantic/TypedDict fields) so tests cannot shield
      dead production abstractions.
 
-Legacy violations are capped at their recorded ceilings and may only shrink via
-``--shrink-baseline``; any new or worsened violation fails with remediation text.
+Legacy violations are capped at their recorded ceilings (the baseline is empty: fix,
+never allowlist); any new or worsened violation fails with remediation text.
 """
 
 from __future__ import annotations
@@ -52,6 +52,14 @@ ALLOWED_EXTERNAL_SEAM_PROTOCOLS = frozenset(
         "daydream/backends/__init__.py::Backend",
         "daydream/backends/__init__.py::AgentEventStream",
         "daydream/observability/config.py::TraceExporterFactory",
+    }
+)
+# Stdlib/third-party override hooks the framework calls by name, which vulture cannot see.
+ALLOWED_FRAMEWORK_OVERRIDES = frozenset(
+    {
+        "daydream/github_app.py::method::do_GET",
+        "daydream/github_app.py::method::log_message",
+        "daydream/observability/runtime.py::method::on_end",
     }
 )
 
@@ -103,18 +111,6 @@ class ScanSnapshot:
     single_impl_protocols: list[str] = field(default_factory=list)
     test_private_imports: list[str] = field(default_factory=list)
     vulture_prod_unused: list[str] = field(default_factory=list)
-
-    def to_json_dict(self) -> dict[str, object]:
-        return {
-            "file_loc": dict(sorted(self.file_loc.items())),
-            "function_loc": dict(sorted(self.function_loc.items())),
-            "jsonschema_imports": sorted(set(self.jsonschema_imports)),
-            "raw_schema_dicts": sorted(set(self.raw_schema_dicts)),
-            "optional_soup_dataclasses": sorted(set(self.optional_soup_dataclasses)),
-            "single_impl_protocols": sorted(set(self.single_impl_protocols)),
-            "test_private_imports": sorted(set(self.test_private_imports)),
-            "vulture_prod_unused": sorted(set(self.vulture_prod_unused)),
-        }
 
     @classmethod
     def from_json_dict(cls, raw: dict[str, object]) -> ScanSnapshot:
@@ -339,15 +335,17 @@ def _record_schema_assignment(rel: str, node: ast.Assign | ast.AnnAssign, snapsh
         snapshot.raw_schema_dicts.append(f"{rel}::{name}")
 
 
-def _scan_prod_node(rel: str, node: ast.AST, snapshot: ScanSnapshot, classes: list[_ClassSurface]) -> None:
+def _jsonschema_imports(rel: str, node: ast.AST) -> list[str]:
     if isinstance(node, ast.Import):
-        for alias in node.names:
-            if _is_jsonschema_module(alias.name):
-                snapshot.jsonschema_imports.append(f"{rel}::{alias.name}")
-    elif isinstance(node, ast.ImportFrom):
-        if _is_jsonschema_module(node.module):
-            snapshot.jsonschema_imports.append(f"{rel}::{node.module}")
-    elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+        return [f"{rel}::{alias.name}" for alias in node.names if _is_jsonschema_module(alias.name)]
+    if isinstance(node, ast.ImportFrom) and _is_jsonschema_module(node.module):
+        return [f"{rel}::{node.module}"]
+    return []
+
+
+def _scan_prod_node(rel: str, node: ast.AST, snapshot: ScanSnapshot, classes: list[_ClassSurface]) -> None:
+    snapshot.jsonschema_imports.extend(_jsonschema_imports(rel, node))
+    if isinstance(node, (ast.Assign, ast.AnnAssign)):
         _record_schema_assignment(rel, node, snapshot)
     elif isinstance(node, ast.ClassDef):
         classes.append(_class_surface(rel, node))
@@ -426,11 +424,10 @@ def _scan_prod_vulture(root: Path) -> list[str]:
         raise ArchitectureCheckError(f"prod-only vulture scan failed with exit code {scanner.exit_code}")
     entries: set[str] = set()
     for item in scanner.get_unused_code(min_confidence=VULTURE_MIN_CONFIDENCE):
-        if item.typ not in VULTURE_PROD_TYPES:
-            continue
         rel = Path(item.filename).resolve().relative_to(resolved_root).as_posix()
         entries.add(f"{rel}::{item.typ}::{item.name}")
-    return sorted(entries)
+    return sorted(entry for entry in entries if entry.split("::")[1] in VULTURE_PROD_TYPES
+                  and entry not in ALLOWED_FRAMEWORK_OVERRIDES)
 
 
 def scan_repository(root: Path) -> ScanSnapshot:
@@ -511,30 +508,8 @@ def compare_against_baseline(current: ScanSnapshot, baseline: ScanSnapshot) -> l
     return violations
 
 
-def shrink_baseline(current: ScanSnapshot, baseline: ScanSnapshot) -> ScanSnapshot:
-    """Return a strictly shrunk baseline; caller must verify zero violations first."""
-    return ScanSnapshot(
-        file_loc={k: min(v, baseline.file_loc[k]) for k, v in current.file_loc.items() if k in baseline.file_loc},
-        function_loc={
-            k: min(v, baseline.function_loc[k]) for k, v in current.function_loc.items() if k in baseline.function_loc
-        },
-        jsonschema_imports=sorted(set(current.jsonschema_imports) & set(baseline.jsonschema_imports)),
-        raw_schema_dicts=sorted(set(current.raw_schema_dicts) & set(baseline.raw_schema_dicts)),
-        optional_soup_dataclasses=sorted(
-            set(current.optional_soup_dataclasses) & set(baseline.optional_soup_dataclasses)
-        ),
-        single_impl_protocols=sorted(set(current.single_impl_protocols) & set(baseline.single_impl_protocols)),
-        test_private_imports=sorted(set(current.test_private_imports) & set(baseline.test_private_imports)),
-        vulture_prod_unused=sorted(set(current.vulture_prod_unused) & set(baseline.vulture_prod_unused)),
-    )
-
-
 def _format_violation(violation: Violation) -> str:
     return f"[arch:{violation.rule}] {violation.location}: {violation.detail}\n  remediation: {violation.remediation}"
-
-
-def _write_baseline(path: Path, snapshot: ScanSnapshot) -> None:
-    path.write_text(json.dumps(snapshot.to_json_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _load_baseline(path: Path) -> ScanSnapshot:
@@ -556,34 +531,18 @@ def _build_parser(default_root: Path) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Enforce Daydream architectural anti-slop ratchets.")
     parser.add_argument("--root", type=Path, default=default_root, help="Repository root to scan.")
     parser.add_argument("--baseline", type=Path, default=None, help="Baseline JSON path.")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--shrink-baseline", action="store_true",
-        help="Shrink/prune removed entries from the baseline; refuses to add or grow any entry.",
-    )
-    mode.add_argument("--init-baseline", action="store_true", help="Create an initial baseline if absent.")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for architecture ratchet verification and baseline shrinking."""
+    """CLI entrypoint for architecture ratchet verification."""
     args = _build_parser(Path(__file__).resolve().parent.parent).parse_args(argv)
     root: Path = args.root.resolve()
     baseline_path: Path = (
         args.baseline.resolve() if args.baseline is not None else root / "scripts" / "architecture_baseline.json"
     )
-    if args.init_baseline and baseline_path.exists():
-        print(
-            f"[arch:error] refusing --init-baseline: {baseline_path} already exists; use --shrink-baseline",
-            file=sys.stderr,
-        )
-        return 2
     try:
         current = scan_repository(root)
-        if args.init_baseline:
-            _write_baseline(baseline_path, current)
-            print(f"Initialized architecture baseline at {baseline_path}")
-            return 0
         baseline = _load_baseline(baseline_path)
     except (ArchitectureCheckError, SyntaxError, OSError) as exc:
         print(f"[arch:error] {exc}", file=sys.stderr)
@@ -595,10 +554,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(_format_violation(violation), file=sys.stderr)
         print(f"\nFound {len(violations)} architectural ratchet violation(s).", file=sys.stderr)
         return 1
-
-    if args.shrink_baseline:
-        _write_baseline(baseline_path, shrink_baseline(current, baseline))
-        print(f"Shrank architecture baseline at {baseline_path}")
     return 0
 
 

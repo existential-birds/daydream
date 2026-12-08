@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from daydream_research.store import reply_evidence_digest
+from daydream_research.observation import reply_evidence_digest
 
 # Reply-labeling and evidence-digest version axes evolve independently.
 RUBRIC_SCHEMA_VERSION = "980-rubric-r2"

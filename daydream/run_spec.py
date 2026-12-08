@@ -8,12 +8,14 @@ precedence: CLI global > ``[phases.<name>]`` > file global > the packaged table.
 
 from __future__ import annotations
 
+import unicodedata
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, Never
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
 
 from daydream.config import PHASE_DEFAULT_EFFORT, PHASE_DEFAULT_MODELS
-from daydream.producer_provenance import RunTelemetryIdentity
 from daydream.repo_config import PhaseSettings, RepoConfig
 
 if TYPE_CHECKING:
@@ -40,9 +42,6 @@ class Unattended:
     """Never prompt: each gate takes ``assume`` or its safe default."""
 
     assume: Assume | None = None
-
-
-type InteractionMode = Interactive | Unattended
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -86,9 +85,6 @@ class NoArchive:
     """Keep run evidence in private storage only."""
 
 
-type ArchiveMode = DumpBundle | NoArchive
-
-
 @dataclass(frozen=True)
 class PinnedRepo:
     """Record and publish against ``owner/repo``, never discovering another."""
@@ -98,15 +94,12 @@ class PinnedRepo:
 
 @dataclass(frozen=True)
 class DiscoverRepo:
-    """After session authentication, ask gh for the base repository and the branch's open PR (the CLI)."""
+    """After session authentication, ask GitHub for the base repository and the branch's open PR (the CLI)."""
 
 
 @dataclass(frozen=True)
 class LocalRepo:
     """Resolve provenance from the local checkout only, without remote discovery (embedders)."""
-
-
-type RepoProvenance = PinnedRepo | DiscoverRepo | LocalRepo
 
 
 @dataclass(frozen=True)
@@ -134,12 +127,12 @@ class FixLoopMode:
     copy: tuple[Path, ...] = ()
 
 
-class FlowMode(ABC):
+class FlowMode[SessionT = Never, ArtifactsT = Never](ABC):
     """A mode whose orchestrator ships in another package; the runner still owns its workspace and evidence.
 
-    ``flow`` is the recorded flow label. ``allow_unborn`` admits an unborn checkout, and
-    ``models_in_snapshot`` keeps the public checkout visible because every model turn runs
-    in the flow's own snapshot. The packaged tables stand in for the core phase defaults.
+    ``run`` receives the runner's ``RunSession`` and ``RunArtifacts`` (typed ``Never`` here to avoid an
+    import cycle). ``allow_unborn`` admits an unborn checkout; ``models_in_snapshot`` keeps the public
+    checkout visible because every model turn runs in the flow's own snapshot; the tables replace core defaults.
     """
 
     flow: ClassVar[str]
@@ -153,12 +146,7 @@ class FlowMode(ABC):
         return False
 
     @abstractmethod
-    async def run(self, session: Any, run_artifacts: Any) -> int:  # noqa: ANN401 - see below
-        """Run the flow inside the runner-owned session and return its exit code.
-
-        The runner passes its ``RunSession`` and run artifacts. Those modules import this one, so
-        the parameters stay unnamed here and each flow annotates its override with the real types.
-        """
+    async def run(self, session: SessionT, run_artifacts: ArtifactsT) -> int: ...
 
 
 type ReviewMode = LocalReviewMode | PRCommentMode | FindingsExportMode | FixLoopMode
@@ -202,6 +190,43 @@ class ReviewOptions:
     approve_on_clean: bool = False
 
 
+def _label(value: str) -> str:
+    if value != value.strip() or any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in value):
+        raise ValueError("labels must be non-blank without surrounding whitespace, control or bidi characters")
+    return value
+
+
+def _nonzero(value: str) -> str:
+    if set(value) == {"0"}:
+        raise ValueError("trace_id must be a non-zero 32-hex OTel trace ID")
+    return value
+
+
+Label = Annotated[str, StringConstraints(min_length=1, max_length=256), AfterValidator(_label)]
+Sha256Hex = Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F]{64}$", to_lower=True)]
+
+
+class ProducerProvenanceOverride(BaseModel):
+    """Explicit executable identity overrides for cloud or packaged runtimes."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    commit: Label | None = None
+    wheel_sha256: Sha256Hex | None = None
+    runtime_sha256: Sha256Hex | None = None
+    install_source: Label | None = None
+
+
+class RunTelemetryIdentity(BaseModel):
+    """Caller-supplied cloud/job telemetry identity correlated across evidence and the line-1 run envelope."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    attempt_id: Label | None = None
+    job_id: Label | None = None
+    trace_id: Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F]{32}$", to_lower=True),
+                        AfterValidator(_nonzero)] | None = None
+    producer: ProducerProvenanceOverride | None = None
+
+
 @dataclass(frozen=True, kw_only=True)
 class EvidenceOptions:
     """Operator evidence routes; ``capture`` commits the run record to the local store at ``store_path``."""
@@ -233,28 +258,31 @@ class RunSpec:
     mode: RunMode = field(default_factory=LocalReviewMode)
     target: Path | None = None
     git: GitTarget = field(default_factory=LocalCheckout)
-    interaction: InteractionMode = field(default_factory=Interactive)
+    interaction: Interactive | Unattended = field(default_factory=Interactive)
     models: ModelChoice = field(default_factory=ModelChoice)
     review: ReviewOptions = field(default_factory=ReviewOptions)
     evidence: EvidenceOptions = field(default_factory=EvidenceOptions)
-    archive: ArchiveMode = field(default_factory=NoArchive)
+    archive: DumpBundle | NoArchive = field(default_factory=NoArchive)
     presentation: Presentation = field(default_factory=Presentation)
-    github: RepoProvenance = field(default_factory=LocalRepo)
+    github: PinnedRepo | DiscoverRepo | LocalRepo = field(default_factory=LocalRepo)
 
     @property
     def findings_out(self) -> Path | None:
-        """The commit-bound findings artifact this run writes, if any."""
         return self.mode.path if isinstance(self.mode, FindingsExportMode) else None
 
     @property
     def pinned_pr(self) -> int | None:
-        """The PR number the operator pinned, if any."""
         return self.git.number if isinstance(self.git, PinnedPRTarget) else None
 
     @property
     def branch(self) -> str | None:
-        """The remote branch selected for an ephemeral worktree, if any."""
+        """The remote branch selected for an ephemeral worktree."""
         return None if isinstance(self.git, LocalCheckout) else self.git.branch
+
+    @property
+    def worktree(self) -> bool:
+        """Whether the operator forced an ephemeral worktree without naming a branch."""
+        return not isinstance(self.git, BranchTarget) and self.git.worktree
 
 
 @dataclass(frozen=True)

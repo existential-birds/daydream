@@ -1,28 +1,27 @@
-"""Real Git helpers and deterministic seed repositories."""
+"""Real Git helpers, seed repositories, no-follow tree snapshots, workflow triggers and signable App keys."""
 
 from __future__ import annotations
 
-import contextlib
+import hashlib
 import os
-import shutil
+import stat
 import subprocess
-import sys
-from collections.abc import Iterator
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from daydream.workspace import WorkContext
 
+if TYPE_CHECKING:
+    from pathlib import Path
 
-def git(repo: Path, *args: str, check: bool = True, env: dict[str, str] | None = None) -> str:
-    """Run a git command in *repo* and return stripped stdout (test helper)."""
-    proc = subprocess.run(  # noqa: S603 - arguments are not user-controlled
-        ["git", *args],  # noqa: S607 - git is a trusted command
-        cwd=repo, capture_output=True, text=True, env={**os.environ, **env} if env else None, check=check,
-    )
-    return proc.stdout.strip()
+type Files = dict[str, str] | dict[str, str | bytes]
+
+
+def git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    env = {**os.environ, **env} if env else None
+    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, env=env, check=True).stdout.strip()
 
 
 def configure_identity(repo: Path) -> None:
@@ -30,8 +29,8 @@ def configure_identity(repo: Path) -> None:
     git(repo, "config", "user.name", "Tester")
 
 
-def commit(repo: Path, message: str, *, env: dict[str, str] | None = None) -> str:
-    git(repo, "commit", "-m", message, env=env)
+def commit(repo: Path, message: str) -> str:
+    git(repo, "commit", "-m", message)
     return git(repo, "rev-parse", "HEAD")
 
 
@@ -39,12 +38,7 @@ def work_context(repo: Path, *, run_id: str) -> WorkContext:
     """A real-HEAD, non-ephemeral ``WorkContext`` for a source checkout."""
     head = git(repo, "rev-parse", "HEAD")
     return WorkContext(repo=repo, source=repo, base_branch="main", base_sha=head, head_branch="main", head_sha=head,
-        is_ephemeral=False, run_id=run_id,
-    )
-
-
-def write_and_stage(repo: Path, name: str, content: str | bytes) -> None:
-    _write_and_stage_files(repo, {name: content})
+                       run_id=run_id)
 
 
 def init_repo(repo: Path) -> None:
@@ -53,101 +47,37 @@ def init_repo(repo: Path) -> None:
     configure_identity(repo)
 
 
-def _write_and_stage_files(repo: Path, files: dict[str, str] | dict[str, str | bytes]) -> None:
-    """Stage the supplied paths together after writing one fixture revision."""
-    for name, content in files.items():
+def repo_with_main(parent: Path, name: str = "repo") -> Path:
+    """``parent/name`` with one initial commit of ``base.txt`` on ``main``."""
+    repo = parent / name
+    init_repo(repo)
+    write_and_stage(repo, "base.txt", "base\n")
+    commit(repo, "initial")
+    return repo
+
+
+def write_and_stage(repo: Path, files: Files | str, content: str | bytes = "") -> None:
+    """Write and stage one ``name, content`` pair or a whole path/content map."""
+    files = {files: content} if isinstance(files, str) else files
+    for name, data in files.items():
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        if isinstance(content, bytes):
-            path.write_bytes(content)
+        if isinstance(data, bytes):
+            path.write_bytes(data)
         else:
-            path.write_text(content)
+            path.write_text(data)
     if files:
         git(repo, "add", "--", *files)
 
 
-def seed_feature_branch(repo: Path, *, base: dict[str, str] | dict[str, str | bytes],
-    feature: dict[str, str] | dict[str, str | bytes], base_message: str = "base",
-    feature_message: str = "feature", base_ref: str | None = None,
-) -> str:
-    """Create main and feature commits from path/content maps; return feature HEAD.
-
-    ``base_ref`` additionally branches the base commit under that name, for callers whose
-    review config resolves ``--base`` against a literal ref rather than a SHA.
-    """
+def seed_feature_branch(repo: Path, *, base: Files, feature: Files) -> str:
+    """Create main and feature commits from path/content maps; return feature HEAD."""
     init_repo(repo)
-    _write_and_stage_files(repo, base)
-    commit(repo, base_message)
-    if base_ref is not None:
-        git(repo, "branch", base_ref)
+    write_and_stage(repo, base)
+    commit(repo, "base")
     git(repo, "checkout", "-b", "feature")
-    _write_and_stage_files(repo, feature)
-    return commit(repo, feature_message)
-
-
-@contextlib.contextmanager
-def install_diff_base_git_shim(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, mode: str, head: str,
-) -> Iterator[Path]:
-    """Put an external ``git`` shim on ``PATH`` for the duration of the block.
-
-    The shim answers the branch-focus resolver's probes from ``mode`` (one of
-    ``malformed-head``, ``uppercase-head``, ``abbreviated-head``, ``sha256-head``,
-    ``invalid-utf8-head``, ``malformed-merge``, and ``remove-after-preference``, which delegates then
-    deletes itself) and delegates everything else to the real git, so
-    resolver failure paths and their redaction run against a real transport. ``head`` is the
-    recorded SHA whose ``rev-parse --verify <head>^{commit}`` probe is answered. Yields the shim
-    directory so callers can assert its name never reaches a message.
-    """
-    real_git = shutil.which("git")
-    assert real_git is not None
-    shim_dir = tmp_path / "diff base git shim"
-    shim_dir.mkdir(exist_ok=True)
-    shim = shim_dir / "git"
-    # Adjacent string literals, not an f-string: the invalid-utf8 mode must emit exact bytes.
-    shim.write_text(
-        f"#!{sys.executable}\n"
-        "import os, subprocess, sys\n"
-        "args = sys.argv[1:]\n"
-        "mode = os.environ['DAYDREAM_TEST_GIT_SHIM_MODE']\n"
-        "real = os.environ['DAYDREAM_TEST_REAL_GIT']\n"
-        "head = os.environ['DAYDREAM_TEST_HEAD']\n"
-        "is_preference = args[:2] == ['rev-parse', '--verify'] and "
-        "len(args) == 3 and args[2].startswith('refs/remotes/origin/')\n"
-        "is_head = args[:2] == ['rev-parse', '--verify'] and "
-        "len(args) == 3 and args[2] == head + '^{commit}'\n"
-        "if mode == 'malformed-head' and is_head:\n"
-        "    print('PRIVATE_STDOUT_SENTINEL')\n"
-        "    raise SystemExit(0)\n"
-        "if mode == 'uppercase-head' and is_head:\n"
-        "    print(head.upper())\n"
-        "    raise SystemExit(0)\n"
-        "if mode == 'abbreviated-head' and is_head:\n"
-        "    print(head[:12])\n"
-        "    raise SystemExit(0)\n"
-        "if mode == 'sha256-head' and is_head:\n"
-        "    print(head + head[:24])\n"
-        "    raise SystemExit(0)\n"
-        "if mode == 'invalid-utf8-head' and is_head:\n"
-        "    os.write(1, b'\\xff\\xfe\\n')\n"
-        "    raise SystemExit(0)\n"
-        "if mode == 'malformed-merge' and args[:1] == ['merge-base']:\n"
-        "    print('PRIVATE_MERGE_SENTINEL')\n"
-        "    raise SystemExit(0)\n"
-        "if mode == 'remove-after-preference' and is_preference:\n"
-        "    result = subprocess.run([real, *args])\n"
-        "    os.unlink(sys.argv[0])\n"
-        "    raise SystemExit(result.returncode)\n"
-        "raise SystemExit(subprocess.run([real, *args]).returncode)\n",
-        encoding="utf-8",
-    )
-    shim.chmod(0o755)
-    with monkeypatch.context() as shim_env:
-        shim_env.setenv("DAYDREAM_TEST_GIT_SHIM_MODE", mode)
-        shim_env.setenv("DAYDREAM_TEST_REAL_GIT", real_git)
-        shim_env.setenv("DAYDREAM_TEST_HEAD", head)
-        shim_env.setenv("PATH", str(shim_dir))
-        yield shim_dir
+    write_and_stage(repo, feature)
+    return commit(repo, "feature")
 
 
 def bare_remote(path: Path) -> Path:
@@ -156,12 +86,44 @@ def bare_remote(path: Path) -> Path:
     return path
 
 
-def tracked_source_state(repo: Path) -> dict[str, Any]:
+def tracked_source_state(repo: Path) -> dict[str, object]:
     """Everything a review run must never mutate in the source checkout."""
-    tracked = git(repo, "ls-files").splitlines()
     return {"head": git(repo, "rev-parse", "HEAD"), "refs": git(repo, "show-ref"),
-        "index": git(repo, "ls-files", "--stage"), "diff": git(repo, "diff", "--binary", "HEAD"),
-        "bytes": {name: (repo / name).read_bytes() for name in tracked},
-    }
+            "index": git(repo, "ls-files", "--stage"), "diff": git(repo, "diff", "--binary", "HEAD"),
+            "bytes": {name: (repo / name).read_bytes() for name in git(repo, "ls-files").splitlines()}}
 
 
+type TreeEntry = tuple[str, int, str | None]
+
+
+def tree_entries(root: Path, *paths: Path) -> tuple[TreeEntry, ...]:
+    """Every (path, st_mode, link target or digest) under each existing *path*, without following links."""
+    entries: list[TreeEntry] = []
+    pending = sorted((path for path in paths if os.path.lexists(path)), reverse=True)
+    while pending:
+        path = pending.pop()
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            pending.extend(sorted(path.iterdir(), key=lambda child: os.fsencode(child.name), reverse=True))
+        content = None if stat.S_ISDIR(mode) else (
+            str(path.readlink()) if stat.S_ISLNK(mode) else hashlib.sha256(path.read_bytes()).hexdigest())
+        entries.append((path.relative_to(root).as_posix(), mode, content))
+    return tuple(entries)
+
+
+def public_tree(root: Path) -> tuple[TreeEntry, ...]:
+    """The checkout's generated public roots."""
+    return tree_entries(root, root / ".daydream", root / ".review-output.md")
+
+
+def workflow_triggers(wf: dict[str, Any]) -> dict[str, Any]:
+    """The ``on:`` trigger map; PyYAML parses the bare key as ``True``."""
+    on = next((value for key, value in wf.items() if key in ("on", True)), None)
+    return on if isinstance(on, dict) else {}
+
+
+def generate_rsa_pem() -> str:
+    """A real RSA private-key PEM so JWT signing can be exercised."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption()).decode()

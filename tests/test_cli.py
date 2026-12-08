@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import signal
-import sys
 from operator import attrgetter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio
 import pytest
 
 from daydream import cli
-from daydream.commands.review import _parse_args
+from daydream.commands.review import parse_args
 from daydream.repo_config import RepoConfig
 from daydream.run_spec import (
     FindingsExportMode,
@@ -29,78 +28,68 @@ if TYPE_CHECKING:
     from daydream.workspace import WorkContext
 
 
-def test_signal_handler_flushes_before_backend_registry_snapshot(monkeypatch: pytest.MonkeyPatch,) -> None:
-
+def test_signal_handler_flushes_before_backend_registry_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A shutdown signal during a run flushes recorders before the backend snapshot, then exits 130."""
     events: list[str] = []
-    monkeypatch.setattr(cli, "flush_active_signal_recorders", lambda: events.append("flush"),)
+    monkeypatch.setattr(cli, "flush_active_signal_recorders", lambda: events.append("flush"))
+
     def snapshot() -> tuple[object, ...]:
         events.append("snapshot")
         return (object(),)
+
     monkeypatch.setattr(cli, "active_backends", snapshot)
     monkeypatch.setattr(cli, "print_warning", lambda _console, message: events.append(message))
-    with pytest.raises(KeyboardInterrupt):
-        cli._signal_handler(signal.SIGTERM, None)
-
+    monkeypatch.setattr(anyio, "run", lambda *_args: signal.raise_signal(signal.SIGTERM))
+    previous = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as caught:
+        cli.main([str(tmp_path), "--non-interactive"])
+    assert caught.value.code == 130
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    signal.signal(signal.SIGTERM, previous)
     assert events == ["flush", "Received SIGTERM, shutting down", "snapshot", "Terminating running agent(s)..."]
 
 
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        (
-            [
-                "--review", "--approved-head-sha", "a" * 40, "--pr-number", "42",
-                "--findings-out", "findings/out.json", "--capture-data", "--dataset-store", "/tmp/records",
-                "--worktree", "--non-interactive", "--branch", "feat/x", "--base", "develop",
-                "--ignore-path", ".planning", "--ignore-path", "vendor", "--summary", "--no-risk", "/tmp/project",
-            ],
-            {
-                "mode": FindingsExportMode(Path("findings/out.json")),
-                "target": Path("/tmp/project"),
-                "git": PinnedPRTarget(number=42, branch="feat/x", base="develop", worktree=True),
-                "interaction": Unattended(None),
-                "review.approved_head_sha": "a" * 40,
-                "review.ignore_paths": (".planning", "vendor"),
-                "review.change_summary": True,
-                "review.risk": False,
-                "evidence.capture": True,
-                "evidence.store_path": Path("/tmp/records"),
-            },
-        ),
-        (
-            ["--non-interactive", "--pr-number", "42", "--approved-head-sha", "a" * 40,
-             "--findings-out", "findings/findings.json", "--base", "origin/main", "/tmp/project"],
-            {"mode": FindingsExportMode(Path("findings/findings.json")), "interaction": Unattended(None),
-             "git": PinnedPRTarget(number=42, base="origin/main"),
-             "review.change_summary": None, "review.risk": None},
-        ),
-        (
-            ["--fix", "--yes", "--no-summary", "--risk", "--copy", "a.env", "--copy", "b.env", "/tmp/project"],
-            {"mode": FixLoopMode(copy=(Path("a.env"), Path("b.env"))), "interaction": Interactive("yes"),
-             "review.change_summary": False, "review.risk": True},
-        ),
+        ([
+            "--review", "--approved-head-sha", "a" * 40, "--pr-number", "42",
+            "--findings-out", "findings/out.json", "--capture-data", "--dataset-store", "/tmp/records",
+            "--worktree", "--non-interactive", "--branch", "feat/x", "--base", "develop",
+            "--ignore-path", ".planning", "--ignore-path", "vendor", "--summary", "--no-risk", "/tmp/project",
+        ], {
+            "mode": FindingsExportMode(Path("findings/out.json")), "target": Path("/tmp/project"),
+            "git": PinnedPRTarget(number=42, branch="feat/x", base="develop", worktree=True),
+            "interaction": Unattended(None), "review.approved_head_sha": "a" * 40,
+            "review.ignore_paths": (".planning", "vendor"), "review.change_summary": True, "review.risk": False,
+            "evidence.capture": True, "evidence.store_path": Path("/tmp/records"),
+        }),
+        (["--non-interactive", "--pr-number", "42", "--approved-head-sha", "a" * 40,
+          "--findings-out", "findings/findings.json", "--base", "origin/main", "/tmp/project"],
+         {"mode": FindingsExportMode(Path("findings/findings.json")), "interaction": Unattended(None),
+          "git": PinnedPRTarget(number=42, base="origin/main"), "review.change_summary": None, "review.risk": None}),
+        (["--fix", "--yes", "--no-summary", "--risk", "--copy", "a.env", "--copy", "b.env", "/tmp/project"],
+         {"mode": FixLoopMode(copy=(Path("a.env"), Path("b.env"))), "interaction": Interactive("yes"),
+          "review.change_summary": False, "review.risk": True}),
     ],
     ids=["configured-review", "packaged-single-workflow-export", "selected-fixing"],
 )
 def test_compatible_cli_vectors_resolve_coherent_configuration(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], make_work: Callable[..., WorkContext],
-    argv: list[str],
+    capsys: pytest.CaptureFixture[str], make_work: Callable[..., WorkContext], argv: list[str],
     expected: dict[str, Any],
 ) -> None:
     """Compatible options compose in one real parse, including defaults and repeatable flags."""
-    monkeypatch.setattr(sys, "argv", ["daydream", *argv])
-    spec = _parse_args()
+    spec = parse_args(["review", *argv])
     for field, value in expected.items():
-        actual = attrgetter(field)(spec)
-        if value is None or isinstance(value, bool):
-            assert actual is value, field
-        else:
-            assert actual == value, field
+        assert (attrgetter(field)(spec), type(attrgetter(field)(spec))) == (value, type(value)), field
     # The two-tier help: --help-all shows --verbose but never the removed --log.
     with pytest.raises(SystemExit):
-        _parse_args(["--help-all"])
+        parse_args(["--help-all"])
     help_out = capsys.readouterr().out
-    assert "--verbose" in help_out and "--log" not in help_out
+    assert "--verbose" in help_out
+    assert "--log" not in help_out
     # A CLI switch overrides repository policy; an unset switch defers to it.
     cli_summary, cli_risk = spec.review.change_summary, spec.review.risk
     for summary_file, risk_file in ((True, False), (False, True)):
@@ -126,7 +115,7 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
     ]
     for argv, expected in rejected:
         with pytest.raises(SystemExit) as exc_info:
-            _parse_args(argv)
+            parse_args(argv)
         assert exc_info.value.code == 2, argv
         assert expected in capsys.readouterr().err, argv
 
@@ -139,7 +128,7 @@ def test_cli_maps_only_a_purely_grouped_interrupt_to_shutdown_exit(
     raised: list[BaseException] = [
         BaseExceptionGroup("task group", [BaseExceptionGroup("nested", [KeyboardInterrupt()])]), failure]
 
-    def interrupted(*args: Any, **kwargs: Any) -> Any:
+    def interrupted(*_args: object) -> NoReturn:
         raise raised.pop(0)
     monkeypatch.setattr(anyio, "run", interrupted)
     with pytest.raises(SystemExit) as caught:

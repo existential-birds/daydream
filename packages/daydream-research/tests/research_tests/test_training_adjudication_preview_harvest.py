@@ -1,7 +1,6 @@
 """Preview and export pin canonical finding evidence without mutable indexes."""
 
 import json
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -11,6 +10,8 @@ from research_tests.harness.adjudication import append_replies, record_store, sn
 from research_tests.harness.cli import cli_main
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from daydream_research.store import LocalRecordStore
 
 
@@ -35,9 +36,11 @@ def test_preview_and_export_identity_digest_stability_gate(
     before = ledger.read_bytes()
     assert cli_main(args) == 0
     second = json.loads(capsys.readouterr().out)
-    assert before == ledger.read_bytes() and first == second
+    assert before == ledger.read_bytes()
+    assert first == second
     rows = SnapshotLedger(store, pin).export_rows(ledger.parent)
-    assert len(rows) == 2 and len({r["record_id"] for r in rows}) == 2
+    assert len(rows) == 2
+    assert len({r["record_id"] for r in rows}) == 2
     assert all(r["tier"] == "task-only" for r in rows)
 
 
