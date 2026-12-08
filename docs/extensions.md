@@ -86,7 +86,7 @@ the `daydream.commands` entry-point group, and its `ImproveAuditMode` and `Impro
 subclass the core `FlowMode` seam in [run_spec.py](../daydream/run_spec.py); core never imports
 it. Steps: recon → audit → vet → select-plans → write-plans → publish-improve-issues →
 improve-report; a plan run skips audit, vet and select-plans. Read
-[service discovery](../daydream/services.py). All model phases require Claude's independent
+[service discovery](../packages/daydream-improve/src/daydream_improve/services.py). All model phases require Claude's independent
 snapshot-root guard. Model output schemas are generated from the plugin's Pydantic models.
 Primary manifests define assignment ownership, not reads. Gitlinks carry path/commit
 references, not captured nested content; retain explicit unavailable coverage. Plans land in
