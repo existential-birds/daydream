@@ -5,9 +5,10 @@ from __future__ import annotations
 import stat
 from typing import TYPE_CHECKING
 
+from daydream.diff_parser import parse_diff
 from daydream.generated_files import is_generated_file
-from daydream.git_ops import GitError, diff_worktree_against
-from daydream.hunk_index import added_line_numbers, parse_hunks
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo, literal
 from daydream.json_utils import atomic_write_bytes
 
 if TYPE_CHECKING:
@@ -25,8 +26,11 @@ def normalize_smart_quotes(text: str) -> str:
 
 def _added_lines(repo: Path, ref: str, paths: list[str]) -> dict[str, set[int]]:
     """Attribute added lines from Git's own unified diff; undecodable output raises GitError."""
+    if not paths:
+        return {}
     try:
-        return added_line_numbers(parse_hunks(diff_worktree_against(repo, ref, paths, strict=True)))
+        diff = GitRepo(repo).diff(ref, paths=[literal(p) for p in paths], strict=True)
+        return {path: info.added_lines for path, info in parse_diff(diff).items()}
     except UnicodeDecodeError as exc:
         raise GitError(f"attribution diff against {ref} is not valid UTF-8: {exc}") from exc
 

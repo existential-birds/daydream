@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 
-from daydream import git_ops
+from daydream.git.worktree_state import writable_copy
 from daydream.prompts import grounding
 
 if TYPE_CHECKING:
@@ -95,8 +95,8 @@ class DisposableCheckouts:
             if checkout is None:
                 temp_dir = tempfile.TemporaryDirectory(prefix=self._prefix)
                 try:
-                    snapshot = await asyncio.to_thread(git_ops.prepare_independent_snapshot, cwd,
-                                                       Path(temp_dir.name) / "repo", include_untracked=True)
+                    snapshot = await asyncio.to_thread(writable_copy, cwd, Path(temp_dir.name) / "repo",
+                                                       include_untracked=True)
                 except BaseException:
                     temp_dir.cleanup()
                     raise

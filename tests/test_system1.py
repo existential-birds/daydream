@@ -33,6 +33,7 @@ from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.detection import StackAssignment
 from daydream.deep.diagram_trigger import CandidateRoot, DiagramThresholds, Eligibility, KindDecision
 from daydream.deep.review_state import ImportGraph
+from daydream.diff_parser import write_hunk_index
 from daydream.eval.system1_calibration import (
     CalibrationReport,
     CrossAssignmentShadowCase,
@@ -46,7 +47,6 @@ from daydream.eval.system1_calibration import (
 from daydream.first_message_context import extract_claim_enclosing_source, preinlined_claim_blocks
 from daydream.host_tools import HostToolEndpoint
 from daydream.hosted_review import UnsupportedHostedPolicy
-from daydream.hunk_index import write_hunk_index
 from daydream.improve import audit as improve_audit
 from daydream.improve.plan_index import load_rejections
 from daydream.improve.state import ImproveRun
@@ -1514,14 +1514,14 @@ async def test_import_graph_batching_and_cross_assignment_plan(tmp_path: Path) -
     """Import-graph batching co-locates coupled files deterministically without changing target inventory."""
     import hashlib
 
-    from daydream import git_ops
     from daydream.backends.pi import PiBackend
+    from daydream.git.repo import GitRepo
 
     repo = tmp_path / "repo"
     names = ["a.py", "b.py", "c.py", "d.py", "e.py", "f.py", "g.py", "h.py", "y.py", "z.py"]
     seed_feature_branch(repo, base={n: "V = 1\n" for n in names}, feature={n: "V = 2\n" for n in names})
     base, head = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
-    patch = git_ops.diff(repo, base, head)
+    patch = GitRepo(repo).branch_diff(base, head)
     inputs_dir = tmp_path / "inputs"
     inputs_dir.mkdir()
     diff_path = inputs_dir / "diff.patch"

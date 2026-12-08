@@ -9,7 +9,6 @@ from typing import Any
 
 import pytest
 
-from daydream import git_ops
 from daydream.deep.fix_state import EvidenceKey
 from daydream.deep.fix_steps import (
     _authorize_final_red_override,
@@ -19,7 +18,9 @@ from daydream.deep.fix_steps import (
     finalize_retained_tree_after_test,
 )
 from daydream.deep.remote_ci_steps import _resolve_remote_ci_target, _step_remote_ci
-from daydream.git_ops import GitError
+from daydream.git import worktree_state
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.phases import PushReceipt, TestAndHealResult, TestAttemptEvidence
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.run_session import Stop
@@ -51,7 +52,7 @@ async def test_successful_non_github_push_gets_unavailable_handoff(tmp_path: Pat
     repo = _base_repo(tmp_path, "non-github-push")
     ctx = _direct_fix_context(repo, [], changed_files=set())
     _direct_fix_state(ctx, [], set())
-    ctx.fix.push_receipt = PushReceipt("origin", "main", git_ops.head_sha(repo), None)
+    ctx.fix.push_receipt = PushReceipt("origin", "main", GitRepo(repo).head_sha(), None)
     result = await _step_remote_ci(ctx)
     assert isinstance(result, Stop) and result.exit_code == 1
     verdict = json.loads((ctx.input.dd / "remote-ci-verdict.json").read_text())
@@ -90,7 +91,7 @@ async def test_fix_cycle_unauthorized_item_stops_before_backend_and_clears_stale
     ctx = _direct_fix_context(repo, [item], changed_files={"a.py"})
     stale = ctx.input.dd / "test-verdict.json"
     stale.write_text(json.dumps({"session_id": "prior", "passed": True}))
-    index_before = git_ops.snapshot_index(repo)
+    index_before = worktree_state.snapshot_index(repo)
     bytes_before = (repo / "a.py").read_bytes()
     with bind_run_context(RunContext(InteractionPolicy(assume="yes"))):
         result = await _step_fix_gate(ctx)
@@ -99,7 +100,7 @@ async def test_fix_cycle_unauthorized_item_stops_before_backend_and_clears_stale
     assert not stale.exists()
     assert ctx.fix.cycle_state is None
     assert ctx.session.backends.cache == {}
-    assert git_ops.snapshot_index(repo) == index_before
+    assert worktree_state.snapshot_index(repo) == index_before
     assert (repo / "a.py").read_bytes() == bytes_before
 
 async def test_fix_cycle_nonempty_index_stops_before_backend_without_mutation(
@@ -114,7 +115,7 @@ async def test_fix_cycle_nonempty_index_stops_before_backend_without_mutation(
     stale = ctx.input.dd / "test-verdict.json"
     stale_bytes = b'{"session_id":"prior","passed":true}\n'
     stale.write_bytes(stale_bytes)
-    index_before = git_ops.snapshot_index(repo)
+    index_before = worktree_state.snapshot_index(repo)
     bytes_before = (repo / "a.py").read_bytes()
     with bind_run_context(RunContext(InteractionPolicy(assume="yes"))):
         result = await _step_fix_gate(ctx)
@@ -122,7 +123,7 @@ async def test_fix_cycle_nonempty_index_stops_before_backend_without_mutation(
     assert isinstance(result, Stop) and result.exit_code == 1
     assert ctx.fix.cycle_state is None
     assert ctx.session.backends.cache == {}
-    assert git_ops.snapshot_index(repo) == index_before
+    assert worktree_state.snapshot_index(repo) == index_before
     assert (repo / "a.py").read_bytes() == bytes_before
     assert stale.read_bytes() == stale_bytes
 
@@ -245,7 +246,7 @@ async def test_terminal_red_after_heal_restores_unrelated_and_protected_state(
     audit = json.loads((ctx.input.dd / "fix-footprint.json").read_text())
     events = {(event["action"], event["path"]) for event in audit["events"]}
     assert {("restore", "unrelated.py"), ("restore", "scratch.bin"), ("remove", "orphan.txt")} <= events
-    assert git_ops.snapshot_index(repo) == state.initial_index
+    assert worktree_state.snapshot_index(repo) == state.initial_index
 
 @pytest.mark.parametrize("failure_mode", ["pass2_mutates", ])
 async def test_stabilization_stops_after_two_passes_without_third_or_heal(

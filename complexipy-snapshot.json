@@ -81,7 +81,7 @@
       },
       {
         "name": "_run_committed_review",
-        "complexity": 77
+        "complexity": 73
       },
       {
         "name": "Review::open",
@@ -161,7 +161,7 @@
     "functions": [
       {
         "name": "build_hosted_run_record_envelope",
-        "complexity": 27
+        "complexity": 26
       },
       {
         "name": "capture_run_record",
@@ -350,16 +350,6 @@
     ]
   },
   {
-    "path": "daydream/deep/merge_steps.py",
-    "file_name": "merge_steps.py",
-    "functions": [
-      {
-        "name": "_step_post_review",
-        "complexity": 16
-      }
-    ]
-  },
-  {
     "path": "daydream/deep/quality_gate.py",
     "file_name": "quality_gate.py",
     "functions": [
@@ -413,7 +403,7 @@
       },
       {
         "name": "finalize_review",
-        "complexity": 28
+        "complexity": 27
       }
     ]
   },
@@ -423,7 +413,7 @@
     "functions": [
       {
         "name": "enforce_authorized_fix_footprint",
-        "complexity": 44
+        "complexity": 42
       }
     ]
   },
@@ -500,148 +490,6 @@
     ]
   },
   {
-    "path": "daydream/git_ops/captured_source.py",
-    "file_name": "captured_source.py",
-    "functions": [
-      {
-        "name": "_regular_leaf",
-        "complexity": 21
-      },
-      {
-        "name": "CapturedSource::validate",
-        "complexity": 32
-      },
-      {
-        "name": "_native_entry",
-        "complexity": 74
-      },
-      {
-        "name": "capture_source",
-        "complexity": 80
-      }
-    ]
-  },
-  {
-    "path": "daydream/git_ops/github.py",
-    "file_name": "github.py",
-    "functions": [
-      {
-        "name": "gh_file_at_ref",
-        "complexity": 16
-      },
-      {
-        "name": "gh_api_bounded_pages",
-        "complexity": 37
-      }
-    ]
-  },
-  {
-    "path": "daydream/git_ops/immutable.py",
-    "file_name": "immutable.py",
-    "functions": [
-      {
-        "name": "_copy_objects",
-        "complexity": 16
-      },
-      {
-        "name": "_restore",
-        "complexity": 17
-      },
-      {
-        "name": "materialize_immutable_source",
-        "complexity": 17
-      },
-      {
-        "name": "_inventory",
-        "complexity": 20
-      },
-      {
-        "name": "_parent",
-        "complexity": 28
-      },
-      {
-        "name": "_object_files",
-        "complexity": 29
-      }
-    ]
-  },
-  {
-    "path": "daydream/git_ops/process.py",
-    "file_name": "process.py",
-    "functions": [
-      {
-        "name": "_retrying_subprocess",
-        "complexity": 17
-      },
-      {
-        "name": "_run_git#3",
-        "complexity": 17
-      }
-    ]
-  },
-  {
-    "path": "daydream/git_ops/queries.py",
-    "file_name": "queries.py",
-    "functions": [
-      {
-        "name": "grep_fixed_matches",
-        "complexity": 19
-      }
-    ]
-  },
-  {
-    "path": "daydream/git_ops/repository.py",
-    "file_name": "repository.py",
-    "functions": [
-      {
-        "name": "_url_identity",
-        "complexity": 19
-      }
-    ]
-  },
-  {
-    "path": "daydream/git_ops/snapshot.py",
-    "file_name": "snapshot.py",
-    "functions": [
-      {
-        "name": "_format_snapshot_git_environment_violations",
-        "complexity": 16
-      },
-      {
-        "name": "prepare_independent_snapshot",
-        "complexity": 22
-      },
-      {
-        "name": "_snapshot_git_environment_violations",
-        "complexity": 30
-      }
-    ]
-  },
-  {
-    "path": "daydream/git_ops/source.py",
-    "file_name": "source.py",
-    "functions": [
-      {
-        "name": "validate_committed_worktree",
-        "complexity": 19
-      }
-    ]
-  },
-  {
-    "path": "daydream/git_ops/state.py",
-    "file_name": "state.py",
-    "functions": [
-      {
-        "name": "_snapshot_worktree_path",
-        "complexity": 16
-      },
-      {
-        "name": "_snapshot_git_tree_paths",
-        "complexity": 21
-      }
-    ]
-  },
-  {
     "path": "daydream/host_tools.py",
     "file_name": "host_tools.py",
     "functions": [
@@ -655,20 +503,6 @@
       },
       {
         "name": "_submission_schema_error",
-        "complexity": 32
-      }
-    ]
-  },
-  {
-    "path": "daydream/hunk_index.py",
-    "file_name": "hunk_index.py",
-    "functions": [
-      {
-        "name": "_unquote_git_path",
-        "complexity": 19
-      },
-      {
-        "name": "parse_hunks",
         "complexity": 32
       }
     ]
@@ -701,7 +535,7 @@
       },
       {
         "name": "_run_audit_assignments",
-        "complexity": 36
+        "complexity": 35
       }
     ]
   },
@@ -861,7 +695,7 @@
     "functions": [
       {
         "name": "IssuePublisher::_existing",
-        "complexity": 23
+        "complexity": 20
       }
     ]
   },
@@ -975,7 +809,7 @@
     "functions": [
       {
         "name": "_do_commit",
-        "complexity": 27
+        "complexity": 24
       }
     ]
   },
@@ -1014,58 +848,12 @@
     ]
   },
   {
-    "path": "daydream/pr_comment_renderer.py",
-    "file_name": "pr_comment_renderer.py",
-    "functions": [
-      {
-        "name": "_fold",
-        "complexity": 20
-      }
-    ]
-  },
-  {
-    "path": "daydream/pr_review.py",
-    "file_name": "pr_review.py",
-    "functions": [
-      {
-        "name": "resolve_line",
-        "complexity": 24
-      },
-      {
-        "name": "classify",
-        "complexity": 25
-      },
-      {
-        "name": "_post",
-        "complexity": 27
-      },
-      {
-        "name": "_head_repo_slug_from_row",
-        "complexity": 29
-      },
-      {
-        "name": "post_findings_from_artifact",
-        "complexity": 37
-      }
-    ]
-  },
-  {
-    "path": "daydream/pr_run_info.py",
-    "file_name": "pr_run_info.py",
-    "functions": [
-      {
-        "name": "render_live_run_info",
-        "complexity": 27
-      }
-    ]
-  },
-  {
     "path": "daydream/reconcile.py",
     "file_name": "reconcile.py",
     "functions": [
       {
         "name": "fetch_prior_findings",
-        "complexity": 37
+        "complexity": 22
       }
     ]
   },

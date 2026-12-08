@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 
-from daydream import git_ops, trajectory
+from daydream import trajectory
 from daydream.agent import console, run_agent
 from daydream.backends import effective_fanout_concurrency
 from daydream.config import (
@@ -19,7 +19,9 @@ from daydream.config import (
     VET_BATCH_MAX_FINDINGS,
     EffortTier,
 )
-from daydream.deep.diff import iter_diff_blocks
+from daydream.diff_parser import iter_diff_blocks
+from daydream.git.models import GitlinkPath
+from daydream.git.worktree_state import snapshot_index_paths
 from daydream.improve import artifacts
 from daydream.improve.manifests import prepare_primary_manifest, reset_primary_manifests
 from daydream.improve.partition import (
@@ -150,11 +152,8 @@ async def _run_audit_assignments(
                 # only nonregular candidates and never enter their worktrees.
                 candidates = [path for path in group.primary_files
                               if path not in deleted_paths and not (repo / path).is_file()]
-                references = {
-                    state.path: state.digest
-                    for state in git_ops.snapshot_index_paths(repo, candidates)
-                    if state.state == "gitlink" and state.digest is not None
-                }
+                references = {state.path: state.digest for state in snapshot_index_paths(repo, candidates)
+                              if isinstance(state, GitlinkPath)}
                 submodule_references.update(references)
                 manifest = prepare_primary_manifest(
                     repo, directory, Path(temporary), group, deleted_paths=deleted_paths,

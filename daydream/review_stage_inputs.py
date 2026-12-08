@@ -13,9 +13,8 @@ from typing import TYPE_CHECKING, Any
 from daydream import prompt_budget as inputs
 from daydream.backends import Backend
 from daydream.deep.detection import StackAssignment
-from daydream.deep.diff import _DIFF_MINUS_HEADER, _DIFF_PLUS_HEADER, iter_diff_blocks
-from daydream.git_ops.models import GitError
-from daydream.hunk_index import _HUNK_HEADER, _unquote_git_path
+from daydream.diff_parser import HUNK_HEADER, MINUS_HEADER, PLUS_HEADER, iter_diff_blocks, unquote_git_path
+from daydream.git.models import GitError
 from daydream.json_utils import canonical_json as _json
 from daydream.review_source_refs import (
     _SubmissionSources,
@@ -27,7 +26,7 @@ from daydream.review_source_refs import (
 from daydream.workspace import WorkContext
 
 if TYPE_CHECKING:
-    from daydream.git_ops.captured_source import CapturedSource
+    from daydream.git.snapshot import IsolatedRepo
 
 _EXACT_PATH_ASSIGNMENT_MAX_BYTES = 24 * 1024
 
@@ -38,7 +37,7 @@ class _Part:
     diff: str
 
 
-def _revalidate(canonical: tuple[inputs.DiffPointerInput, ...], captured_source: CapturedSource | None) -> None:
+def _revalidate(canonical: tuple[inputs.DiffPointerInput, ...], captured_source: IsolatedRepo | None) -> None:
     if captured_source is not None:
         try:
             captured_source.validate()
@@ -52,12 +51,12 @@ def _revalidate(canonical: tuple[inputs.DiffPointerInput, ...], captured_source:
 def _block_paths(file: str, first: str, last: str) -> tuple[str, str]:
     """Resolve the old side from a path's first block and the new side from its last block."""
     paths = []
-    for pattern, prefix, block in ((_DIFF_MINUS_HEADER, "a/", first), (_DIFF_PLUS_HEADER, "b/", last)):
+    for pattern, prefix, block in ((MINUS_HEADER, "a/", first), (PLUS_HEADER, "b/", last)):
         header = pattern.search(block)
-        paths.append(_unquote_git_path(header[1].rstrip("\t")).removeprefix(prefix) if header else file)
+        paths.append(unquote_git_path(header[1].rstrip("\t")).removeprefix(prefix) if header else file)
     rename_from = next((line.removeprefix("rename from ") for line in first.split('\n')
                         if line.startswith("rename from ")), None)
-    return (_unquote_git_path(rename_from) if rename_from is not None else paths[0]), paths[1]
+    return (unquote_git_path(rename_from) if rename_from is not None else paths[0]), paths[1]
 
 
 @dataclass(frozen=True)
@@ -75,7 +74,7 @@ class CanonicalChange:
 
     @classmethod
     def capture(cls, diff_path: Path, hunk_index_path: Path,
-                captured_source: CapturedSource | None = None) -> CanonicalChange:
+                captured_source: IsolatedRepo | None = None) -> CanonicalChange:
         """Capture identities with bounded no-follow streaming, then bind the bytes read to them once."""
         canonical = tuple(inputs.capture_diff_reference(label, path) for label, path in (
             ("canonical-diff", diff_path), ("canonical-index", hunk_index_path)))
@@ -245,7 +244,7 @@ class StageInputFactory:
         # Git reports a binary change in place of any text hunk: the host decides it, no model owes it.
         binary = {path for path, found in blocks.items() if (lines := lf_lines("".join(found)))
                   and any(line.startswith("Binary files ") for line in lines)
-                  and not any(map(_HUNK_HEADER.match, lines))}
+                  and not any(map(HUNK_HEADER.match, lines))}
         for part in result:
             if part.assignment["file"] in binary:
                 part.assignment["binary"] = True
@@ -257,7 +256,7 @@ class StageInputFactory:
         ordinal = 0
         for block in blocks:
             lines = lf_lines(block)
-            starts = [index for index, line in enumerate(lines) if _HUNK_HEADER.match(line)]
+            starts = [index for index, line in enumerate(lines) if HUNK_HEADER.match(line)]
             # Binary/rename metadata is also required work, split explicitly if huge.
             if not starts:
                 parts.extend(self._segments(path, "", block, ordinal, (0, 0, 0, 0)))
@@ -265,7 +264,7 @@ class StageInputFactory:
             prefix = "".join(lines[:starts[0]])
             for index, start in enumerate(starts):
                 end = starts[index + 1] if index + 1 < len(starts) else len(lines)
-                match = _HUNK_HEADER.match(lines[start])
+                match = HUNK_HEADER.match(lines[start])
                 assert match is not None
                 bounds = (int(match[1]), int(match[2] or 1), int(match[3]), int(match[4] or 1))
                 body = "".join(lines[start + 1:end])

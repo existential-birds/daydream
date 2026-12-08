@@ -11,7 +11,7 @@ import pytest
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.eval import quality as quality_mod
 from daydream.eval.quality import analyze_quality
-from daydream.git_ops import search_files
+from daydream.git.repo import GitRepo
 from tests.harness.git_helpers import git
 
 if TYPE_CHECKING:
@@ -163,16 +163,16 @@ def test_quality_reattests_workspace_after_git_inventory(
     replacement = tmp_path / "replacement"
     replacement.mkdir()
     (replacement / "app.py").write_bytes(b"REPLACEMENT = 2\n")
-    inventory = search_files
+    inventory = GitRepo.search_files
 
-    def enumerate_then_change(*args: Any, **kwargs: Any) -> list[str]:  # noqa: ANN401 -- forwards search_files
+    def enumerate_then_change(*args: Any, **kwargs: Any) -> list[str]:  # noqa: ANN401 -- forwards GitRepo.search_files
         paths = inventory(*args, **kwargs)
         git_repo.rename(moved)
         if source_state == "symlink":
             git_repo.symlink_to(replacement, target_is_directory=True)
         return paths
 
-    monkeypatch.setattr(quality_mod, "search_files", enumerate_then_change)
+    monkeypatch.setattr(GitRepo, "search_files", enumerate_then_change)
     with pytest.raises(ArtifactVisibilityError) as caught:
         analyze_quality(tmp_path / "frozen/.daydream", code_workspace=git_repo)
     if source_state == "missing":

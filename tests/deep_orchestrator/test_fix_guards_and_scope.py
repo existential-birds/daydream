@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from daydream.run_spec import FixLoopMode, Interactive, PinnedPRTarget, PinnedRepo, ReviewOptions
 from daydream.runner import run
 from tests.harness.execution import host_test_command
+from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import git as _git
 from tests.harness.remote_ci import NoCIRemote
 from tests.harness.specs import make_spec
@@ -62,7 +62,7 @@ async def test_test_healing_guard_reverts_generated_migration_edit(
 @pytest.mark.parametrize("scope_issue_filing", [True])
 async def test_fix_reverts_post_fix_edit_outside_reviewed_diff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute,
-    no_ci_remote: NoCIRemote, scope_issue_filing: bool,
+    no_ci_remote: NoCIRemote, fake_gh: FakeGh, scope_issue_filing: bool,
 ) -> None:
     """Revert an out-of-diff edit before commit; file an issue only when opted in."""
 
@@ -80,13 +80,11 @@ async def test_fix_reverts_post_fix_edit_outside_reviewed_diff(
     stub.fix_edit_line = "\n# daydream fix\n"
     monkeypatch.setattr("daydream.run_session.create_backend", lambda name, model=None, **kwargs: stub)
 
-    issues: list[tuple[Any, ...]] = []
-
-    def _record_issue(repo: Any, *, title: str, body: str, **kwargs: Any) -> str:
-        issues.append((repo, title, body))
-        return "https://github.com/owner/repo/issues/9"
-
-    monkeypatch.setattr("daydream.git_ops.gh_issue_create", _record_issue)
+    issues_endpoint = f"repos/{no_ci_remote.base_repository}/issues"
+    fake_gh.set_response("GET", issues_endpoint, [])
+    fake_gh.set_response("POST", issues_endpoint, lambda payload: {
+        "number": 9, "title": payload["title"], "body": payload["body"], "state": "open",
+        "html_url": f"https://github.com/{no_ci_remote.base_repository}/issues/9"})
 
     exit_code = await run(make_spec(
         target, FixLoopMode(), interaction=Interactive("yes"),
@@ -99,9 +97,10 @@ async def test_fix_reverts_post_fix_edit_outside_reviewed_diff(
     assert (target / "unrelated.py").read_text() == pre_fix_unrelated
     unrelated_diff = _git(target, "diff", "HEAD", "--", "unrelated.py")
     assert unrelated_diff == "", f"unrelated.py still differs from HEAD:\n{unrelated_diff}"
+    issues = fake_gh.calls("POST", issues_endpoint)
     assert len(issues) == int(scope_issue_filing), issues
     if scope_issue_filing:
-        assert "unrelated.py" in issues[0][2]
+        assert "unrelated.py" in issues[0].payload["body"]
 
     # 3/4. The commit's tree contains the fix but zero out-of-scope files: the
     # creep edit to unrelated.py must never survive. The commit tree may carry

@@ -51,7 +51,6 @@ ALLOWED_EXTERNAL_SEAM_PROTOCOLS = frozenset(
     {
         "daydream/backends/__init__.py::Backend",
         "daydream/backends/__init__.py::AgentEventStream",
-        "daydream/git_ops/auth.py::GitHubAuth",
         "daydream/observability/config.py::TraceExporterFactory",
     }
 )

@@ -109,8 +109,8 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `backends/`, `packages/daydream-backend-*` | The common `Backend` / `AgentRequest` / `AgentEvent` contract, the one `SubprocessJsonlDriver`, the shared loopback host endpoint and `ToolPolicy`; out-of-tree adapters register under the `daydream.backends` entry-point group |
 | `trajectory/`, `observability/` | Local OpenTelemetry evidence, usage billing ownership, and per-run tracing |
 | `artifacts/`, `workspace.py` | Private workspace root and lock, run sessions, parking/publication/retention, and operational worktrees |
-| `git_ops/` | Single Git/GitHub subprocess boundary |
-| `reviews/`, `pr_review.py`, `pr_comment_renderer.py` | Finding placement/publication and pure comment rendering |
+| `git/` | The Git subprocess boundary (`GitRepo`), the one `IsolatedRepo` snapshot engine, worktree state, and the httpx `GitHubClient` |
+| `review_publish/`, `diff_parser.py`, `findings.py`, `reconcile.py`, `reviews/diagrams.py` | One `ReviewFinding` model and its placements, the one unified-diff parser, the findings handoff artifact, prior-comment reconciliation and review publication |
 | `dataset*.py`, `training/`, `eval/` | Frozen records/Hub exchange, corpus projection, deterministic analysis |
 | `run_bundle.py` | The `--dump-artifacts` bundle of one frozen run |
 
@@ -123,16 +123,14 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
   `daydream search` owns the bounded no-rg fallback in `daydream/commands/search.py`; the
   guidance and the read-only Bash allowlist name it through the running interpreter.
 
-- `git_ops.repository` resolves embedded provenance and App bootstrap locally (explicit `pr_repo`,
-  captured `GH_REPO`, then target `origin`), admitting only unambiguous github.com identities.
-  The App session binds token minting, refresh, and GitHub routing to that identity.
-  CLI provenance uses `gh repo view` after session resolution, preserving gh's selected
-  upstream for forks, supported hosts, and SSH aliases with that session's authentication.
-  Explicit `pr_repo` wins; local provenance is a fallback when gh discovery is unavailable.
-  Embedded runs resolve provenance locally without implicit remote repository discovery.
-  CLI-requested branch PR discovery uses session auth on the original checkout before detached workspace creation.
-  Direct runner callers retain flow-owned PR discovery. Review publication must survive a refused
-  GraphQL endpoint (`GraphQLUnavailableError`): gh porcelain PR/repository reads fall back to REST.
+- `git/github.py` resolves provenance locally (explicit `pr_repo`, then `GH_REPO`, a `gh-resolved`
+  remote, `upstream`, `origin`), admitting only unambiguous github.com identities. The App
+  session binds token minting, refresh, and GitHub routing to that identity. All GitHub reads
+  and writes go through `GitHubClient` (REST, plus GraphQL only for thread minimization);
+  `gh` runs only for `gh auth token` and `gh secret set`. CLI-requested branch PR discovery uses
+  session auth on the original checkout before detached workspace creation; direct runner
+  callers retain flow-owned PR discovery. Review publication is REST-only, so it survives a
+  refused GraphQL endpoint.
 - Call agents through `agent.run_agent()`, never directly through a backend/SDK
   from phases. Fan-out uses parallel calls under
   `anyio.CapacityLimiter(effective_fanout_concurrency(ceiling, backend))` and

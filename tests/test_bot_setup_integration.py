@@ -1,18 +1,21 @@
 """Real Git/gh setup tests; only the live browser exchange is replaced."""
 import re
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 import pytest
 
 import daydream
-from daydream import bot_manifest, bot_setup, config, git_ops
+from daydream import bot_manifest, bot_setup, config
+from daydream.git.repo import GitRepo
 from daydream.github_app import APP_ID_ENV, APP_PRIVATE_KEY_ENV, AppCredentials, GitHubAppError
 from daydream.templates import render_workflow, workflow_template_files
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import commit as _commit, git as _git
 from tests.harness.rsa import generate_rsa_pem
 from tests.harness.scripts import cli_main
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # The running release's tag lookup and the commit it resolves to.
 _RELEASE_TAG = f"repos/existential-birds/daydream/commits/refs/tags/v{daydream.__version__}"
@@ -55,14 +58,14 @@ def test_app_manifest_and_callback_listener_exchange_code_unchanged_or_cancel(mo
     assert isinstance(manifest["default_permissions"], dict) and manifest["default_permissions"]["issues"] == "write"
     captured: dict[str, object] = {}
 
-    def fake_exchange(repo: Path, code: str, **_kwargs: Any) -> tuple[AppCredentials, str]:
-        captured.update(repo=repo, code=code)
+    def fake_exchange(code: str) -> tuple[AppCredentials, str]:
+        captured.update(code=code)
         return AppCredentials(7, "-----BEGIN-----\n"), "acme-bot"
 
     monkeypatch.setattr("daydream.bot_manifest.exchange_manifest_code", fake_exchange)
-    listener = bot_manifest._ManifestListener(repo_dir=Path("."), org=None)
+    listener = bot_manifest._ManifestListener(org=None)
     creds, actual_slug = listener._handle_code("codeXYZ")
-    assert captured == {"repo": Path("."), "code": "codeXYZ"}
+    assert captured == {"code": "codeXYZ"}
     assert creds.app_id == 7
     assert creds.private_key == "-----BEGIN-----\n"
     assert actual_slug == "acme-bot"
@@ -83,14 +86,14 @@ def test_land_workflows_idempotent_returns_sentinel_when_all_present(fake_gh: Fa
     for template in workflow_template_files():
         (wf / template.name).write_text(render_workflow(template, _RELEASE_COMMIT))
 
-    default = git_ops.default_branch(repo_with_origin)
+    default = GitRepo(repo_with_origin).default_branch()
     result = bot_setup.land_workflows(repo_with_origin, branch="daydream/setup-bot", commit=_RELEASE_COMMIT)
 
     assert result == bot_setup.WORKFLOWS_ALREADY_INSTALLED
     # Sentinel must be distinguishable from a PR URL; no branch/PR side effects.
     assert not result.startswith("http")
-    assert git_ops.current_branch(repo_with_origin) == default
-    assert not git_ops.ref_exists(repo_with_origin, "origin/daydream/setup-bot")
+    assert GitRepo(repo_with_origin).current_branch() == default
+    assert not GitRepo(repo_with_origin).ref_exists("origin/daydream/setup-bot")
 
 
 
@@ -215,11 +218,11 @@ def test_land_workflows_warns_before_overwriting_customized_workflow(
 
     warnings: list[str] = []
     monkeypatch.setattr("daydream.bot_setup.print_warning", lambda console, msg: warnings.append(msg))
-    fake_gh.set_response("pr-create", value="https://github.com/o/r/pull/5")
-    fake_gh.set_response("pr-list", value=[])
+    fake_gh.set_response("POST", "repos/o/r/pulls", {"html_url": "https://github.com/o/r/pull/5"})
 
     review_template = next(t for t in workflow_template_files() if t.name == "daydream-review.yml")
-    url = bot_setup.land_workflows(repo_with_origin, branch="daydream/setup-bot", commit=_RELEASE_COMMIT)
+    url = bot_setup.land_workflows(repo_with_origin, branch="daydream/setup-bot", commit=_RELEASE_COMMIT,
+                                   repository="o/r")
 
     assert url != bot_setup.WORKFLOWS_ALREADY_INSTALLED
     assert any("daydream-review.yml" in w and "intentionally unsupported" in w for w in warnings)
@@ -234,18 +237,17 @@ def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
 ) -> None:
     """Run the setup CLI with real Git/gh and a minted PEM; replace only the browser exchange."""
     pem = generate_rsa_pem()
-    registered: list[Path] = []
+    registered: list[str | None] = []
 
-    def _register(repo: Path, org: str | None = None) -> tuple[AppCredentials, str]:
-        registered.append(repo)
+    def _register(*, org: str | None = None) -> tuple[AppCredentials, str]:
+        registered.append(org)
         return AppCredentials(7, pem), "acme-bot"
 
     monkeypatch.setattr("daydream.bot_setup.register_app_via_manifest", _register)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant")
     # App already installed on the owner → the Install-click wait is satisfied.
     fake_gh.serve_installations([{"account": {"login": "o"}}])
-    fake_gh.set_response("pr-list", value=[])
-    fake_gh.set_response("pr-create", value="https://github.com/o/r/pull/5")
+    fake_gh.set_response("POST", "repos/o/r/pulls", {"html_url": "https://github.com/o/r/pull/5"})
 
     # A build whose version has no release tag refuses before registering or depositing anything.
     assert cli_main(["setup", str(repo_with_origin), "--repo", "o/r"]) == 1
@@ -257,21 +259,20 @@ def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
     fake_gh.set_response("GET", _RELEASE_TAG, value={"sha": _RELEASE_COMMIT})
     code = cli_main(["setup", str(repo_with_origin), "--repo", "o/r"])
 
-    assert code == 0 and registered == [repo_with_origin]
+    assert code == 0 and registered == [None]
     assert {c.name for c in fake_gh.secret_set_calls()} == set(config.SETUP_SECRET_NAMES)
     variable = fake_gh.variable_set_calls()[-1]
     assert variable.name == config.BOT_HANDLE_VAR
-    assert variable.argv[variable.argv.index("--body") + 1] == "acme-bot"
+    assert (variable.repo, variable.stdin) == ("o/r", "acme-bot")
     wf = repo_with_origin / ".github/workflows"
     # Producer and poster install the release that ran setup, at its tag's commit.
     assert {p.name: re.findall(r"existential-birds/daydream@(\S+)", p.read_text()) for p in wf.glob("*.yml")} == {
         "daydream-review.yml": [_RELEASE_COMMIT], "daydream-post.yml": [_RELEASE_COMMIT], "daydream-command.yml": [],
     }
     # The bot goes live on merge: a reviewable PR was opened on a non-default branch.
-    pr_calls = fake_gh.command_calls("pr create")
-    assert len(pr_calls) == 1
-    assert git_ops.ref_exists(repo_with_origin, "origin/daydream/setup-bot")
-    assert git_ops.current_branch(repo_with_origin) != git_ops.default_branch(repo_with_origin)
+    assert [call.payload["head"] for call in fake_gh.calls("POST", "repos/o/r/pulls")] == ["daydream/setup-bot"]
+    assert GitRepo(repo_with_origin).ref_exists("origin/daydream/setup-bot")
+    assert GitRepo(repo_with_origin).current_branch() != GitRepo(repo_with_origin).default_branch()
     assert "https://github.com/o/r/pull/5" in capsys.readouterr().out
 
 def test_setup_fails_cleanly_when_key_absent_and_noninteractive(
@@ -283,7 +284,7 @@ def test_setup_fails_cleanly_when_key_absent_and_noninteractive(
     monkeypatch.setattr("daydream.bot_setup.getpass.getpass", lambda *_: pytest.fail("non-TTY setup must not prompt"))
     register_called = False
 
-    def _fail_register(repo: Path, org: str | None = None) -> tuple[AppCredentials, str]:
+    def _fail_register(*, org: str | None = None) -> tuple[AppCredentials, str]:
         nonlocal register_called
         register_called = True
         raise AssertionError("registration must not run before the key pre-flight passes")

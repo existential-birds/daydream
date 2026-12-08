@@ -8,10 +8,11 @@ from typing import Any
 
 import pytest
 
-from daydream import git_ops, runner
+from daydream import runner
 from daydream.deep import orchestrator
-from daydream.git_ops import queries
-from daydream.git_ops.models import GitError
+from daydream.git.models import CapturedFile, GitError
+from daydream.git.repo import GitRepo
+from daydream.git.snapshot import read_blob
 from daydream.host_tools import HostToolFatal, HostToolRejected
 from daydream.review_source_refs import (
     canonicalize_source_selectors,
@@ -47,7 +48,7 @@ async def test_local_capture_failures_refuse_dispatch_without_changing_the_sourc
 
     monkeypatch.setattr(runner, 'run_review', corrupt_before_setup)
     assert await review.run(LocalReviewMode()) == 1
-    assert 'captured native source integrity failed' in collapse_panel_text(capsys)
+    assert "captured native source population changed at 'api.py'" in collapse_panel_text(capsys)
     assert review.backend.calls == []
     assert len(observed) == 1 and not observed[0].exists()
     assert (repo / '.git/index').read_bytes() == index
@@ -78,7 +79,7 @@ def test_source_selectors_construct_supporting_evidence_from_the_pinned_git_blob
     (repo / 'symlink.py').unlink()
     revision = {'head_sha': git(repo, 'rev-parse', 'HEAD'), 'merge_base_sha': git(repo, 'rev-parse', 'main')}
     part = git(repo, 'diff', 'main', '--', 'api.py') + '\n'
-    assigned = {'artifact_sha256': hashlib.sha256(git_ops.diff(repo, 'main').encode()).hexdigest(),
+    assigned = {'artifact_sha256': hashlib.sha256(GitRepo(repo).branch_diff('main').encode()).hexdigest(),
                 'part_sha256': hashlib.sha256(part.encode()).hexdigest(), 'revision': revision['head_sha'],
                 'path': 'api.py', 'side': 'new', 'source_range': {'start': 1, 'end': 3}, 'fragment': None,
                 'basis': 'supplied_diff', 'role': 'assigned'}
@@ -152,16 +153,16 @@ def test_source_selectors_construct_supporting_evidence_from_the_pinned_git_blob
     # the supporting reference whose real Git reread loses storage. Other
     # selector cases cover admission, but miss this diagnostic attribution.
     choices = [*selectors(), {'source_id': source_id(assigned), 'basis': 'supplied_diff', 'source_range': None}]
-    real_show = queries.show
+    real_read = read_blob
     unavailable = repo / '.git-unavailable'
 
-    def lose_storage(source_repo: Path, ref: str, path: str) -> bytes:
-        contents = real_show(source_repo, ref, path)
-        if source_repo == repo and path == 'support.py':
+    def lose_storage(source_repo: GitRepo, ref: str, path: str) -> CapturedFile:
+        contents = real_read(source_repo, ref, path)
+        if source_repo.root == repo and path == 'support.py':
             (repo / '.git').rename(unavailable)
         return contents
 
-    monkeypatch.setattr(queries, 'show', lose_storage)
+    monkeypatch.setattr('daydream.review_source_refs.read_blob', lose_storage)
     try:
         with pytest.raises(HostToolFatal) as fatal:
             canonicalize_source_selectors(choices, [assigned], revision=revision, source_root=repo)
@@ -184,7 +185,7 @@ def test_stage_inputs_isolate_scopes_and_refuse_changed_canonical_bytes(tmp_path
     """
     from daydream.backends.pi import PiBackend
     from daydream.deep.detection import StackAssignment
-    from daydream.hunk_index import write_hunk_index
+    from daydream.diff_parser import write_hunk_index
     from daydream.prompt_budget import SanctionedInputUnavailable
     from daydream.review_stage_inputs import CanonicalChange, StageInputFactory
     from tests.harness.git_helpers import work_context
@@ -194,7 +195,7 @@ def test_stage_inputs_isolate_scopes_and_refuse_changed_canonical_bytes(tmp_path
     root = tmp_path / 'inputs'
     root.mkdir()
     base, head = git(repo, 'rev-parse', 'main'), git(repo, 'rev-parse', 'HEAD')
-    patch = git_ops.diff(repo, base, head)
+    patch = GitRepo(repo).branch_diff(base, head)
     diff_path = root / 'diff.patch'
     diff_path.write_text(patch)
     revision = {'head_sha': head, 'merge_base_sha': base, 'diff_key': hashlib.sha256(patch.encode()).hexdigest()}
@@ -230,7 +231,7 @@ def test_type_changed_path_keeps_old_side_refs_under_each_block_header(
     """
     from daydream.backends.pi import PiBackend
     from daydream.deep.detection import StackAssignment
-    from daydream.hunk_index import write_hunk_index
+    from daydream.diff_parser import write_hunk_index
     from daydream.review_stage_inputs import CanonicalChange, StageInputFactory
     from tests.harness.git_helpers import commit, init_repo, work_context
 
@@ -248,7 +249,7 @@ def test_type_changed_path_keeps_old_side_refs_under_each_block_header(
         git(repo, 'add', '.')
         head = commit(repo, side)
     base = git(repo, 'rev-parse', 'HEAD~1')
-    patch = git_ops.diff(repo, base, head)
+    patch = GitRepo(repo).branch_diff(base, head)
     root = tmp_path / 'inputs'
     root.mkdir()
     diff_path = root / 'diff.patch'

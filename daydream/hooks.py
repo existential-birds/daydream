@@ -16,7 +16,7 @@ from daydream.generated_files import match_suffix_glob
 
 if TYPE_CHECKING:
     from daydream.observability.config import TraceExporterFactory
-    from daydream.reviews.rendering import ReviewRenderers
+    from daydream.review_publish.models import ReviewRenderers
     from daydream.trajectory import DaydreamPhase
 
 

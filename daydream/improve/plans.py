@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from collections.abc import Sequence
@@ -10,12 +11,13 @@ from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from daydream import git_ops
 from daydream.artifacts.workspace_owner import (
     operational_worktree_root,
     resolve_private_workspace_owner,
     validate_private_workspace_owner,
 )
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.improve import plan_index
 from daydream.improve.plan_diagnostics import (
     _attempt_diagnostic,
@@ -102,11 +104,11 @@ class PlanWriteSession:
         self._reanchor_worktree: Path | None = None
         self._planned_at_errors: tuple[str, ...] = ()
         try:
-            if not git_ops.commit_exists(self._repo, planned_at):
+            if GitRepo(self._repo).sha(planned_at) is None:
                 self._planned_at_errors = ("PLANNED_AT_INVALID",)
-            elif not git_ops.is_ancestor(self._repo, planned_at, "HEAD"):
+            elif not GitRepo(self._repo).is_ancestor(planned_at):
                 self._planned_at_errors = ("PLANNED_AT_NOT_ANCESTOR",)
-        except git_ops.GitError:
+        except GitError:
             self._planned_at_errors = ("PLANNED_AT_CHECK_FAILED",)
 
     def reserve(
@@ -232,10 +234,8 @@ class PlanWriteSession:
         """
         if self._reanchor_worktree is None:
             return
-        try:
-            git_ops.worktree_unlock(self._repo, self._reanchor_worktree)
-        except git_ops.GitError:
-            pass
+        with contextlib.suppress(GitError):
+            GitRepo(self._repo).worktree_unlock(self._reanchor_worktree)
         self._reanchor_worktree = None
 
     @staticmethod
@@ -377,8 +377,8 @@ class PlanWriteSession:
             )
 
         try:
-            current_head = git_ops.head_sha(self._repo)
-        except git_ops.GitError:
+            current_head = GitRepo(self._repo).head_sha()
+        except GitError:
             current_head = None
         if current_head != self._planned_at:
             return self._reanchor_and_write(
@@ -450,10 +450,8 @@ class PlanWriteSession:
             failed_wt = self._reanchor_worktree
             self._release_reanchor_worktree()
             if failed_wt is not None:
-                try:
-                    git_ops.worktree_remove_unlocked(self._repo, failed_wt)
-                except git_ops.GitError:
-                    pass
+                with contextlib.suppress(GitError):
+                    GitRepo(self._repo).worktree_remove(failed_wt)
             return self._block(
                 reservation,
                 selection,
@@ -463,8 +461,8 @@ class PlanWriteSession:
             )
 
         try:
-            new_head = git_ops.head_sha(self._repo)
-        except git_ops.GitError:
+            new_head = GitRepo(self._repo).head_sha()
+        except GitError:
             return _reanchor_failed()
         try:
             worktree = self._reanchor_worktree
@@ -474,13 +472,7 @@ class PlanWriteSession:
                     run_id = f"run-{self._planned_at[:12]}"
                 worktree = self._worktrees_root / f"{run_id}{_REANCHOR_DIR_SUFFIX}"
                 # Add already locked so concurrent pruning has no live-worktree race.
-                git_ops.worktree_add(
-                    self._repo,
-                    worktree,
-                    new_head,
-                    detach=True,
-                    lock_reason=run_id,
-                )
+                GitRepo(self._repo).worktree_add(worktree, new_head, lock_reason=run_id)
                 self._reanchor_worktree = worktree
             text = render_plan(
                 finding,

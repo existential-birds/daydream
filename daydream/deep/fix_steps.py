@@ -7,7 +7,6 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from daydream import git_ops
 from daydream.agent import console
 from daydream.artifacts.session import artifact_dir_for, review_output_path_for
 from daydream.config import REVIEW_OUTPUT_FILE
@@ -21,6 +20,9 @@ from daydream.deep.repair_job import RepairJobPolicy
 from daydream.deep.review_state import DeepRun
 from daydream.deep.verify import phase_fix_verify, phase_verify_recommendations
 from daydream.fix_footprint import AuthorizedFixFootprint
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
+from daydream.git.worktree_state import snapshot_untracked_paths, snapshot_worktree_gitlinks
 from daydream.json_utils import atomic_write_json
 from daydream.phases import (
     FIX_VERIFY_ACTIONABLE_VERDICTS,
@@ -122,7 +124,7 @@ async def _step_fix_gate(ctx: DeepRun) -> Stop | None:
     # source bytes. Only an admitted run may start a new evidence session.
     try:
         initial_index = require_empty_staged_index(ctx.session.work)
-    except (OSError, git_ops.GitError) as exc:
+    except (OSError, GitError) as exc:
         print_error(console, "Fix preflight failed", str(exc))
         return Stop(1)
 
@@ -163,16 +165,15 @@ async def _step_fix_gate(ctx: DeepRun) -> Stop | None:
 
 
     try:
-        stable_head = git_ops.head_sha(ctx.session.work.repo)
-        stable_ref = git_ops.stash_create(ctx.session.work.repo) or stable_head
-        preexisting_untracked = git_ops.snapshot_untracked_paths(
-            ctx.session.work.repo, include_runtime_artifacts=False
-        )
-        preexisting_gitlinks = git_ops.snapshot_worktree_gitlinks(ctx.session.work.repo)
+        repo = ctx.session.work.repo
+        stable_head = GitRepo(repo).head_sha()
+        stable_ref = GitRepo(repo).stash_create() or stable_head
+        preexisting_untracked = snapshot_untracked_paths(repo, include_runtime_artifacts=False)
+        preexisting_gitlinks = snapshot_worktree_gitlinks(repo)
         # Authorize canonical primary/related paths even outside the diff, without
         # widening each fixer to every reviewed file.
         footprint = AuthorizedFixFootprint.build(ctx.session.work.repo, set(ctx.input.changed_files), items)
-    except (OSError, ValueError, git_ops.GitError) as exc:
+    except (OSError, ValueError, GitError) as exc:
         _record_fix_preflight_rejection(dd, items)
         print_error(console, "Fix preflight failed", str(exc))
         return Stop(1)
@@ -191,7 +192,7 @@ async def _step_fix_gate(ctx: DeepRun) -> Stop | None:
     try:
         initial_key = EvidenceKey(fix_state._capture_full_delta_key(ctx.session.work, state), footprint.policy_revision)
         fix_state._write_footprint_audit(ctx, state, initial_key)
-    except (OSError, git_ops.GitError) as exc:
+    except (OSError, GitError) as exc:
         _record_fix_preflight_rejection(dd, items)
         print_error(console, "Fix preflight failed", str(exc))
         return Stop(1)
@@ -357,6 +358,7 @@ async def _step_fix(ctx: DeepRun) -> Stop | None:
                 round_snapshot=round_snapshot,
                 file_scope_issues=ctx.session.file_scope_issues,
                 auth=ctx.session.github.auth,
+                repository=ctx.session.target.repo,
                 recipe=ctx.fix.test_recipe,
             )
         except Exception as exc:
@@ -384,14 +386,8 @@ async def _step_fix(ctx: DeepRun) -> Stop | None:
         )
         artifact_errors: list[str] = []
         try:
-            leftover = sorted(
-                set(
-                    git_ops.snapshot_untracked_paths(
-                        ctx.session.work.repo, include_runtime_artifacts=False
-                    )
-                )
-                - set(state.preexisting_untracked)
-            )
+            leftover = sorted(set(snapshot_untracked_paths(ctx.session.work.repo, include_runtime_artifacts=False))
+                              - set(state.preexisting_untracked))
             if leftover:
                 atomic_write_json(DeepArtifact.FIX_LEFTOVER_UNTRACKED.at(ctx.input.dd), leftover)
         except Exception as exc:

@@ -10,7 +10,7 @@ from typing import Any, Iterator
 
 from daydream.artifacts.workspace_owner import CodeWorkspace
 from daydream.generated_files import is_generated_file
-from daydream.git_ops import search_files
+from daydream.git.repo import GitRepo
 from daydream.repository_paths import git_observed_path_is_confined
 
 # Quality metrics (issue #316) ----------------------------------------------
@@ -133,7 +133,7 @@ def _scoped_python_files(workspace: Path, *, git_workspace: bool) -> Iterator[tu
     directory symlinks are never traversed and nonregular files are never read.
     """
     if git_workspace:
-        relatives = search_files(workspace, ["."])
+        relatives = GitRepo(workspace).search_files(["."])
     else:
         relatives = []
         for directory, directories, filenames in workspace.walk(top_down=True, follow_symlinks=False):

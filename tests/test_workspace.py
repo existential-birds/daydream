@@ -8,15 +8,16 @@ import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import anyio
 import pytest
 
-from daydream import git_ops
 from daydream.artifacts import workspace_owner as artifact_ownership
 from daydream.artifacts.models import ArtifactVisibilityError, PrivateWorkspaceOwner
 from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
-from daydream.git_ops import BranchNotFoundError, GitError
+from daydream.git.models import BranchNotFoundError, GitError, SnapshotPreparationError
+from daydream.git.repo import GitRepo
 from daydream.workspace import (
     WorkContext,
     WorkspaceCopyPathError,
@@ -34,6 +35,9 @@ from tests.harness.git_helpers import (
     init_repo as _init_repo,
     install_diff_base_git_shim,
 )
+
+if TYPE_CHECKING:
+    from tests.harness.fake_gh import FakeGh
 
 
 def _forbid_default_private_base(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -58,26 +62,24 @@ async def _open(repo: Path, owner: PrivateWorkspaceOwner, *, base: str = "main",
 
 
 def test_resolve_base_and_ref_prefer_pr_base_and_warn_on_checked_out_branch(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_gh: FakeGh,
 ) -> None:
-    monkeypatch.setattr("daydream.workspace.shutil.which", lambda _name: "/bin/gh")
-    monkeypatch.setattr(
-        git_ops, "gh_pr_list_for_branch", lambda *_args, **_kwargs: (_ for _ in ()).throw(GitError("gh auth failed")),
-    )
-    monkeypatch.setattr(git_ops, "default_branch", lambda _repo: "trunk")
-
-    assert _resolve_base(tmp_path, "feature", None) == "trunk"
-    # An open PR's base wins over the default branch; rows without a usable base are skipped.
-    monkeypatch.setattr(git_ops, "gh_pr_list_for_branch",
-                        lambda *_args, **_kwargs: ["invalid", {"baseRefName": ""}, {"baseRefName": "develop"}])
-    assert _resolve_base(tmp_path, "feature", None) == "develop"
+    repo, _ = _make_repo_with_origin(tmp_path)
+    git = GitRepo(repo)
+    fake_gh.set_response("GET", "repos/acme/widgets/pulls", {"__error__": "HTTP 401: Bad credentials"})
+    assert _resolve_base(git, "feature", None, auth=None, repository="acme/widgets") == "main"
+    # An open PR's base wins over the default branch; without a known repository nothing is asked.
+    fake_gh.serve_pull("acme/widgets", 3, head=("feature", "0" * 40), base=("develop", "0" * 40))
+    assert _resolve_base(git, "feature", None, auth=None, repository="acme/widgets") == "develop"
+    assert _resolve_base(git, "feature", None, auth=None, repository=None) == "main"
+    assert len(fake_gh.requests()) == 2
     # Reviewing the checked-out branch warns that origin's copy is what gets reviewed.
     warnings: list[str] = []
     monkeypatch.setattr("daydream.ui.print_warning", lambda _console, message: warnings.append(message))
-    monkeypatch.setattr(git_ops, "branch_exists", lambda *_a: True)
-    monkeypatch.setattr(git_ops, "current_branch", lambda _repo: "feature")
-    monkeypatch.setattr(git_ops, "upstream_ahead_count", lambda *_a: 2)
-    assert _resolve_ref(tmp_path, "feature") == "origin/feature"
+    _git(repo, "checkout", "-b", "feature")
+    _git(repo, "push", "-u", "origin", "feature")
+    monkeypatch.setattr(GitRepo, "upstream_ahead_count", lambda _self, _branch: 2)
+    assert _resolve_ref(git, "feature") == "origin/feature"
     assert warnings == [
         "feature is checked out in cwd and is 2 commits behind origin/feature — reviewing origin/feature."]
 
@@ -145,7 +147,7 @@ async def test_open_workspace_rejects_linked_public_namespace_before_mutation(tm
     outside = tmp_path / "outside"
     name = "run-outside-reanchor"
     external = outside / "worktrees" / name
-    git_ops.worktree_add(repo, external, "main", detach=True)
+    GitRepo(repo).worktree_add(external, "main")
     canary = external / "operator.bin"
     canary.write_bytes(b"outside operator bytes\x00")
     (repo / ".daydream").write_bytes(b"operator namespace bytes\x00")
@@ -213,10 +215,10 @@ def test_copy_rejects_resolved_symlink_escape(tmp_path: Path) -> None:
 
 
 def _audit_source_signature(repo: Path) -> tuple[object, ...]:
-    status = git_ops.status_porcelain(repo)
+    status = GitRepo(repo).status_porcelain()
     return (_git(repo, "rev-parse", "--verify", "HEAD", check=False),
         _git(repo, "symbolic-ref", "--quiet", "HEAD", check=False), _git(repo, "show-ref", check=False),
-        git_ops.staged_patch(repo), status,
+        GitRepo(repo).staged_patch(), status,
         (Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "index"))).read_bytes(),
         _git(repo, "worktree", "list", "--porcelain"), _git(repo, "remote", "-v"),
     )
@@ -231,7 +233,7 @@ async def test_audit_workspace_rejects_recorded_head_race_before_snapshot(tmp_pa
     _commit(repo, "advance after workspace open")
     before = _audit_source_signature(repo)
 
-    with pytest.raises(git_ops.SnapshotPreparationError, match="HEAD changed") as exc_info:
+    with pytest.raises(SnapshotPreparationError, match="HEAD changed") as exc_info:
         async with open_audit_workspace(
             repo, run_id="head-race", branch_base_ref="main", expected_head_sha=recorded_head,
         ):
@@ -251,7 +253,7 @@ async def test_audit_workspace_redacts_diff_base_probe_failures(
     before = _audit_source_signature(repo)
 
     with install_diff_base_git_shim(tmp_path, monkeypatch, mode=mode, head=head) as shim_dir:
-        with pytest.raises(git_ops.SnapshotPreparationError, match=r"^cannot resolve branch-focus diff merge-base$",
+        with pytest.raises(SnapshotPreparationError, match=r"^cannot resolve branch-focus diff merge-base$",
         ) as exc_info:
             async with open_audit_workspace(
                 repo, run_id="redacted-base-probe", branch_base_ref="main", expected_head_sha=head,

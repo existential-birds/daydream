@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from daydream import cli, git_ops
+from daydream import cli
 from daydream.artifacts.workspace_owner import operational_worktree_root, resolve_private_workspace_owner
 from daydream.phases import UnconfinedFindingError
 from tests.harness.git_helpers import git
@@ -29,19 +29,8 @@ def _silence_all(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _silence_cli_and_runner(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stub GitHub at the transport seam and silence the runner banner.
-
-    Keep provenance detection real: acme/<inspected basename> identifies which
-    checkout the detector inspected. Signal installation also remains real."""
-    def repo_view(repo: Path, *, auth: git_ops.GitHubAuth,) -> tuple[str, str]:
-        assert auth is git_ops.INHERIT_GITHUB_AUTH
-        return "acme", Path(repo).name
-
-    def pr_view(_repo: Path, _branch: int | None, *, auth: git_ops.GitHubAuth,) -> None:
-        assert auth is git_ops.INHERIT_GITHUB_AUTH
-
-    monkeypatch.setattr("daydream.git_ops.gh_repo_view", repo_view)
-    monkeypatch.setattr("daydream.git_ops.gh_pr_view", pr_view)
+    """Stub the cosmetic GitHub login lookup and silence the runner banner; provenance detection stays real."""
+    monkeypatch.setattr("daydream.github_app.resolve_user_identity", lambda *_a, **_k: "unknown")
     monkeypatch.setattr("daydream.runner.print_phase_hero", lambda *a, **kw: None)
 
 

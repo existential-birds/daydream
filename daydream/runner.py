@@ -20,7 +20,7 @@ from typing import assert_never
 import anyio
 from rich.console import Console
 
-from daydream import git_ops, github_app
+from daydream import github_app
 from daydream.agent import console
 from daydream.artifacts.models import (
     ArtifactVisibilityError,
@@ -35,7 +35,7 @@ from daydream.backends import Backend, BackendExecutionInput, load_adapters
 from daydream.committed_review import bounded_author_description
 from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.deep.orchestrator import run_diagram, run_review
-from daydream.git_ops import GitError
+from daydream.git.models import GitError, WrongBranchError
 from daydream.hooks import Hooks, RuleBasedToolSupervisor
 from daydream.hub import resolve_hub_repo
 from daydream.improve.orchestrator import run_improve
@@ -243,7 +243,7 @@ async def _owned(resolved: _Resolved, private_base: Path | None) -> int:
     resolve_run_context().github_identity = session.identity
     try:
         return await _workspace(resolved, owner, session.execution, target)
-    except git_ops.WrongBranchError:
+    except WrongBranchError:
         raise
     except GitError as exc:
         print_error(console, "Workspace Error", str(exc))
@@ -264,7 +264,7 @@ async def _workspace(
             force_ephemeral=isinstance(git, LocalCheckout | PinnedPRTarget) and git.worktree,
             extra_copy=list(spec.mode.copy) if isinstance(spec.mode, FixLoopMode) else None,
             copy_paths=repo.workspace.copy_paths, skip_tests=not isinstance(spec.mode, FixLoopMode),
-            allow_unborn=is_improve(spec.mode), private_owner=owner, auth=github.auth,
+            allow_unborn=is_improve(spec.mode), private_owner=owner, auth=github.auth, repository=target.repo,
         ) as original,
         capture_review_workspace(original, spec, owner, github, target) as work,
     ):
@@ -409,7 +409,7 @@ def _require_reviewable_branch(work: WorkContext, spec: RunSpec) -> None:
     git = spec.git
     if (spec.branch is None and not (isinstance(git, LocalCheckout | PinnedPRTarget) and git.worktree)
             and work.head_branch is not None and work.head_branch == work.base_branch):
-        raise git_ops.WrongBranchError(
+        raise WrongBranchError(
             f"cwd is on the base branch {work.base_branch!r} -- there's nothing to review against itself.\n"
             "Either:\n"
             "  - check out a feature branch in this worktree and re-run, or\n"

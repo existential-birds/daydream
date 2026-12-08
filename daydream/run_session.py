@@ -9,14 +9,15 @@ public checkout, which callers must construct deliberately.
 
 from __future__ import annotations
 
-from contextlib import suppress
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, assert_never
 
-from daydream import git_ops, github_app
+from daydream import github_app
 from daydream.backends import Backend, BackendExecutionInput, create_backend
-from daydream.git_ops import GitError
+from daydream.git.github import GitHubClient, open_pull_requests, resolve_repository
+from daydream.git.models import GitError, GitHubAuth, RepoId
+from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
 from daydream.review_profile import Pipeline, ResolvedProfile, build_default_profile
 from daydream.run_spec import (
@@ -128,43 +129,41 @@ def resolve_github_session(
 ) -> github_app.ResolvedGitHubSession:
     """Resolve the active GitHub identity after source ownership; embedders keep their supplied auth."""
     if execution is not None:
-        login = github_app.resolve_user_identity(target_dir, auth=execution.auth)
+        login = github_app.resolve_user_identity(execution.auth)
         return github_app.ResolvedGitHubSession(identity=github_app.GitHubIdentity(login), execution=execution)
     pinned = spec.github.slug if isinstance(spec.github, PinnedRepo) else None
     return github_app.resolve_run_identity(target_dir, pinned, is_posting=posts_to_github(spec, repo))
 
 
-def _discovered_slug(target_dir: Path, auth: git_ops.GitHubAuth, *, discover: bool) -> str | None:
-    """The local origin's repository, refined by gh's selected base repository when discovering."""
+def _discovered_slug(target_dir: Path) -> str | None:
+    """The base repository gh would select, resolved from local Git configuration."""
     try:
-        repository = git_ops.resolve_github_repository(target_dir, base_environment=auth.environment_for_request())
-        if discover:
-            with suppress(GitError):
-                repository = git_ops.gh_repo_view(target_dir, auth=auth) or repository
+        repository = resolve_repository(target_dir)
     except GitError:
         return None
-    return None if repository is None else "/".join(repository)
+    return None if repository is None else repository.slug
 
 
-def _branch_pr_number(target_dir: Path, auth: git_ops.GitHubAuth) -> int | None:
-    """The open PR number for the checked-out branch, when gh can see one."""
+def _branch_pr_number(target_dir: Path, slug: str | None, auth: GitHubAuth | None) -> int | None:
+    """The first open PR for the checked-out branch, when GitHub shows one."""
+    branch = GitRepo(target_dir).current_branch()
+    if slug is None or branch is None:
+        return None
     try:
-        pr = git_ops.gh_pr_view(target_dir, None, auth=auth)
+        pulls = open_pull_requests(GitHubClient(auth), RepoId.require(slug), branch)
     except GitError:
         return None
-    number = None if pr is None else pr.get("number")
-    return number if isinstance(number, int) else None
+    return pulls[0].number if pulls else None
 
 
 def resolve_github_target(target_dir: Path, spec: RunSpec, session: github_app.ResolvedGitHubSession) -> GitHubTarget:
     """Pinned provenance wins; the CLI follows gh's selected base repository and the branch's open PR."""
     auth = session.execution.auth
     discover = isinstance(spec.github, DiscoverRepo)
-    slug = spec.github.slug if isinstance(spec.github, PinnedRepo) else _discovered_slug(
-        target_dir, auth, discover=discover)
+    slug = spec.github.slug if isinstance(spec.github, PinnedRepo) else _discovered_slug(target_dir)
     pr_number = spec.pinned_pr
     if discover and pr_number is None and spec.branch is None and not is_improve(spec.mode):
-        pr_number = _branch_pr_number(target_dir, auth)
+        pr_number = _branch_pr_number(target_dir, slug, auth)
     return GitHubTarget(repo=slug, pr_number=pr_number, identity=session.identity.login)
 
 

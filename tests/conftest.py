@@ -351,7 +351,7 @@ def mute_side_effects(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
 
     All stubs default on. Set post=False, heal=False, or commit=False when that
     action is under test and install its recording fake explicitly. module owns
-    the heal/commit bindings; publication is patched on daydream.pr_review."""
+    the heal/commit bindings; publication is patched on daydream.review_publish.publish."""
 
     def _mute(module: str = "daydream.deep.fix_steps", *, post: bool = True, heal: bool = True, commit: bool = True,
     ) -> None:
@@ -373,7 +373,7 @@ def mute_side_effects(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
             )
 
         if post:
-            monkeypatch.setattr("daydream.pr_review.post_review_to_pr_from_report", _no_post)
+            monkeypatch.setattr("daydream.review_publish.publish.publish_sealed_review", lambda *_a, **_k: None)
         if heal:
             monkeypatch.setattr(f"{module}.phase_test_and_heal", _ok)
         if commit:
@@ -392,19 +392,17 @@ def _isolate_github_app_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_github_cli(
-    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[None]:
-    """Hide host gh credentials and fail any test that reaches a gh no fake owns.
+def _isolate_github_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Hide host gh credentials and fail any test that reaches GitHub or ``gh`` with no fake.
 
-    ``fake_gh`` and test-owned shims under the pytest basetemp take over; explicit test auth remains available.
+    ``fake_gh`` and test-owned shims take over.
     """
     for name in (
         "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", "GH_REPO",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh-config"))
-    guard = install_gh_guard(tmp_path.parent / f"{tmp_path.name}-gh-guard", tmp_path_factory.getbasetemp(), monkeypatch)
+    guard = install_gh_guard(tmp_path.parent / f"{tmp_path.name}-gh-guard", monkeypatch)
     yield
     guard.finish()
 
@@ -526,9 +524,9 @@ def cli_runner() -> Any:
 
 
 @pytest.fixture
-def fake_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeGh:
-    """Answer gh synchronously at the subprocess boundary; real Git still runs."""
-    return install_fake_gh(tmp_path / "fake-gh-state", monkeypatch)
+def fake_gh(monkeypatch: pytest.MonkeyPatch) -> FakeGh:
+    """Answer GitHub in process at the transport boundary; real Git still runs."""
+    return install_fake_gh(monkeypatch)
 
 
 @pytest.fixture

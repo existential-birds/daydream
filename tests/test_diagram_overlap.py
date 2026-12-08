@@ -10,10 +10,11 @@ from typing import Any
 
 import pytest
 
-from daydream import git_ops, runner
+from daydream import runner
 from daydream.backends import BackendExecutionInput, create_backend as real_create_backend
 from daydream.config import PHASE_DEFAULT_MODELS
 from daydream.dataset import LocalRecordStore
+from daydream.git.models import EnvTokenAuth
 from daydream.github_app import GitHubExecutionInput
 from daydream.repo_config import PhaseSettings, RepoConfig
 from daydream.review_result import FinalizedReview
@@ -30,14 +31,14 @@ from daydream.run_spec import (
 from tests.harness import diagram_repos as dr
 from tests.harness.dataset import read_records
 from tests.harness.fake_clock import sequential_iso_clock
-from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.stub_backend import StubBackend
 
+pytestmark = pytest.mark.usefixtures("fake_gh")  # PR discovery finds no open PR
+
 
 @pytest.fixture(autouse=True)
-def _no_open_pr(fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_gh.set_response("pr-list", value=[])
+def _deterministic_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("daydream.clock.now_iso", sequential_iso_clock())
 
 
@@ -68,7 +69,7 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
     }
     backend_input = BackendExecutionInput.from_environment(environment, backend="codex")
     execution = runner.RunnerExecutionInput(
-        BackendInputs(backend_input), GitHubExecutionInput(git_ops.StaticGitHubAuth(environment)),
+        BackendInputs(backend_input), GitHubExecutionInput(EnvTokenAuth(token="embedded-token")),
     )
     created: list[str] = []
 

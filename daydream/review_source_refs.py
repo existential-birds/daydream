@@ -9,25 +9,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from daydream.git_ops.models import GitError, PathAbsentError
-from daydream.git_ops.source import FrozenSourceRejected, frozen_source
+from daydream.diff_parser import HUNK_HEADER
+from daydream.git.models import FrozenSourceRejected, GitError, PathAbsentError, blob_bytes
+from daydream.git.repo import GitRepo
+from daydream.git.snapshot import read_blob
 from daydream.host_tools import HostToolFatal, HostToolRejected
-from daydream.hunk_index import _HUNK_HEADER
 from daydream.json_utils import validates_schema
 from daydream.output_schema import strict_object
 from daydream.redaction import redact_text
 from daydream.repository_paths import git_observed_path_is_confined
 
 if TYPE_CHECKING:
-    from daydream.git_ops.captured_source import CapturedSource
+    from daydream.git.snapshot import IsolatedRepo
 
 SOURCE_REFS_MAX_BYTES = 8192
 _DIGEST = {'type': 'string', 'pattern': '^[0-9a-f]{64}$'}
 _RANGE = strict_object({key: {'type': 'integer', 'minimum': 1} for key in ('start', 'end')})
-_FRAGMENT = strict_object({
-    'offset': {'type': 'integer', 'minimum': 0}, 'bytes': {'type': 'integer', 'minimum': 0},
-    'sha256': _DIGEST,
-})
+_FRAGMENT = strict_object({**{k: {'type': 'integer', 'minimum': 0} for k in ('offset', 'bytes')}, 'sha256': _DIGEST})
 SOURCE_REF_SCHEMA = strict_object({
     'artifact_sha256': _DIGEST,
     'part_sha256': {'anyOf': [_DIGEST, {'type': 'null'}]},
@@ -71,11 +69,11 @@ class _WorktreeSourceUnavailable(FrozenSourceRejected):
 
 
 def _source_contents(root: Path, revision: Mapping[str, Any], side: str, path: str,
-                     captured_source: CapturedSource | None, worktree_snapshot: str | None) -> tuple[str, bytes]:
+                     captured_source: IsolatedRepo | None, worktree_snapshot: str | None) -> tuple[str, bytes]:
     if captured_source is not None:
         if captured_source.revision_for(side) != source_revision(revision, side):
             raise GitError('captured source differs from analyzed revision')
-        return captured_source.read(side, path)
+        return blob_bytes(captured_source.read(side, path))
     if 'source_id' in revision:
         raise GitError('captured working source is unavailable; restart review')
     if side == 'new' and 'tracked_worktree_edits' in revision:
@@ -83,8 +81,8 @@ def _source_contents(root: Path, revision: Mapping[str, Any], side: str, path: s
         # tracked worktree frozen when the diff was taken; never substitute HEAD's blob.
         if worktree_snapshot is None:
             raise _WorktreeSourceUnavailable('new-side supporting source unavailable')
-        return frozen_source(root, worktree_snapshot, path)
-    return frozen_source(root, source_revision(revision, side), path)
+        return blob_bytes(read_blob(GitRepo(root), worktree_snapshot, path))
+    return blob_bytes(read_blob(GitRepo(root), source_revision(revision, side), path))
 
 
 @dataclass(frozen=True)
@@ -95,7 +93,7 @@ class _SupportingFacts:
 
 
 def _supporting_facts(root: Path, revision: Mapping[str, Any], side: str, path: str,
-                      captured: CapturedSource | None, worktree_snapshot: str | None = None) -> _SupportingFacts:
+                      captured: IsolatedRepo | None, worktree_snapshot: str | None = None) -> _SupportingFacts:
     _, contents = _source_contents(root, revision, side, path, captured, worktree_snapshot)
     try:
         contents.decode('utf-8')
@@ -118,7 +116,7 @@ class _SubmissionSources:
     """Callback-local host facts, revoked before the factory validates and installs."""
 
     def __init__(self, revision: dict[str, Any], root: Path, aliases: Mapping[str, str],
-                 captured: CapturedSource | None, *, worktree_snapshot: str | None = None) -> None:
+                 captured: IsolatedRepo | None, *, worktree_snapshot: str | None = None) -> None:
         self.revision, self.root, self.aliases, self.captured = revision, root, aliases, captured
         self.worktree_snapshot = worktree_snapshot
         self._facts: dict[tuple[str, str], _SupportingFacts] = {}
@@ -169,7 +167,7 @@ def canonicalize_source_selectors(
     selectors: Any, expected_refs: Iterable[dict[str, Any]], *, revision: dict[str, Any],
     source_root: Path, require_assigned: bool = True,
     source_aliases: Mapping[str, str] | None = None,
-    captured_source: CapturedSource | None = None,
+    captured_source: IsolatedRepo | None = None,
     _submission: _SubmissionSources | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve a complete selection atomically against frozen assignment/Git identities.
@@ -358,9 +356,9 @@ def part_source_mapping(diff: str, assignment: dict[str, Any], *, artifact_sha25
         lines = lf_lines(diff)
         # A whole-file part joins a path's blocks, so a hunk body also ends at the next block's header.
         bounds = [index for index, line in enumerate(lines)
-                  if line.startswith('diff --git ') or _HUNK_HEADER.match(line)] + [len(lines)]
+                  if line.startswith('diff --git ') or HUNK_HEADER.match(line)] + [len(lines)]
         for position, start in enumerate(bounds[:-1]):
-            match = _HUNK_HEADER.match(lines[start])
+            match = HUNK_HEADER.match(lines[start])
             if match is None:
                 continue
             hunk_body = ''.join(lines[start + 1:bounds[position + 1]])
@@ -389,7 +387,7 @@ def part_source_mapping(diff: str, assignment: dict[str, Any], *, artifact_sha25
 
 def validate_source_refs(refs: Any, expected_refs: Iterable[dict[str, Any]], *, revision: dict[str, Any],
                          source_root: Path | None = None, require_assigned: bool = True,
-                         raise_unavailable: bool = False, captured_source: CapturedSource | None = None,
+                         raise_unavailable: bool = False, captured_source: IsolatedRepo | None = None,
                          _submission: _SubmissionSources | None = None) -> bool:
     """Validate all references before admission; labels assert basis, not execution."""
     if not validates_schema(refs, SOURCE_REFS_SCHEMA):

@@ -13,7 +13,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from daydream import git_ops
 from daydream.artifacts import fs
 from daydream.artifacts.models import (
     PUBLIC_ROOTS,
@@ -21,6 +20,8 @@ from daydream.artifacts.models import (
     ArtifactVisibilityError,
     PrivateWorkspaceOwner,
 )
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -33,17 +34,19 @@ def _default_private_base() -> Path:
     return Path.home() / ".daydream"
 
 
-def _git_identity(source: Path) -> tuple[Path, Path]:
+def _git_identity(source: Path, git: GitRepo | None = None) -> tuple[Path, Path]:
+    """The canonical source and its Git common directory, read through ``git`` when its storage is explicit."""
     try:
         canonical = source.resolve(strict=True)
-        return canonical, git_ops.git_common_dir(canonical)
-    except (OSError, git_ops.GitError) as exc:
+        return canonical, (git or GitRepo(canonical)).git_dirs()[1]
+    except (OSError, GitError) as exc:
         raise ArtifactVisibilityError("could not resolve private workspace Git ownership") from exc
 
 
-def resolve_private_workspace_owner(source: Path, *, base: Path | None = None) -> PrivateWorkspaceOwner:
+def resolve_private_workspace_owner(source: Path, *, base: Path | None = None,
+                                    git: GitRepo | None = None) -> PrivateWorkspaceOwner:
     """Create ``<base>/workspaces/<sha256(source, git common dir)>`` and return its owner."""
-    canonical, common = _git_identity(source)
+    canonical, common = _git_identity(source, git)
     selected = fs.projection_path(_default_private_base() if base is None else base)
     key = hashlib.sha256(b"\0".join((b"daydream-workspace-v2", os.fsencode(canonical), os.fsencode(common))))
     owner = PrivateWorkspaceOwner(canonical, common, key.hexdigest(), selected / "workspaces" / key.hexdigest())
@@ -53,9 +56,10 @@ def resolve_private_workspace_owner(source: Path, *, base: Path | None = None) -
     return owner
 
 
-def validate_private_workspace_owner(owner: PrivateWorkspaceOwner, *, source: Path, repo: Path | None = None) -> None:
+def validate_private_workspace_owner(owner: PrivateWorkspaceOwner, *, source: Path, repo: Path | None = None,
+                                     git: GitRepo | None = None) -> None:
     """Reattest a supplied owner against *source* (and an optional *repo* sharing its Git storage)."""
-    canonical, common = _git_identity(source)
+    canonical, common = _git_identity(source, git)
     if (canonical, common) != (owner.source, owner.git_common_dir) or owner.root.name != owner.workspace_key:
         raise ArtifactVisibilityError("private workspace owner identity mismatch")
     fs.validate_private_directory(owner.root, label="private workspace root")
@@ -70,15 +74,10 @@ def operational_worktree_root(owner: PrivateWorkspaceOwner) -> Path:
 
 
 def remove_operational_worktree(owner: PrivateWorkspaceOwner, source_code: CodeWorkspace, path: Path) -> None:
-    """Remove *path* through the held Git common directory, never rediscovering it by pathname."""
-    try:
-        common = os.open(owner.git_common_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as exc:
-        raise ArtifactSourceUnavailableError("source Git directory is unavailable") from exc
-    try:
-        source_code.run(lambda: git_ops.worktree_remove(source_code.path, path, force=True, git_directory_fd=common))
-    finally:
-        os.close(common)
+    """Remove *path* through the guarded source checkout; a replaced checkout is reported, never followed."""
+    if not owner.git_common_dir.is_dir():
+        raise ArtifactSourceUnavailableError("source Git directory is unavailable")
+    source_code.run(lambda: GitRepo(source_code.path).worktree_remove(path))
 
 
 def _open_lock(owner: PrivateWorkspaceOwner) -> int:
@@ -183,6 +182,18 @@ def unpark_public_roots(owner: PrivateWorkspaceOwner) -> None:
         location.rmdir()
 
 
+def _is_git_workspace(path: Path) -> bool:
+    """Whether the path is inside a worktree; only confirmed standalone storage answers False."""
+    proc = GitRepo(path, {**os.environ, "LC_ALL": "C"}).run("rev-parse", "--is-inside-work-tree", timeout=5)
+    if proc.returncode == 0 and proc.stdout.strip() == b"true":
+        return True
+    if proc.returncode == 128 and b"not a git repository" in proc.stderr:
+        resolved = path.resolve(strict=True)
+        if not any(os.path.lexists(parent / ".git") for parent in (resolved, *resolved.parents)):
+            return False
+    raise GitError("cannot inspect Git workspace")
+
+
 class CodeWorkspace:
     """A checkout whose loss or replacement during an operation is reported, never silently followed."""
 
@@ -203,7 +214,7 @@ class CodeWorkspace:
     def standalone(cls, path: Path) -> CodeWorkspace:
         """Guard standalone Git or plain-directory analysis."""
         workspace = cls(path, is_git_workspace=False)
-        workspace.is_git_workspace = workspace.run(lambda: git_ops.is_git_workspace(path))
+        workspace.is_git_workspace = workspace.run(lambda: _is_git_workspace(path))
         return workspace
 
     def _stat(self) -> tuple[int, int, tuple[int, int, int] | None, bytes]:
@@ -231,7 +242,7 @@ class CodeWorkspace:
         self.validate()
         try:
             result = operation()
-        except (git_ops.GitError, OSError):
+        except (GitError, OSError):
             self.validate()
             raise
         self.validate()

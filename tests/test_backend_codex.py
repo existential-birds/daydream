@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
-from daydream import clock, git_ops
+from daydream import clock
 from daydream.agent import run_agent
 from daydream.agent_output import Completed, InvalidStructuredOutput, Stopped
 from daydream.backends import (
@@ -35,6 +35,8 @@ from daydream.backends.codex import (
     CodexError,
 )
 from daydream.disposable_checkout import isolated_child_environment
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.hooks import Hooks, ToolDecision
 from daydream.host_tools import HostToolBinding
 from daydream.phases.schemas import FIX_VERIFY_VERDICTS_SCHEMA
@@ -58,6 +60,10 @@ def _codex(model: str = "fixture-model", environment: Mapping[str, str] | None =
     execution = BackendExecutionInput.from_environment(os.environ if environment is None else environment,
                                                        backend="codex")
     return CodexBackend(model, execution_input=execution)
+
+
+def _branches(repo: Path) -> list[str]:
+    return _git(repo, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads").split()
 
 
 def _completed_command(command: str, output: str) -> dict[str, Any]:
@@ -342,8 +348,8 @@ async def test_codex_read_only_uses_read_only_sandbox(
     interpreter.symlink_to(sys.executable)
     helper = shlex.join((str(interpreter), "-m", "daydream", "search"))
     monkeypatch.setattr("daydream.prompts.grounding.DAYDREAM_SEARCH_COMMAND", helper)
-    source_head = git_ops.head_sha(source)
-    source_patch = git_ops.staged_patch(source)
+    source_head = GitRepo(source).head_sha()
+    source_patch = GitRepo(source).staged_patch()
     captured: dict[str, Any] = {}
     mock_proc = make_mock_process_from_fixture("simple_text.jsonl")
 
@@ -352,19 +358,19 @@ async def test_codex_read_only_uses_read_only_sandbox(
         cd = flat[flat.index("--cd") + 1]
         isolated = Path(cd)
         captured["isolated"] = isolated
-        captured["head"] = git_ops.head_sha(isolated)
-        captured["patch"] = git_ops.staged_patch(isolated)
+        captured["head"] = GitRepo(isolated).head_sha()
+        captured["patch"] = GitRepo(isolated).staged_patch()
         captured["has_parser"] = (isolated / "services" / "taste" / "parser.go").exists()
         captured["lexer"] = (isolated / "services" / "taste" / "lexer.go").read_text()
         captured["has_notes"] = (isolated / "notes.md").exists()
         captured["notes"] = (isolated / "notes.md").read_text() if captured["has_notes"] else None
-        captured["remote"] = git_ops.remote_url(isolated)
+        captured["remote"] = GitRepo(isolated).remote_url()
         captured["has_venv"] = (isolated / ".venv").exists()
-        captured["branches"] = git_ops.list_local_branches(isolated)
-        captured["source_branches"] = git_ops.list_local_branches(source)
+        captured["branches"] = _branches(isolated)
+        captured["source_branches"] = _branches(source)
         captured["args"] = flat
         # Ref writes inside the disposable clone never reach the source repository.
-        git_ops.update_refs(isolated, {"refs/heads/clone-only": captured["head"]})
+        GitRepo(isolated).update_refs({"refs/heads/clone-only": captured["head"]})
         return mock_proc
 
     with patch("daydream.backends.driver.asyncio.create_subprocess_exec", fake_exec):
@@ -418,8 +424,8 @@ async def test_codex_read_only_uses_read_only_sandbox(
     with patch("daydream.backends.driver.asyncio.create_subprocess_exec", overlapping_exec):
         await asyncio.gather(audit(), audit())
     assert len(arrived) == 2 and arrived[0] == arrived[1] and not arrived[0].exists()
-    assert "clone-only" not in git_ops.list_local_branches(source)
-    assert git_ops.head_sha(source) == source_head
+    assert "clone-only" not in _branches(source)
+    assert GitRepo(source).head_sha() == source_head
 
     # Without read_only, Codex runs at the worktree itself with full access and no isolation.
     with patch("daydream.backends.driver.asyncio.create_subprocess_exec",
@@ -431,28 +437,32 @@ async def test_codex_read_only_uses_read_only_sandbox(
     assert flat[flat.index("--cd") + 1] == str(source)
 
 
-@pytest.mark.parametrize("operation", ["clone", "update_refs"])
+@pytest.mark.parametrize("operation", ["clone", "update-ref"])
 async def test_codex_read_only_preparation_failure_is_fail_closed(
     linked_worktree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, operation: str,
 ) -> None:
     _main, source = linked_worktree
     (source / "services" / "taste" / "parser.go").write_text("package taste\n\n// staged\nfunc S() {}\n")
     _git(source, "add", "services/taste/parser.go")
-    before_head = git_ops.head_sha(source)
-    before_patch = git_ops.staged_patch(source)
+    before_head = GitRepo(source).head_sha()
+    before_patch = GitRepo(source).staged_patch()
 
-    def fail(*args: Any, **kwargs: Any) -> None:
-        raise git_ops.GitError(f"{operation} failure")
+    run = GitRepo.run
 
-    monkeypatch.setattr(f"daydream.git_ops.mutations.{operation}", fail)
+    def fail(self: GitRepo, *args: str, **kwargs: Any) -> Any:
+        if args[0] == operation:
+            raise GitError(f"{operation} failure")
+        return run(self, *args, **kwargs)
+
+    monkeypatch.setattr(GitRepo, "run", fail)
     mock_proc = make_mock_process_from_fixture("simple_text.jsonl")
     with patch("daydream.backends.driver.asyncio.create_subprocess_exec", return_value=mock_proc) as spawn:
         with pytest.raises(CodexError, match="failed to create disposable read-only checkout") as excinfo:
             async for _ in _codex().execute(source, make_request("Audit", read_only=True)):
                 pass
-    assert isinstance(excinfo.value.__cause__, git_ops.GitError)
-    assert git_ops.head_sha(source) == before_head
-    assert git_ops.staged_patch(source) == before_patch
+    assert isinstance(excinfo.value.__cause__, GitError)
+    assert GitRepo(source).head_sha() == before_head
+    assert GitRepo(source).staged_patch() == before_patch
     spawn.assert_not_called()
 
 

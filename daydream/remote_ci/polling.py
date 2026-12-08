@@ -9,11 +9,7 @@ from typing import Literal
 
 import anyio
 
-from daydream.git_ops import (
-    DeadlineExpired,
-    GitError,
-    GitHubRequestBudget,
-)
+from daydream.git.models import DeadlineExpired, GitError, GitHubRequestBudget
 from daydream.remote_ci.evaluation import (
     _deadline_verdict,
     _external_verdict,

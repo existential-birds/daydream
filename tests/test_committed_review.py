@@ -33,7 +33,6 @@ from daydream import (
     committed_review,
     committed_review_prompts,
     first_message_context,
-    git_ops,
     json_utils,
 )
 from daydream.artifacts.session import ArtifactSession, artifact_session_active, open_artifact_session
@@ -50,6 +49,7 @@ from daydream.backends import (
 from daydream.backends.host_endpoint import McpHostEndpoint
 from daydream.backends.lifecycle import current_lifecycle
 from daydream.backends.pi import PiBackend, PiError
+from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.committed_review import CommittedReviewRequest, Review, run_committed_review
 from daydream.committed_review_model import (
     ADMIT_TOOL,
@@ -71,9 +71,11 @@ from daydream.committed_review_prompts import (
 )
 from daydream.committed_review_summary import build_review_summary, validate_review_summary
 from daydream.deep.detection import StackAssignment
-from daydream.deep.diff import diff_file_stats
+from daydream.diff_parser import diff_file_stats, write_hunk_index
 from daydream.findings import MAX_ARTIFACT_BYTES, committed_export_bytes
-from daydream.git_ops.captured_source import capture_source
+from daydream.git.models import CapturedFile, GitError, SourceTooLargeError
+from daydream.git.repo import GitRepo
+from daydream.git.snapshot import IsolatedRepo, capture_source, read_blob
 from daydream.hooks import Hooks, ToolDecision
 from daydream.host_tools import (
     HostTool,
@@ -89,14 +91,12 @@ from daydream.hosted_review import (
     HostedReviewPolicy,
     UnsupportedHostedPolicy,
 )
-from daydream.hunk_index import write_hunk_index
 from daydream.immutable_review import ImmutableReviewInput
 from daydream.observability.config import ObservabilityConfig
 from daydream.operator_instructions import (
     OPERATOR_GUIDANCE_LINE,
     OperatorInstructions,
 )
-from daydream.pr_review import post_findings_from_artifact
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.repo_config import RepoConfig
@@ -179,10 +179,17 @@ def review_inputs(tmp_path: Path) -> StageInputFactory:
     return _inputs(repo, tmp_path / "inputs", ["api.py", "caller.py"])
 
 
+def _git_refuses_unreadable(git: GitRepo, revision: str, path: str) -> CapturedFile:
+    """Storage Git cannot read for one path; every other read is real."""
+    if path == "unreadable.py":
+        raise GitError("git cat-file failed")
+    return read_blob(git, revision, path)
+
+
 def _inputs(repo: Path, root: Path, files: list[str], patch: str | None = None) -> StageInputFactory:
     root.mkdir()
     base, head = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
-    patch = patch if patch is not None else git_ops.diff(repo, base, head)
+    patch = patch if patch is not None else GitRepo(repo).branch_diff(base, head)
     diff_path = root / "diff.patch"
     diff_path.write_text(patch)
     revision = {"head_sha": head, "merge_base_sha": base, "diff_key": hashlib.sha256(patch.encode()).hexdigest()}
@@ -386,23 +393,28 @@ async def _whole_admission_case(review_inputs: StageInputFactory, monkeypatch: p
     reading, release = threading.Event(), threading.Event()
     real_open = os.open
 
-    def close_during_source_read(path: Any, *args: Any, **kwargs: Any) -> int:
+    real_validate_capture = IsolatedRepo.validate
+
+    def integrity_read(captured: IsolatedRepo) -> None:
+        """The whole-capture read: blocks a worker on the sibling, then fails once it has waited."""
         nonlocal injected, unreadable
-        if fault == "capture-integrity":
-            worker = threading.current_thread() is not threading.main_thread()
-            if path == "caller.py" and worker and not injected:
-                # Blocks this thread: only a free host loop can answer it.
-                with urllib.request.urlopen(sibling, timeout=30) as response:
-                    answered.append(response.status)
-            if path == "caller.py" and unreadable:
-                injected = True
-                raise OSError("final native integrity read failed")
-            if path == "caller.py" and worker:
-                reading.set()
-                assert release.wait(30)
-                order.append("worker")
-                unreadable = True
-            return real_open(path, *args, **kwargs)
+        worker = threading.current_thread() is not threading.main_thread()
+        if worker and not injected:
+            # Blocks this thread: only a free host loop can answer it.
+            with urllib.request.urlopen(sibling, timeout=30) as response:
+                answered.append(response.status)
+        if unreadable:
+            injected = True
+            raise OSError("final native integrity read failed")
+        if worker:
+            reading.set()
+            assert release.wait(30)
+            order.append("worker")
+            unreadable = True
+        real_validate_capture(captured)
+
+    def close_during_source_read(path: Any, *args: Any, **kwargs: Any) -> int:
+        nonlocal injected
         fd = real_open(path, *args, **kwargs)
         if Path(path) == review_inputs.canonical[0].path and not injected:
             injected = True
@@ -442,7 +454,8 @@ async def _whole_admission_case(review_inputs: StageInputFactory, monkeypatch: p
         update["claims"][0]["payload"]["evidence_refs"][0]["source_id"] = "source:" + "f" * 64
     if fault in {"unreadable", "unreadable-later"}:
         update["claims"][0]["payload"]["evidence_refs"].append({
-            "path": ":(glob)*.py", "side": "new", "source_range": {"start": 1, "end": 1}, "basis": "source_inspection"})
+            "path": "unreadable.py", "side": "new",
+            "source_range": {"start": 1, "end": 1}, "basis": "source_inspection"})
     if fault in {"unreadable-later", "superseded"} or fault.startswith("replaced"):
         # Rejected for a verdict on an unassigned claim alone: its valid verdict and claim could be kept.
         update["verdicts"].insert(0, {**update["verdicts"][0], "uid": "domain:claim:9"})
@@ -472,7 +485,7 @@ async def _whole_admission_case(review_inputs: StageInputFactory, monkeypatch: p
                     real_validate()
 
                 patching.setattr(binding, "validate", observe_validate)
-                patching.setattr(os, "open", close_during_source_read)
+                patching.setattr(IsolatedRepo, "validate", integrity_read)
                 reply = (await client.post("/call", json={
                     "id": "lookup", "name": "review_source", "arguments": _query()})).json()
                 assert reply["is_error"] is False and answered == []  # A lookup does not read the capture.
@@ -498,6 +511,9 @@ async def _whole_admission_case(review_inputs: StageInputFactory, monkeypatch: p
             with monkeypatch.context() as patching:
                 if fault in {"deadline", "closed"}:
                     patching.setattr(os, "open", close_during_source_read)
+                if fault in {"unreadable", "unreadable-later"}:
+                    for owner in ("daydream.git.snapshot", "daydream.review_source_refs"):
+                        patching.setattr(f"{owner}.read_blob", _git_refuses_unreadable)
                 if fault == "replaced-served":
                     binding.admit("served", "review_admit", {"verdicts": [], "claims": []})
                 with pytest.raises((HostToolRejected, HostToolFatal)) as caught:
@@ -976,8 +992,8 @@ async def test_committed_capture_cleanup_keeps_ownership_after_session_close(
                 seed_feature_branch(foreign, base={"foreign.py": "FOREIGN = 1\n"},
                                     feature={"foreign.py": "FOREIGN = 2\n"})
                 linked = repo.with_name("foreign-linked")
-                git_ops.worktree_add(foreign, linked, "HEAD")
-                foreign_git, _ = git_ops.git_dirs(linked)
+                GitRepo(foreign).worktree_add(linked, "HEAD")
+                foreign_git, _ = GitRepo(linked).git_dirs()
                 (captured_root / ".git").rename(captured_root / ".retained-git")
                 (captured_root / ".git").write_text(f"gitdir: {foreign_git}\n", encoding="utf-8")
                 foreign_roots.extend((foreign, linked))
@@ -1266,7 +1282,7 @@ async def test_committed_diff_uses_raw_commit_endpoints_despite_local_diff_drive
     claim may still name it, it is no evidence of analysis, and a change of nothing else completes
     without a model. A path whose diff header alone overflows an assignment is refused by name.
     """
-    from daydream.git_ops.immutable import immutable_review_diff
+    from daydream.git.snapshot import immutable_review_diff
 
     repo = tmp_path / "source"
     init_repo(repo)
@@ -1414,7 +1430,7 @@ async def test_committed_diff_uses_raw_commit_endpoints_despite_local_diff_drive
 
 def immutable_input_for(repo: Path, *, requested_base: str | None = None) -> ImmutableReviewInput:
     """Capture independently computed original/local evidence for real Git journeys."""
-    from daydream.git_ops.immutable import immutable_review_diff
+    from daydream.git.snapshot import immutable_review_diff
 
     head = git(repo, "rev-parse", "HEAD")
     requested = requested_base or git(repo, "rev-parse", "main")
@@ -1434,7 +1450,7 @@ def immutable_input_for(repo: Path, *, requested_base: str | None = None) -> Imm
 
 def synthetic_bundle_input(repo: Path, bundle: Path) -> ImmutableReviewInput:
     """Freeze main and HEAD's trees as exactly two synthetic commits, as Cloud's compiler does."""
-    from daydream.git_ops.immutable import immutable_review_diff
+    from daydream.git.snapshot import immutable_review_diff
 
     base = git(repo, "commit-tree", git(repo, "rev-parse", "main^{tree}"), "-m", "snapshot base")
     head = git(repo, "commit-tree", git(repo, "rev-parse", "HEAD^{tree}"), "-p", base, "-m", "snapshot head")
@@ -1459,7 +1475,7 @@ def test_immutable_object_population_bounds_precede_body_validation(
 
 
 def _object_population_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str) -> None:
-    from daydream.git_ops import immutable
+    from daydream.git import snapshot as immutable
 
     tmp_path.mkdir()
     repo = tmp_path / "source"
@@ -1480,7 +1496,7 @@ def _object_population_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rou
         identity = ImmutableReviewInput.from_dict(value)
     monkeypatch.setattr(immutable, "_MAX_OBJECT_BYTES", 2 * 1024 * 1024)
     monkeypatch.setattr(immutable, "_MAX_FILES", 8)
-    with pytest.raises(git_ops.SourceTooLargeError, match="reconstructed object population exceeds the supported size"):
+    with pytest.raises(SourceTooLargeError, match="reconstructed object population exceeds the supported size"):
         if route == "alternate":
             value = identity.to_dict()["materialization"]
             immutable.immutable_review_diff(repo, value["comparison_base_sha"], value["head_sha"])
@@ -1490,7 +1506,7 @@ def _object_population_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rou
     assert not (tmp_path / "prepared").exists()
     if bundle is not None:
         with pytest.raises(
-            git_ops.SourceTooLargeError, match="reconstructed object population exceeds the supported size"
+            SourceTooLargeError, match="reconstructed object population exceeds the supported size"
         ):
             immutable.materialize_immutable_source(identity, bundle, tmp_path / "tree")
         assert not (tmp_path / "tree").exists()
@@ -1506,8 +1522,10 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
     failures cannot pass. Hostile local/global Git configuration would execute a
     checkout filter or hook under the prior worktree materialization path.
     """
+    import httpx
+
     from daydream import github_app
-    from daydream.git_ops import process
+    from daydream.git import github
     repo = tmp_path / "source"
     attributes = "api.py filter=hostile\n"
     # Unchanged lines past the hunk let the install-failure journey cite lines the export relocates.
@@ -1663,8 +1681,9 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
         hosted_policy=operator_policy,
     )
     with monkeypatch.context() as analysis_boundaries:
-        for owner, names in ((process, ("_run_gh", "_run_gh_async")),
-                             (github_app, ("resolve_run_identity", "resolve_user_identity", "resolve_credentials"))):
+        analysis_boundaries.setattr(github, "TRANSPORT", httpx.MockTransport(forbidden))
+        for owner, names in (
+                             (github_app, ("resolve_run_identity", "resolve_user_identity", "resolve_credentials")),):
             for name in names:
                 analysis_boundaries.setattr(owner, name, forbidden)
         analysis_boundaries.setattr(type(os.environ), "get", no_github_credentials)
@@ -1672,38 +1691,20 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
             import asyncio
 
             cancellation = asyncio.CancelledError("cancel during immutable object copy")
-            fdopen = os.fdopen
-            preserved: list[Path] = []
             original_index = (repo / ".git/index").read_bytes()
+            copytree, private = shutil.copytree, operator_policy.private_base / "immutable-inputs"
 
-            def cancel_copy(fd: int, *args: Any, **kwargs: Any) -> Any:
-                stream = fdopen(fd, *args, **kwargs)
-                write = stream.write
+            def cancel_copy(source_dir: Any, target: Any, **kwargs: Any) -> Any:
+                if Path(target).is_relative_to(private):
+                    raise cancellation
+                return copytree(source_dir, target, **kwargs)
 
-                def write_then_cancel(body: bytes) -> int:
-                    written = int(write(body))
-                    if not preserved:
-                        prepared, = (operator_policy.private_base / "immutable-inputs").iterdir()
-                        leaf = next(p for p in (prepared / ".git/objects").glob("*/*")
-                                    if p.stat().st_ino == os.fstat(fd).st_ino)
-                        parent = leaf.parent.with_name("preserved-parent")
-                        leaf.parent.rename(parent)
-                        witness = parent / "witness"
-                        witness.write_bytes(b"competing immutable bytes")
-                        preserved.append(witness)
-                        raise cancellation
-                    return written
-
-                if args and args[0] == "wb":
-                    stream.write = write_then_cancel
-                return stream
-
-            analysis_boundaries.setattr(os, "fdopen", cancel_copy)
+            analysis_boundaries.setattr(shutil, "copytree", cancel_copy)
             with pytest.raises(asyncio.CancelledError) as caught:
                 await run_committed_review(review_request)
             assert caught.value is cancellation
-            assert len(preserved) == 1 and preserved[0].read_bytes() == b"competing immutable bytes"
             assert not seen and not attempts and not marker.exists()
+            assert not any(private.iterdir())
             assert (repo / "api.py").read_bytes() == b"VALUE = 0\n"
             assert (repo / ".git/index").read_bytes() == original_index
             return
@@ -1747,7 +1748,7 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
             assert not (repo / ".daydream").exists()
             return
         result = await run_committed_review(review_request)
-    assert attempts == [] and fake_gh.process_calls() == [] and not marker.exists()
+    assert attempts == [] and fake_gh.requests() == [] and not marker.exists()
     value = result.to_dict()
     validate_committed_result(value)
     assert value["schema_version"] == RESULT_VERSIONS["immutable"] and value["immutable_input"] == envelope
@@ -1766,13 +1767,12 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
     assert trajectory["extra"]["immutable_input"] == envelope
     assert not (repo / ".daydream").exists()
     # The offline export is postable against its captured provenance and approves when clean.
-    assert post_findings_from_artifact(
-        tmp_path, operator_policy.output_dir / "findings.json", pr_number=1421, repo="captured/repository",
-        head_sha=envelope["provenance"]["head_sha"], console=Console(),
+    assert publish_findings_artifact(tmp_path, operator_policy.output_dir / "findings.json", ArtifactEvent(
+        pr_number=1421, repo="captured/repository", head_sha=envelope["provenance"]["head_sha"],
         base_sha=envelope["provenance"]["requested_base_sha"],
         comparison_sha=envelope["provenance"]["comparison_base_sha"],
         bot_login="daydream", approve_on_clean=True,
-    ) == 0
+    ), auth=None, console=Console()) == 0
     posts = fake_gh.calls("POST", "/repos/captured/repository/pulls/1421/reviews")
     assert [post.payload["event"] for post in posts] == ["APPROVE"]
 
@@ -1789,7 +1789,7 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
     created and removed beside the tree. A change the caller makes during review is
     found again before sealing, as a captured source's is.
     """
-    from daydream.git_ops.immutable import materialize_immutable_source
+    from daydream.git.snapshot import materialize_immutable_source
 
     original = tmp_path / "original"
     seed_feature_branch(original, base={"api.py": "VALUE = 1\n", ".gitignore": "*.log\n"},
@@ -1976,7 +1976,7 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
     """Decomposed multi-fork hosted reviews stream complete run-record.jsonl and degrade safely on cancellation."""
     from daydream.backends import ResultEvent
     from daydream.dataset import LocalRecordStore
-    from daydream.git_ops.immutable import materialize_immutable_source
+    from daydream.git.snapshot import materialize_immutable_source
     from daydream.trajectory import read_document_view
     from tests.harness.trajectory import observe_text_and_result
     from tools.harbor_export.harbor import main as harbor_main
@@ -2411,7 +2411,7 @@ async def _immutable_evidence_case(
         (repo / ".git/HEAD").write_text("ref: " + ref + "\n")
     source, bundle = repo, None
     if fault.startswith("in-place-"):
-        from daydream.git_ops.immutable import materialize_immutable_source
+        from daydream.git.snapshot import materialize_immutable_source
 
         bundle = tmp_path / "captured.bundle"
         git(repo, "bundle", "create", str(bundle), "--all")
@@ -2445,16 +2445,16 @@ async def _immutable_evidence_case(
         "head": "checkout HEAD differs", "base": "does not match the local merge base",
         "tree": "tree identity mismatch",
         "review-key": "review diff identity mismatch",
-        "object-hash": "source validation failed",
+        "object-hash": "source fsck failed",
         "object-fifo": "bounded regular file", "raw-bytes": "checkout differs from captured raw",
         "symlink-parent": "checkout differs from captured raw", "base-source-size": "files exceed the supported size",
         "source-total-size": "files exceed the supported size",
         "authority": "trusted_prepared_source=True",
         "in-place-checkout": "must be the tree materialize_immutable_source writes",
-    }.get(fault, "differs from the captured head tree")
+    }.get(fault, "source population changed at")
     bounded_source = fault in {"base-source-size", "source-total-size"}
     expected_exc: type[Exception] = (
-        git_ops.SourceTooLargeError if bounded_source else ValueError if fault == "authority" else git_ops.GitError
+        SourceTooLargeError if bounded_source else ValueError if fault == "authority" else GitError
     )
     peak = 0
     if bounded_source:
@@ -2471,7 +2471,7 @@ async def _immutable_evidence_case(
     if bounded_source:
         assert peak < 16 * 1024 * 1024
     elif fault != "authority":
-        assert type(raised.value) is git_ops.GitError
+        assert type(raised.value) is GitError
     assert attempts == [] and not policy.output_dir.exists()
     if fault == "authority":
         assert not policy.private_base.exists()  # Authority admission precedes immutable source preparation.
@@ -2485,8 +2485,7 @@ async def test_immutable_synthetic_bundle_rejects_attested_extra_commit_history(
     Compiler bundle tests own compilation; this enters the materializer and the runtime request
     with recomputed evidence so digest/ref guards cannot mask its topology obligation.
     """
-    from daydream.git_ops import process
-    from daydream.git_ops.immutable import materialize_immutable_source
+    from daydream.git.snapshot import materialize_immutable_source
 
     original = tmp_path / "original"
     seed_feature_branch(original, base={"api.py": "VALUE = 1\n"}, feature={"api.py": "VALUE = 0\n"})
@@ -2505,10 +2504,10 @@ async def test_immutable_synthetic_bundle_rejects_attested_extra_commit_history(
             # Exactly two advertised synthetic commits, packed beside one unattested root commit.
             extra = git(original, "commit-tree", local["comparison_tree_sha"],
                         "-m", "unexpected original history")
-            pack = process._run_git(
-                original, ["pack-objects", "--stdout", "--revs"],
-                input_text=f"{local['comparison_base_sha']}\n{local['head_sha']}\n{extra}\n",
-                capture_bytes=True, error_context="fixture bundle packing failed",
+            pack = GitRepo(original).run(
+                "pack-objects", "--stdout", "--revs",
+                input=f"{local['comparison_base_sha']}\n{local['head_sha']}\n{extra}\n".encode(),
+                check="fixture bundle packing failed",
             ).stdout
             header, _, _ = bundle.read_bytes().partition(b"\n\n")
             bundle.write_bytes(header + b"\n\n" + pack)
@@ -2517,11 +2516,11 @@ async def test_immutable_synthetic_bundle_rejects_attested_extra_commit_history(
             local["bundle_sha256"] = "0" * 64
         identity = ImmutableReviewInput.from_dict(value)
         tree = tmp_path / fault
-        with pytest.raises(git_ops.GitError, match=refusal):
+        with pytest.raises(GitError, match=refusal):
             materialize_immutable_source(identity, bundle, tree)
         assert not tree.exists()
         tree.mkdir()
-        with pytest.raises(git_ops.GitError, match=refusal):
+        with pytest.raises(GitError, match=refusal):
             await run_committed_review(CommittedReviewRequest(
                 tree, local["requested_base_sha"], hosted_policy=operator_policy, immutable_input=identity,
                 immutable_bundle=bundle))
@@ -4173,15 +4172,14 @@ async def test_committed_review_completes_through_native_host_tools(
         monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
         monkeypatch.setenv("no_proxy", "proxied.invalid")
         monkeypatch.delenv("NO_PROXY", raising=False)
-        real_open = os.open
+        real_validate = IsolatedRepo.validate
 
-        def read(path: Any, *args: Any, **kwargs: Any) -> int:
-            if path == "caller.py":  # One native file stands for a read of the whole capture.
-                capture_reads.append(threading.current_thread() is threading.main_thread())
-            return real_open(path, *args, **kwargs)
+        def read(captured: IsolatedRepo) -> None:
+            capture_reads.append(threading.current_thread() is threading.main_thread())
+            real_validate(captured)
 
         with monkeypatch.context() as patching:
-            patching.setattr(os, "open", read)
+            patching.setattr(IsolatedRepo, "validate", read)
             result = await run_committed_review(request)
     value = result.to_dict()
     assert result.output_installed and result.capture_state == "complete"
@@ -4311,9 +4309,9 @@ async def test_committed_review_completes_through_native_host_tools(
         lookup, rejected, _, late = (texts for _, _, texts in served)
         assert lookup[1].startswith("diff --git") and "choose a planned target" in rejected[0]
         assert "structured_output was accepted" in late[0]
-        # The host loop is held for a whole-capture read twice while capturing and once at sealing, never
+        # The host loop is held for a whole-capture read once while capturing and once at sealing, never
         # while an assignment runs: each submitted or admitted batch is read on a worker thread.
-        assert capture_reads.count(True) == 3
+        assert capture_reads.count(True) == 2
         # Each attempt joins its Codex lifecycle record.
         assert {attempt["backend_lifecycle"]["backend"] for attempt in trajectory["extra"]["subtrajectories"]
                 if attempt["backend_lifecycle"]} == {"codex"}

@@ -8,10 +8,10 @@ from contextlib import contextmanager
 import anyio
 from rich.console import Console
 
-from daydream import git_ops
 from daydream.agent import console
 from daydream.commands import admin, corpus, improve, review, search
 from daydream.diagnostics import format_verbose_exception, sanitize_verbose_message
+from daydream.git.models import WrongBranchError
 from daydream.phases import UnconfinedFindingError
 from daydream.run_context import active_backends
 from daydream.runner import run
@@ -169,7 +169,7 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(exit_code)
         except KeyboardInterrupt:
             sys.exit(130)
-        except git_ops.WrongBranchError as exc:
+        except WrongBranchError as exc:
             # ``runner.run`` re-raises so cli.main owns the user-facing rendering for
             # the silent-failure case where cwd is on the base branch.
             console.print()

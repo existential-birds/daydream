@@ -3,10 +3,10 @@
 from collections.abc import Mapping
 from pathlib import Path
 
-from daydream import git_ops
 from daydream.artifacts.session import artifact_session_active
 from daydream.backends import Backend, InputTransport
-from daydream.git_ops import GitError
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.prompt_budget import PreparedSanctionedInputs, prepare_sanctioned_inputs
 from daydream.prompts.grounding import render_test_recipe_block
 from daydream.test_execution import (
@@ -53,7 +53,7 @@ def _tail_test_output(test_output: str) -> tuple[str, bool]:
 def _git_branch(cwd: Path) -> str:
     """Return the current branch name, or empty text when detection fails."""
     try:
-        name = git_ops.current_branch(cwd)
+        name = GitRepo(cwd).current_branch()
     except GitError:
         return ""
     return name or ""

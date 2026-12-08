@@ -50,6 +50,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LocalRecordStore`, `parse_run`, `read_document_view`, ATIF export, and the trace-analysis
   `measure` helper remain backward-compatible with existing v0.44.0/v0.45.0 `daydream.run.v5`
   shards ([#2079](https://github.com/existential-birds/daydream/issues/2079)).
+- **BREAKING — Git, GitHub & review publication:** Replace `daydream/git_ops/` with `daydream/git/`:
+  explicit `GitRepo(root, env=...)` (no hidden `ContextVar` environment, no barrel re-exports, one
+  `ls-tree`/`ls-files` parser), one `IsolatedRepo` snapshot engine for committed, local-tree and bundle
+  sources under an inert Git environment, lean `worktree_state`, Pydantic discriminated unions
+  (`GitPathState`, `CapturedFile`, `GitHubAuth`, `RepoId`/`RepoProvenance`), and one httpx + Pydantic
+  `GitHubClient` with direct App RS256 JWT installation-token exchange, `Link` pagination and
+  `Retry-After`. GitHub traffic no longer shells out to `gh api`/`gh pr`/`gh repo`/`gh issue`; `gh` runs
+  only for `gh auth token` and `gh secret set`, and `DAYDREAM_GH_TIMEOUT_SECONDS`/`DAYDREAM_GH_RETRIES`
+  are gone (reads retry timeouts twice; writes never replay). Repository provenance resolves locally
+  (explicit `pr_repo`, `GH_REPO`, `gh-resolved` remote, `upstream`, `origin`). Replace `pr_review.py`,
+  `pr_comment_renderer.py`, `pr_run_info.py`, `hunk_index.py`, `deep/diff.py` and
+  `reviews/{models,rendering,identity}.py` with `daydream/review_publish/` (one frozen `ReviewFinding`,
+  `FindingPlacement` and `PublishResult` unions, one `publish_review()`) and one
+  `daydream/diff_parser.py`. The PR comment's run-details table now lists the usage ledger's phases only
+  (no model/steps/duration columns)
+  ([#2064](https://github.com/existential-birds/daydream/issues/2064)).
 - **BREAKING — UI & redaction:** Collapse `daydream/ui/` into `__init__.py`, `console.py` and `stream.py` (one `DisplaySink = LogSink | CallbackSink | LiveSink` renderer on Rich `Status`/`Syntax`/`Markdown`), drop the `pyfiglet` dependency and the shutdown panel, and unify secret redaction in `daydream/redaction.py` behind one `RedactOutcome` walker that also owns environment-literal scrubbing and the dataset egress gate (`credential_patterns.py` and `secret_scan.py` are removed). Pi scrubs its `auth.json` credential literals from every stdout line before parsing instead of re-parsing the stream, and the attribution diff for smart-quote normalization passes `--no-ext-diff --no-textconv --no-color` ([#2061](https://github.com/existential-birds/daydream/issues/2061)).
 - **committed review:** Surface bounded JSON-escaped previews of PR `historical_context` (`title`, `context`,
   `body`, capped at 4 KiB JSON-escaped bytes on a host-token-framed first-message line, never in system

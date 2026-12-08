@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from daydream.pr_review import PRInfo
 from daydream.review_profile import build_default_profile
+from daydream.review_publish.models import PRInfo
 
 
 def sample_pr() -> PRInfo:

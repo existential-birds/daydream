@@ -58,7 +58,7 @@ from typing import TYPE_CHECKING, Literal
 
 import daydream.agent as agent
 import daydream.ui as ui
-from daydream import clock, git_ops
+from daydream import clock
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.repair_job import (
     RepairAction,
@@ -71,6 +71,7 @@ from daydream.deep.repair_job import (
     write_repair_job_record,
 )
 from daydream.fix_footprint import AuthorizedFixFootprint
+from daydream.git.repo import GitRepo
 from daydream.json_utils import read_json_object
 from daydream.phases.repair_checkpoint import RepairCheckpoint, read_repair_checkpoint
 from daydream.phases.repair_outcome import RepairOutcome, repair_scope_request
@@ -289,11 +290,10 @@ def _restore_candidate(
 ) -> tuple[bool, str]:
     """Restore a captured candidate onto a tree whose identity the host verified.
 
-    Returns ``(restored, reason)``. Idempotent by construction: a candidate that
-    is already present is recognized through a reverse check rather than
-    re-applied, so a second recovery attempt of the same job is a no-op instead
-    of a failure. An empty candidate is nothing to restore — an authorized turn
-    that changed nothing is a real capture, not a missing one.
+    Returns ``(restored, reason)``. Idempotent by construction: a candidate already present is
+    recognized through a reverse check rather than re-applied, so a second recovery attempt of the
+    same job is a no-op instead of a failure. An empty candidate is nothing to restore: an
+    authorized turn that changed nothing is a real capture, not a missing one.
     """
     if checkpoint is None or not checkpoint.candidate_patch.strip():
         return False, "no candidate to restore"
@@ -307,11 +307,11 @@ def _restore_candidate(
     )
     if not decision.allowed:
         return False, decision.reason
-    patch = checkpoint.candidate_patch.encode("utf-8", errors="surrogateescape")
-    if git_ops.worktree_patch_applies(repo, patch):
-        git_ops.apply_worktree_patch(repo, patch)
+    patch, git = checkpoint.candidate_patch.encode("utf-8", errors="surrogateescape"), GitRepo(repo)
+    if git.apply(patch, "--check"):
+        git.apply(patch)
         return True, "candidate patch reapplied to its captured base tree"
-    if git_ops.worktree_patch_applies(repo, patch, reverse=True):
+    if git.apply(patch, "--check", "--reverse"):
         return False, "candidate patch is already present in the worktree"
     return False, "the candidate patch does not apply to the captured base tree"
 

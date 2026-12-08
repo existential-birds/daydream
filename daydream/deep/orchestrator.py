@@ -13,13 +13,12 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from daydream import clock, git_ops
+from daydream import clock
 from daydream.agent import console
 from daydream.artifacts.session import artifact_dir_for
 from daydream.deep.artifacts import DeepArtifact, deep_dir, diff_key
 from daydream.deep.dependency import build_import_graph_with_status
 from daydream.deep.diagram_steps import _resolved_diagram_mode, _step_diagram, _step_post_diagram
-from daydream.deep.diff import _diff_changed_files
 from daydream.deep.fix_steps import (
     FIX_ROUNDS,
     _perform_cleanup,
@@ -39,13 +38,15 @@ from daydream.deep.review_terminal import (
     plan_committed_review,
     refresh_review_report,
 )
-from daydream.git_ops import GitError, GitTimeoutError
-from daydream.hunk_index import write_hunk_index
+from daydream.diff_parser import changed_files, write_hunk_index
+from daydream.git.github import GitHubClient
+from daydream.git.models import GitError, GitTimeoutError
+from daydream.git.repo import GitRepo
 from daydream.observability.spans import step_scope
 from daydream.phases.inputs import _git_branch
-from daydream.pr_review import find_open_pr, find_pr_by_number
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.review_budget import StopRecord, review_deadline_scope
+from daydream.review_publish import placement
 from daydream.review_result import AnalyzedRevision
 from daydream.run_artifacts import _open_recorder
 from daydream.run_session import BreakLoop, Stop
@@ -57,7 +58,7 @@ from daydream.ui import print_error, print_info, print_warning
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.pr_review import PRInfo
+    from daydream.review_publish.models import PRInfo
     from daydream.run_artifacts import _RunArtifacts
     from daydream.run_session import RunSession
     from daydream.workspace import WorkContext
@@ -96,10 +97,10 @@ def _git_failure(exc: GitError, title: str = "Git Error", prefix: str = "") -> i
 
 def _findings_target(session: RunSession, head: str, base: str) -> tuple[PRInfo, None] | None:
     """Resolve the PR that owns a diagram findings export, rejecting a head that moved."""
-    work, auth = session.work, session.github.auth
+    work, client = session.work, GitHubClient(session.github.auth)
     pr_number = session.target.pr_number
-    pr = (find_pr_by_number(work.repo, pr_number, auth=auth) if pr_number is not None
-          else find_open_pr(work.repo, auth=auth))
+    pr = (placement.find_pr_by_number(work.repo, pr_number, client=client) if pr_number is not None
+          else placement.find_open_pr(work.repo, client=client))
     if pr is None or pr.head_sha != head:
         detail = ("no pull request matches the analyzed checkout" if pr is None
                   else f"analyzed {head[:12]}, PR now points at {pr.head_sha[:12]}")
@@ -115,20 +116,20 @@ def _live_diff(session: RunSession, base: str, head: str, *, diagram: bool) -> t
 
     Raises ``_FreezeError`` when tracked edits cannot be frozen, so ranges never measure moving lines.
     """
-    work = session.work
+    work, git = session.work, GitRepo(session.work.repo)
     ignore = list(session.spec.review.ignore_paths)
     paths = [".", *(f":(exclude){p.rstrip('/')}" for p in ignore)]
     if session.spec.findings_out is not None and not diagram:
-        return work, git_ops.diff_paths(work.repo, base, head, paths), False
-    tracked = git_ops.has_worktree_edits(work.repo)
+        return work, git.diff(f"{base}..{head}", paths=paths), False
+    tracked = git.has_worktree_edits()
     if tracked and not diagram:
         try:
-            work = replace(work, reviewed_worktree=git_ops.stash_create(work.repo))
+            work = replace(work, reviewed_worktree=git.stash_create())
         except GitError as exc:
             raise _FreezeError(str(exc)) from exc
     if work.reviewed_worktree is None:
-        return work, git_ops.diff(work.repo, work.base_branch, exclude=ignore), tracked
-    return work, git_ops.diff_paths(work.repo, base, work.reviewed_worktree, paths), tracked
+        return work, git.branch_diff(work.base_branch, exclude=ignore), tracked
+    return work, git.diff(f"{base}..{work.reviewed_worktree}", paths=paths), tracked
 
 
 class _FreezeError(Exception):
@@ -145,8 +146,9 @@ def _capture(session: RunSession, *, diagram: bool) -> _Captured | int:
             pr = work.review_pr
             return _Captured(work=work, diff=source.diff, head=source.head_sha, base=source.base_sha,
                              pr=pr, pr_base_sha=None if pr is None else pr.pr_base_sha)
-        head = git_ops.head_sha(work.repo)
-        base = git_ops.resolve_diff_merge_base(work.repo, work.base_branch, head)
+        git = GitRepo(work.repo)
+        head = git.head_sha()
+        base = git.resolve_diff_merge_base(work.base_branch, head)
     except GitError as exc:
         return _git_failure(exc)
     pr, dirty = work.review_pr, False
@@ -157,7 +159,7 @@ def _capture(session: RunSession, *, diagram: bool) -> _Captured | int:
             return _git_failure(exc, prefix="Unable to resolve pull request for findings export: ")
         if target is None:
             return 1
-        pr, dirty = target[0], git_ops.has_worktree_edits(work.repo, untracked=True)
+        pr, dirty = target[0], GitRepo(work.repo).has_worktree_edits(untracked=True)
     try:
         work, diff, tracked = _live_diff(session, base, head, diagram=diagram)
     except _FreezeError as exc:
@@ -211,7 +213,7 @@ def _review_input(session: RunSession, captured: _Captured, mode: DeepMode) -> t
         dd.mkdir(parents=True, exist_ok=True)
         DeepArtifact.DIFF_KEY.at(dd).write_text(diff_key(captured.diff), encoding="utf-8")
     source = captured.work.captured_source
-    changed = list(source.files) if source is not None else _diff_changed_files(captured.diff)
+    changed = list(source.files) if source is not None else changed_files(captured.diff)
     return ReviewInput(
         mode=mode, snapshot_diff=captured.diff, diff_path=diff_path,
         changed_files=tuple(changed), graph=_import_graph(changed, root), dd=dd,

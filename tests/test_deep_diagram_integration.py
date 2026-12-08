@@ -71,7 +71,7 @@ def captured_post(fake_gh: FakeGh) -> _CapturedPost:
     """Capture the real review payload through consistent fake GitHub responses."""
     captured = _CapturedPost(fake_gh)
     fake_gh.set_response("POST", "repos/acme/widgets/pulls/123/reviews",
-        {"html_url": "https://example/pr/123#review-1"},
+        {"id": 1, "html_url": "https://example/pr/123#review-1"},
     )
     return captured
 
@@ -85,7 +85,7 @@ def review_run(monkeypatch: pytest.MonkeyPatch, silence_console: Callable[..., N
     change the exit code under assertion.
     """
     for module in ("daydream.deep.orchestrator", "daydream.deep.merge_steps",
-        "daydream.deep.diagram_steps", "daydream.phases", "daydream.runner", "daydream.pr_review",
+        "daydream.deep.diagram_steps", "daydream.phases", "daydream.runner", "daydream.review_publish.publish",
     ):
         silence_console(module)
     silence(monkeypatch)

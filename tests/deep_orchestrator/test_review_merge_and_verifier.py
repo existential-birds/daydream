@@ -1,7 +1,7 @@
 """Review Merge And Verifier."""
 from __future__ import annotations
 
-from daydream.deep.diff import _diff_changed_files
+from daydream.diff_parser import changed_files
 
 
 def test_diff_changed_files_handles_modify_add_delete_binary() -> None:
@@ -36,5 +36,5 @@ def test_diff_changed_files_handles_modify_add_delete_binary() -> None:
         'diff --git "a/logo\\"quoted\\".png" "b/logo\\"quoted\\".png"\n'
         'index 1234..5678 100644\nBinary files differ\n'
     )
-    assert _diff_changed_files(mixed) == ["keep.py", "new.py", "old.py", "logo.png",
+    assert changed_files(mixed) == ["keep.py", "new.py", "old.py", "logo.png",
                                         "removed\tfile.py", 'logo"quoted".png']

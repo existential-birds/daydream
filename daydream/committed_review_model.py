@@ -15,8 +15,8 @@ from typing import Any
 import jsonschema
 
 from daydream import committed_review_prompts as _prompts
-from daydream.deep.diff import assignment_file_sets, diff_file_churn_key
 from daydream.diagnostics import has_unicode_controls
+from daydream.diff_parser import assignment_file_sets, churn_key
 from daydream.host_tools import MAX_ARGUMENT_BYTES
 from daydream.immutable_review import IMMUTABLE_REVIEW_INPUT_SCHEMA, validate_immutable_input
 from daydream.json_utils import canonical_json, validate_json_schema
@@ -716,7 +716,7 @@ def _validate_change_summary(
         raise ValueError("change_summary files must be unique paths from the captured diff")
     if any(row["binary"] != (row["path"] in binary_files) for row in rows):
         raise ValueError("change_summary binary flags differ from captured diff")
-    if rows != sorted(rows, key=diff_file_churn_key):
+    if rows != sorted(rows, key=churn_key):
         raise ValueError("change_summary files must be ordered by descending changed lines then path")
     for label, values, limit in (
         ("overview", (summary["overview"],), CHANGE_SUMMARY_OVERVIEW_MAX_CHARS),

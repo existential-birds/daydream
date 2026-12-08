@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from daydream import git_ops
 from daydream.config import REVIEW_OUTPUT_FILE
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.review_state import DeepRun
@@ -15,7 +14,19 @@ from daydream.deep.scope_issues import (
 )
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.generated_files import is_generated_file, related_manifest_paths
-from daydream.git_ops import GitPathState, IndexSnapshot, WorktreeRollbackSnapshot
+from daydream.git.models import GitError, GitPathState
+from daydream.git.repo import GitRepo
+from daydream.git.worktree_state import (
+    IndexSnapshot,
+    WorktreeRollbackSnapshot,
+    build_recommended_patch_strict,
+    restore_worktree_paths_from_ref,
+    snapshot_index,
+    snapshot_untracked_paths,
+    snapshot_worktree_delta,
+    snapshot_worktree_paths,
+    tree_key,
+)
 from daydream.json_utils import atomic_write_json
 from daydream.phases import TestAttemptEvidence
 from daydream.quote_scrub import scrub_smart_quotes_changed_files
@@ -59,8 +70,8 @@ class FixCycleState:
 
 
 def _capture_full_delta_key(work: WorkContext, state: FixCycleState) -> str:
-    return git_ops.tree_key(
-        git_ops.snapshot_worktree_delta(
+    return tree_key(
+        snapshot_worktree_delta(
             work.repo,
             state.stable_ref,
             preexisting_untracked=state.preexisting_untracked,
@@ -80,13 +91,13 @@ def capture_retained_tree(work: WorkContext, state: FixCycleState) -> RetainedTr
     names them; authorization cannot silently enroll that private draft in a
     commit. New related files created after the gate are still retained.
     """
-    changed = set(git_ops.changed_paths_z(work.repo, state.stable_head))
+    changed = set(GitRepo(work.repo).confined_changed_paths(state.stable_head))
     paths = frozenset(
         (changed & set(state.footprint.run_allowed_paths)) - set(state.preexisting_untracked)
     )
-    states = git_ops.snapshot_worktree_paths(work.repo, paths)
+    states = snapshot_worktree_paths(work.repo, paths)
     tree_key = _capture_full_delta_key(work, state)
-    recommended = git_ops.build_recommended_patch_strict(
+    recommended = build_recommended_patch_strict(
         work.repo, state.stable_head, paths
     )
     return RetainedTreeSnapshot(
@@ -120,11 +131,11 @@ def _round_rollback_snapshot(state: FixCycleState, work: WorkContext) -> Worktre
     """Capture one exact rollback point for all authorized group paths."""
     return WorktreeRollbackSnapshot(
         ref=state.stable_ref,
-        index=git_ops.snapshot_index(work.repo),
-        path_states=git_ops.snapshot_worktree_paths(
+        index=snapshot_index(work.repo),
+        path_states=snapshot_worktree_paths(
             work.repo, state.footprint.run_allowed_paths
         ),
-        untracked=git_ops.snapshot_untracked_paths(
+        untracked=snapshot_untracked_paths(
             work.repo, include_runtime_artifacts=False
         ),
     )
@@ -148,6 +159,7 @@ def _enforce_footprint(
         round_number=round_number,
         file_scope_issues=ctx.session.file_scope_issues,
         auth=ctx.session.github.auth,
+        repository=ctx.session.target.repo,
     )
 
 
@@ -162,12 +174,12 @@ def _strict_scope_and_scrub(
 
     before = _capture_full_delta_key(ctx.session.work, state)
     generated_restores: list[str] = []
-    for path in git_ops.changed_paths_z(ctx.session.work.repo, state.stable_ref):
+    for path in GitRepo(ctx.session.work.repo).confined_changed_paths(state.stable_ref):
         if path.startswith(".daydream/") or path == REVIEW_OUTPUT_FILE:
             continue
         try:
-            baseline = git_ops.show(ctx.session.work.repo, state.stable_ref, path)
-        except git_ops.GitError:
+            baseline = GitRepo(ctx.session.work.repo).show(state.stable_ref, path)
+        except GitError:
             absolute = ctx.session.work.repo / path
             try:
                 current = absolute.read_bytes()
@@ -189,7 +201,7 @@ def _strict_scope_and_scrub(
             generated_restores.extend(related_manifest_paths(path))
     if generated_restores:
         restore_paths = sorted(set(generated_restores))
-        git_ops.restore_worktree_paths_from_ref(
+        restore_worktree_paths_from_ref(
             ctx.session.work.repo, state.stable_ref, restore_paths
         )
         for path in restore_paths:

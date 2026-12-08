@@ -7,10 +7,9 @@ import json
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from daydream import config, git_ops
+from daydream import config
 from daydream.github_app import AppCredentials, GitHubAppError, exchange_manifest_code
 
 # Events consumed by the approval-gated workflows: trusted review commands and
@@ -52,8 +51,7 @@ def _manifest_form_html(*, action_url: str, manifest: dict[str, object]) -> str:
 class _ManifestListener:
     """One-shot localhost form/callback server with a five-minute browser timeout."""
 
-    def __init__(self, *, repo_dir: Path, org: str | None) -> None:
-        self.repo_dir = repo_dir
+    def __init__(self, *, org: str | None) -> None:
         self.org = org
         self._result: tuple[AppCredentials, str] | None = None
         self._error: GitHubAppError | None = None
@@ -70,7 +68,7 @@ class _ManifestListener:
         """Exchange a nonempty callback code; a missing code means registration was cancelled."""
         if not code:
             raise GitHubAppError("App registration was cancelled")
-        return exchange_manifest_code(self.repo_dir, code, auth=git_ops.INHERIT_GITHUB_AUTH)
+        return exchange_manifest_code(code)
 
     def serve(self) -> tuple[AppCredentials, str]:
         """Serve the localhost browser callback; cancellation or exchange failure raises GitHubAppError."""
@@ -137,10 +135,10 @@ class _ManifestListener:
         return self._result
 
 
-def register_app_via_manifest(repo_dir: Path, *, org: str | None = None) -> tuple[AppCredentials, str]:
+def register_app_via_manifest(*, org: str | None = None) -> tuple[AppCredentials, str]:
     """Register an App through a localhost browser handshake and return credentials/slug.
 
     GitHubAppError reports cancellation or code-exchange failure. ``org`` selects
     an organization-owned App; omission creates a personal-account App.
     """
-    return _ManifestListener(repo_dir=repo_dir, org=org).serve()
+    return _ManifestListener(org=org).serve()

@@ -9,7 +9,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from daydream.deep.diff import _full_diff_pointer, _hunk_index_authority
 from daydream.prompt_budget import (
     INLINE_DIFF_BUDGET_BYTES,
     fits_inline_diff_budget,
@@ -356,3 +355,21 @@ def build_diagram_repair_prompt(
     parts.append(DIAGRAM_GROUNDING_INSTRUCTION)
     parts.append(schema_block(schema))
     return "\n\n".join(parts)
+
+
+def _full_diff_pointer(diff_path: Path) -> str:
+    """Point agents at the on-disk full PR diff."""
+    return (
+        f"The full PR diff (base..HEAD) is at {diff_path}. Read it directly; "
+        "do NOT run `git diff` without a base ref -- on a clean branch that "
+        "returns empty and hides committed changes."
+    )
+
+
+def _hunk_index_authority(diff_path: Path) -> str:
+    """Name the hunk index adjacent to the routed full-diff artifact."""
+    return (
+        f"Changed line ranges are authoritative in `{diff_path.parent / 'hunk-index.json'}` "
+        "— do not re-derive them with `git diff` (the index is written once at "
+        "gather and is the single persisted source of changed-file/line ranges)."
+    )

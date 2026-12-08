@@ -31,7 +31,8 @@ from daydream.deep.diagram_schema import (
 from daydream.deep.diagram_trigger import Eligibility, decide_eligibility
 from daydream.deep.diagram_types import DiagramResult, DiagramThresholds
 from daydream.deep.review_state import DeepRun
-from daydream.git_ops import ls_tree_files
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.json_utils import atomic_write_bytes, atomic_write_json
 from daydream.prompt_budget import (
     SANCTIONED_EXACT_INPUT_AGGREGATE_MAX_BYTES,
@@ -63,6 +64,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.trajectory import DispatchHandle, EvidenceRecorder, PhaseScopeHandle
+
+
+def _head_paths(repo: Path) -> list[str]:
+    """Paths in HEAD as Git spells them; an unreadable tree contributes none."""
+    try:
+        return GitRepo(repo).tree_paths("HEAD")
+    except GitError:
+        return []
 
 
 def _resolved_diagram_mode(ctx: DeepRun) -> str:
@@ -233,7 +242,7 @@ async def _run_diagram_kind(
     """
     schema = SEQUENCE_SPEC_SCHEMA if kind == "sequence" else FLOWCHART_SPEC_SCHEMA
     # Paths of the captured change (its hunk index) and the checked-out tree, as Git spells them.
-    observed_paths = {*hunk_ranges, *ls_tree_files(ctx.session.work.repo, "HEAD")}
+    observed_paths = {*hunk_ranges, *_head_paths(ctx.session.work.repo)}
 
     def _ground(spec: dict[str, Any]) -> Any:
         if kind == "sequence":
@@ -398,19 +407,12 @@ def _prepare_diagram_inputs(ctx: DeepRun) -> tuple[Eligibility, dict[str, list[t
     config = ctx.session.repo.diagram
     target_dir = ctx.session.work.repo
 
-    from daydream.hunk_index import head_side_ranges_by_file, load_hunk_index
+    from daydream.diff_parser import load_hunk_ranges
     from daydream.services import enumerate_services
 
     changed_files = sorted(str(path) for path in ctx.input.changed_files)
-    hunk_ranges = head_side_ranges_by_file(
-        load_hunk_index(
-            artifact_dir_for(
-                target_dir,
-                session=ctx.session.artifacts,
-                allow_standalone=ctx.session.allow_standalone_artifacts,
-            )
-        )
-    )
+    hunk_ranges = load_hunk_ranges(artifact_dir_for(
+        target_dir, session=ctx.session.artifacts, allow_standalone=ctx.session.allow_standalone_artifacts))
     eligibility = decide_eligibility(
         repo_root=target_dir,
         changed_files=changed_files,
@@ -542,21 +544,17 @@ async def _step_post_diagram(ctx: DeepRun) -> Stop:
 
     An unresolved PR or failed POST returns 1 because the comment is the deliverable.
     """
-    from daydream.deep.review_terminal import write_findings_for_parsed
-    from daydream.git_ops import GitError
-    from daydream.pr_review import _resolve_pr, post_diagram_artifact
+    from daydream.deep.review_terminal import review_git, write_findings_for
+    from daydream.git.github import GitHubClient
+    from daydream.review_publish.models import live_usage, render_run_info
+    from daydream.review_publish.placement import find_open_pr, find_pr_by_number
+    from daydream.reviews.diagrams import post_diagram_artifact
 
     diagrams: dict[str, Any] = ctx.review.diagrams or {}
     payload: dict[str, Any] = diagrams.get("payload") or {}
 
     out = ctx.input.findings_out
     if out is not None:
-        from daydream.pr_review import resolve_review_renderers
-        from daydream.pr_run_info import LiveRunInfoSource, render_live_run_info
-
-        run_info = render_live_run_info(LiveRunInfoSource(get_current_recorder(), ctx.session.artifacts))
-        if run_info.diagnostic is not None:
-            print_warning(console, run_info.diagnostic)
         # The artifact declares the commit this run analysed, so its identity is
         # the one captured at run start -- never a fresh lookup, which would
         # relabel an analysis of one checkout with a later PR head.
@@ -572,17 +570,14 @@ async def _step_post_diagram(ctx: DeepRun) -> Stop:
             return Stop(1)
         # No findings or mermaid here: Phase B re-renders mermaid from the grounded specs.
         return Stop(
-            write_findings_for_parsed(
-                ctx.session.work.repo, out, [], kind="diagram", diagrams=payload,
-                auth=ctx.session.github.auth, run_info=run_info.markdown,
-                renderers=resolve_review_renderers(), captured_pr=pr,
-            )
+            write_findings_for(review_git(ctx.session.work), out, [], kind="diagram", diagrams=payload,
+                               run_info=render_run_info(live_usage()), captured_pr=pr)
         )
 
+    client, number = GitHubClient(ctx.session.github.auth), ctx.session.target.pr_number
     try:
-        pr = _resolve_pr(
-            ctx.session.work.repo, console, ctx.session.target.pr_number, auth=ctx.session.github.auth
-        )
+        pr = (find_pr_by_number(ctx.session.work.repo, number, client=client) if number is not None
+              else find_open_pr(ctx.session.work.repo, client=client))
     except GitError as exc:
         print_error(console, "Diagram PR Lookup Failed", str(exc))
         return Stop(1)

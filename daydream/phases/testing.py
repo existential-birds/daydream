@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from daydream import agent, clock, config as phase_config, git_ops, ui
+from daydream import agent, clock, config as phase_config, ui
 from daydream.agent import (
     is_environmental_failure,
     resolve_gate,
@@ -28,7 +28,9 @@ from daydream.generated_files import (
     is_generated_file,
     related_manifest_paths,
 )
-from daydream.git_ops import GitError
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo, literal
+from daydream.git.worktree_state import build_recommended_patch_strict
 from daydream.output_schema import strict_object
 from daydream.phases.fix import (
     SCOPE_REQUEST_BEGIN,
@@ -140,7 +142,7 @@ def _capture_repair_checkpoint(
     checkpoint = RepairCheckpoint(
         job_id=job_id,
         execution_id=execution_id,
-        candidate_patch=git_ops.build_recommended_patch_strict(
+        candidate_patch=build_recommended_patch_strict(
             work.repo, base_ref, sorted(footprint.run_allowed_paths),
         ).decode("utf-8", errors="replace"),
         base_tree_key=base_tree_key,
@@ -397,24 +399,19 @@ def _reject_test_healing_generated_file_edits(
         return []
 
     ref = snapshot or "HEAD"
-    artifact_root = artifact_dir_for(
-        repo,
-        session=artifact_session,
-        allow_standalone=allow_standalone,
-    )
+    artifact_root = artifact_dir_for(repo, session=artifact_session, allow_standalone=allow_standalone)
     recovery_dir = artifact_root / "partial-fixes"
 
     try:
-        changed = git_ops.changed_files_against(
-            repo, ref, preexisting_untracked=pre_untracked,
-        )
+        git = GitRepo(repo)
+        changed = list(dict.fromkeys(git.changed_paths(ref) + [p for p in git.untracked() if p not in pre_untracked]))
     except GitError:
         return []
     tracked_violations: list[str] = []
     paths_to_restore: list[str] = []
     for path in changed:
         try:
-            baseline = git_ops.show(repo, ref, path)
+            baseline = GitRepo(repo).show(ref, path)
         except GitError:
             # Paths absent from the pre-fix ref are newly created and allowed.
             continue
@@ -435,7 +432,7 @@ def _reject_test_healing_generated_file_edits(
     restoration_failed = False
     for path in paths_to_restore:
         try:
-            patch = git_ops.diff_worktree_against(repo, ref, [path])
+            patch = GitRepo(repo).diff(ref, paths=[literal(path)])
         except GitError as exc:
             ui.print_warning(agent.console, f"Could not save forbidden generated-file edit for '{path}': {exc}")
             patch = ""
@@ -454,7 +451,7 @@ def _reject_test_healing_generated_file_edits(
             ui.print_warning(agent.console, f"Could not write recovery patch for '{path}': {exc}")
 
         try:
-            git_ops.restore_paths_from_ref(repo, ref, [path])
+            GitRepo(repo).restore_paths_from_ref(ref, [path])
         except GitError as exc:
             ui.print_warning(agent.console, f"Could not restore generated file '{path}': {exc}")
             restoration_failed = True
@@ -562,8 +559,8 @@ async def phase_test_and_heal(
         # The snapshot is also the checkpoint's base ref, which is why it is taken
         # before the turn rather than reconstructed afterwards.
         try:
-            snapshot = git_ops.stash_create(work.repo)
-            pre_untracked = set(git_ops.list_untracked(work.repo))
+            snapshot = GitRepo(work.repo).stash_create()
+            pre_untracked = set(GitRepo(work.repo).untracked())
             pre_untracked_contents = _snapshot_untracked_generated_files(work.repo, pre_untracked)
             snapshot_captured = True
         except (GitError, OSError) as exc:
@@ -671,7 +668,7 @@ async def phase_test_and_heal(
             try:
                 # A clean tracked tree has no stash object: successful capture
                 # returning None still proves HEAD is the pre-repair baseline.
-                changed = tuple(git_ops.changed_paths_z(work.repo, snapshot or "HEAD"))
+                changed = tuple(GitRepo(work.repo).confined_changed_paths(snapshot or "HEAD"))
             except (GitError, OSError) as exc:
                 # Never abort the repair over a degraded read, and never hide it:
                 # the record names the miss so the job can re-derive the paths.

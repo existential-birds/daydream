@@ -10,7 +10,6 @@ import pytest
 
 from daydream import runner
 from daydream.run_spec import BranchTarget, RunSpec
-from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import git as _git, tracked_source_state
 from tests.harness.stub_backend import StubBackend
 
@@ -21,8 +20,9 @@ def _silence_runner_ui(silence_console: Callable[..., None]) -> None:
     silence_console("daydream.runner")
 
 
+@pytest.mark.usefixtures("fake_gh")
 async def test_local_review_pins_remote_preferred_base_without_upstream(
-    repo_with_origin: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh, make_spec: Callable[..., RunSpec],
+    repo_with_origin: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
 ) -> None:
     """Capture must retain the diff resolver's remote-preferred default base for ``--branch``.
 
@@ -44,7 +44,6 @@ async def test_local_review_pins_remote_preferred_base_without_upstream(
     _git(repo, "push", "origin", "feature")
     assert _git(repo, "rev-parse", "main") == original_base
     assert _git(repo, "rev-parse", "origin/main") == remote_tip
-    fake_gh.set_response("pr-list", value=[])
     backend = StubBackend(repo)
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *args, **kwargs: backend)
     before = tracked_source_state(repo)

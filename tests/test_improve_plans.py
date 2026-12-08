@@ -9,11 +9,11 @@ from typing import Any, cast
 
 import pytest
 
-from daydream import git_ops
 from daydream.artifacts import workspace_owner as artifact_ownership
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.artifacts.workspace_owner import operational_worktree_root, resolve_private_workspace_owner
 from daydream.cli import main as cli_main
+from daydream.git.repo import GitRepo
 from daydream.improve.assemble import (
     AssemblyIssue,
     assemble_plan,
@@ -619,7 +619,7 @@ def test_planned_at_naming_only_remote_branch_is_invalid(repo: Path, tmp_path: P
 
 
 @pytest.mark.parametrize("probe_argv",
-    [pytest.param(lambda sha: ["git", "rev-parse", "--verify", f"{sha}^{{commit}}"], id="commit-existence",),
+    [pytest.param(lambda sha: ["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"], id="commit-existence",),
         pytest.param(lambda sha: ["git", "merge-base", "--is-ancestor", sha, "HEAD"], id="ancestry",),
     ],
 )
@@ -635,7 +635,7 @@ def test_plan_anchor_git_timeout_blocks_plan(
             raise subprocess.TimeoutExpired(cmd=timed_out, timeout=5)
         return saved_run(*args, **kwargs)
 
-    monkeypatch.setattr("daydream.git_ops.process.subprocess.run", stall_probe)
+    monkeypatch.setattr("daydream.git.repo.subprocess.run", stall_probe)
 
     result = _write_plans(repo / "daydream_plans", [selection], planned_at=head_sha)
 
@@ -687,7 +687,7 @@ def test_concurrent_runs_prune_does_not_destroy_live_reanchored_plan(
     assert Path(second.path or "") == worktree / "daydream_plans/002-catalog-observability.md"
     assert not worktree.is_relative_to(repo) and not worktree.is_relative_to(owner.runs)
     assert {path.name for path in (private_base / "workspaces").iterdir()} == {owner.workspace_key}
-    assert git_ops.worktree_lock_mtime(worktree) is not None
+    assert GitRepo(worktree).worktree_lock_mtime() is not None
     plans_dir = repo / "daydream_plans"
     main_bytes = {path.name: path.read_bytes() for path in plans_dir.glob("[0-9][0-9][0-9]-*.md")}
     assert set(main_bytes) == {"001-batch-catalog-queries.md", "002-catalog-observability.md"}
@@ -719,8 +719,8 @@ def test_concurrent_runs_prune_does_not_destroy_live_reanchored_plan(
 
     now_epoch = 1_760_000_000.0
     monkeypatch.setattr("daydream.improve.reanchor.time", SimpleNamespace(time=lambda: now_epoch))
-    os.utime(git_ops.git_dir(stale) / "locked", (0, 0))
-    os.utime(git_ops.git_dir(worktree) / "locked", (now_epoch, now_epoch))
+    os.utime(GitRepo(stale).git_dirs()[0] / "locked", (0, 0))
+    os.utime(GitRepo(worktree).git_dirs()[0] / "locked", (now_epoch, now_epoch))
     (named / "daydream_plans").mkdir()
     (named / "daydream_plans/001-x.md").write_text("# first\n")
     (named / "daydream_plans/002-y.md").write_text("# second\n")
@@ -728,10 +728,10 @@ def test_concurrent_runs_prune_does_not_destroy_live_reanchored_plan(
     assert list_reanchor_worktrees(repo, private_workspace_owner=owner) == [worktree, named, stale]
     outcome = prune_named_reanchor_worktree(repo, named.name, private_workspace_owner=owner)
     assert outcome.verdict == PRUNE_REMOVED and outcome.plan_count == 2 and not named.exists()
-    assert git_ops.worktree_lock_mtime(stale) == 0
+    assert GitRepo(stale).worktree_lock_mtime() == 0
     assert prune_stale_reanchor_worktrees(repo, private_workspace_owner=owner) == 1
     assert not stale.exists() and worktree.is_dir() and ordinary.is_dir()
-    assert git_ops.worktree_lock_mtime(worktree) is not None
+    assert GitRepo(worktree).worktree_lock_mtime() is not None
     assert list_reanchor_worktrees(repo, private_workspace_owner=owner) == [worktree]
 
     monkeypatch.setattr(sys, "argv", ["daydream", "improve", "list-reanchored", str(repo)])
@@ -759,7 +759,7 @@ def test_concurrent_runs_prune_does_not_destroy_live_reanchored_plan(
     assert "daydream_plans/001-batch-catalog-queries.md" in section
     assert "daydream_plans/002-catalog-observability.md" in section
     result = session.finish()
-    assert len(result["written"]) == 2 and git_ops.worktree_lock_mtime(worktree) is None
+    assert len(result["written"]) == 2 and GitRepo(worktree).worktree_lock_mtime() is None
     assert prune_stale_reanchor_worktrees(repo, private_workspace_owner=owner) == 1
     assert not worktree.exists() and ordinary.is_dir()
     assert str(worktree) not in git(repo, "worktree", "list", "--porcelain")
@@ -805,7 +805,7 @@ def test_prune_named_reanchor_worktree_unregistered_dir_is_git_failure(repo: Pat
 def test_reanchor_scans_reject_linked_legacy_namespace_before_mutation(repo: Path, tmp_path: Path, owner: Any,) -> None:
     """A legacy public namespace file beside a registered worktree stops pruning before any mutation."""
     external = tmp_path / "outside" / "run-outside-reanchor"
-    git_ops.worktree_add(repo, external, "main", detach=True)
+    GitRepo(repo).worktree_add(external, "main")
     canary = external / "operator.bin"
     canary.write_bytes(b"outside operator bytes\x00")
     (repo / ".daydream").mkdir()
@@ -1441,5 +1441,4 @@ def test_reanchored_failure_releases_worktree_lock(repo: Path, head_sha: str, mo
 
     worktree = _operational_root(repo) / "run-A-reanchor"
     assert not worktree.exists()  # removed (fix #2)
-    with pytest.raises(git_ops.GitError, match="Git directory"):
-        git_ops.worktree_lock_mtime(worktree)
+    assert "run-A-reanchor" not in git(repo, "worktree", "list")

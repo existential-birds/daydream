@@ -8,10 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import subprocess
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
 
 import jwt as pyjwt
 import pytest
@@ -22,15 +20,19 @@ from daydream import cli
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
 from daydream.dataset import LocalRecordStore
 from daydream.review_profile import build_default_profile
-from daydream.reviews.identity import finding_marker
+from daydream.review_publish.models import finding_marker
 from daydream.run_spec import RunSpec
 from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.harness.dataset import read_records
-from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import bare_remote, git
 from tests.harness.rsa import generate_rsa_pem
 from tests.harness.stub_backend import StubBackend
 from tests.harness.trajectory import read_trajectory
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from tests.harness.fake_gh import FakeGh
 
 _TOKEN = "ghs_scoped_installation_test_token"
 _AMBIENT = "ghp_unusable_ambient_test_token"
@@ -39,13 +41,10 @@ _AMBIENT = "ghp_unusable_ambient_test_token"
 @dataclass
 class _Transport:
     gh: FakeGh
-    requests: list[tuple[Path, list[str], dict[str, str]]] = field(default_factory=list, repr=False)
-    require_app: bool = True
 
 
 @pytest.fixture
 def transport(fake_gh: FakeGh, feature_branch_repo: Path, monkeypatch: pytest.MonkeyPatch) -> _Transport:
-    boundary = _Transport(fake_gh)
     fake_gh.set_response("GET", "app/installations", [
         {"id": 99, "account": {"login": "another-owner"}, "app_slug": "unrelated-app"},
         {"id": 71, "account": {"login": "AcMe"}, "app_slug": "review-app"},
@@ -54,19 +53,7 @@ def transport(fake_gh: FakeGh, feature_branch_repo: Path, monkeypatch: pytest.Mo
         "token": _TOKEN, "expires_at": "2099-01-01T00:00:00Z",
     })
     fake_gh.set_response("GET", "user", {"login": "ambient-user"})
-    fake_gh.set_response("repo-view", value="acme/widgets")
     fake_gh.serve_open_pr(feature_branch_repo)
-    real_run = subprocess.run
-
-    def request(args: Any, *positional: Any, **kwargs: Any) -> Any:
-        if isinstance(args, (list, tuple)) and args and args[0] == "gh":
-            environment = dict(kwargs.get("env") or os.environ)
-            boundary.requests.append((Path(kwargs.get("cwd") or Path.cwd()), list(args), environment))
-            if boundary.require_app and environment.get("GH_TOKEN") in (None, _AMBIENT):
-                return subprocess.CompletedProcess(args, 1, stdout="", stderr="ambient gh authentication unavailable")
-        return real_run(args, *positional, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", request)
     for name in ("GH_REPO", "GH_HOST", "DAYDREAM_APP_ID", "DAYDREAM_APP_PRIVATE_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GH_TOKEN", _AMBIENT)
@@ -74,7 +61,7 @@ def transport(fake_gh: FakeGh, feature_branch_repo: Path, monkeypatch: pytest.Mo
     monkeypatch.setenv("DAYDREAM_APP_ID", "42")
     monkeypatch.setenv("DAYDREAM_APP_PRIVATE_KEY", generate_rsa_pem())
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *args, **kwargs: StubBackend(feature_branch_repo))
-    return boundary
+    return _Transport(fake_gh)
 
 
 def _run(repo: Path, trajectory: Path, *flags: str) -> int | str | None:
@@ -85,23 +72,15 @@ def _run(repo: Path, trajectory: Path, *flags: str) -> int | str | None:
 
 
 def _assert_app_requests(transport: _Transport) -> None:
-    listing, exchange = transport.requests[:2]
-    jwt_token = listing[2]["GH_TOKEN"]
-    authorization = f"Authorization: Bearer {jwt_token}"
-    assert listing[1] == ["gh", "api", "-H", authorization, "--paginate", "--jq", "(.[]) | @json", "/app/installations"]
-    assert exchange[1][:8] == ["gh", "api", "-H", authorization, "/app/installations/71/access_tokens",
-                               "--method", "POST", "--input"]
-    assert len(exchange[1]) == 9 and exchange[0] == listing[0]
-    assert exchange[2]["GH_TOKEN"] == jwt_token
+    """The App JWT lists installations and mints a widgets-scoped token; nothing uses ambient credentials."""
+    listing, exchange = transport.gh.records[:2]
+    assert (listing["method"], listing["endpoint"]) == ("GET", "app/installations")
+    assert (exchange["method"], exchange["endpoint"]) == ("POST", "app/installations/71/access_tokens")
+    assert exchange["payload"] == {"repositories": ["widgets"]} and exchange["token"] == listing["token"]
     private_key = serialization.load_pem_private_key(os.environ["DAYDREAM_APP_PRIVATE_KEY"].encode(), password=None)
-    decoded = pyjwt.decode(jwt_token, cast(rsa.RSAPublicKey, private_key.public_key()), algorithms=["RS256"])
+    decoded = pyjwt.decode(listing["token"], cast(rsa.RSAPublicKey, private_key.public_key()), algorithms=["RS256"])
     assert decoded["iss"] == "42" and decoded["exp"] - decoded["iat"] == 600
-    for _cwd, argv, environment in transport.requests:
-        assert environment["GH_TOKEN"] != _AMBIENT, argv
-        assert environment["GH_REPO"] == "acme/widgets"
-        assert environment["GH_HOST"] == "github.com"
-        assert "GITHUB_TOKEN" not in environment
-        assert "DAYDREAM_APP_PRIVATE_KEY" not in environment
+    assert all(record.get("token") not in (_AMBIENT, "ambient-alternate-token") for record in transport.gh.records)
     assert os.environ["GH_TOKEN"] == _AMBIENT
     assert os.environ["GITHUB_TOKEN"] == "ambient-alternate-token"
 
@@ -135,21 +114,19 @@ def test_cli_invalid_app_key_aborts_without_exposing_secret(
     captured = capsys.readouterr()
     assert "App token resolution failed" in captured.out + captured.err
     assert secret not in captured.out + captured.err
-    assert transport.requests == []
+    assert transport.gh.records == []
     assert not (feature_branch_repo / ".review-output.md").exists()
 
 
-def test_cli_no_app_uses_gh_selected_repository(
+def test_cli_without_app_records_the_selected_repository_using_the_ambient_token(
     feature_branch_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: _Transport,
 ) -> None:
-    """CLI artifacts must follow gh's upstream selection even when origin is a fork.
-
-    Alias-only coverage misses recognizable github.com origins winning over gh.
-    """
-    transport.require_app = False
+    """Without App credentials the run records the locally selected base repository and calls GitHub
+    only with the ambient token (remote-order selection is proven in test_git_repository_resolution)."""
     monkeypatch.delenv("DAYDREAM_APP_ID")
     monkeypatch.delenv("DAYDREAM_APP_PRIVATE_KEY")
     git(feature_branch_repo, "remote", "add", "origin", "https://github.com/contributor/widgets.git")
+    git(feature_branch_repo, "remote", "add", "upstream", "https://github.com/acme/widgets.git")
     output = tmp_path / RUN_DOCUMENT_NAME
 
     assert _run(feature_branch_repo, output, "--review", "--base", "main") == 0
@@ -157,7 +134,7 @@ def test_cli_no_app_uses_gh_selected_repository(
     assert read_trajectory(output)["extra"]["pr_repo"] == "acme/widgets"
     assert (feature_branch_repo / ".review-output.md").is_file()
     assert not transport.gh.calls("POST", "app/installations/71/access_tokens")
-    assert all(env["GH_TOKEN"] == _AMBIENT for _cwd, _argv, env in transport.requests)
+    assert {record["token"] for record in transport.gh.records} == {_AMBIENT}
 
 
 def test_cli_requested_branch_ignores_current_checkout_pr(
@@ -184,29 +161,10 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     git(repo, "remote", "add", "origin", str(remote))
     git(repo, "push", "origin", "main", "feature", "requested")
     monkeypatch.setenv("GH_REPO", "acme/widgets")
-    requested_pr = {
-        "number": 73, "headRefOid": requested_head, "headRefName": "requested", "baseRefName": "main",
-        "url": "https://github.com/acme/widgets/pull/73", "headRepository": {"name": "widgets"},
-        "headRepositoryOwner": {"login": "acme"},
-    }
-    current_pr = {**requested_pr, "number": 7, "headRefOid": current_head, "headRefName": "feature",
-                  "url": "https://github.com/acme/widgets/pull/7"}
-    transport.gh.set_response("GET", "repos/acme/widgets/pulls/73", {
-        "head": {"sha": requested_head}, "base": {"sha": base},
-    })
-    request = subprocess.run
-
-    def route_pr_lookup(args: Any, *positional: Any, **kwargs: Any) -> Any:
-        if isinstance(args, (list, tuple)) and args[:3] == ["gh", "pr", "view"]:
-            transport.gh.serve_pr_view(requested_pr if args[3] == "73" else current_pr)
-        elif isinstance(args, (list, tuple)) and args[:3] == ["gh", "pr", "list"]:
-            branch = args[args.index("--head") + 1]
-            transport.gh.set_response("pr-list", value=[
-                pr for pr in (requested_pr, current_pr) if pr["headRefName"] == branch
-            ])
-        return request(args, *positional, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", route_pr_lookup)
+    pulls = [transport.gh.serve_pull("acme/widgets", number, head=(ref, head), base=("main", base),
+                                     head_repo="acme/widgets")
+             for number, ref, head in ((73, "requested", requested_head), (7, "feature", current_head))]
+    transport.gh.set_response("GET", "repos/acme/widgets/pulls", pulls)
     stub = StubBackend(repo)
     # The second claim sits on a line that only the base side has.
     stub.review_claims = [{"title": "Sample issue", "file": "main.py", "line": 1, "severity": "high"},
@@ -239,8 +197,7 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     assert len(reviews) == 1 and reviews[0].payload["commit_id"] == requested_head
     # A high finding withholds the opted-in approval, and every comment shows the reviewer's severity.
     assert reviews[0].payload["event"] == "COMMENT" and "- **Severity:** 1 high, 1 low" in reviews[0].payload["body"]
-    # Run details name the challenge, not a recommendation verification this review-only run never made.
-    assert "| Challenge |" in reviews[0].payload["body"]
+    # Run details never name a recommendation verification this review-only run never made.
     assert "Verify Recommendations" not in reviews[0].payload["body"]
     (inline,) = reviews[0].payload["comments"]
     assert (inline["path"], inline["line"]) == ("main.py", 1) and "**Severity:** high" in inline["body"]
@@ -260,9 +217,9 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     assert captured["findings"]["value"]["terminal_coverage"]["planned_scopes"][0]["scope_id"] == "committed:00000"
     assert not transport.gh.calls("POST", "repos/acme/widgets/pulls/7/reviews")
     _assert_app_requests(transport)
-    # Branch PR discovery runs on the original checkout with the session's minted authentication.
-    lookups = [(cwd, env) for cwd, argv, env in transport.requests if argv[:3] == ["gh", "pr", "list"]]
-    assert lookups and all(cwd == repo and env["GH_TOKEN"] == _TOKEN for cwd, env in lookups)
+    # Branch PR discovery uses the session's minted authentication.
+    lookups = [call.token for call in transport.gh.calls("GET", "repos/acme/widgets/pulls")]
+    assert lookups and set(lookups) == {_TOKEN}
     assert git(repo, "branch", "--show-current") == "feature"
     assert git(repo, "rev-parse", "HEAD") == current_head
     # The standalone program plans the same change exactly as the flow's review step did.

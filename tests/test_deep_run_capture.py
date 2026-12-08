@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from daydream import git_ops
 from daydream.dataset import LocalRecordStore
+from daydream.git.repo import GitRepo
 from daydream.repo_config import load_repo_config
 from daydream.run_spec import (
     DumpBundle,
@@ -71,16 +71,16 @@ async def test_deep_run_bundles_records_and_separates_recommended_from_reviewed_
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Bundle, record and push tracked fixes while the record names the reviewer that ran."""
-    head_before = git_ops.head_sha(multi_stack_target)
-    base_before = git_ops.resolve_diff_merge_base(multi_stack_target, "main", head_before)
-    original_diff = git_ops.diff(multi_stack_target, "main")
+    head_before = GitRepo(multi_stack_target).head_sha()
+    base_before = GitRepo(multi_stack_target).resolve_diff_merge_base("main", head_before)
+    original_diff = GitRepo(multi_stack_target).branch_diff("main")
     store = LocalRecordStore(tmp_path / "records")
     remote, exit_code = await _run_real_phases_deep(
         multi_stack_target, monkeypatch, tmp_path, no_ci_remote, store.root)
     assert exit_code == 0
     join = capsys.readouterr().out.split("Verdict Join", 1)[1].split("Total", 1)[0]
     assert "Matched" in join
-    head_after = git_ops.head_sha(multi_stack_target)
+    head_after = GitRepo(multi_stack_target).head_sha()
     assert head_after != head_before
     assert git(remote, "rev-parse", "refs/heads/feature") == head_after
     commit_message = git(multi_stack_target, "log", "-1", "--format=%B")

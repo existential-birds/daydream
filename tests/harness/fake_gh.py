@@ -1,10 +1,11 @@
-"""Shared fake gh handler for synchronous interception and real-process lifecycle tests,
-plus the suite-wide guard that fails a test reaching any gh no fake owns.
-Non-gh commands, including Git against temp worktrees, run normally. Record argv/input
-payloads in JSONL; serve canned METHOD/endpoint responses before built-in behavior.
-Query-string-free keys are a fallback, and --jq emits real-gh-style NDJSON. GraphQL
-queries validate against the checked-in schema subset, including nested comment
-pagination. Unsupported calls fail instead of inventing success.
+"""In-process fake GitHub: canned REST/GraphQL replies over ``httpx.MockTransport``.
+
+Production reaches GitHub only through ``daydream.git.github`` (``TRANSPORT``) plus two ``gh``
+subprocesses (``gh auth token``, ``gh secret set``). The fake answers canned ``METHOD endpoint``
+responses (query-string keys first, then the bare path), records every request, and fails
+anything it does not own instead of inventing success. GraphQL review-thread queries validate
+against the checked-in schema subset. The suite-wide guard fails a test that reaches GitHub
+without a fake.
 """
 
 from __future__ import annotations
@@ -13,281 +14,71 @@ import asyncio
 import json
 import os
 import re
-import shlex
-import shutil
-import signal
 import subprocess
-import sys
-from collections.abc import Iterator
-from dataclasses import dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+import threading
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, cast
 
-from daydream.reviews.identity import finding_marker
+import httpx
+
+from daydream.review_publish.models import finding_marker
 from tests.harness import github_schema
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine
+    from pathlib import Path
+
     import pytest
 
-
-def _argv_opt(argv: list[str], name: str) -> str | None:
-    for i, tok in enumerate(argv):
-        if tok == name and i + 1 < len(argv):
-            return argv[i + 1]
-    return None
-
-_GIT_CREDENTIAL_HELPER = ("protocol=https\n" "host=github.com\n" "username=x\n" "password=<fake>\n")
-
-# Match gh 2.45: reject unsupported PR JSON fields before serving a response.
-_GH_245_PR_JSON_FIELDS = frozenset({
-        "number", "title", "body", "state", "headRefName", "baseRefName", "headRefOid", "url", "headRepository",
-        "headRepositoryOwner",
-    }
-)
-
-_EMPTY_THREADS_RESPONSE: dict[str, Any] = {"data": {"repository": {
-            "pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}
-        }
-    }
-}
+FAKE_TOKEN = "ghs_fake_gh_token_0000000000"
+_EMPTY_THREADS: dict[str, Any] = {"data": {"repository": {"pullRequest": {"reviewThreads": {
+    "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}}
+_EMPTY_LISTS = re.compile(r"repos/[^/]+/[^/]+/(?:pulls/\d+/(?:reviews|files|comments)|issues/\d+/comments)")
+_PULL = re.compile(r"repos/([^/]+/[^/]+)/pulls(?:/(\d+))?")
+_SCOPE = re.compile(r"(?:repos/([^/]+/[^/]+)|orgs/([^/]+))/actions/(secrets|variables)(?:/[^/]+)?")
 
 
-# Handlers return (returncode, stdout, stderr). File-backed state lets FakeGh
-# configure and inspect both intercepted calls and separate processes.
+_SYNC = "fake_gh_sync"
 
 
-def _read_responses(state: Path) -> dict[str, Any]:
-    path = state / "responses.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+class _Transport(httpx.MockTransport):
+    """Marks synchronous requests so ``serve_blocking`` holds only awaitable ones."""
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        request.extensions[_SYNC] = True
+        return super().handle_request(request)
 
 
-def _record(state: Path, record: dict[str, Any]) -> None:
-    with (state / "calls.jsonl").open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
+def _reply(value: Any, status: int = 200) -> httpx.Response:
+    return httpx.Response(status, json=value)
 
 
-def _emit(value: Any, jq: str | None) -> str:
-    """Render a response the way ``gh`` prints it: NDJSON of ``@json``-encoded values under ``--jq``."""
-    if jq is None:
-        return json.dumps(value) + "\n"
-    # Production only ever passes the `(.[]) | @json` flattening filter, whose
-    # output is one JSON-encoded element per line.
-    items = value if isinstance(value, list) else [value]
-    return "".join(json.dumps(item) + "\n" for item in items)
+def _error(message: str) -> httpx.Response:
+    """A canned failure: the ``HTTP nnn`` token in the message selects the status (default 500)."""
+    match = re.search(r"\bHTTP (\d{3})\b", message)
+    return _reply({"message": message}, int(match.group(1)) if match else 500)
 
 
-def _serve_api_response(key: str, value: Any, jq: str | None,) -> tuple[int, str, str]:
-    if isinstance(value, dict) and isinstance(value.get("__error__"), str):
-        return 1, "", value["__error__"] + "\n"
-    if isinstance(value, dict) and isinstance(value.get("__stdout__"), str):
-        return 0, value["__stdout__"], ""
-    if isinstance(value, dict) and isinstance(value.get("__blocking__"), dict):
-        pid_file = Path(str(value["__blocking__"].get("pid_file", "")))
-        child_pid = os.fork()
-        if child_pid == 0:
-            while True:
-                signal.pause()
-        payload = json.dumps({"direct": os.getpid(), "grandchild": child_pid}) + "\n"
-        with pid_file.open("wb", buffering=0) as fifo:
-            fifo.write(payload.encode("utf-8"))
-        while True:
-            signal.pause()
-    if value is None:
-        # Absence classification requires gh's exact "(HTTP 404)" stderr token.
-        return 1, "", f"gh: Not Found (HTTP 404)\nfake gh: {key} (no such resource)\n"
-    return 0, _emit(value, jq), ""
-
-
-def _next_comment_seq(state: Path) -> int:
-    seq_file = state / "comment_seq"
-    n = int(seq_file.read_text()) + 1 if seq_file.exists() else 1
-    seq_file.write_text(str(n))
-    return n
-
-
-def _parse_api(argv: list[str]) -> tuple[str, str, Any, str | None]:
-    """Parse a ``gh api`` argv (after ``api``) into method/endpoint/payload/jq."""
-    method = "GET"
-    endpoint = None
-    payload = None
-    jq = None
-    i = 0
-    while i < len(argv):
-        tok = argv[i]
-        if tok in ("--method", "-X"):
-            method = argv[i + 1].upper()
-            i += 2
-        elif tok == "--input":
-            payload = json.loads(Path(argv[i + 1]).read_text(encoding="utf-8"))
-            i += 2
-        elif tok == "--jq":
-            jq = argv[i + 1]
-            i += 2
-        elif tok in ("-H", "--header"):
-            i += 2
-        elif tok.startswith("-"):
-            i += 1
-        else:
-            endpoint = tok
-            i += 1
-    return method, (endpoint or "").lstrip("/"), payload, jq
-
-
-def _handle_set(kind: str, argv: list[str], stdin_text: str, state: Path) -> tuple[int, str, str]:
-    """Handle ``secret set`` / ``variable set``. Value via stdin or ``--body``."""
-    body = _argv_opt(argv, "--body")
-    stdin = "" if body is not None else stdin_text
-    _record(state, {"kind": kind + " set", "argv": argv, "stdin": stdin})
-    return 0, "", ""
-
-
-def _handle_list(kind: str, argv: list[str], state: Path) -> tuple[int, str, str]:
-    """Handle ``secret list`` / ``variable list`` with ``--json name``."""
-    _record(state, {"kind": kind + " list", "argv": argv, "stdin": ""})
-    names = _read_responses(state).get(kind + "-list", [])
-    return 0, json.dumps([{"name": n} for n in names]) + "\n", ""
-
-
-def _handle_pr(argv: list[str], state: Path) -> tuple[int, str, str]:
-    action = argv[1]
-    key = f"pr-{action}"
-    _record(state, {"kind": f"pr {action}", "argv": argv, "stdin": ""})
-    responses = _read_responses(state)
-    value = responses.get(key)
-    from_view = action == "list" and value is None
-    if from_view:
-        value = responses.get("pr-view")
-        if value is None:
-            return 1, "", "fake gh: no pr-list or pr-view response configured\n"
-    if value is None:
-        return 1, "", f"fake gh: no {key} response configured\n"
-    if action == "create":
-        return 0, str(value) + "\n", ""
-    if isinstance(value, dict) and isinstance(value.get("__error__"), str):
-        return 1, "", value["__error__"] + "\n"
-    return 0, json.dumps([value] if from_view else value) + "\n", ""
-
-
-def _handle_repo_view(argv: list[str], state: Path) -> tuple[int, str, str]:
-    _record(state, {"kind": "repo view", "argv": argv, "stdin": ""})
-    responses = _read_responses(state)
-    value = responses.get("repo-view")
-    if value is None:
-        if "pr-view" not in responses:
-            return 1, "", "fake gh: no repo-view response configured\n"
-        value = "acme/widgets"
-    if isinstance(value, dict):
-        value = value.get("nameWithOwner")
-    if not isinstance(value, str):
-        return 1, "", "fake gh: invalid repo-view response configured\n"
-    return 0, value + "\n", ""
-
-
-def _handle_api(argv: list[str], state: Path) -> tuple[int, str, str]:
-    method, endpoint, payload, jq = _parse_api(argv[1:])
-    _record(state, {"argv": argv, "method": method, "endpoint": endpoint, "payload": payload})
-    responses = _read_responses(state)
-    if endpoint == "graphql":
-        query = (payload or {}).get("query", "")
-        variables = (payload or {}).get("variables") or {}
-        if "minimizeComment" in query:
-            reply: dict[str, Any] = {"data": {"minimizeComment": {"minimizedComment": {"isMinimized": True}}}}
-            return 0, json.dumps(reply) + "\n", ""
-        if "reviewThreads" in query:
-            unknown = github_schema.unknown_query_fields(query)
-            if unknown:
-                return (1, "", f"fake gh: graphql query requests fields not in GitHub schema: {sorted(unknown)}\n")
-            pr_num = variables.get("number") if isinstance(variables, dict) else None
-            key = f"graphql_threads:{pr_num}" if pr_num is not None else "graphql_threads"
-            value = responses.get(key) or responses.get("graphql_threads") or _EMPTY_THREADS_RESPONSE
-            return 0, json.dumps(value) + "\n", ""
-        return 1, "", "fake gh: unrecognized graphql query\n"
-    key = f"{method} {endpoint}"
-    if key in responses:
-        return _serve_api_response(key, responses[key], jq)
-    # Query strings select/paginate; the canned response is keyed by path alone.
-    bare_key = f"{method} {endpoint.split('?')[0]}"
-    if bare_key in responses:
-        return _serve_api_response(bare_key, responses[bare_key], jq)
-    if method == "GET" and re.fullmatch(
-        r"repos/[^/]+/[^/]+/(?:pulls/\d+/(?:reviews|files|comments)|issues/\d+/comments)", endpoint
-    ):
-        return 0, _emit([], jq), ""
-    if method == "POST" and re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/reviews", endpoint):
-        return 0, json.dumps({"html_url": "https://github.test/fake/pull/7#pullrequestreview-1"}) + "\n", ""
-    if method == "POST" and re.fullmatch(r"repos/[^/]+/[^/]+/issues/\d+/comments", endpoint):
-        # Issue-comment creation (issue #1113: the standalone diagram comment).
-        # ``node_id`` is present because minimization is keyed on it.
-        seq = _next_comment_seq(state)
-        reply = {"id": 7000 + seq, "node_id": f"IC_fake{seq}",
-            "html_url": f"https://github.test/fake/pull/7#issuecomment-{7000 + seq}",
-        }
-        return 0, json.dumps(reply) + "\n", ""
-    if method == "POST" and re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/comments", endpoint):
-        # Real GitHub 422s a file-level comment whose path is not in the PR
-        # diff; `diff-paths`, when configured, reproduces that rejection.
-        allowed = responses.get("diff-paths")
-        path = (payload or {}).get("path")
-        if allowed is not None and path not in allowed:
-            return 1, "", f"fake gh: path {path!r} not in PR diff (422)\n"
-        reply = {"id": 9000 + _next_comment_seq(state), "html_url": "https://github.test/fake/pull/7#discussion_r1"}
-        return 0, json.dumps(reply) + "\n", ""
-    return 1, "", f"fake gh: no canned response for {key}\n"
-
-
-def _handle_gh(argv: list[str], stdin_text: str, state: Path) -> tuple[int, str, str]:
-    """Answer one ``gh`` invocation (argv after ``gh``). Returns (rc, stdout, stderr)."""
-    if argv[:2] in (["pr", "view"], ["pr", "list"]):
-        requested = (_argv_opt(argv, "--json") or "").split(",")
-        unsupported = sorted(set(requested) - _GH_245_PR_JSON_FIELDS)
-        if unsupported:
-            return 1, "", f'Unknown JSON field: "{unsupported[0]}"\n'
-    if argv[:2] in (["secret", "set"], ["variable", "set"]):
-        return _handle_set(argv[0], argv, stdin_text, state)
-    if argv[:2] in (["secret", "list"], ["variable", "list"]):
-        return _handle_list(argv[0], argv, state)
-    if len(argv) > 1 and argv[0] == "pr" and argv[1] in ("view", "list", "create"):
-        return _handle_pr(argv, state)
-    if argv[:2] == ["repo", "view"]:
-        return _handle_repo_view(argv, state)
-    if argv[:2] == ["auth", "git-credential"]:
-        # Validate Git's operation and stdin protocol before returning credentials.
-        op = argv[2] if len(argv) > 2 else None
-        _record(state, {"kind": "auth git-credential", "argv": argv, "stdin": stdin_text})
-        if op not in ("get", "store", "erase") or (
-            op in ("get", "store") and not ("protocol=" in stdin_text and "host=" in stdin_text)
-        ):
-            return 1, "", "fake gh: git-credential requires an operation and protocol/host on stdin\n"
-        return 0, _GIT_CREDENTIAL_HELPER, ""
-    if not argv or argv[0] != "api":
-        return 1, "", f"fake gh: unsupported invocation: {argv!r}\n"
-    return _handle_api(argv, state)
+def thread(comment_id: str, body: str, *, author: str | None = None,
+           viewer_did_author: bool | None = None) -> dict[str, Any]:
+    """One unresolved reviewThreads node carrying a single comment; absent attribution stays absent."""
+    comment: dict[str, Any] = {"id": comment_id, "body": body, "isMinimized": False}
+    if author is not None:
+        comment["author"] = {"login": author}
+    if viewer_did_author is not None:
+        comment["viewerDidAuthor"] = viewer_did_author
+    return {"isResolved": False, "comments": {"nodes": [comment], "pageInfo": {"hasNextPage": False,
+                                                                              "endCursor": None}}}
 
 
 @dataclass
 class GhCall:
-    """API call with a slash-free endpoint and argv excluding ``gh``."""
+    """One recorded API request: slash-free endpoint, JSON payload, query and bearer token."""
 
     endpoint: str
     payload: Any
-    argv: list[str] | None = None
-
-
-@dataclass
-class GhCommandCall:
-    """One recorded non-API ``gh`` invocation."""
-
-    kind: str
-    argv: list[str]
-    env: dict[str, Any] | None = None
-
-
-@dataclass
-class GhProcessCall:
-    """One intercepted ``gh`` process with its exact checkout context."""
-
-    cwd: Path
-    argv: list[str]
+    query: str = ""
+    token: str | None = None
 
 
 @dataclass
@@ -301,290 +92,254 @@ class GhSetCall:
     stdin: str
 
 
+@dataclass
 class FakeGh:
-    """Driver/inspector for the shared in-process and PATH fake ``gh``."""
+    """Driver/inspector for the in-process fake GitHub."""
 
-    def __init__(self, state_dir: Path) -> None:
-        self.state_dir = state_dir
-        self._calls_path = state_dir / "calls.jsonl"
-        self._responses_path = state_dir / "responses.json"
+    monkeypatch: pytest.MonkeyPatch
+    responses: dict[str, Any] = field(default_factory=dict)
+    records: list[dict[str, Any]] = field(default_factory=list)
+    # A ``serve_blocking`` request sets ``blocked`` once in flight and ``released`` when cancelled.
+    blocked: threading.Event = field(default_factory=threading.Event)
+    released: threading.Event = field(default_factory=threading.Event)
+    holding: set[str] = field(default_factory=set)
+    thread_pages: dict[str | None, Any] = field(default_factory=dict)
+    _seq: int = 0
 
     # --- inspection ---------------------------------------------------------
 
-    def _records(self) -> Iterator[dict[str, Any]]:
-        if not self._calls_path.exists():
-            return
-        for line in self._calls_path.read_text(encoding="utf-8").splitlines():
-            yield json.loads(line)
-
     def calls(self, method: str, endpoint: str | None = None) -> list[GhCall]:
-        """Return recorded calls matching ``method`` (and ``endpoint`` if given)."""
-        out: list[GhCall] = []
-        wanted_endpoint = endpoint.lstrip("/") if endpoint is not None else None
-        for record in self._records():
-            if "method" not in record:  # non-api record (secret/variable/pr)
-                continue
-            if record["method"] != method.upper():
-                continue
-            if wanted_endpoint is not None and record["endpoint"] != wanted_endpoint:
-                continue
-            out.append(GhCall(endpoint=record["endpoint"], payload=record["payload"], argv=record.get("argv"),))
-        return out
+        """Recorded API requests matching ``method`` (and ``endpoint`` without its query, if given)."""
+        wanted = endpoint.lstrip("/").split("?")[0] if endpoint is not None else None
+        return [GhCall(r["endpoint"], r["payload"], r["query"], r["token"]) for r in self.records
+                if r.get("method") == method.upper() and wanted in (None, r["endpoint"])]
 
-    def command_calls(self, kind: str) -> list[GhCommandCall]:
-        """Return recorded non-API calls matching *kind* (for example ``pr view``)."""
-        out: list[GhCommandCall] = []
-        for record in self._records():
-            if record.get("kind") == kind:
-                out.append(GhCommandCall(kind=kind, argv=record["argv"], env=record.get("env")))
-        return out
-
-    def process_calls(self) -> list[GhProcessCall]:
-        """Return every intercepted ``gh`` process in invocation order."""
-        out: list[GhProcessCall] = []
-        for record in self._records():
-            if record.get("kind") == "gh process":
-                out.append(GhProcessCall(cwd=Path(record["cwd"]), argv=record["argv"],))
-        return out
-
-    def _set_calls(self, kind: str) -> list[GhSetCall]:
-        out: list[GhSetCall] = []
-        for record in self._records():
-            if record.get("kind") != kind:
-                continue
-            argv = record["argv"]
-            name = argv[2] if len(argv) > 2 and not argv[2].startswith("-") else None
-            out.append(GhSetCall(name=name, org=_argv_opt(argv, "--org"), repo=_argv_opt(argv, "--repo"), argv=argv,
-                    stdin=record.get("stdin", ""),
-                )
-            )
-        return out
+    def requests(self) -> list[dict[str, Any]]:
+        """Every request (API or ``gh`` process) in order."""
+        return list(self.records)
 
     def secret_set_calls(self) -> list[GhSetCall]:
-        return self._set_calls("secret set")
+        out = []
+        for record in self.records:
+            argv = record.get("argv") or []
+            if argv[1:3] == ["secret", "set"]:
+                flag = argv[4] if len(argv) > 5 else ""
+                out.append(GhSetCall(argv[3], argv[5] if flag == "--org" else None,
+                                     argv[5] if flag == "--repo" else None, argv, record["stdin"]))
+        return out
 
     def variable_set_calls(self) -> list[GhSetCall]:
-        return self._set_calls("variable set")
+        out = []
+        for record in self.records:
+            match = _SCOPE.fullmatch(record.get("endpoint", ""))
+            if record.get("method") in ("POST", "PATCH") and match and match.group(3) == "variables":
+                payload = record["payload"]
+                out.append(GhSetCall(payload["name"], match.group(2), match.group(1), [], payload["value"]))
+        return out
 
     # --- canned-response configuration ---------------------------------------
 
     def set_response(self, method: str, endpoint: str | None = None, value: Any = None) -> None:
-        """Configure METHOD/endpoint API replies or a bare command key such as
-        pr-create/pr-view/repo-view.
+        """Configure a ``METHOD endpoint`` reply, or the named ``diff-paths`` key.
+
+        ``None`` answers HTTP 404; ``{"__error__": msg}`` fails with the ``HTTP nnn`` in ``msg``; a callable
+        computes each reply from the request payload.
         """
-        responses = self._read_responses()
         if endpoint is None:
-            responses[method] = value
+            self.responses[method] = value
         else:
-            responses[f"{method.upper()} {endpoint.lstrip('/')}"] = value
-        self._responses_path.write_text(json.dumps(responses), encoding="utf-8")
+            self.responses[f"{method.upper()} {endpoint.lstrip('/')}"] = value
 
-    def serve_blocking_process(self, key: str, *, pid_file: Path) -> None:
-        """Serve a process that blocks with a stdout-holding grandchild."""
-        self.set_response(key, value={"__blocking__": {"pid_file": str(pid_file)}})
+    def transport(self) -> httpx.MockTransport:
+        """A transport answering from this fake (``serve_blocking`` replies are awaitables)."""
+        return _Transport(cast("Callable[[httpx.Request], httpx.Response]", self.handle))
 
-    def serve_pr_view(self, response: dict[str, Any]) -> None:
-        """Make ``gh pr view`` emit *response* and feed ``gh pr list``."""
-        self.set_response("pr-view", value=response)
+    def serve_blocking(self, method: str, endpoint: str) -> None:
+        """Hold asynchronous requests open until their caller cancels; synchronous reads keep their reply."""
+        self.holding.add(f"{method.upper()} {endpoint.lstrip('/')}")
+
+    async def _block(self) -> httpx.Response:
+        self.blocked.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.released.set()
+        raise AssertionError("unreachable")
+
+    def serve_pull(self, repo: str, number: int, *, head: tuple[str, str], base: tuple[str, str] = ("main", "0" * 40),
+                   head_repo: str | None = None) -> dict[str, Any]:
+        """Serve one open REST pull request (``head``/``base`` are ``(ref, sha)``) by number and as the open list."""
+        owner = {"login": head_repo.partition("/")[0]} if head_repo is not None else None
+        pull = {
+            "number": number, "title": "Fix", "body": "", "state": "open",
+            "html_url": f"https://github.com/{repo}/pull/{number}",
+            "head": {"ref": head[0], "sha": head[1], "user": owner, "repo": None if head_repo is None else {
+                "name": head_repo.partition("/")[2], "full_name": head_repo, "owner": owner}},
+            "base": {"ref": base[0], "sha": base[1]},
+        }
+        self.set_response("GET", f"repos/{repo}/pulls/{number}", pull)
+        self.set_response("GET", f"repos/{repo}/pulls", [pull])
+        return pull
 
     def serve_open_pr(self, target: Path, *, number: int = 7) -> None:
-        """Serve an open acme/widgets PR with the fixture's real head and base tip."""
+        """Select acme/widgets and serve its open PR at the fixture's real head and base tip."""
         from tests.harness.git_helpers import git
 
-        head = git(target, "rev-parse", "HEAD")
-        self.serve_pr_view({"number": number, "state": "OPEN", "headRefName": "feature", "baseRefName": "main",
-                "headRefOid": head,
-                "headRepository": {"name": "widgets", "nameWithOwner": "acme/widgets"},
-                "headRepositoryOwner": {"login": "acme"},
-                "url": f"https://github.com/acme/widgets/pull/{number}", "body": "",
-            }
-        )
-        self.set_response("GET", f"repos/acme/widgets/pulls/{number}", {
-            "head": {"sha": head}, "base": {"sha": git(target, "rev-parse", "main")},
-        })
+        self.monkeypatch.setenv("GH_REPO", "acme/widgets")
+        self.serve_pull("acme/widgets", number, head=("feature", git(target, "rev-parse", "HEAD")),
+                        base=("main", git(target, "rev-parse", "main")), head_repo="acme/widgets")
 
     def serve_secret_list(self, names: list[str]) -> None:
-        self.set_response("secret-list", value=names)
+        self.responses["secret-list"] = names
 
     def serve_variable_list(self, names: list[str]) -> None:
-        self.set_response("variable-list", value=names)
+        self.responses["variable-list"] = names
 
     def serve_installations(self, installations: list[dict[str, Any]]) -> None:
         """Serve App installations with ``account.login`` for owner verification."""
-        self.set_response("GET", "/app/installations", value=installations)
+        self.set_response("GET", "app/installations", installations)
 
-    def serve_prior_issue_comments(self, comments: list[dict[str, Any]], *, repo: str = "acme/widgets", number: int = 7,
-    ) -> None:
-        """Configure REST issue comments for a PR. Diagram inventory requires node_id,
-        marked body, and user.login; the canned response overrides the empty default.
-        """
-        self.set_response("GET", f"repos/{repo}/issues/{number}/comments", value=comments)
+    def serve_prior_issue_comments(self, comments: list[dict[str, Any]], *, repo: str = "acme/widgets",
+                                   number: int = 7) -> None:
+        """Serve REST issue comments for a PR (diagram inventory needs node_id, a marked body, user.login)."""
+        self.set_response("GET", f"repos/{repo}/issues/{number}/comments", comments)
+
+    def serve_thread_pages(self, *pages: list[dict[str, Any]]) -> None:
+        """Serve reviewThreads node pages; page ``i`` follows cursor ``CURSOR_i`` and links the next."""
+        self.thread_pages = {None if i == 0 else f"CURSOR_{i}": {"data": {"repository": {"pullRequest": {
+            "reviewThreads": {"pageInfo": {"hasNextPage": i + 1 < len(pages),
+                                           "endCursor": f"CURSOR_{i + 1}" if i + 1 < len(pages) else None},
+                              "nodes": nodes}}}}} for i, nodes in enumerate(pages)}
 
     def serve_prior_threads(self, *, fingerprints: list[str], authors: list[str] | None = None,
-        viewer_did_author: bool | None = None,
-    ) -> None:
-        """Build one unresolved inline thread per fingerprint. Optional parallel
-        authors/viewer flags preserve absent fields when unspecified so missing
-        attribution remains testable.
-        """
+                            viewer_did_author: bool | None = None) -> None:
+        """One unresolved inline thread per fingerprint; unspecified attribution fields stay absent."""
         if authors is not None and len(authors) != len(fingerprints):
             raise ValueError("authors must parallel fingerprints")
-        nodes = [self._thread_node(f"RC_{i}", finding_marker(fingerprint),
-                author=authors[i - 1] if authors is not None else None, viewer_did_author=viewer_did_author,
-            )
-            for i, fingerprint in enumerate(fingerprints, start=1)
-        ]
-        self._write_threads(nodes)
+        self.serve_thread_pages([thread(f"RC_{i}", finding_marker(fingerprint),
+                                        author=None if authors is None else authors[i - 1],
+                                        viewer_did_author=viewer_did_author)
+                                 for i, fingerprint in enumerate(fingerprints, start=1)])
 
-    # --- internals ------------------------------------------------------------
+    # --- transport ------------------------------------------------------------
 
-    @staticmethod
-    def _thread_node(comment_node_id: str, body: str, *, author: str | None = None,
-        viewer_did_author: bool | None = None,
-    ) -> dict[str, Any]:
-        comment: dict[str, Any] = {"id": comment_node_id, "body": body, "isMinimized": False}
-        if author is not None:
-            comment["author"] = {"login": author}
-        if viewer_did_author is not None:
-            comment["viewerDidAuthor"] = bool(viewer_did_author)
-        return {"isResolved": False,
-            "comments": {"nodes": [comment], "pageInfo": {"hasNextPage": False, "endCursor": None}},
-        }
+    def handle(self, request: httpx.Request) -> httpx.Response | Coroutine[Any, Any, httpx.Response]:
+        endpoint = request.url.raw_path.decode().split("?")[0].lstrip("/").removeprefix("api/v3/")
+        payload = json.loads(request.content) if request.content else None
+        query = request.url.query.decode()
+        token = request.headers.get("authorization", "").removeprefix("Bearer ") or None
+        self.records.append({"method": request.method, "endpoint": endpoint, "payload": payload,
+                             "query": query, "token": token, "accept": request.headers.get("accept")})
+        if endpoint == "graphql" and "POST graphql" not in self.responses:
+            return self._graphql(payload or {})
+        if f"{request.method} {endpoint}" in self.holding and not request.extensions.get(_SYNC):
+            return self._block()
+        for key in (f"{request.method} {endpoint}?{query}", f"{request.method} {endpoint}"):
+            if key in self.responses:
+                value = self.responses[key]
+                if value is None:
+                    return _reply({"message": "Not Found"}, 404)
+                if isinstance(value, dict) and isinstance(value.get("__error__"), str):
+                    return _error(value["__error__"])
+                return _reply(value(payload) if callable(value) else value)
+        return self._builtin(request.method, endpoint, payload)
 
-    def _write_threads(self, nodes: list[dict[str, Any]], number: int | None = None) -> None:
-        response = json.loads(json.dumps(_EMPTY_THREADS_RESPONSE))
-        response["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"] = nodes
-        responses = self._read_responses()
-        key = f"graphql_threads:{number}" if number is not None else "graphql_threads"
-        responses[key] = response
-        self._responses_path.write_text(json.dumps(responses), encoding="utf-8")
+    def _builtin(self, method: str, endpoint: str, payload: Any) -> httpx.Response:
+        if method == "GET" and _EMPTY_LISTS.fullmatch(endpoint):
+            return _reply([])
+        if method == "GET" and (pull := _PULL.fullmatch(endpoint)) is not None:
+            # No served PR: the open list is empty and a numbered read proves absence.
+            return _reply([]) if pull.group(2) is None else _reply({"message": "Not Found"}, 404)
+        if method == "GET" and (scope := _SCOPE.fullmatch(endpoint)) is not None:
+            names = self.responses.get(f"{scope.group(3)[:-1]}-list", [])
+            return _reply({"total_count": len(names), scope.group(3): [{"name": n} for n in names]})
+        if method in ("POST", "PATCH") and (scope := _SCOPE.fullmatch(endpoint)) is not None:
+            return httpx.Response(201)
+        if method == "POST" and re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/reviews", endpoint):
+            return _reply({"id": 1, "html_url": "https://github.test/fake/pull/7#pullrequestreview-1"})
+        if method == "POST" and re.fullmatch(r"repos/[^/]+/[^/]+/issues/\d+/comments", endpoint):
+            self._seq += 1
+            return _reply({"id": 7000 + self._seq, "node_id": f"IC_fake{self._seq}",
+                           "html_url": f"https://github.test/fake/pull/7#issuecomment-{7000 + self._seq}"})
+        if method == "POST" and re.fullmatch(r"repos/[^/]+/[^/]+/pulls/\d+/comments", endpoint):
+            # GitHub 422s a file comment whose path is not in the PR diff; ``diff-paths`` reproduces it.
+            allowed = self.responses.get("diff-paths")
+            if allowed is not None and (payload or {}).get("path") not in allowed:
+                return _error(f"HTTP 422: path {(payload or {}).get('path')!r} not in PR diff")
+            self._seq += 1
+            return _reply({"id": 9000 + self._seq, "html_url": "https://github.test/fake/pull/7#discussion_r1"})
+        return _error(f"fake gh: no canned response for {method} {endpoint}")
 
-    def _read_responses(self) -> dict[str, Any]:
-        return _read_responses(self.state_dir)
+    def _graphql(self, payload: dict[str, Any]) -> httpx.Response:
+        query = payload.get("query", "")
+        if "minimizeComment" in query:
+            return _reply({"data": {"minimizeComment": {"minimizedComment": {"isMinimized": True}}}})
+        if "reviewThreads" in query:
+            if unknown := github_schema.unknown_query_fields(query):
+                return _error(f"fake gh: graphql query requests fields not in GitHub schema: {sorted(unknown)}")
+            cursor = (payload.get("variables") or {}).get("cursor")
+            return _reply(self.thread_pages[cursor] if self.thread_pages else _EMPTY_THREADS)
+        return _error("fake gh: unrecognized graphql query")
 
-
-async def read_blocking_pids(fifo: Path, *, timeout_s: float = 30.0) -> dict[str, int]:
-    """Read direct/grandchild PID JSON published on *fifo* by a blocking fake gh process."""
-    loop = asyncio.get_running_loop()
-    fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
-    buf = bytearray()
-    ready = asyncio.Event()
-    loop.add_reader(fd, ready.set)
-    try:
-        while b"\n" not in buf:
-            ready.clear()
-            try:
-                buf.extend(os.read(fd, 4096))
-            except BlockingIOError:
-                await asyncio.wait_for(ready.wait(), timeout=timeout_s)
-        loaded = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
-        return {"direct": int(loaded["direct"]), "grandchild": int(loaded["grandchild"])}
-    finally:
-        loop.remove_reader(fd)
-        os.close(fd)
-
-
-def _shim_main(state_dir: Path) -> int:
-    """Run the fake handler behind the executable PATH boundary."""
-    argv = sys.argv[1:]
-    _record(state_dir, {"kind": "gh process", "cwd": str(Path.cwd().resolve()), "argv": ["gh", *argv]},)
-    rc, stdout, stderr = _handle_gh(argv, sys.stdin.read(), state_dir)
-    sys.stdout.write(stdout)
-    sys.stderr.write(stderr)
-    return rc
+    def run_gh(self, argv: list[str], value: str) -> subprocess.CompletedProcess[str]:
+        """Answer the ``gh`` subprocesses production still runs."""
+        self.records.append({"argv": list(argv), "stdin": value})
+        if argv[1:3] == ["secret", "set"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[1:3] == ["auth", "token"]:
+            return subprocess.CompletedProcess(argv, 0, FAKE_TOKEN + "\n", "")
+        return subprocess.CompletedProcess(argv, 1, "", f"fake gh: unsupported invocation: {argv!r}\n")
 
 
 @dataclass
 class GhGuard:
-    """Fail-closed stand-in for every ``gh`` no explicit fake owns.
+    """Fail-closed stand-in for GitHub and ``gh`` when no fake owns them.
 
-    Its shim records argv and exits 1, so production failure handling stays exercised.
-    ``finish`` fails the owning test afterwards because production swallows the failure.
+    Production sees a failure (so its error handling stays exercised); ``finish`` then fails
+    the owning test, because production may swallow that failure.
     """
 
-    shim: Path
     log: Path
-    owned_root: Path
+    requests: list[str] = field(default_factory=list)
 
     def calls(self) -> list[str]:
-        return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+        logged = self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+        return [*logged, *self.requests]
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(f"{request.method} {request.url.path}")
+        return _error("gh guard: no fake owns this GitHub request")
 
     def finish(self) -> None:
         if calls := self.calls():
-            raise AssertionError(
-                "test reached a gh no fake owns; request fake_gh or a test-owned shim:\n" + "\n".join(calls)
-            )
-
-    def redirect(self, program: Any, env: Any) -> str | None:
-        """Return the guard shim when *program* resolves to a gh outside the owned root.
-
-        The guard's own shim lies under the owned root in the suite, so a call resolving to it runs it unchanged.
-        """
-        if program != "gh":
-            return None
-        found = shutil.which("gh", path=(os.environ if env is None else env).get("PATH", os.defpath))
-        if found is None or Path(found).resolve().is_relative_to(self.owned_root):
-            return None
-        return str(self.shim)
+            raise AssertionError("test reached GitHub with no fake; request fake_gh:\n" + "\n".join(calls))
 
 
-def install_gh_guard(root: Path, owned_root: Path, monkeypatch: pytest.MonkeyPatch) -> GhGuard:
-    """Put the guard shim first on PATH and redirect sync/async ``gh`` that no fake under *owned_root* owns."""
+def install_gh_guard(root: Path, monkeypatch: pytest.MonkeyPatch) -> GhGuard:
+    """Route GitHub requests and any ``gh`` on PATH to a guard that records and fails them."""
     bin_dir = root / "bin"
     bin_dir.mkdir(parents=True)
-    shim, log = bin_dir / "gh", root / "calls.log"
-    shim.write_text(
-        "#!/bin/sh\n"
-        f'printf "%s\\n" "gh $*" >> {shlex.quote(str(log))}\n'
-        "echo 'gh guard: no fake owns this gh call' >&2\n"
-        "exit 1\n",
-        encoding="utf-8",
-    )
+    guard = GhGuard(root / "calls.log")
+    shim = bin_dir / "gh"
+    shim.write_text(f'#!/bin/sh\nprintf "%s\\n" "gh $*" >> "{guard.log}"\necho "gh guard: no fake owns" >&2\nexit 1\n',
+                    encoding="utf-8")
     shim.chmod(0o755)
-    guard = GhGuard(shim, log, owned_root.resolve())
     monkeypatch.setenv("PATH", os.pathsep.join((str(bin_dir), os.environ["PATH"])))
-    real_run = subprocess.run
-    real_exec = asyncio.create_subprocess_exec
-
-    def guarded_run(args: Any, *pargs: Any, **kwargs: Any) -> Any:
-        if isinstance(args, (list, tuple)) and args and (redirect := guard.redirect(args[0], kwargs.get("env"))):
-            args = [redirect, *args[1:]]
-        return real_run(args, *pargs, **kwargs)
-
-    async def guarded_exec(program: Any, *args: Any, **kwargs: Any) -> Any:
-        return await real_exec(guard.redirect(program, kwargs.get("env")) or program, *args, **kwargs)
-
-    monkeypatch.setattr("daydream.git_ops.process.subprocess.run", guarded_run)
-    monkeypatch.setattr("daydream.git_ops.process.asyncio.create_subprocess_exec", guarded_exec)
+    monkeypatch.setattr("daydream.git.github.TRANSPORT", httpx.MockTransport(guard.handle))
     return guard
 
 
-def install_fake_gh(state_dir: Path, monkeypatch: pytest.MonkeyPatch) -> FakeGh:
-    """Route sync ``gh`` in process and async ``gh`` through a PATH shim."""
-    state_dir.mkdir(parents=True, exist_ok=True)
-    bin_dir = state_dir / "bin"
-    bin_dir.mkdir()
-    shim = bin_dir / "gh"
-    source_root = Path(__file__).resolve().parents[2]
-    shim.write_text(
-        "#!/usr/bin/env python3\n"
-        "import pathlib, sys\n"
-        f"sys.path.insert(0, {str(source_root)!r})\n"
-        "from tests.harness.fake_gh import _shim_main\n"
-        f"raise SystemExit(_shim_main(pathlib.Path({str(state_dir)!r})))\n",
-        encoding="utf-8",
-    )
-    shim.chmod(0o755)
-    monkeypatch.setenv("PATH", os.pathsep.join((str(bin_dir), os.environ["PATH"])))
+def install_fake_gh(monkeypatch: pytest.MonkeyPatch) -> FakeGh:
+    """Own GitHub for one test: the transport, an ambient token, and ``gh`` subprocesses."""
+    fake = FakeGh(monkeypatch)
+    monkeypatch.setenv("GH_TOKEN", FAKE_TOKEN)
+    monkeypatch.setattr("daydream.git.github.TRANSPORT", fake.transport())
     real_run = subprocess.run
 
     def router(args: Any, *pargs: Any, **kwargs: Any) -> Any:
-        if isinstance(args, (list, tuple)) and args and args[0] == "gh":
-            cwd = Path(kwargs.get("cwd") or Path.cwd()).resolve()
-            _record(state_dir, {"kind": "gh process", "cwd": str(cwd), "argv": list(args)},)
-            rc, out, err = _handle_gh(list(args[1:]), kwargs.get("input") or "", state_dir)
-            return subprocess.CompletedProcess(list(args), rc, stdout=out, stderr=err)
+        if isinstance(args, list) and args and args[0] == "gh":
+            return fake.run_gh(args, kwargs.get("input") or "")
         return real_run(args, *pargs, **kwargs)
 
-    monkeypatch.setattr("daydream.git_ops.process.subprocess.run", router)
-    return FakeGh(state_dir)
+    monkeypatch.setattr("daydream.git.github.subprocess.run", router)
+    return fake

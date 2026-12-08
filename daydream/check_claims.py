@@ -12,7 +12,15 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from daydream import git_ops
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
+from daydream.git.worktree_state import (
+    snapshot_ignored_owner_paths,
+    snapshot_index,
+    snapshot_untracked_paths,
+    snapshot_worktree_paths,
+    tree_key,
+)
 from daydream.repository_paths import path_is_confined
 from daydream.test_execution import TestRecipe, run_test_command
 
@@ -103,10 +111,10 @@ def _command_for_claim(
 
 def _source_tree_key(repo: Path) -> str:
     """Include clean tracked modes and user symlinks as well as Git deltas."""
-    tracked = git_ops.snapshot_worktree_paths(repo, git_ops.ls_files(repo, strict=True), allow_leaf_symlink=True)
-    untracked = git_ops.snapshot_untracked_paths(repo, include_runtime_artifacts=False)
-    ignored = git_ops.snapshot_ignored_owner_paths(repo)
-    return git_ops.tree_key((*tracked, *untracked.values(), *ignored.values()))
+    tracked = snapshot_worktree_paths(repo, GitRepo(repo).ls_files(), allow_leaf_symlink=True)
+    untracked = snapshot_untracked_paths(repo, include_runtime_artifacts=False)
+    ignored = snapshot_ignored_owner_paths(repo)
+    return tree_key((*tracked, *untracked.values(), *ignored.values()))
 
 
 async def substantiate_check_claims(
@@ -139,17 +147,17 @@ async def substantiate_check_claims(
             evidence = results.get(command)
             if evidence is None:
                 try:
-                    head = git_ops.head_sha(repo)
-                    index = git_ops.snapshot_index(repo)
+                    head = GitRepo(repo).head_sha()
+                    index = snapshot_index(repo)
                     before_key = _source_tree_key(repo)
                     result = await run_test_command(list(argv), cwd=cwd, wall_budget_s=wall_budget_s)
                     after_key = _source_tree_key(repo)
-                    if (git_ops.head_sha(repo) != head or git_ops.snapshot_index(repo) != index
+                    if (GitRepo(repo).head_sha() != head or snapshot_index(repo) != index
                             or after_key != before_key):
                         raise CheckClaimUnavailable(
                             f"Deterministic check unavailable: {shlex.join(argv)} mutated the source tree or index"
                         )
-                except (OSError, git_ops.GitError) as exc:
+                except (OSError, GitError) as exc:
                     raise CheckClaimUnavailable(
                         f"Deterministic check unavailable: {shlex.join(argv)}: {exc}"
                     ) from exc

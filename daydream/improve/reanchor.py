@@ -8,12 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from daydream import git_ops
 from daydream.artifacts.fs import validate_private_directory
 from daydream.artifacts.workspace_owner import (
     resolve_private_workspace_owner,
     validate_private_workspace_owner,
 )
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.workspace import reject_public_operational_storage
 
 if TYPE_CHECKING:
@@ -60,13 +61,14 @@ def prune_stale_reanchor_worktrees(repo: Path, *, private_workspace_owner: Priva
     root = _private_reanchor_root(repo, private_workspace_owner)
     for path in _iter_reanchor_worktrees(root):
         try:
-            locked_at = git_ops.worktree_lock_mtime(path)
+            locked_at = GitRepo(path).worktree_lock_mtime()
             if locked_at is not None and time.time() - locked_at <= _OPERATIONAL_LOCK_STALE_AFTER_S:
                 # Live worktree (lock age near zero): never unlock or remove
                 # it, so a concurrent run mid-write is not destroyed.
                 continue
-            git_ops.worktree_remove_unlocked(repo, path)
-        except git_ops.GitError:
+            GitRepo(repo).worktree_unlock(path)
+            GitRepo(repo).worktree_remove(path)
+        except GitError:
             continue
         removed += 1
     return removed
@@ -108,8 +110,8 @@ def prune_named_reanchor_worktree(
     else:
         plan_count = 0
     try:
-        git_ops.worktree_remove(repo, path, force=True)
-    except git_ops.GitError:
+        GitRepo(repo).worktree_remove(path)
+    except GitError:
         return NamedPruneOutcome(PRUNE_GIT_FAILURE, plan_count)
     return NamedPruneOutcome(PRUNE_REMOVED, plan_count)
 

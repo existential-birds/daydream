@@ -20,8 +20,8 @@ async def test_report_only_review_mode_never_enters_pr_posting(
     session = make_session(work, spec=make_spec(tmp_path))
     ctx = make_deep_run(session, dd=tmp_path / "private-deep", mode="review")
 
-    async def _post_forbidden(*_args: object, **_kwargs: object) -> None:
+    def _post_forbidden(*_args: object, **_kwargs: object) -> None:
         pytest.fail("report-only review mode must not resolve or post to a PR")
 
-    monkeypatch.setattr("daydream.pr_review.post_review_to_pr_from_report", _post_forbidden)
+    monkeypatch.setattr("daydream.review_publish.publish.publish_sealed_review", _post_forbidden)
     assert await _step_post_review(ctx) is None

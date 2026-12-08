@@ -9,9 +9,9 @@ from typing import Any
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from daydream import git_ops
 from daydream.dataset import LocalRecordStore, StoreError, evidence_document_view
 from daydream.deep import review_terminal
+from daydream.git.repo import GitRepo
 from daydream.hooks import Hooks
 from daydream.observability.config import ObservabilityConfig
 from daydream.run_session import GitHubTarget
@@ -92,7 +92,7 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     spec: RunSpec, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = Path(spec.target or "")
-    original_head, original_diff = git(repo, "rev-parse", "HEAD"), git_ops.diff(repo, "main")
+    original_head, original_diff = git(repo, "rev-parse", "HEAD"), GitRepo(repo).branch_diff("main")
     backend = install_stub_backend(monkeypatch, repo)
     backend.review_failure = RuntimeError("terminal offline failure")
     # Evidence that cannot be decoded is retained as text with its reason, never dropped.

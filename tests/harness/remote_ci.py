@@ -73,25 +73,18 @@ def write_pre_push_sha_hook(project: Path, *, sha_fifo: Path, ready_fifo: Path, 
     hook.chmod(0o755)
 
 
-def seed_pr_identity(fake_gh: FakeGh, *, head_sha: str, branch: str = "feature", title: str = "Fix") -> None:
-    """Publish P04 identity for *head_sha*: the repo view plus the PR view."""
-    fake_gh.set_response("repo-view", value=BASE_REPOSITORY)
-    fake_gh.serve_pr_view(
-        {
-            "number": PR_NUMBER, "title": title, "body": "", "state": "OPEN", "headRefName": branch,
-            "baseRefName": "main", "headRefOid": head_sha,
-            "url": f"https://github.com/{BASE_REPOSITORY}/pull/{PR_NUMBER}",
-            "headRepository": {"nameWithOwner": HEAD_REPOSITORY}, "headRepositoryOwner": {"login": "fork-user"},
-        }
-    )
+def seed_pr_identity(fake_gh: FakeGh, *, head_sha: str, branch: str = "feature") -> None:
+    """Publish P04 identity for *head_sha*: the selected base repository and its PR."""
+    fake_gh.monkeypatch.setenv("GH_REPO", BASE_REPOSITORY)
+    fake_gh.serve_pull(BASE_REPOSITORY, PR_NUMBER, head=(branch, head_sha), head_repo=HEAD_REPOSITORY)
 
 
 def serve_no_ci_evidence(fake_gh: FakeGh, *, branch: str, head_sha: str) -> None:
     """Publish the exact-SHA REST catalog proving PR 7 has no configured CI."""
     fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/pulls/{PR_NUMBER}", {
             "number": PR_NUMBER, "html_url": f"https://github.com/{BASE_REPOSITORY}/pull/{PR_NUMBER}", "state": "open",
-            "base": {"ref": "main", "repo": {"full_name": BASE_REPOSITORY}},
-            "head": {"ref": branch, "sha": head_sha, "repo": {"full_name": HEAD_REPOSITORY}},
+            "base": {"ref": "main", "sha": "0" * 40, "repo": {"name": "project", "full_name": BASE_REPOSITORY}},
+            "head": {"ref": branch, "sha": head_sha, "repo": {"name": "project", "full_name": HEAD_REPOSITORY}},
             "merge_commit_sha": None,
         }
     )
@@ -126,16 +119,12 @@ def start_remote_ci_fake(
     """Let the real pre-push hook publish the new SHA to the external fake over POSIX FIFOs.
 
     *on_pushed* seeds the caller's evidence for that SHA; without it the PR read
-    becomes a gh process that never returns and writes its PIDs to a FIFO.
+    blocks until cancelled (``fake_gh.blocked`` marks it in flight).
     """
     sha_fifo = hook_marker.with_name(hook_marker.name + " sha.fifo")
     ready_fifo = hook_marker.with_name(hook_marker.name + " ready.fifo")
     os.mkfifo(sha_fifo, 0o600)
     os.mkfifo(ready_fifo, 0o600)
-    pid_fifo: Path | None = None
-    if on_pushed is None:
-        pid_fifo = hook_marker.with_name(hook_marker.name + " pids")
-        os.mkfifo(pid_fifo, 0o600)
     sha_fd = os.open(sha_fifo, os.O_RDWR | os.O_NONBLOCK)
     ready_fd = os.open(ready_fifo, os.O_RDWR)
     stop_r, stop_w = os.pipe()
@@ -152,8 +141,7 @@ def start_remote_ci_fake(
             if on_pushed is not None:
                 on_pushed(sha)
             else:
-                assert pid_fifo is not None
-                fake_gh.serve_blocking_process(f"GET repos/{BASE_REPOSITORY}/pulls/{PR_NUMBER}", pid_file=pid_fifo)
+                fake_gh.serve_blocking("GET", f"repos/{BASE_REPOSITORY}/pulls/{PR_NUMBER}")
             os.write(ready_fd, b"ready\n")
         except BaseException as exc:  # thread failures are re-raised by the test
             errors.append(exc)
@@ -227,10 +215,10 @@ class NoCIRemote:
         git(repo, "config", f"url.{bare.resolve().as_uri()}.insteadOf", raw_remote)
         git(repo, "remote", "set-url" if remote in git(repo, "remote").splitlines() else "add", remote, raw_remote)
         branch = git(repo, "branch", "--show-current")
-        seed_pr_identity(self._fake_gh, branch=branch, head_sha=git(repo, "rev-parse", "HEAD"), title="Fixture PR")
+        seed_pr_identity(self._fake_gh, branch=branch, head_sha=git(repo, "rev-parse", "HEAD"))
 
         def seed_pushed(head_sha: str) -> None:
-            seed_pr_identity(self._fake_gh, branch=branch, head_sha=head_sha, title="Fixture PR")
+            seed_pr_identity(self._fake_gh, branch=branch, head_sha=head_sha)
             serve_no_ci_evidence(self._fake_gh, branch=branch, head_sha=head_sha)
 
         marker = self._tmp_path / f"remote-ci-{len(self._seeders)}"

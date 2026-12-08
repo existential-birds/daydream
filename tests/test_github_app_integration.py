@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -29,13 +28,11 @@ async def test_posting_aborts_when_owner_repo_undeterminable(
     # Posting mode (--comment) with no pr_repo and no resolvable remote: the
     # run must abort rather than let gh fall back to ambient auth.
     spec = make_spec(feature_branch_repo, PRCommentMode(), presentation=Presentation(quiet=False, cleanup=False))
-    with patch("daydream.github_app._mint_installation_token") as mock_mint:
-        exit_code = await run(spec)
+    exit_code = await run(spec)
     out = capsys.readouterr().out
     assert exit_code == 1
     assert "Cannot determine owner/repo" in out
-    assert not mock_mint.called
-    assert fake_gh.process_calls() == []  # no gh request can fall back to ambient authentication
+    assert fake_gh.requests() == []  # nothing minted, and no request can fall back to ambient authentication
 
     # A local review posts nothing, so the same checkout needs no installation token.
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_k: StubBackend(feature_branch_repo))

@@ -8,12 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 
-from daydream import git_ops, trajectory
+from daydream import trajectory
 from daydream.agent import console
 from daydream.backends import effective_fanout_concurrency
 from daydream.config import (
     PLAN_WRITE_MAX_CONCURRENCY,
 )
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.improve import artifacts
 from daydream.improve.authoring import author_plan, failed_plan_result
 from daydream.improve.plan_diagnostics import (
@@ -28,7 +30,7 @@ from daydream.improve.reanchor import (
     prune_stale_reanchor_worktrees,
 )
 from daydream.improve.render import plan_slug
-from daydream.pr_review import compute_fingerprint
+from daydream.review_publish.models import compute_fingerprint
 from daydream.run_context import resolve_run_context
 from daydream.run_session import Stop
 from daydream.ui import print_info, print_success, print_warning
@@ -192,8 +194,8 @@ async def _step_write_plans(run: ImproveRun) -> None:
     plans_dir = work.repo / "daydream_plans"
     planned_at: str
     try:
-        planned_at = git_ops.head_sha(work.repo)
-    except git_ops.GitError:
+        planned_at = GitRepo(work.repo).head_sha()
+    except GitError:
         planned_at = work.head_sha
 
     session = PlanWriteSession(

@@ -4,7 +4,8 @@ from typing import Any
 
 import pytest
 
-from daydream.git_ops import GitError
+from daydream.git.models import GitError
+from daydream.git.repo import GitRepo
 from daydream.quote_scrub import (
     scrub_smart_quotes_changed_files,
 )
@@ -84,11 +85,11 @@ def test_scrub_driver_raises_git_error_on_unattributable_diffs(tmp_path: Path, m
     repo = _baseline_repo(tmp_path / "failed", {"main.go": "x\n"})
     (repo / "main.go").write_text("// \u201d\n", encoding="utf-8")
 
-    def _fail_diff(repo: Any, ref: Any, paths: Any, **_: Any) -> None:
+    def _fail_diff(*_a: Any, **_k: Any) -> None:
         raise GitError("git diff failed")
 
     with monkeypatch.context() as failing:
-        failing.setattr("daydream.quote_scrub.diff_worktree_against", _fail_diff)
+        failing.setattr(GitRepo, "diff", _fail_diff)
         with pytest.raises(GitError):
             scrub_smart_quotes_changed_files(repo, ["main.go"], pre_fix_ref="HEAD")
     # Undecodable attribution is translated into GitError for the caller's fail-open guard.

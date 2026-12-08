@@ -6,20 +6,19 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
-from daydream import git_ops
 from daydream.artifacts.models import ArtifactTreeSnapshot, ArtifactVisibilityError
 from daydream.clock import now_iso_utc
-from daydream.deep.diff import _diff_changed_files
 from daydream.deep.records import item_source_uids
-from daydream.git_ops import normalize_remote_url
+from daydream.diff_parser import changed_files
+from daydream.git.models import GitError, RepoProvenance
+from daydream.git.repo import GitRepo
 from daydream.observability.runtime import current_run_trace_id
-from daydream.pr_review import parsed_issues_from_items
 from daydream.producer_provenance import capture_producer_provenance
+from daydream.review_publish.models import ReviewFinding
 from daydream.run_spec import flow_label
 
 if TYPE_CHECKING:
@@ -30,23 +29,28 @@ if TYPE_CHECKING:
     from daydream.trajectory import RunWriteSnapshot
 
 
+def _remote_identity(remote: str) -> tuple[str | None, str | None]:
+    """A remote's github.com ``owner/name`` (else None) and its credential-free canonical URL."""
+    provenance = RepoProvenance.from_remote_url(remote)
+    if provenance is None:
+        return None, None
+    return (None if provenance.repository is None else provenance.repository.slug), provenance.url
+
+
 def retain_original_task(
     run_artifacts: _RunArtifacts, *, session: RunSession, analyzed_revision: dict[str, Any], diff: str,
 ) -> None:
     """Retain producer endpoints and complete input before any model work."""
     work, target = session.work, session.target
-    try:
-        remote = git_ops.remote_url(work.source)
-    except git_ops.GitError:
-        remote = None
-    slug, canonical = normalize_remote_url(remote) if remote else (None, None)
+    remote = work.source_git.remote_url()
+    slug, canonical = _remote_identity(remote) if remote else (None, None)
     captured = work.captured_source
     local = captured is not None and captured.source_id is not None
     dirty_tracked: bool | None = None
     if captured is None:
         try:
-            dirty_tracked = git_ops.has_worktree_edits(work.repo)
-        except git_ops.GitError:
+            dirty_tracked = GitRepo(work.repo).has_worktree_edits()
+        except GitError:
             pass
     # An accepted capture has its own index. Live checkout status after that
     # boundary cannot attest whether accepted working bytes were dirty.
@@ -58,7 +62,7 @@ def retain_original_task(
                        "host": urlparse(canonical).hostname if canonical else None},
         "pr": {"number": target.pr_number if work.review_pr is None else work.review_pr.number,
                "repo": target.repo if work.review_pr is None else f'{work.review_pr.owner}/{work.review_pr.repo}'},
-        "changed_files": _diff_changed_files(diff),
+        "changed_files": changed_files(diff),
         "input_scope": ("captured_working" if local else "committed" if captured is not None
                         else "committed_and_tracked_worktree"),
         "dirty_tracked": dirty_tracked,
@@ -124,14 +128,14 @@ def capture_run_record(
     items = items if isinstance(items, list) else []
     canonical_items = []
     for item in items:
-        parsed = parsed_issues_from_items([item]) if isinstance(item, dict) else []
-        if not parsed or not isinstance(item.get("item_uid"), str) or not item["item_uid"]:
+        finding = ReviewFinding.from_item(item) if isinstance(item, dict) else None
+        if finding is None or not isinstance(item.get("item_uid"), str) or not item["item_uid"]:
             acquisition_failures[merged_path.name] = {
                 "status": "failed", "reason": "malformed_shape", "raw_json": merged,
             }
             continue
-        canonical_items.append({**item, "body": parsed[0].body, "source_uids": item_source_uids(item),
-                                "fingerprint": parsed[0].fingerprint})
+        canonical_items.append({**item, "body": finding.body, "source_uids": item_source_uids(item),
+                                "fingerprint": finding.fingerprint})
     coverage_path = deep / "review-coverage.json"
     coverage = read_json(coverage_path) if review_sources and coverage_path.is_file() else None
     verification = collect_verification(deep, read_json) if review_sources else {}
@@ -140,8 +144,8 @@ def capture_run_record(
     try:
         code_workspace = artifact_session.code_workspace
         final_head = (work.head_sha if work.captured_source is not None else
-                      code_workspace.run(partial(git_ops.head_sha, code_workspace.path)))
-    except (ArtifactVisibilityError, git_ops.GitError):
+                      code_workspace.run(GitRepo(code_workspace.path).head_sha))
+    except (ArtifactVisibilityError, GitError):
         final_head = None
     provenance = {"producer": capture_producer_provenance(),
                   "repository_context": {"branch": work.head_branch, "base_branch": work.base_branch,
@@ -212,6 +216,7 @@ def build_hosted_run_record_envelope(
     work = session.work
     from daydream.dataset import RUN_SCHEMA_VERSION
     from daydream.findings import classify_committed_findings
+    from daydream.git.repo import GitRepo
 
     terminal = payload["terminal_result"]
     if cancellation is not None or terminal["pipeline_state"] == "cancelled":
@@ -248,11 +253,8 @@ def build_hosted_run_record_envelope(
             "repo": imm_prov["repository"],
         }
     else:
-        try:
-            remote = git_ops.remote_url(work.source)
-        except git_ops.GitError:
-            remote = None
-        slug, canonical = normalize_remote_url(remote) if remote else (session.target.repo, None)
+        remote = work.source_git.remote_url()
+        slug, canonical = _remote_identity(remote) if remote else (session.target.repo, None)
         repository = {
             "repo_slug": slug,
             "remote_url": canonical,
@@ -271,7 +273,7 @@ def build_hosted_run_record_envelope(
             "diff_sha256": hashlib.sha256(diff.encode()).hexdigest(),
             "repository": repository,
             "pr": pr_info,
-            "changed_files": _diff_changed_files(diff),
+            "changed_files": changed_files(diff),
             "input_scope": "committed",
             "dirty_tracked": False if imm_dict is not None else None,
             "untracked_files_included": False,
@@ -296,7 +298,8 @@ def build_hosted_run_record_envelope(
             "reason": None,
         }
 
-    canonical_items = classify_committed_findings(target_dir, payload, snapshot_diff=diff)
+    git = work.captured_source.git if work.captured_source is not None else GitRepo(target_dir)
+    canonical_items = classify_committed_findings(git, payload, snapshot_diff=diff)
 
     profile_meta = _profile_metadata(session)
 

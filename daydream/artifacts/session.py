@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Literal
 import anyio
 from rich.console import Console
 
-from daydream import git_ops
 from daydream.artifacts import fs, retention
 from daydream.artifacts.models import (
     DAYDREAM,
@@ -54,6 +53,8 @@ from daydream.artifacts.workspace_owner import (
     validate_private_workspace_owner,
 )
 from daydream.config import DEFAULT_RETAINED_RUNS
+from daydream.git.models import GitError
+from daydream.git.repo import RUNTIME_ARTIFACTS, GitRepo
 from daydream.trajectory import (
     TrajectoryDocumentIntegrityError,
     partial_document_path,
@@ -65,7 +66,7 @@ from daydream.ui import print_warning
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from daydream.git_ops.captured_source import CapturedSource
+    from daydream.git.snapshot import IsolatedRepo
     from daydream.trajectory import RunWriteSnapshot, TrajectoryDocumentReference, TrajectoryDocumentSnapshot
 
 _SESSION: ContextVar[ArtifactSession | None] = ContextVar("daydream_artifact_session", default=None)
@@ -83,6 +84,7 @@ class ArtifactSession:
         publication: PublicationTarget, bundle: BundleDestination,
     ) -> None:
         self.owner, self.source, self.session_id = owner, owner.source, session_id
+        self.source_git = GitRepo(owner.source)
         self.publication, self.bundle = publication, bundle
         self.source_code, self.code_workspace = CodeWorkspace(owner.source), CodeWorkspace(repo)
         self.repo = fs.absolute_lexical(repo)
@@ -101,8 +103,8 @@ class ArtifactSession:
 
     def _open(self) -> None:
         try:
-            collisions = git_ops.tracked_artifact_collisions(self.source)
-        except git_ops.GitError as exc:
+            collisions = self.source_git.tracked_path_collisions(*RUNTIME_ARTIFACTS)
+        except GitError as exc:
             raise ArtifactVisibilityError("could not validate artifact Git ownership") from exc
         if collisions:
             raise ArtifactVisibilityError("tracked artifact collision blocks the run")
@@ -164,8 +166,8 @@ class ArtifactSession:
             raise ArtifactVisibilityError(f"artifact destination {declared} overlaps protected storage or an output")
         if self.source in declared.parents:
             try:
-                tracked = git_ops.tracked_path_collisions(self.source, declared.relative_to(self.source).as_posix())
-            except git_ops.GitError as exc:
+                tracked = self.source_git.tracked_path_collisions(declared.relative_to(self.source).as_posix())
+            except GitError as exc:
                 raise ArtifactVisibilityError("could not validate artifact destination ownership") from exc
             if tracked:
                 raise ArtifactVisibilityError("tracked artifact destination collision")
@@ -349,28 +351,32 @@ class ArtifactSession:
 
 
 def _open_session(
-    checkout: Path | CapturedSource, session_id: str, owner: PrivateWorkspaceOwner,
+    checkout: Path | IsolatedRepo, session_id: str, owner: PrivateWorkspaceOwner,
     publication: PublicationTarget, bundle: BundleDestination,
 ) -> ArtifactSession:
     if not session_id or session_id in (".", "..") or any(char in session_id for char in "\0/\\"):
         raise ArtifactVisibilityError("artifact session id is invalid")
+    source_git = None
     if isinstance(checkout, Path):
         validate_private_workspace_owner(owner, source=owner.source, repo=checkout)
         repo = checkout
     else:
-        validate_private_workspace_owner(owner, source=owner.source)
         repo = checkout.root
-        if not repo.is_relative_to(owner.worktrees):
+        # A prepared immutable tree is its owner's source; every other capture lives in the owner's worktrees.
+        source_git = checkout.git if repo == owner.source else None
+        validate_private_workspace_owner(owner, source=owner.source, git=source_git)
+        if source_git is None and not repo.is_relative_to(owner.worktrees):
             raise ArtifactVisibilityError("captured review source is outside its private workspace owner")
         checkout.validate()
     session = ArtifactSession(repo, owner, session_id, publication, bundle)
+    session.source_git = source_git or session.source_git
     session._open()  # noqa: SLF001 - the opener owns the session's lock lifecycle
     return session
 
 
 @asynccontextmanager
 async def open_artifact_session(
-    checkout: Path | CapturedSource, *, session_id: str, owner: PrivateWorkspaceOwner,
+    checkout: Path | IsolatedRepo, *, session_id: str, owner: PrivateWorkspaceOwner,
     publication: PublicationTarget, bundle: BundleDestination | None = None,
     retained_runs: int = DEFAULT_RETAINED_RUNS,
 ) -> AsyncIterator[ArtifactSession]:

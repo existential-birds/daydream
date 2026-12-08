@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from daydream.deep.detection import GENERIC_STACK, StackAssignment
-from daydream.deep.diff import iter_diff_blocks
+from daydream.diff_parser import iter_diff_blocks
 from daydream.improve.command_contract import (
     path_is_confined,
 )
@@ -25,8 +25,8 @@ from daydream.improve.prompts import (
     CHANGE_SHAPES,
     MAINTENANCE_SIGNALS,
 )
-from daydream.pr_review import compute_fingerprint
 from daydream.repository_paths import strip_dot_slash
+from daydream.review_publish.models import compute_fingerprint
 from daydream.services import Service
 
 if TYPE_CHECKING:

@@ -10,8 +10,7 @@ stage's) and seconds:
 
 - ``record``: recording every event, appending evidence as each invocation finishes;
 - ``write``: the root's seal on recorder exit (and the snapshot callback);
-- ``runinfo``: ``render_live_run_info`` while the recorder is live;
-- ``summarize``: ``render_run_info_block`` over the written run directory (``daydream summarize``);
+- ``summarize``: run info over the written run directory (``daydream summarize``);
 - ``bundle``: ``write_run_bundle``, the ``--dump-artifacts`` projection of the frozen run;
 - ``capture``: ``capture_run_record`` (trajectory evidence only; no review sidecars).
 
@@ -38,7 +37,7 @@ from typing import Any
 
 MIB = 1024 * 1024
 SESSION = "0d1714aa-0000-4000-8000-000000000000"
-STAGES = ("record", "write", "runinfo", "summarize", "bundle", "capture")
+STAGES = ("record", "write", "summarize", "bundle", "capture")
 
 
 PROC = Path("/proc/self")
@@ -91,16 +90,15 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
 
     # Import lazily loaded consumers up front so stage figures exclude module loading.
     import daydream.dataset  # noqa: F401
-    import daydream.git_ops.immutable  # noqa: F401
+    import daydream.git.snapshot  # noqa: F401
     import daydream.immutable_review  # noqa: F401
     import daydream.producer_provenance  # noqa: F401
     import daydream.retry  # noqa: F401
     from daydream.artifacts.models import ArtifactTreeSnapshot
     from daydream.dataset_capture import capture_run_record
-    from daydream.pr_comment_renderer import render_run_info_block
-    from daydream.pr_run_info import LiveRunInfoSource, render_live_run_info
     from daydream.repo_config import RepoConfig
     from daydream.review_profile import ResolvedProfile, build_default_profile
+    from daydream.review_publish.models import render_run_info, usage_from_documents
     from daydream.run_bundle import write_run_bundle
     from daydream.run_session import BackendPool, RunSession
     from daydream.run_spec import EvidenceOptions, ModelChoice, ModelPolicy, RunSpec
@@ -112,6 +110,7 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
         EvidenceRecorder,
         collect_trajectory_paths,
         default_trajectory_path,
+        read_document_view,
     )
     from daydream.trajectory.scopes import fork_scope, invocation_scope
 
@@ -137,9 +136,6 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
                     async with invocation_scope(recorder, DaydreamPhase.REVIEW) as inv:
                         _drive(inv, turns, body)
             result["record_cpu_s"] = time.process_time() - cpu
-            with Stage(result, "runinfo"):
-                info = render_live_run_info(LiveRunInfoSource(recorder, object()))  # type: ignore[arg-type]
-            assert info.diagnostic is None, info.diagnostic
             write.__enter__()
         write.__exit__()
 
@@ -154,7 +150,8 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
         result["run_mib"] = sum(path.stat().st_size for path in written) / MIB
         result["largest_mib"] = max(path.stat().st_size for path in written) / MIB
         with Stage(result, "summarize"):
-            render_run_info_block(collect_trajectory_paths(default_trajectory_path(frozen, SESSION).parent))
+            paths = collect_trajectory_paths(default_trajectory_path(frozen, SESSION).parent)
+            render_run_info(usage_from_documents((read_document_view(path.read_bytes()) for path in paths), {}))
         (tmp / "source").mkdir()
         artifacts = ArtifactTreeSnapshot(SESSION, frozen, ())
         bundle = tmp / "bundle"

@@ -16,8 +16,9 @@ from typing import Any
 
 import pytest
 
-from daydream import git_ops
 from daydream.fix_footprint import AuthorizedFixFootprint
+from daydream.git import worktree_state
+from daydream.git.models import GitError
 from daydream.phases import phase_test_and_heal
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.run_spec import EvidenceOptions, FixLoopMode, RunSpec
@@ -141,10 +142,10 @@ async def test_runner_rejects_missing_canonical_before_fix_or_test(
     assert not (deep / "repair-job.json").exists()
     assert not (deep / "repair-checkpoint.json").exists()
 
-    def unfrozen(repo: Path) -> str:
-        raise git_ops.GitError("index.lock exists")
+    def unfrozen(_self: object) -> str:
+        raise GitError("index.lock exists")
 
-    monkeypatch.setattr("daydream.git_ops.stash_create", unfrozen)
+    monkeypatch.setattr("daydream.git.repo.GitRepo.stash_create", unfrozen)
     calls = len(backend.calls)
     assert await run(config) == 1
     assert "Reviewed working edits could not be frozen: index.lock exists" in collapse_panel_text(capsys)
@@ -160,7 +161,7 @@ async def test_public_test_phase_returns_no_execution_without_repair(
     before = git(target, "rev-parse", "HEAD"), git(target, "diff", "--binary"), git(target, "diff", "--cached")
 
     def capture() -> str:
-        return git_ops.tree_key(git_ops.snapshot_worktree_delta(
+        return worktree_state.tree_key(worktree_state.snapshot_worktree_delta(
             target, "HEAD", preexisting_untracked={}, preexisting_gitlinks=(),
         ))
 
