@@ -58,14 +58,10 @@ def make_session(
     artifacts: ArtifactSession | None = None,
 ) -> RunSession:
     """A session over ``work``; without ``artifacts`` it is a standalone run writing the checkout."""
-    spec = spec if spec is not None else make_spec(work.repo, FixLoopMode())
-    repo = repo if repo is not None else RepoConfig()
-    return RunSession(
-        spec=spec, repo=repo, work=work,
-        profile=profile if profile is not None else ResolvedProfile(build_default_profile(), "default"),
-        backends=BackendPool(ModelPolicy(spec.models, repo)),
-        target=target if target is not None else GitHubTarget(), artifacts=artifacts,
-    )
+    spec, repo = spec or make_spec(work.repo, FixLoopMode()), repo or RepoConfig()
+    return RunSession(spec=spec, repo=repo, work=work, target=target or GitHubTarget(), artifacts=artifacts,
+                      profile=profile or ResolvedProfile(build_default_profile(), "default"),
+                      backends=BackendPool(ModelPolicy(spec.models, repo)))
 
 
 def make_deep_run(
@@ -73,16 +69,12 @@ def make_deep_run(
     changed_files: tuple[str, ...] = (), findings_out: Path | None = None,
 ) -> DeepRun:
     """A deep run whose frozen input is ``diff``; ``dd`` defaults to the checkout's ``.daydream/deep``."""
-    root = session.work.repo
-    dd = dd if dd is not None else root / ".daydream" / "deep"
+    dd = dd or session.work.repo / ".daydream" / "deep"
     dd.mkdir(parents=True, exist_ok=True)
-    diff_path = dd.parent / "diff.patch"
-    diff_path.write_text(diff)
-    review_input = ReviewInput(
-        mode=mode, snapshot_diff=diff, diff_path=diff_path,
-        changed_files=changed_files, graph=ImportGraph(complete=True), dd=dd, findings_out=findings_out,
-    )
-    return DeepRun(session=session, input=review_input)
+    (diff_path := dd.parent / "diff.patch").write_text(diff)
+    return DeepRun(session=session, input=ReviewInput(
+        mode=mode, snapshot_diff=diff, diff_path=diff_path, changed_files=changed_files,
+        graph=ImportGraph(complete=True), dd=dd, findings_out=findings_out))
 
 
 def install_review_probe(
@@ -90,8 +82,7 @@ def install_review_probe(
 ) -> None:
     """Run ``probe`` in place of planning and the review program, inside step span ``name``.
 
-    The real runner still owns the workspace, artifact session, recorder, tracing and
-    finalization, so a probe can drive exact ``run_agent`` turns through all of them."""
+    The real runner still owns workspace, artifacts, recorder, tracing and finalization around the probe."""
     async def execute(run: DeepRun) -> int:
         with step_scope(name) as observed:
             exit_code = await probe(run)

@@ -137,14 +137,9 @@ def tiny_diff_target(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def make_work() -> Callable[..., WorkContext]:
-    """Build a synthetic WorkContext anchored at repo, with stable fake SHAs."""
-
-    def _make(repo: Path, *, base_branch: str = "main", base_sha: str = "DEADBEEF", head_sha: str = "CAFEBABE",
-              head_branch: str | None = "feat/x") -> WorkContext:
-        return WorkContext(repo=repo, source=repo, base_branch=base_branch, base_sha=base_sha, head_branch=head_branch,
-                           head_sha=head_sha, run_id="20260101000000-deadbeef")
-
-    return _make
+    """Build a synthetic WorkContext anchored at a repo path, with stable fake SHAs."""
+    return lambda repo: WorkContext(repo=repo, source=repo, base_branch="main", base_sha="DEADBEEF",
+                                    head_branch="feat/x", head_sha="CAFEBABE", run_id="20260101000000-deadbeef")
 
 
 @pytest.fixture
