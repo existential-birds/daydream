@@ -35,7 +35,6 @@ class InvalidRepositoryFilePath(ValueError):
 
 
 def _valid_lexical(value: str, pattern: re.Pattern[str]) -> bool:
-    """Return whether ``value`` fits the byte budget and *pattern* grammar."""
     try:
         encoded = value.encode("utf-8")
     except UnicodeEncodeError:
@@ -44,7 +43,6 @@ def _valid_lexical(value: str, pattern: re.Pattern[str]) -> bool:
 
 
 def valid_repository_file_path(value: str) -> bool:
-    """Return whether ``value`` has the safe repository-file grammar."""
     return _valid_lexical(value, _REPOSITORY_FILE_PATH)
 
 
@@ -79,7 +77,6 @@ def _confined(repo: Path, parts: Sequence[str]) -> bool:
 
 
 def _repo_relative_parts(parts: tuple[str, ...], repo: Path) -> tuple[str, ...] | None:
-    """Strip the unresolved or resolved repo prefix; return None if neither matches."""
     for base in (PurePosixPath(repo).parts, PurePosixPath(str(repo.resolve())).parts):
         if parts[: len(base)] == base:
             return parts[len(base) :]
@@ -87,10 +84,7 @@ def _repo_relative_parts(parts: tuple[str, ...], repo: Path) -> tuple[str, ...] 
 
 
 def git_observed_path_is_confined(repo: Path, value: str, *, allow_leaf_symlink: bool = False) -> bool:
-    """Confine a Git-observed path without applying the narrower model-output grammar.
-
-    Reject absolute/NUL/empty/dot/parent components and current symlink crossings.
-    allow_leaf_symlink checks only parents for callers that inspect/replace the leaf."""
+    """Confine a Git-observed path without the model-output grammar; allow_leaf_symlink checks only parents."""
     parts = value.split("/")
     if "\0" in value or value.startswith("/") or any(part in {"", ".", ".."} for part in parts):
         return False
@@ -114,7 +108,6 @@ def path_is_confined(repo: Path, value: str, *, directory_scope: bool = False, a
 
 
 def canonicalize_directory_scope(value: str) -> str:
-    """Canonicalize the lossless scope spelling differences."""
     return strip_dot_slash(value.rstrip("/"))
 
 

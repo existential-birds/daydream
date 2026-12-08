@@ -55,7 +55,7 @@ type Hunk = tuple[int, int, int, int]
 class StageInputs:
     """One validated canonical patch, its complete target population and each target's exact diff."""
 
-    canonical: inputs.DiffPointerInput
+    canonical: inputs.CapturedInput
     text: str
     targets: tuple[ReviewTarget, ...]
     diffs: Mapping[str, str]

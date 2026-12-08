@@ -106,7 +106,6 @@ class _Stat(StrictModel):
 
 
 def scored_confidence(score: int, findings: Sequence[Claim], scorer: Scorer) -> ScoredConfidence:
-    """A score with its host-composed rationale."""
     if score == 5:
         return ScoredConfidence(score=5, rationale="Complete review with no findings.", scorer=scorer)
     counts = Counter[str](finding.payload.severity for finding in findings)
@@ -117,7 +116,6 @@ def scored_confidence(score: int, findings: Sequence[Claim], scorer: Scorer) -> 
 
 
 def rated_risk(level: RiskLevel, stats: tuple[int, int, int], scorer: Scorer) -> RatedRisk:
-    """A risk level with its host-composed rationale from ``(files, added, removed)``."""
     files, added, removed = stats
     summary = REVIEW_RISK_CRITERIA[level].split(" (", 1)[0]
     return RatedRisk(level=level, scorer=scorer,
@@ -141,8 +139,6 @@ class _Judge[A: StrictModel, T]:
 
 @dataclass
 class Enrichments:
-    """The enrichment judges of one review, after its required work."""
-
     review: Review
     backends: Mapping[str, Backend]
     settings: Settings
@@ -297,22 +293,15 @@ def _cut(text: str) -> str:
 
 def _plain(field: str, raw: str, limit: int) -> str:
     """Redacted single-line plain text within *limit* characters, or a correctable rejection."""
-    cleaned = redact_structured_text(raw.strip())
-    if error := _text_error(cleaned, limit):
-        raise HostToolRejected(f"{field}: {error}")
-    return cleaned
-
-
-def _text_error(value: str, limit: int) -> str | None:
-    if not value.strip():
-        return "must not be blank"
-    if len(value) > limit:
-        return f"exceeds {limit} characters"
-    if has_unicode_controls(value):
-        return "must be single-line plain text without control or bidi characters"
-    if _SUMMARY_MARKUP.search(value):
-        return "must be plain text without HTML tags/comments, code fences, or Markdown links/images"
-    return None
+    value = redact_structured_text(raw.strip())
+    for failed, error in ((not value.strip(), "must not be blank"), (len(value) > limit, f"exceeds {limit} characters"),
+                          (has_unicode_controls(value), "must be single-line plain text without control or bidi "
+                                                        "characters"),
+                          (_SUMMARY_MARKUP.search(value) is not None, "must be plain text without HTML tags/comments, "
+                                                                      "code fences, or Markdown links/images")):
+        if failed:
+            raise HostToolRejected(f"{field}: {error}")
+    return value
 
 
 def _diff_packet(selected: Sequence[_Stat], stats: Sequence[_Stat], diff_by_file: Mapping[str, str]) -> JsonObject:

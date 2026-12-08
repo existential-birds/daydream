@@ -20,10 +20,9 @@ if TYPE_CHECKING:
 
 def assignment_of(prompt: str) -> dict[str, Any]:
     """The dispatch's assignment, on the host-token line after the opening."""
-    token = prompt.split(" ", 1)[0]
-    line = next(line for line in prompt.split("\n") if line.startswith(f"{token} Committed review assignment: "))
-    value: dict[str, Any] = json.loads(line.split(" Committed review assignment: ", 1)[1])
-    return value
+    opening = f"{prompt.split(' ', 1)[0]} Committed review assignment: "
+    return cast("dict[str, Any]", json.loads(next(line for line in prompt.split("\n") if line.startswith(opening))
+                                             .removeprefix(opening)))
 
 
 def lookup(binding: HostToolBinding, target_id: str) -> dict[str, Any]:

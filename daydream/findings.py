@@ -68,10 +68,6 @@ class _Entry(StrictModel):
 _ENTRIES = TypeAdapter(list[_Entry])
 
 
-def _placements(entries: object) -> tuple[FindingPlacement, ...]:
-    return tuple(placement_from_entry(entry.model_dump()) for entry in _ENTRIES.validate_python(entries))
-
-
 class FindingsArtifact(StrictModel):
     """Event-bound findings for the privileged poster.
 
@@ -86,7 +82,8 @@ class FindingsArtifact(StrictModel):
     head_sha: str
     run_info: str | None
     review_warnings: Annotated[tuple[str, ...], Field(strict=False)]
-    findings: Annotated[tuple[FindingPlacement, ...], BeforeValidator(_placements)]
+    findings: Annotated[tuple[FindingPlacement, ...], BeforeValidator(
+        lambda entries: tuple(placement_from_entry(entry.model_dump()) for entry in _ENTRIES.validate_python(entries)))]
     terminal_result: JsonObject
     review_context: JsonObject | None = None
     immutable_input: JsonObject | None = None
@@ -97,25 +94,19 @@ class FindingsArtifact(StrictModel):
 
     @property
     def analysis_complete(self) -> bool:
-        """Only explicit validated code review evidence establishes completeness."""
         return self.terminal.analysis_state == "complete"
 
     @property
     def coverage_notice(self) -> tuple[str, ...]:
-        """Render typed incomplete/failed coverage for review notices."""
         state, reasons = self.terminal.analysis_state, ", ".join(self.terminal.reason_codes)
-        return (
-            ()
-            if state == "complete"
-            else (f"Review analysis is {state}; required coverage was not completed ({reasons}).",)
-        )
+        return () if state == "complete" else (
+            f"Review analysis is {state}; required coverage was not completed ({reasons}).",)
 
     @model_validator(mode="after")
     def _coverage_semantics(self) -> Self:
         immutable = self.schema_version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
-        terminal = validate_terminal_result(
-            self.terminal_result, expected_head_sha=None if immutable else self.head_sha
-        )
+        terminal = validate_terminal_result(self.terminal_result,
+                                            expected_head_sha=None if immutable else self.head_sha)
         if terminal.analyzed_revision.kind in {"local", "worktree"}:
             raise ValueError("working-tree findings cannot be relabeled as a committed PR artifact")
         if immutable != (self.immutable_input is not None):
@@ -153,7 +144,6 @@ class Handoff:
 
 
 def _validate_artifact(data: object) -> FindingsArtifact:
-    """Validate the current envelope and its coverage semantics."""
     version = data.get("schema_version") if isinstance(data, dict) else None
     if type(version) is not int or version not in (FINDINGS_SCHEMA_VERSION, IMMUTABLE_FINDINGS_SCHEMA_VERSION):
         raise FindingsValidationError(f"artifact failed schema validation: unsupported schema version {version!r}")
@@ -191,7 +181,6 @@ def build_findings_artifact(git: GitRepo, pr: PRInfo, findings: Sequence[ReviewF
 
 
 def _ordered(placements: Sequence[FindingPlacement]) -> list[FindingPlacement]:
-    """Inline, then file, then body placements, each in finding order."""
     return sorted(placements, key=lambda placement: _PLACEMENT_ORDER.index(placement.kind))
 
 
@@ -200,25 +189,14 @@ def committed_finding_item(claim: Claim) -> dict[str, object]:
 
     Every consumer reads the line as a head line, so a location only the old side has carries none."""
     payload = claim.payload
-    rationale = (
-        f"{payload.claim}\n\n**Trigger:** {payload.trigger}\n\n**Consequence:** {payload.consequence}"
-        f"\n\n**Supporting grounds:** {payload.grounds}"
-    )
-    return {
-        "id": claim.id,
-        "uid": claim.uid,
-        "item_uid": claim.item_uid,
-        "source_uids": [claim.uid],
-        "file": payload.file,
-        "line": head_line(claim),
-        "description": claim.title,
-        "rationale": rationale,
-        "severity": payload.severity,
-    }
+    rationale = (f"{payload.claim}\n\n**Trigger:** {payload.trigger}\n\n**Consequence:** {payload.consequence}"
+                 f"\n\n**Supporting grounds:** {payload.grounds}")
+    return {"id": claim.id, "uid": claim.uid, "item_uid": claim.item_uid, "source_uids": [claim.uid],
+            "file": payload.file, "line": head_line(claim), "description": claim.title, "rationale": rationale,
+            "severity": payload.severity}
 
 
 def _committed_findings(sealed: SealedReview) -> list[ReviewFinding]:
-    """Confirmed claims as findings; committed claims always cite a file."""
     return [finding for claim in sealed.findings if (finding := ReviewFinding.from_item(committed_finding_item(claim)))]
 
 
@@ -245,14 +223,12 @@ def build_committed_findings_artifact(git: GitRepo, sealed: SealedReview, *, sna
 def classify_committed_findings(git: GitRepo, sealed: SealedReview, *, snapshot_diff: str) -> list[Artifact]:
     """Project confirmed committed findings onto placed canonical items in ``git``'s analyzed head."""
     placements = place_findings(git, sealed.subject.head_sha, _committed_findings(sealed), diff=snapshot_diff)
-    return [
-        {"item_uid": p.finding.item_uid, "source_uids": list(p.finding.source_uids), **placement_entry(p)}
-        for p in _ordered(placements)
-    ]
+    return [{"item_uid": p.finding.item_uid, "source_uids": list(p.finding.source_uids), **placement_entry(p)}
+            for p in _ordered(placements)]
 
 
 def _payload(artifact: object) -> bytes:
-    """Use the exact published encoding for both capacity checks and final bytes."""
+    """The exact published encoding, for both capacity checks and final bytes."""
     return (json.dumps(artifact, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
@@ -314,7 +290,6 @@ def write_findings_artifact(path: Path, artifact: Artifact) -> None:
 
 
 def _read_capped(path: Path) -> object:
-    """Check size before reading, bound the read itself, then decode and parse."""
     try:
         _enforce_cap(path.stat().st_size)
         with path.open("rb", buffering=0) as stream:
@@ -337,15 +312,9 @@ def _check_bindings(declared: Mapping[str, object], expected: dict[str, object])
             raise FindingsValidationError(f"artifact {name} {declared[name]!r} does not match trusted {name} {value!r}")
 
 
-def load_findings_artifact(
-    path: Path,
-    *,
-    expected_repo: str,
-    expected_pr_number: int,
-    expected_head_sha: str,
-    expected_base_sha: str | None = None,
-    expected_comparison_sha: str | None = None,
-) -> FindingsArtifact:
+def load_findings_artifact(path: Path, *, expected_repo: str, expected_pr_number: int, expected_head_sha: str,
+                           expected_base_sha: str | None = None,
+                           expected_comparison_sha: str | None = None) -> FindingsArtifact:
     """Validate untrusted output against event facts before privileged posting.
 
     Immutable artifacts additionally require requested base and comparison facts;
@@ -357,13 +326,11 @@ def load_findings_artifact(
         _enforce_cap(len(_payload(data)))
     except (ValueError, RecursionError) as exc:
         raise FindingsValidationError(f"artifact size encoding failed: {exc}") from exc
-    declared = {"repo": artifact.repo, "pr_number": artifact.pr_number, "head_sha": artifact.head_sha}
-    _check_bindings(declared, {"repo": expected_repo, "pr_number": expected_pr_number, "head_sha": expected_head_sha})
+    _check_bindings(artifact.model_dump(include={"repo", "pr_number", "head_sha"}),
+                    {"repo": expected_repo, "pr_number": expected_pr_number, "head_sha": expected_head_sha})
     if artifact.immutable_input is not None:
         if type(expected_pr_number) is not int or expected_pr_number <= 0:
             raise FindingsValidationError("immutable publisher requires an exact positive trusted PR number")
-        _check_bindings(
-            validate_immutable_input(artifact.immutable_input)["provenance"],
-            {"requested_base_sha": expected_base_sha, "comparison_base_sha": expected_comparison_sha},
-        )
+        _check_bindings(validate_immutable_input(artifact.immutable_input)["provenance"],
+                        {"requested_base_sha": expected_base_sha, "comparison_base_sha": expected_comparison_sha})
     return artifact

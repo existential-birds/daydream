@@ -1,6 +1,4 @@
-"""Per-file-group budget precedence; `[fix]` key parsing lives with RepoConfig in tests/test_repo_config.py.
-
-Real-path enforcement lives in deep_orchestrator/test_precision_budgets_and_tiers.py."""
+"""Per-file-group budget precedence; real-path enforcement: test_precision_budgets_and_tiers.py."""
 
 from __future__ import annotations
 
@@ -13,25 +11,14 @@ if TYPE_CHECKING:
     import pytest
 
 
-def test_group_budget_precedence_and_deadline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Items outrank wall time and the deadline tracks the clock."""
-    # check() order is items -> wall: when both ceilings are breached at once,
-    # the reason is deterministic.
+def test_group_budget_items_outrank_wall_time_and_deadline_tracks_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     budget = FileGroupBudget(max_wall_seconds=0.0, max_serial_items=1)
     budget.record_item()
     assert budget.check() == "group_serial_item_limit"
-
     fake = FakeClock(monotonic_value=1_000.0).install(monkeypatch)
     budget = FileGroupBudget(max_wall_seconds=600.0, max_serial_items=6)
-
-    assert budget.deadline == 1_600.0
-    assert budget.remaining() == 600.0
-    fake.advance(599.0)
-    assert budget.check() is None
-    assert budget.remaining() == 1.0
+    assert (budget.deadline, budget.remaining(), budget.check()) == (1_600.0, 600.0, None)
+    fake.advance(600.0)
+    assert (budget.check(), budget.remaining()) == ("group_wall_budget_exceeded", 0.0)
     fake.advance(1.0)
-    assert budget.check() == "group_wall_budget_exceeded"
     assert budget.remaining() == 0.0  # clamped, never negative
-
