@@ -467,14 +467,8 @@ class EvidenceRecorder:
         return summaries
 
     def _register_fork_subtrajectory(
-        self,
-        *,
-        child: "EvidenceRecorder",
-        phase: str,
-        identity: ForkIdentity | None,
-        started_at: str,
-        ended_at: str,
-        sibling_trajectory_ref: str,
+        self, *, child: "EvidenceRecorder", phase: str, identity: ForkIdentity | None,
+        started_at: str, ended_at: str, sibling_trajectory_ref: str,
     ) -> None:
         """Append a per-fork timing summary to this (parent) document."""
         summary: dict[str, Any] = {
@@ -485,7 +479,10 @@ class EvidenceRecorder:
             "ended_at": ended_at,
             "sibling_trajectory_ref": sibling_trajectory_ref,
             "phase_events": child.phase_event_summaries(),
-            "invocations": child.invocation_summaries(),
+            "invocations": [
+                {k: v for k, v in inv.items() if k != "generation_lifecycle"}
+                for inv in child.invocation_summaries()
+            ],
         }
         if identity is not None:
             summary["fork_id"] = identity.fork_id

@@ -569,11 +569,11 @@ class Invocation:
 
     @_dispatch.register
     def _observe_generation_start(self, event: GenerationStartEvent) -> None:
-        self._generation_ledger.open(event)
+        self._generation_ledger.open(event, self._open_step_dict)
 
     @_dispatch.register
     def _observe_generation_end(self, event: GenerationEndEvent) -> None:
-        self._generation_ledger.seal(event)
+        self._generation_ledger.seal(event, self.steps)
 
     @_dispatch.register
     def _observe_result(self, event: ResultEvent) -> None:
@@ -595,15 +595,11 @@ class Invocation:
         """Return the active turn buffer, opening it on the first event."""
         if self._open_step_dict is None:
             self._open_step_dict = {
-                "_text_chunks": [],
-                "_thinking_chunks": [],
-                "_tool_calls": [],
-                "_observation_results": [],
-                "_metrics": None,
-                "_model_name": self.recorder.agent_model_name,
-                "_unmatched_tool_results": [],
-                "_backend_diagnostics": [],
+                "_text_chunks": [], "_thinking_chunks": [], "_tool_calls": [], "_observation_results": [],
+                "_metrics": None, "_model_name": self.recorder.agent_model_name,
+                "_unmatched_tool_results": [], "_backend_diagnostics": [], "_generation": None,
             }
+            self._generation_ledger.on_step_opened(self._open_step_dict)
         return self._open_step_dict
 
     def _materialize_agent_step(self, d: dict[str, Any], *, step_id: int, extra_overrides: dict[str, Any]) -> Step:
@@ -615,6 +611,8 @@ class Invocation:
         }
         if d["_backend_diagnostics"]:
             extra["backend_diagnostics"] = list(d["_backend_diagnostics"])
+        if d["_generation"] is not None:
+            extra["generation"] = dict(d["_generation"])
         message = "".join(d["_text_chunks"])
         reasoning = "\n".join(d["_thinking_chunks"]) if d["_thinking_chunks"] else None
         has_llm_activity = bool(message or reasoning is not None or d["_tool_calls"] or d["_metrics"] is not None)
@@ -639,6 +637,7 @@ class Invocation:
         Retarget in-flight tools to the closed step index so late results keep their
         original turn. Called at TurnEnd, Result, and final invocation flush."""
         if self._open_step_dict is None:
+            self._generation_ledger.on_step_closed()
             return
         d = self._open_step_dict
         self._open_step_dict = None
@@ -656,11 +655,12 @@ class Invocation:
             self._materialize_agent_step(d, step_id=self.recorder._next_step_id(), extra_overrides=extra_overrides)
         )
         closed_index = len(self.steps) - 1
-        # A delayed ToolResultEvent finds its closed host through closed_index.
+        # A delayed ToolResultEvent or GenerationEndEvent finds its closed host through closed_index.
         for entry in self._in_flight_tools.values():
             if entry["open_dict"] is d:
                 entry["open_dict"] = None
                 entry["closed_index"] = closed_index
+        self._generation_ledger.on_step_closed(d, closed_index)
 
     def _fold_metrics_into_closed_last_step(self, event: Any, incoming: dict[str, Any]) -> None:
         """Add late terminal usage to the most recent closed agent step.

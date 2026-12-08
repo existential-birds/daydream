@@ -157,6 +157,30 @@ def reduce_journal(contents: JournalContents) -> dict[str, Any]:
     }
 
 
+def compatible_invocation_summary(
+    existing: tuple[dict[str, Any], bool] | None,
+    incoming: tuple[dict[str, Any], bool],
+) -> bool:
+    """Return whether two summaries of one invocation agree across direct and fork-wrapper views.
+
+    Direct summaries on the owning document retain ``generation_lifecycle``; parent fork wrappers
+    may omit ``generation_lifecycle`` (deduplicated shards) or repeat it verbatim (legacy shards).
+    """
+    if existing is None:
+        return True
+    left, left_nested = existing
+    right, right_nested = incoming
+    if left == right:
+        return True
+    if left_nested == right_nested:
+        return False
+    direct, nested = (right, left) if left_nested else (left, right)
+    return (
+        "generation_lifecycle" not in nested
+        and {key: value for key, value in direct.items() if key != "generation_lifecycle"} == nested
+    )
+
+
 def read_document_view(raw: bytes) -> dict[str, Any]:
     """Decode, verify and reduce one evidence document's bytes."""
     return reduce_journal(read_journal(raw))

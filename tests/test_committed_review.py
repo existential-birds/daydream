@@ -2217,7 +2217,15 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
     assert [d["trajectory_id"] for d in docs] == sorted(
         (d["trajectory_id"] for d in docs), key=lambda tid: (tid != run_id, tid),
     )
+    root_view = read_document_view(docs[0]["otlp_jsonl"].encode("ascii"))
     fork_views = [read_document_view(doc["otlp_jsonl"].encode("ascii")) for doc in docs[1:]]
+    assert root_view["extra"]["immutable_input"] == imm_dict
+    expected_fork_imm_ref = {
+        "ref": "root",
+        "envelope_sha256": prov["immutable_input"]["envelope_sha256"],
+        "schema_version": imm_dict["schema_version"],
+    }
+    assert all(view["extra"]["immutable_input"] == expected_fork_imm_ref for view in fork_views)
     assert sum(
         any(s.get("extra", {}).get("daydream_phase") == "challenge" for s in view["steps"])
         for view in fork_views

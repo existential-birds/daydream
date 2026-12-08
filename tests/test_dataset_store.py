@@ -1,17 +1,35 @@
 """Public persistence, history, recovery and tamper checks on real local storage."""
+import copy
 import fcntl
 import hashlib
 import json
 import os
 import stat
 from collections.abc import Iterator
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-from daydream.backends import PiRequestConfig, RequestEvent, ResultEvent, TextEvent
+from daydream.backends import (
+    CostEvent,
+    GenerationEndEvent,
+    GenerationStartEvent,
+    MetricsEvent,
+    PiRequestConfig,
+    ReasoningChoicePart,
+    RequestEvent,
+    ResultEvent,
+    TextChoicePart,
+    TextEvent,
+    ThinkingEvent,
+    ToolCallChoicePart,
+    ToolResultEvent,
+    ToolStartEvent,
+    TurnEndEvent,
+)
 from daydream.dataset import (
     LocalRecordStore,
     StoreError,
@@ -19,14 +37,17 @@ from daydream.dataset import (
     materialize_run_directory,
     parse_run,
     portable_evidence_document,
+    write_run_record_stream,
 )
 from daydream.dataset_capture import capture_run_record
+from daydream.json_utils import canonical_json
 from daydream.run_spec import EvidenceOptions, RunSpec
-from daydream.trajectory import DaydreamPhase
+from daydream.trajectory import DaydreamPhase, dispatch_scope, read_document_view
 from daydream.trajectory.layout import run_document_path, siblings_directory
 from daydream.trajectory.verify import verify_run_evidence
 from tests.harness.dataset import observation, read_records, run_record
-from tests.harness.trajectory import make_recorder, observe_text_and_result, portable_document
+from tests.harness.trajectory import make_recorder, observe_text_and_result, portable_document, write_evidence
+from tools.harbor_export.harbor import export_run_record
 
 
 @pytest.fixture
@@ -448,3 +469,199 @@ async def test_commit_run_preserves_request_contexts_and_step_redaction_flags(tm
     child_req = child_view["extra"]["subtrajectories"][0]["requests"][0]
     assert child_req["context_sha256"] in child_view["extra"]["request_contexts"]
     assert "redacted" not in child_view["steps"][0]["extra"]
+
+
+def _sample_immutable_input() -> dict[str, Any]:
+    """Build a realistic ~10.6 KiB immutable_input payload matching hosted PR captures."""
+    sha, digest = "a" * 40, "b" * 64
+    return {
+        "schema_version": 1,
+        "provenance": {
+            "repository": "octo/large-service", "pr_number": 2079,
+            "head_sha": sha, "requested_base_sha": sha, "comparison_base_sha": sha,
+            "title": "Refactor distributed trajectory capture and multi-fork persistence",
+            "body": "Detailed PR description section covering rollout, edge cases, and migration.\n" * 120,
+            "context": "Captured operator context block.\n" * 60,
+        },
+        "materialization": {
+            "kind": "exact", "head_sha": sha, "requested_base_sha": sha, "comparison_base_sha": sha,
+            "head_tree_sha": sha, "comparison_tree_sha": sha, "review_diff_key": digest, "bundle_sha256": digest,
+        },
+    }
+
+
+def _emit_fork_turns(inv: Any, fork_index: int, turns: int) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Record realistic multi-turn generations with reasoning and tool-call arguments."""
+    recorded_parts: list[tuple[str, list[dict[str, Any]]]] = []
+    base_ms = 1_788_690_000_000 + fork_index * 100_000
+    for turn in range(turns):
+        gid = f"gen-f{fork_index}-t{turn}"
+        reasoning = f"Analyzing fork {fork_index} turn {turn}: " + ("checking call graph invariants; " * 45)
+        answer = f"Summary for fork {fork_index} turn {turn}: " + ("verified path bounds; " * 20)
+        args: dict[str, Any] = {"path": f"src/module_{fork_index}.py",
+                                "snippet": "def check(x):\n    return x + 1\n" * 25}
+        call_id = f"call-{fork_index}-{turn}"
+        inv.observe(GenerationStartEvent(generation_id=gid, observed_at_unix_ns=base_ms * 1_000_000))
+        inv.observe(ThinkingEvent(text=reasoning))
+        inv.observe(TextEvent(text=answer))
+        choice_parts = (
+            ReasoningChoicePart(text=reasoning), TextChoicePart(text=answer),
+            ToolCallChoicePart(call_id=call_id, name="read", arguments=args),
+        )
+        inv.observe(GenerationEndEvent(
+            generation_id=gid, native_started_at_unix_ms=base_ms + turn * 2_000,
+            ended_at_unix_ns=(base_ms + turn * 2_000 + 1_250) * 1_000_000,
+            end_source="host_observed_message_end", choice_parts=choice_parts,
+            response_id=f"resp-{fork_index}-{turn}", model_name="glm-5",
+            provider_name="nous", finish_reason="toolUse",
+        ))
+        inv.observe(ToolStartEvent(id=call_id, name="read", input=args))
+        inv.observe(ToolResultEvent(id=call_id, output="file contents ok", is_error=False))
+        inv.observe(MetricsEvent(
+            message_id=f"m-{fork_index}-{turn}", prompt_tokens=100, completion_tokens=40,
+            cached_tokens=10, cost_usd=0.01, model_name="glm-5", generation_id=gid,
+        ))
+        inv.observe(TurnEndEvent())
+        recorded_parts.append((gid, [asdict(part) for part in choice_parts]))
+    inv.observe(CostEvent(
+        cost_usd=0.01 * turns, input_tokens=100 * turns, output_tokens=40 * turns,
+        cached_tokens=10 * turns, measurement_source="terminal",
+    ))
+    return recorded_parts
+
+
+def _legacy_pre_dedup_documents(
+    tmp_path: Path, views: list[dict[str, Any]], immutable: dict[str, Any],
+    parts_by_gid: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Materialize the pre-#2079 duplicated v0.44/v0.45 document set for exact size and compat proof."""
+    legacy_views: list[dict[str, Any]] = copy.deepcopy(views)
+    assert legacy_views[0].get("parent_trajectory_id") is None
+    child_gl_by_inv: dict[str, dict[str, Any]] = {}
+    for cloned in legacy_views[1:]:
+        cloned["extra"]["immutable_input"] = immutable
+        for sub in cloned["extra"].get("subtrajectories", []):
+            gl = sub.get("generation_lifecycle")
+            if isinstance(gl, dict):
+                for draft in gl.get("drafts", []):
+                    draft["choice_parts"] = parts_by_gid.get(draft["generation_id"], [])
+                child_gl_by_inv[sub["invocation_id"]] = gl
+    docs: list[dict[str, Any]] = []
+    for idx, cloned in enumerate(legacy_views):
+        for sub in cloned["extra"].get("subtrajectories", []):
+            for inv in sub.get("invocations", []):
+                if (gl := child_gl_by_inv.get(inv["invocation_id"])) is not None:
+                    inv["generation_lifecycle"] = gl
+        ref = write_evidence(tmp_path / f"legacy-{idx}.otlp.jsonl", cloned, parent=cloned.get("parent_trajectory_id"))
+        docs.append(portable_evidence_document(
+            ref.read_bytes(), trajectory_id=cloned["trajectory_id"], session_id=cloned["session_id"],
+        ))
+    return docs
+
+
+async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatibility(tmp_path: Path) -> None:
+    """Issue #2079: dedup eliminates >=30% uncompressed shard bytes while keeping full fidelity and legacy compat."""
+    immutable = _sample_immutable_input()
+    expected_imm_ref = {
+        "ref": "root",
+        "envelope_sha256": hashlib.sha256(canonical_json(immutable).encode("utf-8")).hexdigest(),
+        "schema_version": 1,
+    }
+    run_id = "run-dedup-2079"
+    run_dir = tmp_path / "runs" / run_id
+    recorder = make_recorder(
+        tmp_path / "repo", path=run_document_path(run_dir), session_id=run_id,
+        artifact_run_dir=run_dir, immutable_input=immutable,
+    )
+    parts_by_gid: dict[str, list[dict[str, Any]]] = {}
+    fork_names = [f"batch-{i}" for i in range(6)]
+    async with recorder:
+        async with dispatch_scope(recorder, phase=DaydreamPhase.REVIEW, descriptors=fork_names) as dispatch:
+            for idx, name in enumerate(fork_names):
+                async with recorder.fork(name, dispatch=dispatch) as child:
+                    async with child.invocation(phase=DaydreamPhase.REVIEW) as inv:
+                        inv.record_host_dispatch({"attempt": 1, "system_utf8_bytes": 512})
+                        if idx == 0:
+                            inv.record_retry("rate_limit")
+                        parts_by_gid.update(_emit_fork_turns(inv, idx, turns=3))
+                    if idx == 0:
+                        async with child.fork("nested-challenge") as nested:
+                            async with nested.invocation(phase=DaydreamPhase.CHALLENGE) as ninv:
+                                parts_by_gid.update(_emit_fork_turns(ninv, 99, turns=2))
+
+    doc_paths = [run_document_path(run_dir), *sorted(siblings_directory(run_dir).glob("*.otlp.jsonl"))]
+    dedup_docs: list[dict[str, Any]] = []
+    dedup_views: list[dict[str, Any]] = []
+    for path in doc_paths:
+        raw = path.read_bytes()
+        view = read_document_view(raw)
+        dedup_views.append(view)
+        dedup_docs.append(portable_evidence_document(raw, trajectory_id=view["trajectory_id"], session_id=run_id))
+
+    root_view = dedup_views[0]
+    fork_views = dedup_views[1:]
+    assert root_view["extra"]["immutable_input"] == immutable
+    assert len(fork_views) == 7
+    for fv in fork_views:
+        assert fv["extra"]["immutable_input"] == expected_imm_ref
+        direct_subs = [s for s in fv["extra"]["subtrajectories"] if "invocation_id" in s]
+        assert len(direct_subs) == 1
+        drafts = direct_subs[0]["generation_lifecycle"]["drafts"]
+        assert drafts and all("choice_parts" not in d for d in drafts)
+        step_gids = [s["extra"]["generation"]["generation_id"] for s in fv["steps"]]
+        assert step_gids == [d["generation_id"] for d in drafts]
+        assert all(s["extra"]["generation"]["duration_ns"] == 1_250_000_000 for s in fv["steps"])
+
+    root_fork_wrappers = [s for s in root_view["extra"]["subtrajectories"] if "invocation_id" not in s]
+    assert len(root_fork_wrappers) == 6
+    for wrapper in root_fork_wrappers:
+        assert wrapper["invocations"]
+        assert all("generation_lifecycle" not in inv for inv in wrapper["invocations"])
+    assert any(
+        inv.get("retry_failure_class") == "rate_limit" and inv.get("host_dispatch") == {"attempt": 1,
+                                                                                        "system_utf8_bytes": 512}
+        for wrapper in root_fork_wrappers for inv in wrapper["invocations"]
+    )
+
+    traj_value = {"root_trajectory_id": run_id, "status": "complete", "cutoff_at": "2026-10-04T12:01:00Z"}
+    envelope = run_record(run_id, trajectories={"status": "available", "value": traj_value})
+    dedup_record_path = tmp_path / "dedup.run.jsonl"
+    write_run_record_stream(dedup_record_path, envelope, dedup_docs)
+    legacy_docs = _legacy_pre_dedup_documents(tmp_path / "legacy-raw", dedup_views, immutable, parts_by_gid)
+    legacy_record_path = tmp_path / "legacy.run.jsonl"
+    write_run_record_stream(legacy_record_path, envelope, legacy_docs)
+
+    dedup_bytes = dedup_record_path.stat().st_size
+    legacy_bytes = legacy_record_path.stat().st_size
+    reduction = (legacy_bytes - dedup_bytes) / legacy_bytes
+    assert reduction >= 0.30, f"expected >=30% reduction, got {reduction:.1%} ({dedup_bytes} vs {legacy_bytes})"
+
+    # Both new deduplicated and legacy v0.44/v0.45 shards pass store, parse_run (both orders), and ATIF v1.7 export.
+    for label, record_path, docs in (("dedup", dedup_record_path, dedup_docs),
+                                     ("legacy", legacy_record_path, legacy_docs)):
+        store = LocalRecordStore(tmp_path / f"store-{label}")
+        assert store.commit_run(record_path).committed
+        stored_run = store.read_records()["runs"][0]
+        assert len(stored_run["trajectories"]["value"]["documents"]) == 8
+        assert evidence_document_view(stored_run["trajectories"]["value"]["documents"][0])["trajectory_id"] == run_id
+        # Order-independence: fork-first document order validates identically to root-first.
+        reversed_record = run_record(run_id, trajectories={
+            "status": "available", "value": {**traj_value, "documents": list(reversed(docs))},
+        })
+        assert parse_run(reversed_record)["run_id"] == run_id
+        exported = export_run_record(record_path)
+        assert exported.root.schema_version == "ATIF-v1.7"
+        assert len(exported.subagents) == 7
+
+    # Conflicting fork wrapper fields are still rejected across both new and legacy shards.
+    bad_root = copy.deepcopy(root_view)
+    bad_root["extra"]["subtrajectories"][0]["invocations"][0]["phase"] = "fix"
+    bad_root_ref = write_evidence(tmp_path / "bad-root.otlp.jsonl", bad_root)
+    bad_docs = [
+        portable_evidence_document(bad_root_ref.read_bytes(), trajectory_id=run_id, session_id=run_id),
+        *dedup_docs[1:],
+    ]
+    with pytest.raises(ValueError, match="invalid RunRecord"):
+        parse_run(run_record(run_id, trajectories={
+            "status": "available", "value": {**traj_value, "documents": bad_docs},
+        }))

@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from daydream.backends import CostEvent, MetricsEvent
+from daydream.redaction import FAILED, redact_value
 
 MAX_PENDING_GENERATION_DRAFTS = 512
 
@@ -34,7 +35,6 @@ class _GenerationDraft:
     ended: bool = False
     billed: bool = False
     boundary_complete: bool = True
-    choice_parts: list[dict[str, Any]] = field(default_factory=list)
     native_started_at_unix_ms: int | None = None
     native_started_at_unix_ns: int | None = None
     sealed_end_unix_ns: int | None = None
@@ -53,6 +53,75 @@ class _GenerationDraft:
             record.pop("usage")
         return record
 
+    def step_metadata(self) -> dict[str, Any]:
+        """Return redacted, non-null per-generation fields for ``step['extra']['generation']``."""
+        raw = {
+            key: value
+            for key, value in (
+                ("generation_id", self.generation_id),
+                ("duration_ns", self.duration_ns),
+                ("finish_reason", self.finish_reason),
+                ("response_id", self.response_id),
+                ("provider_name", self.provider_name),
+                ("native_started_at_unix_ns", self.native_started_at_unix_ns),
+                ("ended_at_unix_ns", self.sealed_end_unix_ns),
+            )
+            if value is not None
+        }
+        redacted = redact_value(raw)
+        return redacted if isinstance(redacted, dict) else {"generation_id": FAILED}
+
+
+class _StepGenerationBinder:
+    """Attach sealed per-generation metadata to its owning transcript step.
+
+    Handles open-step attachment, tool-call-only turns where ``GenerationEndEvent`` precedes
+    ``ToolStartEvent``, and late seals arriving after ``TurnEndEvent`` closed the step.
+    """
+
+    def __init__(self) -> None:
+        self._active_id: str | None = None
+        self._hosts: dict[str, dict[str, Any]] = {}
+        self._pending: dict[str, Any] | None = None
+
+    def open(self, generation_id: str, open_step: dict[str, Any] | None) -> None:
+        self._pending = None
+        self._active_id = generation_id
+        self._hosts.setdefault(generation_id, {"open_dict": open_step, "closed_index": None})
+
+    def on_step_opened(self, step_dict: dict[str, Any]) -> None:
+        if self._pending is not None:
+            step_dict["_generation"] = self._pending
+            self._pending = None
+        if self._active_id is None:
+            return
+        host = self._hosts.get(self._active_id)
+        if host is not None and host["open_dict"] is None and host["closed_index"] is None:
+            host["open_dict"] = step_dict
+
+    def on_step_closed(self, step_dict: dict[str, Any] | None = None, closed_index: int | None = None) -> None:
+        self._pending = None
+        if step_dict is None or closed_index is None:
+            self._active_id = None
+            return
+        for host in self._hosts.values():
+            if host["open_dict"] is step_dict:
+                host["open_dict"] = None
+                host["closed_index"] = closed_index
+
+    def seal(self, generation_id: str, metadata: dict[str, Any], steps: list[dict[str, Any]]) -> None:
+        if self._active_id == generation_id:
+            self._active_id = None
+        host = self._hosts.pop(generation_id, None)
+        if host is not None and host["closed_index"] is not None:
+            index = host["closed_index"]
+            step = steps[index]
+            steps[index] = {**step, "extra": {**(step.get("extra") or {}), "generation": dict(metadata)}}
+        elif host is not None and host["open_dict"] is not None:
+            host["open_dict"]["_generation"] = dict(metadata)
+        else:
+            self._pending = dict(metadata)
+
 
 def _usage_dict(event: MetricsEvent | CostEvent) -> dict[str, Any]:
     """Project present usage dimensions without inventing missing values."""
@@ -70,14 +139,17 @@ def _usage_dict(event: MetricsEvent | CostEvent) -> dict[str, Any]:
 
 
 class _GenerationLedger:
-    """Keep generation choices and timing sealed until invocation-final billing.
+    """Keep generation timing and billing state sealed until invocation-final resolution.
 
-    Every terminal path ends drafts exactly once at their historical ends.
-    Overflow (512 drafts or 10 MiB) drains retained drafts with a fixed count-only
-    diagnostic, locks billing to structural-or-none, and leaves later children unbilled."""
+    Sealed drafts strip ``choice_parts`` (retaining only timing, response, and usage metadata)
+    while still accounting choice bytes against the pending cap. Every terminal path ends
+    drafts exactly once at their historical ends. Overflow (512 drafts or 10 MiB) drains
+    retained drafts with a fixed count-only diagnostic, locks billing to structural-or-none,
+    and leaves later children unbilled."""
 
     def __init__(self) -> None:
         self._drafts: dict[str, _GenerationDraft] = {}
+        self._binder = _StepGenerationBinder()
         self._sealed_pending = 0
         self._retained_choice_bytes = 0
         self._cap_engaged = False
@@ -90,7 +162,13 @@ class _GenerationLedger:
     def has_drafts(self) -> bool:
         return bool(self._drafts)
 
-    def open(self, event: Any) -> None:
+    def on_step_opened(self, step_dict: dict[str, Any]) -> None:
+        self._binder.on_step_opened(step_dict)
+
+    def on_step_closed(self, step_dict: dict[str, Any] | None = None, closed_index: int | None = None) -> None:
+        self._binder.on_step_closed(step_dict, closed_index)
+
+    def open(self, event: Any, open_step: dict[str, Any] | None = None) -> None:
         generation_id = getattr(event, "generation_id", None)
         if not isinstance(generation_id, str) or not generation_id:
             return
@@ -102,8 +180,9 @@ class _GenerationLedger:
             generation_id=generation_id,
             boundary_complete=bool(getattr(event, "boundary_complete", True)),
         )
+        self._binder.open(generation_id, open_step)
 
-    def seal(self, event: Any) -> None:
+    def seal(self, event: Any, steps: list[dict[str, Any]] | None = None) -> None:
         generation_id = getattr(event, "generation_id", None)
         draft = self._drafts.get(generation_id) if isinstance(generation_id, str) else None
         if draft is None or draft.sealed:
@@ -111,7 +190,8 @@ class _GenerationLedger:
         draft.sealed = True
         draft.boundary_complete = bool(getattr(event, "boundary_complete", True))
         self._seal_timing(draft, event)
-        serialized = [asdict(part) for part in (getattr(event, "choice_parts", ()) or ())]
+        if steps is not None:
+            self._binder.seal(draft.generation_id, draft.step_metadata(), steps)
         if self._cap_engaged:
             # Overflow mode: later children stay unbilled/custom and their
             # retained content is never admitted.
@@ -119,16 +199,17 @@ class _GenerationLedger:
             draft.ended = True
             draft.ended_at_unix_ns = draft.sealed_end_unix_ns
             return
-        added = sum(len(json.dumps(part, sort_keys=True, separators=(",", ":"))) for part in serialized)
+        added = sum(
+            len(json.dumps(asdict(part), sort_keys=True, separators=(",", ":")))
+            for part in (getattr(event, "choice_parts", ()) or ())
+        )
         if self._retained_choice_bytes + added >= MAX_RETAINED_CHOICE_BYTES:
             self._engage_cap(_CAP_DIAGNOSTIC_BYTES)
             return
-        draft.choice_parts = serialized
         self._retained_choice_bytes += added
         self._sealed_pending += 1
         if self._sealed_pending > MAX_PENDING_GENERATION_DRAFTS:
             self._engage_cap(_CAP_DIAGNOSTIC_DRAFTS)
-            return
 
     def _seal_timing(self, draft: _GenerationDraft, event: Any) -> None:
         """Freeze strict native timing at the sealed boundary (decision 4)."""
@@ -168,15 +249,13 @@ class _GenerationLedger:
         self._cap_engaged = True
         self._children_after_cap = True
         self._diagnostics.append(diagnostic)
-        self._drain_all(clear_content=True)
+        self._drain_all()
 
-    def _drain_all(self, *, clear_content: bool) -> None:
+    def _drain_all(self) -> None:
         for draft in self._drafts.values():
             if not draft.ended:
                 draft.ended = True
                 draft.ended_at_unix_ns = draft.sealed_end_unix_ns
-                if clear_content:
-                    draft.choice_parts = []
         self._sealed_pending = 0
         self._retained_choice_bytes = 0
 
@@ -200,7 +279,7 @@ class _GenerationLedger:
         """Terminal/cancel/error drain: end every draft once, then close ownership."""
         if self._resolved:
             return
-        self._drain_all(clear_content=False)
+        self._drain_all()
         self._resolve_owner()
         self._resolved = True
 

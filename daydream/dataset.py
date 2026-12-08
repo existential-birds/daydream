@@ -28,7 +28,7 @@ from daydream.json_utils import _fsync_directory, _publish_staged, atomic_write_
 from daydream.training.adjudication.precedence import effective_adjudication
 from daydream.training.labeler_versions import reply_evidence_digest
 from daydream.trajectory.layout import DOCUMENT_SUFFIX, run_document_path, sibling_document_path, siblings_directory
-from daydream.trajectory.view import read_document_view
+from daydream.trajectory.view import compatible_invocation_summary, read_document_view
 
 
 class StoreError(ValueError):
@@ -611,6 +611,7 @@ class _TrajectoryChecks:
         self.run_id, self.root_trajectory_id = run_id, root_trajectory_id
         self.step_ids: dict[str, set[Any]] = {}
         self.summaries: list[Any] = []
+        self._known: dict[str, tuple[dict[str, Any], bool]] = {}
 
     def admit(self, document: Any) -> None:
         _JSON.validate_python(document)
@@ -626,7 +627,6 @@ class _TrajectoryChecks:
     def finish(self) -> None:
         if self.root_trajectory_id != self.run_id or self.run_id not in self.step_ids:
             raise ValueError("trajectory root identity differs from run_id")
-        invocation_ids: dict[str, dict[str, Any]] = {}
         for summaries in self.summaries:
             if not isinstance(summaries, list):
                 raise ValueError("trajectory invocation summaries must be an ordered array")
@@ -634,25 +634,25 @@ class _TrajectoryChecks:
                 if not isinstance(summary, dict):
                     raise ValueError("trajectory invocation summary must be a mapping")
                 if "invocation_id" in summary:
-                    self._validate_invocation(summary, invocation_ids)
+                    self._validate_invocation(summary, nested=False)
                 elif "trajectory_id" in summary:
-                    # A registered fork can fail before producing a document.
-                    # Keep its recorded identity without inventing a child.
+                    # A registered fork can fail before producing a document; keep its identity without inventing one.
                     for invocation in summary.get("invocations", []):
-                        self._validate_invocation(invocation, invocation_ids)
+                        self._validate_invocation(invocation, nested=True)
 
-    def _validate_invocation(self, invocation: dict[str, Any], known: dict[str, dict[str, Any]]) -> None:
+    def _validate_invocation(self, invocation: dict[str, Any], *, nested: bool) -> None:
         invocation_id = invocation.get("invocation_id")
         actual = self.step_ids.get(invocation.get("trajectory_id", ""))
         if not isinstance(invocation_id, str) or not invocation_id or actual is None:
             raise ValueError("invocation requires identity and an existing document")
-        if invocation_id in known and known[invocation_id] != invocation:
+        if not compatible_invocation_summary(self._known.get(invocation_id), (invocation, nested)):
             raise ValueError("invocation identity has conflicting summaries")
         step_ids = invocation.get("step_ids")
         if (not isinstance(step_ids, list) or any(type(step_id) is not int for step_id in step_ids)
                 or len(set(step_ids)) != len(step_ids) or not set(step_ids) <= actual):
             raise ValueError("invocation step membership references absent or duplicate steps")
-        known[invocation_id] = invocation
+        if not nested or invocation_id not in self._known:
+            self._known[invocation_id] = (invocation, nested)
 
 
 def write_run_record_stream(
