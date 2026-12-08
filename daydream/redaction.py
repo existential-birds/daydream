@@ -58,9 +58,19 @@ _BLOCKING_RULES = (*_USERINFO_RULES, _QUERY_CREDENTIAL, _PEM_KEY, _API_KEY, _JWT
 _MARKER = r"\[REDACTED(?:_[A-Z0-9]+)*\]|<redacted>"  # Improve's markers too; complete markers survive later passes
 _MARKER_PATTERN = re.compile(_MARKER, re.IGNORECASE)
 _SENSITIVE_NAMES = (
-    "api_key", "apikey", "auth", "authorization", "cookie", "credential", "credentials", "password", "passwd",
-    "private_key", "secret", "token",
-)  # fmt: skip
+    "api_key",
+    "apikey",
+    "auth",
+    "authorization",
+    "cookie",
+    "credential",
+    "credentials",
+    "password",
+    "passwd",
+    "private_key",
+    "secret",
+    "token",
+)
 _KEY_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|[^A-Za-z0-9]+")
 _NATIVE_FIELDS = {"api_key": ("key",), "oauth": ("access", "refresh")}
 _NAME = r"(?:[\w.\-]|\\u[0-9a-fA-F]{4})+"  # JSON may spell any name character as \uXXXX
