@@ -639,42 +639,22 @@ def test_immutable_object_population_bounds_precede_body_validation(
     assert not (tmp_path / "prepared").exists()
 
 
-# Captured author text bounds: GitHub's title and body limits in characters (code points), context in UTF-8 bytes.
-AUTHOR_BOUNDS = {"title": 256, "body": 65536, "context": 65536}
-
-
-def _author_text_refusal(value: dict[str, Any], fault: str) -> str:
-    """Text exactly at its bound parses; one more unit is refused."""
-    provenance, bound = value["provenance"], AUTHOR_BOUNDS[fault]
-    if fault == "context":
-        # One more byte stays within the code-point schema, so only the UTF-8 byte check refuses it.
-        provenance[fault] = "é" * (bound // 2)
-        ImmutableReviewInput(value)
-        provenance[fault] += "a"
-        return "UTF-8 bound"
-    if fault == "body":
-        provenance[fault] = "a" * 8193  # #1761: a description over 8 KiB, as GitHub accepts it, parses.
-        ImmutableReviewInput(value)
-    else:
-        # Text that is not well-formed Unicode, which no GitHub title holds, is refused within the bound.
-        with pytest.raises(ValueError, match="title"):
-            ImmutableReviewInput({**value, "provenance": {**provenance, fault: "\ud800"}})
-    provenance[fault] = "\U0001f600" * bound  # four times as many UTF-8 bytes as characters
-    ImmutableReviewInput(value)
-    provenance[fault] += "\U0001f600"
-    return rf"at \$\.provenance\.{fault}$"
-
-
-def _envelope_refusal(value: dict[str, Any], fault: str) -> str:
-    if fault in AUTHOR_BOUNDS:
-        return _author_text_refusal(value, fault)
-    if fault == "unknown":
-        value["unknown"] = True
-    elif fault == "original":
-        value["provenance"]["head_sha"] = "a" * 40
-    else:
-        value["schema_version"] = 9 if fault == "version" else 1.0
-    return "immutable"
+# Author text at its bound parses: title and body in characters (four UTF-8 bytes each here), context in bytes.
+# #1761: a body over 8 KiB, as GitHub accepts it, parses.
+AT_BOUND = {"title": "\U0001f600" * 256, "body": "\U0001f600" * 65536, "context": "é" * 32768}
+ENVELOPE_FAULTS: list[tuple[Callable[[dict[str, Any]], object], str]] = [
+    (lambda v: v.update(schema_version=9), "immutable"), (lambda v: v.update(schema_version=1.0), "immutable"),
+    (lambda v: v.update(unknown=True), "immutable"),
+    (lambda v: v["provenance"].update(head_sha="a" * 40), "differ from captured original"),
+    (lambda v: v["provenance"].update(repository="o/.."), "malformed"),
+    (lambda v: v["materialization"].update(kind="synthetic"), "two-commit base"),
+    # Text that is not well-formed Unicode, which no GitHub title holds, is refused within the bound.
+    (lambda v: v["provenance"].update(title="\ud800"), r"\.provenance\.title$"),
+    (lambda v: v["provenance"].update(title=AT_BOUND["title"] + "a"), r"at \$\.provenance\.title$"),
+    (lambda v: v["provenance"].update(body=AT_BOUND["body"] + "a"), r"at \$\.provenance\.body$"),
+    # One more byte stays within the code-point schema, so only the UTF-8 byte check refuses it.
+    (lambda v: v["provenance"].update(context=AT_BOUND["context"] + "a"), "UTF-8 bound"),
+]
 
 
 async def test_immutable_envelope_rejects_unsupported_or_inconsistent_identity(
@@ -687,9 +667,11 @@ async def test_immutable_envelope_rejects_unsupported_or_inconsistent_identity(
     repo = tmp_path / "source"
     seed_feature_branch(repo, base={"api.py": "VALUE = 1\n"}, feature={"api.py": "VALUE = 0\n"})
     envelope = immutable_envelope(repo)
-    for fault in ("version", "float-version", "unknown", "original", *AUTHOR_BOUNDS):
+    envelope["provenance"].update(AT_BOUND)
+    for fault, refusal in ENVELOPE_FAULTS:
         value = copy.deepcopy(envelope)
-        with pytest.raises(ValueError, match=_envelope_refusal(value, fault)):
+        fault(value)
+        with pytest.raises(ValueError, match=refusal):
             ImmutableReviewInput(value)
     identity = ImmutableReviewInput(envelope)
     with pytest.raises(UnsupportedHostedPolicy, match="explicit HostedReviewPolicy authority"):

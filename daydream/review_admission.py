@@ -224,8 +224,8 @@ def apply_verdicts(review: ReviewTables, batch: Batch) -> dict[str, Claim]:
 def apply_claims(review: ReviewTables, attempt: Attempt, batch: Batch, claims: dict[str, Claim]) -> list[str]:
     """Record new claims and revisions in *claims*; return the UIDs whose revision this attempt authored.
 
-    A semantic change resets the claim to a fresh, unresolved revision. A confirming challenge that only
-    normalizes severity to the host System 1 calibrated severity keeps its revision and verdict.
+    A semantic change resets to a fresh unresolved revision, except a confirming challenge that only
+    normalizes severity to the host System 1 calibrated severity.
     """
     revised: list[str] = []
     for submitted, payload in batch.claims:

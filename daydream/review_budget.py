@@ -47,7 +47,6 @@ class ReasonCode(StrEnum):
     DIRTY_SNAPSHOT = "dirty_snapshot"
 
 
-#: The codes a ledger limit assigns; their stops name the ledger whose limit applied.
 BUDGET_REASON_CODES = frozenset({ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION})
 _FAILURE_CODES = {FailureClass.AUTH_CONFIG: ReasonCode.AUTHENTICATION_FAILURE,
                   FailureClass.SCHEMA: ReasonCode.MALFORMED_OUTPUT, FailureClass.TOOL_POLICY: ReasonCode.POLICY_VETO}
@@ -64,7 +63,6 @@ def reason_for_exception(exc: BaseException) -> ReasonCode:
 # Host-chosen identifiers only: ledger owners, exception type names and backend categories.
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]{0,127}")
 _CATEGORY = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
-# Owners are checked where a stop is sealed, not when it is observed.
 _Name = Annotated[str, WithJsonSchema({"type": "string", "pattern": f"^{_NAME.pattern}$"})]
 _Count = Annotated[int, Field(ge=0)]
 _Seconds = Annotated[float, Field(ge=0)]
@@ -108,7 +106,6 @@ class AttemptLifecycle:
         return {"idle_s": idle, "active_tools": self.active_tools}
 
     def to_dict(self) -> dict[str, str | bool | int | float | None]:
-        """Serialize this fixed schema, including missing observations."""
         return asdict(self)
 
 
@@ -126,13 +123,10 @@ def _error_facts(exc: BaseException) -> _ErrorFacts:
 
 
 class StopRecord(StrictModel):
-    """One stop, described where it is observed and carried unchanged to the sealed result.
+    """One content-free stop, carried unchanged from where it is observed to the sealed result.
 
-    Content-free and observed only: ``owner`` is the work that stopped and ``bound`` the ledger
-    whose limit applied, with that ledger's ``limit`` and ``spent`` (seconds or tool calls).
-    ``attempts`` counts dispatched attempts. ``error`` keeps the last backend failure even when a
-    deadline ended the call, and ``progress`` the last attempt's native progress, when its
-    backend observes it. Reason codes, span status and every rendered text are projections of it.
+    ``owner`` is the work that stopped; ``bound`` the ledger whose ``limit`` applied, with its ``spent``.
+    ``error`` keeps the last backend failure even when a deadline ended the call.
     """
 
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
@@ -170,14 +164,10 @@ type _Bound = tuple[str | None, float | int | None, float | int | None]
 class BudgetLedger:
     """One budget owner's absolute deadline and charged tool-call count; the host's only authority.
 
-    ``deadline`` is absolute on ``clock.monotonic()``. A relative ``wall_s`` is anchored
-    once, when ``run_agent`` starts after admission, and is never re-based. ``charged``
-    counts authorized tool starts against ``limit``; refused and over-limit starts are
-    never charged. A retry after a retryable provider failure refunds that attempt's
-    charges; elapsed time and compaction never renew anything. A carved child charges and
-    refunds its ancestors too, so parallel siblings never share a count, and remembers which
-    ledger set its deadline and limit, so a stop names the limit that applied.
-    ``start_floor`` refuses a dispatch whose remaining calls cannot fit minimum work.
+    A relative ``wall_s`` is anchored once, when ``run_agent`` starts. Refused starts are never charged; a
+    retryable provider failure refunds its attempt's charges, never time. A carved child charges its ancestors
+    too and remembers which ledger set its deadline and limit. ``start_floor`` refuses a dispatch whose
+    remaining calls cannot fit minimum work.
     """
 
     def __init__(self, owner: str, *, deadline: float | None = None, limit: int | None = None,

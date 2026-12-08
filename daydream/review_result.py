@@ -31,10 +31,9 @@ _Sha = Annotated[str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
 
 @dataclass(frozen=True)
 class FinalizedReview:
-    """Callback-owned copies of terminal evidence, findings, usage and the review summary.
+    """Callback-owned copies of terminal evidence, findings, usage and the review summary (``{}`` when none).
 
-    Missing delivery is unavailable analysis. ``summary`` is the validated committed-review summary written
-    beside the sealed review (``deep/review-summary.json``), and ``{}`` when a direct caller supplies none.
+    Missing delivery is unavailable analysis.
     """
 
     terminal_result: JsonObject
@@ -172,10 +171,7 @@ def _uid(item: Mapping[str, object], key: str) -> str:
 
 
 def stamp_item_uids(items: Sequence[MutableMapping[str, JsonValue]]) -> None:
-    """Stamp missing ``item:<n>`` identities in place, preserving existing ones and skipping collisions.
-
-    Item UIDs survive display renumbering; content fingerprints identify similar defects, not items.
-    """
+    """Stamp missing ``item:<n>`` identities that survive renumbering, preserving existing ones."""
     taken = {_uid(item, "item_uid") for item in items}
     ordinal = 0
     for item in items:
@@ -189,10 +185,7 @@ def stamp_item_uids(items: Sequence[MutableMapping[str, JsonValue]]) -> None:
 
 
 def item_source_uids(item: Mapping[str, object]) -> list[str]:
-    """Nonempty ``source_uids`` in first-seen order, else the item's own pre-merge ``uid``.
-
-    Several items may derive from one record, so source UIDs never identify an item.
-    """
+    """Nonempty ``source_uids`` in first-seen order, else the item's own pre-merge ``uid``; never an identity."""
     raw = item.get("source_uids")
     merged = dict.fromkeys(uid for uid in raw if isinstance(uid, str) and uid) if isinstance(raw, list) else {}
     own = _uid(item, "uid")
