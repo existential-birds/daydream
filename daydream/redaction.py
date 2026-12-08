@@ -354,8 +354,8 @@ def environment_secrets(environ: Mapping[str, str]) -> frozenset[str]:
 
 
 _URL_SECRET = re.compile(
-    r"access_token|api_?key|auth|authorization|credential|key|password|secret|sig|signature|token"
-    r"|.*_(?:token|secret|password|signature|credential|api_key)"
+    r"\A(?:access_token|api_?key|auth|authorization|credential|key|password|secret|sig|signature|token)\Z"
+    r"|_(?:token|secret|password|signature|credential|api_key)\Z"
 )
 
 
@@ -369,7 +369,7 @@ def redact_url(value: str, *, limit: int) -> str | None:
         return None
     query = urlencode(
         [
-            (key, _CREDENTIAL if _URL_SECRET.fullmatch(key.casefold().replace("-", "_")) else item)
+            (key, _CREDENTIAL if _URL_SECRET.search(key.casefold().replace("-", "_")) else item)
             for key, item in parse_qsl(parsed.query, keep_blank_values=True)
         ]
     )
