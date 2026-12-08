@@ -1,73 +1,116 @@
-"""Committed-review System 1 target triage, pre-dispatch prefetch hints and fast-tier routing.
+"""Committed-review System 1 target triage, prefetch hints, fast-tier routing and review scorers (#2043, #2050).
 
-All hints are strictly advisory, confined to repository paths, and fail open to existing
-deterministic order when System 1 is disabled, unavailable, or times out. Claim triage and
-review scorers live in :mod:`daydream.system1_triage`, cross-assignment gating in
-:mod:`daydream.system1_cross`, and rubrics in :mod:`daydream.system1_questions`.
+All hints are strictly advisory, confined to repository paths, and fail open to existing deterministic
+order when System 1 is disabled, unavailable, or times out. Rubric wording is calibrated: change it only
+with a fresh shadow calibration (``daydream-research calibrate-system1``).
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import time
-from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, assert_never
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal
 
 import anyio
 
+from daydream.committed_review_prompts import REVIEW_CONFIDENCE_CRITERIA, REVIEW_RISK_CRITERIA, REVIEW_RISK_INSTRUCTION
+from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder
 from daydream.first_message_context import conventional_test_paths, read_confined_utf8
 from daydream.import_graph import direct_import_paths
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repo_config import PhaseSettings
 from daydream.system1 import (
-    Abstained,
+    INJECTION_QUESTION_KEY,
+    ChoiceAnswer,
+    ChoiceQuestion,
     Decided,
+    DecisionItem,
     DecisionOutcome,
     DecisionQuestion,
     DecisionUsage,
     FallbackError,
+    NoulQuestion,
+    ScoreAnswer,
+    ScoreQuestion,
     System1Client,
     System1Config,
-    injection_detected,
+    TargetDiffs,
     path_is_hard_denied,
     usable,
+    with_injection_guard,
 )
-from daydream.system1_cross import CrossAssignmentPlan, prepare_cross_assignment_plan
-from daydream.system1_questions import (
-    HISTORICAL_CONTEXT_QUESTIONS,
-    SUPPORTING_FILE_QUESTIONS,
-    TARGET_TRIAGE_QUESTIONS,
-)
-from daydream.system1_triage import (
-    FAST_CHALLENGE_CALL_CAP,
-    ChallengeTriagePlan,
-    TriageDecision,
-    prepare_challenge_triage,
-    score_review_confidence,
-    score_review_risk,
-    triage_decision,
-)
+from daydream.system1_triage import TriageDecision, triage_decision
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from daydream.run_spec import ModelPolicy
-    from daydream.system1 import GateThresholds
-
-# Claim triage, cross-assignment gating, and scorers are re-exported for the committed-review engine.
-__all__ = [
-    "FAST_CHALLENGE_CALL_CAP",
-    "ChallengeTriagePlan",
-    "CrossAssignmentPlan",
-    "prepare_challenge_triage",
-    "prepare_cross_assignment_plan",
-    "score_review_confidence",
-    "score_review_risk",
-]
+    from daydream.system1 import FastPhase, GateThresholds
 
 logger = logging.getLogger(__name__)
+TARGET_TRIAGE_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
+    "non_behavioral": NoulQuestion(
+        "Is this file diff strictly non-behavioral (comments, documentation, formatting, lockfiles, snapshots, or "
+        "pure import/identifier reordering) with no plausible runtime, security, or contract defect?",
+        "Only comments, markdown/docs, whitespace/formatting, lockfile/snapshot churn, or mechanical edits that "
+        "cannot alter runtime logic, contracts, or security.",
+        "Modifies executable code, control flow, data handling, types/schemas, configuration, queries, permissions, "
+        "tests asserting behavior, or anything that could introduce a defect.",
+    ),
+    "cross_file_contract": NoulQuestion(
+        "Does this diff modify an exported symbol signature, shared schema, public API, configuration key, or "
+        "cross-file invariant?",
+        "Changes a contract, signature, schema, or shared state consumed by other files.",
+        "Changes remain purely internal to this file with no external contract change.",
+    ),
+    "risk_tier": ChoiceQuestion({
+        "mechanical": "Formatting, comments, docs, snapshots, or trivial renames.",
+        "low": "Small isolated helper, simple test update, or straightforward plumbing.",
+        "medium": "Meaningful business logic, error handling, state updates, or API changes.",
+        "high_critical": "Auth, security, concurrency, data integrity, persistence, or subtle invariants.",
+    }, "Classify the defect-review risk tier of this changed file."),
+    "defect_risk": ScoreQuestion([
+        "No plausible defect risk (purely mechanical/docs)", "Very low risk (trivial isolated change)",
+        "Moderate risk (standard behavioral change)", "Elevated risk (complex state, edge cases, or boundary changes)",
+        "High risk (security, concurrency, data loss, or subtle cross-cutting invariants)",
+    ], "Rate how likely this diff is to harbor a real correctness, security, or contract defect."),
+})
+HISTORICAL_CONTEXT_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
+    "substantive_intent": NoulQuestion(
+        "Does this PR title, body, or author description state non-obvious behavioral requirements, edge-case "
+        "constraints, invariants, compatibility guarantees, or intentional design tradeoffs that matter when judging "
+        "whether code changes are correct?",
+        "Explains specific requirements, constraints, invariants, backwards-compatibility rules, or non-obvious "
+        "tradeoffs that affect defect evaluation.",
+        "Empty, boilerplate PR template/checklist, generic title/summary restating file names, or prose containing "
+        "no correctness-relevant constraints.",
+    ),
+})
+SUPPORTING_FILE_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
+    "relevant_to_diff": NoulQuestion(
+        "Is inspecting this supporting repository file likely necessary to verify the correctness, invariants, or "
+        "contracts of the changed diff?",
+        "Directly defines, consumes, configures, or tests interfaces, types, state, or invariants modified by the "
+        "diff.",
+        "Unrelated or generic utility whose contents are unlikely to affect whether the diff has a bug.",
+    ),
+    "relevance_score": ScoreQuestion([
+        "Not relevant to verifying the diff", "Tangentially related background only",
+        "Useful context on conventions or sibling behavior",
+        "Directly defines, calls, or tests modified interfaces or invariants",
+    ], "Rate how useful reading this supporting file is for verifying the changed diff."),
+})
+REVIEW_CONFIDENCE_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({"merge_readiness": ScoreQuestion(
+    REVIEW_CONFIDENCE_CRITERIA, "Rate how ready this reviewed change is to merge, given the review's confirmed "
+    "findings.",
+)})
+REVIEW_RISK_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
+    "change_risk": ChoiceQuestion(REVIEW_RISK_CRITERIA, REVIEW_RISK_INSTRUCTION),
+})
 
 MAX_SUPPORTING_CANDIDATES = 12
 MAX_SUPPORTING_HINTS = 3
@@ -88,6 +131,7 @@ _RISK_TIERS: Mapping[str, RiskTier] = {str(tier): tier for tier in RISK_TIER_WEI
 FAST_TIER_CROSS_FILE_MAX = 0.25
 FAST_TIER_RISK_SCORE_MAX = 2.0
 SKIP_TIER_RISK_SCORE_MAX = 1.0
+type Relation = Literal["import", "test"]
 
 
 @dataclass(frozen=True)
@@ -130,51 +174,46 @@ class TargetTriage:
 def allocate_weighted_calls(total: int, weights: Sequence[float], *, floor: int = 2) -> list[int]:
     """Allocate *total* tool calls proportionally to *weights* with Hamilton's largest-remainder method.
 
-    Guarantees exact sum == *total*, respects *floor* per slot whenever ``total >= floor * len(weights)``,
-    and falls back cleanly to uniform division when weights are uniform, invalid, or budget is tight.
+    The sum is exactly *total*, each slot gets *floor* when the budget allows, and uniform, invalid or
+    tight budgets divide evenly.
     """
     count = len(weights)
     if count <= 1:
         return [total] * count
-    cleaned = [float(w) for w in weights]
-    if floor < 0 or total <= floor * count or any(w <= 0 for w in cleaned) or len(set(cleaned)) == 1:
+    if total <= floor * count or min(weights) <= 0 or len(set(weights)) == 1:
         base, extra = divmod(total, count)
         return [base + (index < extra) for index in range(count)]
-    exact = [(total - floor * count) * (w / sum(cleaned)) for w in cleaned]
+    exact = [(total - floor * count) * (w / sum(weights)) for w in weights]
     shares = [floor + int(value) for value in exact]
-    order = sorted(range(count), key=lambda idx: (-(exact[idx] - int(exact[idx])), -cleaned[idx], idx))
+    order = sorted(range(count), key=lambda idx: (-(exact[idx] - int(exact[idx])), -weights[idx], idx))
     for idx in order[: total - sum(shares)]:
         shares[idx] += 1
     return shares
 
 
-def resolve_fast_phase_spec(
-    models: ModelPolicy,
-    system1_config: System1Config,
-    phase: Literal["review", "arbiter"],
-    *,
-    hosted: bool,
-) -> tuple[str, str | None, str | None] | None:
+def _merge_fast(override: FastPhase, file_fast: PhaseSettings) -> tuple[str | None, str | None, str | None]:
+    return (override.backend or file_fast.backend, override.model or file_fast.model,
+            override.effort or file_fast.reasoning_effort)
+
+
+def resolve_fast_phase_spec(models: ModelPolicy, system1_config: System1Config, phase: Literal["review", "arbiter"],
+                            *, hosted: bool) -> tuple[str, str | None, str | None] | None:
     """Resolve optional fast ``(backend, model, effort)`` for discovery or arbiter System 1 tier routing."""
-    if not system1_config.enabled:
-        return None
     override = system1_config.fast.review if phase == "review" else system1_config.fast.arbiter
     file_fast = PhaseSettings() if hosted else models.repo.phases.get(f"{phase}_fast", PhaseSettings())
-    eff_backend = override.backend or file_fast.backend
-    eff_model = override.model or file_fast.model
-    eff_effort = override.effort or file_fast.reasoning_effort
-    if not any((eff_backend, eff_model, eff_effort)):
+    backend, model, effort = _merge_fast(override, file_fast)
+    if not (system1_config.client.enabled and (backend or model or effort)):
         return None
     base_backend = models.backend(phase)
-    backend_name = eff_backend or base_backend
-    if hosted and backend_name != "pi":
-        from daydream.hosted_review import UnsupportedHostedPolicy
+    backend = backend or base_backend
+    if hosted and backend != "pi":
+        from daydream.hosted_review import UnsupportedHostedPolicy  # noqa: PLC0415 -- hosted-only refusal
 
         raise UnsupportedHostedPolicy(
             "Hosted review supports only Pi; select the supported operator policy without switching harnesses."
         )
-    model = eff_model or (models.model(phase) if backend_name == base_backend else None)
-    return backend_name, model, eff_effort or models.reasoning_effort(phase)
+    model = model or (models.model(phase) if backend == base_backend else None)
+    return backend, model, effort or models.reasoning_effort(phase)
 
 
 @dataclass(frozen=True)
@@ -182,42 +221,32 @@ class SupportingCandidate:
     """One confined unchanged repository file candidate for System 1 relevance scoring."""
 
     path: str
-    relation: Literal["import", "test"]
+    relation: Relation
     preview: str
 
 
+def _related_paths(repo: Path, changed_files: Sequence[str]) -> Iterator[tuple[str, Relation]]:
+    deadline = time.monotonic() + _CANDIDATE_SCAN_WALL_BUDGET_S
+    for changed_file in changed_files:
+        if time.monotonic() > deadline:
+            return
+        yield from ((path, "import") for path in direct_import_paths(repo, changed_file))
+        yield from ((path, "test") for path in conventional_test_paths(changed_file))
+
+
 def collect_supporting_candidates(
-    repo: Path,
-    changed_files: Sequence[str],
-    *,
-    max_candidates: int = MAX_SUPPORTING_CANDIDATES,
+    repo: Path, changed_files: Sequence[str], *, max_candidates: int = MAX_SUPPORTING_CANDIDATES,
     preview_bytes: int = SUPPORTING_PREVIEW_MAX_BYTES,
 ) -> list[SupportingCandidate]:
     """Collect bounded, confined unchanged neighbor files (direct imports and conventional tests)."""
-    changed_set = set(changed_files)
-    seen: set[str] = set()
-    results: list[SupportingCandidate] = []
-    deadline = time.monotonic() + _CANDIDATE_SCAN_WALL_BUDGET_S
-
-    def _try_add(path: str, relation: Literal["import", "test"]) -> bool:
-        if path in changed_set or path in seen:
-            return False
+    seen, results = set(changed_files), list[SupportingCandidate]()
+    for path, relation in _related_paths(repo, changed_files):
+        preview = None if path in seen else read_confined_utf8(repo, path, max_bytes=preview_bytes)
         seen.add(path)
-        preview = read_confined_utf8(repo, path, max_bytes=preview_bytes)
-        if preview is None:
-            return False
-        results.append(SupportingCandidate(path=path, relation=relation, preview=preview))
-        return len(results) >= max_candidates
-
-    for changed_file in changed_files:
-        if time.monotonic() > deadline:
-            break
-        for imported in direct_import_paths(repo, changed_file):
-            if _try_add(imported, "import"):
-                return results
-        for test_path in conventional_test_paths(changed_file):
-            if _try_add(test_path, "test"):
-                return results
+        if preview is not None:
+            results.append(SupportingCandidate(path, relation, preview))
+            if len(results) >= max_candidates:
+                break
     return results
 
 
@@ -225,8 +254,8 @@ def collect_supporting_candidates(
 class ReviewPrefetchHints:
     """Advisory System 1 pre-dispatch hints, target triage classifications, and risk priority scores."""
 
-    historical_context: dict[str, Any] | None = None
-    supporting_files_by_group: Mapping[frozenset[str], tuple[dict[str, Any], ...]] = field(default_factory=dict)
+    historical_context: dict[str, object] | None = None
+    supporting_files_by_group: Mapping[frozenset[str], tuple[dict[str, object], ...]] = field(default_factory=dict)
     target_triages: Mapping[str, TargetTriage] = field(default_factory=dict)
 
     def _risk_score(self, target_id: str) -> float:
@@ -241,17 +270,13 @@ class ReviewPrefetchHints:
 
     def group_priority(self, targets: Sequence[str], fallback_index: int) -> tuple[float, int]:
         """Priority key for ordering batches (highest max target risk first)."""
-        if not self.target_triages or not targets:
-            return (0.0, fallback_index)
-        return (-max(map(self._risk_score, targets)), fallback_index)
+        return (-max(map(self._risk_score, targets), default=0.0) if self.target_triages else 0.0, fallback_index)
 
     def group_weight(self, targets: Sequence[str]) -> float:
         """Risk-weighted tool-call budget weight for one batch (neutral medium weight when unscored)."""
-        tiers = [
-            "medium" if (triage := self.target_triages.get(target)) is None or triage.fallback else triage.risk_tier
-            for target in targets
-        ]
-        return max((RISK_TIER_WEIGHTS[tier] for tier in tiers), default=RISK_TIER_WEIGHTS["medium"])
+        triages = [self.target_triages.get(target) for target in targets]
+        return max((RISK_TIER_WEIGHTS["medium" if t is None or t.fallback else t.risk_tier] for t in triages),
+                   default=RISK_TIER_WEIGHTS["medium"])
 
     def is_fast_tier_group(self, targets: Sequence[str]) -> bool:
         """Whether every target in *targets* safely qualifies for a fast/low-effort discovery tier."""
@@ -260,89 +285,57 @@ class ReviewPrefetchHints:
             for target in targets
         )
 
-    def work_advisory_hints(self, targets: Sequence[str]) -> dict[str, Any] | None:
+    def work_advisory_hints(self, targets: Sequence[str]) -> dict[str, object] | None:
         """Build the bounded advisory hints payload for one investigation dispatch, or None."""
         target_set = frozenset(targets)
         # Follow-up work holds a subset of its parent group's targets; reuse matching parent hints.
-        supporting = self.supporting_files_by_group.get(target_set) or next(
-            (hints for group, hints in self.supporting_files_by_group.items() if target_set and target_set <= group),
-            (),
-        )
+        supporting = next((hints for group, hints in self.supporting_files_by_group.items()
+                           if target_set and target_set <= group), ())
         hints = {"historical_context": self.historical_context, "supporting_files": list(supporting)}
         return {key: value for key, value in hints.items() if value} or None
 
 
-def _partition_targets(
-    target_diffs: Mapping[str, tuple[str, str]], precomputed: Mapping[str, TargetTriage] | None = None,
-) -> tuple[dict[str, TargetTriage], list[tuple[str, str]], list[tuple[object, Mapping[str, DecisionQuestion]]]]:
-    """Separate precomputed/hard-denied targets from targets queued for System 1 triage."""
-    triages: dict[str, TargetTriage] = {}
-    scored: list[tuple[str, str]] = []
-    for target_id, (file_path, _diff) in target_diffs.items():
-        if precomputed is not None and target_id in precomputed:
-            triages[target_id] = precomputed[target_id]
-        elif path_is_hard_denied(file_path):
-            triages[target_id] = TargetTriage(
-                target_id, file_path, PRIORITY_MAX_RISK, "high_critical", hard_denied=True,
-            )
-        else:
-            scored.append((target_id, file_path))
-    items: list[tuple[object, Mapping[str, DecisionQuestion]]] = [
-        ({"path": path, "diff": target_diffs[tid][1]}, TARGET_TRIAGE_QUESTIONS) for tid, path in scored
-    ]
-    return triages, scored, items
-
-
 def _triage_from_outcome(target_id: str, file_path: str, outcome: DecisionOutcome) -> TargetTriage:
-    neutral = TargetTriage(target_id, file_path, UNSCORED_NEUTRAL_RISK, "medium", fallback=True)
-    flagged = TargetTriage(target_id, file_path, PRIORITY_MAX_RISK, "high_critical", injection_flagged=True)
-    match outcome:
-        case FallbackError():
-            return neutral
-        case Abstained():
-            return replace(flagged, model=outcome.response.model)
-        case Decided() if injection_detected(outcome):
-            return replace(flagged, model=outcome.response.model)
-        case Decided():
-            p_non_behavioral = outcome.noul("non_behavioral")
-            risk, tier = outcome.score("defect_risk"), outcome.choice("risk_tier")
-            if risk is None and p_non_behavioral is None:
-                return replace(neutral, model=outcome.response.model)
-            return TargetTriage(
-                target_id, file_path, risk.score if risk is not None else (1.0 - (p_non_behavioral or 0.0)) * 4.0,
-                _RISK_TIERS.get(tier.choice, "medium") if tier is not None else "medium",
-                p_non_behavioral, outcome.noul("cross_file_contract"), model=outcome.response.model,
-            )
-        case _:
-            assert_never(outcome)
+    if isinstance(outcome, FallbackError):
+        return TargetTriage(target_id, file_path, UNSCORED_NEUTRAL_RISK, "medium", fallback=True)
+    model = outcome.response.model
+    if (decided := usable(outcome)) is None:
+        return TargetTriage(target_id, file_path, PRIORITY_MAX_RISK, "high_critical", injection_flagged=True,
+                            model=model)
+    p_non_behavioral, risk = decided.noul("non_behavioral"), decided.score("defect_risk")
+    if risk is None and p_non_behavioral is None:
+        return TargetTriage(target_id, file_path, UNSCORED_NEUTRAL_RISK, "medium", fallback=True, model=model)
+    tier = decided.choice("risk_tier")
+    return TargetTriage(
+        target_id, file_path, risk.score if risk is not None else (1.0 - (p_non_behavioral or 0.0)) * 4.0,
+        "medium" if tier is None else _RISK_TIERS.get(tier.choice, "medium"),
+        p_non_behavioral, decided.noul("cross_file_contract"), model=model,
+    )
 
 
 async def triage_targets(
-    *,
-    client: System1Client,
-    target_diffs: Mapping[str, tuple[str, str]],
-    session_id: str | None = None,
-    remaining_s: float | None = None,
+    *, client: System1Client, target_diffs: TargetDiffs, session_id: str | None = None,
 ) -> tuple[dict[str, TargetTriage], tuple[DecisionUsage, ...]]:
-    """Score non-hard-denied targets in one parallel pass; return triages plus any unbilled usage."""
-    ready = client.with_remaining_budget(remaining_s)
-    if ready is None:
-        return {}, ()
-    triages, scored, items = _partition_targets(target_diffs)
+    """Triage every target in one parallel pass (hard-denied ones without a call).
+
+    Returns the triages (empty when none scored) and the usage left unbilled when no recorder is active.
+    """
+    triages = {tid: TargetTriage(tid, path, PRIORITY_MAX_RISK, "high_critical", hard_denied=True)
+               for tid, (path, _) in target_diffs.items() if path_is_hard_denied(path)}
+    scored = [(tid, path, diff) for tid, (path, diff) in target_diffs.items() if tid not in triages]
+    items: list[DecisionItem] = [({"path": path, "diff": diff}, TARGET_TRIAGE_QUESTIONS) for _, path, diff in scored]
     has_recorder = get_current_recorder() is not None
-    outcomes = await ready.evaluate_many(items, session_id=session_id, record_usage=has_recorder)
-    for (target_id, file_path), outcome in zip(scored, outcomes, strict=True):
+    outcomes = await client.evaluate_many(items, session_id=session_id, record_usage=has_recorder)
+    for (target_id, file_path, _), outcome in zip(scored, outcomes, strict=True):
         triages[target_id] = _triage_from_outcome(target_id, file_path, outcome)
-    pending = () if has_recorder else tuple(o.response.usage for o in outcomes if isinstance(o, Decided | Abstained))
-    return triages, pending
+    pending = () if has_recorder else tuple(o.response.usage for o in outcomes if not isinstance(o, FallbackError))
+    return (triages if any(not t.fallback for t in triages.values()) else {}), pending
 
 
-def _historical_hint(outcomes: Mapping[str, DecisionOutcome]) -> dict[str, Any] | None:
-    fields = {
-        name: {"substantive": p >= HISTORICAL_SUBSTANTIVE_THRESHOLD, "probability": round(p, 4)}
-        for name, outcome in outcomes.items()
-        if (decided := usable(outcome)) is not None and (p := decided.noul("substantive_intent")) is not None
-    }
+def _historical_hint(outcomes: Mapping[str, DecisionOutcome]) -> dict[str, object] | None:
+    fields = {name: {"substantive": p >= HISTORICAL_SUBSTANTIVE_THRESHOLD, "probability": round(p, 4)}
+              for name, outcome in outcomes.items()
+              if (decided := usable(outcome)) is not None and (p := decided.noul("substantive_intent")) is not None}
     if not fields:
         return None
     substantive = any(entry["substantive"] for entry in fields.values())
@@ -350,16 +343,15 @@ def _historical_hint(outcomes: Mapping[str, DecisionOutcome]) -> dict[str, Any] 
 
 
 def _rank_supporting(
-    groups: Sequence[tuple[str, ...]], scored: Sequence[tuple[int, SupportingCandidate, DecisionOutcome]],
-) -> dict[frozenset[str], tuple[dict[str, Any], ...]]:
+    groups: Sequence[TargetDiffs], scored: Sequence[tuple[int, SupportingCandidate, DecisionOutcome]],
+) -> dict[frozenset[str], tuple[dict[str, object], ...]]:
     ranked: dict[int, list[tuple[float, float, SupportingCandidate]]] = {}
     for group_idx, candidate, outcome in scored:
         decided = usable(outcome)
         p = None if decided is None else decided.noul("relevant_to_diff")
-        if decided is None or p is None or p < SUPPORTING_RELEVANCE_THRESHOLD:
-            continue
-        score = decided.score("relevance_score")
-        ranked.setdefault(group_idx, []).append((p * 3.0 if score is None else score.score, p, candidate))
+        if decided is not None and p is not None and p >= SUPPORTING_RELEVANCE_THRESHOLD:
+            score = decided.score("relevance_score")
+            ranked.setdefault(group_idx, []).append((p * 3.0 if score is None else score.score, p, candidate))
     return {
         frozenset(groups[idx]): tuple(
             {"path": candidate.path, "relation": candidate.relation, "relevance": round(p, 4)}
@@ -370,47 +362,75 @@ def _rank_supporting(
 
 
 async def prepare_review_prefetch_hints(
-    *,
-    client: System1Client,
-    repo: Path,
-    target_diffs: Mapping[str, tuple[str, str]],
-    groups: Sequence[tuple[str, ...]],
-    historical_fields: Mapping[str, bytes],
-    session_id: str | None = None,
-    remaining_s: float | None = None,
-    precomputed_triages: Mapping[str, TargetTriage] | None = None,
+    *, client: System1Client, repo: Path, groups: Sequence[TargetDiffs], historical_fields: Mapping[str, bytes],
+    session_id: str | None = None, target_triages: Mapping[str, TargetTriage] | None = None,
 ) -> ReviewPrefetchHints:
-    """Evaluate targets, historical context, and supporting files in one parallel System 1 pass."""
-    ready = client.with_remaining_budget(remaining_s)
-    if ready is None:
-        return ReviewPrefetchHints()
-    excerpts = [(
-        list(dict.fromkeys(target_diffs[t][0] for t in group if t in target_diffs)),
-        truncate_utf8_to_budget("\n".join(target_diffs[t][1] for t in group if t in target_diffs),
-                                GROUP_DIFF_EXCERPT_MAX_BYTES),
-    ) for group in groups]
+    """Score historical context and supporting files of budget-clamped groups in one parallel System 1 pass."""
+    excerpts = [(list(dict.fromkeys(path for path, _ in group.values())),
+                 truncate_utf8_to_budget("\n".join(diff for _, diff in group.values()), GROUP_DIFF_EXCERPT_MAX_BYTES))
+                for group in groups]
     # Discover confined supporting candidates off the event loop so timers/host tools stay responsive.
     candidates = await anyio.to_thread.run_sync(
-        lambda: [collect_supporting_candidates(repo, files) for files, _ in excerpts],
-    )
+        lambda: [collect_supporting_candidates(repo, files) for files, _ in excerpts])
     slots = [(idx, candidate) for idx, group_candidates in enumerate(candidates) for candidate in group_candidates]
-    triages, scored, items = _partition_targets(target_diffs, precomputed_triages)
     # Author text stays host-side; only advisory scores surface.
-    historical = {
-        name: truncate_utf8_to_budget(raw.decode("utf-8", errors="replace"), HISTORICAL_EXCERPT_MAX_BYTES)
-        for name, raw in sorted(historical_fields.items()) if raw
-    }
-    items += [({"field": name, "text": text}, HISTORICAL_CONTEXT_QUESTIONS) for name, text in historical.items()]
-    items += [({
-        "changed_files": excerpts[idx][0], "diff_excerpt": excerpts[idx][1], "supporting_file": candidate.path,
-        "relation": candidate.relation, "supporting_preview": candidate.preview,
-    }, SUPPORTING_FILE_QUESTIONS) for idx, candidate in slots]
-    outcomes = iter(await ready.evaluate_many(items, session_id=session_id))
-    for target_id, file_path in scored:
-        triages[target_id] = _triage_from_outcome(target_id, file_path, next(outcomes))
+    historical = {name: truncate_utf8_to_budget(raw.decode("utf-8", errors="replace"), HISTORICAL_EXCERPT_MAX_BYTES)
+                  for name, raw in sorted(historical_fields.items()) if raw}
+    items: list[DecisionItem] = [({"field": name, "text": text}, HISTORICAL_CONTEXT_QUESTIONS)
+                                 for name, text in historical.items()]
+    items += [({"changed_files": excerpts[idx][0], "diff_excerpt": excerpts[idx][1], "supporting_file": candidate.path,
+                "relation": candidate.relation, "supporting_preview": candidate.preview}, SUPPORTING_FILE_QUESTIONS)
+              for idx, candidate in slots]
+    outcomes = iter(await client.evaluate_many(items, session_id=session_id))
     historical_hint = _historical_hint({name: next(outcomes) for name in historical})
     supporting = _rank_supporting(groups, [(idx, candidate, next(outcomes)) for idx, candidate in slots])
-    has_scored = any(not triage.fallback for triage in triages.values())
-    return ReviewPrefetchHints(historical_hint, supporting, triages if has_scored else {})
+    return ReviewPrefetchHints(historical_hint, supporting, target_triages or {})
 
 
+# --- Review-level confidence (#2043) and risk (#2050) scoring ---
+
+
+async def _score_review[A: (ScoreAnswer, ChoiceAnswer)](
+    client: System1Client, packet: Mapping[str, object], questions: Mapping[str, DecisionQuestion],
+    extract: Callable[[Decided], A | None], *, session_id: str | None, remaining_s: float | None,
+) -> tuple[A, dict[str, object]] | None:
+    """Evaluate one standalone review-level scorer and return ``(answer, sealed_meta)`` or ``None``."""
+    label = next(iter(questions))
+    if (ready := client.with_remaining_budget(remaining_s)) is None:
+        logger.warning("daydream system1: %s skipped (remaining budget exhausted)", label)
+        return None
+    outcome = await ready.evaluate(packet, questions, phase=DaydreamPhase.CHALLENGE, session_id=session_id)
+    decided = usable(outcome)
+    if decided is None or (answer := extract(decided)) is None:
+        reason = outcome.reason if isinstance(outcome, FallbackError) else "refused, injection-flagged or missing"
+        logger.warning("daydream system1: %s unusable (%s)", label, reason)
+        return None
+    return answer, {"model": decided.response.model, "injection_probability": decided.noul(INJECTION_QUESTION_KEY),
+                    "usage": decided.response.usage.to_usage_dict(),
+                    **({"probabilities": dict(answer.probabilities)} if answer.probabilities else {})}
+
+
+async def score_review_confidence(
+    *, client: System1Client, packet: Mapping[str, object], session_id: str | None = None,
+    remaining_s: float | None = None,
+) -> tuple[int, dict[str, object]] | None:
+    """Score merge readiness (0-4) with System 1 and return ``(score, calibration_meta)`` or ``None``."""
+    scored = await _score_review(client, packet, REVIEW_CONFIDENCE_QUESTIONS, lambda d: d.score("merge_readiness"),
+                                 session_id=session_id, remaining_s=remaining_s)
+    if scored is None:
+        return None
+    answer, meta = scored
+    return max(0, min(4, math.floor(answer.score + 0.5))), {**meta, "score": answer.score}
+
+
+async def score_review_risk(
+    *, client: System1Client, packet: Mapping[str, object], session_id: str | None = None,
+    remaining_s: float | None = None,
+) -> tuple[str, dict[str, object]] | None:
+    """Rate inherent change risk with System 1 and return ``(level, calibration_meta)`` or ``None``."""
+    scored = await _score_review(client, packet, REVIEW_RISK_QUESTIONS, lambda d: d.choice("change_risk"),
+                                 session_id=session_id, remaining_s=remaining_s)
+    if scored is None:
+        return None
+    answer, meta = scored
+    return answer.choice, {**meta, "choice": answer.choice}

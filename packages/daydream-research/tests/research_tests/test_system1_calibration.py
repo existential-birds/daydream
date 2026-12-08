@@ -18,7 +18,8 @@ from daydream_research.system1_cases import (
 )
 
 from daydream.config import DEFAULT_SYSTEM1_MODEL
-from daydream.system1_questions import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS, TARGET_TRIAGE_QUESTIONS
+from daydream.review_system1 import TARGET_TRIAGE_QUESTIONS
+from daydream.system1_triage import CLAIM_TRIAGE_QUESTIONS, CROSS_ASSIGNMENT_QUESTIONS
 from research_tests.harness.cli import cli_main
 from research_tests.harness.record_projection import projection_run
 from tests.harness.dataset import run_record
