@@ -36,9 +36,13 @@ from daydream.evidence.models import DaydreamPhase
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
 from daydream.retry import classify_failure
 from daydream.review_budget import BudgetExhausted
-from tests.harness.fake_cli_process import FakeCliProcess, install_fake_cli_process, patch_stall_when_blocked
+from tests.harness.fake_cli_process import (
+    FakeCliProcess,
+    install_fake_cli_process,
+    patch_stall_when_blocked,
+    replay_process,
+)
 from tests.harness.pi_replay import make_mock_process, make_mock_process_from_fixture
-from tests.harness.process_replay import replay_process
 from tests.harness.trajectory import make_recorder
 from tools.harbor_export.harbor import export_views
 

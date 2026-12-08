@@ -47,8 +47,9 @@ from daydream.prompts import grounding
 from daydream.repo_config import StrictModel
 from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger
-from tests.harness.claude_provider import MODEL, LoopbackProvider, Turn, claude_cli_env, tool
-from tests.harness.claude_sdk import (
+from tests.harness.claude_provider import (
+    MODEL,
+    LoopbackProvider,
     MockAssistantMessage,
     MockResultMessage,
     MockTextBlock,
@@ -56,8 +57,11 @@ from tests.harness.claude_sdk import (
     MockToolResultBlock,
     MockToolUseBlock,
     MockUserMessage,
+    Turn,
+    claude_cli_env,
     patch_claude_sdk,
     scripted_client,
+    tool,
 )
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, init_repo, write_and_stage

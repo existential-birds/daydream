@@ -44,10 +44,16 @@ from daydream.output_schema import strict_model_schema
 from daydream.retry import FailureClass, classify_failure
 from daydream.review_budget import BudgetLedger, ReasonCode
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from tests.harness.codex_replay import make_mock_process, make_mock_process_from_fixture
-from tests.harness.fake_cli_process import FakeCliProcess, ImmediateStdout, _ObservedStdout
+from tests.harness.fake_cli_process import (
+    FakeCliProcess,
+    ImmediateStdout,
+    _ObservedStdout,
+    make_mock_process,
+    make_mock_process_from_fixture,
+    make_request,
+    replay_process,
+)
 from tests.harness.git_helpers import git as _git
-from tests.harness.process_replay import make_request, replay_process
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:

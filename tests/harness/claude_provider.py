@@ -1,11 +1,11 @@
-"""Offline Anthropic-compatible streaming provider for the real bundled Claude CLI.
+"""Claude doubles: an offline Anthropic-compatible provider for the real bundled CLI, and scripted SDK clients.
 
-``LoopbackProvider`` records every ``/v1/messages`` request body and answers each
-from the test's ``respond`` script with a tool use, text, or a non-retryable HTTP
-error (retryable statuses would trigger the CLI's own backoff). A failure inside
-``respond`` is answered with HTTP 400 and re-raised when serving ends. ``claude_cli_env``
-replaces the ambient Claude/Anthropic environment with a hermetic one pointing at
-the provider; the ordinary SDK route merges ``os.environ``, so both routes see it.
+``LoopbackProvider`` records every ``/v1/messages`` body and answers each from the test's
+``respond`` script with a tool use, text, or a non-retryable HTTP error (retryable statuses
+would trigger the CLI's own backoff). A failure inside ``respond`` is answered with HTTP 400
+and re-raised when serving ends. ``claude_cli_env`` replaces the ambient Claude/Anthropic
+environment with a hermetic one pointing at the provider. The ``Mock*`` names subclass the
+SDK dataclasses ClaudeBackend dispatches on, only adding defaults.
 """
 
 from __future__ import annotations
@@ -14,17 +14,76 @@ import json
 import os
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
+from claude_agent_sdk import types as sdk
+
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
     from pathlib import Path
 
     import pytest
 
 MODEL = "claude-haiku-4-5-20251001"
+MockTextBlock, MockThinkingBlock, MockToolResultBlock = sdk.TextBlock, sdk.ThinkingBlock, sdk.ToolResultBlock
+
+
+@dataclass
+class MockToolUseBlock(sdk.ToolUseBlock):
+    input: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass
+class MockAssistantMessage(sdk.AssistantMessage):
+    content: list[sdk.ContentBlock] = field(default_factory=list)
+    model: str = ""
+
+
+@dataclass
+class MockUserMessage(sdk.UserMessage):
+    content: list[sdk.ContentBlock] = field(default_factory=list)
+
+
+@dataclass
+class MockResultMessage(sdk.ResultMessage):
+    subtype: str = "success"
+    duration_ms: int = 0
+    duration_api_ms: int = 0
+    is_error: bool = False
+    num_turns: int = 1
+    session_id: str = ""  # empty suppresses continuation
+    total_cost_usd: float | None = 0.001
+
+
+def patch_claude_sdk(monkeypatch: pytest.MonkeyPatch, client_class: type) -> None:
+    """Patch the SDK client ClaudeBackend constructs, for this test only."""
+    monkeypatch.setattr("daydream.backends.claude.ClaudeSDKClient", client_class)
+
+
+def scripted_client(messages: Sequence[object], *, captured: dict[str, object] | None = None) -> type:
+    """A client class yielding messages in order; ``captured`` records "options" and the queried "prompt"."""
+    capture = {} if captured is None else captured
+
+    class _ScriptedClient:
+        def __init__(self, options: object = None) -> None:
+            self.options = capture["options"] = options
+
+        async def __aenter__(self) -> _ScriptedClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def query(self, prompt: str) -> None:
+            capture["prompt"] = prompt
+
+        async def receive_response(self) -> AsyncIterator[object]:
+            for message in messages:
+                yield message
+
+    return _ScriptedClient
 
 
 @dataclass(frozen=True)
@@ -67,8 +126,7 @@ class LoopbackProvider:
     def __init__(self, respond: Callable[[dict[str, Any]], Turn]) -> None:
         self.requests: list[dict[str, Any]] = []
         self.failures: list[BaseException] = []
-        provider = self
-        lock = threading.Lock()
+        provider, lock = self, threading.Lock()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args: object) -> None:
@@ -78,8 +136,7 @@ class LoopbackProvider:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 if "count_tokens" in self.path:
                     # A realistic estimate keeps the CLI's own output limits meaningful.
-                    self._send(200, "application/json", json.dumps(
-                        {"input_tokens": len(json.dumps(body)) // 3}).encode())
+                    self._send(200, "application/json", json.dumps({"input_tokens": len(json.dumps(body)) // 3}))
                     return
                 with lock:
                     provider.requests.append(body)
@@ -91,17 +148,17 @@ class LoopbackProvider:
                     turn = Turn(error_status=400)
                 if turn.error_status is not None:
                     self._send(turn.error_status, "application/json", json.dumps({
-                        "type": "error", "error": {"type": "invalid_request_error", "message": "fixture failure"},
-                    }).encode())
+                        "type": "error", "error": {"type": "invalid_request_error", "message": "fixture failure"}}))
                     return
                 self._send(200, "text/event-stream", _events(turn, index))
 
-            def _send(self, status: int, kind: str, data: bytes) -> None:
+            def _send(self, status: int, kind: str, data: bytes | str) -> None:
+                payload = data.encode() if isinstance(data, str) else data
                 self.send_response(status)
                 self.send_header("Content-Type", kind)
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(data)
+                self.wfile.write(payload)
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self._server.server_port}"
@@ -126,11 +183,10 @@ def claude_cli_env(monkeypatch: pytest.MonkeyPatch, provider: LoopbackProvider, 
         if key.startswith(("ANTHROPIC", "CLAUDE")) and key != "CLAUDE_CONFIG_DIR":
             monkeypatch.delenv(key)
     home.mkdir(parents=True, exist_ok=True)
-    environment = {
+    for key, value in {
         "HOME": str(home), "ANTHROPIC_API_KEY": "loopback-fixture-key", "ANTHROPIC_BASE_URL": provider.url,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "IS_SANDBOX": "1",
         "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
-    }
-    for key, value in environment.items():
+    }.items():
         monkeypatch.setenv(key, value)
     return dict(os.environ)

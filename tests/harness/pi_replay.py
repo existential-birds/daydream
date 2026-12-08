@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from tests.harness.process_replay import bind_replay
+from tests.harness.fake_cli_process import bind_replay
 
 FIXTURES_DIR = Path(__file__).parent.parent / "fixtures" / "pi_jsonl"
 
