@@ -114,7 +114,6 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     assert (provenance["attempt_id"], provenance["job_id"], provenance["external_trace_id"]) == (
         "cap-att-1", "cap-job-1", "f" * 32)
     assert (provenance["producer"]["commit"], provenance["producer"]["wheel_sha256"]) == ("capcommit123", "b" * 64)
-    assert raw["original_task"]["status"] == "available"
     diagnostics = provenance["collection_diagnostics"]
     assert {name: diagnostics[name] for name in ("test-verdict.json", "fix-outcomes.json", "merged-items.json")} == {
         "test-verdict.json": {"status": "failed", "reason": "malformed_json", "raw_text": too_deep},
@@ -128,10 +127,12 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     assert not {"skill", "per_stack_review_backend", "per_stack_review_model"} & effective.keys()
     assert "per_stack_review" not in effective["phases"]
     documents = raw["trajectories"]["value"]["documents"]
-    assert any(tool["tool_call_id"] == "failed-tool" for document in documents
-               for step in evidence_document_view(document)["steps"] for tool in step.get("tool_calls", []))
-    task = raw["original_task"]["value"]
-    assert (task["diff"], task["analyzed_revision"]["head_sha"]) == (original_diff, original_head)
+    views: list[dict[str, Any]] = [evidence_document_view(document) for document in documents]
+    assert any(tool["tool_call_id"] == "failed-tool" for view in views
+               for step in view["steps"] for tool in step.get("tool_calls", []))
+    task = raw["original_task"]
+    assert (task["status"], task["value"]["diff"], task["value"]["analyzed_revision"]["head_sha"]) == (
+        "available", original_diff, original_head)
     assert all(document["session_id"] == raw["run_id"] for document in documents)
 
     assert_failed_pipeline_fails_hosted_record(repo, sealed, original_head)

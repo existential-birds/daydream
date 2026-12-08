@@ -307,7 +307,8 @@ def _assert_publication(transport: _Transport, head: str) -> tuple[dict[str, Any
 def _assert_standalone_plan_matches(repo: Path, base: str, sealed: dict[str, Any]) -> None:
     # The standalone program plans the same change exactly as the flow's review step did.
     git(repo, "checkout", "requested")
-    standalone = asyncio.run(run_committed_review(CommittedReviewRequest(repo, base, spec=RunSpec()))).to_dict()
+    standalone: dict[str, Any] = asyncio.run(
+        run_committed_review(CommittedReviewRequest(repo, base, spec=RunSpec()))).to_dict()
     # Durations carved from the monotonic clock differ by rounding alone.
     assert standalone["settings"]["limits"] == pytest.approx(sealed["settings"]["limits"])
     unbound = {"historical_context", "limits"}
