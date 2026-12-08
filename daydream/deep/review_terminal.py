@@ -8,7 +8,7 @@ from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Literal, NotRequired, TypedDict
 
-from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, with_config
+from pydantic import AfterValidator, ConfigDict, Field, JsonValue, TypeAdapter, with_config
 
 from daydream import review_planning
 from daydream.agent import console
@@ -55,6 +55,7 @@ from daydream.run_context import current_run_context, resolve_run_context
 from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from daydream.committed_review_model import SealedReview
@@ -99,11 +100,11 @@ class _Items(TypedDict):
 _ITEMS = TypeAdapter(_Items)
 
 
-def _load_canonical_items(repo: Path, path: Path) -> list[dict[str, object]]:
+def _load_canonical_items(repo: Path, path: Path) -> list[dict[str, JsonValue]]:
     """Read merged items; raise on any malformed or unconfined record, never normalizing it away."""
     payload = json.loads(path.read_text(encoding="utf-8"))
     _ITEMS.validate_python(payload)
-    items: list[dict[str, object]] = payload["items"]
+    items: list[dict[str, JsonValue]] = payload["items"]
     if not all(git_observed_path_is_confined(repo, str(item["file"]), allow_leaf_symlink=True) for item in items):
         raise ValueError("a finding path is not a confined repository path")
     return items
@@ -253,11 +254,11 @@ def _print_outcome(sealed: SealedReview, delivered: int) -> None:
 
 def _seal(
     ctx: DeepRun, program: ReviewProgram, pipeline_state: str, stop: StopRecord | None
-) -> tuple[SealedReview, list[dict[str, object]]]:
+) -> tuple[SealedReview, list[dict[str, JsonValue]]]:
     """Seal coverage once; a failed pipeline is run-wide unfinished evidence, and unusable items fail analysis."""
     if pipeline_state == "failed":
         program.fail(stop or StopRecord(code=ReasonCode.UNEXPECTED_ANALYSIS_FAILURE, owner="pipeline"))
-    items: list[dict[str, object]] = []
+    items: list[dict[str, JsonValue]] = []
     projection_valid = not program.review.targets
     if not projection_valid:
         try:
@@ -308,7 +309,7 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
     return failed if ctx.input.findings_out is None or not handed_over else _export_findings(ctx, items) or failed
 
 
-def _export_findings(ctx: DeepRun, items: list[dict[str, object]]) -> int:
+def _export_findings(ctx: DeepRun, items: list[dict[str, JsonValue]]) -> int:
     """Write the poster's artifact for the captured PR; without a captured PR the export fails."""
     out, pr, terminal = ctx.input.findings_out, ctx.input.analyzed_pr, ctx.review.terminal
     if pr is None or out is None or terminal is None:
@@ -332,7 +333,7 @@ def review_git(work: WorkContext) -> GitRepo:
     return captured.git if captured is not None and captured.root == work.repo else GitRepo(work.repo)
 
 
-def findings_from_items(items: list[dict[str, object]]) -> list[ReviewFinding]:
+def findings_from_items(items: Sequence[Mapping[str, object]]) -> list[ReviewFinding]:
     """The postable findings of canonical items; an item without a file path has none."""
     return [finding for item in items if (finding := ReviewFinding.from_item(item)) is not None]
 

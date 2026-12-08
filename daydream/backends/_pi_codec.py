@@ -378,7 +378,7 @@ class PiStream:
         return (self._active != 0 or self.finish_reason in {None, "aborted", "length", "error"} or not self._turns
                 or not self._settled or (self.binding is not None and not self._ready))
 
-    def _result(self, structured: object) -> ResultEvent:
+    def _result(self, structured: JsonValue) -> ResultEvent:
         persist = self.request.persist_session and self.session_id and self.finish_reason != "error"
         return ResultEvent(structured_output=structured, model_name=self._model, provider_name=self._provider,
                            continuation=ContinuationToken("pi", {"session_id": self.session_id}) if persist else None,

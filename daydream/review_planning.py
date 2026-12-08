@@ -1,6 +1,7 @@
 """Plan one committed review on caller-owned backends: settings, native bindings, targets and the schedule."""
 from __future__ import annotations
 
+import json
 import math
 import os
 from dataclasses import dataclass
@@ -188,7 +189,7 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
         settings["operator_instructions"] = dict(plan.operator.descriptor)
     schedule = Schedule(review, backends, settings, plan, system1,
                         Window(plan.started, finish - FINALIZATION_S, tool_calls, batches))
-    immutable = None if plan.immutable_input is None else plan.immutable_input.to_dict()
+    immutable: JsonObject | None = None if plan.immutable_input is None else json.loads(plan.immutable_input.json_text)
     return ReviewProgram(review, schedule, settings, backends, finish, immutable)
 
 

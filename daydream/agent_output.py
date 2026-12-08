@@ -9,6 +9,7 @@ from daydream.json_utils import extract_json, extract_json_by_schema, validates_
 
 if TYPE_CHECKING:
     from daydream.backends import ContinuationToken
+    from daydream.json_utils import JsonSchema
     from daydream.review_budget import StopRecord
 
 
@@ -46,7 +47,7 @@ def stop_of(outcome: AgentOutcome) -> StopRecord | None:
     return outcome.stop if isinstance(outcome, Stopped) else None
 
 
-def _salvageable(value: object, schema: dict[str, object]) -> bool:
+def _salvageable(value: object, schema: JsonSchema) -> bool:
     """Full validity, or an object carrying every required key with a list in each required array slot.
 
     Nested records are validated downstream by the callers that accept salvage.
@@ -56,7 +57,7 @@ def _salvageable(value: object, schema: dict[str, object]) -> bool:
     required, properties = schema.get("required"), schema.get("properties")
     slots = properties if isinstance(properties, dict) else {}
     return isinstance(value, dict) and isinstance(required, list) and all(
-        key in value and (isinstance(value[key], list) or not _array_slot(slots.get(key))) for key in required)
+        key in value and (isinstance(value[key], list) or not _array_slot(slots.get(str(key)))) for key in required)
 
 
 def _array_slot(prop: object) -> bool:
@@ -67,7 +68,7 @@ def _array_slot(prop: object) -> bool:
 class OutputPolicy:
     """The caller's existing validation policy: a staged (committed) dispatch admits only a complete valid root."""
 
-    schema: dict[str, object]
+    schema: JsonSchema
     validate: bool
     require_full_schema: bool
     staged: bool

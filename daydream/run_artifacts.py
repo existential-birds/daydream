@@ -26,7 +26,7 @@ from daydream.run_spec import FindingsExportMode, LocalReviewMode
 from daydream.ui import print_error
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from daydream.artifacts.models import ArtifactTreeSnapshot, PrivateWorkspaceOwner, TrajectoryOutputRoute
     from daydream.artifacts.session import ArtifactSession
@@ -130,7 +130,7 @@ _FLOW_PHASES: dict[DaydreamRunFlow, tuple[str, RunPhaseCapabilities]] = {
 
 def open_recorder(
     session: RunSession, run_artifacts: RunArtifacts, flow_kind: DaydreamRunFlow,
-    *, immutable_input: dict[str, object] | None = None,
+    *, immutable_input: Mapping[str, object] | None = None,
 ) -> EvidenceRecorder:
     """Open every flow's recorder inside the run's artifact session, freezing its manifest identity once.
 

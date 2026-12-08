@@ -7,7 +7,7 @@ import json
 import re
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from daydream.json_utils import atomic_write_json
 from daydream.redaction import redact_structured_text, redact_value
@@ -65,21 +65,22 @@ def retain_author_context(deep: Path, body: str | None, head_sha: str | None) ->
     } if body else None)
 
 
-def _read_json(path: Path, failures: list[str]) -> object:
+def _read_json(path: Path, failures: list[str]) -> JsonValue:
     """One bounded, redacted artifact, or ``None`` with its name recorded as a failure."""
     try:
         if path.stat().st_size > REPORT_INPUT_MAX_BYTES:
             failures.append(path.name)
             return None
-        return redact_value(json.loads(path.read_text(encoding="utf-8")))
+        loaded: JsonValue = json.loads(path.read_text(encoding="utf-8"))
+        return redact_value(loaded)
     except (OSError, UnicodeError, ValueError, RecursionError):
         failures.append(path.name)
         return None
 
 
-def _budgeted(verification: dict[str, object]) -> tuple[dict[str, object], list[str]]:
+def _budgeted(verification: dict[str, JsonValue]) -> tuple[dict[str, JsonValue], list[str]]:
     """Keep test and remote-CI identity first, omitting whatever exceeds the evidence budget."""
-    retained: dict[str, object] = {}
+    retained: dict[str, JsonValue] = {}
     omitted: list[str] = []
     size = 0
     for name in sorted(verification, key=lambda name: (_PRIORITY.get(name, 2), name)):

@@ -268,7 +268,7 @@ def build_review_summary(sealed: SealedReview, *, models: ModelPolicy, recorder:
     stops = Counter(entry.stop.code for entry in entries
                     if entry.stop is not None and entry.stop.code in BUDGET_REASON_CODES)
     retried = None if recorder is None else Counter(
-        str(FailureClass(summary["retry_failure_class"])) for summary in recorder.invocation_summaries()
+        str(FailureClass(str(summary["retry_failure_class"]))) for summary in recorder.invocation_summaries()
         if summary.get("phase") in SUMMARY_PHASES.values() and "retry_failure_class" in summary)
     policy = settings.get("assignment_policy")
     return ReviewSummary.model_validate({

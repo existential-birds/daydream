@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-JsonSchema = dict[str, object]
+from pydantic import JsonValue
+
+JsonSchema = dict[str, JsonValue]
 """A strict structured-output schema, as ``output_schema.strict_model_schema`` renders it."""
 
 _UMASK_LOCK = threading.Lock()

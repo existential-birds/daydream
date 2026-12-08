@@ -261,8 +261,9 @@ async def _fix(run: DeepRun) -> int:
     assert run.review.terminal is not None, "the fix gate follows the sealed review"
     items = copy.deepcopy(run.review.terminal.items)
     stamp_item_uids(items)
+    ordered = severity_sorted(items)
     return await run_fix_loop(FixRun(session=run.session, dd=run.input.dd, reviewed=frozenset(run.input.changed_files),
-                                     items=severity_sorted(items)))
+                                     items=ordered))
 
 
 async def _review_steps(run: DeepRun) -> int:
@@ -285,7 +286,7 @@ async def _plan(run: DeepRun, captured: _Captured, recorder_id: str, started: fl
         print_error(console, "Review Plan", str(exc))
         return False
     assert run.review.program is not None
-    planned = run.review.program.settings["assignment_policy"]["planned_assignments"]
+    planned = run.review.program.schedule.planned_assignments
     print_info(console, f"Review: {len(run.input.changed_files)} changed file(s) in {planned} discovery "
                         "assignment(s), then a fresh challenge of every claim.")
     if run.input.mode == "loop":

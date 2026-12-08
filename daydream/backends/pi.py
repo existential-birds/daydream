@@ -186,7 +186,8 @@ def _session(request: AgentRequest) -> tuple[str | None, str | None]:
     if not request.persist_session:
         return None, None
     token = request.continuation
-    resume = token.data.get("session_id") if token is not None and token.backend == "pi" else None
+    stored = token.data.get("session_id") if token is not None and token.backend == "pi" else None
+    resume = stored if isinstance(stored, str) else None
     return resume, resume or str(uuid.uuid4())
 
 

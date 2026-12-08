@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, get_args
 
 from daydream.diff_parser import changed_files
 from daydream.git.repo import GitRepo
@@ -24,8 +24,9 @@ if TYPE_CHECKING:
     from daydream.run_record.model import JsonObject, Outcome
     from daydream.run_session import RunSession
 
-_MATERIALIZATION_KEYS = ("kind", "head_sha", "requested_base_sha", "comparison_base_sha", "head_tree_sha",
-                         "comparison_tree_sha", "review_diff_key", "bundle_sha256")
+type MaterializationKey = Literal["kind", "head_sha", "requested_base_sha", "comparison_base_sha", "head_tree_sha",
+                                  "comparison_tree_sha", "review_diff_key", "bundle_sha256"]
+_MATERIALIZATION_KEYS: tuple[MaterializationKey, ...] = get_args(MaterializationKey.__value__)
 
 
 @dataclass(frozen=True)

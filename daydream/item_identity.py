@@ -8,7 +8,9 @@ particular records/items.
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+
+    from pydantic import JsonValue
 
 
 def _uid(item: Mapping[str, object], key: str) -> str:
@@ -16,7 +18,7 @@ def _uid(item: Mapping[str, object], key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
-def stamp_item_uids(items: list[dict[str, object]]) -> None:
+def stamp_item_uids(items: Sequence[MutableMapping[str, JsonValue]]) -> None:
     """Stamp missing ``item:<n>`` identities in place, preserving existing ones and skipping collisions."""
     taken = {uid for item in items if (uid := _uid(item, "item_uid"))}
     ordinal = 0

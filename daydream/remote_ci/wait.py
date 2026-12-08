@@ -21,7 +21,9 @@ from daydream.git.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
+
+    from pydantic import JsonValue
 
 
 @dataclass(frozen=True)
@@ -58,7 +60,8 @@ class _Workflow(ci.Row):
     state: str
 
 
-def branch_policy(rules: list[dict[str, object]], classic: object, workflows: list[dict[str, object]]) -> ci.Policy:
+def branch_policy(rules: Sequence[Mapping[str, object]], classic: object,
+                  workflows: Sequence[Mapping[str, object]]) -> ci.Policy:
     """Union ruleset and classic requirements; a context pinned to any app is required only from those apps."""
     params = [_RuleParameters.model_validate(rule.parameters) for rule in map(_Rule.model_validate, rules)
               if rule.type == "required_status_checks"]
@@ -83,7 +86,7 @@ class _GitHub:
     def base(self) -> str:
         return f"repos/{self.target.base_repository}"
 
-    async def pages(self, path: str, envelope: str | None) -> list[dict[str, object]]:
+    async def pages(self, path: str, envelope: str | None) -> list[dict[str, JsonValue]]:
         return await self.client.bounded_pages(f"{self.base}/{path}", envelope=envelope, limits=self.limits.pages,
                                                budget=self.budget)
 

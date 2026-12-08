@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from daydream.config import system1_flag_enabled
 from daydream.evidence.lifecycle import phase_scope
@@ -18,6 +18,8 @@ from daydream.evidence.models import DaydreamPhase
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+    from pydantic import JsonValue
 
     from daydream.backends import Backend
     from daydream.review_admission import Attempt
@@ -52,7 +54,7 @@ def resolve_system1_standalone_client(env: Mapping[str, str] | None = None, *, f
 
 
 async def triage_skips(inputs: StageInputs, env: Mapping[str, str] | None, run_id: str,
-                       settings: dict[str, object]) -> System1Hooks:
+                       settings: dict[str, JsonValue]) -> System1Hooks:
     """Triage every non-binary target before planning; strict opt-in fast-path targets are host-decided as skipped."""
     hooks = System1Hooks(resolve_system1_client(env))
     client = hooks.client
@@ -136,7 +138,7 @@ class System1Hooks:
         return allocate_weighted_calls(total, [self.hints.group_weight(g) for g in groups], floor=floor)
 
     async def cross_gate(self, review: Review, batches: Sequence[Sequence[str]], ledger: BudgetLedger,
-                         settings: dict[str, object]) -> bool:
+                         settings: dict[str, JsonValue]) -> bool:
         """Whether the opt-in gate verified decoupled batches, so cross-assignment is a recorded host noop."""
         if (ready := self._ready(ledger)) is None:
             return False
@@ -148,11 +150,12 @@ class System1Hooks:
                 client=ready, batches=[_diffs(review, batch) for batch in batches], import_graph=self.import_graph,
                 import_graph_complete=self.graph_complete,
                 admitted_claims=[c.model_dump(mode="json") for c in review.claims.values()], session_id=review.run_id)
-        meta = {"model": plan.model or ready.config.model, "p_cross_needed": plan.p_cross_needed,
+        meta: dict[str, JsonValue] = {"model": plan.model or ready.config.model, "p_cross_needed": plan.p_cross_needed,
                 "threshold": gates.cross_assignment_threshold}
         if plan.qualifies_for_noop(gate_enabled=gates.gate_cross_assignment, threshold=gates.cross_assignment_threshold,
                                    unfinished_targets=len(review.undecided())):
-            settings["system1_cross_assignment"] = noop = {"action": "noop", **meta}
+            noop: dict[str, JsonValue] = {"action": "noop", **meta}
+            settings["system1_cross_assignment"] = noop
             review.record_cross_noop(noop)
             return True
         if not plan.fallback or plan.focused_pairs:
@@ -162,7 +165,7 @@ class System1Hooks:
         return False
 
     async def challenge_triage(self, review: Review, diff_by_file: Mapping[str, str], ledger: BudgetLedger,
-                               settings: dict[str, object]) -> None:
+                               settings: dict[str, JsonValue]) -> None:
         """Triage pending claims: calibrated severities, duplicate clusters and opt-in fast rejection."""
         if (ready := self._ready(ledger)) is None:
             return
@@ -174,7 +177,8 @@ class System1Hooks:
                 client=ready, repo=review.root, pending_claims=[c.model_dump(mode="json") for c in pending],
                 diff_by_file=diff_by_file, session_id=review.run_id)
         review.calibrated.update(plan.calibrated_severities_by_revision())
-        gates, rejected = ready.config.gates, []
+        gates = ready.config.gates
+        rejected: list[JsonValue] = []
         for claim in pending:
             triage = plan.matching(claim.uid, claim.revision)
             if triage is not None and isinstance(fast := triage.reject_decision(gates), FastPath):
@@ -183,7 +187,8 @@ class System1Hooks:
         if plan.triages:
             settings["system1_challenge_triage"] = {
                 "model": ready.config.model, "triaged_claims": len(plan.triages), "fast_rejected": rejected,
-                "duplicate_clusters": [list(c) for c in plan.duplicate_clusters], "decisions": plan.evidence(gates)}
+                "duplicate_clusters": cast("list[JsonValue]", [list(c) for c in plan.duplicate_clusters]),
+                "decisions": plan.evidence(gates)}
 
     def challenge_groups(self, allowances: Mapping[str, int], sizes: Mapping[str, int], *, has_fast: bool,
                          available: Mapping[str, int], max_bytes: int) -> list[dict[str, int]] | None:
@@ -211,7 +216,7 @@ class System1Hooks:
 
         return min(base, max(floor, FAST_CHALLENGE_CALL_CAP))
 
-    def advisory(self, attempt: Attempt) -> tuple[dict[str, object] | None, Sequence[CoupledBatchPair]]:
+    def advisory(self, attempt: Attempt) -> tuple[dict[str, JsonValue] | None, Sequence[CoupledBatchPair]]:
         """Bounded advisory hints for one dispatch, and focused cross-batch pairs for cross-assignment."""
         match attempt.kind:
             case "challenge":

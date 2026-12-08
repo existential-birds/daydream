@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 
 if TYPE_CHECKING:
     from daydream.json_utils import JsonSchema
@@ -12,14 +12,14 @@ if TYPE_CHECKING:
 _DROPPED_KEYWORDS = frozenset({"title", "default", "discriminator"})
 
 
-def _strict(value: object, definitions: dict[str, JsonSchema]) -> object:
+def _strict(value: JsonValue, definitions: dict[str, JsonSchema]) -> JsonValue:
     """Rewrite one generated schema value, recursing through lists and objects."""
     if isinstance(value, list):
         return [_strict(item, definitions) for item in value]
     return _strict_node(value, definitions) if isinstance(value, dict) else value
 
 
-def _strict_node(value: JsonSchema, definitions: dict[str, JsonSchema]) -> object:
+def _strict_node(value: JsonSchema, definitions: dict[str, JsonSchema]) -> JsonValue:
     """Rewrite one generated schema object into the strict form."""
     if "$ref" in value:
         return _strict(definitions[str(value["$ref"]).rsplit("/", 1)[-1]], definitions)

@@ -213,7 +213,8 @@ def _file_change_events(item: dict[str, JsonValue], root: Path) -> tuple[ToolSta
     if status in ("failed", "declined"):
         output += "".join(f"\n{name}: {str(item[name])[:500]}" for name in ("stdout", "stderr") if item.get(name))
     single = {"file": parsed[0]["path"], "action": parsed[0]["kind"]} if len(parsed) == 1 else {}
-    start = ToolStartEvent(item_id, "patch", {"changes": parsed, "file": "unknown", "action": "modified", **single})
+    listed: list[JsonValue] = [*parsed]
+    start = ToolStartEvent(item_id, "patch", {"changes": listed, "file": "unknown", "action": "modified", **single})
     return start, ToolResultEvent(item_id, output, is_error=status != "completed", status=status)
 
 
@@ -345,8 +346,8 @@ class CodexCodec:
             "tool_not_string": item.tool, "tool_arguments_not_object": item.arguments}
         for reason in [reason for reason, value in gaps.items() if value is None]:
             self._coverage.warn(reason)
-        name, arguments = ("shell", {"command": unwrap_shell_command(item.command or "")}) if shell else (
-            item.tool or "unknown", item.arguments or {})
+        command: dict[str, JsonValue] = {"command": unwrap_shell_command(item.command or "")}
+        name, arguments = ("shell", command) if shell else (item.tool or "unknown", item.arguments or {})
         if self._host is not None and item.server != HOST_SERVER:
             self._host.observe_native_start(item_id, name)  # the endpoint charged its own host calls
         return ToolStartEvent(item_id, name, arguments)

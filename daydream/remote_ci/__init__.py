@@ -7,11 +7,14 @@ reported and no active workflow after discovery, the repository observably has n
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from daydream.redaction import redact_structured_text, redact_url
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 type ObservationState = Literal["pass", "pending", "fail"]
 type CIStatus = Literal["pending", "passed", "no_ci", "failed", "missing", "timed_out", "unavailable", "superseded",
@@ -146,7 +149,7 @@ def _check_observation(run: CheckRunRow) -> CIObservation:
                          diagnostic=diagnostic(run.output.title, run.output.summary))
 
 
-def observations(checks: list[dict[str, object]], statuses: list[dict[str, object]], *,
+def observations(checks: Sequence[Mapping[str, object]], statuses: Sequence[Mapping[str, object]], *,
                  sha: str) -> tuple[CIObservation, ...]:
     """The latest check run per (name, app) and newest status per context, for exactly ``sha``."""
     try:

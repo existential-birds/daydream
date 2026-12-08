@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 import anyio
+from pydantic import JsonValue
 
 from daydream.committed_review_prompts import REVIEW_CONFIDENCE_CRITERIA, REVIEW_RISK_CRITERIA, REVIEW_RISK_INSTRUCTION
 from daydream.evidence.models import DaydreamPhase
@@ -254,8 +255,8 @@ def collect_supporting_candidates(
 class ReviewPrefetchHints:
     """Advisory System 1 pre-dispatch hints, target triage classifications, and risk priority scores."""
 
-    historical_context: dict[str, object] | None = None
-    supporting_files_by_group: Mapping[frozenset[str], tuple[dict[str, object], ...]] = field(default_factory=dict)
+    historical_context: dict[str, JsonValue] | None = None
+    supporting_files_by_group: Mapping[frozenset[str], tuple[dict[str, JsonValue], ...]] = field(default_factory=dict)
     target_triages: Mapping[str, TargetTriage] = field(default_factory=dict)
 
     def _risk_score(self, target_id: str) -> float:
@@ -285,13 +286,14 @@ class ReviewPrefetchHints:
             for target in targets
         )
 
-    def work_advisory_hints(self, targets: Sequence[str]) -> dict[str, object] | None:
+    def work_advisory_hints(self, targets: Sequence[str]) -> dict[str, JsonValue] | None:
         """Build the bounded advisory hints payload for one investigation dispatch, or None."""
         target_set = frozenset(targets)
         # Follow-up work holds a subset of its parent group's targets; reuse matching parent hints.
         supporting = next((hints for group, hints in self.supporting_files_by_group.items()
                            if target_set and target_set <= group), ())
-        hints = {"historical_context": self.historical_context, "supporting_files": list(supporting)}
+        hints: dict[str, JsonValue] = {"historical_context": self.historical_context,
+                                       "supporting_files": list[JsonValue](supporting)}
         return {key: value for key, value in hints.items() if value} or None
 
 
@@ -332,19 +334,20 @@ async def triage_targets(
     return (triages if any(not t.fallback for t in triages.values()) else {}), pending
 
 
-def _historical_hint(outcomes: Mapping[str, DecisionOutcome]) -> dict[str, object] | None:
-    fields = {name: {"substantive": p >= HISTORICAL_SUBSTANTIVE_THRESHOLD, "probability": round(p, 4)}
+def _historical_hint(outcomes: Mapping[str, DecisionOutcome]) -> dict[str, JsonValue] | None:
+    fields: dict[str, JsonValue] = {
+        name: {"substantive": p >= HISTORICAL_SUBSTANTIVE_THRESHOLD, "probability": round(p, 4)}
               for name, outcome in outcomes.items()
               if (decided := usable(outcome)) is not None and (p := decided.noul("substantive_intent")) is not None}
     if not fields:
         return None
-    substantive = any(entry["substantive"] for entry in fields.values())
+    substantive = any(isinstance(entry, dict) and entry["substantive"] for entry in fields.values())
     return {"advisory": "fetch_recommended" if substantive else "likely_boilerplate", "fields": fields}
 
 
 def _rank_supporting(
     groups: Sequence[TargetDiffs], scored: Sequence[tuple[int, SupportingCandidate, DecisionOutcome]],
-) -> dict[frozenset[str], tuple[dict[str, object], ...]]:
+) -> dict[frozenset[str], tuple[dict[str, JsonValue], ...]]:
     ranked: dict[int, list[tuple[float, float, SupportingCandidate]]] = {}
     for group_idx, candidate, outcome in scored:
         decided = usable(outcome)
@@ -393,7 +396,7 @@ async def prepare_review_prefetch_hints(
 async def _score_review[A: (ScoreAnswer, ChoiceAnswer)](
     client: System1Client, packet: Mapping[str, object], questions: Mapping[str, DecisionQuestion],
     extract: Callable[[Decided], A | None], *, session_id: str | None, remaining_s: float | None,
-) -> tuple[A, dict[str, object]] | None:
+) -> tuple[A, dict[str, JsonValue]] | None:
     """Evaluate one standalone review-level scorer and return ``(answer, sealed_meta)`` or ``None``."""
     label = next(iter(questions))
     if (ready := client.with_remaining_budget(remaining_s)) is None:
@@ -405,15 +408,18 @@ async def _score_review[A: (ScoreAnswer, ChoiceAnswer)](
         reason = outcome.reason if isinstance(outcome, FallbackError) else "refused, injection-flagged or missing"
         logger.warning("daydream system1: %s unusable (%s)", label, reason)
         return None
-    return answer, {"model": decided.response.model, "injection_probability": decided.noul(INJECTION_QUESTION_KEY),
-                    "usage": decided.response.usage.to_usage_dict(),
-                    **({"probabilities": dict(answer.probabilities)} if answer.probabilities else {})}
+    meta: dict[str, JsonValue] = {"model": decided.response.model,
+                                  "injection_probability": decided.noul(INJECTION_QUESTION_KEY),
+                                  "usage": {**decided.response.usage.to_usage_dict()}}
+    if answer.probabilities:
+        meta["probabilities"] = dict[str, JsonValue](answer.probabilities)
+    return answer, meta
 
 
 async def score_review_confidence(
     *, client: System1Client, packet: Mapping[str, object], session_id: str | None = None,
     remaining_s: float | None = None,
-) -> tuple[int, dict[str, object]] | None:
+) -> tuple[int, dict[str, JsonValue]] | None:
     """Score merge readiness (0-4) with System 1 and return ``(score, calibration_meta)`` or ``None``."""
     scored = await _score_review(client, packet, REVIEW_CONFIDENCE_QUESTIONS, lambda d: d.score("merge_readiness"),
                                  session_id=session_id, remaining_s=remaining_s)
@@ -426,7 +432,7 @@ async def score_review_confidence(
 async def score_review_risk(
     *, client: System1Client, packet: Mapping[str, object], session_id: str | None = None,
     remaining_s: float | None = None,
-) -> tuple[str, dict[str, object]] | None:
+) -> tuple[str, dict[str, JsonValue]] | None:
     """Rate inherent change risk with System 1 and return ``(level, calibration_meta)`` or ``None``."""
     scored = await _score_review(client, packet, REVIEW_RISK_QUESTIONS, lambda d: d.choice("change_risk"),
                                  session_id=session_id, remaining_s=remaining_s)

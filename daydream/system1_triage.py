@@ -14,7 +14,7 @@ from itertools import combinations, islice
 from typing import TYPE_CHECKING, Annotated, Literal
 
 import anyio
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue
 
 from daydream.evidence.models import DaydreamPhase
 from daydream.first_message_context import CLAIM_DIFF_EXCERPT_MAX_BYTES, claim_context
@@ -129,7 +129,7 @@ class ClaimView(_View):
 
 def build_claim_triage_state(
     claim: Mapping[str, object], *, cited_diff: str, enclosing_source: str = "",
-) -> dict[str, object]:
+) -> dict[str, JsonValue]:
     """Build the canonical System 1 claim-triage state shared by live triage and shadow calibration."""
     view = ClaimView.model_validate(claim)
     return {"title": view.title, **view.payload.model_dump(),
@@ -140,7 +140,7 @@ def build_claim_triage_state(
 def build_cross_assignment_state(
     batch_files: Sequence[Sequence[str]], batch_excerpts: Sequence[str],
     edges_by_pair: Mapping[tuple[int, int], Sequence[tuple[str, str]]], admitted_claims: Sequence[Mapping[str, object]],
-) -> dict[str, object]:
+) -> dict[str, JsonValue]:
     """Build the canonical PR-level cross-assignment state shared by live gating and shadow calibration."""
     claims = [ClaimView.model_validate(claim) for claim in admitted_claims[:24]]
     return {
@@ -265,19 +265,21 @@ class ChallengeTriagePlan:
                 sizes[bucket] += sub_size
         return [group for bucket_groups in chunks.values() for group in bucket_groups]
 
-    def work_advisory_hints(self, claim_revisions: Mapping[str, int]) -> dict[str, object] | None:
+    def work_advisory_hints(self, claim_revisions: Mapping[str, int]) -> dict[str, JsonValue] | None:
         matching = {uid: t for uid, rev in claim_revisions.items() if (t := self.matching(uid, rev)) is not None}
-        severities = {uid: t.calibrated_severity for uid, t in matching.items() if t.calibrated_severity is not None}
-        clusters = [kept for c in self.duplicate_clusters if len(kept := [uid for uid in c if uid in matching]) >= 2]
-        hints = {"calibrated_severity": severities, "possible_duplicate_clusters": clusters}
+        severities: dict[str, JsonValue] = {uid: t.calibrated_severity for uid, t in matching.items()
+                                            if t.calibrated_severity is not None}
+        clusters: list[JsonValue] = [kept for c in self.duplicate_clusters
+                                     if len(kept := list[JsonValue](uid for uid in c if uid in matching)) >= 2]
+        hints: dict[str, JsonValue] = {"calibrated_severity": severities, "possible_duplicate_clusters": clusters}
         return {key: value for key, value in hints.items() if value} or None
 
-    def evidence(self, gates: GateThresholds) -> list[dict[str, object]]:
+    def evidence(self, gates: GateThresholds) -> list[JsonValue]:
         """One JSON-safe fast-reject decision row per triaged claim (#2004)."""
-        rows: list[dict[str, object]] = []
+        rows: list[JsonValue] = []
         for uid, triage in self.triages.items():
             decision = triage.reject_decision(gates)
-            reasons = list(decision.reasons) if isinstance(decision, Escalate) else []
+            reasons: list[JsonValue] = list(decision.reasons) if isinstance(decision, Escalate) else []
             rows.append({"uid": uid, **{key: value for key, value in asdict(triage).items() if key != "model"},
                          "decision": "escalate" if reasons else "fast_reject", "reasons": reasons})
         return rows
@@ -310,7 +312,7 @@ def _connected_clusters(pairs: Sequence[tuple[str, str]]) -> tuple[tuple[str, ..
     return tuple(sorted(tuple(sorted(group)) for group in members.values() if len(group) >= 2))
 
 
-def _claim_brief(claim: ClaimView) -> dict[str, object]:
+def _claim_brief(claim: ClaimView) -> dict[str, JsonValue]:
     return {"title": claim.title, **claim.payload.model_dump(include={"line", "claim", "trigger"})}
 
 
@@ -356,7 +358,7 @@ class CoupledBatchPair:
     excerpt_a: str
     excerpt_b: str
 
-    def advisory_entry(self) -> dict[str, object]:
+    def advisory_entry(self) -> dict[str, JsonValue]:
         return {"batch_a": self.batch_a, "batch_b": self.batch_b, "files_a": list(self.files_a),
                 "files_b": list(self.files_b), "import_edges": [list(edge) for edge in self.import_edges],
                 "coupling_probability": round(self.p_coupled, 4)}
@@ -383,8 +385,8 @@ class CrossAssignmentPlan:
         return (gate_enabled and self.import_graph_complete and not blocked
                 and self.p_cross_needed is not None and self.p_cross_needed < threshold)
 
-    def work_advisory_hints(self) -> dict[str, object] | None:
-        pairs = [pair.advisory_entry() for pair in self.focused_pairs]
+    def work_advisory_hints(self) -> dict[str, JsonValue] | None:
+        pairs: list[JsonValue] = [pair.advisory_entry() for pair in self.focused_pairs]
         return {"coupled_batch_pairs": pairs} if pairs else None
 
 

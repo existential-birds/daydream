@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
+    from pydantic import JsonValue
     from rich.console import JustifyMethod, OverflowMethod
     from rich.style import Style
     from rich.text import Text
@@ -129,7 +130,7 @@ def _invocation_ledger(backend: Backend, phase: DaydreamPhase, budget: BudgetLed
 
 async def run_agent(  # noqa: PLR0913 - the phase-facing invocation surface
     backend: Backend, cwd: Path, prompt: str, *, phase: DaydreamPhase,
-    output_schema: Mapping[str, object] | None = None, progress_callback: Callable[[Text], object] | None = None,
+    output_schema: Mapping[str, JsonValue] | None = None, progress_callback: Callable[[Text], object] | None = None,
     continuation: ContinuationToken | None = None, read_only: bool = False, persist_session: bool = True,
     budget: BudgetLedger | None = None, validate_structured_output: bool = True, require_full_schema: bool = False,
     sanctioned_inputs: PreparedSanctionedInputs | None = None, review_system_instructions: str | None = None,

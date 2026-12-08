@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue
 
 import daydream
 from daydream.clock import parse_iso_timestamp
@@ -173,7 +173,7 @@ class PlacementEntry(StrictModel):
     line: int | None
 
 
-def placement_entry(placement: FindingPlacement) -> dict[str, str | int | None]:
+def placement_entry(placement: FindingPlacement) -> dict[str, JsonValue]:
     finding = placement.finding
     return PlacementEntry(
         fingerprint=finding.fingerprint, path=finding.path, title=finding.title, body=placed_body(placement),

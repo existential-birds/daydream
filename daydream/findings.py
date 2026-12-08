@@ -46,7 +46,7 @@ MAX_ARTIFACT_BYTES = 1_048_576
 _KEEP_PRIORITY = {"test-verdict.json": 2, "remote-ci-verdict.json": 1}
 _PLACEMENT_ORDER = ("inline", "file", "body")
 
-Artifact = dict[str, object]
+Artifact = dict[str, JsonValue]
 JsonObject = dict[str, JsonValue]
 
 
