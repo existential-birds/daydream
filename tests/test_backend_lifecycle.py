@@ -5,16 +5,19 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
 from daydream.backends import BackendCapabilities, BackendExecutionInput, effective_fanout_concurrency
 from tests.harness.protocol_cli import install_protocol_cli
 
+if TYPE_CHECKING:
+    from pathlib import Path
 
-@pytest.mark.parametrize("raw,expected", [("6", 6), ("0", 10)])
+
+@pytest.mark.parametrize(("raw", "expected"), [("6", 6), ("0", 10)])
 def test_endpoint_fanout_admission_and_workflow_ceiling(
     caplog: pytest.LogCaptureFixture,
     raw: str,
@@ -138,7 +141,8 @@ del sys.modules["claude_agent_sdk"], sys.modules["mcp"], sys.modules["uvicorn"]
 assert type(resolve_backend(ModelPolicy(ModelChoice(), RepoConfig()), "review")).__name__ == "ClaudeBackend"
 assert "claude_agent_sdk" in sys.modules
 """
-    result = subprocess.run([sys.executable, "-c", script, str(target)], capture_output=True, text=True, timeout=30)
+    result = subprocess.run([sys.executable, "-c", script, str(target)], capture_output=True, text=True, timeout=30,
+                            check=False)
     assert result.returncode == 0, result.stderr
     (observation,) = fixture.read_observations()
     assert observation["process_outcome"] == "success"

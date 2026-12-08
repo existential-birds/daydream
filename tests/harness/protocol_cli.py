@@ -59,7 +59,7 @@ def install_protocol_cli(
 def _atomic_observation(path: Path, payload: dict[str, Any]) -> None:
     temporary = path.with_suffix(f".{os.getpid()}.tmp")
     temporary.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-    os.replace(temporary, path)
+    temporary.replace(path)
 
 
 def _cwd_observation(cwd: Path) -> dict[str, Any]:

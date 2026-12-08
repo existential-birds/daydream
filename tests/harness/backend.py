@@ -10,20 +10,22 @@ from __future__ import annotations
 import inspect
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Sequence
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from daydream import agent
 from daydream.backends import AgentEvent, AgentRequest, BackendCapabilities, InputTransport, ResultEvent
 from daydream.retry import RetryPolicy, retry_policy_from_environment
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 Turn = Sequence[AgentEvent | BaseException]
 
 # A per-call hook: returns a ``Turn`` to yield, an async iterator to stream,
 # ``None`` to fall through to schema/script selection, or an awaitable of any
 # of those (awaited before the turn — the rendezvous shape).
-Responder = Callable[..., "Turn | AsyncIterator[AgentEvent] | None | Awaitable[Any]"]
+Responder = Callable[..., "Turn | AsyncIterator[AgentEvent] | Awaitable[Any] | None"]
 
 # The default turn: a bare terminal ResultEvent. This is what the ~20 fakes that
 # only existed to satisfy the protocol (model-line spies, minimal runner stubs)
@@ -55,21 +57,13 @@ def harness_capabilities(backend: object) -> BackendCapabilities:
 
 def scripted_agent(run: Callable[..., Awaitable[tuple[Any, Any, Any]]]) -> SimpleNamespace:
     """An ``agent`` module stand-in whose fake ``run_agent`` returns ``(output, continuation, stop)``."""
-    async def run_agent(*args: Any, **kwargs: Any) -> agent.AgentOutcome:
+    async def run_agent(*args: object, **kwargs: object) -> agent.AgentOutcome:
         output, continuation, stop = await run(*args, **kwargs)
         return (agent.Completed(output, continuation) if stop is None
                 else agent.Stopped(stop, output, continuation))
 
     return SimpleNamespace(run_agent=run_agent, console=agent.console, stop_of=agent.stop_of)
 
-
-def turn_arguments(request: AgentRequest, *, host: bool = False) -> dict[str, Any]:
-    """A request as the keyword arguments the fakes record; ``host`` adds instructions and the binding."""
-    arguments: dict[str, Any] = {"output_schema": request.schema, "continuation": request.continuation,
-                                 "read_only": request.read_only, "persist_session": request.persist_session}
-    if host:
-        arguments.update(review_instructions=request.instructions, host_tools=request.host_tools)
-    return arguments
 
 
 class ScriptedBackend:
@@ -80,7 +74,8 @@ class ScriptedBackend:
 
     def __init__(self, script: Sequence[Turn] | None = None, *, events: Turn | None = None,
         responses_by_schema: Sequence[tuple[dict[str, Any] | None, Turn]] | None = None,
-        responder: Responder | None = None, model: str | None = "test-model", fanout_concurrency: int = 4, **attrs: Any,
+        responder: Responder | None = None, model: str | None = "test-model", fanout_concurrency: int = 4,
+        **attrs: object,
     ) -> None:
         """Choose either per-call script turns or an events turn repeated on every call.
 
@@ -135,14 +130,13 @@ class ScriptedBackend:
     def bind_review_context(self, _original_source: Path) -> dict[str, object]:
         return {"configuration_identity": "0" * 64}
 
-    async def execute(self, cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent, None]:
+    async def execute(self, cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
         prompt, output_schema, continuation = request.prompt, request.schema, request.continuation
         read_only, persist_session = request.read_only, request.persist_session
         self.calls.append({"cwd": cwd, "prompt": prompt, "output_schema": output_schema, "continuation": continuation,
                 "read_only": read_only, "persist_session": persist_session, "request": request,
             }
         )
-        index = min(len(self.calls) - 1, len(self._script) - 1)
         responded: Any = None
         if self._responder is not None:
             responded = self._responder(
@@ -152,11 +146,7 @@ class ScriptedBackend:
                 responded = await responded
         if responded is None:
             turn = self._turn_for_schema(output_schema)
-            if turn is None:
-                turn = self._script[index]
-            async for item in self._raise_or_yield(turn):
-                yield item
-            return
+            responded = self._script[min(len(self.calls), len(self._script)) - 1] if turn is None else turn
         if isinstance(responded, AsyncIterator):
             try:
                 async for event in responded:

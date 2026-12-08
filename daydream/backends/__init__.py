@@ -15,14 +15,13 @@ tests/test_backend_lifecycle.py proves the module graph in a fresh interpreter.
 from __future__ import annotations
 
 import importlib
-import logging
 import os
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from importlib.metadata import entry_points
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, Unpack
 
 from daydream.backends.settings import (
     STREAM_IDLE_TIMEOUT_ENV as STREAM_IDLE_TIMEOUT_ENV,
@@ -36,9 +35,10 @@ from daydream.retry import RetryPolicy
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.host_tools import HostToolBinding
+    from pydantic import JsonValue
 
-logger = logging.getLogger(__name__)
+    from daydream.host_tool_state import JsonObject
+    from daydream.host_tools import HostToolBinding
 
 _BUILTIN_ADAPTERS = MappingProxyType({
     "claude": "daydream.backends.claude:ClaudeBackend",
@@ -99,7 +99,7 @@ class ContinuationToken:
     """Opaque token for multi-turn interactions."""
 
     backend: str
-    data: dict[str, Any]
+    data: JsonObject
 
 
 @dataclass(frozen=True)
@@ -111,7 +111,7 @@ class TextOutput:
 class JsonOutput:
     """One JSON result from native structured output or final text; ``validate=False`` validates downstream."""
 
-    schema: dict[str, Any]
+    schema: JsonObject
     validate: bool = True
 
 
@@ -119,7 +119,7 @@ class JsonOutput:
 class HostToolOutput:
     """The host-accepted ``structured_output`` submission is the only result; prose never becomes it."""
 
-    schema: dict[str, Any]
+    schema: JsonObject
     binding: HostToolBinding
 
 
@@ -146,7 +146,7 @@ class AgentRequest:
     tool_call_budget: int | None = None
 
     @property
-    def schema(self) -> dict[str, Any] | None:
+    def schema(self) -> JsonObject | None:
         return None if isinstance(self.output, TextOutput) else self.output.schema
 
     @property
@@ -179,8 +179,8 @@ class RequestEvent:
     provider_name: str | None = None
     session_id: str | None = None
     reasoning_effort: str | None = None
-    output_schema: dict[str, Any] | None = None
-    tools: list[dict[str, Any]] | None = None
+    output_schema: JsonObject | None = None
+    tools: list[JsonObject] | None = None
     timestamp: str = field(default_factory=now_iso)
 
 
@@ -206,7 +206,7 @@ class ToolStartEvent:
 
     id: str
     name: str
-    input: dict[str, Any]
+    input: JsonObject
     timestamp: str = field(default_factory=now_iso)
 
 
@@ -222,7 +222,7 @@ class ToolResultEvent:
     status: str | None = None
     cancelled: bool = False
     truncated: bool = False
-    details: dict[str, Any] = field(default_factory=dict)
+    details: JsonObject = field(default_factory=dict)
     duration_ms: float | None = None
 
 
@@ -232,7 +232,7 @@ class DiagnosticEvent:
 
     code: str
     message: str
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: JsonObject = field(default_factory=dict)
     timestamp: str = field(default_factory=now_iso)
 
 
@@ -279,7 +279,7 @@ class TurnEndEvent:
     model_name: str | None = None
     provider_name: str | None = None
     duration_ms: float | None = None
-    generation: dict[str, Any] | None = None
+    generation: JsonObject | None = None
 
 
 @dataclass
@@ -290,7 +290,7 @@ class ResultEvent:
     assistant prose; the host resolves final text and validates output.
     """
 
-    structured_output: Any | None
+    structured_output: JsonValue
     continuation: ContinuationToken | None
     timestamp: str = field(default_factory=now_iso)
     model_name: str | None = None
@@ -361,11 +361,17 @@ def load_adapters(names: Iterable[str]) -> None:
         importlib.import_module(target.partition(":")[0])
 
 
-def create_backend(
-    name: str, model: str | None = None, *, cwd: Path | None = None, reasoning_effort: str | None = None,
-    audit_root: Path | None = None, audit_outward_symlinks: frozenset[Path] = frozenset(),
-    execution_input: BackendExecutionInput | None = None,
-) -> Backend:
+class AdapterOptions(TypedDict, total=False):
+    """Explicit construction settings; only Claude takes an audit root, only Pi a configuration cwd."""
+
+    cwd: Path | None
+    reasoning_effort: str | None
+    audit_root: Path | None
+    audit_outward_symlinks: frozenset[Path]
+    execution_input: BackendExecutionInput | None
+
+
+def create_backend(name: str, model: str | None = None, **options: Unpack[AdapterOptions]) -> Backend:
     """Construct the named adapter with explicit model, effort and execution settings.
 
     Each adapter applies its own default model. Only Claude supports an exact
@@ -373,14 +379,16 @@ def create_backend(
     model from ``cwd``. Unknown names raise ValueError.
     """
     module, _, attribute = _adapter_target(name).partition(":")
+    audit_root = options.get("audit_root")
     if audit_root is not None and name != "claude":
         raise AuditIsolationError(name, "unsupported_backend")
     adapter = getattr(importlib.import_module(module), attribute)
-    execution = execution_input or BackendExecutionInput.from_environment(os.environ, backend=name)
-    options: dict[str, Any] = {"reasoning_effort": reasoning_effort, "execution_input": execution}
+    execution = options.get("execution_input") or BackendExecutionInput.from_environment(os.environ, backend=name)
+    settings: dict[str, object] = {"reasoning_effort": options.get("reasoning_effort"), "execution_input": execution}
     if name == "claude":
-        options.update(audit_root=audit_root, audit_outward_symlinks=audit_outward_symlinks)
+        settings.update(audit_root=audit_root,
+                        audit_outward_symlinks=options.get("audit_outward_symlinks", frozenset()))
     elif name == "pi":
-        options["cwd"] = cwd
-    backend: Backend = adapter(model, **options)
+        settings["cwd"] = options.get("cwd")
+    backend: Backend = adapter(model, **settings)
     return backend

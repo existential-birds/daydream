@@ -177,36 +177,31 @@ class CliProcess:
             self.note(line)
 
     async def _readline(self, stdout: asyncio.StreamReader, timeout_s: float | None) -> bytes:
-        if timeout_s is None:
-            return await stdout.readline()
         try:
-            async with asyncio.timeout(max(0.0, timeout_s)):
+            async with asyncio.timeout(None if timeout_s is None else max(0.0, timeout_s)):
                 return await stdout.readline()
         except TimeoutError as exc:
-            raise StreamStalledError(self.cli, timeout_s) from exc
+            raise StreamStalledError(self.cli, timeout_s or 0) from exc
+
+    def _window(self, stdout: asyncio.StreamReader, timeout_s: float | None, drained: int) -> float | None:
+        """After an expired window only an exited child's buffered lines, at most 1024, drain."""
+        if timeout_s is not None and timeout_s <= 0 and (
+                self.returncode is None or (not stdout.at_eof() and drained >= 1024)):
+            raise StreamStalledError(self.cli, 0)
+        return timeout_s
 
     async def lines(self, timeout_for_line: Callable[[], float | None]) -> AsyncIterator[str]:
-        """Yield stripped lines; after an expired window only an exited child's buffered lines drain.
-
-        That drain is bounded by 1024 lines or one stream limit and never waits for a descendant's pipe.
-        """
+        """Yield stripped lines until EOF; the drain after expiry never waits for a descendant's pipe."""
         assert self.proc is not None
         assert self.proc.stdout is not None
         stdout, drained = self.proc.stdout, 0
-        while True:
-            timeout_s = timeout_for_line()
-            expired = timeout_s is not None and timeout_s <= 0
-            if expired and (self.returncode is None or (not stdout.at_eof() and drained >= 1024)):
-                raise StreamStalledError(self.cli, 0)
-            raw = await self._readline(stdout, timeout_s)
-            if not raw:
-                if self.lifecycle is not None:
-                    self.lifecycle.eof()
-                return
-            drained += expired
+        while raw := await self._readline(stdout, timeout_s := self._window(stdout, timeout_for_line(), drained)):
+            drained += timeout_s is not None and timeout_s <= 0
             if self.lifecycle is not None:
                 self.lifecycle.line()
             yield raw.decode(errors="replace").strip()  # invalid UTF-8 becomes a malformed line, not a crash
+        if self.lifecycle is not None:
+            self.lifecycle.eof()
 
     async def reap(self, timeout_s: float | None) -> int:
         """The actual exit code; a TimeoutError means the child outlived the allowance."""
