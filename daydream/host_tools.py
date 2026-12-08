@@ -54,8 +54,7 @@ class HostToolBinding:
 
     ``budget`` is the invocation's ledger; a bare ``deadline`` builds one. ``calls`` records
     every admitted native start identity once; ``denied_starts`` are the subset refused to keep
-    the protected submission start, or refunded as its rejected submission; ``submissions``
-    are starts of structured_output or a mutating host tool, whatever their outcome.
+    the protected submission start, or refunded as its rejected submission.
     ``validate`` is a slow check an endpoint may run off its loop before a mutating callback;
     ``validated`` is true only inside the callback that directly follows a successful run.
     """
@@ -68,7 +67,7 @@ class HostToolBinding:
         self.host_tools = dict(options.get("host_tools") or {})
         if NATIVE_SUBMIT in self.host_tools:
             raise ValueError("the terminal submission tool cannot be a nonterminal host tool")
-        self.calls = self.rejections = self.denied_starts = self.submissions = self.prompt_bytes = 0
+        self.calls = self.rejections = self.denied_starts = self.prompt_bytes = 0
         self.protected_submission = options.get("protected_submission", False)
         self.validate, self.validated = options.get("validate"), False
         self.state: state.BindingState[HostToolFatal] = state.Closed()
@@ -231,7 +230,6 @@ class HostToolBinding:
         call_id, name = self._identity(call_id, name)
         self.calls += 1
         self._admitted.add(call_id)
-        self.submissions += name == NATIVE_SUBMIT or (name in self.host_tools and self.host_tools[name].mutating)
         self._charge(name, terminal=terminal)
         if self.allowed_tools is not None and name not in self.allowed_tools:
             raise self._reject(HostToolRejected(

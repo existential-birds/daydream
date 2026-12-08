@@ -580,8 +580,7 @@ async def test_protected_denials_and_rejections_share_one_bound(bound: str) -> N
                 binding.admit(f"final-{index}", NATIVE_SUBMIT, _INVALID, terminal=True)
                 with pytest.raises(HostToolRejected):
                     binding.submit(f"final-{index}", _INVALID)
-        assert (binding.budget.remaining_tool_calls, binding.budget.charged, binding.submissions) == (
-            1, 95, policy.PROTECTED_DENIAL_LIMIT - 2)
+        assert (binding.budget.remaining_tool_calls, binding.budget.charged) == (1, 95)
         rejection = bound == "rejection-bound"
         final = await (_submit(client, "one-too-many", _INVALID) if rejection else
                        _post(client, "/admit", {"id": "one-too-many", "name": "read"}))
