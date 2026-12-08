@@ -95,7 +95,7 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
     import daydream.immutable_review  # noqa: F401
     import daydream.producer_provenance  # noqa: F401
     import daydream.retry_policy  # noqa: F401
-    from daydream.artifact_visibility import ArtifactEvidenceProvenance, ArtifactTreeSnapshot, manifest_tree
+    from daydream.artifacts.models import ArtifactTreeSnapshot
     from daydream.dataset_capture import capture_run_record
     from daydream.pr_comment_renderer import render_run_info_block
     from daydream.pr_run_info import LiveRunInfoSource, render_live_run_info
@@ -153,14 +153,10 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
         with Stage(result, "summarize"):
             render_run_info_block(collect_trajectory_paths(default_trajectory_path(frozen, SESSION).parent))
         (tmp / "source").mkdir()
-        artifacts = ArtifactTreeSnapshot(SESSION, "workspace", frozen, manifest_tree(frozen), ())
+        artifacts = ArtifactTreeSnapshot(SESSION, frozen, ())
         bundle = tmp / "bundle"
         with Stage(result, "bundle"):
-            write_run_bundle(
-                bundle, artifacts=artifacts,
-                provenance=ArtifactEvidenceProvenance("workspace", SESSION, tmp / "source", tmp / "live"),
-                trajectories=final, run_flow=DaydreamRunFlow.DEEP,
-            )
+            write_run_bundle(bundle, artifacts=artifacts, trajectories=final, run_flow=DaydreamRunFlow.DEEP)
         assert (bundle / RUN_DOCUMENT_NAME).is_file()
         # identity=None skips review sidecars; a captured source supplies the final head without Git.
         work = SimpleNamespace(source=tmp / "source", repo=tmp / "source", head_sha="0" * 40, head_branch="main",

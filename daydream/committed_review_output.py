@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from daydream.artifact_visibility import ArtifactSession
+from daydream.artifacts.session import ArtifactSession
 from daydream.committed_review_model import validate_committed_result
 from daydream.committed_review_summary import validate_review_summary
 from daydream.json_utils import atomic_write_bytes, atomic_write_json
@@ -143,7 +143,7 @@ def write_committed_review_output(
     """Stage the report, the sealed result, then its summary; an owning session supplies final publication."""
     validate_committed_result(payload)
     validate_review_summary(summary)
-    if session is not None and payload['run_id'] != session.layout.session_id:
+    if session is not None and payload['run_id'] != session.session_id:
         raise ValueError('committed review output differs from its artifact run')
     atomic_write_bytes(report_path, render_committed_review(payload).encode('utf-8'))
     atomic_write_json(result_path, payload, trailing_newline=True)

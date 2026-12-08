@@ -13,13 +13,9 @@ import anyio
 import pytest
 
 from daydream import git_ops
-from daydream.artifact_visibility import (
-    ArtifactVisibilityError,
-    PrivateWorkspaceOwner,
-    private_root_locations,
-    resolve_private_workspace_owner,
-)
-from daydream.artifacts import ownership as artifact_ownership
+from daydream.artifacts import workspace_owner as artifact_ownership
+from daydream.artifacts.models import ArtifactVisibilityError, PrivateWorkspaceOwner
+from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
 from daydream.git_ops import BranchNotFoundError, GitError
 from daydream.workspace import (
     WorkContext,
@@ -48,7 +44,7 @@ def _forbid_default_private_base(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _private_owner(repo: Path, tmp_path: Path) -> PrivateWorkspaceOwner:
     """Resolve the private workspace owner against a per-test private root."""
-    return resolve_private_workspace_owner(repo, locations=private_root_locations(base=tmp_path / "private"))
+    return resolve_private_workspace_owner(repo, base=tmp_path / "private")
 
 
 @asynccontextmanager
@@ -132,9 +128,9 @@ async def test_unsafe_operational_root_rejects_before_fetch_mutation(tmp_path: P
     assert _git(repo, "rev-parse", "origin/main") != new_origin_sha
     outside = tmp_path / "outside"
     outside.mkdir()
-    (owner.operational_state_root / "operational").symlink_to(outside, target_is_directory=True,)
+    (owner.worktrees).symlink_to(outside, target_is_directory=True,)
 
-    with pytest.raises(ArtifactVisibilityError, match="real directory"):
+    with pytest.raises(ArtifactVisibilityError, match="symlinked component"):
         async with _open(repo, owner, ephemeral=True):
             pass
 
@@ -162,7 +158,7 @@ async def test_open_workspace_rejects_linked_public_namespace_before_mutation(tm
     assert canary.read_bytes() == b"outside operator bytes\x00"
     assert (repo / ".daydream").read_bytes() == b"operator namespace bytes\x00"
     assert _git(repo, "worktree", "list", "--porcelain") == before
-    assert not (owner.operational_state_root / "operational" / name).exists()
+    assert not (owner.worktrees / name).exists()
 
 
 async def test_unknown_branch_or_base_ref_raises_named_error(tmp_path: Path) -> None:

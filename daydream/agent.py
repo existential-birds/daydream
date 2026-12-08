@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 from daydream import clock
 from daydream.agent_output import StructuredOutputFailure as StructuredOutputFailure, resolve_output
 from daydream.agent_retry import _plan_retry_delay, _resolve_retry_settings, _retry_hint
-from daydream.artifact_visibility import artifact_session_active, assert_model_cwd_clean
+from daydream.artifacts.session import artifact_session_active, assert_model_cwd_clean
 from daydream.backends import (
     AgentEvent,
     AgentEventStream,

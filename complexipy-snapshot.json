@@ -24,154 +24,6 @@
     ]
   },
   {
-    "path": "daydream/artifact_visibility.py",
-    "file_name": "artifact_visibility.py",
-    "functions": [
-      {
-        "name": "ArtifactSession::_private_public_trajectory_path",
-        "complexity": 16
-      },
-      {
-        "name": "_close_artifact_session",
-        "complexity": 16
-      },
-      {
-        "name": "ArtifactSession::_freeze_tree",
-        "complexity": 17
-      },
-      {
-        "name": "ArtifactSession::_capture_destination_record",
-        "complexity": 18
-      },
-      {
-        "name": "_open_layout",
-        "complexity": 26
-      },
-      {
-        "name": "ArtifactSession::freeze",
-        "complexity": 29
-      },
-      {
-        "name": "ArtifactSession::register_trajectory_output",
-        "complexity": 36
-      },
-      {
-        "name": "ArtifactSession::finalize_frozen",
-        "complexity": 43
-      },
-      {
-        "name": "ArtifactSession::_validate_destination",
-        "complexity": 45
-      }
-    ]
-  },
-  {
-    "path": "daydream/artifacts/external.py",
-    "file_name": "external.py",
-    "functions": [
-      {
-        "name": "_probe_external_parent",
-        "complexity": 22
-      },
-      {
-        "name": "_publish_live_external",
-        "complexity": 29
-      },
-      {
-        "name": "_reconcile_external_entries",
-        "complexity": 57
-      }
-    ]
-  },
-  {
-    "path": "daydream/artifacts/filesystem.py",
-    "file_name": "filesystem.py",
-    "functions": [
-      {
-        "name": "_walk",
-        "complexity": 16
-      },
-      {
-        "name": "_validate_projection_ancestry",
-        "complexity": 19
-      }
-    ]
-  },
-  {
-    "path": "daydream/artifacts/ledger.py",
-    "file_name": "ledger.py",
-    "functions": [
-      {
-        "name": "_load_destination_records",
-        "complexity": 34
-      }
-    ]
-  },
-  {
-    "path": "daydream/artifacts/ownership.py",
-    "file_name": "ownership.py",
-    "functions": [
-      {
-        "name": "validate_private_workspace_owner",
-        "complexity": 17
-      }
-    ]
-  },
-  {
-    "path": "daydream/artifacts/publication.py",
-    "file_name": "publication.py",
-    "functions": [
-      {
-        "name": "_roll_back_public",
-        "complexity": 18
-      },
-      {
-        "name": "_overlay_destination",
-        "complexity": 24
-      },
-      {
-        "name": "_restore_destination_records",
-        "complexity": 32
-      },
-      {
-        "name": "_validate_public_tree",
-        "complexity": 35
-      },
-      {
-        "name": "_merge_directory_from_tree",
-        "complexity": 43
-      }
-    ]
-  },
-  {
-    "path": "daydream/artifacts/transactions.py",
-    "file_name": "transactions.py",
-    "functions": [
-      {
-        "name": "_recover_cleanup",
-        "complexity": 18
-      },
-      {
-        "name": "_recover_transactions",
-        "complexity": 22
-      },
-      {
-        "name": "_recover_publication",
-        "complexity": 34
-      }
-    ]
-  },
-  {
-    "path": "daydream/artifacts/transfer.py",
-    "file_name": "transfer.py",
-    "functions": [
-      {
-        "name": "_remove_manifested",
-        "complexity": 18
-      }
-    ]
-  },
-  {
     "path": "daydream/backends/__init__.py",
     "file_name": "__init__.py",
     "functions": [
@@ -389,7 +241,7 @@
       },
       {
         "name": "_run_committed_review",
-        "complexity": 83
+        "complexity": 80
       },
       {
         "name": "Review::open",
@@ -1624,11 +1476,11 @@
     "file_name": "run_artifacts.py",
     "functions": [
       {
-        "name": "_capture_dataset",
-        "complexity": 18
+        "name": "_open_recorder",
+        "complexity": 16
       },
       {
-        "name": "_open_recorder",
+        "name": "_capture_dataset",
         "complexity": 18
       },
       {
@@ -1651,7 +1503,7 @@
       },
       {
         "name": "_run_with_context",
-        "complexity": 38
+        "complexity": 37
       }
     ]
   },

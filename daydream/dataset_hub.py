@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from daydream.artifacts.filesystem import _create_private_directory, _projection_path
+from daydream.artifacts.fs import create_private_directory, projection_path
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.dataset import (
     RUN_SCHEMA_VERSION,
@@ -177,7 +177,7 @@ class DatasetUploader:
     @contextmanager
     def _locked(self) -> Iterator[None]:
         try:
-            _create_private_directory(_projection_path(self.queue), exist_ok=True)
+            create_private_directory(projection_path(self.queue))
             descriptor = os.open(self.queue / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             with os.fdopen(descriptor, "rb") as lock:
                 os.fchmod(lock.fileno(), 0o600)

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from daydream.artifact_visibility import ArtifactSession, artifact_dir_for
+from daydream.artifacts.session import ArtifactSession, artifact_dir_for
 from daydream.trajectory import DaydreamPhase, get_current_recorder
 
 

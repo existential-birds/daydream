@@ -17,7 +17,6 @@ import anyio
 import pytest
 
 from daydream import git_ops, pr_review, runner
-from daydream.artifact_visibility import private_root_locations
 from daydream.backends import (
     AUDIT_ROOT_ISOLATION,
     AgentEvent,
@@ -51,6 +50,7 @@ from tests.harness.git_helpers import bare_remote, commit as _commit, git as _gi
 from tests.harness.otlp import attributes, kind_of
 from tests.harness.stub_backend import StubBackend
 from tests.harness.trajectory import make_recorder, read_trajectory
+from tests.harness.tree_manifest import TreeEntry, public_tree, tree_entries
 from tests.test_deep_orchestrator import _pin_findings_pr
 
 _RESULT = ResultEvent(structured_output=None, continuation=None)
@@ -247,7 +247,7 @@ class _ControlledBackend:
 
 async def _run_private(config: RunConfig, tmp_path: Path) -> int:
     """Drive the real ``runner.run`` against a per-test private artifact root."""
-    return await runner.run(config, private_roots=private_root_locations(base=tmp_path / "private"))
+    return await runner.run(config, private_base=tmp_path / "private")
 
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.parametrize("failure_mode", [
@@ -265,7 +265,6 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
     at the original path is left byte-identical.
     """
     from daydream.run_bundle import write_run_bundle
-    from tests.test_artifact_visibility import _Entry, _manifest, _walk_entry
 
     force_worktree = failure_mode.endswith("-worktree")
     repo = _feature_repo(tmp_path, remote=force_worktree)
@@ -309,13 +308,13 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
     async def invoke() -> None:
         result.append(await _run_private(config, tmp_path))
     replacement_root: Path
-    replacement_before: tuple[_Entry, ...]
+    replacement_before: tuple[TreeEntry, ...]
     replacement_git: tuple[str, str]
-    replacement_git_entries: list[_Entry]
+    replacement_git_entries: tuple[TreeEntry, ...]
     capture_dispatched = False
     real_run = subprocess.run
     foreign_repo, foreign_worktree = tmp_path / "foreign", tmp_path / "foreign-worktree"
-    foreign_entries: list[_Entry] = []
+    foreign_entries: tuple[TreeEntry, ...] = ()
     foreign_git_dir = foreign_head = ""
     if git_redirect:
         _init_repo(foreign_repo)
@@ -327,8 +326,7 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
         foreign_head = _git(foreign_repo, "rev-parse", "HEAD")
         assert foreign_head != original_head
         foreign_git_dir = _git(foreign_worktree, "rev-parse", "--absolute-git-dir")
-        _walk_entry(tmp_path, foreign_repo, foreign_entries)
-        _walk_entry(tmp_path, foreign_worktree, foreign_entries)
+        foreign_entries = tree_entries(tmp_path, foreign_repo, foreign_worktree)
 
     def lose_source() -> None:
         nonlocal replacement_root, replacement_before, replacement_git, replacement_git_entries
@@ -339,16 +337,15 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
             _git(repo, "add", "replacement.txt")
             _commit(repo, "replacement")
         replacement_root = repo if failure_mode == "source-replaced" else tmp_path / "removed-source"
-        replacement_before = _manifest(replacement_root)
+        replacement_before = public_tree(replacement_root)
         replacement_git = (_git(replacement_root, "rev-parse", "HEAD"),
                            _git(replacement_root, "status", "--porcelain"))
-        replacement_git_entries = []
-        _walk_entry(replacement_root, replacement_root / ".git", replacement_git_entries)
+        replacement_git_entries = tree_entries(replacement_root, replacement_root / ".git")
 
     def replace_before_capture(args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         nonlocal capture_dispatched
         if (not capture_dispatched and args == ["git", "rev-parse", "HEAD"] and kwargs.get("cwd") == backend.cwd
-                and list((tmp_path / "private" / "runtime").glob("*/runs/*/frozen/.daydream/diff.patch"))):
+                and list((tmp_path / "private" / "workspaces").glob("*/runs/*/.daydream/diff.patch"))):
             capture_dispatched = True
             assert backend.cwd is not None
             (backend.cwd / ".git").write_text(f"gitdir: {foreign_git_dir}\n", encoding="utf-8")
@@ -362,7 +359,7 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
             assert backend.cwd is not None and (backend.cwd / "support.env").is_file()
             assert not (repo / ".daydream").exists()
             assert external_trajectory.read_text(encoding="utf-8") == "operator baseline\n"
-            assert list((tmp_path / "private" / "runtime").glob("*/runs/*/live/.daydream/diff.patch"))
+            assert list((tmp_path / "private" / "workspaces").glob("*/runs/*/.daydream/diff.patch"))
             if git_redirect:
                 monkeypatch.setattr("daydream.git_ops.process.subprocess.run", replace_before_capture)
             elif source_loss:
@@ -380,7 +377,7 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
                     assert result == []
                     assert not (repo / ".daydream").exists()
                     live_trajectories = list(
-                        (tmp_path / "private" / "runtime").glob("*/runs/*/live/.daydream/runs/*/evidence.otlp.jsonl")
+                        (tmp_path / "private" / "workspaces").glob("*/runs/*/.daydream/runs/*/evidence.otlp.jsonl")
                     )
                     assert len(live_trajectories) == 1
                     frozen_trajectory = live_trajectories[0].read_bytes()
@@ -397,14 +394,11 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
         raw = read_records(LocalRecordStore(store_path)).runs
         assert len(raw) == 1 and raw[0]["final_state"]["value"]["head_sha"] is None
         assert _git(repo, "rev-parse", "HEAD") == original_head
-        frozen_diff, = (tmp_path / "private" / "runtime").glob("*/runs/*/frozen/.daydream/diff.patch")
+        frozen_diff, = (tmp_path / "private" / "workspaces").glob("*/runs/*/.daydream/diff.patch")
         assert frozen_diff.read_text() == original_diff
         assert all(document["session_id"] == raw[0]["run_id"]
                    for document in raw[0]["trajectories"]["value"]["documents"])
-        retained_foreign: list[_Entry] = []
-        _walk_entry(tmp_path, foreign_repo, retained_foreign)
-        _walk_entry(tmp_path, foreign_worktree, retained_foreign)
-        assert retained_foreign == foreign_entries
+        assert tree_entries(tmp_path, foreign_repo, foreign_worktree) == foreign_entries
         assert "Finalization complete" in progress
         assert "Local JSONL capture: retained" in progress and "Run bundle: not requested" in progress
         assert "Public publication: installed" in progress
@@ -420,12 +414,10 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
         assert raw[0]["provenance"]["effective_configuration"]["review_only"] is False
         documents = raw[0]["trajectories"]["value"]["documents"]
         assert all(document["session_id"] == raw[0]["run_id"] for document in documents)
-        frozen = list((tmp_path / "private" / "runtime").glob("*/runs/*/frozen/.daydream/diff.patch"))
+        frozen = list((tmp_path / "private" / "workspaces").glob("*/runs/*/.daydream/diff.patch"))
         assert len(frozen) == 1 and frozen[0].read_text() == original_diff
-        assert _manifest(replacement_root) == replacement_before
-        retained_git_entries: list[_Entry] = []
-        _walk_entry(replacement_root, replacement_root / ".git", retained_git_entries)
-        assert retained_git_entries == replacement_git_entries
+        assert public_tree(replacement_root) == replacement_before
+        assert tree_entries(replacement_root, replacement_root / ".git") == replacement_git_entries
         if force_worktree:
             assert backend.cwd is not None and backend.cwd.is_dir()
             assert "Worktree cleanup skipped: original source is unavailable or changed." in captured.out
@@ -439,15 +431,14 @@ async def test_artifact_session_runner_controlled_custom_flow_publishes_after_mo
         assert "Public publication: failed" in progress or "Public publication: not attempted" in progress
         assert "Run evidence could not be persisted" not in captured.out
         assert external_trajectory.read_bytes().decode() == documents[0]["otlp_jsonl"]
-        # The session transaction stays for recovery; only an in-place run parked the tree and journalled it.
-        retained = (tmp_path / "private" / "runtime").glob("*/transactions/*/source-identity.json")
-        assert [path.parent.joinpath("journal.json").is_file() for path in retained] == [not force_worktree]
+        # Only an in-place run parked the public tree; its record stays for recovery.
+        assert bool(list((tmp_path / "private" / "workspaces").glob("*/parked"))) is not force_worktree
         return
     assert re.search(r"Finalization complete after \d+\.\ds", progress)
     assert result == [0] and "Data Collection" not in captured.out
     assert (repo / ".review-output.md").read_text() == "Completed review\n"
     public_run, = (repo / ".daydream" / "runs").iterdir()
-    local_trace, = (tmp_path / "private" / "runtime").glob(f"*/runs/{public_run.name}/otel-trace.jsonl")
+    local_trace, = (tmp_path / "private" / "workspaces").glob(f"*/runs/{public_run.name}/otel-trace.jsonl")
     assert list(tmp_path.rglob("otel-trace.jsonl")) == [local_trace]
     assert local_trace.stat().st_mode & 0o777 == 0o600
     spans = [span for line in local_trace.read_text().splitlines() for resource in json.loads(line)["resourceSpans"]
@@ -508,7 +499,6 @@ async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
     # its claim and its unfinished coverage are published, and the embedder's result handler is not called.
     # Its model works in a captured source, so the checkout's public tree stays visible and unchanged meanwhile,
     # and a user's edit or deletion under runs/ during the run is carried as it is.
-    from tests.test_artifact_visibility import _manifest
 
     reviewed = _feature_repo(tmp_path / "reviewed")
     public = reviewed / ".daydream"
@@ -516,7 +506,7 @@ async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
                               ("custom/keep.txt", b"kept")):
         (public / relative).parent.mkdir(parents=True, exist_ok=True)
         (public / relative).write_bytes(content)
-    seeded = _manifest(reviewed)
+    seeded = public_tree(reviewed)
     reviewer = StubBackend(reviewed)
     reviewer.review_claims = [{"title": "Admitted before cancellation", "file": "app.py", "line": 1}]
     monkeypatch.setattr(runner, "create_backend", lambda *_args, **_kwargs: reviewer)
@@ -529,7 +519,7 @@ async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
 
     async def review() -> None:
         try:
-            await runner.run(config, private_roots=private_root_locations(base=tmp_path / "private"),
+            await runner.run(config, private_base=tmp_path / "private",
                              review_result_handler=handled.append)
         except BaseException as exc:
             caught.append(exc)
@@ -538,7 +528,7 @@ async def test_artifact_session_runner_cancellation_finalizes_then_propagates(
     async with anyio.create_task_group() as group:
         def edit_then_cancel(kind: str) -> None:
             if kind == "discovery":
-                observed.append(_manifest(reviewed))
+                observed.append(public_tree(reviewed))
                 if observed == [seeded]:
                     (public / "runs/earlier/evidence").write_bytes(b"edited during the run")
                     shutil.rmtree(public / "runs/deleted")

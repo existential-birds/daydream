@@ -22,7 +22,7 @@ from uuid import uuid4
 from jsonschema import Draft202012Validator
 from pydantic import JsonValue, TypeAdapter
 
-from daydream.artifacts.filesystem import _create_private_directory, _projection_path
+from daydream.artifacts.fs import create_private_directory, projection_path
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.json_utils import _fsync_directory, _publish_staged, atomic_write_bytes, canonical_json
 from daydream.training.adjudication.precedence import effective_adjudication
@@ -747,7 +747,7 @@ def materialize_run_directory(
     """Materialize a run record's verified evidence documents into ``out_dir``."""
     dest = Path(os.fspath(out_dir)).expanduser().absolute()
     try:
-        _projection_path(dest)
+        projection_path(dest)
         if dest.parent == dest:
             raise ArtifactVisibilityError("materialization destination must have a parent directory")
         for index, component in enumerate((dest, *dest.parents)):
@@ -774,7 +774,7 @@ def materialize_run_directory(
 
     if not dest.parent.exists():
         try:
-            _create_private_directory(dest.parent, exist_ok=True)
+            create_private_directory(dest.parent)
         except ArtifactVisibilityError:
             raise StoreError("unsafe_storage_path") from None
 
@@ -1028,7 +1028,7 @@ class LocalRecordStore:
     def _locked(self) -> Iterator[tuple[str, ...]]:
         try:
             for path in (self.root, *(self.root / name for name in _DIRECTORIES)):
-                _create_private_directory(_projection_path(path), exist_ok=True)
+                create_private_directory(projection_path(path))
             descriptor = os.open(self.root / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             with os.fdopen(descriptor, "rb") as lock:
                 os.fchmod(lock.fileno(), 0o600)

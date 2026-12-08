@@ -9,9 +9,7 @@ import anyio
 import pytest
 
 import daydream.pr_run_info as provider
-from daydream.artifact_visibility import (
-    ArtifactSession,
-)
+from daydream.artifacts.session import ArtifactSession
 from daydream.backends import MetricsEvent
 from daydream.pr_comment_renderer import FALLBACK_NOTE
 from daydream.pr_run_info import (

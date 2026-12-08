@@ -10,12 +10,8 @@ from typing import Any
 import anyio
 
 from daydream import agent, git_ops, ui
-from daydream.artifact_visibility import (
-    ArtifactSession,
-    ArtifactVisibilityError,
-    artifact_dir_for,
-    artifact_session_active,
-)
+from daydream.artifacts.models import ArtifactVisibilityError
+from daydream.artifacts.session import ArtifactSession, artifact_dir_for, artifact_session_active
 from daydream.backends import (
     Backend,
 )
@@ -495,8 +491,8 @@ async def _run_failure_summarizer(
         changed_for_model = [path.relative_to(work.repo) for path in changed_live]
         durable_changed = [work.source / name for name in changed_for_model]
         private_runtime_paths = (
-            artifact_session.layout.artifact_runtime_root,
-            artifact_session.layout.operational_workspaces_root,
+            # Every checkout's private root, so a sibling workspace's paths are masked too.
+            artifact_session.owner.root.parent,
         ) + ((work.repo,) if work.repo != work.source else ())
 
         possible_inputs = {

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from rich.console import Console
 
-from daydream.artifacts import ownership as artifact_ownership
+from daydream.artifacts import workspace_owner as artifact_ownership
 from daydream.extensions import EXTENSION_API_VERSION
 from daydream.workspace import WorkContext
 
@@ -502,14 +502,14 @@ def recorder(tmp_path: Path) -> Any:
 
 
 @pytest.fixture(autouse=True)
-def artifact_runtime_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def workspaces_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Use per-test private storage while retaining real ownership checks and IO."""
 
     # Repositories may occupy tmp_path itself; private storage must be a sibling
     # to remain outside source ownership for both fixture layouts.
     base = tmp_path.parent / f"{tmp_path.name}-artifact-private"
     monkeypatch.setattr(artifact_ownership, "_default_private_base", lambda: base)
-    return base / "runtime"
+    return base / "workspaces"
 
 
 class ExtDir:

@@ -136,8 +136,8 @@ class TrajectoryDocumentReference(_TrajectoryDocument):
     """A prefix of an append-only evidence file: identity, logical and private paths, size, digest.
 
     ``path`` is the recorder's logical document path (its file name names bundle
-    entries); ``private_path`` is the private file actually written
-    or its frozen copy. The reference covers the file's first ``size`` bytes, so a
+    entries); ``private_path`` is the private file actually written.
+    The reference covers the file's first ``size`` bytes, so a
     snapshot taken while a document is still being written stays valid as the
     file grows; a changed prefix is an integrity error."""
 
@@ -151,10 +151,6 @@ class TrajectoryDocumentReference(_TrajectoryDocument):
     def written(cls, trajectory_id: str, path: Path, private_path: Path, content: bytes) -> TrajectoryDocumentReference:
         """Describe the exact *content* just written at *private_path*."""
         return cls(trajectory_id, path, private_path, len(content), hashlib.sha256(content).hexdigest())
-
-    def frozen_at(self, private_path: Path) -> TrajectoryDocumentReference:
-        """The same prefix in a frozen copy."""
-        return TrajectoryDocumentReference(self.trajectory_id, self.path, private_path, self.size, self.sha256)
 
     def validate(self, session_id: str) -> None:
         """Check reference metadata without filesystem I/O."""

@@ -37,7 +37,7 @@ from daydream import (
     json_utils,
 )
 from daydream.agent_output import resolve_output
-from daydream.artifact_visibility import ArtifactSession, artifact_session_active, open_artifact_session
+from daydream.artifacts.session import ArtifactSession, artifact_session_active, open_artifact_session
 from daydream.backends import AgentEvent, MetricsEvent, RetryPolicy, TextEvent, ToolStartEvent, claude as claude_backend
 from daydream.backends.lifecycle import current_backend_lifecycle
 from daydream.backends.pi import PiBackend, PiError
@@ -109,22 +109,13 @@ from tests.harness.git_helpers import (
 from tests.harness.process_replay import make_mock_process
 from tests.harness.stub_backend import extract_summary_packet
 from tests.harness.trajectory import read_trajectory, root_trajectory
+from tests.harness.tree_manifest import tree_entries
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
 
 @pytest.fixture(autouse=True)
 def _freeze_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     return FakeClock(monotonic_value=100.0).install(monkeypatch)
-
-
-def _matches_link_destination(destination: Any, target: Path, *, dir_fd: int | None) -> bool:
-    """Select the requested output, including installs anchored to its real parent."""
-    if Path(destination) == target:
-        return True
-    if dir_fd is None or Path(destination) != Path(target.name):
-        return False
-    parent, expected = os.fstat(dir_fd), target.parent.stat()
-    return (parent.st_dev, parent.st_ino) == (expected.st_dev, expected.st_ino)
 
 
 @pytest.fixture
@@ -531,7 +522,7 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
     review_inputs: StageInputFactory,
     monkeypatch: pytest.MonkeyPatch,
     challenge: str,
-    artifact_runtime_root: Path,
+    workspaces_root: Path,
 ) -> None:
     """Real host/Git/output/recorder composition preserves work across execution failures.
 
@@ -764,7 +755,7 @@ async def test_program_retains_work_and_reserves_challenge_after_discovery(
     assert not (repo / ".daydream/review-summary.json").exists() and result.summary is None
     assert not (repo / ".review-output.md").exists()
     # The run span reports that failure; it previously recorded success.
-    local_trace, = artifact_runtime_root.glob("*/runs/*/otel-trace.jsonl")
+    local_trace, = workspaces_root.glob("*/runs/*/otel-trace.jsonl")
     run_span = json.loads(local_trace.read_text().splitlines()[-1])["resourceSpans"][0]["scopeSpans"][0]["spans"][-1]
     assert run_span["status"]["code"] == 2
     assert {"key": "daydream.exit_code", "value": {"intValue": "1"}} in run_span["attributes"]
@@ -925,12 +916,11 @@ async def test_committed_capture_cleanup_keeps_ownership_after_session_close(
     Runner cleanup tests do not exercise the committed API lifetime. Replacing its
     private Git directory must retain competing bytes without masking cancellation.
     """
-    from tests.test_artifact_visibility import _Entry, _walk_entry
 
     repo = review_inputs.work.source
     captured_root: Path | None = None
     foreign_roots: list[Path] = []
-    foreign_before: list[_Entry] = []
+    foreign_before: list[tuple[object, ...]] = []
     primary = asyncio.CancelledError("caller cancelled committed review")
 
     @asynccontextmanager
@@ -938,7 +928,7 @@ async def test_committed_capture_cleanup_keeps_ownership_after_session_close(
         nonlocal captured_root
         try:
             async with open_artifact_session(*args, **kwargs) as session:
-                captured_root = session.layout.repo
+                captured_root = session.repo
                 yield session
         finally:
             assert captured_root is not None and not artifact_session_active()
@@ -959,7 +949,7 @@ async def test_committed_capture_cleanup_keeps_ownership_after_session_close(
                 (captured_root / ".git").write_text(f"gitdir: {foreign_git}\n", encoding="utf-8")
                 foreign_roots.extend((foreign, linked))
             for root in foreign_roots:
-                _walk_entry(repo.parent, root, foreign_before)
+                foreign_before.extend(tree_entries(repo.parent, root))
 
     async def execute(backend: Any, cwd: Path, prompt: str, **kwargs: Any) -> tuple[Any, None, None]:
         assignment = _assignment(prompt)
@@ -1003,10 +993,7 @@ async def test_committed_capture_cleanup_keeps_ownership_after_session_close(
     else:
         assert not captured_root.exists()
         assert "Captured source cleanup" not in warning
-    foreign_after: list[_Entry] = []
-    for root in foreign_roots:
-        _walk_entry(repo.parent, root, foreign_after)
-    assert foreign_after == foreign_before
+    assert [entry for root in foreign_roots for entry in tree_entries(repo.parent, root)] == foreign_before
 
 
 async def test_hosted_policy_refuses_unsupported_authority_before_source_preparation(
@@ -1625,21 +1612,17 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
         return accepted, None, None
 
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
-    real_link = os.link
+    real_replace = Path.replace
     injected = False
 
-    def fail_install(source: Any, destination: Any, **kwargs: Any) -> None:
+    def fail_install(staged: Path, destination: Any) -> Path:
         nonlocal injected
-        target = operator_policy.output_dir / "findings.json"
-        if outcome == "install-failure" and _matches_link_destination(
-            destination, target, dir_fd=kwargs.get("dst_dir_fd")
-        ):
+        if outcome == "install-failure" and Path(destination) == operator_policy.output_dir / "findings.json":
             injected = True
-            target.write_bytes(b"competing bytes")
-            raise FileExistsError("competing output")
-        real_link(source, destination, **kwargs)
+            raise OSError("install failed")
+        return real_replace(staged, destination)
 
-    monkeypatch.setattr(os, "link", fail_install)
+    monkeypatch.setattr(Path, "replace", fail_install)
     review_request = CommittedReviewRequest(
         repo, envelope["materialization"]["requested_base_sha"], immutable_input=identity,
         hosted_policy=operator_policy,
@@ -1690,14 +1673,12 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
             assert (repo / ".git/index").read_bytes() == original_index
             return
         if outcome == "install-failure":
-            from daydream.artifact_visibility import ArtifactVisibilityError
             from daydream.findings import load_findings_artifact
 
-            with pytest.raises(ArtifactVisibilityError, match="explicit artifact destination changed during recovery"):
-                await run_committed_review(review_request)
+            assert not (await run_committed_review(review_request)).output_installed
             assert injected and attempts == [] and not marker.exists()
-            assert (operator_policy.output_dir / "findings.json").read_bytes() == b"competing bytes"
-            frozen, = (operator_policy.private_base / "runtime").glob("*/runs/*/frozen")
+            assert not (operator_policy.output_dir / "findings.json").exists()
+            frozen, = (operator_policy.private_base / "workspaces").glob("*/runs/*")
             retained, = frozen.glob(".explicit/*/committed-review.json")
             value = json.loads(retained.read_text())
             validate_committed_result(value)
@@ -1728,7 +1709,6 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
                      finding["body"].split("\n\n")[0])
                     for finding in json.loads(findings.read_text())["findings"]
                     if finding["title"] == "Captured zero"] == [("api.py", None, "file", "high", "**Severity:** high")]
-            assert list((operator_policy.private_base / "runtime").glob("*/unreconciled/publish-*"))
             assert not (repo / ".daydream").exists()
             return
         result = await run_committed_review(review_request)
@@ -1857,15 +1837,14 @@ async def test_bundle_review_reads_one_materialized_tree_unchanged_and_unwritten
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", readiness)
     monkeypatch.setattr(committed_review, "agent", SimpleNamespace(run_agent=execute, console=agent.console))
-    real_link = os.link
+    real_replace = Path.replace
 
-    def fail_install(target: Any, destination: Any, **kwargs: Any) -> None:
-        if outcome == "install-failure" and _matches_link_destination(
-                destination, operator_policy.output_dir / "findings.json", dir_fd=kwargs.get("dst_dir_fd")):
-            raise FileExistsError("competing output")
-        real_link(target, destination, **kwargs)
+    def fail_install(staged: Path, destination: Any) -> Path:
+        if outcome == "install-failure" and Path(destination) == operator_policy.output_dir / "findings.json":
+            raise OSError("install failed")
+        return real_replace(staged, destination)
 
-    monkeypatch.setattr(os, "link", fail_install)
+    monkeypatch.setattr(Path, "replace", fail_install)
     request = CommittedReviewRequest(
         source, identity.to_dict()["materialization"]["requested_base_sha"],
         hosted_policy=operator_policy, immutable_input=identity, immutable_bundle=bundle,
@@ -2960,7 +2939,7 @@ async def test_progressive_batches_are_atomic_and_earlier_admissions_survive(
 
 
 async def test_denied_over_limit_discovery_start_cannot_spend_protected_challenge_reserve(
-    review_inputs: StageInputFactory, monkeypatch: pytest.MonkeyPatch, artifact_runtime_root: Path,
+    review_inputs: StageInputFactory, monkeypatch: pytest.MonkeyPatch, workspaces_root: Path,
 ) -> None:
     """A denied over-limit start is never charged; it must not shrink challenge.
 
@@ -3022,7 +3001,7 @@ async def test_denied_over_limit_discovery_start_cannot_spend_protected_challeng
         set_registry(previous_registry)
     *_, root = exporter.get_finished_spans()
     assert root.parent is None and (root.attributes or {})["daydream.flow"] == "committed-review"
-    local_trace, = artifact_runtime_root.glob("*/runs/*/otel-trace.jsonl")
+    local_trace, = workspaces_root.glob("*/runs/*/otel-trace.jsonl")
     *_, local_root = [span for line in local_trace.read_text().splitlines()
                       for resource in json.loads(line)["resourceSpans"]
                       for scope in resource["scopeSpans"] for span in scope["spans"]]

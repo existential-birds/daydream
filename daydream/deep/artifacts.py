@@ -10,7 +10,7 @@ import hashlib
 from enum import StrEnum
 from pathlib import Path
 
-from daydream.artifact_visibility import ArtifactSession, artifact_dir_for
+from daydream.artifacts.session import ArtifactSession, artifact_dir_for
 
 
 class DeepArtifact(StrEnum):

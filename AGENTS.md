@@ -108,7 +108,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `committed_review*` | Explicit committed-review request/result, semantic claim revisions, mandatory fresh challenge and sealed output |
 | `backends/` | Native transport and the common `Backend` / `AgentEvent` contract |
 | `trajectory/`, `observability/` | Local OpenTelemetry evidence, usage billing ownership, and per-run tracing |
-| `artifact_visibility.py`, `artifacts/`, `workspace.py` | Private artifact ownership, finalization/recovery, and operational worktrees |
+| `artifacts/`, `workspace.py` | Private workspace root and lock, run sessions, parking/publication/retention, and operational worktrees |
 | `git_ops/` | Single Git/GitHub subprocess boundary |
 | `reviews/`, `pr_review.py`, `pr_comment_renderer.py` | Finding placement/publication and pure comment rendering |
 | `dataset*.py`, `training/`, `eval/` | Frozen records/Hub exchange, corpus projection, deterministic analysis |
@@ -151,8 +151,8 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
   [the vendoring policy](tools/harbor_export/atif/NOTICE): re-vendor wholesale, no local patches.
 - Resolve the private artifact owner once and pass the same owner/session through
   workspace, recorder, and flows. Route generated files through that session;
-  join writers before freezing evidence, then bundle/capture/publish. Preserve
-  competing bytes on conflicts. Use sanctioned exact inputs or bounded inline
+  join writers before freezing evidence, then bundle/capture/publish. Refuse a
+  competing tree rather than overwrite it. Use sanctioned exact inputs or bounded inline
   contents without broadening backend read roots or reconstructing public paths.
 - `item_uid` identifies a finding and integer `id` is its renumberable display
   position ([finding identity](docs/extensions.md#finding-identity)). Preserve

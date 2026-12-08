@@ -8,29 +8,17 @@ and inspect what the child actually received.
 
 from __future__ import annotations
 
-import os
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import pytest
 
 from daydream import cli, git_ops
-from daydream.artifact_visibility import (
-    operational_worktree_root,
-    private_root_locations,
-    resolve_private_workspace_owner,
-)
+from daydream.artifacts.workspace_owner import operational_worktree_root, resolve_private_workspace_owner
 from daydream.phases import UnconfinedFindingError
-from tests.harness.blocked_mode import blocking_releaser
 from tests.harness.git_helpers import git
-from tests.harness.protocol_cli import ProtocolCli, install_protocol_cli
-from tests.test_artifact_visibility_integration import (
-    _seed_visibility_canaries,
-    _write_probe_extension,
-)
 from tests.test_deep_orchestrator import (
     _force_interactive,
     _install_stub_backend,
@@ -171,7 +159,7 @@ def test_cli_main_rejects_workspace_copy_traversal(repo_with_origin: Path, monke
 def test_cli_main_prune_reanchor_removes_or_rejects_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     repo, _ = _repo(tmp_path)
-    owner = resolve_private_workspace_owner(repo, locations=private_root_locations())
+    owner = resolve_private_workspace_owner(repo)
     target = operational_worktree_root(owner) / "run-abcd-reanchor"
     git(repo, "worktree", "add", "--detach", str(target), "HEAD")
 
@@ -192,84 +180,6 @@ def test_cli_main_prune_reanchor_removes_or_rejects_name(tmp_path: Path, monkeyp
     assert _cli_main_exit(monkeypatch, "improve", "prune-reanchor", "run-abc", str(repo)) == 1
     assert not any(p.name == "run-abc" for p in (repo / ".daydream" / "worktrees").glob("*"))
     assert not (repo / ".daydream" / "worktrees" / "run-abc").exists()
-
-# Run the real CLI on the main thread for loop and signal behavior, with real Git, a Codex
-# executable fixture, and a probe extension. Child observations establish what reached the agent;
-# host callbacks cannot substitute.
-
-SOURCE_CANARY = "SOURCE_CANARY"
-PRIOR_REASONING_CANARY = "PRIOR_REASONING_CANARY"
-CURRENT_REASONING_CANARY = "CURRENT_REASONING_CANARY"
-SIBLING_REASONING_CANARY = "SIBLING_REASONING_CANARY"
-RESUME_CACHE_CANARY = "RESUME_CACHE_CANARY"
-SANCTIONED_INPUT_CANARY = "SANCTIONED_INPUT_CANARY"
-PRIVATE_ROOT_CANARY = "PRIVATE_ROOT_CANARY"
-RUNTIME_STATE_CANARY = "RUNTIME_STATE_CANARY"
-_PROBE_ARGV = ("--flow", "artifact-visibility-probe", "--backend", "codex", "--model", "fixture-model")
-@dataclass(frozen=True)
-class _VisibilityCase:
-    """One seeded repo + probe extension + real Codex executable on ``PATH``."""
-
-    repo: Path
-    private_base: Path
-    sanctioned_path: Path
-    fixture: ProtocolCli
-
-
-@pytest.fixture
-def visibility_case(
-    tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any, artifact_runtime_root: Path,
-) -> Callable[..., _VisibilityCase]:
-    """Seed the canaries, register the probe flow, install the Codex fixture."""
-
-    def _setup(*, oversize: bool = False,
-        response_mode: Literal["success", "block"] = "success",
-        payload: str = SANCTIONED_INPUT_CANARY,
-    ) -> _VisibilityCase:
-        repo = tiny_diff_target
-        private_base = artifact_runtime_root.parent
-        _seed_visibility_canaries(repo, private_base)
-        sanctioned_dir = tmp_path / "external sanctioned artifacts"
-        sanctioned_dir.mkdir()
-        sanctioned_path = (sanctioned_dir / "evidence artifact.txt").resolve()
-        sanctioned_path.write_text(payload, encoding="utf-8")
-        _write_probe_extension(ext_dir, sanctioned_path, read_only=oversize, oversize=oversize)
-        fixture = install_protocol_cli(
-            tmp_path / "codex protocol fixture with spaces", "codex", response_mode=response_mode,
-        )
-        monkeypatch.setenv("PATH", f"{fixture.bin_dir}{os.pathsep}{os.environ['PATH']}")
-        _silence_cli_and_runner(monkeypatch)
-        return _VisibilityCase(repo, private_base, sanctioned_path, fixture)
-
-    return _setup
-
-
-@pytest.mark.usefixtures("fake_gh")
-def test_artifact_visibility_cli_codex_publication_collision_restores_and_exits_one(
-    visibility_case: Callable[..., _VisibilityCase], tmp_path: Path
-) -> None:
-    """Preserve a concurrent destination replacement and exit 1 on publication collision.
-
-    The host replaces it while the child is blocked; cli.main stays on the main
-    thread so signal handling and the FIFO handshake remain real."""
-    case = visibility_case(response_mode="block")
-    explicit_trajectory = tmp_path / "collision trajectory output.json"
-    explicit_trajectory.write_bytes(b"pre-existing published trajectory bytes")
-    replacement = b"concurrent replacement trajectory bytes"
-    with blocking_releaser(case.fixture, 2, replacement=(explicit_trajectory, replacement), timeout_s=30,
-            join_timeout_s=15, name="artifact-visibility-cli-collision",
-    ):
-        with pytest.raises(SystemExit) as exc:
-            cli.main([str(case.repo), *_PROBE_ARGV, "--trajectory", str(explicit_trajectory)])
-    assert exc.value.code == 1
-
-    observations = case.fixture.read_observations()
-    assert len(observations) == 2
-    for observation in observations:
-        assert observation["response_mode"] == "block"
-        assert observation["process_outcome"] == "block"
-
-    assert explicit_trajectory.read_bytes() == replacement
 
 
 def test_cli_main_pre_config_failure_diagnoses_only_with_a_real_verbose_token(

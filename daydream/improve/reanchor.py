@@ -6,17 +6,18 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from daydream import git_ops
-from daydream.artifact_visibility import (
-    PrivateWorkspaceOwner,
-    operational_worktree_path,
-    private_root_locations,
+from daydream.artifacts.fs import validate_private_directory
+from daydream.artifacts.workspace_owner import (
     resolve_private_workspace_owner,
-    validate_private_directory,
     validate_private_workspace_owner,
 )
 from daydream.workspace import reject_public_operational_storage
+
+if TYPE_CHECKING:
+    from daydream.artifacts.models import PrivateWorkspaceOwner
 
 _OPERATIONAL_LOCK_STALE_AFTER_S = 24 * 3600
 
@@ -40,11 +41,11 @@ def _iter_reanchor_worktrees(root: Path) -> list[Path]:
 
 def _private_reanchor_root(repo: Path, owner: PrivateWorkspaceOwner | None) -> Path:
     if owner is None:
-        owner = resolve_private_workspace_owner(repo, locations=private_root_locations())
+        owner = resolve_private_workspace_owner(repo)
     else:
         validate_private_workspace_owner(owner, source=owner.source, repo=repo)
     reject_public_operational_storage(owner.source)
-    root = operational_worktree_path(owner)
+    root = owner.worktrees
     validate_private_directory(root, label="operational re-anchor root", allow_absent=True)
     return root
 

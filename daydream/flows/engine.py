@@ -23,7 +23,8 @@ from daydream.observability.spans import step_scope
 from daydream.run_context import bind_run_context, resolve_run_context
 
 if TYPE_CHECKING:
-    from daydream.artifact_visibility import ArtifactSession, PrivateWorkspaceOwner
+    from daydream.artifacts.models import PrivateWorkspaceOwner
+    from daydream.artifacts.session import ArtifactSession
     from daydream.backends import Backend
     from daydream.extensions.registry import FlowEntry, Registry
     from daydream.review_profile import Pipeline, ResolvedProfile

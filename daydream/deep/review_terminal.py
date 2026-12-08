@@ -12,7 +12,7 @@ import jsonschema
 
 from daydream import git_ops
 from daydream.agent import console
-from daydream.artifact_visibility import ArtifactSourceUnavailableError
+from daydream.artifacts.models import ArtifactSourceUnavailableError
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.state import DeepState
 from daydream.extensions.api import ExtensionError
@@ -56,7 +56,7 @@ def load_canonical_items(repo: Path, path: Path) -> list[dict[str, Any]]:
 
 def refresh_review_report(ctx: FlowContext, *, no_diff: bool = False) -> dict[str, Any]:
     """Refresh presentation after authorized work without refreezing or republishing review authority."""
-    from daydream.artifact_visibility import review_output_path_for
+    from daydream.artifacts.session import review_output_path_for
     from daydream.committed_review_output import render_change_summary_section
     from daydream.deep.render import (
         insert_change_summary_section,

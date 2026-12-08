@@ -11,7 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from daydream.artifact_visibility import ArtifactVisibilityError
+from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.backends import AUDIT_ROOT_ISOLATION, is_adapter_instance
 
 # Upper bound for inlined diff text. Above this bound, prompts retain an

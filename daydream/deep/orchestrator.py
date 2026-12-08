@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING
 
 from daydream import clock, git_ops
 from daydream.agent import console
-from daydream.artifact_visibility import ArtifactVisibilityError, artifact_dir_for, artifact_session_active
+from daydream.artifacts.models import ArtifactVisibilityError
+from daydream.artifacts.session import artifact_dir_for, artifact_session_active
 from daydream.deep.artifacts import DeepArtifact, deep_dir, diff_key
 from daydream.deep.dependency import build_import_graph_with_status
 from daydream.deep.diagram_steps import _resolved_diagram_mode, _step_diagram, _step_post_diagram
@@ -23,11 +24,7 @@ from daydream.deep.fix_steps import (
     _step_test,
     _step_verify,
 )
-from daydream.deep.merge_steps import (
-    _step_findings_out,
-    _step_load_items,
-    _step_post_review,
-)
+from daydream.deep.merge_steps import _step_findings_out, _step_load_items, _step_post_review
 from daydream.deep.remote_ci_steps import _step_remote_ci
 from daydream.deep.review_terminal import _step_committed_review
 from daydream.deep.state import DeepState

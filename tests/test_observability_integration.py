@@ -33,7 +33,7 @@ _SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "requ
 _FLOW = '''
 import json
 from daydream.agent import run_agent
-from daydream.artifact_visibility import artifact_dir_for
+from daydream.artifacts.session import artifact_dir_for
 from daydream.extensions import FlowStep
 from daydream.trajectory import DaydreamPhase
 

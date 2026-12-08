@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 from daydream import git_ops
+from daydream.artifacts.models import ArtifactTreeSnapshot, ArtifactVisibilityError
 from daydream.deep.diff import _diff_changed_files
 from daydream.deep.records import item_source_uids
 from daydream.git_ops import normalize_remote_url
@@ -21,7 +22,7 @@ from daydream.producer_provenance import capture_producer_provenance
 from daydream.timeutil import now_iso_utc
 
 if TYPE_CHECKING:
-    from daydream.artifact_visibility import ArtifactSession, ArtifactTreeSnapshot
+    from daydream.artifacts.session import ArtifactSession
     from daydream.immutable_review import ImmutableReviewInput
     from daydream.run_artifacts import _RunArtifacts
     from daydream.run_config import RunConfig
@@ -137,8 +138,6 @@ def capture_run_record(
     verification = collect_verification(deep, read_json) if review_sources else {}
     patch_path = root / "recommended.patch"
     patch = patch_path.read_text(encoding="utf-8") if review_sources and patch_path.is_file() else None
-    from daydream.artifact_visibility import ArtifactVisibilityError
-
     try:
         code_workspace = artifact_session.code_workspace
         final_head = (work.head_sha if work.captured_source is not None else

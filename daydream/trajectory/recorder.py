@@ -86,9 +86,7 @@ class _EvidenceIncomplete(OSError):
 
 
 TrajectoryWriteCallback = Callable[["EvidenceRecorder", RunWriteSnapshot], None]
-TrajectoryDocumentWriter = Callable[
-    [TrajectoryDocumentSnapshot, Literal["complete", "partial"]], TrajectoryDocumentReference
-]
+TrajectoryDocumentWriter = Callable[[TrajectoryDocumentSnapshot, Literal["complete", "partial"]], None]
 
 
 class _SignalFlushRegistry:

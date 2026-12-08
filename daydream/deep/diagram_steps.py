@@ -10,7 +10,7 @@ import anyio
 
 from daydream import clock
 from daydream.agent import console, run_agent
-from daydream.artifact_visibility import artifact_dir_for
+from daydream.artifacts.session import artifact_dir_for
 from daydream.backends import effective_fanout_concurrency
 from daydream.config import (
     DEFAULT_DIAGRAM_MIN_BRANCH_POINTS,

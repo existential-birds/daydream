@@ -24,18 +24,15 @@ from rich.console import Console
 
 from daydream import git_ops, github_app, pr_review
 from daydream.agent import console
-from daydream.artifact_visibility import (
+from daydream.artifacts.models import (
     ArtifactVisibilityError,
-    OutputLabel,
-    PrivateRootLocations,
+    DumpBundle,
+    NoBundle,
     PrivateWorkspaceOwner,
-    RoutedDestination,
-    artifact_dir_for,
-    open_artifact_session,
-    operational_worktree_root,
-    private_root_locations,
-    resolve_private_workspace_owner,
+    PublicCheckoutTarget,
 )
+from daydream.artifacts.session import artifact_dir_for, open_artifact_session
+from daydream.artifacts.workspace_owner import operational_worktree_root, resolve_private_workspace_owner
 from daydream.backends import (
     AUDIT_ROOT_ISOLATION,
     AuditIsolationError,
@@ -47,7 +44,6 @@ from daydream.backends import (
 from daydream.config import (
     BUDGET_CLEANUP_GRACE_S,
     EFFORT_TIERS,
-    REVIEW_OUTPUT_FILE,
 )
 from daydream.extensions import (
     ExtensionError,
@@ -307,7 +303,7 @@ def _review_refusal(config: RunConfig) -> str | None:
 
 
 async def run(
-    config: RunConfig | None = None, *, private_roots: PrivateRootLocations | None = None,
+    config: RunConfig | None = None, *, private_base: Path | None = None,
     execution: RunnerExecutionInput | None = None,
     review_result_handler: Callable[[FinalizedReview], None] | None = None,
 ) -> int:
@@ -367,7 +363,7 @@ async def run(
     with bind_run_context(run_context):
         try:
             return await _run_with_context(
-                config, private_roots=private_roots,
+                config, private_base=private_base,
                 backend_factory=backend_factory,
                 backend_execution=(None if execution is None else execution.backends.get(
                     resolved_backend_name(config, "review"), execution.backend)),
@@ -389,7 +385,7 @@ async def run(
 
 
 async def _run_with_context(
-    config: RunConfig, *, private_roots: PrivateRootLocations | None,
+    config: RunConfig, *, private_base: Path | None,
     backend_factory: BackendFactory | None = None,
     backend_execution: BackendExecutionInput | None = None,
     github_execution: github_app.GitHubExecutionInput | None = None,
@@ -445,8 +441,7 @@ async def _run_with_context(
         ) as observed:
             observed.attrs({"daydream.output_mode": config.output_mode})
             try:
-                locations = private_root_locations() if private_roots is None else private_roots
-                private_owner = resolve_private_workspace_owner(target_dir, locations=locations)
+                private_owner = resolve_private_workspace_owner(target_dir, base=private_base)
             except ArtifactVisibilityError as exc:
                 print_error(console, "Artifact Storage", str(exc))
                 observed.finish(1)
@@ -527,6 +522,14 @@ async def _run_with_context(
         return 1
 
 
+def _public_checkout_target(work: WorkContext, config: RunConfig) -> PublicCheckoutTarget:
+    """Only a model working in the checkout itself must not see the public tree.
+
+    Improve's model turns all run in its audit snapshot.
+    """
+    return PublicCheckoutTarget(hide_during_run=work.repo == work.source and config.flow_name != "improve")
+
+
 def _absolute_output_path(path: str | Path | None) -> Path | None:
     """Anchor a CLI-supplied relative output path on the invocation directory."""
     if path is None:
@@ -564,24 +567,19 @@ async def _run_workspace(
                 config = replace(config, pr_number=work.review_pr.number,
                                  pr_repo=f"{work.review_pr.owner}/{work.review_pr.repo}")
             session_id = str(uuid.uuid4())
+            dump = _absolute_output_path(config.dump_artifacts)
             async with open_artifact_session(
-                work, session_id=session_id, owner=private_owner, retained_runs=retained_runs(config),
-                # Improve's model turns all run in its audit snapshot.
-                models_outside_checkout=config.flow_name == "improve",
+                work.checkout, session_id=session_id, owner=private_owner, retained_runs=retained_runs(config),
+                publication=_public_checkout_target(work, config),
+                bundle=NoBundle() if dump is None else DumpBundle(dump),
             ) as artifacts:
-                record_local_trace(artifacts.layout.otel_trace)
-                def _route(path: str | Path | None, label: OutputLabel) -> RoutedDestination | None:
-                    absolute = _absolute_output_path(path)
-                    return None if absolute is None else artifacts.register_destination(absolute, label=label)
-
-                _route(work.source / ".daydream", OutputLabel.PUBLIC_DAYDREAM)
-                _route(work.source / REVIEW_OUTPUT_FILE, OutputLabel.PUBLIC_REVIEW_OUTPUT)
+                record_local_trace(artifacts.otel_trace)
                 trajectory = artifacts.register_trajectory_output(_absolute_output_path(config.trajectory_path))
-                findings = _route(config.findings_out, OutputLabel.FINDINGS_OUTPUT)
-                dump = _route(config.dump_artifacts, OutputLabel.DUMP_DIRECTORY)
+                findings_path = _absolute_output_path(config.findings_out)
+                findings = None if findings_path is None else artifacts.register_destination(findings_path)
                 capture = _RunWriteCapture(session_id=session_id)
                 run_artifacts = _RunArtifacts(
-                    artifacts, private_owner, trajectory, capture, dump,
+                    artifacts, private_owner, trajectory, capture,
                     execution_input=backend_execution,
                 )
                 dispatch_config = config

@@ -8,13 +8,11 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from daydream import git_ops
-from daydream.artifact_visibility import (
-    PrivateWorkspaceOwner,
+from daydream.artifacts.workspace_owner import (
     operational_worktree_root,
-    private_root_locations,
     resolve_private_workspace_owner,
     validate_private_workspace_owner,
 )
@@ -27,12 +25,12 @@ from daydream.improve.reanchor import (
     _REANCHOR_DIR_SUFFIX,
     _SAFE_DIRNAME,
 )
-from daydream.improve.render import (
-    plan_slug,
-    render_plan,
-)
+from daydream.improve.render import plan_slug, render_plan
 from daydream.redaction import redact_value
 from daydream.workspace import reject_public_operational_storage
+
+if TYPE_CHECKING:
+    from daydream.artifacts.models import PrivateWorkspaceOwner
 
 
 @dataclass(frozen=True)
@@ -80,7 +78,7 @@ class PlanWriteSession:
         self._plans_dir = plans_dir
         self._repo = plans_dir.parent
         owner = private_workspace_owner or resolve_private_workspace_owner(
-            self._repo, locations=private_root_locations(),
+            self._repo,
         )
         validate_private_workspace_owner(owner, source=owner.source, repo=self._repo)
         reject_public_operational_storage(owner.source)

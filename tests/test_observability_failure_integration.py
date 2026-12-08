@@ -107,7 +107,7 @@ class _ActiveToolBackend:
 async def test_runner_cleanup_outage_preserves_captured_root_and_review_output(
     ext_dir: ExtDir, feature_branch_repo: Path,
     make_config: Callable[..., RunConfig], install_backend: Callable[[object], object],
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, artifact_runtime_root: Path,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, workspaces_root: Path,
 ) -> None:
     _flow(ext_dir)
     install_backend(ScriptedBackend(events=[TextEvent("review completed during outage"), ResultEvent(None, None)]))
@@ -126,7 +126,7 @@ async def test_runner_cleanup_outage_preserves_captured_root_and_review_output(
         observability=ObservabilityConfig(destinations=("memory",)))
     with anyio.fail_after(15):
         assert await runner.run(config) == 0
-    assert [run.joinpath("otel-trace.jsonl").exists() for run in artifact_runtime_root.glob("*/runs/*")] == [False]
+    assert [run.joinpath("otel-trace.jsonl").exists() for run in workspaces_root.glob("*/runs/*")] == [False]
     assert "Trace exporter shutdown failed" in caplog.text
     assert json.loads((feature_branch_repo / _RESULT_FILE).read_text()) == {
         "output": "review completed during outage", "aborted": None,
@@ -260,13 +260,13 @@ class _ExactAllocationBackend(_NoCancelBackend):
 @pytest.mark.usefixtures("fake_gh")
 async def test_runner_exact_allocation_bills_children_and_chain_matches_wire(
     ext_dir: ExtDir, feature_branch_repo: Path, make_config: Callable[..., RunConfig],
-    install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch, artifact_runtime_root: Path,
+    install_backend: Callable[[object], object], monkeypatch: pytest.MonkeyPatch, workspaces_root: Path,
 ) -> None:
     backend = _ExactAllocationBackend()
     collector = await _run_lifecycle_flow(
         ext_dir, feature_branch_repo, make_config, install_backend, monkeypatch, backend
     )
-    local_trace, = artifact_runtime_root.glob("*/runs/*/otel-trace.jsonl")
+    local_trace, = workspaces_root.glob("*/runs/*/otel-trace.jsonl")
     local = [span for line in local_trace.read_text().splitlines() for resource in json.loads(line)["resourceSpans"]
              for scope in resource["scopeSpans"] for span in scope["spans"]]
 

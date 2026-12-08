@@ -14,8 +14,10 @@ from typing import Any, Literal, cast
 
 import pytest
 
-from daydream import artifact_visibility as av, git_ops, phases
-from daydream.artifact_visibility import ArtifactVisibilityError, OutputLabel
+from daydream import git_ops, phases
+from daydream.artifacts.models import ArtifactVisibilityError, PublicCheckoutTarget
+from daydream.artifacts.session import open_artifact_session
+from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
 from daydream.backends import (
     AgentEvent,
     ResultEvent,
@@ -120,9 +122,10 @@ def _handoff_turn(body: str) -> tuple[AgentEvent, ...]:
 
 def _private_session(tmp_path: Path, work: WorkContext, session_id: str) -> Any:
     """Open a real private session with ownership resolution, locking, and filesystem I/O."""
-    locations = av.private_root_locations(base=(tmp_path / "private").resolve())
-    owner = av.resolve_private_workspace_owner(work.source, locations=locations)
-    return av.open_artifact_session(work, session_id=session_id, owner=owner)
+    owner = resolve_private_workspace_owner(work.source, base=(tmp_path / "private").resolve())
+    return open_artifact_session(
+        work.repo, session_id=session_id, owner=owner, publication=PublicCheckoutTarget(hide_during_run=False),
+    )
 
 
 def _unconfined_finding_file(tmp_path: Path, path_kind: str) -> str:
@@ -1105,9 +1108,8 @@ async def test_failure_summarizer_falls_back_for_non_live_private_runtime_paths(
     init_repo(repo)
     work = make_work(repo)
     async with _private_session(tmp_path, work, "handoff-private-roots") as session:
-        session.register_destination(session.layout.public_daydream_dir, label=OutputLabel.PUBLIC_DAYDREAM,)
-        control = session.layout.artifact_runtime_root / "control.json"
-        leaked = session.layout.operational_workspaces_root / "sibling-run/log.txt"
+        control = session.owner.root / "control.json"
+        leaked = session.owner.root.parent / "sibling-workspace/log.txt"
         with caplog.at_level("WARNING", logger="daydream.phases"):
             control_body, _, _ = await _run_failure_summarizer(
                 ScriptedBackend(events=_handoff_turn(f"# Handoff\n\n{control}\n")), work, "1 failed",

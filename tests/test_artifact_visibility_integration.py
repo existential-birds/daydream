@@ -14,7 +14,7 @@ import anyio
 import pytest
 
 from daydream import runner
-from daydream.artifact_visibility import ArtifactSession, private_root_locations
+from daydream.artifacts.session import ArtifactSession
 from daydream.dataset import LocalRecordStore
 from daydream.run_config import RunConfig
 from daydream.trajectory import RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, RunWriteSnapshot
@@ -106,17 +106,6 @@ def _write_probe_extension(
     )
 
 
-def _seed_private_canaries(private_base: Path) -> None:
-    private_base.mkdir(mode=0o700)
-    (private_base / "private sentinel.txt").write_text(PRIVATE_ROOT_CANARY, encoding="utf-8")
-    runtime_root = private_base / "runtime"
-    runtime_root.mkdir(mode=0o700)
-    sibling = runtime_root / "sibling-owner" / "runs" / "sibling-run"
-    sibling.mkdir(parents=True)
-    (sibling / "reasoning.txt").write_text(SIBLING_REASONING_CANARY, encoding="utf-8")
-    (runtime_root / "runtime state.txt").write_text(RUNTIME_STATE_CANARY, encoding="utf-8")
-
-
 def _seed_visibility_canaries(repo: Path, private_base: Path) -> None:
     source = repo / "visibility_source.py"
     source.write_text(f"VALUE = {SOURCE_CANARY!r}\n", encoding="utf-8")
@@ -129,7 +118,14 @@ def _seed_visibility_canaries(repo: Path, private_base: Path) -> None:
     legacy = repo / ".daydream" / "exploration" / "legacy cache.json"
     legacy.parent.mkdir(parents=True)
     legacy.write_text(RESUME_CACHE_CANARY, encoding="utf-8")
-    _seed_private_canaries(private_base)
+    private_base.mkdir(mode=0o700)
+    (private_base / "private sentinel.txt").write_text(PRIVATE_ROOT_CANARY, encoding="utf-8")
+    runtime_root = private_base / "workspaces"
+    runtime_root.mkdir(mode=0o700)
+    sibling = runtime_root / "sibling-owner" / "runs" / "sibling-run"
+    sibling.mkdir(parents=True)
+    (sibling / "reasoning.txt").write_text(SIBLING_REASONING_CANARY, encoding="utf-8")
+    (runtime_root / "runtime state.txt").write_text(RUNTIME_STATE_CANARY, encoding="utf-8")
 
 
 def _scan_cwd(cwd: Path) -> tuple[list[str], dict[str, bool]]:
@@ -144,8 +140,7 @@ def _scan_cwd(cwd: Path) -> tuple[list[str], dict[str, bool]]:
                 entries.append(path.relative_to(cwd).as_posix())
                 resolved = _scan_resolve(path)
                 if resolved is None:
-                    # Unresolvable symlink (dangling, loop, depth cap):
-                    # still visible in the cwd listing, no content to scan.
+                    # A dangling, looping or too-deep link is listed but has no content to scan.
                     continue
                 if resolved.is_dir():
                     if resolved not in visited:
@@ -164,12 +159,7 @@ _SCAN_CWD_LINK_DEPTH = 8
 
 
 def _scan_resolve(path: Path) -> Path | None:
-    """Resolve a scan entry to a real file or directory, following links.
-
-    The model-cwd privacy scan must see through symlinks: a link pointing at
-    private content is still a read path from the model cwd and would trip
-    the canary. Depth is bounded so a link cycle cannot loop forever.
-    """
+    """Follow links a bounded depth: a link to private content is still a read path from the model cwd."""
     current = path
     for _ in range(_SCAN_CWD_LINK_DEPTH):
         if not current.is_symlink():
@@ -183,17 +173,12 @@ def _scan_resolve(path: Path) -> Path | None:
     return None
 
 
-_HIDDEN_CWD_CANARIES = (PRIOR_REASONING_CANARY, CURRENT_REASONING_CANARY, SIBLING_REASONING_CANARY, RESUME_CACHE_CANARY,
-    SANCTIONED_INPUT_CANARY,
-)
+_HIDDEN_CWD_CANARIES = (PRIOR_REASONING_CANARY, CURRENT_REASONING_CANARY, SIBLING_REASONING_CANARY,
+                        RESUME_CACHE_CANARY, SANCTIONED_INPUT_CANARY)
 
 
 def _seed_world(repo: Path, tmp_path: Path) -> tuple[Path, Path, Path]:
-    """Seed the source/private canaries plus one external sanctioned input.
-
-    Returns ``(private_base, sanctioned_dir, sanctioned_path)``. The spaces in
-    every name are deliberate: they exercise quoting on each transport.
-    """
+    """Seed the canaries and one external sanctioned input; spaces in names exercise each transport's quoting."""
     private_base = (tmp_path / "test private base").resolve()
     _seed_visibility_canaries(repo, private_base)
     sanctioned_dir = tmp_path / "external sanctioned artifacts"
@@ -216,10 +201,6 @@ def _probe_config(
     make_config: MakeConfig, repo: Path, *, flow_name: str = "artifact-visibility-probe", **overrides: Any,
 ) -> RunConfig:
     return make_config(repo, flow_name=flow_name, model="fixture-model", **overrides,)
-
-
-async def _run_probe(config: RunConfig, private_base: Path) -> int:
-    return await runner.run(config, private_roots=private_root_locations(base=private_base))
 
 
 def _assert_public_run(repo: Path, trajectory: Path, *, backend: str) -> tuple[dict[str, Any], Path]:
@@ -375,7 +356,7 @@ async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctione
         return freeze(session, snapshot)
 
     monkeypatch.setattr(ArtifactSession, "freeze", freeze_without_child)
-    assert await _run_probe(config, private_base) == 0
+    assert await runner.run(config, private_base=private_base) == 0
     assert observations
 
     audit_roots = {observation["effective_cwd"] for observation in observations}
@@ -487,7 +468,7 @@ async def test_runner_external_adapter_cancellation_reaps_process_and_freezes_on
 
     explicit_trajectory = tmp_path / f"{backend} cancelled trajectory.json"
     config = _probe_config(make_config, repo, backend=backend, trajectory_path=explicit_trajectory)
-    run_task = asyncio.create_task(runner.run(config, private_roots=private_root_locations(base=private_base)))
+    run_task = asyncio.create_task(runner.run(config, private_base=private_base))
     try:
         pid = await wait_for_entered(fixture)
         # The external process is blocked mid-turn: nothing may be frozen yet.
@@ -577,7 +558,7 @@ async def test_runner_claude_sdk_cancellation_completes_disconnect_before_freeze
 
     explicit_trajectory = tmp_path / "claude cancelled trajectory.json"
     config = _probe_config(make_config, repo, backend="claude", trajectory_path=explicit_trajectory)
-    run_task = asyncio.create_task(runner.run(config, private_roots=private_root_locations(base=private_base)))
+    run_task = asyncio.create_task(runner.run(config, private_base=private_base))
     try:
         await asyncio.wait_for(state["entered"].wait(), timeout=30)
         assert len(state["queries"]) == 1
