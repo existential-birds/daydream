@@ -20,7 +20,7 @@ from tests.harness.scripts import cli_main
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 # The running release's tag lookup and the commit it resolves to.
 _RELEASE_TAG = f"repos/existential-birds/daydream/commits/refs/tags/v{daydream.__version__}"
@@ -91,7 +91,7 @@ def test_manifest_handshake_exchanges_callback_code_unchanged_or_cancels(monkeyp
     assert "cancelled" in pages[3]
 
 
-def test_land_workflows_is_a_noop_when_all_present(fake_gh: FakeGh, repo_with_origin: Path) -> None:
+def test_land_workflows_is_a_noop_when_all_present(fake_gh: FakeGitHubClient, repo_with_origin: Path) -> None:
     """Matching templates return None without creating a branch or PR."""
     _install_workflows(repo_with_origin, push=False)
     default = GitRepo(repo_with_origin).default_branch()
@@ -103,7 +103,7 @@ def test_land_workflows_is_a_noop_when_all_present(fake_gh: FakeGh, repo_with_or
 
 
 def test_verify_reports_missing_elements_then_passes_when_repaired(
-    fake_gh: FakeGh,
+    fake_gh: FakeGitHubClient,
     repo_with_origin: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -113,9 +113,9 @@ def test_verify_reports_missing_elements_then_passes_when_repaired(
     Workflows from another Daydream release match their own pin's rendering without a release lookup.
     """
     monkeypatch.setattr(bot_setup, "run_setup", lambda *_a, **_kw: pytest.fail("--verify must remain read-only"))
-    fake_gh.serve_secret_list(["DAYDREAM_APP_ID", "ANTHROPIC_API_KEY"])
-    fake_gh.serve_variable_list([])
-    fake_gh.serve_installations([{"account": {"login": "o"}}])
+    fake_gh.set_response("secrets", value=["DAYDREAM_APP_ID", "ANTHROPIC_API_KEY"])
+    fake_gh.set_response("variables", value=[])
+    fake_gh.set_response("GET", "app/installations", [{"account": {"login": "o"}}])
     fake_gh.set_response("GET", "/app", value={"permissions": dict(config.APP_PERMISSIONS), "slug": "acme-bot"})
 
     assert cli_main(["setup", str(repo_with_origin), "--repo", "o/r", "--verify"]) == 1
@@ -130,8 +130,8 @@ def test_verify_reports_missing_elements_then_passes_when_repaired(
     assert "Out of date workflow file(s)" not in incomplete
 
     _install_workflows(repo_with_origin, commit="f" * 40)
-    fake_gh.serve_secret_list(list(config.SETUP_SECRET_NAMES))
-    fake_gh.serve_variable_list([config.BOT_HANDLE_VAR])
+    fake_gh.set_response("secrets", value=list(config.SETUP_SECRET_NAMES))
+    fake_gh.set_response("variables", value=[config.BOT_HANDLE_VAR])
     monkeypatch.setenv(APP_ID_ENV, "7")
     monkeypatch.setenv(APP_PRIVATE_KEY_ENV, generate_rsa_pem())
     checks = bot_setup.run_verify(repo_with_origin, scope=bot_setup.RepoScope("o/r"))
@@ -169,7 +169,7 @@ def test_verify_fails_any_workflow_differing_from_its_template(
 
 
 def test_land_workflows_warns_before_overwriting_customized_workflow(
-    fake_gh: FakeGh,
+    fake_gh: FakeGitHubClient,
     repo_with_origin: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -194,7 +194,7 @@ def test_land_workflows_warns_before_overwriting_customized_workflow(
 
 
 def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
-    fake_gh: FakeGh,
+    fake_gh: FakeGitHubClient,
     repo_with_origin: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -215,7 +215,7 @@ def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
     monkeypatch.setattr("daydream.bot_setup.sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("daydream.bot_setup.getpass.getpass", lambda _prompt: "  sk-ant-typed  ")
     # App already installed on the owner → the Install-click wait is satisfied.
-    fake_gh.serve_installations([{"account": {"login": "o"}}])
+    fake_gh.set_response("GET", "app/installations", [{"account": {"login": "o"}}])
     fake_gh.set_response("POST", "repos/o/r/pulls", {"html_url": "https://github.com/o/r/pull/5"})
 
     # A build whose version has no release tag refuses before registering or depositing anything.
@@ -252,7 +252,7 @@ def test_setup_verb_full_auto_deposits_secrets_and_opens_pr(
 
 
 def test_setup_fails_cleanly_when_key_absent_and_noninteractive(
-    fake_gh: FakeGh,
+    fake_gh: FakeGitHubClient,
     repo_with_origin: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

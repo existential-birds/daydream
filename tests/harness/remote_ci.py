@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
     from daydream import remote_ci
     from daydream.git.models import GitHubAuth
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 _SHA_LINE = re.compile(rb"(?m)^([0-9a-f]{40})$")
 PR_NUMBER = 7
@@ -48,13 +48,13 @@ def _read_pushed_sha(sha_fd: int, stop_fd: int) -> str | None:
             return match.group(1).decode()
 
 
-def seed_pr_identity(fake_gh: FakeGh, *, head_sha: str, branch: str = "feature") -> None:
+def seed_pr_identity(fake_gh: FakeGitHubClient, *, head_sha: str, branch: str = "feature") -> None:
     """Publish the selected base repository and its PR naming ``head_sha``."""
     fake_gh.monkeypatch.setenv("GH_REPO", BASE_REPOSITORY)
     fake_gh.serve_pull(BASE_REPOSITORY, PR_NUMBER, head=(branch, head_sha), head_repo=HEAD_REPOSITORY)
 
 
-def serve_no_ci_policy(fake_gh: FakeGh) -> None:
+def serve_no_ci_policy(fake_gh: FakeGitHubClient) -> None:
     """Publish an unprotected ``main`` with no rulesets and no workflows: the policy read once per wait."""
     fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/rules/branches/main?per_page=100&page=1", [])
     fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/branches/main/protection/required_status_checks", None)
@@ -62,7 +62,7 @@ def serve_no_ci_policy(fake_gh: FakeGh) -> None:
                          {"total_count": 0, "workflows": []})
 
 
-def serve_no_ci_evidence(fake_gh: FakeGh, *, branch: str, head_sha: str) -> None:
+def serve_no_ci_evidence(fake_gh: FakeGitHubClient, *, branch: str, head_sha: str) -> None:
     """Publish the exact-SHA REST catalog proving the PR has no configured CI."""
     head = {"ref": branch, "sha": head_sha, "repo": {"name": "project", "full_name": HEAD_REPOSITORY}}
     fake_gh.set_response("GET", f"repos/{BASE_REPOSITORY}/pulls/{PR_NUMBER}", {
@@ -86,7 +86,7 @@ class RemoteCISeeder(NamedTuple):
 
 
 def start_remote_ci_fake(
-    project: Path, fake_gh: FakeGh, hook_marker: Path, *, on_pushed: Callable[[str], None] | None = None,
+    project: Path, fake_gh: FakeGitHubClient, hook_marker: Path, *, on_pushed: Callable[[str], None] | None = None,
 ) -> RemoteCISeeder:
     """Install a pre-push hook that hands the pushed SHA to a seeder thread over POSIX FIFOs.
 
@@ -160,7 +160,7 @@ class NoCIRemote:
     base_repository = BASE_REPOSITORY
     head_repository = HEAD_REPOSITORY
 
-    def __init__(self, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def __init__(self, fake_gh: FakeGitHubClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         self._fake_gh, self._tmp_path, self._seeders = fake_gh, tmp_path, list[RemoteCISeeder]()
         _virtual_remote_ci_clock(monkeypatch)
 

@@ -21,7 +21,7 @@ from daydream.evidence.recorder import CURRENT_RECORDER
 from daydream.fix.models import ExecutionKey, ResolvedCommand, TestPassed
 from daydream.fix.testing import head_sha
 from daydream.workspace import WorkContext
-from tests.harness.fake_gh import FakeGh, install_fake_gh, install_gh_guard
+from tests.harness.fake_gh import FakeGitHubClient, install_fake_gh, install_gh_guard
 from tests.harness.git_helpers import bare_remote, commit as _commit, git as _git, init_repo
 from tests.harness.remote_ci import NoCIRemote
 from tests.harness.specs import make_spec as _make_spec
@@ -348,13 +348,13 @@ def workspaces_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def fake_gh(monkeypatch: pytest.MonkeyPatch) -> FakeGh:
+def fake_gh(monkeypatch: pytest.MonkeyPatch) -> FakeGitHubClient:
     """Answer GitHub in process at the transport boundary; real Git still runs."""
     return install_fake_gh(monkeypatch)
 
 
 @pytest.fixture
-def no_ci_remote(fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[NoCIRemote]:
+def no_ci_remote(fake_gh: FakeGitHubClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[NoCIRemote]:
     """A real bare transport behind a GitHub URL with external no-CI evidence."""
     harness = NoCIRemote(fake_gh, monkeypatch, tmp_path)
     yield harness

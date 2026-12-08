@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
     from cryptography.hazmat.primitives.asymmetric import rsa
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 _TOKEN = "ghs_scoped_installation_test_token"
 _AMBIENT = "ghp_unusable_ambient_test_token"
@@ -41,11 +41,11 @@ _AMBIENT = "ghp_unusable_ambient_test_token"
 
 @dataclass
 class _Transport:
-    gh: FakeGh
+    gh: FakeGitHubClient
 
 
 @pytest.fixture
-def transport(fake_gh: FakeGh, feature_branch_repo: Path, monkeypatch: pytest.MonkeyPatch) -> _Transport:
+def transport(fake_gh: FakeGitHubClient, feature_branch_repo: Path, monkeypatch: pytest.MonkeyPatch) -> _Transport:
     fake_gh.set_response(
         "GET",
         "app/installations",
@@ -92,18 +92,17 @@ def _run(repo: Path, trajectory: Path, *flags: str) -> int | str | None:
 def _assert_app_requests(transport: _Transport) -> None:
     """The App JWT lists installations and mints a widgets-scoped token; nothing uses ambient credentials."""
     listing, exchange = transport.gh.records[:2]
-    assert (listing["method"], listing["endpoint"]) == ("GET", "app/installations")
-    assert (exchange["method"], exchange["endpoint"]) == ("POST", "app/installations/71/access_tokens")
-    assert exchange["payload"] == {"repositories": ["widgets"]}
-    private_key = serialization.load_pem_private_key(os.environ["DAYDREAM_APP_PRIVATE_KEY"].encode(), password=None)
+    assert (listing.method, listing.endpoint) == ("GET", "app/installations")
+    assert (exchange.method, exchange.endpoint) == ("POST", "app/installations/71/access_tokens")
+    assert exchange.payload == {"repositories": ["widgets"]}
+    public = cast("rsa.RSAPublicKey", serialization.load_pem_private_key(
+        os.environ["DAYDREAM_APP_PRIVATE_KEY"].encode(), password=None).public_key())
     # Each request mints its own JWT, so two straddling a second boundary differ only in their times.
     for record in (listing, exchange):
-        decoded = pyjwt.decode(
-            record["token"], cast("rsa.RSAPublicKey", private_key.public_key()), algorithms=["RS256"]
-        )
+        decoded = pyjwt.decode(record.token or "", public, algorithms=["RS256"])
         assert decoded["iss"] == "42"
         assert decoded["exp"] - decoded["iat"] == 600
-    assert all(record.get("token") not in (_AMBIENT, "ambient-alternate-token") for record in transport.gh.records)
+    assert all(record.token not in (_AMBIENT, "ambient-alternate-token") for record in transport.gh.records)
     assert os.environ["GH_TOKEN"] == _AMBIENT
     assert os.environ["GITHUB_TOKEN"] == "ambient-alternate-token"
 
@@ -166,7 +165,7 @@ def test_cli_without_app_records_the_selected_repository_using_the_ambient_token
     assert read_trajectory(output)["extra"]["pr_repo"] == "acme/widgets"
     assert (feature_branch_repo / ".review-output.md").is_file()
     assert not transport.gh.calls("POST", "app/installations/71/access_tokens")
-    assert {record["token"] for record in transport.gh.records} == {_AMBIENT}
+    assert {record.token for record in transport.gh.records} == {_AMBIENT}
 
 
 def _push_requested_branch(repo: Path, tmp_path: Path, transport: _Transport) -> tuple[str, str, str]:

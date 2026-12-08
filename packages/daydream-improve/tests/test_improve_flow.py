@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 pytestmark = pytest.mark.usefixtures("fake_gh")
 
@@ -208,7 +208,7 @@ def _bind_audit_root(backend: ImproveBackend) -> Callable[..., ImproveBackend]:
 
 @pytest.mark.usefixtures("backend")
 async def test_publication_copies_landed_plans_and_reports_local_failures(
-    improve_repo: Path, make_spec: Callable[..., RunSpec], fake_gh: FakeGh,
+    improve_repo: Path, make_spec: Callable[..., RunSpec], fake_gh: FakeGitHubClient,
 ) -> None:
     _configure(improve_repo, "\n[tool.daydream.improve.github]\npublish_issues = true\n")
     fake_gh.set_response("GET", _ISSUES, [])

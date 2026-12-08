@@ -25,7 +25,7 @@ from daydream.remote_ci import (
 from daydream.remote_ci.wait import Limits, branch_policy, wait
 
 if TYPE_CHECKING:
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 PUSHED, MERGE, BASE = "1" * 40, "2" * 40, "repos/example/project"
 TARGET = RemoteCITarget(base_repository="example/project", base_ref="main", head_repository="contributor/fork",
@@ -161,7 +161,7 @@ class _Clock:
         await anyio.lowlevel.checkpoint()
 
 
-def _serve(fake_gh: FakeGh, pulls: list[dict[str, object]], checks: list[dict[str, object]]) -> None:
+def _serve(fake_gh: FakeGitHubClient, pulls: list[dict[str, object]], checks: list[dict[str, object]]) -> None:
     """Serve an unprotected branch, successive PR rows (the last repeats), and fixed head check runs."""
     fake_gh.set_response("GET", f"{BASE}/rules/branches/main?per_page=100&page=1", [])
     fake_gh.set_response("GET", f"{BASE}/branches/main/protection/required_status_checks", None)
@@ -178,7 +178,9 @@ async def _wait(published: list[RemoteCIOutcome]) -> RemoteCIOutcome:
                       completion_s=120), clock=lambda: clock.now, sleep=clock.sleep)
 
 
-async def test_wait_reads_policy_once_publishes_every_poll_and_supersedes_a_moved_head(fake_gh: FakeGh) -> None:
+async def test_wait_reads_policy_once_publishes_every_poll_and_supersedes_a_moved_head(
+    fake_gh: FakeGitHubClient,
+) -> None:
     published: list[RemoteCIOutcome] = []
     _serve(fake_gh, [_pull()], [_check(1, "Build")])
     assert (await _wait(published)).status == "passed"
@@ -193,7 +195,7 @@ async def test_wait_reads_policy_once_publishes_every_poll_and_supersedes_a_move
     assert outcome.reason == "the pull request head changed after binding to the pushed commit"
 
 
-async def test_wait_fails_closed_on_unavailable_or_expired_evidence(fake_gh: FakeGh) -> None:
+async def test_wait_fails_closed_on_unavailable_or_expired_evidence(fake_gh: FakeGitHubClient) -> None:
     """API errors and malformed rows are unavailable with a redacted diagnostic; an expired budget is timed out."""
     error: dict[str, object] = {"__error__": f"HTTP 500 token={SECRET}"}
     for pull in (error, _pull(state="merged", title=SECRET)):
@@ -210,7 +212,7 @@ async def test_wait_fails_closed_on_unavailable_or_expired_evidence(fake_gh: Fak
 
 
 @pytest.mark.parametrize("interrupt", ["cancelled", "keyboard"])
-async def test_wait_interruption_publishes_cancelled_then_propagates(fake_gh: FakeGh, interrupt: str) -> None:
+async def test_wait_interruption_publishes_cancelled_then_propagates(fake_gh: FakeGitHubClient, interrupt: str) -> None:
     _serve(fake_gh, [_pull()], [_check(1, "Build", None, status="in_progress")])
     published: list[RemoteCIOutcome] = []
     with anyio.CancelScope() as scope:
