@@ -1,8 +1,7 @@
 """CI shard CLI contracts: duration partition, real pytest receipts, and combined coverage.
 
-One real shard run proves the pytest plugin and coverage persistence; the shard split and
-every combine rejection then run in-process against copies of that evidence, since each
-real run starts several interpreters.
+One real shard run proves the plugin and coverage persistence; the split and every combine
+rejection run in-process against copies of that evidence.
 """
 
 from __future__ import annotations
@@ -21,6 +20,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from coverage import CoverageData
 
+from tests.harness.git_helpers import commit, git, init_repo, write_and_stage
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -29,52 +30,38 @@ _PROFILE = "scripts/ci_test_durations.json"
 _WEIGHTS = dict(zip("abcdefgh", [28.0, 1.0, 40.0, 1.0, 32.0, 1.0, 36.0, 1.0], strict=True))
 
 
-def _write_profile(repo: Path, durations: dict[str, object], *, fallback: object = 2.0) -> None:
-    (repo / _PROFILE).write_text(json.dumps({"schema": 1, "fallback_seconds": fallback, "durations": durations}))
-
-
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", *args],
-                   cwd=repo, check=True, capture_output=True)
+def _profile(durations: dict[str, object], *, fallback: object = 2.0) -> str:
+    return json.dumps({"schema": 1, "fallback_seconds": fallback, "durations": durations})
 
 
 def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict[str, Any]]:
     """Commit a tiny project with weighted, unknown and skipped tests; load its script copy."""
     repo = tmp_path / "project"
-    (repo / "scripts").mkdir(parents=True)
-    shutil.copyfile(_SCRIPT, repo / "scripts/ci_shard.py")
-    _write_profile(repo, {f"tests/test_sample.py::test_{name}": weight for name, weight in _WEIGHTS.items()})
-    (repo / "sample").mkdir()
-    (repo / "sample/__init__.py").write_text(
-        "def positive(value):\n    if value > 0:\n        return 1\n    return 0\n"
-        "def negative(value):\n    if value < 0:\n        return -1\n    return 0\n"
-    )
-    (repo / "tests").mkdir()
-    # Each test records actual invocation order, separate from controller report order.
-    (repo / "tests/test_sample.py").write_text(
-        "import pytest\nfrom pathlib import Path\nfrom sample import positive, negative\n"
-        "def _record(name):\n"
-        "    with Path('execution-order.txt').open('a') as stream:\n"
+    init_repo(repo)
+    write_and_stage(repo, {
+        "scripts/ci_shard.py": _SCRIPT.read_text(),
+        _PROFILE: _profile({f"tests/test_sample.py::test_{name}": weight for name, weight in _WEIGHTS.items()}),
+        "sample/__init__.py": "def positive(value):\n    if value > 0:\n        return 1\n    return 0\n"
+                              "def negative(value):\n    if value < 0:\n        return -1\n    return 0\n",
+        # Each test records actual invocation order, separate from controller report order.
+        "tests/test_sample.py": "import pytest\nfrom pathlib import Path\nfrom sample import positive, negative\n"
+        "def _record(name):\n    with Path('execution-order.txt').open('a') as stream:\n"
         "        stream.write('tests/test_sample.py::' + name + '\\n')\n"
         "    assert (positive(1), negative(-1)) == (1, -1)\n"
         + "".join(f"def test_{name}(): _record('test_{name}')\n" for name in _WEIGHTS)
         # Full branch coverage needs every selected test, including the unknown-duration one.
         + "def test_z0():\n    _record('test_z0')\n    assert (positive(0), negative(0)) == (0, 0)\n"
-        + "@pytest.mark.skip(reason='same selection includes skips')\ndef test_z1(): pass\n"
-    )
-    (repo / ".gitignore").write_text("execution-order*.txt\nartifacts/\ncoverage.xml\n.coverage*\n")
-    (repo / "pyproject.toml").write_text(
-        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+        + "@pytest.mark.skip(reason='same selection includes skips')\ndef test_z1(): pass\n",
+        ".gitignore": "execution-order*.txt\nartifacts/\ncoverage.xml\n.coverage*\n",
+        "pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
         '[tool.coverage.run]\nbranch = true\nrelative_files = true\nsource = ["sample"]\n'
-        '[tool.coverage.report]\nfail_under = 99\n'
-    )
+        '[tool.coverage.report]\nfail_under = 99\n',
+    })
+    commit(repo, "fixture")
     for name in ("GITHUB_SHA", "COVERAGE_FILE", "DAYDREAM_CI_SHARD", "PYTEST_ADDOPTS", "PYTHONPATH"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GITHUB_RUN_ID", "100")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
-    _git(repo, "init", "-b", "main")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "fixture")
     monkeypatch.chdir(repo)
     return repo, runpy.run_path(str(repo / "scripts/ci_shard.py"))
 
@@ -97,7 +84,7 @@ def test_partition_balances_estimates_and_admits_unknown_tests(tmp_path: Path) -
     namespace = runpy.run_path(str(_SCRIPT))
     load, partition = namespace["load_timing_profile"], namespace["partition"]
     (tmp_path / "scripts").mkdir()
-    _write_profile(tmp_path, {f"t::{name}": weight for name, weight in _WEIGHTS.items()})
+    (tmp_path / _PROFILE).write_text(_profile({f"t::{name}": weight for name, weight in _WEIGHTS.items()}))
     profile = load(tmp_path / _PROFILE)
     assert profile.sha256 == hashlib.sha256((tmp_path / _PROFILE).read_bytes()).hexdigest()
     collection = sorted([f"t::{name}" for name in _WEIGHTS] + ["t::z0", "t::z1"])
@@ -119,80 +106,66 @@ def test_partition_balances_estimates_and_admits_unknown_tests(tmp_path: Path) -
     invalid_profiles: tuple[tuple[dict[str, object], float], ...] = (
         ({}, 0), ({"t::a": -1.0}, 1.0), ({"t::a": float("nan")}, 1.0), ({"t::a": True}, 1.0), ({"": 1.0}, 1.0))
     for durations, fallback in invalid_profiles:
-        _write_profile(tmp_path, durations, fallback=fallback)
+        (tmp_path / _PROFILE).write_text(_profile(durations, fallback=fallback))
         with pytest.raises(ValueError, match="timing"):
             load(tmp_path / _PROFILE)
 
 
-def _rewrite_coverage(shard: Path, manifest: dict[str, Any], *, lines: bool = False) -> None:
-    """Replace a shard's database with valid, re-checksummed line-only or low branch data."""
+def _rewrite_coverage(manifest: dict[str, Any], shard: Path, *, lines: bool = False, raw: bytes | None = None) -> None:
+    """Replace a shard's database with raw bytes or valid line-only/low branch data, re-checksummed."""
     (shard / "coverage").unlink()
-    data = CoverageData(basename=str(shard / "coverage"))
-    if lines:
-        data.add_lines({"sample/__init__.py": {1}})
+    if raw is not None:
+        (shard / "coverage").write_bytes(raw)
     else:
-        data.add_arcs({"sample/__init__.py": {(-1, 1), (1, -1)}})
-    data.write()
+        data = CoverageData(basename=str(shard / "coverage"))
+        if lines:
+            data.add_lines({"sample/__init__.py": {1}})
+        else:
+            data.add_arcs({"sample/__init__.py": {(-1, 1), (1, -1)}})
+        data.write()
     manifest["coverage_sha256"] = hashlib.sha256((shard / "coverage").read_bytes()).hexdigest()
 
 
-_FIELD_FAULTS: dict[str, tuple[str, object]] = {
-    "wrong-checksum": ("coverage_sha256", "wrong"), "wrong-profile": ("partition_profile_sha256", "0" * 64),
-    "wrong-head": ("head", "wrong"), "wrong-run": ("run_id", "wrong"), "wrong-index": ("index", "wrong"),
-    "wrong-selection": ("selected", []), "worker-crash": ("errors", ["worker died"]),
+def _low_coverage(manifest: dict[str, Any], artifacts: Path) -> None:
+    """Valid, checksummed branch data in both shards that misses the project's coverage floor."""
+    other = json.loads((artifacts / "shard-1/manifest.json").read_text())
+    _rewrite_coverage(other, artifacts / "shard-1")
+    (artifacts / "shard-1/manifest.json").write_text(json.dumps(other))
+    _rewrite_coverage(manifest, artifacts / "shard-0")
+
+
+type _Fault = Callable[[dict[str, Any], Path], object]
+# Each fault mutates shard-0's manifest (or the artifact tree) of an otherwise valid combine input.
+_COMBINE_FAULTS: dict[str, _Fault] = {
+    "missing-shard": lambda _m, artifacts: shutil.rmtree(artifacts / "shard-1"),
+    "unexpected-shard": lambda _m, artifacts: (artifacts / "shard-2").mkdir(),
+    "missing-coverage": lambda _m, artifacts: (artifacts / "shard-0/coverage").unlink(),
+    "corrupt-coverage": lambda m, artifacts: _rewrite_coverage(m, artifacts / "shard-0", raw=b"not sqlite"),
+    "line-only": lambda m, artifacts: _rewrite_coverage(m, artifacts / "shard-0", lines=True),
+    "low-coverage": _low_coverage,
+    # Unselected nodes change while the shard stays internally consistent.
+    "different-collection": lambda m, _a: m.update(
+        collection=[node if node in m["selected"] else f"{node}_changed" for node in m["collection"]]),
+    "missing-test": lambda m, _a: m["reports"].pop(m["selected"][0]),
+    "missing-call": lambda m, _a: m["reports"][m["selected"][0]].pop("call"),
+    "failed-test": lambda m, _a: m["reports"][m["selected"][0]]["call"].update(outcome="failed"),
+    "wrong-checksum": lambda m, _a: m.update(coverage_sha256="wrong"),
+    "wrong-profile": lambda m, _a: m.update(partition_profile_sha256="0" * 64),
+    "wrong-head": lambda m, _a: m.update(head="wrong"),
+    "wrong-run": lambda m, _a: m.update(run_id="wrong"),
+    "wrong-index": lambda m, _a: m.update(index="wrong"),
+    "wrong-selection": lambda m, _a: m.update(selected=[]),
+    "worker-crash": lambda m, _a: m.update(errors=["worker died"]),
 }
 
 
-def _corrupt_files(fault: str, artifacts: Path, manifest: dict[str, Any]) -> None:
-    shard = artifacts / "shard-0"
-    match fault:
-        case "missing-shard":
-            shutil.rmtree(artifacts / "shard-1")
-        case "unexpected-shard":
-            (artifacts / "shard-2").mkdir()
-        case "missing-coverage":
-            (shard / "coverage").unlink()
-        case "corrupt-coverage":
-            (shard / "coverage").write_bytes(b"not sqlite")
-            manifest["coverage_sha256"] = hashlib.sha256(b"not sqlite").hexdigest()
-        case "line-only":
-            _rewrite_coverage(shard, manifest, lines=True)
-        case "low-coverage":
-            # Valid, checksummed branch data that misses the project's coverage floor.
-            other = json.loads((artifacts / "shard-1/manifest.json").read_text())
-            _rewrite_coverage(artifacts / "shard-1", other)
-            (artifacts / "shard-1/manifest.json").write_text(json.dumps(other))
-            _rewrite_coverage(shard, manifest)
-        case _:
-            raise AssertionError(fault)
-
-
-def _corrupt(fault: str, artifacts: Path, other_selected: str) -> None:
-    manifest = json.loads((artifacts / "shard-0/manifest.json").read_text())
-    first, reports = manifest["selected"][0], manifest["reports"]
-    match fault:
-        case "different-collection":
-            # Change an unselected node while keeping this shard internally consistent.
-            manifest["collection"][manifest["collection"].index(other_selected)] += "_changed"
-        case "missing-test":
-            reports.pop(first)
-        case "missing-call":
-            reports[first].pop("call")
-        case "failed-test":
-            reports[first]["call"]["outcome"] = "failed"
-        case _ if fault in _FIELD_FAULTS:
-            key, value = _FIELD_FAULTS[fault]
-            manifest[key] = value
-        case _:
-            _corrupt_files(fault, artifacts, manifest)
-    (artifacts / "shard-0/manifest.json").write_text(json.dumps(manifest))
-
-
-_COMBINE_FAULTS = (
-    "missing-shard", "unexpected-shard", "missing-coverage", "corrupt-coverage", "wrong-checksum", "wrong-profile",
-    "wrong-head", "wrong-run", "wrong-index", "different-collection", "wrong-selection", "missing-test",
-    "missing-call", "failed-test", "worker-crash", "line-only", "low-coverage",
-)
+def _corrupted(valid: Path, destination: Path, corrupt: _Fault) -> str:
+    shutil.copytree(valid, destination)
+    manifest_path = destination / "shard-0/manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    corrupt(manifest, destination)
+    manifest_path.write_text(json.dumps(manifest))
+    return str(destination)
 
 
 def test_shards_execute_every_selected_test_and_combine_real_branch_data(
@@ -236,11 +209,9 @@ def test_shards_execute_every_selected_test_and_combine_real_branch_data(
     assert '"coverage": 100.0' in capsys.readouterr().out
     assert 'branch-rate="1"' in (repo / "coverage.xml").read_text()
     # CI's diagnostic mode must reject each corrupt receipt from the real execution.
-    for fault in _COMBINE_FAULTS:
-        shutil.copytree(repo / "artifacts", tmp_path / fault)
-        _corrupt(fault, tmp_path / fault, shards[1][0])
-        error = _rejects(namespace, monkeypatch, capsys, "combine", "--count", "2", "--input", str(tmp_path / fault),
-                         "--diagnostic")
+    for fault, corrupt in _COMBINE_FAULTS.items():
+        artifacts = _corrupted(repo / "artifacts", tmp_path / fault, corrupt)
+        error = _rejects(namespace, monkeypatch, capsys, "combine", "--count=2", "--input", artifacts, "--diagnostic")
         assert error.startswith("ci-shard:"), (fault, error)
         if fault in {"failed-test", "worker-crash"}:
             # A complete failed suite keeps aggregate XML while the gate remains red.
@@ -292,13 +263,13 @@ def test_run_cannot_publish_success_without_complete_unchanged_execution(
     # Source mutated while pytest ran: the post-run identity check rejects the evidence.
     assert "tracked checkout differs" in run_shard("mutated", mutate_source)
     assert "tracked checkout differs" in run_shard("dirty", must_not_run)
-    _git(repo, "checkout", "--", "sample/__init__.py")
+    git(repo, "checkout", "--", "sample/__init__.py")
     (repo / "stale").mkdir()
     (repo / "stale/sentinel").write_text("prior run")
     assert "must be empty" in run_shard("stale")
     assert (repo / "stale/sentinel").read_text() == "prior run"
-    _write_profile(repo, {}, fallback=0)
-    _git(repo, "commit", "-am", "invalid timing")
+    (repo / _PROFILE).write_text(_profile({}, fallback=0))
+    git(repo, "commit", "-am", "invalid timing")
     assert "finite and positive" in run_shard("invalid-timing")
 
 
