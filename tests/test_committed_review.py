@@ -29,21 +29,20 @@ from rich.console import Console
 from daydream import committed_review, github_app, review_scheduler
 from daydream.backends import BackendCapabilities
 from daydream.backends.pi import PiBackend
+from daydream.backends.pi_hosted import (
+    HOSTED_PI_SINGLE_BATCH_TOOLS,
+    HOSTED_PI_SUBMISSION_TOOLS,
+    UnsupportedHostedPolicy,
+)
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
-from daydream.committed_review import CommittedReviewRequest, run_committed_review
-from daydream.committed_review_prompts import HISTORICAL_PREVIEW_LABEL, OPERATOR_GUIDANCE_LINE
+from daydream.committed_review import CommittedReviewRequest, HostedReviewPolicy, run_committed_review
+from daydream.committed_review_prompts import HISTORICAL_PREVIEW_LABEL, OPERATOR_GUIDANCE_LINE, fit_author_context
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.git import github, snapshot as immutable
 from daydream.git.models import GitError, SourceTooLargeError
 from daydream.git.repo import GitRepo
 from daydream.host_tools import HostToolBinding, HostToolFatal, HostToolRejected
-from daydream.hosted_review import (
-    HOSTED_PI_SINGLE_BATCH_TOOLS,
-    HOSTED_PI_SUBMISSION_TOOLS,
-    HostedReviewPolicy,
-    UnsupportedHostedPolicy,
-)
 from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_profile import ResolvedProfile, build_default_profile
@@ -378,7 +377,7 @@ async def test_requests_without_review_authority_are_refused_before_source_prepa
     with pytest.raises(ValueError, match="exceeds its encoded UTF-8 bound"):
         await run_committed_review(request_for(repo, author="é" * HISTORICAL_CONTEXT_MAX_BYTES))
     # Host-fetched author text is cut, never refused, and says what it kept.
-    fitted = committed_review.fit_author_context("é" * HISTORICAL_CONTEXT_MAX_BYTES)
+    fitted = fit_author_context("é" * HISTORICAL_CONTEXT_MAX_BYTES)
     assert len(fitted.encode()) <= HISTORICAL_CONTEXT_MAX_BYTES
     assert fitted.endswith(f"of {2 * HISTORICAL_CONTEXT_MAX_BYTES} UTF-8 bytes]")
     monkeypatch.setattr(committed_review, "resolve_backend",

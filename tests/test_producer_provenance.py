@@ -8,9 +8,10 @@ import pytest
 
 import daydream
 from daydream import producer_provenance
+from daydream.backends.pi_hosted import UnsupportedHostedPolicy
+from daydream.committed_review import HostedReviewPolicy
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
-from daydream.hosted_review import HostedReviewPolicy, UnsupportedHostedPolicy
 from daydream.producer_provenance import (
     ProducerProvenanceOverride,
     RunTelemetryIdentity,

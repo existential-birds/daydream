@@ -33,7 +33,7 @@ from daydream.artifacts.models import (
 from daydream.artifacts.session import open_artifact_session
 from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
 from daydream.backends import load_adapters
-from daydream.committed_review import bounded_author_description
+from daydream.committed_review_prompts import bounded_author_description
 from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.deep.orchestrator import run_review
 from daydream.git.models import GitError, WrongBranchError
@@ -41,7 +41,7 @@ from daydream.hooks import Hooks, RuleBasedToolSupervisor
 from daydream.observability.config import ObservabilityError, resolve_observability_config
 from daydream.observability.spans import step_scope, trace_run
 from daydream.repo_config import RepoConfig, load_repo_config
-from daydream.review_capture import capture_review_workspace
+from daydream.review_planning import capture_review_workspace
 from daydream.review_profile import ProfileError, ResolvedProfile, resolve_profile
 from daydream.run_artifacts import RunArtifacts, RunWriteCapture, finalize_run_artifacts
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_gate, resolve_run_context

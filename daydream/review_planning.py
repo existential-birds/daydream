@@ -1,36 +1,71 @@
-"""Plan one committed review on caller-owned backends: settings, native bindings, targets and the schedule."""
+"""Freeze, plan and seal one review on caller-owned backends.
+
+A local review captures the working tree; a PR comment or findings export captures the committed PR head
+against its pinned merge base, held through artifact finalization. Planning computes the complete target
+population and its schedule before any model work; sealing records every target's decision once, the phase
+outcomes, the terminal result and the enrichments.
+"""
 from __future__ import annotations
 
 import json
 import math
 import os
-from dataclasses import dataclass
+import shutil
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 import anyio
 from pydantic import JsonValue, TypeAdapter
 
-from daydream.committed_review_model import ADMIT_TOOL, LOOKUP_TOOL, HostStop, SealedReview, section
+from daydream.agent import console
+from daydream.artifacts.workspace_owner import operational_worktree_root
+from daydream.backends.pi_hosted import UnsupportedHostedPolicy
+from daydream.committed_review_model import (
+    ADMIT_TOOL,
+    COVERED_STATUSES,
+    HOST_STATUSES,
+    LOOKUP_TOOL,
+    AttemptRecord,
+    HostStop,
+    NotReviewedDecision,
+    SealedReview,
+    UnavailableChangeSummary,
+    UnratedRisk,
+    UnscoredConfidence,
+    section,
+)
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE, system1_flag_enabled
+from daydream.git.github import GitHubClient
 from daydream.git.models import GitError
-from daydream.hosted_review import UnsupportedHostedPolicy
+from daydream.git.repo import GitRepo
+from daydream.git.snapshot import capture_source
 from daydream.review_budget import ReasonCode, StopRecord, review_scale_for_diff
 from daydream.review_engine import SUBMISSION_MAX_BYTES, Review
 from daydream.review_navigation import CATALOG_PAGE_MAX_BYTES, LOOKUP_PAGE_MAX_BYTES
 from daydream.review_profile import ResolvedProfile, build_default_profile
+from daydream.review_publish import placement
+from daydream.review_result import PhaseOutcome, TerminalResult
 from daydream.review_scheduler import FINALIZATION_S, ReviewPlan, Schedule, Window
-from daydream.review_seal import seal
 from daydream.review_stage_inputs import StageInputs
 from daydream.review_system1_hooks import triage_skips
+from daydream.run_spec import FindingsExportMode, FixLoopMode, LocalReviewMode, PRCommentMode, RunSpec
+from daydream.ui import print_info, print_warning
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import AsyncIterator, Mapping
     from pathlib import Path
 
+    from daydream import github_app
+    from daydream.artifacts.models import PrivateWorkspaceOwner
     from daydream.backends import Backend, BackendExecutionInput
-    from daydream.committed_review_model import Settings
+    from daydream.committed_review_model import ChangeSummaryResult, ConfidenceResult, RiskResult, Settings
     from daydream.evidence.recorder import EvidenceRecorder
+    from daydream.git.snapshot import IsolatedRepo
+    from daydream.review_publish.models import PRInfo
     from daydream.review_result import JsonObject
+    from daydream.run_session import GitHubTarget
     from daydream.run_spec import ModelPolicy
     from daydream.workspace import WorkContext
 
@@ -39,6 +74,71 @@ _JSON_OBJECT: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValu
 REVIEW_PHASES = (("discovery", "review"), ("challenge", "arbiter"))
 _FAST_PHASES: tuple[tuple[str, str, Literal["review", "arbiter"]], ...] = (
     ("discovery_fast", "review_fast", "review"), ("challenge_fast", "arbiter_fast", "arbiter"))
+UNDECIDED_REASON = "unsubmitted: no admitted decision before this review ended; unfinished"
+_PHASE_KINDS = {"discovery": ("discovery", "follow_up", "cross_assignment"), "cross_assignment": ("cross_assignment",),
+                "challenge": ("challenge",)}
+type Pipeline = Literal["completed", "failed", "cancelled"]
+
+
+def remove_capture(capture: IsolatedRepo) -> None:
+    """Remove a private capture, retaining it when its Git storage was replaced."""
+    storage = capture.root / ".git"
+    try:
+        if storage.is_symlink() or not storage.is_dir():
+            raise OSError("captured source storage was replaced")  # noqa: TRY301 -- handled as an unremovable capture
+        shutil.rmtree(capture.root)
+    except OSError:
+        print_warning(console, "Captured source cleanup skipped: storage ownership changed; source retained.")
+
+
+@asynccontextmanager
+async def capture_review_workspace(
+    work: WorkContext, spec: RunSpec, owner: PrivateWorkspaceOwner,
+    github: github_app.GitHubExecutionInput, target: GitHubTarget,
+) -> AsyncIterator[WorkContext]:
+    """Hold accepted review bytes through execution and artifact finalization; fixing reads the live checkout."""
+    mode = spec.mode
+    if not isinstance(mode, LocalReviewMode | PRCommentMode | FindingsExportMode):
+        if isinstance(mode, FixLoopMode) and GitRepo(work.repo).has_worktree_edits():
+            print_info(console, "Fixing reviews the checkout as is: its tracked uncommitted edits are reviewed "
+                                "with the commits and committed with the fixes.")
+        yield work
+        return
+    assert work.head_sha is not None
+    pr = None if isinstance(mode, LocalReviewMode) else pinned_pr(work, spec, github, target)
+    if pr is None:
+        head, base = work.head_sha, GitRepo(work.repo).resolve_diff_merge_base(work.base_branch, work.head_sha)
+    else:
+        head, base = pr.head_sha, pr.base_sha
+        if GitRepo(work.source).status_porcelain().strip():
+            print_info(console, "Committed PR review excludes local tracked and untracked edits.")
+    destination = operational_worktree_root(owner) / f"review-capture-{uuid.uuid4().hex}"
+    captured = capture_source(work.repo, destination, base_sha=base, head_sha=head, local=pr is None,
+                              exclude=list(spec.review.ignore_paths))
+    try:
+        captured.validate()
+        yield replace(work, repo=captured.root, captured_source=captured, review_pr=pr,
+                      head_sha=head, base_sha=base, base_branch=base)
+    finally:
+        remove_capture(captured)
+
+
+def pinned_pr(work: WorkContext, spec: RunSpec, github: github_app.GitHubExecutionInput,
+              target: GitHubTarget) -> PRInfo:
+    """The committed PR a comment or findings export reviews, with its base pinned to the merge base."""
+    client = GitHubClient(github.auth)
+    pr = (placement.find_open_pr(work.source, client=client, branch=spec.branch) if target.pr_number is None
+          else placement.find_pr_by_number(work.source, target.pr_number, client=client))
+    if pr is None:
+        raise GitError("No target PR found; select the committed PR before rerunning the review.")
+    tip = pr.pr_base_sha
+    if isinstance(spec.mode, PRCommentMode) and tip is None:
+        raise GitError("The target PR base could not be pinned; fetch its refs and rerun.")
+    try:
+        base = GitRepo(work.repo).resolve_diff_merge_base(spec.git.base or tip or pr.base_sha, pr.head_sha)
+    except GitError as exc:
+        raise GitError("The pinned PR comparison objects are unavailable; fetch its refs and rerun.") from exc
+    return replace(pr, base_sha=base, pr_base_sha=tip)
 
 
 def review_settings(profile: ResolvedProfile) -> Settings:
@@ -147,10 +247,9 @@ class ReviewProgram:
 
     def seal(self, *, projection_valid: bool = True) -> SealedReview:
         """Freeze coverage once; a reviewed source that changed makes every phase unfinished."""
-        captured = self.review.inputs.captured
         try:
-            if captured is not None:
-                captured.validate()
+            if self.review.inputs.captured is not None:
+                self.review.inputs.captured.validate()
         except (GitError, OSError):
             self.fail(StopRecord(code=ReasonCode.EVIDENCE_INCOMPLETE, owner="source_integrity"))
         return seal(self.review, self.settings, projection_valid=projection_valid,
@@ -202,3 +301,115 @@ def _import_graph(files: list[str], repo: Path) -> tuple[dict[str, set[str]], bo
         return build_import_graph_with_status(list(files), repo)
     except Exception:  # noqa: BLE001 -- an unknown graph only loses batching precision
         return {}, False
+
+
+def _outcome(*, complete: bool, stops: list[StopRecord]) -> PhaseOutcome:
+    if complete:
+        return PhaseOutcome(status="complete")
+    codes = {ReasonCode(stop.code) for stop in stops} or {ReasonCode.EVIDENCE_INCOMPLETE}
+    return PhaseOutcome(status="incomplete", reason_codes=sorted(codes))
+
+
+def _phases(review: Review, *, decomposed: bool, global_stops: list[StopRecord]) -> dict[str, PhaseOutcome]:
+    if not review.targets:
+        return {"no_diff": PhaseOutcome(status="complete", noop=True)}
+    covered = all(review.decisions[t].status in COVERED_STATUSES for t in review.targets)
+    phases = {"discovery": _outcome(complete=covered and not global_stops,
+                                    stops=[*review.phase_stops(_PHASE_KINDS["discovery"]), *global_stops]),
+              "cross_assignment": PhaseOutcome(status="complete", noop=True)}
+    if decomposed and review.cross_noop is None:
+        accepted = any(isinstance(e, AttemptRecord) and e.kind == "cross_assignment" and e.accepted and e.stop is None
+                       for e in review.log)
+        phases["cross_assignment"] = _outcome(complete=accepted and not global_stops,
+                                              stops=[*review.phase_stops(("cross_assignment",)), *global_stops])
+    upstream = [stop for name, outcome in phases.items() if outcome.status != "complete"
+                for stop in review.phase_stops(_PHASE_KINDS[name])]
+    settled = all(claim.judged_fresh() or claim.host_judged()
+                  for claim in review.claims.values() if claim.disposition != "unresolved")
+    challenged = "challenge" in review.executed() or all(claim.host_judged() for claim in review.claims.values())
+    phases["challenge"] = _outcome(
+        complete=all(o.status == "complete" for o in phases.values()) and not review.pending()
+        and settled and challenged and not global_stops,
+        stops=[*review.phase_stops(("challenge",)), *upstream, *global_stops])
+    return phases
+
+
+def _close(review: Review) -> list[StopRecord]:
+    """Close every attempt's authority for good, record undecided targets, and return the run-wide stops."""
+    if review.sealed:
+        raise ValueError("Review is already sealed")
+    for attempt in review.attempts.values():
+        if attempt.binding is not None:
+            attempt.binding.close_authority()
+    review.sealed = True
+    for target_id in review.undecided():
+        review.decisions[target_id] = NotReviewedDecision(reason=UNDECIDED_REASON)
+    global_stops = [entry.stop for entry in review.log if isinstance(entry, HostStop) and entry.kind not in
+                    {"discovery", "follow_up", "cross_assignment", "challenge"}]
+    if review.targets and not review.investigated() and not global_stops and any(
+            d.status not in HOST_STATUSES for d in review.decisions.values()):
+        global_stops.append(StopRecord(code=ReasonCode.EVIDENCE_INCOMPLETE, owner="investigation"))
+    return global_stops
+
+
+def seal(review: Review, settings: Settings, *, projection_valid: bool, requested: frozenset[str],
+         immutable_input: JsonObject | None) -> SealedReview:
+    """Called after native contexts and host callbacks have quiesced; current evidence decides completion."""
+    global_stops = _close(review)
+    policy = settings.get("assignment_policy")
+    phases = _phases(review, decomposed=isinstance(policy, dict) and policy.get("decomposed") is True,
+                     global_stops=global_stops)
+    stops = [entry.stop for entry in review.log if entry.stop is not None]
+    pipeline: Pipeline = ("cancelled" if any(stop.code == ReasonCode.INTERRUPTION for stop in stops)
+                          else "failed" if global_stops or any(o.status != "complete" for o in phases.values())
+                          else "completed")
+    terminal = _terminal(review, phases, pipeline, projection_valid=projection_valid,
+                         cause=next(iter(stops), None) if pipeline != "completed" else None)
+    confidence, risk, summary = _enrichments(review, terminal, requested)
+    return SealedReview(
+        run_id=review.run_id, subject=review.subject, planned_work_id=review.planned_work_id(),
+        targets=list(review.inputs.targets), decisions=dict(review.decisions), claims=list(review.claims.values()),
+        findings=review.findings(), attempts=[e for e in review.log if isinstance(e, AttemptRecord)],
+        host_stops=[e for e in review.log if isinstance(e, HostStop)], terminal_result=terminal,
+        confidence=confidence, risk=risk, change_summary=summary, settings=settings, immutable_input=immutable_input)
+
+
+def _terminal(review: Review, phases: dict[str, PhaseOutcome], pipeline: Pipeline, *, projection_valid: bool,
+              cause: StopRecord | None) -> TerminalResult:
+    """Aggregate state and reasons; failed when the projection is invalid or no validated evidence was retained."""
+    decisions = review.decisions.values()
+    usable = not review.targets or bool(review.claims) or any(d.status != "not_reviewed" for d in decisions)
+    reasons = {reason for outcome in phases.values() for reason in outcome.reason_codes}
+    reasons |= {code for code, hit in ((ReasonCode.MALFORMED_ARTIFACT, not projection_valid),
+                                       (ReasonCode.INTERRUPTION, pipeline == "cancelled"),
+                                       (ReasonCode.COVERAGE_UNKNOWN, not usable)) if hit}
+    if cause is not None:
+        reasons.add(ReasonCode(cause.code))
+    if pipeline == "failed" and not reasons:
+        reasons.add(ReasonCode.UNEXPECTED_ANALYSIS_FAILURE)
+    complete = pipeline == "completed" and not reasons and all(o.status == "complete" for o in phases.values())
+    return TerminalResult(
+        run_id=review.run_id, analyzed_revision=review.subject, pipeline_state=pipeline, reason_codes=sorted(reasons),
+        analysis_state="failed" if not projection_valid or not usable else "complete" if complete else "incomplete",
+        projection_valid=projection_valid, cause=cause, phases=phases,
+        targets={status: sum(d.status == status for d in decisions)
+                 for status in ("reviewed", "not_reviewed", *HOST_STATUSES)})
+
+
+def _enrichments(review: Review, terminal: TerminalResult,
+                 requested: frozenset[str]) -> tuple[ConfidenceResult, RiskResult, ChangeSummaryResult]:
+    """Scorers stand only on complete reviewed coverage; the summary only on an uninterrupted review of changes."""
+    gate: Literal["incomplete_coverage", "nothing_reviewed"] | None = (
+        "incomplete_coverage" if terminal.analysis_state != "complete"
+        else None if review.investigated() else "nothing_reviewed")
+    confidence = (UnscoredConfidence(reason=gate) if gate is not None
+                  else review.confidence or UnscoredConfidence(reason="scorer_unavailable"))
+    risk = (UnratedRisk(reason="not_requested") if "risk" not in requested else UnratedRisk(reason=gate)
+            if gate is not None else review.risk or UnratedRisk(reason="scorer_unavailable"))
+    interrupted = terminal.pipeline_state == "cancelled" or any(
+        isinstance(e, HostStop) and e.kind == "source_integrity" for e in review.log)
+    summary = (UnavailableChangeSummary(reason="not_requested") if "change_summary" not in requested
+               else UnavailableChangeSummary(reason="incomplete_review") if interrupted
+               else UnavailableChangeSummary(reason="no_changes") if not review.targets
+               else review.change_summary or UnavailableChangeSummary(reason="generation_failed"))
+    return confidence, risk, summary

@@ -18,6 +18,7 @@ import anyio
 
 from daydream import agent
 from daydream.backends import Backend, effective_fanout_concurrency
+from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review_model import Claim, section
 from daydream.committed_review_prompts import (
     HISTORICAL_PREVIEW_LABEL,
@@ -32,7 +33,6 @@ from daydream.evidence.lifecycle import maybe_fork, phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder
 from daydream.first_message_context import historical_context_preview, preinlined_claim_blocks, supplied_target_context
-from daydream.hosted_review import UnsupportedHostedPolicy
 from daydream.json_utils import canonical_json
 from daydream.observability.spans import record_stop
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord

@@ -25,7 +25,7 @@ from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
 from daydream.repo_config import PhaseSettings, RepoConfig
-from daydream.review_capture import capture_review_workspace
+from daydream.review_planning import capture_review_workspace
 from daydream.review_publish.models import PRInfo
 from daydream.run_artifacts import (
     RunSnapshotCaptureError,

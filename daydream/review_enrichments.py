@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Annotated
 from pydantic import Field, ValidationError
 
 from daydream import agent, clock
+from daydream.backends.pi_hosted import HOSTED_PI_SUBMISSION_TOOLS
 from daydream.committed_review_model import (
     CHANGE_SUMMARY_MAX_FILES,
     BuiltChangeSummary,
@@ -43,7 +44,6 @@ from daydream.diff_parser import diff_file_stats
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.host_tools import HostToolBinding, HostToolRejected
-from daydream.hosted_review import HOSTED_PI_SUBMISSION_TOOLS
 from daydream.output_schema import strict_model_schema
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.redaction import redact_structured_text
