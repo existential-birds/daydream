@@ -12,12 +12,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 import anyio
 
@@ -30,7 +30,7 @@ from daydream.evidence.documents import (
     SignalFlushRegistry,
     TrajectoryDocumentReference,
 )
-from daydream.evidence.journal import JournalWriter
+from daydream.evidence.journal import JournalWriter, step_id
 from daydream.evidence.models import (
     DAYDREAM_DIRNAME,
     DOCUMENT_SUFFIX,
@@ -39,6 +39,9 @@ from daydream.evidence.models import (
     DaydreamPhase,
     DaydreamRunFlow,
     EvidenceRecord,
+    JsonObject,
+    LifecycleReasonCode,
+    LifecycleStatus,
     ModelRecord,
     OpenRecord,
     PhaseRecord,
@@ -49,12 +52,15 @@ from daydream.evidence.models import (
     SummaryRecord,
     TraceSink,
     UsageLedger,
+    plain_json,
     run_directory,
     sibling_document_path,
 )
-from daydream.redaction import redact_structured_text, redact_value
+from daydream.redaction import redact, redact_structured_text
 
 if TYPE_CHECKING:
+    from pydantic import JsonValue
+
     from daydream.evidence.lifecycle import DispatchHandle, ForkIdentity
 
 _console = ui.create_console()
@@ -95,6 +101,15 @@ def _slug(raw: str) -> str:
     return slug
 
 
+def _safe_json(value: object) -> JsonObject | None:
+    """A redacted JSON object copy, or ``None`` when it cannot be kept safely."""
+    try:
+        safe: JsonValue = json.loads(json.dumps(redact(value).value, allow_nan=False))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return safe if isinstance(safe, dict) else None
+
+
 class _EvidenceIncompleteError(OSError):
     """A document could not be sealed; its accepted prefix remains truthful partial evidence."""
 
@@ -116,14 +131,13 @@ class EvidenceRecorder:
     document_writer: TrajectoryDocumentWriter | None = None
     explicit_path: bool = False
     on_write: TrajectoryWriteCallback | None = None
-    identity: dict[str, Any] = field(default_factory=dict)
+    identity: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.parent: EvidenceRecorder | None = None
         #: Whether a configured (non-generic) model label upgrades once to the first observed native model.
         self.allow_configured_model_upgrade = False
-        self.descriptor = ""
-        self.fork_id = ""
+        self.descriptor = self.fork_id = ""
         self.usage = UsageLedger()
         self.aborted = False
         self.registry: SignalFlushRegistry | None = None
@@ -134,7 +148,7 @@ class EvidenceRecorder:
         self.active_attempts: list[AttemptAccumulator] = []
         self.active_dispatches: list[DispatchHandle] = []
         self.phase_events: list[PhaseRecord] = []
-        self.summaries: list[dict[str, Any]] = []
+        self.summaries: list[JsonObject] = []
         self._counters: dict[str, int] = {}
         self._contexts: set[tuple[str, str]] = set()
         self._pending: list[EvidenceRecord] = []
@@ -154,15 +168,10 @@ class EvidenceRecorder:
             self.run_ended_at = clock.now_iso()
             self.write_final()
         except Exception as exc:
-            if isinstance(exc, _EvidenceIncompleteError) and not self.explicit_path:
-                return  # The journal already warned; the run snapshot reports partial evidence.
-            if not self.explicit_path:
-                ui.print_warning(_console, f"Evidence write failed: {type(exc).__name__}: {exc}")
-                return
-            ui.print_error(_console, "Evidence write failed", f"{type(exc).__name__}: {exc}")
-            if exc_val is None:
-                raise SystemExit(2) from exc  # an explicit output was requested: deliver or fail loud
-            exc_val.add_note(f"evidence finalization also failed ({type(exc).__name__})")
+            if self._finalization_failed(exc):
+                if exc_val is None:
+                    raise SystemExit(2) from exc  # an explicit output was requested: deliver or fail loud
+                exc_val.add_note(f"evidence finalization also failed ({type(exc).__name__})")
         finally:
             if (registry := self.registry) is not None:
                 registry.unregister(self)
@@ -170,6 +179,15 @@ class EvidenceRecorder:
                 with suppress(ValueError):
                     del ACTIVE_SIGNAL_RUNS[len(ACTIVE_SIGNAL_RUNS) - 1 - ACTIVE_SIGNAL_RUNS[::-1].index(registry)]
             self.unbind()
+
+    def _finalization_failed(self, exc: Exception) -> bool:
+        """Report a finalization failure; ``True`` when an explicitly requested output must fail loud."""
+        if not self.explicit_path:
+            if not isinstance(exc, _EvidenceIncompleteError):  # the journal already warned
+                ui.print_warning(_console, f"Evidence write failed: {type(exc).__name__}: {exc}")
+            return False
+        ui.print_error(_console, "Evidence write failed", f"{type(exc).__name__}: {exc}")
+        return True
 
     def bind(self) -> None:
         """Open this document and make it the context's recorder."""
@@ -202,9 +220,15 @@ class EvidenceRecorder:
 
     def open_document(self) -> None:
         """Create this document's journal and append its identity record."""
-        writer = self.writer = JournalWriter(self.path, external_trace_id=self.identity.get("trace_id"))
-        extra = {"target_dir": str(self.target_dir), "run_started_at": self.run_started_at,
-                 **{key: value for key, value in self.identity.items() if value not in (None, "")}}
+        trace_id = self.identity.get("trace_id")
+        writer = self.writer = JournalWriter(self.path, external_trace_id=trace_id if isinstance(trace_id, str)
+                                             else None)
+        try:
+            identity = plain_json({key: value for key, value in self.identity.items() if value not in (None, "")})
+        except (TypeError, ValueError):
+            identity = {}  # an identity without a JSON form is omitted rather than failing the document
+        extra: JsonObject = {"target_dir": str(self.target_dir), "run_started_at": self.run_started_at,
+                             **(identity if isinstance(identity, dict) else {})}
         writer.append(OpenRecord(
             session_id=self.session_id, trajectory_id=self.trajectory_id, descriptor=self.descriptor,
             parent_trajectory_id=None if self.parent is None else self.parent.trajectory_id,
@@ -232,15 +256,16 @@ class EvidenceRecorder:
         size, sha256 = self.journal.reference()
         return TrajectoryDocumentReference(self.trajectory_id, self.path, self.path, size, sha256)
 
-    def emit_phase_event(self, phase: DaydreamPhase, event: str, **fields: Any) -> None:  # noqa: ANN401
-        """Append one phase event; ``metadata`` is redacted and omitted when it cannot be kept safely."""
-        metadata = fields.pop("metadata", None)
-        try:
-            safe = redact_value(dict(metadata)) if metadata else None
-            json.dumps(safe, allow_nan=False)
-        except Exception:  # noqa: BLE001 - omit metadata rather than leak or mask
-            safe = None
-        record = PhaseRecord(phase=phase, event=event, timestamp=clock.now_iso(), metadata=safe or None, **fields)
+    def emit_phase_event(self, phase: DaydreamPhase, event: str, *, scope_id: str | None = None,
+                         status: LifecycleStatus | None = None, reason_code: LifecycleReasonCode | None = None,
+                         metadata: Mapping[str, object] | None = None) -> None:
+        """Append one phase event; ``metadata`` is redacted and omitted when it cannot be kept safely.
+
+        An identified scope's events also carry the run's session identity."""
+        session_id = None if scope_id is None else self.session_id
+        record = PhaseRecord(phase=phase, event=event, timestamp=clock.now_iso(), session_id=session_id,
+                             scope_id=scope_id, status=status, reason_code=reason_code,
+                             metadata=(_safe_json(dict(metadata)) or None) if metadata else None)
         if record.scope_id is not None:
             self.phase_events.append(record)
         self.record(record)
@@ -250,24 +275,28 @@ class EvidenceRecorder:
         self.record(ProfileRecord(profile_schema_version=schema_version, profile_name=name,
                                   profile_source_kind=source_kind, profile_digest=digest))
 
-    def append_summary(self, summary: dict[str, Any]) -> None:
-        safe = redact_value(summary)
+    def append_summary(self, summary: JsonObject) -> None:
+        safe = redact(summary).value
         if not isinstance(safe, dict):
             raise TypeError("summary redaction returned a non-object")
         self.summaries.append(safe)
         self.record(SummaryRecord(summary=safe))
 
-    def invocation_summaries(self) -> list[dict[str, Any]]:
+    def invocation_summaries(self) -> list[JsonObject]:
         """Document-qualified invocation evidence, flattened through nested forks."""
-        return [dict(item) for summary in self.summaries for item in (
-            ([summary] if isinstance(summary.get("invocation_id"), str) else [])
-            + [nested for nested in summary.get("invocations") or [] if isinstance(nested, dict)])]
+        flat: list[JsonObject] = []
+        for summary in self.summaries:
+            nested = summary.get("invocations")
+            if isinstance(summary.get("invocation_id"), str):
+                flat.append(dict(summary))
+            flat.extend(dict(item) for item in (nested if isinstance(nested, list) else []) if isinstance(item, dict))
+        return flat
 
-    def phase_event_summaries(self) -> list[dict[str, Any]]:
+    def phase_event_summaries(self) -> list[JsonObject]:
         """Identified phase evidence, flattened through nested forks with document identity."""
+        nested = [events for summary in self.summaries if isinstance(events := summary.get("phase_events"), list)]
         return [*({**event.view(), "trajectory_id": self.trajectory_id} for event in self.phase_events),
-                *(dict(item) for summary in self.summaries for item in summary.get("phase_events") or []
-                  if isinstance(item, dict))]
+                *(dict(item) for events in nested for item in events if isinstance(item, dict))]
 
     def next_step_id(self) -> int:
         self._step_ids += 1
@@ -278,14 +307,15 @@ class EvidenceRecorder:
         self._counters[kind] = self._counters.get(kind, 0) + 1
         return f"{self.trajectory_id}:{kind}:{self._counters[kind]}"
 
-    def extend_steps(self, steps: list[dict[str, Any]]) -> None:
+    def extend_steps(self, steps: list[JsonObject]) -> None:
         """Append finished steps in id order; readers order concurrent invocations by id."""
-        for step in sorted(steps, key=lambda item: item["step_id"]):
+        for step in sorted(steps, key=step_id):
             self.record(StepRecord(step=step))
             self.step_count += 1
-            phase = (step.get("extra") or {}).get("daydream_phase")
-            if isinstance(phase, str) and (self.first_phase is None or step["step_id"] < self.first_phase[0]):
-                self.first_phase = (step["step_id"], phase)
+            extra = step.get("extra")
+            phase = extra.get("daydream_phase") if isinstance(extra, dict) else None
+            if isinstance(phase, str) and (self.first_phase is None or step_id(step) < self.first_phase[0]):
+                self.first_phase = (step_id(step), phase)
 
     def upgrade_model_name(self, candidate: str) -> str | None:
         """Replace a generic or configured label with the first native model name; return the replaced label."""
@@ -325,37 +355,38 @@ class EvidenceRecorder:
 
     # -- snapshots and sealing -----------------------------------------------------
 
-    def snapshot_body(self) -> dict[str, Any] | None:
+    def snapshot_body(self) -> JsonObject | None:
         """In-flight attempts, dispatches and child forks; ``None`` when they cannot be captured."""
         try:
-            next_id, active = self._step_ids + 1, []
+            next_id = self._step_ids + 1
+            active: list[JsonValue] = []
             for attempt in self.active_attempts:
                 if not attempt.flush_request_contexts(blocking=False):
                     return None
                 active.append({"summary": attempt.summary(partial=True), "steps": attempt.snapshot_steps(next_id)})
                 next_id += attempt.open_turns
-            forks = [] if self.registry is None else [child.fork_summary(None, None) for child in
-                                                     self.registry.active.values() if child.parent is self]
-            body = redact_value({"active_invocations": active, "active_forks": forks,
-                                 "active_dispatches": [dispatch.partial_summary() for dispatch in
-                                                       self.active_dispatches],
-                                 "final_metrics": self.usage.final_metrics(self.step_count)})
+            forks: list[JsonValue] = [] if self.registry is None else [
+                child.fork_summary(None, None) for child in self.registry.active.values() if child.parent is self]
+            dispatches: list[JsonValue] = [dispatch.partial_summary() for dispatch in self.active_dispatches]
+            raw: JsonObject = {"active_invocations": active, "active_forks": forks, "active_dispatches": dispatches,
+                               "final_metrics": self.usage.final_metrics(self.step_count)}
+            body = redact(raw)
         except Exception as exc:  # noqa: BLE001 - a signal snapshot is best effort, never a crash
             ui.print_warning(_console, f"Partial evidence snapshot failed: {type(exc).__name__}")
             return None
-        return body if isinstance(body, dict) else None
+        value: JsonValue = body.value
+        return value if isinstance(value, dict) else None
 
-    def fork_summary(self, phase: str | None, ended_at: str | None) -> dict[str, Any]:
+    def fork_summary(self, phase: str | None, ended_at: str | None) -> JsonObject:
         """This fork's summary on its parent; a live fork has no phase, end or invocations yet."""
         assert self.parent is not None
-        summary: dict[str, Any] = {"trajectory_id": self.trajectory_id, "descriptor": self.descriptor,
-                                   "started_at": self.run_started_at, "ended_at": ended_at,
-                                   "sibling_trajectory_ref": self.parent.logical_ref(self.path)}
+        summary: JsonObject = {"trajectory_id": self.trajectory_id, "descriptor": self.descriptor,
+                               "started_at": self.run_started_at, "ended_at": ended_at,
+                               "sibling_trajectory_ref": self.parent.logical_ref(self.path), "invocations": []}
         if phase is not None:
-            summary.update(phase=phase, phase_events=self.phase_event_summaries(),
-                           invocations=self.invocation_summaries())
-        else:
-            summary["invocations"] = []
+            events: list[JsonValue] = [*self.phase_event_summaries()]
+            invocations: list[JsonValue] = [*self.invocation_summaries()]
+            summary.update(phase=phase, phase_events=events, invocations=invocations)
         if self.fork_id:
             summary.update(fork_id=self.fork_id, dispatch_id=self.fork_id.rsplit(":fork:", 1)[0])
         return summary
@@ -374,29 +405,29 @@ class EvidenceRecorder:
             raise _EvidenceIncompleteError(f"evidence document is incomplete ({self.journal.failure or 'not sealed'})")
 
 
+def _mark_error(attempt: AttemptAccumulator, exc: BaseException) -> None:
+    """Cancellation is a terminal attempt outcome; an earlier budget/veto reason stays authoritative."""
+    if isinstance(exc, anyio.get_cancelled_exc_class()):
+        if attempt.stop_reason is None:
+            attempt.mark_aborted("cancelled")
+    elif isinstance(exc, Exception):
+        attempt.mark_errored(str(getattr(exc, "subtype", None) or type(exc).__name__))
+
+
 @asynccontextmanager
 async def accumulate(recorder: EvidenceRecorder | None, phase: DaydreamPhase,
                      sink: TraceSink | None = None) -> AsyncIterator[AttemptAccumulator]:
     """One attempt's accumulator; with a recorder, its steps and summary land in that document."""
-    invocation_id = "" if recorder is None else recorder.next_id("invocation")
-    attempt = AttemptAccumulator(recorder, phase, sink or TraceSink(), invocation_id)
-    if recorder is not None:
-        recorder.active_attempts.append(attempt)
+    attempt = AttemptAccumulator(recorder, phase, sink or TraceSink(),
+                                 "" if recorder is None else recorder.next_id("invocation"))
+    attempts = [] if recorder is None else recorder.active_attempts
+    attempts.append(attempt)
     error: BaseException | None = None
     try:
         yield attempt
-    except anyio.get_cancelled_exc_class() as exc:
-        # Cancellation is a terminal attempt outcome; an earlier budget/veto reason stays authoritative.
-        error = exc
-        if attempt.stop_reason is None:
-            attempt.mark_aborted("cancelled")
-        raise
-    except Exception as exc:
-        error = exc
-        attempt.mark_errored(str(getattr(exc, "subtype", None) or type(exc).__name__))
-        raise
     except BaseException as exc:
         error = exc
+        _mark_error(attempt, exc)
         raise
     finally:
         try:
@@ -404,6 +435,5 @@ async def accumulate(recorder: EvidenceRecorder | None, phase: DaydreamPhase,
             if recorder is not None:
                 recorder.append_summary(attempt.summary())
         finally:
-            if recorder is not None:
-                with suppress(ValueError):
-                    recorder.active_attempts.remove(attempt)
+            with suppress(ValueError):
+                attempts.remove(attempt)

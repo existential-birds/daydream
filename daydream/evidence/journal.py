@@ -20,16 +20,16 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path  # noqa: TC003 - runtime parameter
-from typing import TYPE_CHECKING, Any, ClassVar
 
 from opentelemetry import trace
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from daydream import ui
 from daydream.evidence.models import (
     GENERIC_MODEL_LABELS,
     RECORD,
     EvidenceRecord,
+    JsonObject,
     ModelRecord,
     OpenRecord,
     PhaseRecord,
@@ -41,9 +41,6 @@ from daydream.evidence.models import (
     SummaryRecord,
 )
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
 
 class EvidenceEncodingError(ValueError):
     """A record has no canonical JSON representation."""
@@ -51,13 +48,10 @@ class EvidenceEncodingError(ValueError):
 
 def _current_trace_ids() -> dict[str, str]:
     """Correlate a record with the active span when one is recording; tracing stays optional."""
-    try:
-        context = trace.get_current_span().get_span_context()
-        if context.is_valid:
-            return {"trace_id": format(context.trace_id, "032x"), "span_id": format(context.span_id, "016x")}
-    except Exception:  # noqa: BLE001 - correlation never blocks evidence
-        pass
-    return {}
+    context = trace.get_current_span().get_span_context()
+    if not context.is_valid:
+        return {}
+    return {"trace_id": format(context.trace_id, "032x"), "span_id": format(context.span_id, "016x")}
 
 
 def encode(record: EvidenceRecord) -> bytes:
@@ -85,8 +79,7 @@ class JournalWriter:
         self._external = {} if external_trace_id is None else {"trace_id": external_trace_id}
         self.failure: str | None = None
         self.sealed = False
-        self.records = 0
-        self._size = 0
+        self.records = self._size = 0
         self._hash = hashlib.sha256()
         self._lock = threading.Lock()
         self._fd: int | None = None
@@ -197,35 +190,29 @@ class JournalContents:
 
 
 def _decode(line: bytes, records: list[EvidenceRecord], digest: str) -> EvidenceRecord:
+    if not line.endswith(b"\n"):
+        raise ValueError("journal ends with a truncated record")
     record = RECORD.validate_python(json.loads(line))
     if record.seq != len(records):
         raise ValueError("journal record sequence is broken")
     if records and isinstance(records[-1], SealRecord):
         raise ValueError("journal continues after its seal")
     if isinstance(record, SealRecord) and (record.record_count != record.seq or record.sha256 != digest):
-        raise _SealMismatchError(record)
+        records.append(record)
+        raise ValueError("journal seal does not match its records")
     return record
-
-
-class _SealMismatchError(ValueError):
-    def __init__(self, record: SealRecord) -> None:
-        super().__init__("journal seal does not match its records")
-        self.record = record
 
 
 def read_journal(raw: bytes) -> JournalContents:
     """Decode and verify one document, keeping records before the first problem.
 
-    A seal verifies only as the last record whose count and digest match the bytes before it."""
+    A seal verifies only as the last record whose count and digest match the bytes before it;
+    a mismatched seal is kept as the last record of unsealed contents."""
     records: list[EvidenceRecord] = []
     digest = hashlib.sha256()
     for line in raw.splitlines(keepends=True):
         try:
-            if not line.endswith(b"\n"):
-                raise ValueError("journal ends with a truncated record")  # noqa: TRY301 - one problem surface
             records.append(_decode(line, records, digest.hexdigest()))
-        except _SealMismatchError as exc:
-            return JournalContents((*records, exc.record), sealed=False, problem=str(exc))
         except ValidationError:
             return JournalContents(tuple(records), sealed=False, problem="malformed record")
         except ValueError as exc:
@@ -235,9 +222,9 @@ def read_journal(raw: bytes) -> JournalContents:
     return JournalContents(tuple(records), sealed=sealed, problem=None if sealed else "journal is not sealed")
 
 
-def _merge_context_flags(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
+def _merge_context_flags(existing: JsonValue, incoming: JsonObject) -> JsonObject:
     """Merge redaction provenance onto a content-addressed request context; any failure or surface sticks."""
-    merged = copy.deepcopy(existing or {})
+    merged = copy.deepcopy(existing) if isinstance(existing, dict) else {}
     merged.update({key: copy.deepcopy(value) for key, value in incoming.items()
                    if key not in ("redacted", "redacted_surfaces", "redaction_failed")})
     for flag in ("redacted", "redaction_failed"):
@@ -245,101 +232,134 @@ def _merge_context_flags(existing: dict[str, Any] | None, incoming: dict[str, An
             merged[flag] = True
     if "redacted_surfaces" in merged or "redacted_surfaces" in incoming:
         sources = (merged.get("redacted_surfaces"), incoming.get("redacted_surfaces"))
-        seen = dict.fromkeys(item for source in sources if isinstance(source, list)
-                             for item in source if isinstance(item, str))
-        merged["redacted_surfaces"] = sorted(seen, key=lambda item: {"system_prompt": 0, "tools": 1}.get(item, 2))
+        seen = list(dict.fromkeys(item for source in sources if isinstance(source, list)
+                                  for item in source if isinstance(item, str)))
+        order = ["system_prompt", "tools"]
+        merged["redacted_surfaces"] = [*(item for item in order if item in seen),
+                                       *(item for item in seen if item not in order)]
     return merged
 
 
+def step_id(step: JsonObject) -> int:
+    """A transcript step's integer identity."""
+    value = step.get("step_id")
+    if not isinstance(value, int):
+        raise TypeError("evidence step has no integer identity")
+    return value
+
+
 class _View:
-    """One pass over a document's records; each kind has one reducer."""
+    """One pass over a document's records; each record kind has one reducer."""
 
     def __init__(self, opened: OpenRecord) -> None:
         self.opened, self.model_name = opened, opened.agent_model_name
-        self.steps: dict[int, dict[str, Any]] = {}
-        self.phase_events: list[dict[str, Any]] = []
-        self.summaries: list[dict[str, Any]] = []
-        self.contexts: dict[str, dict[str, Any]] = {}
-        self.profile: dict[str, Any] = {}
+        self.steps: dict[int, JsonObject] = {}
+        self.phase_events: list[JsonValue] = []
+        self.summaries: list[JsonValue] = []
+        self.contexts: JsonObject = {}
+        self.profile: JsonObject = {}
         self.snapshot: SnapshotRecord | None = None
         self.finished_after_snapshot: set[str] = set()
 
-    def on_step(self, record: StepRecord) -> None:
-        self.steps[record.step["step_id"]] = record.step
+    def _step(self, record: StepRecord) -> None:
+        self.steps[step_id(record.step)] = record.step
 
-    def on_model(self, record: ModelRecord) -> None:
+    def _model(self, record: ModelRecord) -> None:
         self.model_name = record.model_name
-        self.steps = {key: {**step, "model_name": record.model_name}
-                      if step.get("source") == "agent" and (step.get("model_name") or "") in GENERIC_MODEL_LABELS
-                      else step for key, step in self.steps.items()}
+        self.steps = {key: {**step, "model_name": record.model_name} if step.get("source") == "agent"
+                      and (step.get("model_name") or "") in GENERIC_MODEL_LABELS else step
+                      for key, step in self.steps.items()}
 
-    def on_phase_event(self, record: PhaseRecord) -> None:
+    def _phase_event(self, record: PhaseRecord) -> None:
         self.phase_events.append(record.view())
 
-    def on_subtrajectory(self, record: SummaryRecord) -> None:
+    def _subtrajectory(self, record: SummaryRecord) -> None:
         self.summaries.append(record.summary)
-        if self.snapshot is not None and isinstance(record.summary.get("invocation_id"), str):
-            self.finished_after_snapshot.add(record.summary["invocation_id"])
+        if self.snapshot is not None and isinstance(invocation := record.summary.get("invocation_id"), str):
+            self.finished_after_snapshot.add(invocation)
 
-    def on_request_context(self, record: RequestContextRecord) -> None:
-        sha = record.context_sha256
-        if sha not in self.contexts:
-            self.contexts[sha] = record.model_dump(include={"context_sha256", "system_prompt_sha256", "tools_sha256",
-                                                            "system_prompt", "tools"})
-        if record.extra:
-            self.contexts[sha]["extra"] = _merge_context_flags(self.contexts[sha].get("extra"), record.extra)
+    def _request_context(self, record: RequestContextRecord) -> None:
+        context = record.model_dump(include={"context_sha256", "system_prompt_sha256", "tools_sha256",
+                                             "system_prompt", "tools"})
+        existing = self.contexts.setdefault(record.context_sha256, context)
+        if record.extra and isinstance(existing, dict):
+            existing["extra"] = _merge_context_flags(existing.get("extra"), record.extra)
 
-    def on_profile(self, record: ProfileRecord) -> None:
+    def _profile(self, record: ProfileRecord) -> None:
         self.profile = record.model_dump(include={"profile_schema_version", "profile_name", "profile_source_kind",
                                                   "profile_digest"})
 
-    def on_snapshot(self, record: SnapshotRecord) -> None:
+    def _snapshot(self, record: SnapshotRecord) -> None:
         self.snapshot, self.finished_after_snapshot = record, set()
 
-    def on_open(self, _record: OpenRecord) -> None:
-        raise ValueError("evidence document opens twice")
+    def reduce(self, record: EvidenceRecord) -> None:
+        match record:
+            case StepRecord():
+                self._step(record)
+            case ModelRecord():
+                self._model(record)
+            case PhaseRecord():
+                self._phase_event(record)
+            case SummaryRecord():
+                self._subtrajectory(record)
+            case _:
+                self._reduce_state(record)
 
-    # The seal is read from the verified contents, never from an unverified record.
-    REDUCERS: ClassVar[dict[str, Callable[[Any, Any], None]]] = {
-        "open": on_open, "step": on_step, "model": on_model, "phase_event": on_phase_event,
-        "subtrajectory": on_subtrajectory, "request_context": on_request_context, "profile": on_profile,
-        "snapshot": on_snapshot}
+    def _reduce_state(self, record: EvidenceRecord) -> None:
+        match record:
+            case RequestContextRecord():
+                self._request_context(record)
+            case ProfileRecord():
+                self._profile(record)
+            case SnapshotRecord():
+                self._snapshot(record)
+            case OpenRecord():
+                raise ValueError("evidence document opens twice")
+            case _:
+                pass
 
-    def end(self, seal: SealRecord | None, extra: dict[str, Any]) -> dict[str, Any]:
+    def _resume(self, snapshot: SnapshotRecord) -> None:
+        """Fold in-flight invocations that never finished after the snapshot, then its live forks."""
+        for invocation in snapshot.active_invocations:
+            summary, steps = invocation.get("summary"), invocation.get("steps")
+            if not isinstance(summary, dict) or summary.get("invocation_id") in self.finished_after_snapshot:
+                continue
+            for step in steps if isinstance(steps, list) else []:
+                if isinstance(step, dict):
+                    self.steps.setdefault(step_id(step), step)
+            self.summaries.append(summary)
+        self.summaries.extend(snapshot.active_forks)
+
+    def end(self, seal: SealRecord | None, extra: JsonObject) -> JsonObject:
         """Final metrics and end-state evidence: sealed totals, a snapshot's in-flight work, or neither."""
         if seal is not None:
             extra["run_ended_at"] = seal.run_ended_at
             if not seal.capture_complete:
                 extra["snapshot_at"] = seal.run_ended_at
             return dict(seal.final_metrics)
-        if self.snapshot is None:
+        if (snapshot := self.snapshot) is None:
             return {"total_steps": len(self.steps)}
-        extra["snapshot_at"] = self.snapshot.snapshot_at
-        for invocation in self.snapshot.active_invocations:
-            if invocation["summary"].get("invocation_id") not in self.finished_after_snapshot:
-                for step in invocation["steps"]:
-                    self.steps.setdefault(step["step_id"], step)
-                self.summaries.append(invocation["summary"])
-        self.summaries.extend(self.snapshot.active_forks)
-        if self.snapshot.active_dispatches:
-            extra["active_dispatches"] = self.snapshot.active_dispatches
-        return {**self.snapshot.final_metrics, "total_steps": len(self.steps)}
+        extra["snapshot_at"] = snapshot.snapshot_at
+        self._resume(snapshot)
+        if snapshot.active_dispatches:
+            extra["active_dispatches"] = list(snapshot.active_dispatches)
+        return {**snapshot.final_metrics, "total_steps": len(self.steps)}
 
 
-def reduce_journal(contents: JournalContents) -> dict[str, Any]:
+def reduce_journal(contents: JournalContents) -> JsonObject:
     """Reduce decoded, verified records to the document view consumers share::
 
         {"session_id", "trajectory_id", "parent_trajectory_id", "run_flow",
          "agent": {"name", "version", "model_name"}, "steps", "final_metrics", "extra"}
 
     ``extra`` carries run identity and lifecycle evidence. An unsealed or incompletely captured
-    document reads as ``extra.partial``; the view never invents an end time or totals."""
+    document reads as ``extra.partial``; the view never invents an end time or totals. The seal
+    is read from the verified contents, never from an unverified record."""
     if not contents.records or not isinstance(opened := contents.records[0], OpenRecord):
         raise ValueError("evidence document has no open record")
     view = _View(opened)
     for record in contents.records[1:]:
-        if (reducer := view.REDUCERS.get(record.kind)) is not None:
-            reducer(view, record)
+        view.reduce(record)
     seal, extra = contents.seal, dict(opened.extra)
     final_metrics = view.end(seal, extra)
     extra.update(view.profile)
@@ -347,30 +367,15 @@ def reduce_journal(contents: JournalContents) -> dict[str, Any]:
                   ("subtrajectories", view.summaries), ("request_contexts", view.contexts)) if value})
     if seal is None or not contents.complete or seal.aborted or not seal.capture_complete:
         extra["partial"] = True
+    steps: list[JsonValue] = [view.steps[key] for key in sorted(view.steps)]
     return {
         "session_id": opened.session_id, "trajectory_id": opened.trajectory_id,
         "parent_trajectory_id": opened.parent_trajectory_id, "run_flow": opened.run_flow,
         "agent": {"name": "daydream", "version": opened.agent_version, "model_name": view.model_name},
-        "steps": [view.steps[step_id] for step_id in sorted(view.steps)], "final_metrics": final_metrics,
-        "extra": extra,
+        "steps": steps, "final_metrics": final_metrics, "extra": extra,
     }
 
 
-def read_document_view(raw: bytes) -> dict[str, Any]:
+def read_document_view(raw: bytes) -> JsonObject:
     """Decode, verify and reduce one evidence document's bytes."""
     return reduce_journal(read_journal(raw))
-
-
-def compatible_invocation_summary(existing: tuple[dict[str, Any], bool] | None,
-                                  incoming: tuple[dict[str, Any], bool]) -> bool:
-    """Whether two summaries of one invocation agree across direct and fork-wrapper views.
-
-    Parent fork wrappers may omit ``generation_lifecycle`` that the owning document retains."""
-    if existing is None or existing[0] == incoming[0]:
-        return True
-    (left, left_nested), (right, right_nested) = existing, incoming
-    if left_nested == right_nested:
-        return False
-    direct, nested = (right, left) if left_nested else (left, right)
-    return "generation_lifecycle" not in nested and {
-        key: value for key, value in direct.items() if key != "generation_lifecycle"} == nested

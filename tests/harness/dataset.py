@@ -8,10 +8,8 @@ from daydream.run_record.stream import parse_run
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.run_record.model import Record
 
-
-def run_record(run_id: str = "run-1", **overrides: Any) -> dict[str, Any]:
+def run_record(run_id: str = "run-1", **overrides: object) -> dict[str, Any]:
     return {
         "schema_version": "daydream.run.v6", "run_id": run_id,
         "captured_at": "2026-10-04T10:00:00Z", "outcome": "success",
@@ -21,6 +19,6 @@ def run_record(run_id: str = "run-1", **overrides: Any) -> dict[str, Any]:
     }
 
 
-def read_runs(store: Path) -> list[Record]:
+def read_runs(store: Path) -> list[dict[str, Any]]:
     """Every committed run shard under ``store``, validated, in shard-name order."""
     return [parse_run(path) for path in sorted((store / "runs").glob("*.jsonl"))]

@@ -15,7 +15,7 @@ from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.json_utils import atomic_write_bytes, canonical_json
 from daydream.redaction import contains_blocking_secret
 from daydream.repo_config import StrictModel
-from daydream.run_record.model import JsonObject, Record, StoreError
+from daydream.run_record.model import JsonObject, StoreError
 from daydream.run_record.store import record_name
 from daydream_research.hub import (
     MANIFEST_PATH,
@@ -40,6 +40,8 @@ from daydream_research.store import LocalRecordStore
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Mapping, Sequence
     from pathlib import Path
+
+    from daydream_research.run_shards import Record
 
 class _Receipt(StrictModel):
     """The last acknowledged manifest and remote revision, with a value-free error code."""

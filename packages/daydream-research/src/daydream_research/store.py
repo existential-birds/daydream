@@ -12,10 +12,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from daydream.json_utils import atomic_write_bytes, canonical_json
-from daydream.run_record.model import REJECTED, Record, StoreError, timestamp
+from daydream.run_record.model import REJECTED, StoreError, timestamp
 from daydream.run_record.store import (
     DEFAULT_MAX_RECORD_BYTES,
-    RECORD_NAME,
     CommitResult,
     commit_run,
     record_name,
@@ -29,6 +28,7 @@ from daydream_research.observation import (
     parse_snapshot,
     validate_record_targets,
 )
+from daydream_research.run_shards import RECORD_NAME, Record
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence

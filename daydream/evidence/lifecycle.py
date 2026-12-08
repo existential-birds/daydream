@@ -13,34 +13,36 @@ from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import anyio
 
 from daydream import clock, ui
-from daydream.evidence.models import DaydreamPhase, LifecycleReasonCode, LifecycleStatus
+from daydream.evidence.models import DaydreamPhase, JsonObject, LifecycleReasonCode, LifecycleStatus
 from daydream.evidence.recorder import EvidenceRecorder, admitted_descriptor, get_current_recorder
 from daydream.json_utils import canonical_json
-from daydream.redaction import redact_value
+from daydream.redaction import redact
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
+
+    from pydantic import JsonValue
 
     from daydream.evidence.documents import SignalFlushRegistry
 
 _console = ui.create_console()
 #: Records a named event with attributes on the active span; bound by the tracing session.
-TRACE_EVENT: ContextVar[Callable[[str, dict[str, Any]], None] | None] = ContextVar("daydream_trace_event",
-                                                                                  default=None)
+TRACE_EVENT: ContextVar[Callable[[str, Mapping[str, object]], None] | None] = ContextVar(
+    "daydream_trace_event", default=None)
 
 
-def _trace_event(name: str, attributes: dict[str, Any]) -> None:
+def _trace_event(name: str, attributes: Mapping[str, object]) -> None:
     if (record := TRACE_EVENT.get()) is not None:
         record(name, attributes)
 
 
 def maybe_fork(recorder: EvidenceRecorder | None, descriptor: str, *,
-               dispatch: DispatchHandle | None = None) -> AbstractAsyncContextManager[Any]:
+               dispatch: DispatchHandle | None = None) -> AbstractAsyncContextManager[EvidenceRecorder | None]:
     """A fork context when *recorder* is set, otherwise a no-op context."""
     return nullcontext() if recorder is None else fork_scope(recorder, descriptor, dispatch)
 
@@ -56,11 +58,10 @@ class _Terminal:
     closed: bool = field(default=False, init=False, repr=False)
 
     def finish(self, status: LifecycleStatus, reason_code: LifecycleReasonCode | None = None) -> None:
-        scope = self.scope
         if self.closed:
-            raise RuntimeError(f"{scope} scope is closed")
+            raise RuntimeError(f"{self.scope} scope is closed")
         if self.decided:
-            raise RuntimeError(f"{scope} scope terminal decision already made")
+            raise RuntimeError(f"{self.scope} scope terminal decision already made")
         self.status, self.reason_code, self.decided = status, reason_code, True
 
 
@@ -79,15 +80,25 @@ def _exception_terminal(exc: BaseException) -> tuple[LifecycleStatus, LifecycleR
     return LifecycleStatus.FAILED, LifecycleReasonCode.UNCAUGHT_EXCEPTION
 
 
-def _host_terminal(stop_reason: str) -> tuple[LifecycleStatus, LifecycleReasonCode | None]:
-    """Project one closed host stop reason onto lifecycle status evidence."""
-    if stop_reason in {"completed", "passed", "no_ci"}:
-        return LifecycleStatus.SUCCEEDED, None
-    if stop_reason == "timed_out":
-        return LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT
-    if stop_reason in {"cancelled", "interrupted"}:
-        return LifecycleStatus.CANCELLED, LifecycleReasonCode.CANCELLED
-    return LifecycleStatus.FAILED, LifecycleReasonCode.DOMAIN_FAILURE
+_HOST_TERMINALS: dict[str, tuple[LifecycleStatus, LifecycleReasonCode | None]] = {
+    "completed": (LifecycleStatus.SUCCEEDED, None), "passed": (LifecycleStatus.SUCCEEDED, None),
+    "no_ci": (LifecycleStatus.SUCCEEDED, None),
+    "timed_out": (LifecycleStatus.TIMED_OUT, LifecycleReasonCode.TIMED_OUT),
+    "cancelled": (LifecycleStatus.CANCELLED, LifecycleReasonCode.CANCELLED),
+    "interrupted": (LifecycleStatus.CANCELLED, LifecycleReasonCode.CANCELLED),
+}
+
+
+def _phase_end(recorder: EvidenceRecorder, phase: DaydreamPhase, handle: PhaseScopeHandle,
+               metadata: JsonObject) -> None:
+    _trace_event("daydream.phase.end", {
+        "daydream.phase": phase, "daydream.phase_scope.id": handle.scope_id,
+        "daydream.phase_scope.status": handle.status, "daydream.phase_scope.reason_code": handle.reason_code})
+    try:
+        recorder.emit_phase_event(phase, "phase_end", scope_id=handle.scope_id, status=handle.status,
+                                  reason_code=handle.reason_code, metadata=metadata)
+    except Exception as exc:  # noqa: BLE001 - recording never masks the body
+        ui.print_warning(_console, f"Trajectory phase recording failed: {type(exc).__name__}")
 
 
 @asynccontextmanager
@@ -99,17 +110,17 @@ async def phase_scope(phase: DaydreamPhase, *, stage: str | None = None,
     event also carries ``duration_ms`` and ``stop_reason`` (``"failed"`` when its body raised), and
     an unraised stop reason decides its status."""
     recorder = get_current_recorder()
-    metadata: dict[str, Any] = {"stage": stage} if stage is not None and re.fullmatch(r"[a-z0-9-]{1,64}", stage) else {}
+    metadata: JsonObject = {"stage": stage} if stage is not None and re.fullmatch(r"[a-z0-9-]{1,64}", stage) else {}
     handle = PhaseScopeHandle(scope_id="" if recorder is None else recorder.next_id("phase"))
     started = time.monotonic()
     if recorder is not None:
-        recorder.emit_phase_event(phase, "phase_start", session_id=recorder.session_id, scope_id=handle.scope_id,
-                                  metadata=metadata)
+        recorder.emit_phase_event(phase, "phase_start", scope_id=handle.scope_id, metadata=metadata)
         _trace_event("daydream.phase.start", {"daydream.phase": phase, "daydream.phase_scope.id": handle.scope_id})
     try:
         yield handle
         if host and not handle.decided:
-            handle.status, handle.reason_code = _host_terminal(handle.stop_reason)
+            handle.status, handle.reason_code = _HOST_TERMINALS.get(
+                handle.stop_reason, (LifecycleStatus.FAILED, LifecycleReasonCode.DOMAIN_FAILURE))
     except BaseException as exc:
         handle.status, handle.reason_code = _exception_terminal(exc)
         handle.stop_reason = "failed"
@@ -118,17 +129,9 @@ async def phase_scope(phase: DaydreamPhase, *, stage: str | None = None,
         handle.closed = True
         if host:
             metadata = {**metadata, "duration_ms": max(0, round((time.monotonic() - started) * 1000)),
-                         "stop_reason": handle.stop_reason}
+                        "stop_reason": handle.stop_reason}
         if recorder is not None:
-            _trace_event("daydream.phase.end", {
-                "daydream.phase": phase, "daydream.phase_scope.id": handle.scope_id,
-                "daydream.phase_scope.status": handle.status, "daydream.phase_scope.reason_code": handle.reason_code})
-            try:
-                recorder.emit_phase_event(phase, "phase_end", session_id=recorder.session_id,
-                                          scope_id=handle.scope_id, status=handle.status,
-                                          reason_code=handle.reason_code, metadata=metadata)
-            except Exception as exc:  # noqa: BLE001 - recording never masks the body
-                ui.print_warning(_console, f"Trajectory phase recording failed: {type(exc).__name__}")
+            _phase_end(recorder, phase, handle, metadata)
 
 
 @dataclass(frozen=True)
@@ -178,38 +181,40 @@ class DispatchHandle(_Terminal):
 
     def ordered_completed(self) -> list[EvidenceRecorder]:
         """Planned forks in plan order, then dynamic forks by descriptor and identity."""
-        def order(fork_id: str) -> tuple[Any, ...]:
+        def order(fork_id: str) -> tuple[int, int, str, str]:
             primary = self.primary_index.get(fork_id)
-            return (0, primary) if primary is not None else (1, self.completed[fork_id].descriptor, fork_id)
+            return (0, primary, "", "") if primary is not None else (1, 0, self.completed[fork_id].descriptor, fork_id)
 
         return [self.completed[fork_id] for fork_id in sorted(self.completed, key=order)]
 
-    def partial_summary(self) -> dict[str, Any]:
+    def partial_summary(self) -> JsonObject:
         """Planned and queued work without a terminal decision, for a signal snapshot."""
+        forks: list[JsonValue] = [{"fork_id": fork.fork_id, "descriptor": fork.descriptor, "ordinal": fork.ordinal}
+                                  for fork in self.forks]
+        planned: list[JsonValue] = [*self.descriptors]
+        completed: list[JsonValue] = [*sorted(self.completed)]
+        queued: list[JsonValue] = [descriptor for index, descriptor in enumerate(self.descriptors)
+                                   if index not in self.primary_index.values()]
         return {"dispatch_id": self.dispatch_id, "phase": self.phase.value, "started_at": self.started_at,
-                "ended_at": None, "planned_descriptors": list(self.descriptors),
+                "ended_at": None, "planned_descriptors": planned,
                 "planned_count": self.planned_count, "attempted_count": len(self.forks),
-                "completed_count": len(self.completed),
-                "queued_descriptors": [descriptor for index, descriptor in enumerate(self.descriptors)
-                                       if index not in self.primary_index.values()],
-                "forks": [{"fork_id": fork.fork_id, "descriptor": fork.descriptor, "ordinal": fork.ordinal}
-                          for fork in self.forks],
-                "completed_fork_ids": sorted(self.completed)}
+                "completed_count": len(self.completed), "queued_descriptors": queued, "forks": forks,
+                "completed_fork_ids": completed}
 
-    def step(self, recorder: EvidenceRecorder) -> dict[str, Any]:
+    def step(self, recorder: EvidenceRecorder) -> JsonObject:
         """The identified, start-stamped deterministic dispatch step."""
-        results = [{"content": f"Dispatched to {child.descriptor}", "subagent_trajectory_ref": [{
-            "trajectory_id": child.trajectory_id, "session_id": recorder.session_id,
-            "trajectory_path": recorder.logical_ref(child.path)}]} for child in self.ordered_completed()]
-        extra: object = redact_value({
+        results: list[JsonValue] = [{
+            "content": f"Dispatched to {child.descriptor}", "subagent_trajectory_ref": [{
+                "trajectory_id": child.trajectory_id, "session_id": recorder.session_id,
+                "trajectory_path": recorder.logical_ref(child.path)}]} for child in self.ordered_completed()]
+        labels: JsonObject = {
             "daydream_phase": self.phase.value, "daydream_run_flow": recorder.run_flow.value,
             "dispatch_id": self.dispatch_id, "dispatch_started_at": self.started_at,
             "dispatch_completed_at": self.completed_at, "planned_count": self.planned_count,
             "attempted_count": len(self.forks), "completed_count": len(self.completed),
             "dispatch_status": self.status.value,
-            **({} if self.reason_code is None else {"reason_code": self.reason_code.value})})
-        if not isinstance(extra, dict):
-            raise TypeError("dispatch redaction returned a non-object")
+            **({} if self.reason_code is None else {"reason_code": self.reason_code.value})}
+        extra: JsonValue = redact(labels).value
         return {"step_id": recorder.next_step_id(), "timestamp": self.started_at, "source": "agent",
                 "model_name": recorder.agent_model_name,
                 "message": f"Dispatching {len(self.forks)} parallel {self.phase.value} tasks",
@@ -221,6 +226,20 @@ def partial_or_failed_terminal(has_success: object) -> tuple[LifecycleStatus, Li
     if has_success:
         return LifecycleStatus.PARTIAL, LifecycleReasonCode.SOME_CHILDREN_FAILED
     return LifecycleStatus.FAILED, LifecycleReasonCode.ALL_CHILDREN_FAILED
+
+
+def _close_dispatch(recorder: EvidenceRecorder, handle: DispatchHandle) -> None:
+    if not handle.decided and handle.write_failures:
+        handle.status, handle.reason_code = partial_or_failed_terminal(handle.completed)
+    handle.completed_at, handle.closed = clock.now_iso(), True
+    _trace_event("daydream.dispatch.end", {"daydream.dispatch.id": handle.dispatch_id})
+    try:
+        recorder.extend_steps([handle.step(recorder)])
+    except Exception as exc:  # noqa: BLE001 - recording never masks the body
+        ui.print_warning(_console, f"Trajectory dispatch recording failed: {type(exc).__name__}")
+    finally:
+        with suppress(ValueError):
+            recorder.active_dispatches.remove(handle)
 
 
 @asynccontextmanager
@@ -243,26 +262,16 @@ async def dispatch_scope(recorder: EvidenceRecorder | None, *, phase: DaydreamPh
         handle.decided = True
         raise
     finally:
-        if not handle.decided and handle.write_failures:
-            handle.status, handle.reason_code = partial_or_failed_terminal(handle.completed)
-        handle.completed_at, handle.closed = clock.now_iso(), True
-        _trace_event("daydream.dispatch.end", {"daydream.dispatch.id": handle.dispatch_id})
-        try:
-            recorder.extend_steps([handle.step(recorder)])
-        except Exception as exc:  # noqa: BLE001 - recording never masks the body
-            ui.print_warning(_console, f"Trajectory dispatch recording failed: {type(exc).__name__}")
-        finally:
-            with suppress(ValueError):
-                recorder.active_dispatches.remove(handle)
+        _close_dispatch(recorder, handle)
 
 
-def fork_immutable_input_ref(immutable_input: object) -> dict[str, object] | None:
+def fork_immutable_input_ref(immutable_input: object) -> JsonObject | None:
     """A compact root-digest reference for a fork's ``extra.immutable_input``."""
     if not isinstance(immutable_input, Mapping):
         return None
     if immutable_input.get("ref") == "root" and isinstance(immutable_input.get("envelope_sha256"), str):
         return dict(immutable_input)
-    ref: dict[str, object] = {"ref": "root", "envelope_sha256": hashlib.sha256(
+    ref: JsonObject = {"ref": "root", "envelope_sha256": hashlib.sha256(
         canonical_json(immutable_input).encode("utf-8")).hexdigest()}
     if type(version := immutable_input.get("schema_version")) is int:
         ref["schema_version"] = version

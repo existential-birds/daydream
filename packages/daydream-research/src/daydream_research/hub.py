@@ -15,13 +15,15 @@ from pydantic import Field, model_validator
 
 from daydream.json_utils import canonical_json
 from daydream.repo_config import StrictModel
-from daydream.run_record.model import RUN_SCHEMA_VERSION, Identity, Record, Sha256, StoreError
+from daydream.run_record.model import RUN_SCHEMA_VERSION, Identity, Sha256, StoreError
 from daydream.run_record.store import record_name
 from daydream.run_record.stream import parse_run
 from daydream_research.observation import parse_observation
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
+
+    from daydream_research.run_shards import Record
 
 _REVISION = re.compile(r"[0-9a-f]{40}")
 MANIFEST_PATH = "manifest.json"

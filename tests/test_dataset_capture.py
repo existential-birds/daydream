@@ -17,7 +17,7 @@ from daydream.git.repo import GitRepo
 from daydream.hooks import Hooks
 from daydream.observability.config import ObservabilityConfig
 from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity
-from daydream.run_record.hosted import hosted_run_record_envelope
+from daydream.run_record.hosted import HostedRun, hosted_run_record_envelope
 from daydream.run_record.model import evidence_document_view
 from daydream.run_session import GitHubTarget
 from daydream.run_spec import EvidenceOptions, RunSpec
@@ -139,11 +139,10 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
 
 def assert_failed_pipeline_fails_hosted_record(repo: Path, sealed: dict[str, Any], head: str) -> None:
     """A failed pipeline fails the hosted record even when its analysis is only incomplete."""
-    hosted_failed = hosted_run_record_envelope(
-        run_id="run-failed-pipe",
+    hosted_failed = hosted_run_record_envelope(HostedRun(
         sealed=SealedReview.model_validate({**sealed, "terminal_result": {
             **sealed["terminal_result"], "pipeline_state": "failed", "analysis_state": "incomplete"}}, strict=False),
-        diff="", target_dir=repo,
+        diff="",
         session=make_session(
             WorkContext(repo=repo, source=repo, base_branch="main", base_sha=head,
                         head_branch="main", head_sha=head, is_ephemeral=False, run_id="run-failed-pipe"),
@@ -151,6 +150,5 @@ def assert_failed_pipeline_fails_hosted_record(repo: Path, sealed: dict[str, Any
         identity=None,
         selected=RunWriteSnapshot(status="complete", cutoff_at="2026-10-04T12:01:00Z",
                                   root_trajectory_id="run-failed-pipe", documents=()),
-        is_partial=False,
-    )
+    ))
     assert hosted_failed["outcome"] == "failed"

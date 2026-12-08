@@ -154,7 +154,7 @@ def _consume(tmp: Path, frozen: Path, final: RunWriteSnapshot, result: dict[str,
         paths = collect_trajectory_paths(run_directory(frozen / DAYDREAM_DIRNAME, SESSION))
         render_run_info(usage_from_documents((read_document_view(path.read_bytes()) for path in paths), {}))
     (tmp / "source").mkdir()
-    artifacts = ArtifactTreeSnapshot(SESSION, frozen, ())
+    artifacts = ArtifactTreeSnapshot(SESSION, frozen, (), final)
     bundle = tmp / "bundle"
     with Stage(result, "bundle"):
         write_run_bundle(bundle, artifacts=artifacts, trajectories=final)
@@ -164,8 +164,9 @@ def _consume(tmp: Path, frozen: Path, final: RunWriteSnapshot, result: dict[str,
                            base_branch="main", captured_source=SimpleNamespace(source_id=None))
     with Stage(result, "capture"):
         capture_run_record(
-            artifacts=artifacts, artifact_session=SimpleNamespace(code_workspace=None),  # type: ignore[arg-type]
-            selected=final, original_task=None, identity=None, outcome="success",
+            artifacts=artifacts,
+            artifact_session=SimpleNamespace(code_workspace=None, owner=SimpleNamespace(root=tmp / "owner")),  # type: ignore[arg-type]
+            original_task=None, identity=None, outcome="success",
             session=RunSession(
                 spec=RunSpec(evidence=EvidenceOptions(store_path=tmp / "store")), repo=RepoConfig(),
                 work=work,  # type: ignore[arg-type]

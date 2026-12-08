@@ -222,7 +222,7 @@ def finalize_run_artifacts(
     def collect(*, ok: bool) -> None:
         if capture:
             outcome: Outcome = "interrupted" if interrupted else "success" if ok else "failed"
-            _capture_dataset(run_artifacts, snapshot, selected, session, (outcome, dropped), progress)
+            _capture_dataset(run_artifacts, snapshot, session, (outcome, dropped), progress)
 
     try:
         _publish(run_artifacts, snapshot, selected, progress, dump=dump)
@@ -285,8 +285,8 @@ def _bundle_dump(
 
 
 def _capture_dataset(
-    run_artifacts: RunArtifacts, snapshot: ArtifactTreeSnapshot, selected: RunWriteSnapshot | None,
-    session: RunSession, result: tuple[Outcome, bool], progress: Callable[[str], None],
+    run_artifacts: RunArtifacts, snapshot: ArtifactTreeSnapshot, session: RunSession,
+    result: tuple[Outcome, bool], progress: Callable[[str], None],
 ) -> None:
     """Keep dataset failures optional while retaining frozen integrity gates.
 
@@ -301,9 +301,9 @@ def _capture_dataset(
         return
     try:
         capture_run_record(
-            artifacts=snapshot, artifact_session=run_artifacts.session, selected=selected,
+            artifacts=snapshot, artifact_session=run_artifacts.session,
             original_task=run_artifacts.capture.original_task, identity=run_artifacts.capture.manifest_identity,
-            session=session, outcome=outcome, forbidden_store_roots=(run_artifacts.owner.root,),
+            session=session, outcome=outcome,
         )
     except Exception as exc:  # noqa: BLE001 - capture is optional
         print_error(console, "Data Collection", f"Run evidence could not be persisted ({type(exc).__name__}).")

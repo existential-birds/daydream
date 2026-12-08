@@ -8,16 +8,28 @@ their ATIF-shaped bodies are the consumers' contract.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path  # noqa: TC003 - runtime layout helpers
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from daydream.backends import DiagnosticEvent, RequestEvent, ToolResultEvent, ToolStartEvent
     from daydream.evidence.accumulator import AttemptAccumulator
+
+
+JsonObject = dict[str, JsonValue]
+
+
+def plain_json(value: object) -> JsonValue:
+    """A plain JSON copy of a JSON-shaped Python value; a non-JSON value raises ``TypeError``/``ValueError``."""
+    copied: JsonValue = json.loads(json.dumps(value, allow_nan=False))
+    return copied
 
 
 class DaydreamPhase(StrEnum):
@@ -97,14 +109,14 @@ class OpenRecord(_Record):
     run_flow: str
     agent_version: str
     agent_model_name: str
-    extra: dict[str, Any] = {}
+    extra: JsonObject = {}
 
 
 class StepRecord(_Record):
     """One finished, redacted transcript step."""
 
     kind: Literal["step"] = "step"
-    step: dict[str, Any]
+    step: JsonObject
 
 
 class ModelRecord(_Record):
@@ -125,9 +137,9 @@ class PhaseRecord(_Record):
     scope_id: str | None = None
     status: Annotated[LifecycleStatus | None, Field(strict=False)] = None
     reason_code: Annotated[LifecycleReasonCode | None, Field(strict=False)] = None
-    metadata: dict[str, Any] | None = None
+    metadata: JsonObject | None = None
 
-    def view(self) -> dict[str, Any]:
+    def view(self) -> JsonObject:
         return self.model_dump(mode="json", exclude_none=True,
                                exclude={"kind", "seq", "time_unix_nano", "trace_id", "span_id"})
 
@@ -136,7 +148,7 @@ class SummaryRecord(_Record):
     """A finished invocation's or completed fork's identity, timing and lifecycle summary."""
 
     kind: Literal["subtrajectory"] = "subtrajectory"
-    summary: dict[str, Any]
+    summary: JsonObject
 
 
 class RequestContextRecord(_Record):
@@ -147,8 +159,8 @@ class RequestContextRecord(_Record):
     system_prompt_sha256: str | None = None
     tools_sha256: str | None = None
     system_prompt: str | None = None
-    tools: list[Any] | None = None
-    extra: dict[str, Any] | None = None
+    tools: list[JsonValue] | None = None
+    extra: JsonObject | None = None
 
 
 class ProfileRecord(_Record):
@@ -166,10 +178,10 @@ class SnapshotRecord(_Record):
 
     kind: Literal["snapshot"] = "snapshot"
     snapshot_at: str
-    active_invocations: list[dict[str, Any]] = []
-    active_dispatches: list[dict[str, Any]] = []
-    active_forks: list[dict[str, Any]] = []
-    final_metrics: dict[str, Any]
+    active_invocations: list[JsonObject] = []
+    active_dispatches: list[JsonObject] = []
+    active_forks: list[JsonObject] = []
+    final_metrics: JsonObject
 
 
 class SealRecord(_Record):
@@ -180,7 +192,7 @@ class SealRecord(_Record):
     aborted: bool = False
     capture_complete: bool = True
     failed_documents: list[str] = []
-    final_metrics: dict[str, Any]
+    final_metrics: JsonObject
     record_count: int = 0
     sha256: str = ""
 
@@ -283,9 +295,9 @@ class UsageLedger:
     def dimensions(self) -> dict[str, float | None]:
         return {name: getattr(self, name) for name, _metric, _total in _DIMENSIONS}
 
-    def final_metrics(self, total_steps: int) -> dict[str, Any]:
+    def final_metrics(self, total_steps: int) -> JsonObject:
         """Project the document totals; folded fork totals carry an explicit scope label."""
-        metrics: dict[str, Any] = {total: getattr(self, name) for name, _metric, total in _DIMENSIONS
+        metrics: JsonObject = {total: getattr(self, name) for name, _metric, total in _DIMENSIONS
                                    if total and getattr(self, name) is not None}
         metrics["total_steps"] = total_steps
         if self.folded_forks:
@@ -294,12 +306,12 @@ class UsageLedger:
                                 "total_steps_scope": "local_trajectory"}
         return metrics
 
-    def usage(self) -> dict[str, Any]:
+    def usage(self) -> JsonObject:
         """The run usage handed to embedders, without elapsed time."""
-        usage: dict[str, Any] = {metric: getattr(self, name) for name, metric, _total in _DIMENSIONS
-                                 if metric and getattr(self, name) is not None}
-        if "prompt_tokens" in usage and "completion_tokens" in usage:
-            usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+        usage: JsonObject = {metric: value for name, metric, _total in _DIMENSIONS
+                             if metric and (value := getattr(self, name)) is not None}
+        if self.prompt is not None and self.completion is not None:
+            usage["total_tokens"] = self.prompt + self.completion
         return usage
 
 
@@ -319,7 +331,7 @@ class TraceSink:
     def tool_finished(self, handle: object, event: ToolResultEvent | None, reason: str) -> None:
         """Close a tool span with its result, or with *reason* when none arrived."""
 
-    def attributes(self, prefix: str, values: dict[str, Any]) -> None:
+    def attributes(self, prefix: str, values: Mapping[str, object]) -> None:
         """Attach host measurements (lifecycle, dispatch) under *prefix*."""
 
     def abort(self, reason: str) -> None:

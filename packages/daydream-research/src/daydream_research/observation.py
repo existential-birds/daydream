@@ -18,7 +18,6 @@ from daydream.run_record.model import (
     InvalidRecord,
     JsonObject,
     Omittable,
-    Record,
     Sha256,
     StoreError,
     invalid,
@@ -27,6 +26,8 @@ from daydream.run_record.model import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+    from daydream_research.run_shards import Record
 
 OBSERVATION_SCHEMA_VERSION = "daydream.observation.v4"
 SNAPSHOT_SCHEMA_VERSION = "daydream.snapshot.v2"

@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import TypedDict
 from urllib.parse import urlsplit
 
 import httpx
@@ -55,33 +55,35 @@ _CREDENTIAL_PROVIDER_VARS = ("_OTEL_PYTHON_EXPORTER_OTLP_HTTP_TRACES_CREDENTIAL_
 
 @dataclass(frozen=True)
 class AckOk:
-    """Accepted; a zero-rejection partial success is accepted with a warning."""
-
     warning: bool = False
 
 
 @dataclass(frozen=True)
 class AckRejected:
-    """The collector rejected some spans: terminal, never retried."""
-
     rejected: int
 
 
 @dataclass(frozen=True)
 class AckRetryable:
-    """A transient refusal, retried inside the deadline after at least ``retry_after`` seconds."""
-
     retry_after: float | None = None
 
 
 @dataclass(frozen=True)
 class AckFailed:
-    """A terminal failure named by a fixed diagnostic that never reflects endpoint or payload text."""
-
     diagnostic: str
 
 
+#: Accepted (a zero-rejection partial success warns), partially rejected (terminal), a transient refusal
+#: retried inside the deadline, or a terminal failure named by a fixed diagnostic, never endpoint text.
 type AckOutcome = AckOk | AckRejected | AckRetryable | AckFailed
+
+
+class LedgerSnapshot(TypedDict):
+    delivered: int
+    rejected: int
+    unverified: int
+    warning: bool
+    diagnostics: list[str]
 
 
 class DeliveryLedger:
@@ -107,7 +109,7 @@ class DeliveryLedger:
                     self.diagnostics = (*self.diagnostics[-7:], diagnostic)
             return SpanExportResult.FAILURE
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self) -> LedgerSnapshot:
         with self._lock:
             return {"delivered": self.delivered, "rejected": self.rejected, "unverified": self.unverified,
                     "warning": self.warning, "diagnostics": list(self.diagnostics)}
@@ -151,11 +153,7 @@ def _parsed_ack(media: str, body: bytes) -> AckOutcome:
 
 
 def classify_http_ack(status: int, content_type: str | None, body: bytes) -> AckOutcome:
-    """Classify a complete, bounded acknowledgment.
-
-    A 200 with an empty body succeeds; otherwise a protobuf response, or a JSON object with
-    ``success: true`` and no error, is required. Positive partial rejection is terminal;
-    zero-rejection partial success is accepted with a warning."""
+    """Classify a complete, bounded acknowledgment: an empty 200, a protobuf response, or JSON ``success: true``."""
     if status != 200:
         return _MALFORMED
     if not body:
@@ -201,18 +199,21 @@ class OtlpHttpExporter(SpanExporter):
         payload = encode_batch(spans)
         if len(payload) > MAX_ENCODE_BYTES:
             return self.ledger.record(AckFailed("OTLP_ENCODE_BOUND_EXCEEDED"))
-        body = gzip.compress(payload) if self.gzip_body else payload
+        outcome = self._deliver(gzip.compress(payload) if self.gzip_body else payload, deadline)
+        if isinstance(outcome, AckFailed) and "ACK" in outcome.diagnostic:
+            _logger.warning("Failed to export trace batch: %s", outcome.diagnostic)
+        return self.ledger.record(outcome)
+
+    def _deliver(self, body: bytes, deadline: float) -> AckOk | AckRejected | AckFailed:
+        """Send until a final outcome; exponential backoff, raised by Retry-After, stays inside the deadline."""
         attempt = 0
         while True:
             outcome = self._attempt(body, deadline, retried=attempt > 0)
             if not isinstance(outcome, AckRetryable):
-                if isinstance(outcome, AckFailed) and "ACK" in outcome.diagnostic:
-                    _logger.warning("Failed to export trace batch: %s", outcome.diagnostic)
-                return self.ledger.record(outcome)
-            # Exponential backoff, raised by Retry-After, stays inside the original deadline.
+                return outcome
             wait = max(_BACKOFF_S * 2 ** attempt, outcome.retry_after or 0.0)
             if time.monotonic() + wait >= deadline:
-                return self.ledger.record(AckFailed("OTLP_RETRY_BUDGET_EXHAUSTED"))
+                return AckFailed("OTLP_RETRY_BUDGET_EXHAUSTED")
             time.sleep(wait)
             attempt += 1
 
@@ -227,7 +228,7 @@ class OtlpHttpExporter(SpanExporter):
                 ack = self._read_ack(response, deadline)
         except httpx.TimeoutException:
             return AckFailed("OTLP_DEADLINE_EXCEEDED_AFTER_SEND")  # ambiguous: never retried
-        except Exception:  # sanitized transport failure seam
+        except Exception:  # noqa: BLE001 - every transport failure becomes one sanitized diagnostic
             return AckFailed("OTLP_CONNECTION_FAILED")
         if response.is_redirect:
             _logger.warning("Trace destination redirected; configure its final endpoint")
@@ -248,9 +249,7 @@ class OtlpHttpExporter(SpanExporter):
             chunks.append(chunk)
         return classify_http_ack(response.status_code, response.headers.get("Content-Type"), b"".join(chunks))
 
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        """Nothing is buffered here; flush success is not delivery acceptance."""
-        del timeout_millis
+    def force_flush(self, timeout_millis: int = 30000) -> bool:  # noqa: ARG002 - nothing is buffered here
         return True
 
     def shutdown(self) -> None:
@@ -259,7 +258,7 @@ class OtlpHttpExporter(SpanExporter):
         if client is not None:
             client.close()
 
-    def delivery_snapshot(self) -> dict[str, Any]:
+    def delivery_snapshot(self) -> LedgerSnapshot:
         return self.ledger.snapshot()
 
 
@@ -346,11 +345,11 @@ def _otlp_settings() -> tuple[str, float, bool]:
         endpoint = _validated_endpoint(shared, "OTEL_EXPORTER_OTLP_ENDPOINT") + "/v1/traces"
     try:
         timeout = float(_otel("TIMEOUT", "10") or "")
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError
     except ValueError:
+        timeout = math.nan
+    if not math.isfinite(timeout) or timeout <= 0:
         raise ObservabilityError("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT / OTEL_EXPORTER_OTLP_TIMEOUT must be a finite "
-                                 "positive number of seconds") from None
+                                 "positive number of seconds")
     if (compression := _otel("COMPRESSION", "none")) not in ("none", "gzip"):
         raise ObservabilityError("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION / OTEL_EXPORTER_OTLP_COMPRESSION must be "
                                  "'none' or 'gzip'")
@@ -430,9 +429,9 @@ def _langsmith_attributes(attributes: dict[str, AttributeValue]) -> dict[str, At
         added["langsmith.metadata.ls_agent_type"] = role
     if kind == "attempt":
         added["langsmith.metadata.invocation_aggregate"] = True
-        usage: dict[str, Any] = _renamed(attributes, (
+        usage: dict[str, AttributeValue | dict[str, AttributeValue]] = {**_renamed(attributes, (
             ("gen_ai.usage.input_tokens", "input_tokens"), ("gen_ai.usage.output_tokens", "output_tokens"),
-            ("gen_ai.usage.total_tokens", "total_tokens"), ("gen_ai.usage.cost", "total_cost")))
+            ("gen_ai.usage.total_tokens", "total_tokens"), ("gen_ai.usage.cost", "total_cost")))}
         for group, names in (("input_token_details", (("gen_ai.usage.cache_read.input_tokens", "cache_read"), (
                 "gen_ai.usage.cache_creation.input_tokens", "cache_creation"))),
                 ("output_token_details", (("gen_ai.usage.reasoning.output_tokens", "reasoning"),))):
@@ -441,3 +440,7 @@ def _langsmith_attributes(attributes: dict[str, AttributeValue]) -> dict[str, At
         if usage:
             added["langsmith.usage_metadata"] = json.dumps(usage, separators=(",", ":"))
     return added
+
+
+#: Built-in destination factories by name; the runtime imports this module only when a run selects one.
+EXPORTER_FACTORIES = {"langsmith": langsmith_exporter, "honeyhive": honeyhive_exporter, "otlp": otlp_exporter}
