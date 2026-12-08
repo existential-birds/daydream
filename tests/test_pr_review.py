@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
@@ -12,8 +11,7 @@ import pytest
 from rich.console import Console
 
 from daydream import git_ops, pr_comment_renderer, pr_review
-from daydream.extensions import Registry
-from daydream.extensions.builtins import register_builtins
+from daydream.deep.review_terminal import write_findings_for_parsed
 from daydream.findings import load_findings_artifact
 from daydream.git_ops import GitError
 from daydream.github_app import GitHubIdentity
@@ -23,22 +21,18 @@ from daydream.pr_review import (
     PRInfo,
     ReviewRenderers,
     classify,
-    default_render_finding,
-    default_render_summary,
     extract_anchors,
     parse_finding_markers,
-    resolve_review_renderers,
 )
 from daydream.reconcile import PriorDiagramComment
 from daydream.review_reporting import UNREADABLE_FINDINGS_LINE, render_github_review_context
 from daydream.reviews.diagrams import post_diagram_comment_to_pr
 from daydream.reviews.rendering import (
+    DEFAULT_RENDERERS,
     build_payload_for_event,
     format_comment_body,
 )
-from daydream.run_config import RunConfig
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-from daydream.runner import _write_findings_for_parsed
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import git as _git
 from tests.harness.review_payload import payload_for
@@ -46,7 +40,7 @@ from tests.harness.review_profile import sample_pr
 from tests.harness.review_result import review_coverage, terminal_result
 
 SNAP = Path(__file__).parent / "fixtures" / "comment_snapshots"
-BUILTIN_RENDERERS = ReviewRenderers(default_render_finding, default_render_summary)
+BUILTIN_RENDERERS = DEFAULT_RENDERERS
 
 
 
@@ -80,11 +74,8 @@ _POST_ISSUE = ParsedIssue(path="a.py", line=1, title="t", body="b")
 _NO_ISSUES = pr_review.ClassifiedIssues()
 
 
-def _registry_with(kind: str, renderer: Any) -> ReviewRenderers:
-    registry = Registry()
-    register_builtins(registry)
-    registry.override_renderer(kind, renderer)
-    return resolve_review_renderers(registry)
+def _renderers_with(kind: str, renderer: Any) -> ReviewRenderers:
+    return replace(BUILTIN_RENDERERS, **{kind: renderer})
 
 
 def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
@@ -103,7 +94,7 @@ def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
                 for f in ctx.findings]
         return "**Custom Summary**\n\n" + "\n".join(rows)
 
-    body = payload_for(pr, classified, renderers=_registry_with("summary", collapsible), run_info=_RUN_INFO)["body"]
+    body = payload_for(pr, classified, renderers=_renderers_with("summary", collapsible), run_info=_RUN_INFO)["body"]
     assert body.startswith("Actionable comments posted: 1\n\n")
     assert body.index("Reviewed commit") < body.index("**Custom Summary**")
     assert "<summary>b.py — File note</summary>" in body
@@ -116,7 +107,7 @@ def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
         def diagram_renderer(ctx: Any, keep: bool = keep) -> str:
             seen.append(ctx.diagrams)
             return f"**Custom**\n\n{ctx.diagrams}" if keep else "**Custom**"
-        rendered = payload_for(pr, _NO_ISSUES, diagram_blocks=blocks, renderers=_registry_with(
+        rendered = payload_for(pr, _NO_ISSUES, diagram_blocks=blocks, renderers=_renderers_with(
             "summary", diagram_renderer), run_info=_RUN_INFO)["body"]
         assert (blocks in rendered) is keep  # the host cannot restore blocks a renderer omits
     assert seen == [blocks, blocks]
@@ -131,8 +122,8 @@ def test_custom_renderers_are_framed_by_the_host_and_fall_back_on_error(
         finding_body = format_comment_body(ParsedIssue(
             path="a.py", line=3, title="T", body="B rationale", severity="high", confidence="HIGH",
             fingerprint="a" * 64,
-        ), "inline", renderers=_registry_with("finding", boom_finding))
-        summary_body = payload_for(pr, classified, renderers=_registry_with("summary", boom_summary),
+        ), "inline", renderers=_renderers_with("finding", boom_finding))
+        summary_body = payload_for(pr, classified, renderers=_renderers_with("summary", boom_summary),
                                    run_info=_RUN_INFO)["body"]
     assert finding_body == (SNAP / "inline.md").read_text()
     assert summary_body == payload_for(pr, classified, renderers=BUILTIN_RENDERERS, run_info=_RUN_INFO)["body"]
@@ -214,9 +205,8 @@ def test_pr_lookup_and_findings_export_accept_unavailable_head_slug(
     assert (info.head_repo, info.base_sha, info.head_sha) == ("shelfspace-app/shelfspace-mono", base, head)
 
     output = tmp_path / "findings.json"
-    config = RunConfig(findings_out=str(output), pr_number=7)
-    assert _write_findings_for_parsed(
-        git_repo, config, [], run_info="", renderers=BUILTIN_RENDERERS, terminal_result=terminal_result(head_sha=head),
+    assert write_findings_for_parsed(
+        git_repo, output, [], run_info="", renderers=BUILTIN_RENDERERS, terminal_result=terminal_result(head_sha=head),
         captured_pr=info, snapshot_diff=git_ops.diff_paths(git_repo, base, head, ["."]),
     ) == 0
     artifact = load_findings_artifact(output, expected_repo="o/r", expected_pr_number=7, expected_head_sha=head,)
@@ -226,8 +216,8 @@ def test_pr_lookup_and_findings_export_accept_unavailable_head_slug(
     output.unlink()
     row["headRefOid"] = "f" * 40
     with pytest.raises(GitError, match="bad object"):
-        _write_findings_for_parsed(
-            git_repo, config, [], run_info="", renderers=BUILTIN_RENDERERS,
+        write_findings_for_parsed(
+            git_repo, output, [], run_info="", renderers=BUILTIN_RENDERERS,
             terminal_result=terminal_result(head_sha="f" * 40), captured_pr=replace(info, head_sha="f" * 40),
             snapshot_diff=git_ops.diff_paths(git_repo, base, head, ["."]),
         )
@@ -486,15 +476,13 @@ async def test_complete_pinned_comment_review_supersedes_its_unfinished_notice(
                                      review_warnings=("structure: Review limit exhausted",)).body
     fake_gh.set_response("GET", "repos/o/r/pulls/7/reviews",
                          [{"id": 1, "user": {"login": "Octocat"}, "commit_id": head, "body": notice}])
-    merged = tmp_path / "merged-items.json"
-    merged.write_text(json.dumps({"items": []}))
     context = RunContext(InteractionPolicy(assume="yes"), github_identity=GitHubIdentity("octocat"))
     status: pr_review.PostStatus | None = None
     posts: list[Any] = []
     for complete in (False, True):
         with bind_run_context(context):
             status = await pr_review.post_review_to_pr_from_report(
-                git_repo, merged, console=_FakeConsole(),  # type: ignore[arg-type]
+                git_repo, [], console=_FakeConsole(),  # type: ignore[arg-type]
                 post=True, renderers=BUILTIN_RENDERERS, run_info=_RUN_INFO, captured_pr=pinned,
                 snapshot_diff=git_ops.diff_paths(git_repo, base, head, ["."]), review_complete=complete,
                 publication_dir=git_repo,
@@ -513,28 +501,13 @@ async def _post_review_from_report_empty_items_posts_diagram_case(
     pr: PRInfo,
     with_diagram: bool,
 ) -> None:
-    merged = tmp_path / "merged-items.json"
     blocks = "<details><summary><h3>Flowchart</h3></summary>\nX\n</details>"
     captured = _stub_post(monkeypatch, pr, _NO_ISSUES)
     warnings: list[str] = []
     monkeypatch.setattr(pr_review, "print_warning", lambda _c, message: warnings.append(message))
     if with_diagram:
-        # Unreadable, misshapen or file-less items never approve over findings the reader would drop.
-        for body in ("[" * 100_000, b"\xff", "[]", '{"items": "x"}', '{"items": [1]}', "{}",
-                     '{"items": [{"id": 1, "description": "d", "rationale": "r", "severity": "high"}]}'):
-            merged.write_bytes(body if isinstance(body, bytes) else body.encode())
-            warnings.clear()
-            status = await pr_review.post_review_to_pr_from_report(
-                tmp_path, merged, console=_FakeConsole(),  # type: ignore[arg-type]
-                post=True, approve_on_clean=True, diagram_blocks=blocks,
-                renderers=BUILTIN_RENDERERS, run_info=_RUN_INFO, review_summary="sealed outcome",
-            )
-            assert status == pr_review.PostStatus.NOTHING_TO_POST and not captured
-            assert warnings == ["Could not read merged-items.json; skipping PR post."]
-        # An incomplete review posts its sealed outcome as a findings-free COMMENT, never an approval or the
-        # items the reader kept; with no outcome to post it skips.
-        merged.write_text(json.dumps({"items": [{"file": "a.py", "line": 1, "description": "d", "severity": "low"},
-                                                {"description": "fileless"}]}))
+        # A projection finalization rejected never approves, even with diagrams: its failed review posts the
+        # sealed outcome as a findings-free COMMENT, and with no outcome to post it skips.
         seen: list[list[ParsedIssue]] = []
 
         def classify(_t: Path, _p: PRInfo, issues: list[ParsedIssue], **_k: Any) -> pr_review.ClassifiedIssues:
@@ -542,31 +515,23 @@ async def _post_review_from_report_empty_items_posts_diagram_case(
             return _NO_ISSUES
 
         monkeypatch.setattr(pr_review, "classify", classify)
-        # A projection finalization rejected still posts the outcome after an extension step removed the file; items
-        # damaged after finalization accepted them say so; a readable projection without the file skips silently.
-        for summary, readable in ((None, True), ("⚠️ **Review failed.**", True), ("⚠️ **Review failed.**", False),
-                                  ("⚠️ **Review failed.**", True)):
-            if not readable:
-                merged.unlink()
+        for summary in (None, f"⚠️ **Review failed.**\n\n{UNREADABLE_FINDINGS_LINE}"):
             status = await pr_review.post_review_to_pr_from_report(
-                tmp_path, merged, console=_FakeConsole(),  # type: ignore[arg-type]
-                post=True, approve_on_clean=True, renderers=BUILTIN_RENDERERS, run_info=_RUN_INFO,
-                review_complete=False, findings_readable=readable, review_summary=summary,
+                tmp_path, [], console=_FakeConsole(),  # type: ignore[arg-type]
+                post=True, approve_on_clean=True, diagram_blocks=blocks, renderers=BUILTIN_RENDERERS,
+                run_info=_RUN_INFO, review_complete=False, findings_readable=False, review_summary=summary,
             )
-            posted = summary is not None and (not readable or merged.exists())
-            assert status == (pr_review.PostStatus.POSTED if posted else pr_review.PostStatus.NOTHING_TO_POST)
             plan = captured.pop("plan", None)
-            expected = f"{summary}\n\n{UNREADABLE_FINDINGS_LINE}"
-            assert (plan is None) if not posted else (
-                plan is not None and plan.event is pr_review.ReviewEvent.COMMENT and plan.review_summary == expected)
-        assert seen == [[], []]
-        assert warnings[-2:] == [f"{problem}; posting the review outcome without findings."
-                                 for problem in ("Could not read merged-items.json", "Merged items are unusable")]
-    merged.write_text(json.dumps({"items": []}))
+            assert status == (pr_review.PostStatus.POSTED if summary else pr_review.PostStatus.NOTHING_TO_POST)
+            assert (plan is None) if summary is None else (
+                plan is not None and plan.event is pr_review.ReviewEvent.COMMENT and plan.review_summary == summary)
+        assert seen == [[]]
+        assert warnings == ["Merged items are unusable; skipping PR post.",
+                            "Merged items are unusable; posting the review outcome without findings."]
 
     status = await pr_review.post_review_to_pr_from_report(
         tmp_path,
-        merged,
+        [],
         console=_FakeConsole(),  # type: ignore[arg-type]
         post=True,
         diagram_blocks=blocks if with_diagram else None,

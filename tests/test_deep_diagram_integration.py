@@ -21,17 +21,17 @@ from daydream.agent import run_agent
 from daydream.artifacts.models import PublicCheckoutTarget
 from daydream.artifacts.session import artifact_dir_for, open_artifact_session
 from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
+from daydream.backends import InputTransport
 from daydream.deep import diagram_steps as deep
 from daydream.deep.diagram_grounding import RepoSymbols
 from daydream.deep.diagram_prompts import _candidate_roots_block, _files_by_module_block
 from daydream.deep.diagram_trigger import Eligibility, KindDecision
 from daydream.deep.diagram_types import CandidateRoot, DiagramThresholds
-from daydream.extensions import Registry
-from daydream.flows.engine import FlowContext
+from daydream.deep.review_state import DeepRun
 from daydream.prompt_budget import INLINE_DIFF_BUDGET_BYTES
 from daydream.review_budget import ReasonCode, StopRecord
 from daydream.review_profile import build_default_profile
-from daydream.run_config import RunConfig
+from daydream.run_spec import PRCommentMode, ReviewOptions
 from daydream.runner import run
 from daydream.workspace import WorkContext
 from tests.harness import diagram_repos as dr
@@ -39,6 +39,7 @@ from tests.harness.diagram_repos import load_diagram_artifact as _artifact
 from tests.harness.fake_clock import FakeClock
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import commit, git, init_repo
+from tests.harness.specs import make_deep_run, make_session, make_spec
 from tests.harness.stub_backend import StubBackend, install_stub_backend, silence
 from tests.harness.trajectory import assert_dispatch_children, root_trajectory as _root_trajectory
 
@@ -46,12 +47,6 @@ from tests.harness.trajectory import assert_dispatch_children, root_trajectory a
 
 SEQUENCE_HEADING = "<details><summary><h3>Sequence Diagram</h3></summary>"
 FLOWCHART_HEADING = "<details><summary><h3>Flowchart</h3></summary>"
-
-def _obsolete_sequence_builder(
-    *, diff_path: Path, inline_diff: str | None, files_by_module: dict[str, list[str]], cwd: Path,
-    schema: dict[str, Any],
-) -> str:
-    return f"legacy: diff={diff_path} cwd={cwd}"
 
 # --- Harness -----------------------------------------------------------------
 
@@ -81,7 +76,7 @@ def captured_post(fake_gh: FakeGh) -> _CapturedPost:
     return captured
 
 @pytest.fixture
-def review_run(monkeypatch: pytest.MonkeyPatch, make_config: Callable[..., Any], silence_console: Callable[..., None],
+def review_run(monkeypatch: pytest.MonkeyPatch, silence_console: Callable[..., None],
     captured_post: _CapturedPost,
 ) -> Callable[..., Any]:
     """Run opted-in comment mode with a diagram-scripted backend and captured posting.
@@ -96,16 +91,14 @@ def review_run(monkeypatch: pytest.MonkeyPatch, make_config: Callable[..., Any],
     silence(monkeypatch)
 
     async def _run(target: Path, *, specs: dict[str, list[dict[str, Any]]] | None = None, session_id: str | None = None,
-        fail: frozenset[str] = frozenset(), **config_overrides: Any,
+        fail: frozenset[str] = frozenset(),
     ) -> tuple[int, StubBackend]:
         captured_post.serve_target(target)
         stub = install_stub_backend(monkeypatch, target)
         stub.diagram_specs = specs or {}
         stub.diagram_session_id = session_id
         stub.diagram_fail = fail
-        config_overrides.setdefault("output_mode", "comment")
-        config_overrides.setdefault("diagram", "auto")
-        return await run(make_config(target, **config_overrides)), stub
+        return await run(make_spec(target, PRCommentMode(), review=ReviewOptions(diagram="auto"))), stub
 
     return _run
 
@@ -229,18 +222,12 @@ def _clone_test_eligibility() -> Any:
         flowchart=KindDecision(eligible=False, rule=None, reason="test"), thresholds=DiagramThresholds(), force="off",
     )
 
-def _clone_test_ctx(tmp_path: Path) -> Any:
-
-    diff_path = tmp_path / "diff.patch"
-    diff_path.write_text("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n", encoding="utf-8")
-
+def _clone_test_ctx(tmp_path: Path) -> DeepRun:
     work = WorkContext(repo=tmp_path, source=tmp_path, base_branch="main", base_sha="", head_branch=None, head_sha="",
         is_ephemeral=False, run_id="test",
     )
-    ctx = FlowContext(config=RunConfig(target=str(tmp_path)), work=work, registry=Registry(), data={})
-    ctx.data["diff_path"] = diff_path
-    ctx.data["diff"] = diff_path.read_text(encoding="utf-8")
-    return ctx
+    return make_deep_run(make_session(work, spec=make_spec(tmp_path)), mode="diagram",
+                         diff="diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n")
 
 
 async def test_disposable_clone_flowchart_repairs_a_stray_root_once_and_fails_a_truncated_turn(
@@ -256,7 +243,7 @@ async def test_disposable_clone_flowchart_repairs_a_stray_root_once_and_fails_a_
     class _Wall:
         """Fake disposable-clone backend."""
 
-        read_only_disposable_clone = True
+        input_transport = InputTransport.INLINE_WHEN_READ_ONLY
         model = "fake"
 
     async def _fake_run_agent(backend: Any, cwd: Any, prompt: str, **kwargs: Any) -> Any:
@@ -315,7 +302,7 @@ def test_advisory_blocks_are_bounded_stable_and_count_the_omission() -> None:
     assert int(match.group(1)) == len(roots) - kept
 
 @pytest.fixture
-async def diagram_ctx(tmp_path: Path) -> AsyncIterator[FlowContext]:
+async def diagram_ctx(tmp_path: Path) -> AsyncIterator[DeepRun]:
     """Keep the artifact session owned and open for the entire author/repair test."""
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -330,48 +317,34 @@ async def diagram_ctx(tmp_path: Path) -> AsyncIterator[FlowContext]:
     )
     async with open_artifact_session(
         repo, session_id="diagram-advisory", owner=owner, publication=PublicCheckoutTarget(hide_during_run=True),
-    ) as session:
-        dd = artifact_dir_for(repo, session=session, allow_standalone=True)
-        deep_dir = dd / "deep"
-        deep_dir.mkdir(parents=True, exist_ok=True)
-        diff_path = deep_dir / "diff.patch"
-        diff_path.write_text("diff --git a/a.py b/a.py\n+line\n", encoding="utf-8")
-        (deep_dir / "hunk-index.json").write_text("{}", encoding="utf-8")
-        ctx = FlowContext(config=RunConfig(target=str(repo)), work=work, registry=Registry(),
-            data={"diff_path": diff_path, "diff": diff_path.read_text(encoding="utf-8"), "dd": dd},
-            artifacts=session,
-        )
+    ) as artifacts:
+        dd = artifact_dir_for(repo, session=artifacts, allow_standalone=True)
+        session = make_session(work, spec=make_spec(repo), artifacts=artifacts)
+        ctx = make_deep_run(session, dd=dd / "deep", mode="diagram", diff="diff --git a/a.py b/a.py\n+line\n")
+        (ctx.input.diff_path.parent / "hunk-index.json").write_text("{}", encoding="utf-8")
         yield ctx
 
-async def _author_sequence(ctx: FlowContext, backend: Any) -> dict[str, Any]:
+async def _author_sequence(ctx: DeepRun, backend: Any) -> dict[str, Any]:
     return await deep._run_diagram_kind(
         ctx, kind="sequence", eligibility=_clone_test_eligibility(), hunk_ranges={},
-        symbols=RepoSymbols(ctx.work.repo), recorder=None, backend=backend,
+        symbols=RepoSymbols(ctx.session.work.repo), recorder=None, backend=backend,
     )
 
 
 async def test_author_inputs_stay_private_shared_and_fail_closed(
-    diagram_ctx: FlowContext, monkeypatch: pytest.MonkeyPatch,
+    diagram_ctx: DeepRun, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """INLINE prompts name no private path; obsolete builders fail the kind; author and repair share one
+    """INLINE prompts name no private path; author and repair share one
     prepared set; an over-limit EXACT_PATHS diff is omitted, not aborted."""
     prompts: list[str] = []
     monkeypatch.setattr(deep, "run_agent", _recording_agent(prompts))
-    result = await _author_sequence(diagram_ctx, SimpleNamespace(sandbox=True, model="fake"))
+    inline = SimpleNamespace(input_transport=InputTransport.INLINE, model="fake")
+    result = await _author_sequence(diagram_ctx, inline)
     assert result["status"] != "failed", result.get("reason")
-    deep_dir = diagram_ctx.data["diff_path"].parent
-    for private in (str(deep_dir / "diff.patch"), str(deep_dir / "hunk-index.json")):
+    private_dir = diagram_ctx.input.diff_path.parent
+    for private in (str(private_dir / "diff.patch"), str(private_dir / "hunk-index.json")):
         assert private not in prompts[0], f"INLINE prompt leaked {private}"
     assert "inlined below" in prompts[0]
-
-    registry = Registry()
-    registry.override_prompt("diagram_sequence", _obsolete_sequence_builder)
-    prompts.clear()
-    with monkeypatch.context() as obsolete:
-        obsolete.setattr(deep, "get_registry", lambda: registry)
-        result = await _author_sequence(diagram_ctx, SimpleNamespace(sandbox=True, model="fake"))
-    assert not prompts and result["status"] == "failed" and "TypeError" in result["reason"]
-    assert "clone_mode" in result["reason"]
 
     seen: list[Any] = []
 
@@ -383,17 +356,17 @@ async def test_author_inputs_stay_private_shared_and_fail_closed(
         return {"participants": []}, object(), None
 
     monkeypatch.setattr(deep, "run_agent", _fake_run_agent)
-    clone = SimpleNamespace(read_only_disposable_clone=True, model="fake")
+    clone = SimpleNamespace(input_transport=InputTransport.INLINE_WHEN_READ_ONLY, model="fake")
     await _author_sequence(diagram_ctx, clone)
     assert len(seen) == 2, "the repair turn must have run"
     assert seen[0] is seen[1] is not None, "both turns must reuse the same prepared set"
 
-    diff_path = diagram_ctx.data["diff_path"]
-    diff_path.write_text("+" + ("x" * 1_100_000) + "\n", encoding="utf-8")   # > 1 MiB per-file limit
-    diagram_ctx.data["diff"] = diff_path.read_text(encoding="utf-8")
+    oversized = make_deep_run(diagram_ctx.session, dd=diagram_ctx.input.dd, mode="diagram",
+                              diff="+" + ("x" * 1_100_000) + "\n")   # > 1 MiB per-file limit
     prompts.clear()
     monkeypatch.setattr(deep, "run_agent", _recording_agent(prompts))
-    result = await _author_sequence(diagram_ctx, SimpleNamespace(model="fake"))
+    exact = SimpleNamespace(input_transport=InputTransport.EXACT_PATHS, model="fake")
+    result = await _author_sequence(oversized, exact)
     assert prompts, "an EXACT_PATHS run must reach the author turn with the diff omitted, not aborted"
     assert [item["label"] for item in result["advisory"]["omitted"]] == ["diff"]
     assert result["advisory"]["transport"] == "exact_paths"

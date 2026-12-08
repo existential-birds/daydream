@@ -21,6 +21,7 @@ from daydream.phases.fix import (
     group_items_by_footprint,
 )
 from daydream.review_budget import ReasonCode
+from daydream.test_execution import TestRecipe
 from daydream.trajectory import (
     DaydreamPhase,
     dispatch_scope,
@@ -75,7 +76,7 @@ async def phase_fix_parallel(
     file_scope_issues: bool = False,
     auth: git_ops.GitHubAuth = git_ops.INHERIT_GITHUB_AUTH,
     round_snapshot: git_ops.WorktreeRollbackSnapshot | None = None,
-    limiter_size: int = 10,
+    limiter_size: int = 10, recipe: TestRecipe | None = None,
     group_max_wall_s: float = phase_config.DEFAULT_GROUP_MAX_WALL_S,
     group_max_serial_items: int = phase_config.DEFAULT_GROUP_MAX_SERIAL_ITEMS,
 ) -> dict[str, str]:
@@ -179,8 +180,7 @@ async def phase_fix_parallel(
                 backend, group_work, [item], [item_num], total,
                 edit_scope=edit_scope,
                 read_scope=footprint.run_allowed_paths,
-                console_lock=_console_lock,
-                deadline=budget.deadline,
+                console_lock=_console_lock, deadline=budget.deadline, recipe=recipe,
             )
             if turn_stop is not None and turn_stop.code is ReasonCode.HOST_WALL_BUDGET_EXHAUSTION:
                 _restore_group_or_raise("after its turn wall budget cut", edit_scope, group_work, group_snapshot)
@@ -252,8 +252,7 @@ async def phase_fix_parallel(
                                             backend, group_work, grp_items, grp_nums, total,
                                             edit_scope=edit_scope,
                                             read_scope=footprint.run_allowed_paths,
-                                            console_lock=_console_lock,
-                                            deadline=budget.deadline,
+                                            console_lock=_console_lock, deadline=budget.deadline, recipe=recipe,
                                         )
                                         budget.record_item()
                                         successful_groups.add(fkey)

@@ -91,19 +91,19 @@ before fixes. Improve currently requires Claude for
 every model phase because it needs the snapshot-root tool boundary.
 
 ```text
-cli.py / commands/ → runner.py → deep/orchestrator.py → flows/engine.py
-                              → improve/orchestrator.py → flows/engine.py
-                              → custom extension flows → flows/engine.py
-flow steps → phases/ → agent.run_agent() → Backend.execute()
+cli.py / commands/ → RunSpec → runner.run(spec, hooks) → deep/orchestrator.run_review | run_diagram
+                                                    → improve/orchestrator.run_improve
+orchestrator steps → phases/ → agent.run_agent() → Backend.execute()
 ```
 
 These boundaries matter across subsystems; module docstrings carry finer detail:
 
 | Owner | Responsibility |
 |-------|----------------|
-| `runner.py`, `run_config.py`, `run_artifacts.py`, `run_snapshot.py` | Workspace/registry dispatch, resolved configuration, recorder lifecycle, frozen run identity |
-| `flows/`, `extensions/` | Ordered/gated flow execution and the per-run extension registry |
-| `deep/`, `improve/` | Flow assembly and domain steps; `deep/state.py` validates the shared `FlowContext.data` mapping |
+| `run_spec.py`, `repo_config.py` | The frozen run request (`RunMode` tagged unions, `ModelPolicy` precedence) and strict repository policy parsed once |
+| `runner.py`, `run_session.py`, `run_artifacts.py` | Workspace/identity resolution and mode dispatch, the resolved `RunSession` and backend pool, recorder lifecycle |
+| `hooks.py` | The one customization seam: frozen `Hooks` passed to `runner.run` |
+| `deep/`, `improve/` | Orchestrators calling their steps in order; typed run state in `deep/review_state.py` and the Improve orchestrator |
 | `agent.py`, `agent_output.py`, `agent_retry.py` | Backend lifecycle/budgets, host result selection/validation, retry policy |
 | `committed_review*` | Explicit committed-review request/result, semantic claim revisions, mandatory fresh challenge and sealed output |
 | `backends/` | Native transport and the common `Backend` / `AgentEvent` contract |
@@ -150,15 +150,15 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
   without adding Harbor as a dependency; `daydream` never imports it. Follow
   [the vendoring policy](tools/harbor_export/atif/NOTICE): re-vendor wholesale, no local patches.
 - Resolve the private artifact owner once and pass the same owner/session through
-  workspace, recorder, and flows. Route generated files through that session;
+  workspace, recorder, and orchestrators. Route generated files through that session;
   join writers before freezing evidence, then bundle/capture/publish. Refuse a
   competing tree rather than overwrite it. Use sanctioned exact inputs or bounded inline
   contents without broadening backend read roots or reconstructing public paths.
 - `item_uid` identifies a finding and integer `id` is its renumberable display
   position ([finding identity](docs/extensions.md#finding-identity)). Preserve
   identities through rewriting; content fingerprints answer similarity, not identity.
-- Compute diff keys and coverage from the full captured patch before bounding
-  `DeepState.diff`.
+- Compute diff keys, coverage and diagram inputs from the full captured patch
+  (`ReviewInput.snapshot_diff`).
 - Preserve admitted findings and truthful incomplete coverage on review failure.
   Validate submitted source references atomically against frozen side/range/fragment identities.
   Correspondence is not proof of understanding, reads or checks;
@@ -212,7 +212,7 @@ rules in these owners rather than expanding this file with defaults and inventor
 
 | Change | Required reference |
 |--------|--------------------|
-| Flow order, extension phases/prompts, configuration | [Extension contract](docs/extensions.md), [configuration](daydream/config.py); defaults in `config.py`, resolution in `run_config.py` / `runner._resolve_backend()` |
+| Run modes, step order, hooks, configuration | [Customization and flow contract](docs/extensions.md), [repository policy](daydream/repo_config.py); defaults in `config.py`, precedence in `run_spec.ModelPolicy` |
 | Review program, host tools, budgets/retries | [Committed review](docs/runtime.md#committed-review-requestresult), [review assignments](daydream/review_stage_inputs.py), [budget ledger](docs/runtime.md#budget-ledger), [retry policy](daydream/agent_retry.py) |
 | Finding identity | [Finding identity](docs/extensions.md#finding-identity), [built-in flow steps](docs/extensions.md#built-in-flows-and-steps); `deep/records.py` owns item identity |
 | Fix, verify, test, commit, remote CI | [Flow gates](docs/extensions.md#built-in-flows-and-steps), [validation contracts](docs/runtime.md#validation-and-repair), [repair jobs](docs/extensions.md#repair-jobs-test-step) |

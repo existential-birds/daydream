@@ -10,9 +10,12 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 from daydream.deep.detection import GENERIC_STACK, StackAssignment
-from daydream.services import RepoRootPolicy, Service, ServiceMatch, owning_services
+
+if TYPE_CHECKING:
+    from daydream.services import Service
 
 PARTITION_MAX_FILES: int = 400
 
@@ -68,6 +71,15 @@ class PartitionStackOmission:
     stack: str
 
 
+def _owning_root(path: str, ordered_services: Sequence[Service]) -> str | None:
+    """The deepest root wins; a repo-root service catches every remaining path."""
+    return next(
+        (root for service in ordered_services
+         if (root := service.root.as_posix()) == "." or path.startswith(f"{root}/")),
+        None,
+    )
+
+
 def build_partitions(
     files: Sequence[str],
     services: Sequence[Service],
@@ -88,17 +100,11 @@ def build_partitions(
     service_files: dict[str, list[str]] = defaultdict(list)
     uncovered: list[str] = []
     for path in tracked:
-        owners = owning_services(
-            path,
-            ordered_services,
-            match=ServiceMatch.FIRST,
-            repo_root=RepoRootPolicy.CATCH_ALL,
-            match_root_equal=False,
-        )
-        if not owners:
+        owner = _owning_root(path, ordered_services)
+        if owner is None:
             uncovered.append(path)
         else:
-            service_files[owners[0].root.as_posix()].append(path)
+            service_files[owner].append(path)
 
     partitions: list[Partition] = []
     for service in sorted(ordered_services, key=lambda item: item.root.as_posix()):

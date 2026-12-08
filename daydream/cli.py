@@ -28,7 +28,6 @@ def _command_handlers() -> dict[str, Callable[[list[str]], int]]:
         "corpus": corpus._handle_corpus_command,
         "post-findings": admin._handle_post_findings_command,
         "setup": admin._handle_setup_command,
-        "ext": admin._handle_ext_command,
     }
 
 
@@ -147,27 +146,18 @@ def main(argv: list[str] | None = None) -> None:
 
             # Synchronous Improve cleanup bypasses anyio.run. Use the parser's shared
             # sub-verb set so routing stays aligned.
-            if verb == "improve" and (
-                argv[1] if len(argv) > 1 else None
-            ) in improve.IMPROVE_SYNC_SUB_VERBS:
-                config = improve._parse_improve_args(argv)
-                if argv[1] == "prune-reanchor":
-                    sys.exit(improve._handle_prune_reanchor(config))
-                sys.exit(improve._handle_list_reanchor(config))
+            if verb == "improve" and (argv[1] if len(argv) > 1 else None) in improve.IMPROVE_SYNC_SUB_VERBS:
+                sys.exit(improve.handle_sync_subverb(argv))
 
             # ``improve list-reanchored`` is a sync, read-only one-purpose command
-            # (mirroring the corpus/ext short-circuits), so it never spins up
+            # (mirroring the corpus short-circuit), so it never spins up
             # a flow through ``improve._parse_improve_args``/``anyio.run``.
             if verb == "improve" and len(argv) > 1 and argv[1] == "list-reanchored":
                 sys.exit(improve._handle_list_reanchored_command(argv[2:]))
 
-            config = (
-                improve._parse_improve_args(argv)
-                if verb == "improve"
-                else review._parse_args(argv)
-            )
+            spec = improve._parse_improve_args(argv) if verb == "improve" else review._parse_args(argv)
             try:
-                exit_code = anyio.run(run, config)
+                exit_code = anyio.run(run, spec)
             except BaseExceptionGroup as exc:
                 # A signal delivered inside a task-group body can be wrapped by
                 # AnyIO. Preserve the ordinary interrupt path without hiding an

@@ -2,15 +2,27 @@
 
 import argparse
 from collections.abc import Callable
-from dataclasses import fields
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 from rich.console import Console
 
-from daydream.config_file import load_file_config
 from daydream.observability.config import ObservabilityConfig, ObservabilityError, resolve_observability_config
-from daydream.run_config import RunConfig
+from daydream.run_spec import (
+    DiscoverRepo,
+    DumpBundle,
+    EvidenceOptions,
+    GitTarget,
+    Interactive,
+    LocalCheckout,
+    ModelChoice,
+    NoArchive,
+    Presentation,
+    ReviewOptions,
+    RunMode,
+    RunSpec,
+    Unattended,
+)
 from daydream.trajectory import RUN_DOCUMENT_NAME, RUNS_DIRNAME
 
 
@@ -25,7 +37,7 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
     tracing = parser.add_mutually_exclusive_group()
     tracing.add_argument(
         "--trace-to", action="append", default=None, metavar="NAME",
-        help="Export OpenLLMetry traces to a destination (local, langsmith, honeyhive, otlp, or an extension); "
+        help="Export OpenLLMetry traces to a destination (local, langsmith, honeyhive, otlp, or a Hooks exporter); "
         "repeatable" if full_help else argparse.SUPPRESS,
     )
     tracing.add_argument(
@@ -80,7 +92,7 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
         help=(
             "Explicit review-profile TOML path (highest-precedence source; "
             "beats DAYDREAM_REVIEW_PROFILE, the repo-committed "
-            "file_config.review_profile, and the packaged default)"
+            "review_profile setting, and the packaged default)"
         ),
     )
     parser.add_argument(
@@ -171,25 +183,26 @@ def _dispatch_namespace(argv: list[str], subverbs: dict[str, Callable[[list[str]
     return int(handler(argv[1:]))
 
 
-def config_from_args(
-    parser: argparse.ArgumentParser, args: argparse.Namespace, *, detect_pr: bool = False, **overrides: Any,
-) -> RunConfig:
-    """Copy RunConfig destinations and resolve operator settings and target file policy.
-    Repository discovery waits for session authentication in the runner. Command-specific
-    transformations stay at callers and parser-only flags never enter runtime policy.
-    """
-    observability = _resolve_cli_observability(parser, args)
-    target_repo = Path(args.target) if args.target else Path.cwd()
-    file_config = load_file_config(target_repo)
-    values = {item.name: getattr(args, item.name) for item in fields(RunConfig) if hasattr(args, item.name)}
-    if args.dataset_store_path is not None:
-        values["dataset_capture"] = True
-    if args.dataset_capture_disabled:
-        values["dataset_capture"] = False
-    if detect_pr:
-        values["pr_number"] = args.pr_number
-    values.update(
-        observability=observability, file_config=file_config,
-        discover_github_provenance=True,
+def spec_from_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, mode: RunMode, *,
+    git: GitTarget | None = None, review: ReviewOptions | None = None,
+) -> RunSpec:
+    """Build the run request from shared flags; repository policy loads in the runner after target resolution."""
+    capture = (False if args.dataset_capture_disabled
+               else True if args.dataset_capture or args.dataset_store_path is not None else None)
+    return RunSpec(
+        mode=mode,
+        target=Path(args.target) if args.target else None,
+        git=git or LocalCheckout(),
+        interaction=Unattended(args.assume) if args.non_interactive else Interactive(args.assume),
+        models=ModelChoice(backend=args.backend, model=args.model, reasoning_effort=args.reasoning_effort),
+        review=replace(review or ReviewOptions(), profile_path=(
+            Path(args.review_profile_path) if args.review_profile_path else None)),
+        evidence=EvidenceOptions(
+            observability=_resolve_cli_observability(parser, args), trajectory_path=args.trajectory_path,
+            capture=capture, store_path=args.dataset_store_path, hub_repo=args.trajectory_hub_repo,
+        ),
+        archive=DumpBundle(Path(args.dump_artifacts)) if args.dump_artifacts else NoArchive(),
+        presentation=Presentation(log_mode=args.log_mode, cleanup=getattr(args, "cleanup", None)),
+        github=DiscoverRepo(),
     )
-    return RunConfig(**(values | overrides))

@@ -5,10 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from daydream.extensions import Registry
 from daydream.workspace import WorkContext
-
-# The merge agent returns a schema item list; the host renders the report.
+from tests.harness.specs import make_deep_run, make_session, make_spec
 
 
 async def test_report_only_review_mode_never_enters_pr_posting(
@@ -16,22 +14,11 @@ async def test_report_only_review_mode_never_enters_pr_posting(
 ) -> None:
     """Review (report-only) mode stops before PR resolution or posting."""
     from daydream.deep.merge_steps import _step_post_review
-    from daydream.flows.engine import FlowContext
-    from daydream.run_config import RunConfig
-    from tests.harness.review_result import review_coverage
 
-    coverage = review_coverage()
-    for scope in coverage.scopes:
-        coverage.record_scope(scope, "complete")
-    coverage.record_phase("merge", "complete", noop=True)
-    coverage.finalize("completed")
-    dd = tmp_path / "private-deep"
-    ctx = FlowContext(
-        config=RunConfig(), registry=Registry(),
-        work=WorkContext(repo=tmp_path, source=tmp_path, base_branch="main", base_sha="base", head_branch="feature",
-                         head_sha="head", is_ephemeral=False, run_id="test-run"),
-        data={"dd": dd, "items_file": tmp_path / "merged-items.json", "review_coverage": coverage, "mode": "review"},
-    )
+    work = WorkContext(repo=tmp_path, source=tmp_path, base_branch="main", base_sha="base", head_branch="feature",
+                       head_sha="head", is_ephemeral=False, run_id="test-run")
+    session = make_session(work, spec=make_spec(tmp_path))
+    ctx = make_deep_run(session, dd=tmp_path / "private-deep", mode="review")
 
     async def _post_forbidden(*_args: object, **_kwargs: object) -> None:
         pytest.fail("report-only review mode must not resolve or post to a PR")

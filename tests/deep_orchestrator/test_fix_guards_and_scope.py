@@ -8,12 +8,13 @@ from typing import Any
 
 import pytest
 
+from daydream.run_spec import FixLoopMode, Interactive, PinnedPRTarget, PinnedRepo, ReviewOptions
 from daydream.runner import run
 from tests.harness.execution import host_test_command
 from tests.harness.git_helpers import git as _git
 from tests.harness.remote_ci import NoCIRemote
+from tests.harness.specs import make_spec
 from tests.test_deep_orchestrator import (
-    MakeConfig,
     Mute,
     _add_bare_remote,
     _build_scope_creep_target,
@@ -27,7 +28,7 @@ from tests.test_deep_orchestrator import (
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_test_healing_guard_reverts_generated_migration_edit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_config: MakeConfig, mute_side_effects: Mute,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute,
 ) -> None:
 
     project, migration = _migration_project(tmp_path, "heal_migration_repo")
@@ -38,9 +39,8 @@ async def test_test_healing_guard_reverts_generated_migration_edit(
     stub.heal_fix_generated = "migrations/0001_init.sql"
     stub.heal_fix_new_generated = "migrations/0002_add_x.sql"
     suite_dir = tmp_path / "suite"
-    exit_code = await run(make_config(project, assume="yes", output_mode="loop", non_interactive=False,
-                                      test_command=host_test_command(suite_dir, mode="first"))
-    )
+    exit_code = await run(make_spec(project, FixLoopMode(test_command=host_test_command(suite_dir, mode="first")),
+                                    interaction=Interactive("yes")))
 
     assert exit_code == 0
     assert int((suite_dir / "suite-count.txt").read_text()) >= 2
@@ -61,7 +61,7 @@ async def test_test_healing_guard_reverts_generated_migration_edit(
 
 @pytest.mark.parametrize("scope_issue_filing", [True])
 async def test_fix_reverts_post_fix_edit_outside_reviewed_diff(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_config: MakeConfig, mute_side_effects: Mute,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute,
     no_ci_remote: NoCIRemote, scope_issue_filing: bool,
 ) -> None:
     """Revert an out-of-diff edit before commit; file an issue only when opted in."""
@@ -78,7 +78,7 @@ async def test_fix_reverts_post_fix_edit_outside_reviewed_diff(
     mute_side_effects(commit=False)
     stub = _ExtraEditBackend(target, target / "unrelated.py", "\n# scope creep\n")
     stub.fix_edit_line = "\n# daydream fix\n"
-    monkeypatch.setattr("daydream.runner.create_backend", lambda name, model=None, **kwargs: stub)
+    monkeypatch.setattr("daydream.run_session.create_backend", lambda name, model=None, **kwargs: stub)
 
     issues: list[tuple[Any, ...]] = []
 
@@ -88,11 +88,11 @@ async def test_fix_reverts_post_fix_edit_outside_reviewed_diff(
 
     monkeypatch.setattr("daydream.git_ops.gh_issue_create", _record_issue)
 
-    exit_code = await run(make_config(target, assume="yes", output_mode="loop", non_interactive=False,
-                                      scope_issue_filing=scope_issue_filing, pr_number=no_ci_remote.pr_number,
-            pr_repo=no_ci_remote.base_repository,
-        )
-    )
+    exit_code = await run(make_spec(
+        target, FixLoopMode(), interaction=Interactive("yes"),
+        review=ReviewOptions(file_scope_issues=scope_issue_filing),
+        git=PinnedPRTarget(number=no_ci_remote.pr_number), github=PinnedRepo(no_ci_remote.base_repository),
+    ))
     assert exit_code == 0
 
     # 1. unrelated.py reverted to pre-fix content (git shows no change there).

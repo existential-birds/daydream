@@ -12,13 +12,15 @@ import os
 import shlex
 import shutil
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from daydream.backends._subprocess import terminate_process
-from daydream.json_utils import atomic_write_json, dataclass_payload, read_json_object
+from daydream.config import DEFAULT_REPAIR_EXECUTION_WALL_S
+from daydream.json_utils import atomic_write_json, dataclass_payload
 from daydream.redaction import redact_structured_text
+from daydream.repo_config import TestConfig
 from daydream.repository_paths import (
     canonicalize_working_directory,
     path_is_confined,
@@ -93,12 +95,20 @@ class MissingTestCommandError(RuntimeError):
         super().__init__(diagnostic.message)
 
 
-def _select_raw_test_command(config: object, run_config: object) -> tuple[object, Literal["cli", "config"]]:
-    """Preserve truthy CLI precedence, including invalid whitespace input."""
-    cli_value = getattr(run_config, "test_command", None)
-    if cli_value:
-        return cli_value, "cli"
-    return getattr(config, "test_command", None), "config"
+@dataclass(frozen=True, kw_only=True)
+class TestPolicy:
+    """The test command a run may execute: a truthy CLI command over ``[test] command``."""
+
+    __test__ = False  # not a pytest test class
+    cli_command: str | None = None
+    config: TestConfig = field(default_factory=TestConfig)
+    repair_execution_wall_s: float = DEFAULT_REPAIR_EXECUTION_WALL_S
+
+    def raw_command(self) -> tuple[str | None, Literal["cli", "config"]]:
+        """Preserve truthy CLI precedence, including invalid whitespace input."""
+        if self.cli_command:
+            return self.cli_command, "cli"
+        return self.config.command, "config"
 
 
 @dataclass(frozen=True)
@@ -153,20 +163,15 @@ def check_test_command_executable(fact: ResolvedFact, *, cwd: Path) -> ResolvedF
     return ResolvedFact(None, "unresolved", TestCommandDiagnostic("unavailable", fact.source))
 
 
-def _parse_test_command(config: object, run_config: object) -> tuple[tuple[str, ...], Literal["cli", "config"]]:
-    raw, source = _select_raw_test_command(config, run_config)
+def _parse_test_command(policy: TestPolicy) -> tuple[tuple[str, ...], Literal["cli", "config"]]:
+    raw, source = policy.raw_command()
     reason: TestCommandReason | None = None
-    if source == "config" and getattr(config, "test_command_invalid", False):
-        reason = "invalid-type"
-    elif raw is None or raw == "":
+    if not raw:
         reason = "missing"
-    elif not isinstance(raw, str):
-        reason = "invalid-type"
     elif not raw.strip():
         reason = "blank"
-    if reason is not None:
-        raise MissingTestCommandError(TestCommandDiagnostic(reason, source))
-    assert isinstance(raw, str)
+    if reason is not None or raw is None:
+        raise MissingTestCommandError(TestCommandDiagnostic(reason or "missing", source))
     try:
         argv = tuple(shlex.split(raw))
     except ValueError as exc:
@@ -177,9 +182,9 @@ def _parse_test_command(config: object, run_config: object) -> tuple[tuple[str, 
     return argv, source
 
 
-def resolve_test_command_fact(config: object, run_config: object) -> ResolvedFact:
+def resolve_test_command_fact(policy: TestPolicy) -> ResolvedFact:
     try:
-        argv, source = _parse_test_command(config, run_config)
+        argv, source = _parse_test_command(policy)
         return ResolvedFact(argv, source)
     except MissingTestCommandError as exc:
         return ResolvedFact(None, "unresolved", exc.diagnostic)
@@ -415,21 +420,15 @@ def _manifest_candidate(runner: str | None) -> RecipeCandidate | None:
     return None
 
 
-def resolve_test_recipe(
-    config: object,
-    run_config: object,
-    *,
-    repo_root: Path,
-    cwd: Path | None = None,
-) -> TestRecipe:
+def resolve_test_recipe(policy: TestPolicy, *, repo_root: Path, cwd: Path | None = None) -> TestRecipe:
     """Resolve CLI-over-config command and suites, confined package and manifest suggestion.
 
     An unresolved command cannot run; a candidate is only a suggestion.
     """
-    command = resolve_test_command_fact(config, run_config)
+    command = resolve_test_command_fact(policy)
     package = resolve_package(repo_root, cwd if cwd is not None else repo_root)
     command = check_test_command_executable(command, cwd=repo_root / package.cwd_relative)
-    declared = tuple(getattr(config, "test_required_suites", None) or ())
+    declared = tuple(policy.config.required_suites)
     return TestRecipe(
         command=command,
         package=package,
@@ -438,82 +437,9 @@ def resolve_test_recipe(
     )
 
 
-def _string_tuple(value: object) -> tuple[str, ...]:
-    """Require a JSON array containing only strings."""
-    if isinstance(value, list) and all(isinstance(entry, str) for entry in value):
-        return tuple(value)
-    raise ValueError("expected an array of strings")
-
-
 def recipe_to_payload(recipe: TestRecipe) -> dict[str, Any]:
     """Persist every recipe field as a JSON-safe value, including its format version."""
     return {"format_version": RECIPE_FORMAT, **dataclass_payload(recipe)}
-
-
-def _recipe_from_payload(payload: dict[str, Any]) -> TestRecipe | None:
-    """Validate all untrusted fields; malformed payloads yield None, never a partial recipe."""
-    try:
-        command_payload = payload["command"]
-        package_payload = payload["package"]
-        if not all(isinstance(part, dict) for part in (command_payload, package_payload)):
-            return None
-        command_source = command_payload["source"]
-        command_values = command_payload["value"]
-        diagnostic = None
-        diagnostic_payload = command_payload.get("diagnostic")
-        if diagnostic_payload is not None:
-            if not isinstance(diagnostic_payload, dict):
-                return None
-            reason = diagnostic_payload.get("reason_code")
-            source = diagnostic_payload.get("source")
-            if reason not in ("missing", "blank", "malformed", "invalid-type", "empty-argv", "unresolved",
-                              "unavailable", "spawn-failed"):
-                return None
-            if source not in ("cli", "config", "admitted", "derived", "unresolved"):
-                return None
-            diagnostic = TestCommandDiagnostic(cast(TestCommandReason, reason), cast(FactSource, source))
-        if command_source == "unresolved":
-            command = ResolvedFact(value=None, source="unresolved", diagnostic=diagnostic)
-        elif command_source in ("cli", "config", "admitted", "derived"):
-            command = ResolvedFact(
-                value=_string_tuple(command_values), source=cast(FactSource, command_source), diagnostic=diagnostic,
-            )
-        else:
-            return None
-
-        optional_strings = {
-            name: package_payload[name] for name in ("runner", "interpreter", "config_digest")
-        }
-        if any(value is not None and not isinstance(value, str) for value in optional_strings.values()):
-            return None
-        cwd_relative = package_payload["cwd_relative"]
-        if not isinstance(cwd_relative, str):
-            return None
-        package = PackageResolution(
-            cwd_relative=cwd_relative,
-            absent_components=_string_tuple(package_payload["absent_components"]),
-            **optional_strings,
-        )
-
-        declared = _string_tuple(payload["declared"])
-
-        candidate: RecipeCandidate | None = None
-        candidate_payload = payload.get("candidate")
-        if candidate_payload is not None:
-            if not isinstance(candidate_payload, dict):
-                return None
-            candidate_argv = _string_tuple(candidate_payload["argv"])
-            if candidate_payload["provenance"] != "manifest":
-                return None
-            candidate = RecipeCandidate(argv=candidate_argv, provenance="manifest")
-    except (KeyError, TypeError, ValueError):
-        return None
-    return TestRecipe(
-        command=validate_test_command_fact(command),
-        package=package,
-        declared=declared,
-        candidate=candidate,
-    )
 
 
 def persist_test_recipe(deep_dir: Path, recipe: TestRecipe) -> Path:
@@ -521,14 +447,6 @@ def persist_test_recipe(deep_dir: Path, recipe: TestRecipe) -> Path:
     path = deep_dir / TEST_RECIPE_FILENAME
     atomic_write_json(path, recipe_to_payload(recipe))
     return path
-
-
-def load_test_recipe(deep_dir: Path) -> TestRecipe | None:
-    """Load a current-format recipe; absent, unreadable, malformed or stale files return None."""
-    payload = read_json_object(deep_dir / TEST_RECIPE_FILENAME)
-    if payload.get("format_version") != RECIPE_FORMAT:
-        return None
-    return _recipe_from_payload(payload)
 
 
 def redact_test_output(output: str, env: dict[str, str] | None = None) -> str:

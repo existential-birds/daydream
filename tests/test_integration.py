@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from daydream.remote_ci import RemoteCITarget, pending_remote_ci_verdict, write_remote_ci_handoff
-from daydream.run_config import RunConfig
+from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo, PRCommentMode, RunSpec
 from daydream.runner import run
 from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.harness.fake_gh import FakeGh, read_blocking_pids
@@ -19,9 +19,8 @@ from tests.harness.remote_ci import (
     seed_pr_identity,
     start_remote_ci_fake,
 )
-from tests.harness.stub_backend import StubBackend
+from tests.harness.stub_backend import StubBackend, install_stub_backend, silence
 from tests.harness.trajectory import read_trajectory
-from tests.test_deep_orchestrator import _install_stub_backend, _silence
 
 
 def _load_trajectory(project: Path, session_id: str) -> dict[str, Any]:
@@ -63,7 +62,7 @@ def _live_deep_dir(workspaces_root: Path) -> Path:
 
 async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
     tmp_path: Path, workspaces_root: Path, install_backend: Callable[[object], object],
-    make_config: Callable[..., "RunConfig"], fake_gh: FakeGh,
+    make_spec: Callable[..., RunSpec], fake_gh: FakeGh,
 ) -> None:
     """Cancellation reaps the real gh process before durable operator state; a stale handoff never survives."""
     project = tmp_path / "remote ci project"
@@ -97,9 +96,9 @@ async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
     backend.review_claims = [{"title": "Add type hints to function", "file": "main.py", "line": 1}]
     backend.fix_edit_line = "# typed\n"
     install_backend(backend)
-    task = asyncio.create_task(run(make_config(
-        project, quiet=True, output_mode="loop", assume="yes", test_command="true", pr_number=7,
-        pr_repo="base-user/project")))
+    task = asyncio.create_task(run(make_spec(
+        project, FixLoopMode(test_command="true"), git=PinnedPRTarget(number=7),
+        github=PinnedRepo("base-user/project"))))
     pids: dict[str, int] | None = None
     try:
         pids = await _wait_for_remote_ci_pids(
@@ -140,19 +139,19 @@ async def test_runner_remote_ci_cancellation_persists_verdict_and_handoff(
     assert end["metadata"]["stop_reason"] == "cancelled"
 
 async def test_run_comment_pr_lookup_failure_and_absence_exit_nonzero(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_config: Callable[..., "RunConfig"], fake_gh: FakeGh,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec], fake_gh: FakeGh,
 ) -> None:
     """A failed (auth) or empty PR lookup stops comment mode before model dispatch or posting."""
     seed_feature_branch(tmp_path, base={"app.py": "print('hello')"}, feature={"app.py": "print('world')"})
-    _silence(monkeypatch)
-    backend = _install_stub_backend(monkeypatch, tmp_path)
+    silence(monkeypatch)
+    backend = install_stub_backend(monkeypatch, tmp_path)
     errors: list[str] = []
     monkeypatch.setattr("daydream.runner.print_error", lambda _console, _title, message: errors.append(message))
     absent = "GraphQL: Could not resolve to a PullRequest with the number of 7. (repository.pullRequest)"
     for outcome, expected in (("auth_failure", "authentication required"), ("absence", "No target PR found")):
         errors.clear()
         fake_gh.set_response("pr-view", value={"__error__": expected if outcome == "auth_failure" else absent})
-        assert await run(make_config(tmp_path, output_mode="comment", pr_number=7)) == 1, outcome
+        assert await run(make_spec(tmp_path, PRCommentMode(), git=PinnedPRTarget(number=7))) == 1, outcome
         assert any(expected in message for message in errors), (outcome, errors)
         assert outcome == "absence" or all("No target PR found" not in message for message in errors), outcome
     assert not backend.calls

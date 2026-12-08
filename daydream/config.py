@@ -5,7 +5,14 @@ values. Improve categories/effort tiers and grounded-diagram vocabulary/caps
 are declared alongside their defaults so consumers share one policy.
 """
 
+from __future__ import annotations
+
+import os
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 # Default model ids — single source of truth. Resolved by ``create_backend`` only
 # when no explicit override is supplied. Every other layer takes ``model: str``
@@ -215,7 +222,6 @@ DIAGRAM_KINDS: tuple[str, ...] = ("sequence", "flowchart")
 # auto uses deterministic eligibility; explicit kinds force eligibility only,
 # never skip verification. off suppresses diagrams. File config permits auto/off;
 # --diagram permits every mode, and --diagram-only permits all except off.
-DIAGRAM_MODES: tuple[str, ...] = ("auto", "sequence", "flowchart", "both", "off")
 
 # Sequence eligibility requires these non-test file/module floors plus a cross-module
 # import edge. [tool.daydream.diagram] may override min_code_files/min_modules.
@@ -241,3 +247,9 @@ DIAGRAM_LABEL_CAP_PARTICIPANT: int = 40
 DIAGRAM_LABEL_CAP_MESSAGE: int = 80
 DIAGRAM_LABEL_CAP_NODE: int = 60
 DIAGRAM_LABEL_CAP_EDGE: int = 30
+
+
+def system1_flag_enabled(env: Mapping[str, str] | None = None, key: str = "DAYDREAM_SYSTEM1_ENABLED") -> bool:
+    """Return whether a host-owned System 1 environment flag is explicitly enabled."""
+    raw = (os.environ if env is None else env).get(key)
+    return raw is not None and raw.strip().lower() in {"1", "true", "yes", "on"}

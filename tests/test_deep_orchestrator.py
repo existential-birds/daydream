@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 
@@ -16,15 +15,13 @@ from daydream import git_ops
 from daydream.backends import AgentEvent
 from daydream.pr_review import PRInfo
 from daydream.review_profile import ResolvedProfile, build_default_profile, parse_profile
-from daydream.run_config import RunConfig
+from daydream.run_spec import FixLoopMode, Interactive, ReviewOptions, RunSpec
 from daydream.runner import run
 from tests.harness.git_helpers import (
     seed_feature_branch,
 )
+from tests.harness.specs import PASSING_TEST_COMMAND, make_spec
 from tests.harness.stub_backend import StubBackend, force_interactive, install_stub_backend, silence
-
-if TYPE_CHECKING:
-    pass
 
 _StubBackend = StubBackend
 
@@ -34,7 +31,7 @@ _force_interactive = force_interactive
 
 _install_stub_backend = install_stub_backend
 
-MakeConfig = Callable[..., "RunConfig"]
+MakeConfig = Callable[..., "RunSpec"]
 
 Mute = Callable[..., None]
 
@@ -55,11 +52,11 @@ async def _run_deep(
     target: Path, *, approve_on_clean: bool = False, review_profile: "ResolvedProfile | None" = None,
     test_command: str | None = None,
 ) -> int:
-    # cleanup=False suppresses the interactive cleanup prompt; callers force a terminal to answer the fix gate.
-    config = RunConfig(target=str(target), output_mode="loop", cleanup=False, approve_on_clean=approve_on_clean,
-        review_profile=review_profile, test_command=test_command or f"{sys.executable} -c pass",
-    )
-    return await run(config)
+    # make_spec disables cleanup; callers force a terminal to answer the fix gate.
+    spec = make_spec(target, FixLoopMode(test_command=test_command or PASSING_TEST_COMMAND),
+                     review=ReviewOptions(approve_on_clean=approve_on_clean, profile=review_profile),
+                     interaction=Interactive())
+    return await run(spec)
 
 def _merge_item(item_id: int, file: str, severity: str, *, desc: str | None = None) -> dict[str, Any]:
     """Build a validated merged item (shape copied from the stub default)."""

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from functools import singledispatchmethod
 from typing import TYPE_CHECKING, Any
 
-from daydream import timeutil, ui
+from daydream import clock, ui
 from daydream.backends import (
     AgentEvent,
     AntigravityRequestConfig,
@@ -327,7 +327,7 @@ class Invocation:
             self._close_open_step("invocation_end")
             user_step: Step = {
                 "step_id": self.recorder._next_step_id(),
-                "timestamp": timeutil.now_iso(),
+                "timestamp": clock.now_iso(),
                 "source": "user",
                 "message": prompt,
                 "extra": {
@@ -620,7 +620,7 @@ class Invocation:
         has_llm_activity = bool(message or reasoning is not None or d["_tool_calls"] or d["_metrics"] is not None)
         step: Step = {
             "step_id": step_id,
-            "timestamp": timeutil.now_iso(),
+            "timestamp": clock.now_iso(),
             "source": "agent",
             "model_name": d["_model_name"],
             "message": message,

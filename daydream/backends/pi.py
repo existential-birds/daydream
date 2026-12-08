@@ -43,6 +43,7 @@ from daydream.backends import (
     DiagnosticEvent,
     GenerationEndEvent,
     GenerationStartEvent,
+    InputTransport,
     MetricsEvent,
     PiRequestConfig,
     ReasoningChoicePart,
@@ -73,13 +74,7 @@ from daydream.backends._subprocess import (
     StreamStalledError,
     stream_idle_timeout_s,
 )
-from daydream.backends._transport import (
-    CliTransport,
-    process_exit_message,
-    raise_for_exit,
-    reap,
-    teardown,
-)
+from daydream.backends._transport import CliTransport, process_exit_message, raise_for_exit, reap, teardown
 from daydream.backends.lifecycle import current_backend_lifecycle
 from daydream.backends.pi_auth import native_auth_literals, pi_agent_dir
 from daydream.config import DEFAULT_PI_MODEL
@@ -725,8 +720,8 @@ class PiBackend:
     supports_host_tools = True
     supports_review_instructions = True
     supports_budget_preamble = True
-    # Validation opt-out selects text transport for downstream partial-object validation.
-    supports_structured_output_opt_out = True
+    supports_structured_output_opt_out = True  # text transport for downstream partial-object validation
+    input_transport = InputTransport.DIFF_REFERENCE  # host-resident: reads its durable diff by path
     concise_fix_prompts = True  # DeepSeek produces verbose reasoning in fix prompts
 
     def __init__(

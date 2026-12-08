@@ -12,7 +12,7 @@ import pytest
 
 from daydream import git_ops
 from daydream.dataset import LocalRecordStore
-from daydream.pr_review import DAYDREAM_FOOTER, finding_marker
+from daydream.reviews.identity import DAYDREAM_FOOTER, finding_marker
 from daydream.training import labeler_versions
 from daydream.training.harvest import HarvestConfig, make_harvest_services
 from daydream.training.harvest_types import HarvestRow

@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 
 from daydream.commands import common
-from daydream.run_config import RunConfig
+from daydream.run_spec import ImproveAuditMode, ImprovePlanMode, RunSpec
 from daydream.ui import create_console, print_error, print_info, print_success
 
 # Sub-verbs recognized under the ``improve`` verb. Single source of truth for
@@ -78,19 +78,36 @@ def _build_improve_parser(
     return parser
 
 
-def _parse_improve_args(argv: list[str]) -> RunConfig:
-    """Parse an improve invocation into the shared run configuration."""
+def _parse_improve_namespace(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Namespace, str | None]:
     improve_argv = argv[1:] if argv and argv[0] == "improve" else argv
-    subverb = (
-        improve_argv[0]
-        if improve_argv and improve_argv[0] in IMPROVE_SUB_VERBS
-        else None
-    )
+    subverb = improve_argv[0] if improve_argv and improve_argv[0] in IMPROVE_SUB_VERBS else None
     if subverb is not None:
         improve_argv = improve_argv[1:]
     parser = _build_improve_parser(subverb)
-    args = parser.parse_args(improve_argv)
-    return common.config_from_args(parser, args, flow_name="improve")
+    return parser, parser.parse_args(improve_argv), subverb
+
+
+def _parse_improve_args(argv: list[str]) -> RunSpec:
+    """Parse an improve audit or ``improve plan`` invocation into one run request."""
+    parser, args, subverb = _parse_improve_namespace(argv)
+    mode: ImproveAuditMode | ImprovePlanMode
+    if subverb == "plan":
+        if args.improve_focus is not None:
+            parser.error("--focus narrows an audit; improve plan investigates its description")
+        mode = ImprovePlanMode(description=args.improve_plan_description, effort=args.improve_effort,
+                               scope=args.improve_scope)
+    else:
+        mode = ImproveAuditMode(effort=args.improve_effort, focus=args.improve_focus, scope=args.improve_scope)
+    return common.spec_from_args(parser, args, mode)
+
+
+def handle_sync_subverb(argv: list[str]) -> int:
+    """Run ``improve prune-reanchor`` or ``improve list-reanchor``, which do no agent work."""
+    _parser, args, subverb = _parse_improve_namespace(argv)
+    repo = Path(args.target) if args.target else Path.cwd()
+    if subverb == "prune-reanchor":
+        return _handle_prune_reanchor(repo, args.improve_prune_name)
+    return _handle_list_reanchor(repo)
 
 
 def _build_list_reanchored_parser() -> argparse.ArgumentParser:
@@ -170,7 +187,7 @@ def _handle_list_reanchored_command(argv: list[str]) -> int:
     return 0
 
 
-def _handle_prune_reanchor(config: RunConfig) -> int:
+def _handle_prune_reanchor(repo: Path, name: str) -> int:
     """Remove one named ``-reanchor`` worktree; sync cleanup, no improve flow.
 
     Returns ``0`` on removal and ``1`` for every other verdict, so the exit
@@ -185,9 +202,6 @@ def _handle_prune_reanchor(config: RunConfig) -> int:
     )
 
     console = create_console()
-    name = config.improve_prune_name
-    assert name is not None  # the prune-reanchor sub-verb guard guarantees this
-    repo = Path(config.target) if config.target else Path.cwd()
     outcome = prune_named_reanchor_worktree(repo, name)
     if outcome.verdict == PRUNE_REMOVED:
         plans = "plans" if outcome.plan_count != 1 else "plan"
@@ -203,7 +217,7 @@ def _handle_prune_reanchor(config: RunConfig) -> int:
     return 1
 
 
-def _handle_list_reanchor(config: RunConfig) -> int:
+def _handle_list_reanchor(repo: Path) -> int:
     """List existing ``-reanchor`` worktrees; sync, no improve flow.
 
     An empty list still exits ``0`` — listing nothing is not an error.
@@ -213,7 +227,6 @@ def _handle_list_reanchor(config: RunConfig) -> int:
     )
 
     console = create_console()
-    repo = Path(config.target) if config.target else Path.cwd()
     for path in list_reanchor_worktrees(repo):
         print_info(console, path.name)
     return 0

@@ -3,28 +3,32 @@
 from __future__ import annotations
 
 import json
-import sys
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from daydream import git_ops
 from daydream.deep.fix_state import FixCycleState, capture_retained_tree
-from daydream.extensions import Registry
+from daydream.deep.review_state import TerminalReview
 from daydream.fix_footprint import AuthorizedFixFootprint
-from daydream.flows.engine import FlowContext
-from daydream.run_config import RunConfig
+from daydream.run_session import GitHubTarget
+from daydream.run_spec import FixLoopMode
 from tests.harness.git_helpers import (
     commit as _commit,
     git as _git,
     init_repo as _init_repo,
     work_context,
 )
+from tests.harness.specs import make_deep_run, make_session, make_spec
 from tests.test_deep_orchestrator import (
     _merge_item,
 )
+
+if TYPE_CHECKING:
+    from daydream.deep.review_state import DeepRun
 
 
 def _capture_warnings(monkeypatch: pytest.MonkeyPatch, module_attr: str) -> list[str]:
@@ -77,32 +81,24 @@ def _scan_phase_events(run_root: Path, traj: Path, event: str) -> list[dict[str,
     return found
 
 
-def _direct_fix_context(repo: Path, items: list[dict[str, Any]], *, changed_files: set[str]) -> Any:
-    """Build the smallest real-Git FlowContext for fix-boundary unit tests."""
+def _direct_fix_context(repo: Path, items: list[dict[str, Any]], *, changed_files: set[str]) -> DeepRun:
+    """Build the smallest standalone real-Git deep run for fix-boundary unit tests."""
+    session = make_session(work_context(repo, run_id="session-current"), spec=make_spec(repo, FixLoopMode()))
+    run = make_deep_run(session, changed_files=tuple(sorted(changed_files)))
+    run.review.terminal = TerminalReview(result={}, items=items)
+    return run
 
-    dd = repo / ".daydream" / "deep"
-    dd.mkdir(parents=True, exist_ok=True)
-    items_file = dd / "merged-items.json"
-    items_file.write_text(json.dumps({"items": items}))
-    return FlowContext(config=RunConfig(
-        target=str(repo), test_command=f"{sys.executable} -c pass", assume="yes", cleanup=False,
-    ),
-        work=work_context(repo, run_id="session-current"), registry=Registry(), allow_standalone_artifacts=True,
-        data={"dd": dd, "items_file": items_file, "merged_report": dd / "merged-review.md",
-            "changed_files": changed_files,
-        },
+
+def _direct_fix_state(ctx: DeepRun, items: list[dict[str, Any]], reviewed: set[str]) -> FixCycleState:
+    repo = ctx.session.work.repo
+    footprint = AuthorizedFixFootprint.build(repo, reviewed, items)
+    state = FixCycleState(session_id="session-current", stable_ref=git_ops.head_sha(repo),
+        stable_head=git_ops.head_sha(repo), initial_index=git_ops.snapshot_index(repo),
+        preexisting_untracked=git_ops.snapshot_untracked_paths(repo, include_runtime_artifacts=False),
+        preexisting_gitlinks=git_ops.snapshot_worktree_gitlinks(repo), footprint=footprint,
     )
-
-
-def _direct_fix_state(ctx: Any, items: list[dict[str, Any]], reviewed: set[str]) -> Any:
-    footprint = AuthorizedFixFootprint.build(ctx.work.repo, reviewed, items)
-    state = FixCycleState(session_id="session-current", stable_ref=git_ops.head_sha(ctx.work.repo),
-        stable_head=git_ops.head_sha(ctx.work.repo), initial_index=git_ops.snapshot_index(ctx.work.repo),
-        preexisting_untracked=git_ops.snapshot_untracked_paths(ctx.work.repo, include_runtime_artifacts=False),
-        preexisting_gitlinks=git_ops.snapshot_worktree_gitlinks(ctx.work.repo), footprint=footprint,
-    )
-    ctx.data["fix_cycle_state"] = state
-    ctx.data["items"] = items
+    ctx.fix.cycle_state = state
+    ctx.fix.items = items
     return state
 
 
@@ -141,8 +137,7 @@ def _remote_identity_context(
         }
     )
     ctx = _direct_fix_context(repo, [], changed_files=set())
-    ctx.config.pr_number = configured_pr
-    ctx.config.pr_repo = configured_repository
+    ctx.session = replace(ctx.session, target=GitHubTarget(repo=configured_repository, pr_number=configured_pr))
     return ctx, sha
 
 
@@ -152,5 +147,5 @@ def _finalization_fixture(tmp_path: Path) -> tuple[Any, Any, Any]:
     ctx = _direct_fix_context(repo, items, changed_files={"a.py"})
     state = _direct_fix_state(ctx, items, {"a.py"})
     (repo / "a.py").write_text("A = 2\n")
-    snapshot = capture_retained_tree(ctx.work, state)
+    snapshot = capture_retained_tree(ctx.session.work, state)
     return ctx, state, snapshot

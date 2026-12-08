@@ -7,10 +7,6 @@ from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from daydream.config import (
-    EffortTier,
-)
-from daydream.config_file import DaydreamFileConfig
 from daydream.deep.detection import GENERIC_STACK, StackAssignment
 from daydream.deep.diff import iter_diff_blocks
 from daydream.improve.command_contract import (
@@ -31,17 +27,10 @@ from daydream.improve.prompts import (
 )
 from daydream.pr_review import compute_fingerprint
 from daydream.repository_paths import strip_dot_slash
-from daydream.services import (
-    RepoRootPolicy,
-    Service,
-    ServiceMatch,
-    owning_services,
-)
+from daydream.services import Service
 
 if TYPE_CHECKING:
-    from daydream.flows.engine import FlowContext
-
-
+    from daydream.improve.state import ImproveRun
 
 
 _EVIDENCE_LOCATION = re.compile(r"^`?(.+?):(\d+)(?::(\d+))?(?:`|\b)")
@@ -51,7 +40,7 @@ _REUSE_TARGET = re.compile(r"^(?:repo:[^#\s]+#[^\s]+|stdlib:[^\s]+|dep:[^:\s]+:[
 
 
 def _partition_repository(
-    ctx: FlowContext,
+    run: ImproveRun,
     tracked: list[str],
     services: list[Service],
     stacks: list[StackAssignment],
@@ -60,14 +49,11 @@ def _partition_repository(
 ) -> tuple[list[Partition], list[PartitionGroup], list[PartitionStackOmission]]:
     """Partition the audited surface; quick and branch runs use one whole-surface group per category."""
     stack_of = stack_by_path(stacks)
-    file_config = ctx.config.file_config or DaydreamFileConfig()
-    max_files = file_config.improve_partition_max_files or PARTITION_MAX_FILES
-    tier: EffortTier = ctx.data["effort_tier"]
-    max_groups = (
-        file_config.improve_max_partition_groups or tier.max_partition_groups
-    )
+    improve_config = run.session.repo.improve
+    max_files = improve_config.partition_max_files or PARTITION_MAX_FILES
+    max_groups = improve_config.max_partition_groups or run.tier.max_partition_groups
 
-    if branch_focus or ctx.config.improve_effort == "quick":
+    if branch_focus or run.mode.effort == "quick":
         whole = Partition(
             name="branch" if branch_focus else "repository",
             root=".",
@@ -236,30 +222,12 @@ def _same_partition(left: Partition, right: Partition) -> bool:
     return (left.name, left.root, left.source, left.service) == (right.name, right.root, right.source, right.service)
 
 
-def _owning_services(
-    path: str, services: list[Service]
-) -> tuple[Service, ...]:
-    """The improve orchestrator's service-ownership rule, stated once."""
-    return owning_services(
-        path,
-        services,
-        match=ServiceMatch.ALL,
-        repo_root=RepoRootPolicy.ORDINARY,
-        match_root_equal=True,
-    )
-
-
 def _services_for_files(
     services: list[Service], files: tuple[str, ...]
 ) -> list[Service]:
     if not files:
         return services
-    owners = {
-        service
-        for path in files
-        for service in _owning_services(path, services)
-    }
-    return [service for service in services if service in owners]
+    return [service for service in services if any(service.contains(path) for path in files)]
 
 
 def _restrict_diff_to_services(
@@ -269,7 +237,7 @@ def _restrict_diff_to_services(
     selected: list[str] = []
     files: list[str] = []
     for path, block in iter_diff_blocks(diff):
-        if _owning_services(path, services):
+        if any(service.contains(path) for service in services):
             selected.append(block)
             if path not in files:
                 files.append(path)
@@ -285,7 +253,7 @@ def _stacks_for_services(
         files = [
             path
             for path in stack.files
-            if _owning_services(path, services)
+            if any(service.contains(path) for service in services)
         ]
         if files:
             scoped.append(

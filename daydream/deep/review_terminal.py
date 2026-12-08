@@ -14,37 +14,34 @@ from daydream import git_ops
 from daydream.agent import console
 from daydream.artifacts.models import ArtifactSourceUnavailableError
 from daydream.deep.artifacts import DeepArtifact
-from daydream.deep.state import DeepState
-from daydream.extensions.api import ExtensionError
-from daydream.flows.engine import FlowContext
+from daydream.deep.review_state import DeepRun, TerminalReview
+from daydream.findings import FindingsValidationError, build_findings_artifact, write_findings_artifact
 from daydream.json_utils import atomic_write_bytes, atomic_write_json, validate_json_schema
 from daydream.phases.schemas import MERGED_ITEMS_SCHEMA
-from daydream.pr_review import PRInfo, parsed_issues_from_items, resolve_review_renderers
+from daydream.pr_review import ParsedIssue, PRInfo, parsed_issues_from_items, resolve_review_renderers
 from daydream.pr_run_info import LiveRunInfoSource, render_live_run_info
 from daydream.repository_paths import git_observed_path_is_confined
 from daydream.review_budget import ReasonCode, StopRecord, render_review_warnings, review_warnings
-from daydream.review_result import deliver_finalized_review
+from daydream.review_result import FinalizedReview, validate_terminal_result
+from daydream.run_context import current_run_context, resolve_run_context
 from daydream.trajectory import DaydreamPhase, get_current_recorder, phase_scope, run_usage
-from daydream.ui import print_info, print_warning
+from daydream.ui import print_error, print_info, print_success, print_warning
 
-# MERGED_ITEMS_SCHEMA relaxed for canonical records that extension steps may rewrite.
+# MERGED_ITEMS_SCHEMA relaxed for canonical records that a filter_findings hook may rewrite.
 _CANONICAL_ITEMS_SCHEMA = copy.deepcopy(MERGED_ITEMS_SCHEMA)
 _CANONICAL_ITEMS_SCHEMA["additionalProperties"] = True
 _CANONICAL_ITEMS_SCHEMA["properties"]["items"]["items"].update(
     additionalProperties=True, required=["id", "description", "file", "line", "rationale"])
 _CANONICAL_ITEMS_SCHEMA["properties"]["items"]["items"]["properties"].update(
     line={"type": ["integer", "null"]}, confidence={"enum": ["HIGH", "MEDIUM", "LOW"]})
-# What load_canonical_items raises for unreadable, undecodable, too deeply nested, unconfined or
-# schema-invalid items.
-CANONICAL_ITEMS_ERRORS = (OSError, ValueError, RecursionError, jsonschema.ValidationError)
 
 
-def load_canonical_items(repo: Path, path: Path) -> list[dict[str, Any]]:
-    """Read merged items that extension steps may have rewritten; raise on any malformed record.
+def _load_canonical_items(repo: Path, path: Path) -> list[dict[str, Any]]:
+    """Read merged items that a filter_findings hook may have rewritten; raise on any malformed record.
 
     Canonical items carry host identities and an integer display ``id``; confidence and lens are
-    optional because the reviewer asserts none, and severity because an extension step may drop
-    it, which withholds approval. Never normalize malformed records away.
+    optional because the reviewer asserts none, and severity because a hook may drop it, which
+    withholds approval. Never normalize malformed records away.
     """
     payload = json.loads(path.read_text(encoding="utf-8"))
     validate_json_schema(payload, _CANONICAL_ITEMS_SCHEMA)
@@ -54,7 +51,7 @@ def load_canonical_items(repo: Path, path: Path) -> list[dict[str, Any]]:
     return items
 
 
-def refresh_review_report(ctx: FlowContext, *, no_diff: bool = False) -> dict[str, Any]:
+def refresh_review_report(ctx: DeepRun, *, no_diff: bool = False) -> dict[str, Any]:
     """Refresh presentation after authorized work without refreezing or republishing review authority."""
     from daydream.artifacts.session import review_output_path_for
     from daydream.committed_review_output import render_change_summary_section
@@ -66,13 +63,12 @@ def refresh_review_report(ctx: FlowContext, *, no_diff: bool = False) -> dict[st
     )
     from daydream.deep.report_context import REPORT_CONTEXT, collect_report_context
 
-    state = DeepState(ctx.data)
-    result = ctx.data['terminal_review_result']
-    items = ctx.data['terminal_review_items']
-    context = collect_report_context(state.dd, result,
-                                     author_unavailable=ctx.data.get('author_report_context_unavailable', False))
-    atomic_write_json(state.dd / REPORT_CONTEXT, context)
-    deep_report = DeepArtifact.MERGED_REPORT.at(state.dd)
+    terminal, dd = ctx.review.terminal, ctx.input.dd
+    assert terminal is not None
+    result, items = terminal.result, terminal.items
+    context = collect_report_context(dd, result, author_unavailable=ctx.review.author_context_unavailable)
+    atomic_write_json(dd / REPORT_CONTEXT, context)
+    deep_report = DeepArtifact.MERGED_REPORT.at(dd)
     # The current deep report is the only source of report sections. The routed
     # canonical path can still contain a previous run's detached public report.
     if not no_diff and result['projection_valid'] and deep_report.is_file():
@@ -86,114 +82,105 @@ def refresh_review_report(ctx: FlowContext, *, no_diff: bool = False) -> dict[st
         if anchor:
             existing = anchor + body
     # Diagrams are generated before the report exists, so the report takes them here.
-    blocks = (state.diagrams or {}).get('blocks')
+    blocks = (ctx.review.diagrams or {}).get('blocks')
     if blocks:
         existing = insert_diagrams_section(existing, blocks)
-    if (change_summary := ctx.data.get('terminal_review_change_summary')) is not None:
+    if (change_summary := terminal.change_summary) is not None:
         existing = insert_change_summary_section(existing, render_change_summary_section(change_summary))
     warning = render_review_warnings(review_warnings(result))
     if warning:
         existing = warning + '\n\n' + existing
     rendered = insert_review_context(
         existing, context, result, findings_count=len(items),
-        confidence=ctx.data.get('terminal_review_confidence'),
-        risk=ctx.data.get('terminal_review_risk'),
+        confidence=terminal.confidence, risk=terminal.risk,
     ).encode('utf-8')
-    output = review_output_path_for(ctx.work.repo, session=ctx.artifacts,
-                                   allow_standalone=ctx.allow_standalone_artifacts)
+    output = review_output_path_for(ctx.session.work.repo, session=ctx.session.artifacts,
+                                   allow_standalone=ctx.session.allow_standalone_artifacts)
     for report in {deep_report, output}:
         atomic_write_bytes(report, rendered)
     return context
 
 
-def _author_description(ctx: FlowContext) -> str | None:
+def _author_description(ctx: DeepRun) -> str | None:
     """The author's description of the analyzed head: embedder-frozen text, else the open PR's own body."""
     from daydream.committed_review import bounded_author_description, fit_author_context
     from daydream.deep.report_context import retain_author_context
 
-    config, work = ctx.config, ctx.work
-    frozen = bounded_author_description(config)
+    work, pr_number = ctx.session.work, ctx.session.target.pr_number
+    frozen = bounded_author_description(ctx.session.spec.review.author)
     description: str | None = None
     head = work.head_sha
     if frozen is not None:
         description = frozen.for_head(head)
-    elif config.pr_number is not None:
+    elif pr_number is not None:
         try:
             view = git_ops.gh_pr_view(work.source if work.captured_source is not None else work.repo,
-                                      config.pr_number, auth=ctx.github_execution.auth)
+                                      pr_number, auth=ctx.session.github.auth)
         except git_ops.GitError as exc:
-            print_warning(console, f"Could not load PR #{config.pr_number} description ({exc}); "
+            print_warning(console, f"Could not load PR #{pr_number} description ({exc}); "
                                    "continuing without PR description context")
             view = None
         if view is not None:
             state, head = view.get("state", ""), view.get("headRefOid") or None
             if state and state.upper() != "OPEN" or head and work.head_sha and head != work.head_sha:
-                print_warning(console, f"PR #{config.pr_number} is not open at the analyzed head; "
+                print_warning(console, f"PR #{pr_number} is not open at the analyzed head; "
                                        "skipping its description")
             else:
                 description = view.get("body") or None
                 if description is not None and (fitted := fit_author_context(description)) != description:
-                    print_warning(console, f"PR #{config.pr_number} description exceeds the reviewer's context "
+                    print_warning(console, f"PR #{pr_number} description exceeds the reviewer's context "
                                            "bound; the reviewer receives a truncated copy")
                     description = fitted
-    ctx.data['author_report_context_unavailable'] = True
+    ctx.review.author_context_unavailable = True
     try:
-        retain_author_context(DeepState(ctx.data).dd, description, head)
+        retain_author_context(ctx.input.dd, description, head)
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         print_warning(console, f'Author report context unavailable: {type(exc).__name__}')
     else:
-        ctx.data['author_report_context_unavailable'] = False
+        ctx.review.author_context_unavailable = False
     return description if description and description.strip() else None
 
 
 async def plan_committed_review(
-    ctx: FlowContext, *, run_id: str, revision: dict[str, Any], index_path: Path, files: list[str], started: float,
+    ctx: DeepRun, *, run_id: str, revision: dict[str, Any], index_path: Path, files: list[str], started: float,
 ) -> None:
     """Plan the run's only reviewer on the flow's own workspace, session and backends, before any model work."""
     from daydream import committed_review
-    from daydream.run_config import change_summary_enabled, resolved_backend_name, risk_enabled
 
-    settings = committed_review.review_settings(ctx.config)
+    session = ctx.session
+    settings = committed_review.review_settings(session.profile)
     description = _author_description(ctx)
     backends = {}
     # A bound review context stays on its adapter instance, so the reviewer never shares one with a later phase.
-    reviewers = replace(ctx, _backend_cache={})
+    reviewers = replace(session, backends=session.backends.fresh())
     for kind, phase in committed_review.REVIEW_PHASES:
         backends[kind] = reviewers.backend_for(phase)
         committed_review.bind_native_context(
-            settings, kind, phase, resolved_backend_name(ctx.config, phase), backends[kind], ctx.work.source)
-    await committed_review.bind_optional_fast_backends(
-        ctx.config, settings, backends, ctx.work.source,
-    )
-    state = DeepState(ctx.data)
-    program = await committed_review.plan_review(
-        ctx.config, ctx.work, backends, settings, run_id=run_id, revision=revision, diff_path=state.diff_path,
-        index_path=index_path, files=files, started=started,
+            settings, kind, phase, session.models.backend(phase), backends[kind], session.work.source)
+    await committed_review.bind_optional_fast_backends(session.models, settings, backends, session.work.source)
+    ctx.review.program = await committed_review.plan_review(
+        session.profile, session.work, backends, settings, run_id=run_id, revision=revision,
+        diff_path=ctx.input.diff_path, index_path=index_path, files=files, started=started,
         # Captured untrusted author context: never authoritative over a claim.
         historical_context=None if description is None else {"context": description},
-        import_graph=state.import_graph,
-        import_graph_complete=state.import_graph_complete,
-        change_summary=change_summary_enabled(ctx.config),
-        risk=risk_enabled(ctx.config),
+        import_graph=ctx.input.graph.edges, import_graph_complete=ctx.input.graph.complete,
+        change_summary=session.change_summary, risk=session.risk,
     )
-    ctx.data["committed_review"] = program
-    ctx.data["review_coverage"] = program.review.coverage
 
 
-async def _step_committed_review(ctx: FlowContext) -> None:
+async def _step_committed_review(ctx: DeepRun) -> None:
     """Dispatch the planned review; its confirmed findings become the canonical items, even when it ends early."""
     from daydream.findings import committed_finding_item
 
-    program = ctx.data.get("committed_review")
-    if program is None:
-        raise ExtensionError("the review phase runs only in the deep flow, which plans the review before its "
-                             "steps; insert steps into 'deep' with set_flow instead of borrowing 'review'")
+    program = ctx.review.program
+    assert program is not None, "the review is planned before its step runs"
+    filter_findings = resolve_run_context().hooks.filter_findings
 
     def publish_items() -> None:
         # Every consumer reads the line as a head line, so a location only the old side has carries none.
-        atomic_write_json(DeepArtifact.MERGED_ITEMS.at(DeepState(ctx.data).dd), {"items": [
-            {**committed_finding_item(finding), "line": program.review.head_line(finding)}
-            for finding in program.review.findings()]})
+        items = [{**committed_finding_item(finding), "line": program.review.head_line(finding)}
+                 for finding in program.review.findings()]
+        atomic_write_json(ctx.input.items_file, {"items": items if filter_findings is None else filter_findings(items)})
 
     try:
         await program.dispatch(get_current_recorder())
@@ -207,11 +194,23 @@ async def _step_committed_review(ctx: FlowContext) -> None:
         publish_items()
 
 
-def finalize_review(ctx: FlowContext, pipeline_state: str, *, stop: StopRecord | None = None) -> int:
+def _deliver_finalized_review(result: dict[str, Any], items: list[dict[str, Any]],
+                              *, usage: dict[str, Any] | None = None,
+                              summary: dict[str, Any] | None = None) -> None:
+    """Deliver frozen authority at the native terminal validation boundary."""
+    context = current_run_context()
+    handler = None if context is None else context.review_result_handler
+    if handler is not None:
+        validate_terminal_result(result)
+        handler(FinalizedReview(copy.deepcopy(result), copy.deepcopy(items), copy.deepcopy(usage or {}),
+                                copy.deepcopy(summary or {})))
+
+
+def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | None = None) -> int:
     """Seal validated coverage and findings once, without dispatching a model.
 
-    A failed pipeline is retained as run-wide unfinished evidence. Extension steps may
-    have rewritten the canonical items; an unusable projection fails the analysis.
+    A failed pipeline is retained as run-wide unfinished evidence. A filter_findings hook
+    may have rewritten the canonical items; an unusable projection fails the analysis.
     """
     from daydream.committed_review_output import (
         allowance_sentence,
@@ -220,28 +219,28 @@ def finalize_review(ctx: FlowContext, pipeline_state: str, *, stop: StopRecord |
         write_committed_review_output,
     )
     from daydream.committed_review_summary import build_review_summary
-    from daydream.runner import _write_findings_for_parsed
 
-    state = DeepState(ctx.data)
-    coverage = state.review_coverage
-    program = ctx.data["committed_review"]
+    program, dd = ctx.review.program, ctx.input.dd
+    assert program is not None
+    coverage = program.review.coverage
     no_diff = not program.review.assignments
     if pipeline_state == "failed":
         program.fail(stop or StopRecord(ReasonCode.UNEXPECTED_ANALYSIS_FAILURE, "pipeline"))
     items: list[dict[str, Any]] = []
     projection_valid = no_diff
-    path = DeepArtifact.MERGED_ITEMS.at(state.dd)
+    path = ctx.input.items_file
     if not no_diff:
         try:
-            items = load_canonical_items(ctx.work.repo, path)
+            items = _load_canonical_items(ctx.session.work.repo, path)
             projection_valid = True
-        except CANONICAL_ITEMS_ERRORS as exc:
+        # Unreadable, undecodable, too deeply nested, unconfined or schema-invalid items.
+        except (OSError, ValueError, RecursionError, jsonschema.ValidationError) as exc:
             print_warning(console, f"Cannot validate terminal findings: {type(exc).__name__}")
     sealed = program.seal(projection_valid=projection_valid)
     result = sealed["terminal_result"]
     if "source_integrity" in {entry["assignment"] for entry in sealed["execution"]}:
         print_warning(console, 'Captured source integrity failed; rerun the review.')
-    atomic_write_json(DeepArtifact.REVIEW_COVERAGE.at(state.dd), coverage.to_dict())
+    atomic_write_json(DeepArtifact.REVIEW_COVERAGE.at(dd), coverage.to_dict())
     delivered, confirmed = len(items), len(sealed["findings"])
     outcome = (f"Review {result['analysis_state']}: {delivered or 'no'} confirmed "
                f"finding{'' if delivered == 1 else 's'}"
@@ -258,50 +257,67 @@ def finalize_review(ctx: FlowContext, pipeline_state: str, *, stop: StopRecord |
                       + (f" {allowance}" if allowance else "") + f" {notes}")
     # A cancelled run hands nothing over, to its embedder or to a poster: the published files hold the sealed result.
     handed_over = pipeline_state != "cancelled"
-    summary = build_review_summary(sealed, config=ctx.config, recorder=get_current_recorder(),
+    summary = build_review_summary(sealed, models=ctx.session.models, recorder=get_current_recorder(),
                                    delivered=delivered if handed_over else 0)
     # Under ``deep/``, a registered public directory: a top-level file would be an unknown public
     # name that refuses the next run, on this build and on an earlier one, once its private proof is gone.
-    write_committed_review_output(ctx.artifacts, sealed, report_path=DeepArtifact.MERGED_REPORT.at(state.dd),
-                                  result_path=state.dd / "committed-review.json",
-                                  summary=summary, summary_path=state.dd / "review-summary.json")
-    ctx.data["terminal_review_result"] = result
-    ctx.data['terminal_review_items'] = items
-    ctx.data['terminal_review_confidence'] = sealed['confidence']
-    ctx.data['terminal_review_risk'] = sealed['risk']
-    ctx.data['terminal_review_change_summary'] = sealed['change_summary']
+    write_committed_review_output(ctx.session.artifacts, sealed, report_path=DeepArtifact.MERGED_REPORT.at(dd),
+                                  result_path=dd / "committed-review.json",
+                                  summary=summary, summary_path=dd / "review-summary.json")
+    ctx.review.terminal = TerminalReview(result=result, items=items, confidence=sealed["confidence"],
+                                         risk=sealed["risk"], change_summary=sealed["change_summary"])
     # Embedded evaluation consumes the same validated result as publication,
     # before optional rendering, without inventing a live GitHub PR target.
     if handed_over:
-        deliver_finalized_review(result, items, usage=run_usage(), summary=summary)
+        _deliver_finalized_review(result, items, usage=run_usage(), summary=summary)
     try:
         context = refresh_review_report(ctx, no_diff=no_diff)
     except (OSError, ValueError, TypeError, RecursionError, ArtifactSourceUnavailableError) as exc:
         diagnostic = f'Review report unavailable: {type(exc).__name__}'
-        ctx.data['review_report_diagnostic'] = diagnostic
+        ctx.review.report_diagnostic = diagnostic
         print_warning(console, diagnostic)
         context = None
-    ctx.data['terminal_review_context'] = context
+    ctx.review.report_context = context
     failed = int(result["analysis_state"] == "failed")
-    if ctx.config.findings_out is None or not handed_over:
+    out, pr = ctx.input.findings_out, ctx.input.analyzed_pr
+    if out is None or not handed_over:
         return failed
-    pr = ctx.data.get("analyzed_pr")
-    if not isinstance(pr, PRInfo):
+    if pr is None:
         return 1
-    info = render_live_run_info(LiveRunInfoSource(get_current_recorder(), ctx.artifacts))
+    info = render_live_run_info(LiveRunInfoSource(get_current_recorder(), ctx.session.artifacts))
     if info.diagnostic is not None:
         print_warning(console, info.diagnostic)
     write_findings = partial(
-        _write_findings_for_parsed,
-        ctx.work.repo, ctx.config, parsed_issues_from_items(items), run_info=info.markdown,
-        review_warnings=review_warnings(result), renderers=resolve_review_renderers(ctx.registry),
-        diagrams=(state.diagrams or {}).get("payload"), auth=ctx.github_execution.auth,
-        captured_pr=pr, terminal_result=result, snapshot_diff=ctx.data["snapshot_diff"],
+        write_findings_for_parsed,
+        ctx.session.work.repo, out, parsed_issues_from_items(items), run_info=info.markdown,
+        review_warnings=review_warnings(result), renderers=resolve_review_renderers(),
+        diagrams=(ctx.review.diagrams or {}).get("payload"), auth=ctx.session.github.auth,
+        captured_pr=pr, terminal_result=result, snapshot_diff=ctx.input.snapshot_diff,
         review_context=context,
     )
-    if ctx.artifacts is None:
+    if ctx.session.artifacts is None:
         return write_findings(frozen_only=False) or failed
     try:
-        return ctx.artifacts.code_workspace.run(partial(write_findings, frozen_only=False)) or failed
+        return ctx.session.artifacts.code_workspace.run(partial(write_findings, frozen_only=False)) or failed
     except ArtifactSourceUnavailableError:
         return write_findings(frozen_only=True) or failed
+
+
+def write_findings_for_parsed(
+    target_dir: Path, out_path: Path, parsed: list[ParsedIssue], *, captured_pr: PRInfo,
+    **options: Any,  # noqa: ANN401 -- build_findings_artifact keyword arguments
+) -> int:
+    """Write the artifact for the PR identity the caller captured at run start; return the exit code.
+
+    The writer never resolves a target itself, so an artifact always declares the commit
+    its analysis read. Empty findings still produce an artifact so Phase B can clear stale
+    comments. ``options`` are ``build_findings_artifact``'s keyword arguments.
+    """
+    artifact = build_findings_artifact(target_dir, captured_pr, parsed, **options)
+    try:
+        write_findings_artifact(out_path, artifact)
+    except FindingsValidationError as exc:
+        print_error(console, "Findings Artifact", str(exc))
+        return 1
+    print_success(console, "Findings artifact prepared.")
+    return 0

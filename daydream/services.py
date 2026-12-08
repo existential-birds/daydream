@@ -8,13 +8,11 @@ import fnmatch
 import glob
 import re
 from collections import Counter
-from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import StrEnum
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from daydream.config_file import DaydreamFileConfig, load_toml_or_empty
 from daydream.json_utils import read_json_object, string_list
+from daydream.repo_config import load_toml_or_empty
 
 _CONVENTIONAL_ROOTS = ("apps", "services", "packages", "crates", "cmd")
 # Pre-PEP-621 Python services pin deps in requirements files and configure tooling
@@ -44,77 +42,21 @@ class Service:
     root: Path
     source: str
 
+    def contains(self, path: str) -> bool:
+        """Whether ``path`` is this service's root or lies beneath it.
 
-class ServiceMatch(StrEnum):
-    """How many owners a path may have, and which of the matches to return."""
-
-    DEEPEST = "deepest"
-    FIRST = "first"
-    ALL = "all"
-
-
-class RepoRootPolicy(StrEnum):
-    """How a service rooted at the repository root (``.``) behaves."""
-
-    SKIP = "skip"
-    CATCH_ALL = "catch_all"
-    ORDINARY = "ordinary"
+        The path is never normalized (``filter_scope`` normalizes *scopes*, a
+        different rule), so a ``.`` root owns only ``.`` and ``./``-prefixed paths.
+        """
+        root = self.root.as_posix()
+        return path == root or path.startswith(f"{root}/")
 
 
-def owning_services(
-    path: str,
-    services: Sequence[Service],
-    *,
-    match: ServiceMatch,
-    repo_root: RepoRootPolicy,
-    match_root_equal: bool,
-) -> tuple[Service, ...]:
-    """Return the services that own ``path``, per the caller's stated policy.
+def enumerate_services(repo_root: Path, declared: list[str]) -> list[Service]:
+    """Return declared service roots, or infer them from repository layout when none are declared.
 
-    ``match`` selects ALL/FIRST/DEEPEST from the caller's ``services`` order;
-    ``repo_root`` applies SKIP/CATCH_ALL/ORDINARY to a ``""``/``"."`` root.
-    Containment for an ordinary root is ``path.startswith(f"{root}/")`` or,
-    when ``match_root_equal`` is true, ``path == root``. The path is never
-    normalized (``filter_scope`` normalizes *scopes*, a different rule).
-    """
-    matches: list[Service] = []
-    for service in services:
-        root = service.root.as_posix()
-        if root in ("", "."):
-            if repo_root is RepoRootPolicy.SKIP:
-                continue
-            matched = repo_root is RepoRootPolicy.CATCH_ALL or path.startswith(f"{root}/") or (
-                match_root_equal and path == root
-            )
-        else:
-            matched = path.startswith(f"{root}/") or (match_root_equal and path == root)
-        if not matched:
-            continue
-        if match is ServiceMatch.DEEPEST:
-            if not matches or len(PurePosixPath(root).parts) > len(
-                PurePosixPath(matches[0].root.as_posix()).parts
-            ):
-                matches = [service]
-        elif match is ServiceMatch.FIRST:
-            return (service,)
-        else:
-            matches.append(service)
-    return tuple(matches)
-
-
-def enumerate_services(
-    repo_root: Path,
-    file_config: DaydreamFileConfig,
-    *,
-    service_roots: list[str] | None = None,
-) -> list[Service]:
-    """Return declared service roots, or infer them from repository layout.
-
-    A nonempty service_roots replaces the Improve config list. None or [] falls
-    back to that list, then inference; empty never means "no services". Declared
-    roots suppress inference completely, so no unnamed services are added."""
+    Declared roots suppress inference completely, so no unnamed services are added."""
     repo_root = repo_root.resolve()
-    declared = service_roots if service_roots else file_config.improve_service_roots
     if declared:
         roots = _expand_globs(repo_root, declared)
         return _build_services(repo_root, {root: "config" for root in roots})

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import daydream
-from daydream import timeutil, ui
+from daydream import clock, ui
 from daydream.redaction import redact_structured_text, redact_value
 from daydream.trajectory.billing import GENERIC_MODEL_LABELS, UsageLedger
 from daydream.trajectory.context import _RECORDER_VAR
@@ -163,7 +163,7 @@ class _SignalFlushRegistry:
         if self._last_partial is not None and self._last_partial[0] == state:
             self._publish(root, "partial", self._last_partial[1].cutoff_at, self._last_partial[1].documents)
             return
-        cutoff = timeutil.now_iso()
+        cutoff = clock.now_iso()
         live: list[TrajectoryDocumentReference] = []
         for recorder, body in bodies:
             appended = body is not None and recorder._journal.append(
@@ -247,7 +247,7 @@ class EvidenceRecorder:
     _signal_registry: _SignalFlushRegistry | None = field(default=None, init=False, repr=False, compare=False)
 
     async def __aenter__(self) -> "EvidenceRecorder":
-        self._run_started_at = timeutil.now_iso()
+        self._run_started_at = clock.now_iso()
         self._run_ended_at = ""
         registry = _SignalFlushRegistry()
         self._signal_registry = registry
@@ -261,7 +261,7 @@ class EvidenceRecorder:
         try:
             if exc_type is not None:
                 self._aborted = True
-            self._run_ended_at = timeutil.now_iso()
+            self._run_ended_at = clock.now_iso()
             self._write_final()
         except Exception as exc:  # noqa: BLE001 - branch on explicit_path per D-06
             if isinstance(exc, _EvidenceIncomplete) and not self.explicit_path:
@@ -364,8 +364,8 @@ class EvidenceRecorder:
         reason_code: LifecycleReasonCode | None = None,
         **metadata: Any,
     ) -> None:
-        """Append one :class:`PhaseEvent` stamped with ``timeutil.now_iso()``."""
-        phase_event = PhaseEvent(phase=phase, event=event, timestamp=timeutil.now_iso(), session_id=session_id,
+        """Append one :class:`PhaseEvent` stamped with ``clock.now_iso()``."""
+        phase_event = PhaseEvent(phase=phase, event=event, timestamp=clock.now_iso(), session_id=session_id,
                                  scope_id=scope_id, status=status, reason_code=reason_code, metadata=metadata)
         if scope_id is not None:
             self._phase_events.append(phase_event)
@@ -657,7 +657,7 @@ class EvidenceRecorder:
     def _seal(self, *, failed_documents: Sequence[str] = ()) -> bool:
         """Seal this document with its end time, totals and capture completeness."""
         return self._journal.seal({
-            "run_ended_at": self._run_ended_at or timeutil.now_iso(),
+            "run_ended_at": self._run_ended_at or clock.now_iso(),
             "aborted": self._aborted,
             "capture_complete": not failed_documents,
             "failed_documents": list(failed_documents),

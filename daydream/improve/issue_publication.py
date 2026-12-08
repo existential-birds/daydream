@@ -7,21 +7,12 @@ from typing import TYPE_CHECKING, Any
 
 from daydream import trajectory
 from daydream.agent import console
-from daydream.config_file import DaydreamFileConfig
 from daydream.improve import artifacts
 from daydream.improve.publish import ImprovePublishError, IssuePublisher
 from daydream.ui import print_error, print_success, print_warning
 
 if TYPE_CHECKING:
-    from daydream.flows.engine import FlowContext
-
-
-
-
-def _automatic_issue_publishing(ctx: FlowContext) -> bool:
-    """Return whether this Improve run is configured to publish plans."""
-    file_config = ctx.config.file_config or DaydreamFileConfig()
-    return bool(getattr(file_config, "improve_github_publish_issues", False))
+    from daydream.improve.state import ImproveRun
 
 
 def _local_plan_path(repo: Path, entry: dict[str, Any]) -> Path | None:
@@ -72,24 +63,25 @@ def _publication_identity(
     }
 
 
-async def _step_publish_issues(ctx: FlowContext) -> None:
+async def _step_publish_issues(run: ImproveRun) -> None:
     """Copy each validated local plan into one idempotent GitHub issue."""
-    enabled = _automatic_issue_publishing(ctx)
+    enabled = run.publish_issues
+    work = run.session.work
     publication: dict[str, Any] = {
         "enabled": enabled,
         "status": "running" if enabled else "disabled",
-        "repository": ctx.config.pr_repo,
+        "repository": run.session.target.repo,
         "published": [],
         "failed": [],
     }
-    ctx.data["issue_publication"] = publication
+    run.plans.issue_publication = publication
     if not enabled:
-        _save_publication(ctx, publication, final=True)
+        _save_publication(run, publication, final=True)
         return
 
     candidates: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
     represented: set[str] = set()
-    plan_write = ctx.data["plan_write"]
+    plan_write = run.plans.write
     for disposition in ("written", "skipped", "failed"):
         for entry in plan_write.get(disposition, []):
             if not isinstance(entry, dict):
@@ -102,7 +94,7 @@ async def _step_publish_issues(ctx: FlowContext) -> None:
             current_package_id = _publication_package_id(finding)
             if current_package_id:
                 represented.add(current_package_id)
-            plan_path = _local_plan_path(ctx.work.repo, entry)
+            plan_path = _local_plan_path(work.repo, entry)
             identity = _publication_identity(entry, finding, plan_path)
             if disposition == "failed":
                 identity["plan_path"] = None
@@ -132,9 +124,7 @@ async def _step_publish_issues(ctx: FlowContext) -> None:
             else:
                 candidates.append((entry, finding, plan_path))
 
-    for finding in ctx.data.get("selected_findings", []):
-        if not isinstance(finding, dict):
-            continue
+    for finding in run.plans.selected:
         package_id = _publication_package_id(finding)
         if package_id in represented:
             continue
@@ -149,19 +139,19 @@ async def _step_publish_issues(ctx: FlowContext) -> None:
         )
 
     artifacts.write_artifact(
-        ctx.data["improve_dir"] / artifacts.PUBLISHED_ISSUES_FILENAME,
+        run.improve_dir / artifacts.PUBLISHED_ISSUES_FILENAME,
         publication,
         phase=trajectory.DaydreamPhase.PLAN_WRITE,
     )
     if not candidates:
-        _save_publication(ctx, publication, final=True)
+        _save_publication(run, publication, final=True)
         return
 
     try:
         publisher = IssuePublisher.connect(
-            ctx.work.repo,
-            repo_slug=ctx.config.pr_repo,
-            auth=ctx.github_execution.auth,
+            work.repo,
+            repo_slug=run.session.target.repo,
+            auth=run.session.github.auth,
         )
     except ImprovePublishError as exc:
         safe_error = trajectory.redact_text(str(exc))
@@ -173,7 +163,7 @@ async def _step_publish_issues(ctx: FlowContext) -> None:
                     "error": safe_error,
                 }
             )
-        _save_publication(ctx, publication, final=True)
+        _save_publication(run, publication, final=True)
         print_error(console, "Improve issue publishing failed", safe_error)
         return
 
@@ -211,12 +201,12 @@ async def _step_publish_issues(ctx: FlowContext) -> None:
                 console,
                 f"Issue {result.disposition} for {identity['title']}: {result.issue_url}",
             )
-        _save_publication(ctx, publication)
+        _save_publication(run, publication)
 
-    _save_publication(ctx, publication, final=True)
+    _save_publication(run, publication, final=True)
 
 
-def _save_publication(ctx: FlowContext, publication: dict[str, Any], *, final: bool = False) -> None:
+def _save_publication(run: ImproveRun, publication: dict[str, Any], *, final: bool = False) -> None:
     """Persist each publication outcome and apply partial-failure exits at completion."""
     failed = bool(publication.get("failed"))
     published = bool(publication.get("published"))
@@ -227,9 +217,9 @@ def _save_publication(ctx: FlowContext, publication: dict[str, Any], *, final: b
         else "complete"
     )
     if final and failed:
-        ctx.data["plan_exit_code"] = max(ctx.data["plan_exit_code"], 2 if published else 1)
+        run.plans.exit_code = max(run.plans.exit_code, 2 if published else 1)
     artifacts.write_artifact(
-        ctx.data["improve_dir"] / artifacts.PUBLISHED_ISSUES_FILENAME,
+        run.improve_dir / artifacts.PUBLISHED_ISSUES_FILENAME,
         publication,
         phase=trajectory.DaydreamPhase.PLAN_WRITE,
     )

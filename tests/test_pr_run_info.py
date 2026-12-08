@@ -131,7 +131,7 @@ def test_malformed_sibling_and_duplicate_ids_return_unavailable(tmp_path: Path) 
 
 @pytest.mark.parametrize(("operation", "message"), [
     ("render_run_info", "secret renderer failure"),
-    ("load_user_prices", "private prices path"),
+    ("effective_prices", "private prices path"),
 ])
 def test_pricing_or_render_failure_returns_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, message: str,

@@ -66,9 +66,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a `PublicationTarget` (`PublicCheckoutTarget`, `HostedOutputDir` or `PrivateOnly`), and
   `runner.run(..., private_base=)` replaces `private_roots=`
   ([#2060](https://github.com/existential-birds/daydream/issues/2060)).
+- **BREAKING — run API:** `runner.run(spec, hooks=Hooks(...))` takes a frozen `RunSpec`
+  (`daydream/run_spec.py`) whose `mode` is one of `LocalReviewMode`, `PRCommentMode`,
+  `FindingsExportMode`, `FixLoopMode`, `DiagramOnlyMode`, `ImproveAuditMode` or `ImprovePlanMode`,
+  replacing `RunConfig`; `CommittedReviewRequest(spec=RunSpec)` replaces
+  `config=RunConfig` (repository policy always loads from the reviewed source), and `RunSpec.models` with `ModelPolicy` replaces the `daydream.run_config`
+  `resolved_*` helpers. `Hooks` (`tool_supervisor`, `filter_findings`, `comment_renderer`,
+  `trace_exporters`) is the one customization seam ([contract](docs/extensions.md#hooks)) ([#2059](https://github.com/existential-birds/daydream/issues/2059)).
+- **BREAKING — repository settings:** `[tool.daydream]` and `.daydream.toml` are parsed once into a
+  strict `RepoConfig` (`daydream/repo_config.py`). An unknown key, a wrong type (including a
+  quoted number or a non-string phase value) or an out-of-range value now fails the run with
+  `Configuration Error` instead of degrading to the default; `retained_runs = 0` is refused; the
+  hyphenated spellings of `[improve]`/`[diagram]` keys are gone; and `[workspace] copy` is now
+  also honored from `.daydream.toml`. Flat keys move into tables (`model`, `backend`,
+  `reasoning_effort`, `[phases.<name>]`, `change_summary`, `risk`, `review_profile`,
+  `retained_runs`, `[diagram]` and `[improve]` keep their place) ([#2059](https://github.com/existential-birds/daydream/issues/2059)):
+
+  | Old key | New location |
+  |---|---|
+  | `scope_issue_filing`, `group_max_wall_s`, `group_max_serial_items` | `[fix]`, same names |
+  | `repair_execution_wall_s`, `repair_job_wall_s`, `repair_max_executions`, `repair_grant_job_wall_s` | `[fix]`, same names |
+  | `quality_gate_enabled`, `quality_gate_erosion_delta`, `quality_gate_verbosity_delta`, `quality_gate_erosion_absolute`, `quality_gate_verbosity_absolute` | `[fix.quality_gate]` `enabled`, `erosion_delta`, `verbosity_delta`, `erosion_absolute`, `verbosity_absolute` |
+  | `tool_supervisor`, `supervisor_deny_globs`, `tool_bash_deny` | `[fix.supervisor]` `mode`, `deny_globs`, `bash_deny` |
+  | `test_command`, `test_command_wall_s`, `test_required_suites` | `[test]` `command`, `wall_s`, `required_suites` |
 
 ### Removed
 
+- **BREAKING — extension API and custom flows:** The `daydream_ext` package contract
+  (`DAYDREAM_EXT_API`, `register(registry)`, `DAYDREAM_EXT_DIR`), the flow registry, prompt
+  overrides, the `daydream ext validate` command and the `--flow NAME` flag are removed with
+  `daydream/flows/` and `daydream/extensions/`. Pass `Hooks` to `runner.run` instead: a
+  supervisor or exporter registration becomes the matching `Hooks` field, a findings-rewriting
+  step becomes `Hooks.filter_findings`, and renderers become `Hooks.comment_renderer`. The
+  built-in review, diagram and Improve step orders are fixed ([flows](docs/extensions.md#built-in-flows-and-steps)) ([#2059](https://github.com/existential-birds/daydream/issues/2059)).
 - **dependencies:** Drop unused runtime dependencies `traceloop-sdk`,
   `opentelemetry-semantic-conventions-ai`, `opentelemetry-exporter-otlp-proto-http`, and `requests`
   (plus dev stub `types-requests`), removing the dead `traceloop.sdk` presence probe in

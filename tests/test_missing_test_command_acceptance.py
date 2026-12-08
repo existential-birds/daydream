@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -16,17 +17,16 @@ from typing import Any
 import pytest
 
 from daydream import git_ops
-from daydream.config_file import load_file_config
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.phases import phase_test_and_heal
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
+from daydream.run_spec import EvidenceOptions, FixLoopMode, RunSpec
 from daydream.runner import run
 from daydream.test_execution import (
     ResolvedFact,
-    load_test_recipe,
-    persist_test_recipe,
-    recipe_to_payload,
+    TestPolicy,
     resolve_test_recipe,
+    validate_test_command_fact,
 )
 from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.deep_orchestrator.support import _scan_phase_events, _scan_trajectory_extra
@@ -34,7 +34,11 @@ from tests.harness.backend import ScriptedBackend
 from tests.harness.console import collapse_panel_text
 from tests.harness.git_helpers import commit, git, work_context
 from tests.harness.stub_backend import StubBackend
-from tests.test_deep_orchestrator import MakeConfig, _fix_prompts
+
+
+def _fix_prompts(stub: StubBackend) -> list[str]:
+    """Batched and single-finding fix turns alike."""
+    return [c["prompt"] for c in stub.calls if c["prompt"].startswith(("Fix this issue", "Fix these"))]
 
 
 def _arrange(target: Path, monkeypatch: pytest.MonkeyPatch) -> StubBackend:
@@ -45,7 +49,7 @@ def _arrange(target: Path, monkeypatch: pytest.MonkeyPatch) -> StubBackend:
     backend = StubBackend(target)
     backend.review_claims = [{"title": "Sample issue", "file": "api.py", "line": 1}]
     backend.fix_edit_line = "# unauthorized fix turn ran\n"
-    monkeypatch.setattr("daydream.runner.create_backend", lambda *_args, **_kwargs: backend)
+    monkeypatch.setattr("daydream.run_session.create_backend", lambda *_args, **_kwargs: backend)
     return backend
 
 
@@ -59,8 +63,8 @@ def _state(target: Path) -> tuple[str, str, dict[str, bytes]]:
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_runner_rejects_missing_canonical_before_fix_or_test(
-    linked_worktree: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_config: MakeConfig,
-    capsys: pytest.CaptureFixture[str],
+    linked_worktree: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    make_spec: Callable[..., RunSpec], capsys: pytest.CaptureFixture[str],
 ) -> None:
     """An empty-argv file command enters the real TOML loader and stops before any fix or suite.
 
@@ -75,7 +79,7 @@ async def test_runner_rejects_missing_canonical_before_fix_or_test(
     reason, source = "empty-argv", "config"
     _, target = linked_worktree
     backend = _arrange(target, monkeypatch)
-    (target / ".daydream.toml").write_text('test_command = \'""\'\n')
+    (target / ".daydream.toml").write_text('[test]\ncommand = \'""\'\n')
     (target / "owner-untracked.txt").write_text("owner untracked bytes\n")
     counter = tmp_path / "candidate-runs"
     candidate = tmp_path / "pytest"
@@ -83,8 +87,8 @@ async def test_runner_rejects_missing_canonical_before_fix_or_test(
     candidate.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     trajectory = tmp_path / RUN_DOCUMENT_NAME
-    config = make_config(target, output_mode="loop", assume="yes", test_command=None,
-                         file_config=load_file_config(target), trajectory_path=trajectory)
+    # Only the repository's [test] command applies: the request names none.
+    config = replace(make_spec(target, evidence=EvidenceOptions(trajectory_path=trajectory)), mode=FixLoopMode())
     notice = ("Fixing reviews the checkout as is: its tracked uncommitted edits are reviewed with the commits "
               "and committed with the fixes.")
     deep = target / ".daydream" / "deep"
@@ -131,12 +135,9 @@ async def test_runner_rejects_missing_canonical_before_fix_or_test(
     assert "[tool.daydream]" in diagnostic["message"]
     assert verdict["repairs"] == []
     assert verdict["attempts"][0]["kind"] == "no-execution"
-    loaded = load_test_recipe(deep)
-    assert loaded is not None and not loaded.command.resolved
-    assert loaded.command.diagnostic is not None
-    assert loaded.command.diagnostic.reason_code == reason
-    assert loaded.command.diagnostic.source == source
-    assert loaded.candidate is not None and loaded.candidate.argv == ("pytest",)
+    recipe = json.loads((deep / "test-recipe.json").read_text())
+    assert recipe["command"]["diagnostic"] == {"reason_code": reason, "source": source}
+    assert recipe["candidate"]["argv"] == ["pytest"]
     assert not (deep / "repair-job.json").exists()
     assert not (deep / "repair-checkpoint.json").exists()
 
@@ -151,15 +152,11 @@ async def test_runner_rejects_missing_canonical_before_fix_or_test(
 
 
 async def test_public_test_phase_returns_no_execution_without_repair(
-    linked_worktree: tuple[Path, Path], tmp_path: Path, make_config: MakeConfig,
+    linked_worktree: tuple[Path, Path], tmp_path: Path,
 ) -> None:
-    """Public phase covers direct config and loaded current/legacy/derived/stale recipes.
-
-    Legacy/stale cases model actual untrusted historical bytes at the loader;
-    these supplement the genuine producer runner journey above.
-    """
+    """Public phase covers direct config and resolved, unresolved and derived recipes."""
     _, target = linked_worktree
-    config = make_config(target, assume="yes", test_command="python 'private-token")
+    config = TestPolicy(cli_command="python 'private-token")
     before = git(target, "rev-parse", "HEAD"), git(target, "diff", "--binary"), git(target, "diff", "--cached")
 
     def capture() -> str:
@@ -167,23 +164,13 @@ async def test_public_test_phase_returns_no_execution_without_repair(
             target, "HEAD", preexisting_untracked={}, preexisting_gitlinks=(),
         ))
 
-    for recipe_state, reason, source in (("direct", "malformed", "cli"), ("loaded", "malformed", "cli"),
-                                         ("legacy", "unresolved", "unresolved"),
-                                         ("derived", "unresolved", "derived"), ("stale", "malformed", "cli")):
-        recipe = None
-        if recipe_state != "direct":
-            persisted = tmp_path / recipe_state
-            resolved = resolve_test_recipe(config.file_config, config, repo_root=target)
-            path = persist_test_recipe(persisted, resolved)
-            if recipe_state == "derived":
-                persist_test_recipe(persisted, replace(resolved, command=ResolvedFact(("true",), "derived")))
-            elif recipe_state in {"legacy", "stale"}:
-                payload = recipe_to_payload(resolved)
-                payload["format_version"] = 2 if recipe_state == "legacy" else 999
-                payload["command"] = {"source": "unresolved", "value": None}
-                path.write_text(json.dumps(payload))
-            recipe = load_test_recipe(persisted)
-            assert (recipe is None) is (recipe_state == "stale"), recipe_state
+    resolved = resolve_test_recipe(config, repo_root=target)
+    for recipe_state, reason, source, recipe in (
+        ("direct", "malformed", "cli", None), ("resolved", "malformed", "cli", resolved),
+        ("unresolved", "unresolved", "unresolved",
+         replace(resolved, command=validate_test_command_fact(ResolvedFact(None, "unresolved")))),
+        ("derived", "unresolved", "derived", replace(resolved, command=ResolvedFact(("true",), "derived"))),
+    ):
         backend, fixer = ScriptedBackend(), ScriptedBackend()
         with bind_run_context(RunContext(InteractionPolicy(assume="yes", interactive=False))):
             result = await phase_test_and_heal(

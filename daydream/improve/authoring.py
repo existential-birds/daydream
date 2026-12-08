@@ -7,13 +7,10 @@ when schema-invalid so repair feedback names only validated diagnostic codes.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from daydream.agent import _ToolSupervisorFailure, run_agent
-from daydream.backends import Backend
-from daydream.flows.engine import FlowContext
 from daydream.improve.assemble import assemble_plan
-from daydream.improve.context import _audit_repo
 from daydream.improve.plan_contract import AssemblyIssue, render_issue
 from daydream.improve.plan_diagnostics import (
     _attempt_diagnostic,
@@ -23,16 +20,9 @@ from daydream.redaction import redact_value
 from daydream.review_budget import StopRecord
 from daydream.trajectory import DaydreamPhase, phase_scope
 
-
-def _verification_commands(recon: dict[str, Any]) -> list[dict[str, Any]]:
-    raw_commands = recon.get("commands")
-    if not isinstance(raw_commands, list):
-        return []
-    return [
-        command
-        for command in raw_commands
-        if isinstance(command, dict)
-    ]
+if TYPE_CHECKING:
+    from daydream.backends import Backend
+    from daydream.improve.state import ImproveRun
 
 
 def _expected_plan_fingerprints(finding: dict[str, Any]) -> list[str]:
@@ -57,13 +47,13 @@ def failed_plan_result(
 
 
 async def _generate_once(
-    ctx: FlowContext, backend: Backend, prompt: str,
+    run: ImproveRun, backend: Backend, prompt: str,
 ) -> tuple[Any, StopRecord | None]:
     async with phase_scope(DaydreamPhase.PLAN_WRITE):
         # The assembler, rather than run_agent, owns fail-closed schema validation
         # and exposes invalid structured output to the single repair pass.
         output, _, aborted_reason = await run_agent(
-            backend, _audit_repo(ctx), prompt, phase=DaydreamPhase.PLAN_WRITE,
+            backend, run.audit_repo, prompt, phase=DaydreamPhase.PLAN_WRITE,
             output_schema=PLAN_AUTHOR_SCHEMA, read_only=True, persist_session=False,
             validate_structured_output=False,
         )
@@ -71,7 +61,7 @@ async def _generate_once(
 
 
 async def _generate_with_crash_retry(
-    ctx: FlowContext, backend: Backend, prompt: str,
+    run: ImproveRun, backend: Backend, prompt: str,
 ) -> tuple[Any, StopRecord | None]:
     """Retry one crash without resetting an exhausted backend retry budget.
 
@@ -79,17 +69,17 @@ async def _generate_with_crash_retry(
     generation; it never spends another authoring-repair generation.
     """
     try:
-        return await _generate_once(ctx, backend, prompt)
+        return await _generate_once(run, backend, prompt)
     except _ToolSupervisorFailure:
         raise
     except Exception as exc:
         if getattr(exc, "retryable", False):
             raise
-        return await _generate_once(ctx, backend, prompt)
+        return await _generate_once(run, backend, prompt)
 
 
 async def author_plan(
-    ctx: FlowContext, backend: Backend, *, finding: dict[str, Any],
+    run: ImproveRun, backend: Backend, *, finding: dict[str, Any],
     prompt: str, attempt: dict[str, Any], record_retry: Callable[[dict[str, Any]], None],
 ) -> dict[str, Any]:
     """Return a complete plan or one blocked result; record retries immediately.
@@ -100,13 +90,13 @@ async def author_plan(
     """
     generation_prompt = prompt
     for generation in range(2):
-        output, aborted = await _generate_with_crash_retry(ctx, backend, generation_prompt)
+        output, aborted = await _generate_with_crash_retry(run, backend, generation_prompt)
         output = redact_value(output)
         if aborted is not None:
             return failed_plan_result(finding, attempt, (aborted.code.upper(),), received=output)
         if isinstance(output, dict):
             assembled, issues = assemble_plan(
-                output, repo=_audit_repo(ctx), recon_commands=_verification_commands(ctx.data["recon"]),
+                output, repo=run.audit_repo, recon_commands=run.recon.facts.get("commands", []),
                 expected_fingerprints=_expected_plan_fingerprints(finding),
             )
         else:

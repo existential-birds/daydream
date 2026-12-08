@@ -25,6 +25,7 @@ import sys
 import unicodedata
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
+from enum import StrEnum
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
@@ -41,26 +42,11 @@ from typing import (
     overload,
 )
 
-from daydream.prompts.grounding import DAYDREAM_SEARCH_COMMAND
+from daydream.clock import now_iso
+from daydream.prompts.grounding import READ_ONLY_BASH_ALLOWLIST
 from daydream.redaction import redact_structured_text
-from daydream.timeutil import now_iso
 
 logger = logging.getLogger(__name__)
-
-# Shared read-only Bash families; shell controls are rejected separately.
-# Claude enforces this list and inspection prompts render the same list.
-READ_ONLY_BASH_ALLOWLIST: tuple[str, ...] = (
-    "ls",
-    "cat",
-    "git status",
-    "git ls-files",
-    DAYDREAM_SEARCH_COMMAND,
-    "git log",
-    "git show",
-    "git blame",
-    "git diff",
-)
-
 
 @dataclass(frozen=True)
 class RetryPolicy:
@@ -159,9 +145,7 @@ class BackendExecutionInput:
     pi_settings: Mapping[str, str] | None = field(default=None, kw_only=True, repr=False, hash=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "_environment", MappingProxyType(dict(self._environment))
-        )
+        object.__setattr__(self, "_environment", MappingProxyType(dict(self._environment)))
         if self.pi_settings is not None:
             object.__setattr__(self, "pi_settings", MappingProxyType(dict(self.pi_settings)))
         for allowance in (self.codex_terminal_drain_timeout_s, self.codex_process_reap_timeout_s,
@@ -195,13 +179,7 @@ class BackendExecutionInput:
         )
         home = copied.get("HOME")
         agent_dir_raw = copied.get("PI_CODING_AGENT_DIR")
-        pi_agent_dir = (
-            Path(agent_dir_raw)
-            if agent_dir_raw
-            else Path(home) / ".pi" / "agent"
-            if home
-            else None
-        )
+        pi_agent_dir = Path(agent_dir_raw) if agent_dir_raw else Path(home) / ".pi" / "agent" if home else None
 
         return cls(
             copied,
@@ -222,6 +200,17 @@ class BackendExecutionInput:
 # host-side capability sentinel, not an external contract: Anthropic's hook
 # token is spelled "PreToolUse" (see claude.py); do not version this literal.
 AUDIT_ROOT_ISOLATION = "claude-pretooluse"
+
+
+class InputTransport(StrEnum):
+    """How sanctioned host-written phase inputs reach a backend's model (resolved in prompt_budget)."""
+
+    EXACT_PATHS = "exact_paths"  # the model reads the named host files
+    DIFF_REFERENCE = "diff_reference"  # exact paths; the durable diff stays a host path pointer
+    INLINE_WHEN_READ_ONLY = "inline_when_read_only"  # read-only turns run in a disposable clone
+    INLINE = "inline"  # strict audit-root confinement admits no host paths
+
+
 AuditIsolationReason = Literal[
     "unsupported_backend",
     "missing_capability",
@@ -320,10 +309,7 @@ class EvidenceDiagnostic:
 
 def has_unicode_controls(value: str) -> bool:
     """Reject C0/C1 controls and bidi/line-separator format characters."""
-    return any(
-        unicodedata.category(ch) in _CONTROL_CATEGORIES
-        for ch in value
-    )
+    return any(unicodedata.category(ch) in _CONTROL_CATEGORIES for ch in value)
 
 
 def _is_private_path(value: str) -> bool:
@@ -878,8 +864,6 @@ class Backend(Protocol):
     Optional capabilities (read via getattr):
     - fanout_concurrency: scheduling hint, default 4; capped by the workflow.
     - concise_fix_prompts: suppress verbose fix reasoning, default False.
-    - read_only_disposable_clone: inline bounded diffs and advisory context for
-      disposable checkouts; correction prompts retain the untrusted-content boundary.
     - audit_root_isolation/audit_root: tool-layer confinement to an exact Improve
       snapshot. Callers require AUDIT_ROOT_ISOLATION and canonical root equality;
       this does not claim an OS sandbox.
@@ -897,6 +881,7 @@ class Backend(Protocol):
     """
 
     model: str
+    input_transport: InputTransport
 
     def execute(
         self,

@@ -15,7 +15,7 @@ from daydream.pr_comment_renderer import (
     render_run_info,
     render_run_info_block,
 )
-from daydream.pricing import ModelPrice, resolve_prices
+from daydream.pricing import MODEL_PRICES, ModelPrice
 from daydream.trajectory import DOCUMENT_SUFFIX, read_document_view
 from tests.harness.trajectory import write_evidence
 
@@ -121,7 +121,7 @@ def test_value_renderer_does_not_read_ambient_user_prices(monkeypatch: pytest.Mo
     def fail() -> dict[str, ModelPrice]:
         raise AssertionError("value renderer read ambient pricing")
 
-    monkeypatch.setattr(renderer, "load_user_prices", fail)
+    monkeypatch.setattr(renderer, "effective_prices", fail)
     trajectory = json.loads(_MULTI_PHASE_CODEX.read_text())
 
     assert "- **Cost:**" in render_run_info([trajectory])
@@ -144,7 +144,7 @@ def test_e2e_deep_mode_aggregates_fork_files(tmp_path: Path) -> None:
     paths = [*(_fixture(path, tmp_path) for path in (_DEEP_PARENT, _DEEP_FORK_A, _DEEP_FORK_B)), archived]
     trajectories = [read_document_view(path.read_bytes()) for path in paths]
     out = render_run_info_block(paths)
-    assert render_run_info(trajectories, prices=resolve_prices()) == out
+    assert render_run_info(trajectories, prices=MODEL_PRICES) == out
     assert "- **Model:** mixed — see breakdown" in out
     assert "- **Cost:** $12.39" in out
     assert "- **Tokens:** 2,014,000 in (1,007,300 cached, 50% hit) → 1,003,000 out" in out

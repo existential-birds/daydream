@@ -11,6 +11,7 @@ import pytest
 import daydream.trajectory as trajectory_module
 from daydream import remote_ci
 from daydream.committed_review_summary import phase_wall_seconds
+from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo
 from daydream.runner import run
 from daydream.trajectory import (
     DaydreamPhase,
@@ -19,12 +20,12 @@ from daydream.trajectory import (
 from tests.harness.execution import host_test_command
 from tests.harness.git_helpers import bare_remote, git
 from tests.harness.remote_ci import NoCIRemote
+from tests.harness.stub_backend import install_stub_backend
 from tests.harness.trajectory import (
     make_recorder,
     observe_text_and_result,
     read_trajectory,
 )
-from tests.test_deep_orchestrator import _install_stub_backend
 
 
 def test_phase_wall_seconds_unions_identified_intervals_and_skips_malformed_ones() -> None:
@@ -98,7 +99,7 @@ async def test_phase_scope_id_rejects_second_or_post_close_decision(tmp_path: Pa
 
 
 async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
-    multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_config: Any,
+    multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Any,
     no_ci_remote: NoCIRemote,
 ) -> None:
     """A failed batch plus serial fallback stays one exact FIX child document."""
@@ -106,7 +107,7 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
     target = multi_stack_target
     origin = bare_remote(tmp_path / "origin.git")
     no_ci_remote.connect(target, origin)
-    backend = _install_stub_backend(monkeypatch, target)
+    backend = install_stub_backend(monkeypatch, target)
     backend.fail_batched_fix_file = "api.py"
     backend.fix_edit_line = "\n"
     backend.review_claims = [
@@ -116,12 +117,10 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
 
     # Allow discovery/operation time beyond the independently bounded CI wait.
     with anyio.fail_after(30 + remote_ci.DEFAULT_LIMITS.completion_seconds):
-        exit_code = await run(make_config(
-                target, assume="yes", cleanup=False, output_mode="loop", pr_number=no_ci_remote.pr_number,
-                pr_repo=no_ci_remote.base_repository,
-                test_command=host_test_command(suite_dir),
-            )
-        )
+        exit_code = await run(make_spec(
+            target, FixLoopMode(test_command=host_test_command(suite_dir)),
+            git=PinnedPRTarget(number=no_ci_remote.pr_number), github=PinnedRepo(no_ci_remote.base_repository),
+        ))
 
     assert exit_code == 0
     assert (suite_dir / "suite-count.txt").read_text() == "1"

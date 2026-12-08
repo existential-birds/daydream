@@ -985,6 +985,7 @@ def test_assemble_reports_every_issue_at_once_with_pointers_and_hints(repo: Path
     plan["scope"]["new_paths"] = [{"path": "tests/occupied", "role": "A directory cannot become a new file."}]
     _add_readme_change(plan)
     plan["scope"]["existing_paths"].append({"path": "apps/catalog/missing.py", "role": "Reference a retired module."})
+    plan["markdown"] = "## Steps"  # a stray legacy key is never diagnosed on its own
     case = plan["test_plan"]["cases"][0]
     plan["test_plan"]["cases"].extend([
         {**case, "name": "Catalog loading preserves item order"}, {**case, "name": "Catalog loading accepts no items"},

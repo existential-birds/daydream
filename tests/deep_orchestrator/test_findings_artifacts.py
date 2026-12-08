@@ -8,11 +8,12 @@ from pathlib import Path
 import pytest
 
 from daydream.config import REVIEW_OUTPUT_FILE
+from daydream.run_spec import FixLoopMode, Interactive, Unattended
 from daydream.runner import run
 from tests.harness.execution import host_test_command
 from tests.harness.git_helpers import git as _git
+from tests.harness.specs import make_spec
 from tests.test_deep_orchestrator import (
-    MakeConfig,
     Mute,
     _add_bare_remote,
     _force_interactive,
@@ -40,7 +41,7 @@ def _coverage_metadata_keys(value: object) -> set[str]:
     pytest.param(False, True, 0, 0, id="operator-ignore-records-failure"),
 ])
 async def test_embedded_fixing_is_selected_explicitly_and_persists_the_suite_verdict(
-    tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, make_config: MakeConfig, mute_side_effects: Mute,
+    tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute,
     passed: bool, ignored: bool, exit_code: int, retries: int,
 ) -> None:
     _silence(monkeypatch, prompts=False)
@@ -72,20 +73,19 @@ async def test_embedded_fixing_is_selected_explicitly_and_persists_the_suite_ver
         patch.setattr("daydream.runner.print_error", lambda _console, title, _message: refusals.append(title))
         patch.setattr("daydream.runner.print_phase_hero", lambda *_args: refusals.append("run started"))
         codes = [
-            await run(make_config(tiny_diff_target, output_mode="loop", test_command=command, **unfixable))
-            for unfixable in ({}, {"assume": "no", "non_interactive": False},
-                              {"assume": "yes", "findings_out": str(suite_dir / "findings.json")})
+            await run(make_spec(tiny_diff_target, FixLoopMode(test_command=command), interaction=unfixable))
+            for unfixable in (Unattended(), Interactive("no"))
         ]
-    assert (codes, refusals, stub.calls) == ([1] * 3, ["Fix Not Possible"] * 3, [])
+    assert (codes, refusals, stub.calls) == ([1] * 2, ["Fix Not Possible"] * 2, [])
     # The default request ends with findings: this operator would accept a fix gate, and none is offered.
-    code = await run(make_config(tiny_diff_target, non_interactive=False, test_command=command))
+    code = await run(make_spec(tiny_diff_target, interaction=Interactive()))
     assert (
         code, "### 1. Sample issue" in (tiny_diff_target / REVIEW_OUTPUT_FILE).read_text(),
         [question for question in asked if "Apply fixes" in question], (suite_dir / "suite-count.txt").exists(),
         _git(tiny_diff_target, "status", "--porcelain", "--untracked-files=no"),
     ) == (0, True, [], False, "")
-    config = make_config(tiny_diff_target, output_mode="loop", assume=None if ignored else "yes",
-                         non_interactive=False, test_command=command)
+    config = make_spec(tiny_diff_target, FixLoopMode(test_command=command),
+                       interaction=Interactive(None if ignored else "yes"))
     # A selected fixing run with nothing to fix, or whose operator declines the gate, ends cleanly unfixed.
     def fix_turns() -> int:
         return sum(call["prompt"].lower().startswith(("fix this issue", "fix these")) for call in stub.calls)

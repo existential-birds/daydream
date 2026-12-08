@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from daydream.pr_comment_renderer import render_run_info
-from daydream.pricing import load_user_prices, resolve_prices
+from daydream.pricing import effective_prices
 from daydream.trajectory import TrajectoryDocumentIntegrityError
 
 if TYPE_CHECKING:
@@ -112,8 +112,7 @@ def render_live_run_info(source: LiveRunInfoSource) -> RunInfoResult:
             del sibling  # release this child before the next one is read
 
     try:
-        prices = resolve_prices(load_user_prices())
-        markdown = render_run_info(trajectories(), prices=prices)
+        markdown = render_run_info(trajectories(), prices=effective_prices())
     except _Unavailable as exc:
         return _unavailable(exc.diagnostic)
     except Exception:  # noqa: BLE001 - pricing/rendering cannot block review posting

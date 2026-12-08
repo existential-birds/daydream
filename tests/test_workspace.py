@@ -193,7 +193,6 @@ def test_copy_rejects_resolved_symlink_escape(tmp_path: Path) -> None:
         outside_dir.mkdir()
         secret = outside_dir / "secret.txt"
         secret.write_text("KEEP\n")
-        (repo / "pyproject.toml").write_text('[tool.daydream.workspace]\ncopy = ["sub/leak.txt"]\n')
         dest = _dest(tmp_path / root_label)
         if root_label == "source":
             # The source-side "sub" is a symlink escaping the checkout.
@@ -206,7 +205,7 @@ def test_copy_rejects_resolved_symlink_escape(tmp_path: Path) -> None:
             (dest / "sub").symlink_to(outside_dir, target_is_directory=True)
 
         with pytest.raises(WorkspaceCopyPathError, match=f"resolves outside the {root_label} worktree"):
-            copy_files_into_ephemeral(repo, dest, extra=None, skip=False)
+            copy_files_into_ephemeral(repo, dest, configured=["sub/leak.txt"], extra=None, skip=False)
 
         # Nothing was written into the escaped directory.
         assert not (outside_dir / "leak.txt").exists(), root_label
@@ -322,21 +321,19 @@ async def test_ephemeral_copy_configuration_overrides_then_falls_back_to_default
     (repo / "custom.cfg").write_text("k=v\n")
     (repo / "local").mkdir()
     (repo / "local/secrets.toml").write_text("token = 'x'\n")
-    config = repo / "pyproject.toml"
-    config.write_text('[tool.daydream.workspace]\ncopy = ["custom.cfg", "local/secrets.toml"]\n')
     owner = _private_owner(repo, tmp_path)
     async with open_workspace(
         repo,
         branch=None,
         base="main",
         force_ephemeral=True,
+        copy_paths=["custom.cfg", "local/secrets.toml"],
         skip_tests=False,
         private_owner=owner,
     ) as configured:
         assert (configured.repo / "custom.cfg").read_text() == "k=v\n"
         assert (configured.repo / "local/secrets.toml").read_text() == "token = 'x'\n"
         assert not (configured.repo / ".env").exists()
-    config.write_text('tool = "not-a-table"\n')
     async with open_workspace(
         repo,
         branch=None,

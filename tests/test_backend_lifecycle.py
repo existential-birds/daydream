@@ -76,25 +76,30 @@ assert "daydream.review_system1" not in sys.modules
 assert "daydream.eval.system1_calibration" not in sys.modules
 
 from daydream.backends import ResultEvent, TextEvent
-from daydream.prompt_budget import uses_diff_reference
-from daydream.run_config import RunConfig
-from daydream.runner import _load_selected_adapters, _resolve_backend, run
+from daydream.backends import load_adapters
+from daydream.repo_config import RepoConfig
+from daydream.run_session import resolve_backend
+from daydream.run_spec import ModelChoice, ModelPolicy, RunSpec, Unattended
+from daydream.runner import run
 
 target = Path(sys.argv[1])
 backends = {}
 for name in ("codex", "antigravity", "pi"):
     before = loaded()
     # Run start loads what a Codex run with this review override can select, and nothing else.
-    config = RunConfig(target=str(target), backend="codex", review_backend=name, review_model="fixture-model")
-    _load_selected_adapters(config)
+    repo = RepoConfig.model_validate(
+        {"backend": "codex", "phases": {"review": {"backend": name, "model": "fixture-model"}}})
+    policy = ModelPolicy(ModelChoice(), repo)
+    load_adapters(policy.selectable_backends())
     assert loaded() - before == {f"daydream.backends.{name}"}, (name, loaded() - before)
-    backends[name] = _resolve_backend(config, "review", cwd=target)
-    # Consumers recognize adapter objects without importing adapters that were not selected.
-    assert uses_diff_reference(backends[name]) is (name == "pi")
+    backends[name] = resolve_backend(policy, "review", cwd=target)
+    # Each adapter declares its sanctioned-input transport; consumers read it without importing adapters.
+    assert backends[name].input_transport == {"codex": "inline_when_read_only", "pi": "diff_reference"}.get(
+        name, "exact_paths")
     assert loaded() - before == {f"daydream.backends.{name}"}, (name, loaded() - before)
 # runner.run fails at start, before any work, when any phase selects Claude without its SDK.
 try:
-    asyncio.run(run(RunConfig(target=str(target), backend="pi", fix_backend="claude")))
+    asyncio.run(run(RunSpec(target=target, models=ModelChoice(backend="claude"), interaction=Unattended())))
 except ImportError:
     pass
 else:
@@ -111,7 +116,7 @@ asyncio.run(run_pi())
 assert sys.modules["daydream.host_tools_server"] is None
 
 import daydream.committed_review, daydream.dataset_capture, daydream.run_bundle  # noqa: E401
-import daydream.eval.quality, daydream.pr_run_info, daydream.summarize  # noqa: E401
+import daydream.eval.quality, daydream.pr_run_info, daydream.commands.admin  # noqa: E401
 from daydream.trajectory import DaydreamPhase, DaydreamRunFlow, EvidenceRecorder, default_trajectory_path
 
 async def record():
@@ -126,7 +131,7 @@ async def record():
 assert len(asyncio.run(record())["steps"]) == 1
 
 del sys.modules["claude_agent_sdk"], sys.modules["mcp"], sys.modules["uvicorn"]
-assert type(_resolve_backend(RunConfig(target=str(target)), "review")).__name__ == "ClaudeBackend"
+assert type(resolve_backend(ModelPolicy(ModelChoice(), RepoConfig()), "review")).__name__ == "ClaudeBackend"
 assert "claude_agent_sdk" in sys.modules
 """
     result = subprocess.run([sys.executable, "-c", script, str(target)], capture_output=True, text=True, timeout=30)

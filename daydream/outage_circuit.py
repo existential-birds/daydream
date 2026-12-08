@@ -8,11 +8,29 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from threading import RLock
+from typing import assert_never
 
-#: The three observable circuit states; ``state()`` never returns anything else.
-CIRCUIT_CLOSED = "closed"
-CIRCUIT_OPEN = "open"
-CIRCUIT_HALF_OPEN = "half_open"
+
+@dataclass(frozen=True)
+class Closed:
+    """Retries are admitted; ``failures`` counts consecutive retryable failures."""
+
+    failures: int = 0
+
+
+@dataclass(frozen=True)
+class Open:
+    """Retries wait until the probe interval after ``opened_at`` has elapsed."""
+
+    opened_at: float
+
+
+@dataclass(frozen=True)
+class HalfOpen:
+    """One probe retry is in flight; others are refused until it resolves."""
+
+
+type CircuitState = Closed | Open | HalfOpen
 
 
 @dataclass(frozen=True)
@@ -20,11 +38,11 @@ class CircuitAdmission:
     """The retry decision for one failure, plus the state it was made in."""
 
     allowed: bool
-    state: str
+    state: CircuitState
 
 
 class OutageCircuit:
-    """Closed admits retries; open waits for the probe interval; half_open admits
+    """Closed admits retries; open waits for the probe interval; half-open admits
     one probe. Only retries consult this circuit, so stale state cannot block
     a healthy first attempt."""
 
@@ -32,46 +50,45 @@ class OutageCircuit:
         self._failure_threshold = failure_threshold
         self._probe_interval_s = probe_interval_s
         self._lock = RLock()
-        self._state = CIRCUIT_CLOSED
-        self._consecutive_failures = 0
-        self._opened_at: float | None = None
+        self._state: CircuitState = Closed()
 
     def record_failure(self, now: float) -> bool:
         """Count a retryable failure. Return True when it opens or reopens the circuit,
         allowing that caller's already-admitted retry to finish."""
         with self._lock:
-            self._consecutive_failures += 1
-            # A failed probe re-opens the circuit for a full interval.
-            if self._state == CIRCUIT_HALF_OPEN or (
-                self._state == CIRCUIT_CLOSED
-                and self._consecutive_failures >= self._failure_threshold
-            ):
-                self._state = CIRCUIT_OPEN
-                self._opened_at = now
-                return True
-            return False
+            match self._state:
+                case Closed(failures) if failures + 1 < self._failure_threshold:
+                    self._state = Closed(failures + 1)
+                    return False
+                case Closed() | HalfOpen():
+                    # A failed probe re-opens the circuit for a full interval.
+                    self._state = Open(now)
+                    return True
+                case Open():
+                    return False
+                case unreachable:
+                    assert_never(unreachable)
 
     def record_success(self) -> None:
         """Close the circuit and clear the consecutive-failure count."""
         with self._lock:
-            self._state = CIRCUIT_CLOSED
-            self._consecutive_failures = 0
-            self._opened_at = None
+            self._state = Closed()
 
     def admit_retry(self, now: float) -> CircuitAdmission:
         """Decide whether a retry may dispatch, transitioning as needed."""
         with self._lock:
-            if self._state == CIRCUIT_CLOSED:
-                return CircuitAdmission(True, CIRCUIT_CLOSED)
-            if self._state == CIRCUIT_OPEN:
-                assert self._opened_at is not None
-                if now >= self._opened_at + self._probe_interval_s:
-                    self._state = CIRCUIT_HALF_OPEN
-                    return CircuitAdmission(True, CIRCUIT_HALF_OPEN)
-                return CircuitAdmission(False, CIRCUIT_OPEN)
-            return CircuitAdmission(False, CIRCUIT_HALF_OPEN)
+            match self._state:
+                case Closed():
+                    return CircuitAdmission(allowed=True, state=self._state)
+                case Open(opened_at) if now >= opened_at + self._probe_interval_s:
+                    self._state = HalfOpen()
+                    return CircuitAdmission(allowed=True, state=self._state)
+                case Open() | HalfOpen():
+                    return CircuitAdmission(allowed=False, state=self._state)
+                case unreachable:
+                    assert_never(unreachable)
 
-    def state(self) -> str:
+    def state(self) -> CircuitState:
         """Return the observed state without transitioning it."""
         with self._lock:
             return self._state

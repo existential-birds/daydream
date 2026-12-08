@@ -14,19 +14,19 @@ from typing import TYPE_CHECKING, Any
 import jsonschema
 
 import daydream
+from daydream.clock import parse_iso_timestamp
 from daydream.committed_review_model import RESULT_VERSIONS
 from daydream.json_utils import validate_json_schema
 from daydream.output_schema import strict_object
 from daydream.retry_policy import FailureClass
 from daydream.review_budget import BUDGET_REASON_CODES
 from daydream.review_result import TERMINAL_RESULT_SCHEMA
-from daydream.run_config import RunConfig, resolved_phase_settings
-from daydream.timeutil import parse_iso_timestamp
 from daydream.trajectory.types import DaydreamPhase, LifecycleStatus
 
 if TYPE_CHECKING:
     from datetime import datetime
 
+    from daydream.run_spec import ModelPolicy
     from daydream.trajectory.recorder import EvidenceRecorder
 
 SUMMARY_VERSION = 1
@@ -113,7 +113,7 @@ def validate_review_summary(value: dict[str, Any]) -> None:
 
 
 def build_review_summary(
-    sealed: Mapping[str, Any], *, config: RunConfig, recorder: EvidenceRecorder | None, delivered: int,
+    sealed: Mapping[str, Any], *, models: ModelPolicy, recorder: EvidenceRecorder | None, delivered: int,
 ) -> dict[str, Any]:
     """Summarize a validated sealed result; without a recorder, evidence-derived values are ``null``.
 
@@ -129,7 +129,7 @@ def build_review_summary(
         summary["retry_failure_class"] for summary in recorder.invocation_summaries()
         if summary.get("phase") in SUMMARY_PHASES.values() and "retry_failure_class" in summary]
     events = [] if recorder is None else recorder.phase_event_summaries()
-    resolved = resolved_phase_settings(config, SUMMARY_PHASES)
+    resolved = models.phase_settings(SUMMARY_PHASES)
     phases = {}
     for name, phase in SUMMARY_PHASES.items():
         usage = {} if recorder is None or phase not in recorder.usage.phases else recorder.usage.phases[phase].usage()

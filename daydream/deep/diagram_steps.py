@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -12,18 +12,15 @@ from daydream import clock
 from daydream.agent import console, run_agent
 from daydream.artifacts.session import artifact_dir_for
 from daydream.backends import effective_fanout_concurrency
-from daydream.config import (
-    DEFAULT_DIAGRAM_MIN_BRANCH_POINTS,
-    DEFAULT_DIAGRAM_MIN_CODE_FILES,
-    DEFAULT_DIAGRAM_MIN_MODULES,
-    DEFAULT_WALL_BUDGET_S,
-    DIAGRAM_KINDS,
-    DIAGRAM_MODES,
-)
+from daydream.config import DEFAULT_WALL_BUDGET_S, DIAGRAM_KINDS
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.detection import detect_stacks
 from daydream.deep.diagram_grounding import RepoSymbols, ground_flowchart, ground_sequence
-from daydream.deep.diagram_prompts import build_diagram_repair_prompt
+from daydream.deep.diagram_prompts import (
+    build_diagram_repair_prompt,
+    build_flowchart_prompt,
+    build_sequence_diagram_prompt,
+)
 from daydream.deep.diagram_render import render_diagram_blocks, render_flowchart_mermaid, render_sequence_mermaid
 from daydream.deep.diagram_schema import (
     FLOWCHART_SPEC_SCHEMA,
@@ -33,25 +30,23 @@ from daydream.deep.diagram_schema import (
 )
 from daydream.deep.diagram_trigger import Eligibility, decide_eligibility
 from daydream.deep.diagram_types import DiagramResult, DiagramThresholds
-from daydream.deep.diff import _ttt_diff_text
-from daydream.deep.settings import _resolve_config_value
-from daydream.deep.state import DeepState
-from daydream.extensions import get_registry
-from daydream.extensions.api import Stop
-from daydream.flows.engine import FlowContext
+from daydream.deep.review_state import DeepRun
 from daydream.git_ops import ls_tree_files
 from daydream.json_utils import atomic_write_bytes, atomic_write_json
 from daydream.prompt_budget import (
-    AdvisoryCandidate,
+    SANCTIONED_EXACT_INPUT_AGGREGATE_MAX_BYTES,
+    SANCTIONED_EXACT_INPUT_FILE_MAX_BYTES,
+    SANCTIONED_INLINE_INPUT_AGGREGATE_MAX_BYTES,
     PreparedSanctionedInputs,
     SanctionedInputTransport,
     SanctionedInputUnavailable,
     fits_inline_diff_budget,
     prepare_sanctioned_inputs,
     sanctioned_transport_for,
-    select_advisory_inputs,
 )
 from daydream.review_budget import BudgetLedger, StopRecord, review_deadline
+from daydream.run_session import Stop
+from daydream.run_spec import DiagramOnlyMode
 from daydream.trajectory import (
     DaydreamPhase,
     LifecycleReasonCode,
@@ -67,65 +62,16 @@ from daydream.ui import print_error, print_info, print_warning
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.run_config import RunConfig
     from daydream.trajectory import DispatchHandle, EvidenceRecorder, PhaseScopeHandle
 
 
-@dataclass(frozen=True)
-class DiagramSettings:
-    """Resolved mode, eligibility thresholds, and service-root globs.
-
-    Empty service roots fall back to Improve's list, then layout inference.
-    """
-
-    mode: str
-    thresholds: DiagramThresholds
-    service_roots: list[str]
-
-
-@dataclass(frozen=True)
-class DiagramInputs:
-    """Deterministic drawing inputs, prepared once before provider admission."""
-
-    eligibility: Eligibility
-    hunk_ranges: dict[str, list[tuple[int, int]]]
-
-
-def _diagram_mode_for(config: RunConfig, mode: str) -> str:
-    """Resolve CLI > file > off; diagram-only explicitly overrides a file off switch."""
-    if config.diagram in DIAGRAM_MODES:
-        return str(config.diagram)
-    if mode == "diagram":
-        return "auto"
-    file_config = config.file_config
-    file_mode = file_config.diagram_mode if file_config is not None else None
-    return file_mode if file_mode in DIAGRAM_MODES else "off"
-
-
-def _resolved_diagram_mode(ctx: FlowContext) -> str:
-    """Resolve the active mode from the flow state."""
-    deep_state = DeepState(ctx.data)
-    return _diagram_mode_for(ctx.config, deep_state.mode)
-
-
-def _diagram_settings(ctx: FlowContext) -> DiagramSettings:
-    """Resolve mode, threshold overrides, and service roots once for this step."""
-    file_config = ctx.config.file_config
-    return DiagramSettings(
-        mode=_resolved_diagram_mode(ctx),
-        thresholds=DiagramThresholds(
-            min_code_files=_resolve_config_value(
-                ctx.config, "diagram_min_code_files", DEFAULT_DIAGRAM_MIN_CODE_FILES
-            ),
-            min_modules=_resolve_config_value(
-                ctx.config, "diagram_min_modules", DEFAULT_DIAGRAM_MIN_MODULES
-            ),
-            min_branch_points=_resolve_config_value(
-                ctx.config, "diagram_min_branch_points", DEFAULT_DIAGRAM_MIN_BRANCH_POINTS
-            ),
-        ),
-        service_roots=list(file_config.diagram_service_roots) if file_config is not None else [],
-    )
+def _resolved_diagram_mode(ctx: DeepRun) -> str:
+    """Resolve CLI > file > off; diagram-only selects its kind (``auto`` by default) over a file off switch."""
+    mode = ctx.session.spec.mode
+    if isinstance(mode, DiagramOnlyMode):
+        return mode.kind
+    cli = ctx.session.spec.review.diagram
+    return cli if cli is not None else ctx.session.repo.diagram.mode or "off"
 
 
 # Models propose evidence-bearing JSON, with at most one repair per kind.
@@ -163,38 +109,18 @@ def _files_by_module(eligibility: Eligibility) -> dict[str, list[str]]:
     return grouped
 
 
-_PRIVATE_ARTIFACT_PLACEHOLDER = "sanctioned artifact storage"
-
-
-def _redact_private_artifacts(prompt: str, diff_path: Path) -> str:
-    """Remove known host-private paths emitted by INLINE extension builders.
-
-    Replace full paths before their parent root. Repository paths are untouched.
-    """
-    for private in (diff_path, diff_path.parent / "hunk-index.json", diff_path.parent):
-        prompt = prompt.replace(str(private), _PRIVATE_ARTIFACT_PLACEHOLDER)
-    return prompt
-
-
 def _diagram_author_prompt(
-    ctx: FlowContext,
+    ctx: DeepRun,
     kind: str,
     eligibility: Eligibility,
     transport: SanctionedInputTransport,
 ) -> str:
-    """Build a registry prompt using the resolved sanctioned-input transport.
+    """Build a diagram prompt using the resolved sanctioned-input transport.
 
-    INLINE prompts carry the diff and suppress private artifact pointers; EXACT_PATHS
-    keeps pointers. Current extension builders accept the inline context arguments;
-    known private paths are redacted before INLINE dispatch.
+    INLINE prompts carry the diff and emit no private artifact pointers; EXACT_PATHS
+    keeps pointers.
     """
-    deep_state = DeepState(ctx.data)
-    diff_path: Path = deep_state.diff_path
-    inline_diff = _ttt_diff_text(ctx)
-    inline = transport is SanctionedInputTransport.INLINE
-    builder = get_registry().prompt(
-        "diagram_sequence" if kind == "sequence" else "diagram_flowchart"
-    )
+    builder = build_sequence_diagram_prompt if kind == "sequence" else build_flowchart_prompt
     kind_kwargs = (
         {"files_by_module": _files_by_module(eligibility), "schema": SEQUENCE_SPEC_SCHEMA}
         if kind == "sequence"
@@ -204,18 +130,55 @@ def _diagram_author_prompt(
             "schema": FLOWCHART_SPEC_SCHEMA,
         }
     )
-    prompt = str(builder(
-        diff_path=diff_path,
-        inline_diff=inline_diff,
-        cwd=ctx.work.repo,
-        clone_mode=inline,
+    return str(builder(
+        diff_path=ctx.input.diff_path,
+        inline_diff=ctx.input.snapshot_diff,
+        cwd=ctx.session.work.repo,
+        clone_mode=transport is SanctionedInputTransport.INLINE,
         **kind_kwargs,
     ))
-    return _redact_private_artifacts(prompt, diff_path) if inline else prompt
+
+
+def _select_advisory_inputs(
+    ctx: DeepRun, transport: SanctionedInputTransport,
+) -> tuple[dict[str, Path], dict[str, Any]]:
+    """Admit the private diagram inputs whole, omitting missing or over-limit files, with the omission evidence.
+
+    Only pointer transports can carry the host-private hunk index. A disposable clone can
+    read neither host artifact; the prompt inlines the diff itself when it fits the budget,
+    so neither is a candidate on INLINE.
+    """
+    diff_path, diff = ctx.input.diff_path, ctx.input.snapshot_diff
+    candidates: dict[str, Path] = {}
+    if transport is SanctionedInputTransport.EXACT_PATHS:
+        candidates["hunk-index"] = diff_path.parent / "hunk-index.json"
+        if not diff or not fits_inline_diff_budget(diff):
+            candidates["diff"] = diff_path
+    admitted: dict[str, tuple[Path, int]] = {}
+    omitted: list[dict[str, Any]] = []
+    for label, path in candidates.items():
+        try:
+            size = path.lstat().st_size
+        except OSError:
+            omitted.append({"label": label, "bytes": 0, "reason": "unavailable"})
+            continue
+        if size > SANCTIONED_EXACT_INPUT_FILE_MAX_BYTES:
+            omitted.append({"label": label, "bytes": size, "reason": "exceeds-file-limit"})
+        else:
+            admitted[label] = (path, size)
+    inline = transport is SanctionedInputTransport.INLINE
+    return {label: path for label, (path, _) in admitted.items()}, {
+        "transport": transport.value,
+        "allowance_bytes": SANCTIONED_INLINE_INPUT_AGGREGATE_MAX_BYTES if inline
+        else SANCTIONED_EXACT_INPUT_AGGREGATE_MAX_BYTES,
+        "admitted_bytes": sum(size for _, size in admitted.values()),
+        "admitted": [{"label": label, "bytes": size} for label, (_, size) in admitted.items()],
+        "omitted": omitted,
+    }
 
 
 async def _diagram_turn(
-    ctx: FlowContext,
+    ctx: DeepRun,
     *,
     descriptor: str,
     prompt: str,
@@ -237,7 +200,7 @@ async def _diagram_turn(
         async with maybe_fork(recorder, descriptor, dispatch=dispatch):
             output, token, budget_reason = await run_agent(
                 backend,
-                ctx.work.repo,
+                ctx.session.work.repo,
                 prompt,
                 phase=DaydreamPhase.DIAGRAM,
                 output_schema=schema,
@@ -254,7 +217,7 @@ async def _diagram_turn(
 
 
 async def _run_diagram_kind(
-    ctx: FlowContext,
+    ctx: DeepRun,
     *,
     kind: str,
     eligibility: Eligibility,
@@ -269,16 +232,15 @@ async def _run_diagram_kind(
 
     Author and repair forks run sequentially so recorder ContextVars reset LIFO.
     """
-    deep_state = DeepState(ctx.data)
     schema = SEQUENCE_SPEC_SCHEMA if kind == "sequence" else FLOWCHART_SPEC_SCHEMA
     # Paths of the captured change (its hunk index) and the checked-out tree, as Git spells them.
-    observed_paths = {*hunk_ranges, *ls_tree_files(ctx.work.repo, "HEAD")}
+    observed_paths = {*hunk_ranges, *ls_tree_files(ctx.session.work.repo, "HEAD")}
 
     def _ground(spec: dict[str, Any]) -> Any:
         if kind == "sequence":
             report = ground_sequence(
                 spec,
-                repo_root=ctx.work.repo,
+                repo_root=ctx.session.work.repo,
                 hunk_ranges=hunk_ranges,
                 symbols=symbols,
                 observed_paths=observed_paths,
@@ -286,7 +248,7 @@ async def _run_diagram_kind(
         else:
             report = ground_flowchart(
                 spec,
-                repo_root=ctx.work.repo,
+                repo_root=ctx.session.work.repo,
                 hunk_ranges=hunk_ranges,
                 candidate_roots=eligibility.candidate_roots,
                 symbols=symbols,
@@ -296,50 +258,24 @@ async def _run_diagram_kind(
 
     coerce = coerce_sequence_spec if kind == "sequence" else coerce_flowchart_spec
 
-    diff_path: Path = deep_state.diff_path
-    diagram_diff = _ttt_diff_text(ctx)
     # Bound before the guard: the repair turn and every failure path read both.
     advisory: dict[str, Any] | None = None
     sanctioned_inputs: PreparedSanctionedInputs | None = None
 
     try:
-        # Resolve transport inside the guard: a strict audit-root mismatch must propagate
-        # as SanctionedInputUnavailable, not an advisory authoring failure.
-        transport = sanctioned_transport_for(backend, ctx.work.repo, read_only=True)
-        # Only pointer transports can carry the host-private diff index.
-        candidates: list[AdvisoryCandidate] = []
-        # A disposable clone can read neither host artifact; the prompt inlines the
-        # diff itself when it fits the budget, so neither is a candidate on INLINE.
-        if transport is SanctionedInputTransport.EXACT_PATHS:
-            candidates.append(AdvisoryCandidate("hunk-index", diff_path.parent / "hunk-index.json"))
-            if not diagram_diff or not fits_inline_diff_budget(diagram_diff):
-                candidates.append(AdvisoryCandidate("diff", diff_path))
-        selection = (
-            select_advisory_inputs(backend, ctx.work.repo, candidates, read_only=True)
-            if ctx.artifacts is not None
-            else None
-        )
-        sanctioned_inputs = (
-            prepare_sanctioned_inputs(
-                backend,
-                ctx.work.repo,
-                {
-                    label: path
-                    for label, path in selection.selected_paths().items()
-                    if path.is_file()
-                },
+        transport = sanctioned_transport_for(backend, read_only=True)
+        if ctx.session.artifacts is not None:
+            admitted, advisory = _select_advisory_inputs(ctx, transport)
+            sanctioned_inputs = prepare_sanctioned_inputs(
+                backend, ctx.session.work.repo, {label: path for label, path in admitted.items() if path.is_file()},
                 read_only=True,
             )
-            if selection is not None
-            else None
-        )
         # The prompt is shaped and rendered to its final, private-path-free form
         # here, so the bytes this call site decides on are the bytes the backend
         # receives; run_agent re-applies the renderer idempotently for revalidation.
         prompt = _diagram_author_prompt(ctx, kind, eligibility, transport)
         if sanctioned_inputs is not None:
             prompt = sanctioned_inputs.render_prompt(prompt)
-        advisory = selection.to_dict() if selection is not None else None
 
         turn = await _diagram_turn(
             ctx,
@@ -445,71 +381,58 @@ def _diagram_payload_without_mermaid(payload: dict[str, Any]) -> dict[str, Any]:
     return {"eligibility": payload.get("eligibility"), "results": stripped}
 
 
-async def _step_diagram(ctx: FlowContext) -> Stop | None:
+async def _step_diagram(ctx: DeepRun) -> Stop | None:
     """Persist eligibility and results even when no kind qualifies.
 
     Kind failures warn and leave reviews running. Diagram-only failures return 1
-    after writing the artifact.
+    after writing the artifact. Only private diagram artifacts are generated here.
     """
-    return await _generate_diagrams(ctx)
-
-
-async def _generate_diagrams(
-    ctx: FlowContext, *, concurrency: int | None = None, inputs: DiagramInputs | None = None,
-) -> Stop | None:
-    """Generate only private diagram artifacts; report writers remain serial."""
     async with phase_scope(DaydreamPhase.DIAGRAM, stage="diagram") as phase:
-        return await _run_diagram_step(ctx, phase=phase, concurrency=concurrency, inputs=inputs)
+        return await _run_diagram_step(ctx, phase=phase)
 
 
-def _prepare_diagram_inputs(ctx: FlowContext) -> DiagramInputs:
-    """Decide eligibility without constructing any model backend."""
-    deep_state = DeepState(ctx.data)
-    settings = _diagram_settings(ctx)
-    target_dir = ctx.work.repo
+def _prepare_diagram_inputs(ctx: DeepRun) -> tuple[Eligibility, dict[str, list[tuple[int, int]]]]:
+    """Decide eligibility and the head-side hunk ranges without constructing any model backend.
+
+    Empty diagram service roots fall back to Improve's list, then layout inference.
+    """
+    config = ctx.session.repo.diagram
+    target_dir = ctx.session.work.repo
 
     from daydream.hunk_index import head_side_ranges_by_file, load_hunk_index
-    from daydream.run_config import _file_config_or_empty
     from daydream.services import enumerate_services
 
-    changed_files = sorted(str(path) for path in deep_state.changed_files)
+    changed_files = sorted(str(path) for path in ctx.input.changed_files)
     hunk_ranges = head_side_ranges_by_file(
         load_hunk_index(
             artifact_dir_for(
                 target_dir,
-                session=ctx.artifacts,
-                allow_standalone=ctx.allow_standalone_artifacts,
+                session=ctx.session.artifacts,
+                allow_standalone=ctx.session.allow_standalone_artifacts,
             )
         )
     )
-    file_config = _file_config_or_empty(ctx.config)
     eligibility = decide_eligibility(
         repo_root=target_dir,
         changed_files=changed_files,
         hunk_ranges=hunk_ranges,
         stacks=detect_stacks(changed_files, target_dir=target_dir),
-        services=enumerate_services(
-            target_dir, file_config, service_roots=settings.service_roots or None
-        ),
-        import_graph=deep_state.import_graph or {},
-        thresholds=settings.thresholds,
-        force=settings.mode,
+        services=enumerate_services(target_dir, config.service_roots or ctx.session.repo.improve.service_roots),
+        import_graph=ctx.input.graph.edges,
+        thresholds=DiagramThresholds(min_code_files=config.min_code_files, min_modules=config.min_modules,
+                                     min_branch_points=config.min_branch_points),
+        force=_resolved_diagram_mode(ctx),
     )
-    return DiagramInputs(eligibility, hunk_ranges)
+    return eligibility, hunk_ranges
 
 
-async def _run_diagram_step(
-    ctx: FlowContext, *, phase: "PhaseScopeHandle", concurrency: int | None = None,
-    inputs: DiagramInputs | None = None,
-) -> Stop | None:
+async def _run_diagram_step(ctx: DeepRun, *, phase: "PhaseScopeHandle") -> Stop | None:
     """Run the durable diagram step inside its identified phase scope."""
-    deep_state = DeepState(ctx.data)
-    prepared = inputs if inputs is not None else _prepare_diagram_inputs(ctx)
-    eligibility, hunk_ranges = prepared.eligibility, prepared.hunk_ranges
-    mode = deep_state.mode
-    target_dir = ctx.work.repo
+    eligibility, hunk_ranges = _prepare_diagram_inputs(ctx)
+    mode = ctx.input.mode
+    target_dir = ctx.session.work.repo
 
-    from daydream.run_config import resolve_system1_client
+    from daydream.system1_clients import resolve_system1_client
 
     if eligibility.force == "auto" and eligibility.eligible_kinds() and (s1_client := resolve_system1_client()):
         from daydream.review_system1 import apply_system1_diagram_gate
@@ -517,9 +440,9 @@ async def _run_diagram_step(
         eligibility = await apply_system1_diagram_gate(
             eligibility,
             client=s1_client,
-            diff_text=_ttt_diff_text(ctx) or "",
-            import_graph=deep_state.import_graph or {},
-            session_id=ctx.work.run_id,
+            diff_text=ctx.input.snapshot_diff,
+            import_graph=ctx.input.graph.edges,
+            session_id=ctx.session.work.run_id,
         )
 
     kinds = eligibility.eligible_kinds()
@@ -534,16 +457,16 @@ async def _run_diagram_step(
     failures: dict[str, str] = {}
     if kinds:
         print_info(console, f"Grounded diagrams: authoring {', '.join(kinds)}")
-        backend = ctx.backend_for("diagram")
+        backend = ctx.session.backend_for("diagram")
         recorder = get_current_recorder()
         # One shared definition index: both kinds cite the same handful of
         # files, and every method on it is synchronous, so the two sibling
         # tasks cannot interleave inside one lookup.
         symbols = RepoSymbols(target_dir)
-        limiter = anyio.CapacityLimiter(concurrency or effective_fanout_concurrency(2, backend))
+        limiter = anyio.CapacityLimiter(effective_fanout_concurrency(2, backend))
         deadline = review_deadline(discovery=False)
-        profile = ctx.review_profile
-        if deadline is not None and profile is not None and profile.source_kind == "default":
+        profile = ctx.session.profile
+        if deadline is not None and profile.source_kind == "default":
             from daydream.committed_review import _FINALIZATION_S
 
             pipeline = profile.profile.pipeline
@@ -606,41 +529,40 @@ async def _run_diagram_step(
     return None
 
 
-def _persist_diagrams(ctx: FlowContext, payload: dict[str, Any]) -> None:
+def _persist_diagrams(ctx: DeepRun, payload: dict[str, Any]) -> None:
     """Write generation's private artifacts and state, never either shared report."""
-    state = DeepState(ctx.data)
     ordered = payload["results"]
     blocks = render_diagram_blocks(ordered)
-    atomic_write_json(DeepArtifact.DIAGRAM.at(state.dd), payload)
-    atomic_write_bytes(DeepArtifact.DIAGRAM_MARKDOWN.at(state.dd), (f"{blocks}\n" if blocks else "").encode())
-    state.diagrams = {"blocks": blocks, "payload": _diagram_payload_without_mermaid(payload), "results": ordered}
+    atomic_write_json(DeepArtifact.DIAGRAM.at(ctx.input.dd), payload)
+    atomic_write_bytes(DeepArtifact.DIAGRAM_MARKDOWN.at(ctx.input.dd), (f"{blocks}\n" if blocks else "").encode())
+    ctx.review.diagrams = {"blocks": blocks, "payload": _diagram_payload_without_mermaid(payload)}
 
 
-async def _step_post_diagram(ctx: FlowContext) -> Stop:
+async def _step_post_diagram(ctx: DeepRun) -> Stop:
     """Emit diagram-only findings for Phase B or post the standalone comment here.
 
     An unresolved PR or failed POST returns 1 because the comment is the deliverable.
     """
-    deep_state = DeepState(ctx.data)
+    from daydream.deep.review_terminal import write_findings_for_parsed
     from daydream.git_ops import GitError
-    from daydream.pr_review import PRInfo, _resolve_pr, post_diagram_artifact
-    from daydream.runner import _write_findings_for_parsed
+    from daydream.pr_review import _resolve_pr, post_diagram_artifact
 
-    diagrams: dict[str, Any] = deep_state.diagrams or {}
+    diagrams: dict[str, Any] = ctx.review.diagrams or {}
     payload: dict[str, Any] = diagrams.get("payload") or {}
 
-    if ctx.config.findings_out is not None:
+    out = ctx.input.findings_out
+    if out is not None:
         from daydream.pr_review import resolve_review_renderers
         from daydream.pr_run_info import LiveRunInfoSource, render_live_run_info
 
-        run_info = render_live_run_info(LiveRunInfoSource(get_current_recorder(), ctx.artifacts))
+        run_info = render_live_run_info(LiveRunInfoSource(get_current_recorder(), ctx.session.artifacts))
         if run_info.diagnostic is not None:
             print_warning(console, run_info.diagnostic)
         # The artifact declares the commit this run analysed, so its identity is
         # the one captured at run start -- never a fresh lookup, which would
         # relabel an analysis of one checkout with a later PR head.
-        pr = ctx.data.get("analyzed_pr")
-        if not isinstance(pr, PRInfo):
+        pr = ctx.input.analyzed_pr
+        if pr is None:
             print_error(
                 console,
                 "Findings Artifact",
@@ -651,16 +573,16 @@ async def _step_post_diagram(ctx: FlowContext) -> Stop:
             return Stop(1)
         # No findings or mermaid here: Phase B re-renders mermaid from the grounded specs.
         return Stop(
-            _write_findings_for_parsed(
-                ctx.work.repo, ctx.config, [], kind="diagram", diagrams=payload,
-                auth=ctx.github_execution.auth, run_info=run_info.markdown,
-                renderers=resolve_review_renderers(ctx.registry), captured_pr=pr,
+            write_findings_for_parsed(
+                ctx.session.work.repo, out, [], kind="diagram", diagrams=payload,
+                auth=ctx.session.github.auth, run_info=run_info.markdown,
+                renderers=resolve_review_renderers(), captured_pr=pr,
             )
         )
 
     try:
         pr = _resolve_pr(
-            ctx.work.repo, console, ctx.config.pr_number, auth=ctx.github_execution.auth
+            ctx.session.work.repo, console, ctx.session.target.pr_number, auth=ctx.session.github.auth
         )
     except GitError as exc:
         print_error(console, "Diagram PR Lookup Failed", str(exc))
@@ -674,6 +596,6 @@ async def _step_post_diagram(ctx: FlowContext) -> Stop:
         )
         return Stop(1)
     return Stop(post_diagram_artifact(
-        payload, pr, ctx.work.repo, console=console,
-        bot_login=os.environ.get("DAYDREAM_BOT_HANDLE") or None, auth=ctx.github_execution.auth,
+        payload, pr, ctx.session.work.repo, console=console,
+        bot_login=os.environ.get("DAYDREAM_BOT_HANDLE") or None, auth=ctx.session.github.auth,
     ))

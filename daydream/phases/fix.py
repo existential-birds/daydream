@@ -16,11 +16,12 @@ from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.generated_files import (
     GENERATED_FILES_PROMPT_RULE,
 )
-from daydream.phases.inputs import _recipe_for_work, append_extended_facts
+from daydream.phases.inputs import append_extended_facts
 from daydream.repository_paths import (
     git_observed_path_is_confined,
 )
 from daydream.review_budget import BudgetLedger, StopRecord
+from daydream.test_execution import TestRecipe
 from daydream.trajectory import (
     DaydreamPhase,
 )
@@ -318,6 +319,7 @@ async def phase_fix(
     read_scope: frozenset[str] | None = None,
     console_lock: anyio.Lock | None = None,
     deadline: float | None = None,
+    recipe: TestRecipe | None = None,
 ) -> StopRecord | None:
     """Fix one finding or a footprint group in one turn whose wall allowance scales with its size."""
     if edit_scope is None or read_scope is None:
@@ -346,7 +348,7 @@ async def phase_fix(
             prompt += guidance if count == 1 else f"\nVerifier guidance for finding {number}:{guidance}"
     prompt += _build_fix_style_suffix(_backend_concise_fix_prompts(backend))
     if count == 1:
-        prompt = append_extended_facts(prompt, _recipe_for_work(work))
+        prompt = append_extended_facts(prompt, recipe)
 
     # Scale the per-finding wall allowance; the shared group deadline still bounds the whole call.
     _, _, stop = await agent.run_agent(

@@ -6,18 +6,20 @@ import asyncio
 import contextlib
 import json
 import os
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import pytest
 
 from daydream import runner
+from daydream.agent import run_agent
 from daydream.artifacts.session import ArtifactSession
 from daydream.dataset import LocalRecordStore
-from daydream.run_config import RunConfig
-from daydream.trajectory import RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, RunWriteSnapshot
+from daydream.improve import orchestrator as improve_orchestrator
+from daydream.prompt_budget import prepare_sanctioned_inputs
+from daydream.run_spec import EvidenceOptions, FixLoopMode, ImproveAuditMode, ModelChoice, RunMode, RunSpec
+from daydream.trajectory import RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, DaydreamPhase, RunWriteSnapshot
 from tests.harness.blocked_mode import wait_for_entered
 from tests.harness.claude_sdk import (
     MockResultMessage,
@@ -26,7 +28,13 @@ from tests.harness.claude_sdk import (
 from tests.harness.dataset import read_records
 from tests.harness.git_helpers import commit, git
 from tests.harness.protocol_cli import install_protocol_cli
+from tests.harness.specs import install_review_probe, make_spec
 from tests.harness.trajectory import read_trajectory
+
+if TYPE_CHECKING:
+    from daydream.deep.review_state import DeepRun
+    from daydream.improve.state import ImproveRun
+    from daydream.run_session import Stop
 
 SOURCE_CANARY = "SOURCE_CANARY"
 PRIOR_REASONING_CANARY = "PRIOR_REASONING_CANARY"
@@ -41,69 +49,45 @@ _OBSERVED_CANARIES = (
     SANCTIONED_INPUT_CANARY, PRIVATE_ROOT_CANARY, RUNTIME_STATE_CANARY,
 )
 
-MakeConfig = Callable[..., RunConfig]
-
-# In-process sink for backend instances resolved by the real runner inside the
-# extension flow (imported by the generated extension module, same process).
+# In-process sink for backend instances resolved by the real runner inside the probe.
 BACKEND_SINK: list[Any] = []
 
 
-def _write_probe_extension(
-    ext_dir: Any, sanctioned_path: Path, *, sink_backend: bool = False, read_only: bool = False, oversize: bool = False,
+def _install_visibility_probe(
+    monkeypatch: pytest.MonkeyPatch, sanctioned_path: Path, *, sink_backend: bool = False, read_only: bool = False,
+    oversize: bool = False,
 ) -> None:
-    """Register the ``artifact-visibility-probe`` extension flow.
+    """Replace the review program with two real ``run_agent`` calls against the resolved review backend.
 
-    Two real ``run_agent`` calls against the resolved backend: the first
-    response's canary lands in the live trajectory, then the second external
-    invocation searches its actual model cwd. With ``oversize`` the sanctioned
-    input is one byte beyond the 12,288 inline budget, so
+    The first response's canary lands in the live trajectory, then the second
+    external invocation searches its actual model cwd. With ``oversize`` the
+    sanctioned input is one byte beyond the 12,288 inline budget, so
     ``prepare_sanctioned_inputs`` must fail closed before anything spawns.
     """
-    read_only_lines = "        read_only=True,\n" if read_only else ""
     prompt_kind = "READ-ONLY" if read_only else "VISIBILITY"
-    sink_lines = (
-        "    from tests.test_artifact_visibility_integration import BACKEND_SINK\n"
-        "    BACKEND_SINK.append(backend)\n"
-        if sink_backend
-        else ""
-    )
-    run_lines = (
-        # Oversize row: preparation itself must raise; nothing below runs.
-        "    raise AssertionError('oversize sanctioned input must not reach run_agent')\n"
-        if oversize
-        else
-        "    first, _discarded_continuation, _reason = await run_agent(\n"
-        f"        backend, ctx.work.repo, 'FIRST {prompt_kind} PROBE',\n"
-        "        phase=DaydreamPhase.REVIEW, sanctioned_inputs=prepared,\n"
-        + read_only_lines
-        + "    )\n"
-        "    assert 'CURRENT_REASONING_CANARY' in first\n"
-        "    await run_agent(\n"
-        f"        backend, ctx.work.repo, 'SECOND {prompt_kind} PROBE',\n"
-        "        phase=DaydreamPhase.REVIEW, sanctioned_inputs=prepared,\n"
-        + read_only_lines
-        + "    )\n"
-    )
-    ext_dir.write_module(
-        "from pathlib import Path\n"
-        "from daydream.agent import run_agent\n"
-        "from daydream.extensions import FlowStep\n"
-        "from daydream.prompt_budget import prepare_sanctioned_inputs\n"
-        "from daydream.trajectory import DaydreamPhase\n"
-        "async def _probe(ctx):\n"
-        "    assert ctx.artifacts is not None\n"
-        "    backend = ctx.backend_for('review')\n"
-        + sink_lines
-        + f"    sanctioned_path = Path({str(sanctioned_path)!r})\n"
-        "    prepared = prepare_sanctioned_inputs(\n"
-        "        backend, ctx.work.repo, {'external evidence': sanctioned_path},\n"
-        f"        read_only={read_only!r},\n"
-        "    )\n"
-        + run_lines
-        + "def register(registry):\n"
-        "    registry.register_phase(FlowStep(name='artifact-visibility-probe', run=_probe))\n"
-        "    registry.set_flow('artifact-visibility-probe', ['artifact-visibility-probe'])\n"
-    )
+
+    async def probe(run: DeepRun) -> int:
+        session = run.session
+        assert session.artifacts is not None
+        backend = session.backend_for("review")
+        if sink_backend:
+            BACKEND_SINK.append(backend)
+        prepared = prepare_sanctioned_inputs(
+            backend, session.work.repo, {"external evidence": sanctioned_path}, read_only=read_only)
+        if oversize:
+            raise AssertionError("oversize sanctioned input must not reach run_agent")
+        first, _discarded_continuation, _reason = await run_agent(
+            backend, session.work.repo, f"FIRST {prompt_kind} PROBE", phase=DaydreamPhase.REVIEW,
+            sanctioned_inputs=prepared, read_only=read_only,
+        )
+        assert CURRENT_REASONING_CANARY in first
+        await run_agent(
+            backend, session.work.repo, f"SECOND {prompt_kind} PROBE", phase=DaydreamPhase.REVIEW,
+            sanctioned_inputs=prepared, read_only=read_only,
+        )
+        return 0
+
+    install_review_probe(monkeypatch, "artifact-visibility-probe", probe)
 
 
 def _seed_visibility_canaries(repo: Path, private_base: Path) -> None:
@@ -197,10 +181,12 @@ def _assert_cwd_isolated(observation: dict[str, Any], *, extra: tuple[str, ...] 
     assert "runtime state.txt" not in observation["cwd_entries"]
 
 
-def _probe_config(
-    make_config: MakeConfig, repo: Path, *, flow_name: str = "artifact-visibility-probe", **overrides: Any,
-) -> RunConfig:
-    return make_config(repo, flow_name=flow_name, model="fixture-model", **overrides,)
+def _probe_spec(repo: Path, mode: RunMode, *, backend: str, **overrides: Any) -> RunSpec:
+    return make_spec(repo, mode, models=ModelChoice(backend=backend, model="fixture-model"), **overrides)
+
+
+async def _run_probe(spec: RunSpec, private_base: Path) -> int:
+    return await runner.run(spec, private_base=private_base)
 
 
 def _assert_public_run(repo: Path, trajectory: Path, *, backend: str) -> tuple[dict[str, Any], Path]:
@@ -221,45 +207,31 @@ def _assert_inline_sanctioned_prompt(observation: dict[str, Any]) -> None:
     assert observation["sanctioned_reads"] == {}
 
 
-def _write_improve_probe_extension(ext_dir: Any) -> None:
-    """Insert one bounded probe step into the real built-in improve flow.
+def _install_improve_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Insert one bounded probe turn after ``recon`` in the real Improve audit.
 
-    The probe runs after ``recon`` on the real audit backend: it produces a
-    sanctioned artifact through the source-bound artifact session and hands its
-    captured bytes inline to the strict audit-root backend.
+    The probe runs on the real audit backend: it produces a sanctioned artifact
+    through the source-bound artifact session and hands its captured bytes
+    inline to the strict audit-root backend.
     """
-    ext_dir.write_module(
-        "from pathlib import Path\n"
-        "from daydream.agent import run_agent\n"
-        "from daydream.extensions import FlowStep\n"
-        "from daydream.prompt_budget import prepare_sanctioned_inputs\n"
-        "from daydream.trajectory import DaydreamPhase\n"
-        "async def _audit_probe(ctx):\n"
-        "    assert ctx.artifacts is not None\n"
-        "    assert ctx.audit_workspace is not None\n"
-        "    backend = ctx.backend_for('audit')\n"
-        "    canary_path = (\n"
-        "        ctx.artifacts.daydream_dir / 'audit probe evidence with spaces.txt'\n"
-        "    )\n"
-        "    canary_path.parent.mkdir(parents=True, exist_ok=True)\n"
-        f"    canary_path.write_text({SANCTIONED_INPUT_CANARY!r}, encoding='utf-8')\n"
-        "    prepared = prepare_sanctioned_inputs(\n"
-        "        backend, ctx.audit_workspace.repo, {'audit evidence': canary_path},\n"
-        "        read_only=True,\n"
-        "    )\n"
-        "    await run_agent(\n"
-        "        backend, ctx.audit_workspace.repo, 'AUDIT VISIBILITY PROBE',\n"
-        "        phase=DaydreamPhase.AUDIT, read_only=True, persist_session=False,\n"
-        "        sanctioned_inputs=prepared,\n"
-        "    )\n"
-        "def register(registry):\n"
-        "    registry.register_phase(\n"
-        "        FlowStep(name='artifact-visibility-audit-probe', run=_audit_probe)\n"
-        "    )\n"
-        "    flow = registry.flow('improve')\n"
-        "    flow.insert(flow.index('recon') + 1, 'artifact-visibility-audit-probe')\n"
-        "    registry.set_flow('improve', flow)\n"
-    )
+    name, recon, phase = improve_orchestrator._RECON_STEP
+
+    async def recon_then_probe(run: ImproveRun) -> Stop | None:
+        result = await recon(run)
+        session = run.session
+        assert session.artifacts is not None
+        backend = session.backend_for("audit")
+        canary_path = session.artifacts.daydream_dir / "audit probe evidence with spaces.txt"
+        canary_path.parent.mkdir(parents=True, exist_ok=True)
+        canary_path.write_text(SANCTIONED_INPUT_CANARY, encoding="utf-8")
+        prepared = prepare_sanctioned_inputs(backend, run.audit_repo, {"audit evidence": canary_path}, read_only=True)
+        await run_agent(
+            backend, run.audit_repo, "AUDIT VISIBILITY PROBE", phase=DaydreamPhase.AUDIT, read_only=True,
+            persist_session=False, sanctioned_inputs=prepared,
+        )
+        return result
+
+    monkeypatch.setattr(improve_orchestrator, "_RECON_STEP", (name, recon_then_probe, phase))
 
 
 def _install_improve_strict_boundary(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
@@ -330,21 +302,19 @@ def _install_improve_strict_boundary(monkeypatch: pytest.MonkeyPatch) -> list[di
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.asyncio
 async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctioned_input(
-    tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any, make_config: MakeConfig,
-    capsys: pytest.CaptureFixture[str],
+    tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = tiny_diff_target
     private_base = (tmp_path / "improve private base").resolve()
     _seed_visibility_canaries(repo, private_base)
-    _write_improve_probe_extension(ext_dir)
+    _install_improve_probe(monkeypatch)
     observations = _install_improve_strict_boundary(monkeypatch)
 
     model = "fixture-model"
     explicit_trajectory = tmp_path / "improve trajectory output.json"
     store = LocalRecordStore(tmp_path / "records")
-    config = _probe_config(make_config, repo, flow_name="improve", backend="claude",
-        trajectory_path=explicit_trajectory, dataset_capture=True, dataset_store_path=store.root,
-    )
+    spec = _probe_spec(repo, ImproveAuditMode(), backend="claude", evidence=EvidenceOptions(
+        trajectory_path=explicit_trajectory, capture=True, store_path=store.root))
     # A completed child file lost before freeze leaves the dataset record but never the published run.
     freeze, dropped = ArtifactSession.freeze, []
 
@@ -356,7 +326,7 @@ async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctione
         return freeze(session, snapshot)
 
     monkeypatch.setattr(ArtifactSession, "freeze", freeze_without_child)
-    assert await runner.run(config, private_base=private_base) == 0
+    assert await _run_probe(spec, private_base) == 0
     assert observations
 
     audit_roots = {observation["effective_cwd"] for observation in observations}
@@ -454,21 +424,21 @@ def _assert_single_partial_snapshot(repo: Path, explicit_trajectory: Path, *, ba
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.asyncio
 async def test_runner_external_adapter_cancellation_reaps_process_and_freezes_once(
-    tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any,
-    make_config: MakeConfig,
+    tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backend = "codex"
     repo = tiny_diff_target
     private_base, _, sanctioned_path = _seed_world(repo, tmp_path)
     BACKEND_SINK.clear()
-    _write_probe_extension(ext_dir, sanctioned_path, sink_backend=True)
+    _install_visibility_probe(monkeypatch, sanctioned_path, sink_backend=True)
 
     fixture = install_protocol_cli(tmp_path / "codex cancel protocol fixture", "codex", response_mode="block")
     monkeypatch.setenv("PATH", f"{fixture.bin_dir}{os.pathsep}{os.environ['PATH']}")
 
     explicit_trajectory = tmp_path / f"{backend} cancelled trajectory.json"
-    config = _probe_config(make_config, repo, backend=backend, trajectory_path=explicit_trajectory)
-    run_task = asyncio.create_task(runner.run(config, private_base=private_base))
+    spec = _probe_spec(repo, FixLoopMode(), backend=backend,
+                       evidence=EvidenceOptions(trajectory_path=explicit_trajectory))
+    run_task = asyncio.create_task(_run_probe(spec, private_base))
     try:
         pid = await wait_for_entered(fixture)
         # The external process is blocked mid-turn: nothing may be frozen yet.
@@ -496,12 +466,12 @@ async def test_runner_external_adapter_cancellation_reaps_process_and_freezes_on
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.asyncio
 async def test_runner_claude_sdk_cancellation_completes_disconnect_before_freeze(
-    tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: Any, make_config: MakeConfig,
+    tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = tiny_diff_target
     private_base, _, sanctioned_path = _seed_world(repo, tmp_path)
     BACKEND_SINK.clear()
-    _write_probe_extension(ext_dir, sanctioned_path, sink_backend=True)
+    _install_visibility_probe(monkeypatch, sanctioned_path, sink_backend=True)
 
     state: dict[str, Any] = {
         "entered": asyncio.Event(), "disconnect_started_event": asyncio.Event(), "release_disconnect": asyncio.Event(),
@@ -557,8 +527,9 @@ async def test_runner_claude_sdk_cancellation_completes_disconnect_before_freeze
     patch_claude_sdk(monkeypatch, BlockingCancelClient)
 
     explicit_trajectory = tmp_path / "claude cancelled trajectory.json"
-    config = _probe_config(make_config, repo, backend="claude", trajectory_path=explicit_trajectory)
-    run_task = asyncio.create_task(runner.run(config, private_base=private_base))
+    spec = _probe_spec(repo, FixLoopMode(), backend="claude",
+                       evidence=EvidenceOptions(trajectory_path=explicit_trajectory))
+    run_task = asyncio.create_task(_run_probe(spec, private_base))
     try:
         await asyncio.wait_for(state["entered"].wait(), timeout=30)
         assert len(state["queries"]) == 1

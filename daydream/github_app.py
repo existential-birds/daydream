@@ -15,7 +15,7 @@ from typing import Any
 import jwt as pyjwt
 
 from daydream import git_ops
-from daydream.timeutil import parse_iso_timestamp
+from daydream.clock import parse_iso_timestamp
 
 APP_ID_ENV = "DAYDREAM_APP_ID"
 APP_PRIVATE_KEY_ENV = "DAYDREAM_APP_PRIVATE_KEY"

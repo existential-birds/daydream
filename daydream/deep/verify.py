@@ -1,4 +1,4 @@
-"""Verify for review and fix phases."""
+"""Recommendation verification and post-fix verification turns for the fix loop."""
 
 import json
 from pathlib import Path
@@ -10,8 +10,8 @@ from daydream.backends import (
 )
 from daydream.check_claims import substantiate_check_claims
 from daydream.deep.artifacts import DeepArtifact
-from daydream.extensions import get_registry
-from daydream.phases.inputs import _recipe_for_work, append_extended_facts
+from daydream.deep.verification_prompts import build_fix_verify_prompt, build_verification_prompt
+from daydream.phases.inputs import append_extended_facts
 from daydream.phases.schemas import (
     FIX_VERIFY_RETARGETABLE_VERDICTS,
     FIX_VERIFY_VERDICTS,
@@ -19,9 +19,7 @@ from daydream.phases.schemas import (
     RECOMMENDATION_VERDICTS_SCHEMA,
 )
 from daydream.review_budget import BudgetLedger
-from daydream.test_execution import (
-    load_test_recipe,
-)
+from daydream.test_execution import TestRecipe
 from daydream.trajectory import (
     DaydreamPhase,
 )
@@ -74,17 +72,18 @@ async def phase_verify_recommendations(
     *,
     deep_dir: Path,
     strategy: str | None = None,
+    recipe: TestRecipe | None = None,
 ) -> dict[str, Any]:
     """Classify the gate-validated canonical items and persist the verdicts returned for them."""
     output_path = DeepArtifact.VERDICTS.at(deep_dir)
 
-    prompt = get_registry().prompt("verify")(
+    prompt = build_verification_prompt(
         strategy=strategy if strategy is not None else _rp.build_default_profile().strategies["verification"].content,
         items=items,
         cwd=work.repo,
         output_path=output_path,
     )
-    prompt = append_extended_facts(prompt, load_test_recipe(deep_dir))
+    prompt = append_extended_facts(prompt, recipe)
 
     candidate = await _run_verifier(
         backend, work, prompt, RECOMMENDATION_VERDICTS_SCHEMA,
@@ -110,6 +109,7 @@ async def phase_fix_verify(
     changed_hunks: str,
     *,
     round_number: int = 1,
+    recipe: TestRecipe | None = None,
 ) -> list[dict[str, Any]]:
     """Read-only audit of the supplied retained patch, with one outcome per canonical finding.
 
@@ -126,13 +126,13 @@ async def phase_fix_verify(
     if not items:
         return []
 
-    prompt = get_registry().prompt("fix-verify")(
+    prompt = build_fix_verify_prompt(
         items=items,
         changed_hunks=changed_hunks,
         cwd=work.repo,
         round_number=round_number,
     )
-    prompt = append_extended_facts(prompt, _recipe_for_work(work))
+    prompt = append_extended_facts(prompt, recipe)
     prompt += (
         "\nIf regressed relies on a deterministic lint/test/type/build/check failure, "
         "set check_command to the repository-declared command (or null if unknown). "
@@ -173,10 +173,6 @@ async def phase_fix_verify(
     for item in items:
         entry = by_id.get(item["id"])
         if entry is None:
-            entry = {
-                "issue_id": item["id"],
-                "verdict": "unresolved",
-                "reason": "no verifier verdict",
-            }
+            entry = {"issue_id": item["id"], "verdict": "unresolved", "reason": "no verifier verdict"}
         verdicts.append(entry)
-    return await substantiate_check_claims(work.repo, verdicts, recipe=_recipe_for_work(work))
+    return await substantiate_check_claims(work.repo, verdicts, recipe=recipe)

@@ -18,12 +18,12 @@ from daydream.deep.fix_steps import (
     _step_test,
     finalize_retained_tree_after_test,
 )
-from daydream.deep.orchestrator import _remote_ci_enabled
 from daydream.deep.remote_ci_steps import _resolve_remote_ci_target, _step_remote_ci
-from daydream.extensions.api import Stop
 from daydream.git_ops import GitError
 from daydream.phases import PushReceipt, TestAndHealResult, TestAttemptEvidence
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
+from daydream.run_session import Stop
+from daydream.run_spec import FixLoopMode
 from tests.deep_orchestrator.support import (
     _base_repo,
     _direct_fix_context,
@@ -51,12 +51,11 @@ async def test_successful_non_github_push_gets_unavailable_handoff(tmp_path: Pat
     repo = _base_repo(tmp_path, "non-github-push")
     ctx = _direct_fix_context(repo, [], changed_files=set())
     _direct_fix_state(ctx, [], set())
-    ctx.data["push_receipt"] = PushReceipt("origin", "main", git_ops.head_sha(repo), None)
-    assert _remote_ci_enabled(ctx) is True
+    ctx.fix.push_receipt = PushReceipt("origin", "main", git_ops.head_sha(repo), None)
     result = await _step_remote_ci(ctx)
     assert isinstance(result, Stop) and result.exit_code == 1
-    verdict = json.loads((ctx.data["dd"] / "remote-ci-verdict.json").read_text())
-    handoff = json.loads((ctx.data["dd"] / "remote-ci-handoff.json").read_text())
+    verdict = json.loads((ctx.input.dd / "remote-ci-verdict.json").read_text())
+    handoff = json.loads((ctx.input.dd / "remote-ci-handoff.json").read_text())
     assert verdict["session_id"] == "session-current"
     assert verdict["status"] == "unavailable"
     assert verdict["polling"]["poll_count"] == 0
@@ -81,19 +80,15 @@ def test_remote_target_rejects_untrusted_identity_combinations(
     with pytest.raises(GitError):
         _resolve_remote_ci_target(ctx, PushReceipt("origin", "feature", sha, pushed_repository))
 
-@pytest.mark.parametrize("malformed", [{"file": "link.py"}, {"id": True}])
-async def test_fix_cycle_malformed_item_stops_before_backend_and_clears_stale_test(
-    tmp_path: Path, malformed: dict[str, Any]
-) -> None:
-    """A fix preflight cannot inherit green evidence when the footprint refuses a leaf symlink or the schema fails."""
+async def test_fix_cycle_unauthorized_item_stops_before_backend_and_clears_stale_test(tmp_path: Path) -> None:
+    """A fix preflight cannot inherit green evidence when the footprint refuses a leaf symlink."""
 
     repo = _base_repo(tmp_path, "malformed-item")
     (repo / "a.py").write_text("A = 2\n")
-    if malformed.get("file") == "link.py":
-        (repo / "link.py").symlink_to("a.py")
-    item = {**_merge_item(1, "a.py", "high"), **malformed}
+    (repo / "link.py").symlink_to("a.py")
+    item = {**_merge_item(1, "a.py", "high"), "file": "link.py"}
     ctx = _direct_fix_context(repo, [item], changed_files={"a.py"})
-    stale = ctx.data["dd"] / "test-verdict.json"
+    stale = ctx.input.dd / "test-verdict.json"
     stale.write_text(json.dumps({"session_id": "prior", "passed": True}))
     index_before = git_ops.snapshot_index(repo)
     bytes_before = (repo / "a.py").read_bytes()
@@ -102,8 +97,8 @@ async def test_fix_cycle_malformed_item_stops_before_backend_and_clears_stale_te
 
     assert isinstance(result, Stop) and result.exit_code == 1
     assert not stale.exists()
-    assert "fix_cycle_state" not in ctx.data
-    assert ctx._backend_cache == {}
+    assert ctx.fix.cycle_state is None
+    assert ctx.session.backends.cache == {}
     assert git_ops.snapshot_index(repo) == index_before
     assert (repo / "a.py").read_bytes() == bytes_before
 
@@ -116,7 +111,7 @@ async def test_fix_cycle_nonempty_index_stops_before_backend_without_mutation(
     _git(repo, "add", "a.py")
     item = _merge_item(1, "a.py", "high")
     ctx = _direct_fix_context(repo, [item], changed_files={"a.py"})
-    stale = ctx.data["dd"] / "test-verdict.json"
+    stale = ctx.input.dd / "test-verdict.json"
     stale_bytes = b'{"session_id":"prior","passed":true}\n'
     stale.write_bytes(stale_bytes)
     index_before = git_ops.snapshot_index(repo)
@@ -125,8 +120,8 @@ async def test_fix_cycle_nonempty_index_stops_before_backend_without_mutation(
         result = await _step_fix_gate(ctx)
 
     assert isinstance(result, Stop) and result.exit_code == 1
-    assert "fix_cycle_state" not in ctx.data
-    assert ctx._backend_cache == {}
+    assert ctx.fix.cycle_state is None
+    assert ctx.session.backends.cache == {}
     assert git_ops.snapshot_index(repo) == index_before
     assert (repo / "a.py").read_bytes() == bytes_before
     assert stale.read_bytes() == stale_bytes
@@ -149,15 +144,15 @@ def _cross_item_fixture(tmp_path: Path,) -> tuple[Path, list[dict[str, Any]], An
 
 def test_fix_cycle_tracks_last_dispatched_target_after_accepted_then_rejected_retarget(tmp_path: Path,) -> None:
     repo, items, ctx, state = _cross_item_fixture(tmp_path)
-    ctx.data["iteration"] = 1
+    ctx.fix.iteration = 1
     assert [item["file"] for item in _round_dispatch_items(ctx, items)] == ["a.py", "c.py"]
     assert state.last_fix_target_by_uid == {"item:a": "a.py", "item:c": "c.py"}
-    ctx.data["iteration"] = 2
-    ctx.data["fix_outcomes"] = {"item:a": {"issue_id": 1, "verdict": "wrong_target", "path": "b.py", "reason": "moved"}}
+    ctx.fix.iteration = 2
+    ctx.fix.outcomes = {"item:a": {"issue_id": 1, "verdict": "wrong_target", "path": "b.py", "reason": "moved"}}
     assert [item["file"] for item in _round_dispatch_items(ctx, items)] == ["b.py"]
     assert state.last_fix_target_by_uid["item:a"] == "b.py"
-    ctx.data["iteration"] = 3
-    ctx.data["fix_outcomes"] = {
+    ctx.fix.iteration = 3
+    ctx.fix.outcomes = {
         "item:a": {"issue_id": 1, "verdict": "wrong_target", "path": "c.py", "reason": "other item"}
     }
     assert [item["file"] for item in _round_dispatch_items(ctx, items)] == ["a.py"]
@@ -170,7 +165,7 @@ async def test_post_heal_actionable_verifier_stops_without_test_or_stage(
 ) -> None:
 
     ctx, state, snapshot = _finalization_fixture(tmp_path)
-    ctx.data["fix_outcomes"] = ({"item:a": {"issue_id": 1, "verdict": prior_verdict}} if prior_verdict else {})
+    ctx.fix.outcomes = ({"item:a": {"issue_id": 1, "verdict": prior_verdict}} if prior_verdict else {})
     state.verifier_key = EvidenceKey("prior-tree", state.footprint.policy_revision)
     evidence = _host_test_evidence(
         state, passed=True, input_tree_key=snapshot.tree_key, output_tree_key=snapshot.tree_key
@@ -199,12 +194,12 @@ async def test_post_heal_actionable_verifier_stops_without_test_or_stage(
         assert result is None
         assert calls == {"verify": 1, "test": 0}
         assert state.latest_retained == snapshot
-        assert ctx.data["fix_outcomes"]["item:a"]["verdict"] == final_verdict
+        assert ctx.fix.outcomes["item:a"]["verdict"] == final_verdict
         return
     assert isinstance(result, Stop) and result.exit_code == 1
     assert calls == {"verify": 1, "test": 0}
     assert state.latest_retained is None
-    failure = json.loads((ctx.data["dd"] / "stabilization-failed.json").read_text())
+    failure = json.loads((ctx.input.dd / "stabilization-failed.json").read_text())
     assert failure["session_id"] == state.session_id
     assert "actionable" in failure["reason"]
 
@@ -224,7 +219,7 @@ async def test_terminal_red_after_heal_restores_unrelated_and_protected_state(
     scratch.write_bytes(b"\x00owner")
     items = [{**_merge_item(1, "a.py", "high"), "item_uid": "item:a"}]
     ctx = _direct_fix_context(repo, items, changed_files={"a.py"})
-    ctx.config.test_command = "false"
+    ctx.session = replace(ctx.session, spec=replace(ctx.session.spec, mode=FixLoopMode(test_command="false")))
     state = _direct_fix_state(ctx, items, {"a.py"})
 
     async def _red_after_mutation(*_a: Any, **_k: Any) -> TestAndHealResult:
@@ -247,7 +242,7 @@ async def test_terminal_red_after_heal_restores_unrelated_and_protected_state(
     assert (repo / "unrelated.py").read_text() == "OWNER = 1\n"
     assert scratch.read_bytes() == b"\x00owner"
     assert not (repo / "orphan.txt").exists()
-    audit = json.loads((ctx.data["dd"] / "fix-footprint.json").read_text())
+    audit = json.loads((ctx.input.dd / "fix-footprint.json").read_text())
     events = {(event["action"], event["path"]) for event in audit["events"]}
     assert {("restore", "unrelated.py"), ("restore", "scratch.bin"), ("remove", "orphan.txt")} <= events
     assert git_ops.snapshot_index(repo) == state.initial_index
@@ -286,7 +281,7 @@ async def test_stabilization_stops_after_two_passes_without_third_or_heal(
     assert guard_calls == [1, 2]
     assert test_calls == 1
     assert state.latest_retained is None
-    assert (ctx.data["dd"] / "stabilization-failed.json").is_file()
+    assert (ctx.input.dd / "stabilization-failed.json").is_file()
 
     admitted = replace(stale, passed=True, input_tree_key=snapshot.tree_key, output_tree_key=snapshot.tree_key,
                        command_source="admitted")
@@ -314,7 +309,7 @@ async def test_stabilization_audit_write_failure_stops_before_retest(tmp_path: P
 
     assert isinstance(result, Stop) and result.exit_code == 1
     assert state.latest_retained is None
-    failure = json.loads((ctx.data["dd"] / "stabilization-failed.json").read_text())
+    failure = json.loads((ctx.input.dd / "stabilization-failed.json").read_text())
     assert "audit disk full" in failure["reason"]
 
 def test_final_red_override_requires_fresh_interactive_prompt() -> None:

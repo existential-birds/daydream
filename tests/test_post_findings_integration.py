@@ -6,6 +6,7 @@ posted review payloads, and GraphQL mutations."""
 from __future__ import annotations
 
 import base64
+import importlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -16,7 +17,6 @@ from urllib.parse import quote
 import pytest
 from rich.console import Console
 
-from daydream.extensions import get_registry
 from daydream.findings import write_findings_artifact
 from daydream.pr_review import (
     ClassifiedIssues,
@@ -27,13 +27,15 @@ from daydream.pr_review import (
     post_findings_from_artifact,
     validate_diagram_payload,
 )
+from daydream.reviews.rendering import DEFAULT_RENDERERS
 from tests.harness.console import collapse_panel_text as _console_text
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import commit, git
 from tests.harness.review_result import findings_artifact
 from tests.harness.scripts import cli_main
 from tests.test_findings import immutable_findings_artifact
-from tests.test_pr_review import BUILTIN_RENDERERS
+
+_RENDERERS = DEFAULT_RENDERERS
 
 
 def _post_argv(
@@ -449,8 +451,8 @@ def test_artifact_post_never_acquires_live_trajectory_details(
         attempts.append("live acquisition")
         raise AssertionError("artifact posting attempted live trajectory acquisition")
 
-    # Import the built-in flow modules before patching so none keeps a stub.
-    get_registry()
+    # Import the orchestrators before patching so none keeps a stub.
+    importlib.import_module("daydream.runner")
     with monkeypatch.context() as patch:
         # Every get_current_recorder alias reads this ContextVar at call time, including names bound before patching.
         patch.setattr("daydream.trajectory.context._RECORDER_VAR", SimpleNamespace(get=forbidden))
@@ -551,7 +553,7 @@ def test_complete_clean_review_supersedes_only_a_current_unfinished_notice(
 
     def notice(commit_id: str, **warning: str) -> str:
         return build_payload_for_event(replace(pr, head_sha=commit_id), ClassifiedIssues(), event=ReviewEvent.COMMENT,
-                                       run_info="run", renderers=BUILTIN_RENDERERS,
+                                       run_info="run", renderers=_RENDERERS,
                                        review_warnings=tuple(warning.values())).body
 
     unfinished = notice(head, warning="python: Review limit exhausted: tool_call_budget_exceeded")

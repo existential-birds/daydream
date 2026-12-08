@@ -9,21 +9,15 @@ from typing import TYPE_CHECKING, Any
 
 from daydream import git_ops, trajectory
 from daydream.agent import console, run_agent
-from daydream.config import (
-    DEFAULT_WALL_BUDGET_S,
-    EffortTier,
-)
-from daydream.config_file import DaydreamFileConfig
+from daydream.config import DEFAULT_WALL_BUDGET_S
 from daydream.deep.detection import StackAssignment, detect_stacks
 from daydream.deep.diff import _diff_changed_files
-from daydream.extensions.api import Stop
 from daydream.improve import artifacts
 from daydream.improve.command_contract import (
     RECON_COMMAND_SCHEMA,
     validate_host_commands,
     validate_recon_commands,
 )
-from daydream.improve.context import _audit_repo
 from daydream.improve.partition import (
     Partition,
     PartitionGroup,
@@ -40,6 +34,7 @@ from daydream.prompts.grounding import (
 from daydream.redaction import redact_value
 from daydream.repository_paths import canonicalize_working_directory
 from daydream.review_budget import BudgetLedger
+from daydream.run_session import Stop
 from daydream.services import (
     Service,
     enumerate_services,
@@ -48,12 +43,13 @@ from daydream.services import (
 from daydream.ui import print_error, print_warning
 
 if TYPE_CHECKING:
-    from daydream.flows.engine import FlowContext
+    from daydream.improve.state import ImproveRun
 
 
 from daydream.improve import audit_scope
 
-RECON_SCHEMA: dict[str, Any] = {
+# One investigation returns the recon facts together with project guidelines.
+DISCOVERY_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "required": [
@@ -61,6 +57,7 @@ RECON_SCHEMA: dict[str, Any] = {
         "commands",
         "conventions",
         "intent_docs",
+        "guidelines",
     ],
     "properties": {
         "languages": {"type": "array", "items": {"type": "string"}},
@@ -70,16 +67,6 @@ RECON_SCHEMA: dict[str, Any] = {
         },
         "conventions": {"type": "array", "items": {"type": "string"}},
         "intent_docs": {"type": "array", "items": {"type": "string"}},
-    },
-}
-
-
-# The one investigation also returns guidelines alongside the recon facts.
-DISCOVERY_SCHEMA: dict[str, Any] = {
-    **RECON_SCHEMA,
-    "required": [*RECON_SCHEMA["required"], "guidelines"],
-    "properties": {
-        **RECON_SCHEMA["properties"],
         "guidelines": {"type": "array", "items": {"type": "string"}},
     },
 }
@@ -100,9 +87,37 @@ def _sample_paths(paths: list[str], limit: int) -> list[str]:
 def _build_discovery_prompt(
     repo: Path, services: list[Service], groups: list[PartitionGroup], tracked: list[str],
 ) -> str:
+    service_lines = "\n".join(
+        f"- {service.name}: {(repo / service.root).as_posix()}" for service in services
+    )
+    audited_roots = sorted(
+        {root for group in groups for root in group.roots if root != "."}
+    )
+    root_list = ", ".join(f"`{root}`" for root in audited_roots)
     sample = _sample_paths(tracked, 500)
     sample_block = "\n".join(f"- {path}" for path in sample) or "- (no tracked files)"
-    return _build_recon_prompt(repo, services, groups) + f"""
+    return f"""IMPROVE_RECON
+
+{UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY}
+
+Read the repository at {repo} without modifying it. Return structured
+reconnaissance facts only:
+
+- languages and frameworks in active use;
+- {RECON_COMMAND_CONTRACT_BULLET}
+- conventions that implementation plans must preserve;
+- intent documents such as README, roadmap, ADR, and architecture files.
+
+Services:
+{service_lines or "- repository root"}
+
+Audited subtrees ({len(audited_roots)}): {root_list or "the repository root"}.
+Return the per-subtree build, test, and lint commands for these too, not only
+the repository-wide ones: set each command's `working_directory` to the
+directory it actually runs in, and set `applicability.scope` to
+`in-scope-paths` naming the subtrees it governs whenever it does not genuinely
+govern the whole repository.
+
 Combined repository discovery (survey and reconnaissance in one investigation):
 Survey the repository's steady-state conventions as well as reconnaissance facts.
 Read root and applicable nested AGENTS.md / CLAUDE.md and house-style configuration.
@@ -127,42 +142,6 @@ This Improve snapshot permits only Read/Glob/Grep inspection tools; Bash and
 command execution are unavailable. The shell examples above describe search scope
 only: reuse the host inventory, use scoped Glob and Grep on explicit regular files,
 and do not execute helper, Git, or discovered commands.
-"""
-
-
-def _build_recon_prompt(
-    repo: Path,
-    services: list[Service],
-    groups: list[PartitionGroup],
-) -> str:
-    service_lines = "\n".join(
-        f"- {service.name}: {(repo / service.root).as_posix()}" for service in services
-    )
-    audited_roots = sorted(
-        {root for group in groups for root in group.roots if root != "."}
-    )
-    root_list = ", ".join(f"`{root}`" for root in audited_roots)
-    return f"""IMPROVE_RECON
-
-{UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY}
-
-Read the repository at {repo} without modifying it. Return structured
-reconnaissance facts only:
-
-- languages and frameworks in active use;
-- {RECON_COMMAND_CONTRACT_BULLET}
-- conventions that implementation plans must preserve;
-- intent documents such as README, roadmap, ADR, and architecture files.
-
-Services:
-{service_lines or "- repository root"}
-
-Audited subtrees ({len(audited_roots)}): {root_list or "the repository root"}.
-Return the per-subtree build, test, and lint commands for these too, not only
-the repository-wide ones: set each command's `working_directory` to the
-directory it actually runs in, and set `applicability.scope` to
-`in-scope-paths` naming the subtrees it governs whenever it does not genuinely
-govern the whole repository.
 """
 
 
@@ -231,21 +210,18 @@ def _host_enumerated_commands(
     return len(candidates), validated, errors
 
 
-async def _step_recon(ctx: FlowContext) -> Stop | None:
+async def _step_recon(run: ImproveRun) -> Stop | None:
     """Enumerate services, inspect repository conventions, and detect stacks."""
-    target = _audit_repo(ctx)
-    directory: Path = ctx.data["improve_dir"]
-    description_mode = ctx.config.improve_plan_description is not None
-    branch_focus = ctx.config.improve_focus == "branch"
-    if (
-        branch_focus
-        and ctx.work.head_branch is not None
-        and ctx.work.head_branch == ctx.work.base_branch
-    ):
+    target = run.audit_repo
+    directory = run.improve_dir
+    work, improve_config, scope = run.session.work, run.session.repo.improve, run.mode.scope
+    description_mode = run.description is not None
+    branch_focus = run.branch_focus
+    if branch_focus and work.head_branch is not None and work.head_branch == work.base_branch:
         print_error(
             console,
             "Branch Focus Requires a Feature Branch",
-            f"cwd is on the base branch {ctx.work.base_branch!r} -- "
+            f"cwd is on the base branch {work.base_branch!r} -- "
             "there are no branch changes to audit.\n"
             "Check out a feature branch and re-run, or run a full improve "
             "audit without --focus branch.",
@@ -254,38 +230,22 @@ async def _step_recon(ctx: FlowContext) -> Stop | None:
 
     branch_diff = ""
     if branch_focus:
-        audit = ctx.audit_workspace
-        if audit is None or audit.branch_base_sha is None or ctx.work.head_sha is None:
+        audit = run.session.audit_workspace
+        if audit is None or audit.branch_base_sha is None or work.head_sha is None:
             raise RuntimeError("branch-focus improve has no pinned audit diff base")
-        branch_diff = git_ops.diff(
-            target,
-            audit.branch_base_sha,
-            head=ctx.work.head_sha,
-        )
+        branch_diff = git_ops.diff(target, audit.branch_base_sha, head=work.head_sha)
     branch_files = _diff_changed_files(branch_diff) if branch_focus else []
     if branch_focus:
         # Branch focus needs every category over one small diff. The requested
         # tier still owns concurrency, confidence filtering, finding caps, and
         # audit depth; audit/vet apply their backend limit when dispatching.
-        requested: EffortTier = ctx.data["effort_tier"]
-        ctx.data["effort_tier"] = replace(requested, categories=None)
+        run.tier = replace(run.tier, categories=None)
 
-    all_services = (
-        []
-        if description_mode
-        else enumerate_services(
-            target,
-            ctx.config.file_config or DaydreamFileConfig(),
-        )
-    )
+    all_services = [] if description_mode else enumerate_services(target, improve_config.service_roots)
     services = all_services
-    if ctx.config.improve_scope and not description_mode:
+    if scope and not description_mode:
         try:
-            services = filter_scope(
-                services,
-                ctx.config.improve_scope,
-                (ctx.config.file_config or DaydreamFileConfig()).improve_service_groups,
-            )
+            services = filter_scope(services, scope, improve_config.service_groups)
         except ValueError as exc:
             print_error(console, "Invalid Improve Scope", str(exc))
             return Stop(1)
@@ -294,7 +254,7 @@ async def _step_recon(ctx: FlowContext) -> Stop | None:
     if branch_focus:
         services = audit_scope._services_for_files(services, tuple(branch_files))
 
-    ctx.data["branch_diff"] = branch_diff
+    run.recon.branch_diff = branch_diff
 
     # Survey remains repository-wide even for branch/scoped/description runs.
     # Reuse this inventory for partitioning instead of having repo_scan query it.
@@ -313,11 +273,11 @@ async def _step_recon(ctx: FlowContext) -> Stop | None:
     if not description_mode:
         tracked = branch_files if branch_focus else repository_files
         stacks = detect_stacks(tracked, target_dir=target)
-        if ctx.config.improve_scope:
+        if scope:
             stacks = audit_scope._stacks_for_services(stacks, services)
             tracked = sorted({path for stack in stacks for path in stack.files})
         partitions, groups, omissions = audit_scope._partition_repository(
-            ctx,
+            run,
             tracked,
             services,
             stacks,
@@ -329,7 +289,7 @@ async def _step_recon(ctx: FlowContext) -> Stop | None:
             phase=trajectory.DaydreamPhase.RECON,
         )
 
-    backend = ctx.backend_for("recon")
+    backend = run.session.backend_for("recon")
     async with trajectory.phase_scope(trajectory.DaydreamPhase.RECON, stage="combined"):
         recon, _, _ = await run_agent(
             backend,
@@ -380,7 +340,6 @@ async def _step_recon(ctx: FlowContext) -> Stop | None:
 
     recon_data: dict[str, Any] = {
         "artifact_type": "daydream.improve-recon",
-        "discovery_mode": "combined",
         **model_fields,
         "commands": valid_commands,
         "command_rejections": [
@@ -427,11 +386,8 @@ async def _step_recon(ctx: FlowContext) -> Stop | None:
             ".daydream/improve/recon.json under `command_rejections`.",
         )
 
-    ctx.data["all_services"] = all_services
-    ctx.data["services"] = services
-    ctx.data["recon"] = recon_data
-    ctx.data["stacks"] = stacks
-    ctx.data["partitions"] = partitions
-    ctx.data["partition_groups"] = groups
-    ctx.data["partition_omissions"] = omissions
+    run.recon = replace(
+        run.recon, facts=recon_data, services=services, all_services=all_services, stacks=stacks,
+        partitions=partitions, groups=groups, omissions=omissions,
+    )
     return None

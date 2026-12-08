@@ -33,6 +33,7 @@ import pytest
 from daydream.backends import (
     AUDIT_ROOT_ISOLATION,
     AgentEvent,
+    InputTransport,
     ResultEvent,
     TextEvent,
 )
@@ -205,6 +206,7 @@ class ImproveStubBackend:
     """Backend stub for improve-flow tests."""
 
     model = "mock-model"
+    input_transport = InputTransport.EXACT_PATHS
 
     def __init__(
         self, target: Path, *, n_findings: int | None = None, fanout_concurrency: int = 4,
@@ -678,16 +680,17 @@ def install_improve_stub(
 
 
 def install_capable_improve_backend(monkeypatch: pytest.MonkeyPatch, backend: _ImproveBackendT,) -> _ImproveBackendT:
-    """Bind an existing host-controlled fake to the runner's audit boundary."""
+    """Bind an existing host-controlled fake to the run session's audit boundary."""
 
     def _factory(*args: Any, **kwargs: Any) -> ImproveStubBackend:
         audit_root = kwargs.get("audit_root")
         backend.audit_root = audit_root
         backend.audit_outward_symlinks = kwargs.get("audit_outward_symlinks", frozenset())
         backend.audit_root_isolation = (AUDIT_ROOT_ISOLATION if audit_root is not None else None)
+        backend.input_transport = InputTransport.EXACT_PATHS if audit_root is None else InputTransport.INLINE
         return backend
 
-    monkeypatch.setattr("daydream.runner.create_backend", _factory)
+    monkeypatch.setattr("daydream.run_session.create_backend", _factory)
     return backend
 
 

@@ -23,7 +23,7 @@ from daydream.committed_review import CommittedReviewRequest, run_committed_revi
 from daydream.dataset import LocalRecordStore
 from daydream.review_profile import build_default_profile
 from daydream.reviews.identity import finding_marker
-from daydream.run_config import RunConfig
+from daydream.run_spec import RunSpec
 from daydream.trajectory import RUN_DOCUMENT_NAME
 from tests.harness.dataset import read_records
 from tests.harness.fake_gh import FakeGh
@@ -73,7 +73,7 @@ def transport(fake_gh: FakeGh, feature_branch_repo: Path, monkeypatch: pytest.Mo
     monkeypatch.setenv("GITHUB_TOKEN", "ambient-alternate-token")
     monkeypatch.setenv("DAYDREAM_APP_ID", "42")
     monkeypatch.setenv("DAYDREAM_APP_PRIVATE_KEY", generate_rsa_pem())
-    monkeypatch.setattr("daydream.runner.create_backend", lambda *args, **kwargs: StubBackend(feature_branch_repo))
+    monkeypatch.setattr("daydream.run_session.create_backend", lambda *args, **kwargs: StubBackend(feature_branch_repo))
     return boundary
 
 
@@ -211,7 +211,7 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     # The second claim sits on a line that only the base side has.
     stub.review_claims = [{"title": "Sample issue", "file": "main.py", "line": 1, "severity": "high"},
                           {"title": "Removed return", "file": "main.py", "line": 2, "side": "old", "severity": "low"}]
-    monkeypatch.setattr("daydream.runner.create_backend", lambda *a, **kw: stub)
+    monkeypatch.setattr("daydream.run_session.create_backend", lambda *a, **kw: stub)
     output = tmp_path / RUN_DOCUMENT_NAME
     store = LocalRecordStore(tmp_path / "records")
     assert _run(repo, output, "--comment", "--branch", "requested", "--base", "main", "--approve-on-clean",
@@ -268,7 +268,7 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     # The standalone program plans the same change exactly as the flow's review step did.
     git(repo, "checkout", "requested")
     standalone = asyncio.run(run_committed_review(CommittedReviewRequest(
-        repo, base, config=RunConfig(output_mode="review")))).to_dict()
+        repo, base, spec=RunSpec()))).to_dict()
     # Durations carved from the monotonic clock differ by rounding alone.
     assert standalone["settings"]["limits"] == pytest.approx(sealed["settings"]["limits"])
     unbound = {"historical_context", "limits"}

@@ -1,10 +1,11 @@
-"""Injected execution factories exercised through a real custom flow."""
+"""Injected execution factories exercised through a real review."""
 
 from __future__ import annotations
 
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -12,44 +13,22 @@ import pytest
 
 from daydream import git_ops, runner
 from daydream.backends import BackendExecutionInput
-from daydream.config_file import DaydreamFileConfig
 from daydream.github_app import GitHubExecutionInput
-from daydream.run_config import RunConfig
+from daydream.run_session import BackendInputs
+from daydream.run_spec import EvidenceOptions, ModelChoice, RunSpec
 from daydream.trajectory import RUN_DOCUMENT_NAME
-from tests.conftest import ExtDir
-from tests.harness.backend import ScriptedBackend
+from tests.harness.stub_backend import StubBackend
 
 
-async def test_runner_injected_execution_reaches_a_real_custom_flow_with_one_backend_per_phase(
-    improve_monorepo_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext_dir: ExtDir,
+async def test_runner_injected_execution_reaches_a_real_review_with_one_backend_per_phase(
+    deep_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
 ) -> None:
     """An injected execution input owns every created backend and GitHub call, bypassing ambient App env.
 
     A phase's backend is created once and reused by every turn; the private key never reaches the trajectory.
     """
-    repo = improve_monorepo_target
+    repo = deep_target
     backend_name, login = "claude", "execution-owner"
-    ext_dir.write_module(
-        "from daydream.agent import run_agent\n"
-        "from daydream.extensions import FlowStep\n"
-        "from daydream.trajectory import DaydreamPhase\n"
-        "async def probe(ctx):\n"
-        "    phase = 'arbiter'\n"
-        "    first = ctx.backend_for(phase)\n"
-        "    assert first is ctx.backend_for(phase)\n"
-        f"    assert ctx.config.identity == ctx.run_context.github_identity.login == {login!r}\n"
-        "    assert ctx._backend_factory is not None\n"
-        "    assert '_backend_factory' not in repr(ctx)\n"
-        "    assert 'github_execution' not in repr(ctx)\n"
-        "    for turn in ('first', 'again'):\n"
-        "        backend = ctx.backend_for(phase)\n"
-        "        assert backend is first\n"
-        "        await run_agent(backend, ctx.work.repo, 'FACTORY_TURN_' + turn, "
-        "phase=DaydreamPhase.REVIEW)\n"
-        "def register(registry):\n"
-        "    registry.register_phase(FlowStep(name='factory-probe', run=probe))\n"
-        "    registry.set_flow('factory-probe', ['factory-probe'])\n"
-    )
     source = {
         "PATH": os.environ["PATH"], "HOME": str(tmp_path / "execution-home"),
         "ANTHROPIC_API_KEY": "factory-owned-private-key", "DAYDREAM_PI_RETRY_ATTEMPTS": "0",
@@ -58,7 +37,7 @@ async def test_runner_injected_execution_reaches_a_real_custom_flow_with_one_bac
     github_input = GitHubExecutionInput(
         git_ops.StaticGitHubAuth({ "PATH": os.environ["PATH"], "HOME": source["HOME"], })
     )
-    execution = runner.RunnerExecutionInput(backend_input, github_input)
+    execution = runner.RunnerExecutionInput(BackendInputs(backend_input), github_input)
     created: list[Any] = []
     github_environments: list[dict[str, str] | None] = []
     real_subprocess_run = subprocess.run
@@ -74,30 +53,28 @@ async def test_runner_injected_execution_reaches_a_real_custom_flow_with_one_bac
     ) -> Any:
         assert (name, model, audit_root) == (backend_name, "factory-model", None)
         assert execution_input is backend_input
-        backend: Any = ScriptedBackend(model=model, reasoning_effort=kwargs.get("reasoning_effort"))
+        backend: Any = StubBackend(repo, model=model or "")
+        backend.reasoning_effort = kwargs.get("reasoning_effort")
         backend.retry_policy = execution_input.retry_policy
         created.append(backend)
         return backend
     monkeypatch.setattr(subprocess, "run", github_subprocess)
-    monkeypatch.setattr(runner, "create_backend", create_backend)
+    monkeypatch.setattr("daydream.run_session.create_backend", create_backend)
     # An injected GitHub capability must bypass ambient App validation/mint.
     monkeypatch.setenv("DAYDREAM_APP_ID", "malformed-parent-app-id")
     monkeypatch.setenv("DAYDREAM_APP_PRIVATE_KEY", "parent-private-key")
-    config = RunConfig(
-        target=str(repo), flow_name="factory-probe", base="main", backend=backend_name, model="factory-model",
-        non_interactive=True, output_mode="loop", file_config=DaydreamFileConfig(),
-        trajectory_path=tmp_path / RUN_DOCUMENT_NAME,
+    spec = make_spec(
+        repo, models=ModelChoice(backend=backend_name, model="factory-model"),
+        evidence=EvidenceOptions(trajectory_path=tmp_path / RUN_DOCUMENT_NAME),
     )
     result = await runner.run(
-        config, execution=execution, private_base=tmp_path / "private",
+        spec, execution=execution, private_base=tmp_path / "private",
     )
     assert result == 0
-    assert config.pr_repo is None
-    assert created and any(backend.calls for backend in created)
     assert github_environments == [github_input.auth.environment_for_request()]
-    assert [(backend.reasoning_effort, backend.prompts) for backend in created] == [
-        (None, ['FACTORY_TURN_first', 'FACTORY_TURN_again'])]
-    assert all(call['cwd'] == repo for backend in created for call in backend.calls)
+    # Every phase resolves to one key, so one backend serves every turn of the run.
+    assert len(created) == 1 and created[0].calls
+    assert created[0].reasoning_effort is None
     trajectory = (tmp_path / RUN_DOCUMENT_NAME).read_text()
     assert "factory-owned-private-key" not in trajectory
     assert "parent-private-key" not in trajectory

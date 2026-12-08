@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
     from daydream.backends import Backend
     from daydream.github_app import GitHubIdentity
+    from daydream.hooks import Hooks
     from daydream.outage_circuit import OutageCircuit
     from daydream.review_result import FinalizedReview
 
@@ -47,18 +48,21 @@ _current_context: ContextVar[RunContext | None] = ContextVar(
 
 
 class RunContext:
-    """Own the immutable policy, active backends, and outage circuit for one run."""
+    """Own the immutable policy, hooks, active backends, and outage circuit for one run."""
 
-    __slots__ = ("_policy", "_run_token", "github_identity", "review_result_handler",
+    __slots__ = ("_policy", "_run_token", "github_identity", "review_result_handler", "hooks",
                  "_outage_circuit", "_circuit_lock", "_used_backends")
 
     def __init__(
         self, policy: InteractionPolicy, *, github_identity: GitHubIdentity | None = None,
         review_result_handler: Callable[[FinalizedReview], None] | None = None,
+        hooks: Hooks | None = None,
     ) -> None:
         from daydream.github_app import GitHubIdentity
+        from daydream.hooks import Hooks
 
         self._policy = policy
+        self.hooks = hooks if hooks is not None else Hooks()
         self._run_token = object()
         self.github_identity = github_identity if github_identity is not None else GitHubIdentity("unknown")
         self.review_result_handler = review_result_handler

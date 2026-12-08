@@ -22,7 +22,6 @@ from daydream.deep.detection import GENERIC_STACK
 from daydream.deep.diagram_types import CandidateRoot, DiagramThresholds
 from daydream.deep.framework_detection import JS_SOURCE_SUFFIXES
 from daydream.repository_paths import is_test_path
-from daydream.services import RepoRootPolicy, ServiceMatch, owning_services
 from daydream.tree_sitter_index import (
     branch_statement_lines,
     definitions_in_file,
@@ -114,14 +113,8 @@ def _code_files(stacks: list[StackAssignment], changed_files: list[str]) -> list
 
 def _owning_service(path: str, services: list[Service]) -> Service | None:
     """Return the deepest service owning ``path``, skipping a repo-root service."""
-    owners = owning_services(
-        path,
-        services,
-        match=ServiceMatch.DEEPEST,
-        repo_root=RepoRootPolicy.SKIP,
-        match_root_equal=True,
-    )
-    return owners[0] if owners else None
+    owners = (service for service in services if service.root.as_posix() != "." and service.contains(path))
+    return max(owners, key=lambda service: len(service.root.parts), default=None)
 
 
 def _module_of(path: str, services: list[Service]) -> str:

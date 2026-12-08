@@ -27,11 +27,7 @@ from daydream.phases.test_evidence import (
     test_command_fact,
 )
 from daydream.run_context import resolve_run_context
-from daydream.test_execution import (
-    MissingTestCommandError,
-    TestExecutionIdentity,
-    TestRecipe,
-)
+from daydream.test_execution import MissingTestCommandError, TestExecutionIdentity, TestPolicy, TestRecipe
 from daydream.trajectory import (
     DaydreamPhase,
     host_phase_scope,
@@ -210,7 +206,7 @@ def _reuse_or_report(
 
 async def _validate_declined_fixes(
     work: WorkContext,
-    config: Any,
+    config: TestPolicy,
     *,
     recipe: TestRecipe | None = None,
     evidence: TestAttemptEvidence | None = None,
@@ -261,14 +257,6 @@ class PushReceipt:
     pushed_repository: str | None
 
 
-@dataclass(frozen=True)
-class CommitPushResult:
-    """Host commit result and optional verified push receipt."""
-
-    committed: bool
-    push: PushReceipt | None
-
-
 class PushAttemptError(GitError):
     """A push or its exact remote-ref verification failed."""
 
@@ -302,15 +290,15 @@ async def _do_commit(
     push: bool = False,
     interactive: bool = False,
     items: list[dict[str, Any]] | None = None,
-    config: Any = None,
+    config: TestPolicy,
     retained_paths: frozenset[str] | None = None,
     retained_states: tuple[git_ops.GitPathState, ...] | None = None,
     initial_index: git_ops.IndexSnapshot | None = None,
     recipe: TestRecipe | None = None,
     evidence: TestAttemptEvidence | None = None,
     retained_tree_key: str | None = None,
-) -> CommitPushResult:
-    """Commit exactly the retained, tested tree through ordinary repository hooks.
+) -> PushReceipt | None:
+    """Commit exactly the retained, tested tree through ordinary repository hooks; return the verified push.
 
     The three retained-tree arguments are required when committing. The index
     must still match its empty pre-run snapshot; staging and post-hook checks
@@ -342,7 +330,7 @@ async def _do_commit(
                 evidence=evidence,
                 retained_tree_key=retained_tree_key,
             )
-            return CommitPushResult(committed=False, push=None)
+            return None
 
     if retained_paths is None or retained_states is None or initial_index is None:
         raise TypeError("retained_paths, retained_states, and initial_index are required for committing")
@@ -364,7 +352,7 @@ async def _do_commit(
     )
     if not staged_states:
         ui.print_info(agent.console, "Nothing to commit — no daydream changes")
-        return CommitPushResult(committed=False, push=None)
+        return None
 
     def _verify_strict(checked: str) -> None:
         assert retained_paths is not None
@@ -410,62 +398,60 @@ async def _do_commit(
                 )
         _verify_strict("post-hook")
 
-    push_receipt: PushReceipt | None = None
-    if push:
-        # The push + remote verification is its own trajectory phase
-        # (issue #726 task 12).
-        async with host_phase_scope(DaydreamPhase.PUSH):
-            remote = "origin"
-            branch = git_ops.current_branch(work.repo)
-            if branch is None:
-                raise GitError(
-                    f"Cannot push: {work.repo} is in a detached-HEAD state "
-                    "with no current branch"
-                )
-            sha = git_ops.head_sha(work.repo)
-            raw_remote = git_ops.remote_url(work.repo, remote)
-            pushed_repository = None
-            if raw_remote is not None:
-                normalized_repository = normalize_remote_url(raw_remote)[0]
-                if normalized_repository is not None:
-                    pushed_repository = normalized_repository.lower()
-            attempted = PushReceipt(
-                remote=remote,
-                branch=branch,
-                sha=sha,
-                pushed_repository=pushed_repository,
+    if not push:
+        return None
+    # The push + remote verification is its own trajectory phase
+    # (issue #726 task 12).
+    async with host_phase_scope(DaydreamPhase.PUSH):
+        remote = "origin"
+        branch = git_ops.current_branch(work.repo)
+        if branch is None:
+            raise GitError(
+                f"Cannot push: {work.repo} is in a detached-HEAD state "
+                "with no current branch"
             )
-            try:
-                git_ops.push_branch(work.repo, branch, remote=remote)
-                if (
-                    git_ops.current_branch(work.repo) != branch
-                    or git_ops.head_sha(work.repo) != sha
-                    or git_ops.remote_url(work.repo, remote) != raw_remote
-                ):
-                    raise GitError(
-                        "Push verification failed: local branch, HEAD, or configured "
-                        "remote URL changed during the push"
-                    )
-                # Success requires the remote to actually hold the exact SHA
-                # captured before push.
-                if not git_ops.remote_contains_commit(
-                    work.repo, branch, sha, remote=remote
-                ):
-                    raise GitError(
-                        f"Push verification failed: remote {remote!r} does not report "
-                        f"refs/heads/{branch} at {sha} after the push"
-                    )
-            except GitError as exc:
-                raise PushAttemptError(str(exc), receipt=attempted) from exc
-            push_receipt = attempted
-
-    return CommitPushResult(committed=True, push=push_receipt)
+        sha = git_ops.head_sha(work.repo)
+        raw_remote = git_ops.remote_url(work.repo, remote)
+        pushed_repository = None
+        if raw_remote is not None:
+            normalized_repository = normalize_remote_url(raw_remote)[0]
+            if normalized_repository is not None:
+                pushed_repository = normalized_repository.lower()
+        attempted = PushReceipt(
+            remote=remote,
+            branch=branch,
+            sha=sha,
+            pushed_repository=pushed_repository,
+        )
+        try:
+            git_ops.push_branch(work.repo, branch, remote=remote)
+            if (
+                git_ops.current_branch(work.repo) != branch
+                or git_ops.head_sha(work.repo) != sha
+                or git_ops.remote_url(work.repo, remote) != raw_remote
+            ):
+                raise GitError(
+                    "Push verification failed: local branch, HEAD, or configured "
+                    "remote URL changed during the push"
+                )
+            # Success requires the remote to actually hold the exact SHA
+            # captured before push.
+            if not git_ops.remote_contains_commit(
+                work.repo, branch, sha, remote=remote
+            ):
+                raise GitError(
+                    f"Push verification failed: remote {remote!r} does not report "
+                    f"refs/heads/{branch} at {sha} after the push"
+                )
+        except GitError as exc:
+            raise PushAttemptError(str(exc), receipt=attempted) from exc
+    return attempted
 
 
 async def phase_commit_push(
     work: WorkContext,
     *,
-    config: Any = None,
+    config: TestPolicy,
     items: list[dict[str, Any]] | None = None,
     retained_paths: frozenset[str] | None = None,
     retained_states: tuple[git_ops.GitPathState, ...] | None = None,
@@ -485,7 +471,7 @@ async def phase_commit_push(
     """
     agent.console.print()
     ui.print_info(agent.console, "Committing and pushing changes...")
-    result = await _do_commit(
+    receipt = await _do_commit(
         work, push=True, interactive=True,
         config=config,
         items=items,
@@ -496,9 +482,9 @@ async def phase_commit_push(
         evidence=evidence,
         retained_tree_key=retained_tree_key,
     )
-    if result.push is not None:
+    if receipt is not None:
         ui.print_success(agent.console, "Changes pushed; verifying remote CI...")
-    return result.push
+    return receipt
 
 
 def build_commit_message(

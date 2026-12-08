@@ -3,19 +3,17 @@ import hashlib
 import json
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import anyio
 import pytest
 
-from daydream import git_ops, runner as runner_module
-from daydream.backends import AgentEvent, Backend, ResultEvent, TextEvent
+from daydream import git_ops, run_session as run_session_module
+from daydream.backends import AUDIT_ROOT_ISOLATION, AgentEvent, AuditIsolationError, Backend, ResultEvent, TextEvent
 from daydream.backends.claude import ClaudeBackend
 from daydream.config import AUDIT_CATEGORIES, EFFORT_TIERS, PHASE_DEFAULT_MODELS, VET_BATCH_MAX_FINDINGS
-from daydream.config_file import DaydreamFileConfig, load_file_config
 from daydream.deep.detection import StackAssignment
-from daydream.extensions.loader import build_registry
-from daydream.flows.engine import FlowContext
 from daydream.git_ops import GitError, head_sha
 from daydream.improve import authoring
 from daydream.improve.audit import (
@@ -26,7 +24,7 @@ from daydream.improve.audit_scope import (
     _stacks_for_services,
     _stamp_finding,
 )
-from daydream.improve.context import _audit_repo
+from daydream.improve.orchestrator import preflight_audit_isolation
 from daydream.improve.partition import Partition
 from daydream.improve.planning import (
     _step_write_plans,
@@ -36,11 +34,27 @@ from daydream.improve.prompts import (
     build_audit_prompt,
 )
 from daydream.improve.recon import _host_enumerated_commands
+from daydream.improve.state import ImproveRun
 from daydream.prompts.grounding import (
     REPOSITORY_SEARCH_GUIDANCE,
 )
+from daydream.repo_config import RepoConfig
 from daydream.review_budget import StopRecord
-from daydream.run_config import RunConfig
+from daydream.review_profile import ResolvedProfile, build_default_profile
+from daydream.run_session import BackendPool, RunSession
+from daydream.run_spec import (
+    ImproveAuditMode,
+    ImproveMode,
+    ImprovePlanMode,
+    Interactive,
+    LocalRepo,
+    ModelChoice,
+    ModelPolicy,
+    PinnedRepo,
+    Presentation,
+    RunSpec,
+    Unattended,
+)
 from daydream.runner import run
 from daydream.services import Service, enumerate_services
 from daydream.workspace import AuditWorkspace, WorkContext
@@ -67,7 +81,6 @@ from tests.harness.trajectory import (
     root_trajectory as _root_run_trajectory,
 )
 
-MakeConfig = Callable[..., RunConfig]
 
 @pytest.fixture
 def stub(improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch) -> ImproveStubBackend:
@@ -76,14 +89,14 @@ def stub(improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch) -> Impr
 
 def _record_phase_tiers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give each resolved phase backend its own (model, reasoning_effort) while sharing the call log."""
-    shared_factory = cast(Callable[..., ImproveStubBackend], getattr(runner_module, "create_backend"))
+    shared_factory = cast(Callable[..., ImproveStubBackend], getattr(run_session_module, "create_backend"))
 
-    def _per_phase(*args: Any, **kwargs: Any) -> ImproveStubBackend:
-        backend = copy.copy(shared_factory(*args, **kwargs))
-        backend.model, backend.reasoning_effort = kwargs["model"], kwargs["reasoning_effort"]
+    def _per_phase(name: str, model: str, **kwargs: Any) -> ImproveStubBackend:
+        backend = copy.copy(shared_factory(name, model, **kwargs))
+        backend.model, backend.reasoning_effort = model, kwargs["reasoning_effort"]
         return backend
 
-    monkeypatch.setattr(runner_module, "create_backend", _per_phase)
+    monkeypatch.setattr(run_session_module, "create_backend", _per_phase)
 
 
 def _tiers_by_marker(calls: list[dict[str, Any]]) -> dict[str, set[tuple[str, str | None]]]:
@@ -99,21 +112,26 @@ def _load_improve_json(repo: Path, name: str) -> dict[str, Any]:
 def _plan_write_diagnostics(repo: Path) -> dict[str, Any]:
     return _load_improve_json(repo, "plan-write-diagnostics.json")
 
-def _flow_context_with_audit_root(root: Path, *, audit_repo: Path,) -> FlowContext:
-    work = WorkContext(
+def _improve_run(root: Path, *, audit_repo: Path, work: WorkContext | None = None) -> ImproveRun:
+    """An audit run whose session is bound to ``audit_repo``; backends resolve through the session seam."""
+    work = work or WorkContext(
         repo=root, source=root, base_branch="main", base_sha="1" * 40, head_branch="feature", head_sha="2" * 40,
         is_ephemeral=False, run_id="run-1",
     )
-    boundary = AuditWorkspace(repo=audit_repo, outward_symlinks=frozenset())
-    return FlowContext(config=RunConfig(target=str(root), flow_name="improve"), work=work, registry=build_registry(),
-        audit_workspace=boundary,
+    mode = ImproveAuditMode()
+    session = RunSession(
+        spec=RunSpec(mode=mode), repo=RepoConfig(), work=work,
+        profile=ResolvedProfile(build_default_profile(), "default"),
+        backends=BackendPool(ModelPolicy(ModelChoice(), RepoConfig())),
+        audit_workspace=AuditWorkspace(repo=audit_repo, outward_symlinks=frozenset()),
     )
+    return ImproveRun(session=session, mode=mode, improve_dir=root / ".daydream" / "improve",
+        tier=EFFORT_TIERS["standard"])
 
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_unsupported_improve_backend_fails_atomic_preflight(
     improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    make_config: MakeConfig,
 ) -> None:
     execute_calls: list[str] = []
 
@@ -123,10 +141,10 @@ async def test_unsupported_improve_backend_fails_atomic_preflight(
         yield TextEvent(text="UNEXPECTED_CLAUDE_EXECUTION")
 
     monkeypatch.setattr(ClaudeBackend, "execute", _execute_canary)
-    file_config = DaydreamFileConfig(phases={"recon": {"backend": "codex"}})
+    _append_improve_config(improve_monorepo_target, '\n[tool.daydream.phases.recon]\nbackend = "codex"\n')
     before_head = head_sha(improve_monorepo_target)
     before_status = _git_status_porcelain(improve_monorepo_target)
-    code = await _run_improve(make_config, improve_monorepo_target, file_config=file_config)
+    code = await _run_improve(improve_monorepo_target)
     output = capsys.readouterr().out
     assert code == 1
     assert execute_calls == []
@@ -202,7 +220,6 @@ def test_improve_cli_discovers_nested_workspace_and_preserves_downstream_facts(
     assert command["applicability"]["scope"] == {"kind": "in-scope-paths", "paths": ["platform/payments/ui"]}
     assert command["evidence"]["source_path"] == "platform/payments/ui/package.json"
     assert command["evidence"]["kind"] == "host-derived"
-    assert recon["discovery_mode"] == "combined"
     nested_guidance = "Preserve payment accessibility conventions. (source: platform/payments/ui/AGENTS.md)"
     assert nested_guidance in recon["guidelines"]
     for marker in ("audit", "plan-writer"):
@@ -229,8 +246,7 @@ def test_improve_cli_discovers_nested_workspace_and_preserves_downstream_facts(
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_improve_git_environment_refusal_names_key_without_value(
-    improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    make_config: MakeConfig, tmp_path: Path,
+    improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path,
 ) -> None:
     repo = improve_monorepo_target
     private_config = tmp_path / "PRIVATE_ENV_VALUE_SENTINEL"
@@ -241,7 +257,7 @@ async def test_improve_git_environment_refusal_names_key_without_value(
     before_status = _git_status_porcelain(repo)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", private_value)
 
-    code = await _run_improve(make_config, repo)
+    code = await _run_improve(repo)
     captured = capsys.readouterr()
     output = captured.out + captured.err
 
@@ -323,7 +339,7 @@ def _make_unborn_improve_repo(tmp_path: Path) -> Path:
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_full_improve_denies_glob_through_inward_then_outward_symlink(
-    improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, make_config: MakeConfig, tmp_path: Path,
+    improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     repo = improve_monorepo_target
     outside = tmp_path / "private outside"
@@ -338,7 +354,7 @@ async def test_full_improve_denies_glob_through_inward_then_outward_symlink(
     before_head = head_sha(repo)
     before_status = _git_status_porcelain(repo)
     backend = install_capable_improve_backend(monkeypatch, _SymlinkGuardBackend(repo))
-    code = await _run_improve(make_config, repo)
+    code = await _run_improve(repo)
 
     assert code == 0
     assert backend.glob_denied is True
@@ -352,7 +368,7 @@ async def test_full_improve_denies_glob_through_inward_then_outward_symlink(
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_full_improve_uses_independent_unborn_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_config: MakeConfig,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = _make_unborn_improve_repo(tmp_path)
     before_patch = git_ops.staged_patch(repo)
@@ -360,7 +376,7 @@ async def test_full_improve_uses_independent_unborn_snapshot(
     backend = install_capable_improve_backend(monkeypatch, _UnbornAuditBackend(repo))
     backend.public_evidence.parent.mkdir(parents=True)
     backend.public_evidence.write_bytes(b"earlier")
-    code = await _run_improve(make_config, repo)
+    code = await _run_improve(repo)
 
     assert code == 0
     assert backend.public_visible is True and backend.public_evidence.read_bytes() == b"earlier"
@@ -376,7 +392,7 @@ async def test_full_improve_uses_independent_unborn_snapshot(
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_unborn_improve_cancellation_cleans_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_config: MakeConfig,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = _make_unborn_improve_repo(tmp_path)
     started = anyio.Event()
@@ -400,7 +416,7 @@ async def test_unborn_improve_cancellation_cleans_snapshot(
     )
 
     async with anyio.create_task_group() as tasks:
-        tasks.start_soon(_run_improve, make_config, repo)
+        tasks.start_soon(_run_improve, repo)
         await started.wait()
         tasks.cancel_scope.cancel()
 
@@ -411,29 +427,40 @@ async def test_unborn_improve_cancellation_cleans_snapshot(
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_unborn_commit_anchored_improve_modes_fail_before_backend(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], make_config: MakeConfig,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = _make_unborn_improve_repo(tmp_path)
     factory_calls: list[object] = []
-    monkeypatch.setattr("daydream.runner.create_backend", lambda *args, **kwargs: factory_calls.append((args, kwargs)),)
-    for config_fields, message in (({"improve_focus": "branch"}, "--focus branch requires a commit anchor"),
-            ({"improve_plan_description": "add checks"}, "requires a planned-at commit")):
-        assert await _run_improve(make_config, repo, **config_fields) == 1
+    monkeypatch.setattr("daydream.run_session.create_backend",
+        lambda *args, **kwargs: factory_calls.append((args, kwargs)),)
+    modes: tuple[tuple[ImproveMode, str], ...] = (
+        (ImproveAuditMode(focus="branch"), "--focus branch requires a commit anchor"),
+        (ImprovePlanMode(description="add checks"), "requires a planned-at commit"),
+    )
+    for mode, message in modes:
+        assert await _run_improve(repo, mode) == 1
         assert message in capsys.readouterr().out
     assert factory_calls == []
     assert git_ops.is_unborn_head(repo)
 
-def test_audit_repo_requires_flow_context_boundary_identity(tmp_path: Path) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    audit = tmp_path / "audit"
-    audit.mkdir()
-    context = _flow_context_with_audit_root(source, audit_repo=audit)
-    context.data["audit_repo"] = audit
-    assert _audit_repo(context) == audit
-    context.data["audit_repo"] = tmp_path / "forged"
-    with pytest.raises(RuntimeError, match="audit workspace"):
-        _audit_repo(context)
+def test_improve_backend_preflight_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing or wrong audit capability, or a backend bound to another root, rejects recon."""
+    source, audit, other = tmp_path / "source", tmp_path / "audit", tmp_path / "other"
+    for path in (source, audit, other):
+        path.mkdir()
+    session = _improve_run(source, audit_repo=audit).session
+    for capability, bound_root, reason in ((None, audit, "missing_capability"),
+                                           ("wrong-token", audit, "wrong_capability"),
+                                           (AUDIT_ROOT_ISOLATION, other, "wrong_root")):
+        backend = SimpleNamespace(model="mock", audit_root=bound_root)
+        if capability is not None:
+            backend.audit_root_isolation = capability
+        monkeypatch.setattr(run_session_module, "create_backend", lambda *_a, backend=backend, **_kw: backend)
+        session.backends = session.backends.fresh()
+        with pytest.raises(AuditIsolationError) as exc_info:
+            preflight_audit_isolation(session)
+        assert (exc_info.value.backend_name, exc_info.value.phase, exc_info.value.reason) == (
+            "claude", "recon", reason)
 
 @pytest.mark.anyio
 async def test_unborn_plan_write_never_constructs_a_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -446,33 +473,26 @@ async def test_unborn_plan_write_never_constructs_a_writer(tmp_path: Path, monke
         repo=source, source=source, base_branch="trunk", base_sha=None, head_branch="trunk", head_sha=None,
         is_ephemeral=False, run_id="run-unborn",
     )
-    boundary = AuditWorkspace(repo=audit, outward_symlinks=frozenset())
-    context = FlowContext(
-        config=RunConfig(target=str(source), flow_name="improve"), work=work, registry=build_registry(),
-        audit_workspace=boundary,
-    )
-    improve_dir = source / ".daydream" / "improve"
-    improve_dir.mkdir(parents=True)
-    context.data.update({"improve_dir": improve_dir, "selection_mode": "non-interactive-default",
-            "selected_findings": [{"title": f"Finding {index}", "fingerprint": f"fingerprint-{index}",}
-                for index in range(selected_count)
-            ],
-        }
-    )
+    improve_run = _improve_run(source, audit_repo=audit, work=work)
+    improve_run.improve_dir.mkdir(parents=True)
+    improve_run.plans.selection_mode = "non-interactive-default"
+    improve_run.plans.selected = [
+        {"title": f"Finding {index}", "fingerprint": f"fingerprint-{index}"} for index in range(selected_count)
+    ]
 
-    def fail_backend_for(self: FlowContext, phase: str) -> Backend:
-        raise AssertionError(f"backend_for unexpectedly called for {phase}")
+    def fail_create_backend(*args: Any, **_kwargs: Any) -> Backend:
+        raise AssertionError(f"backend unexpectedly constructed: {args}")
 
-    monkeypatch.setattr(FlowContext, "backend_for", fail_backend_for)
+    monkeypatch.setattr(run_session_module, "create_backend", fail_create_backend)
 
-    await _step_write_plans(context)
+    await _step_write_plans(improve_run)
 
-    result = context.data["plan_write"]
+    result = improve_run.plans.write
     assert result["written"] == []
     assert result["skipped"] == []
     assert len(result["failed"]) == selected_count
     assert len(result["diagnostics"]) == selected_count
-    assert context.data["plan_exit_code"] == 1
+    assert improve_run.plans.exit_code == 1
     for entry in [*result["failed"], *result["diagnostics"]]:
         assert "UNBORN_PLAN_ANCHOR_UNAVAILABLE" in json.dumps(entry)
     assert not (source / "daydream_plans").exists()
@@ -540,23 +560,22 @@ def _pin_stack_availability(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     """Use an absent registry so ambient Beagle plugins cannot alter stack availability or group count."""
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config-absent"))
 
-def _append_improve_config(target: Path, body: str) -> DaydreamFileConfig:
-    """Commit repo config and load it through the same parser used before CLI RunConfig construction."""
+def _append_improve_config(target: Path, body: str) -> None:
+    """Commit repository policy where the runner loads it from the target."""
     pyproject = target / "pyproject.toml"
     pyproject.write_text(pyproject.read_text() + body)
     git(target, "add", "pyproject.toml")
-    commit(target, "configure improve partition bounds")
-    return load_file_config(target)
+    commit(target, "configure improve")
 
 
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_audit_dispatch_interval_preserves_isolation_when_all_failed(
-    improve_monorepo_target: Path, stub: ImproveStubBackend, make_config: MakeConfig,
+    improve_monorepo_target: Path, stub: ImproveStubBackend,
 ) -> None:
     stub.fail_categories = set(AUDIT_CATEGORIES)
     stub.recon_output_override = ["not a recon object"]
-    code = await _run_improve(make_config, improve_monorepo_target)
+    code = await _run_improve(improve_monorepo_target)
 
     assert code == 1
     # A malformed recon container is recorded and never stops the audit dispatch.
@@ -593,15 +612,13 @@ def _not_audited_section(report: str) -> str:
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_report_names_unaudited_partitions_and_failed_groups(
-    improve_scaled_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_config: MakeConfig,
+    improve_scaled_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     _pin_stack_availability(monkeypatch, tmp_path)
-    file_config = _append_improve_config(improve_scaled_monorepo_target,
-        "\n[tool.daydream.improve]\nmax-partition-groups = 1\n",
-    )
+    _append_improve_config(improve_scaled_monorepo_target, "\n[tool.daydream.improve]\nmax_partition_groups = 1\n")
     stub = install_improve_stub(monkeypatch, improve_scaled_monorepo_target, n_findings=0)
     stub.fail_categories = {"docs"}
-    code = await _run_improve(make_config, improve_scaled_monorepo_target, file_config=file_config)
+    code = await _run_improve(improve_scaled_monorepo_target)
 
     assert code == 0
     report = improve_artifact(improve_scaled_monorepo_target, "report.md").read_text()
@@ -646,17 +663,15 @@ async def test_report_names_unaudited_partitions_and_failed_groups(
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_vet_dispatch_interval_batch_failure_fails_closed_per_batch(
-    improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_config: MakeConfig,
+    improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     _pin_stack_availability(monkeypatch, tmp_path)
-    file_config = _append_improve_config(improve_monorepo_target,
-        "\n[tool.daydream.improve]\nmax-partition-groups = 1\n",
-    )
+    _append_improve_config(improve_monorepo_target, "\n[tool.daydream.improve]\nmax_partition_groups = 1\n")
     stub = install_improve_stub(monkeypatch, improve_monorepo_target)
     stub.findings_per_category = 45
     stub.vet_reject_titles = {"Security finding 01"}
     stub.fail_vet_titles = {"Security finding 41"}  # the third batch's agent raises
-    code = await _run_improve(make_config, improve_monorepo_target, improve_focus="security", file_config=file_config)
+    code = await _run_improve(improve_monorepo_target, ImproveAuditMode(focus="security"))
 
     assert code == 0
     report = improve_artifact(improve_monorepo_target, "report.md").read_text()
@@ -680,7 +695,7 @@ async def test_vet_dispatch_interval_batch_failure_fails_closed_per_batch(
     assert end["status"] == "partial"
     assert end["reason_code"] == "some_children_failed"
     stub.fail_vet_titles = {f"Security finding {number:02d}" for number in range(1, 46)}
-    code = await _run_improve(make_config, improve_monorepo_target, improve_focus="security", file_config=file_config)
+    code = await _run_improve(improve_monorepo_target, ImproveAuditMode(focus="security"))
     assert code == 1
     assert _load_improve_json(improve_monorepo_target, "vetted-findings.json")["findings"] == []
 
@@ -714,7 +729,6 @@ class _AuditFindingCredentialBackend(ProductionPathBackend):
 @pytest.mark.anyio
 async def test_capable_improve_partial_plan_failure_is_safe_and_publishes_the_rest(
     improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    make_config: MakeConfig,
 ) -> None:
     """One blocked plan keeps planning successful, stays secret-free, and publishes only the landed plan."""
     _force_interactive(monkeypatch)
@@ -736,7 +750,8 @@ async def test_capable_improve_partial_plan_failure_is_safe_and_publishes_the_re
 
     monkeypatch.setattr("daydream.git_ops.gh_issue_create", _create_issue)
 
-    code = await _run_publish(make_config, improve_monorepo_target, non_interactive=False)
+    _append_improve_config(improve_monorepo_target, _PUBLISH_ISSUES)
+    code = await _run_publish(improve_monorepo_target, interactive=True)
     selected = _load_improve_json(improve_monorepo_target, "selected.json")
     publication = _load_improve_json(improve_monorepo_target, "published-issues.json",)
     vetted = _load_improve_json(improve_monorepo_target, "vetted-findings.json")["findings"]
@@ -776,7 +791,7 @@ async def test_capable_improve_partial_plan_failure_is_safe_and_publishes_the_re
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_branch_focus_manifest_retains_deleted_paths_without_reading_missing_files(
-    improve_branch_target: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_config: MakeConfig,
+    improve_branch_target: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     repo = improve_branch_target
     deleted, binary = "web/App.tsx", "web/logo.png"
@@ -812,7 +827,7 @@ async def test_branch_focus_manifest_retains_deleted_paths_without_reading_missi
     before = (head_sha(repo), _git_status_porcelain(repo), git(repo, "ls-files", "--stage"))
     backend = install_capable_improve_backend(monkeypatch, ManifestReadingBackend(repo))
 
-    assert await _run_improve(make_config, repo, improve_focus="branch") == 0
+    assert await _run_improve(repo, ImproveAuditMode(focus="branch")) == 0
 
     assert len(backend.assignment_reads) == len(AUDIT_CATEGORIES)
     ordinary = [".gitmodules", "apps/billing/api.py", regular, linked]
@@ -836,7 +851,7 @@ async def test_branch_focus_manifest_retains_deleted_paths_without_reading_missi
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_branch_fanout_preserves_serial_limits_and_quick_filtering(
-    improve_branch_target: Path, monkeypatch: pytest.MonkeyPatch, make_config: MakeConfig,
+    improve_branch_target: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """One category group still obeys each independently selected serial ceiling."""
     backend_capacity = 3
@@ -848,7 +863,7 @@ async def test_branch_fanout_preserves_serial_limits_and_quick_filtering(
     backend.findings_per_category = 3
     backend.low_confidence_tail = True
     with anyio.fail_after(15):
-        code = await _run_improve(make_config, improve_branch_target, improve_focus="branch", improve_effort="quick")
+        code = await _run_improve(improve_branch_target, ImproveAuditMode(focus="branch", effort="quick"))
         assert code == 0
     assert backend.max_active == {"audit": expected, "vet": expected}
     audited = _load_improve_json(improve_branch_target, "audit-findings.json")
@@ -864,7 +879,7 @@ async def test_branch_fanout_preserves_serial_limits_and_quick_filtering(
 @pytest.mark.anyio
 @pytest.mark.parametrize("phase", ["audit", "vet"])
 async def test_branch_cancellation_joins_provider_streams_before_snapshot_cleanup(
-    improve_branch_target: Path, monkeypatch: pytest.MonkeyPatch, make_config: MakeConfig, phase: str,
+    improve_branch_target: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
 ) -> None:
     """Cancellation with running and queued siblings must close the real run evidence."""
     repo = improve_branch_target
@@ -876,7 +891,7 @@ async def test_branch_cancellation_joins_provider_streams_before_snapshot_cleanu
     with anyio.fail_after(15):
         async with anyio.create_task_group() as tasks:
             async def run_branch() -> None:
-                await _run_improve(make_config, repo, improve_focus="branch")
+                await _run_improve(repo, ImproveAuditMode(focus="branch"))
             tasks.start_soon(run_branch)
             await backend.blocked_ready.wait()
             tasks.cancel_scope.cancel()
@@ -905,16 +920,16 @@ async def test_branch_cancellation_joins_provider_streams_before_snapshot_cleanu
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_branch_focus_on_base_branch_reports_and_exits_cleanly(
-    improve_monorepo_target: Path, stub: ImproveStubBackend, make_config: MakeConfig,
+    improve_monorepo_target: Path, stub: ImproveStubBackend,
 ) -> None:
-    code = await _run_improve(make_config, improve_monorepo_target, improve_focus="branch")
+    code = await _run_improve(improve_monorepo_target, ImproveAuditMode(focus="branch"))
     assert code == 1
 
 
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_group_scope_slices_search_but_report_names_the_unaudited_rest(
-    improve_monorepo_target: Path, stub: ImproveStubBackend, make_config: MakeConfig, monkeypatch: pytest.MonkeyPatch,
+    improve_monorepo_target: Path, stub: ImproveStubBackend, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A named group audits every member, names the rest unaudited, and a phase table retunes only its phase."""
     ledger = improve_monorepo_target / "apps/ledger"
@@ -924,10 +939,10 @@ async def test_group_scope_slices_search_but_report_names_the_unaudited_rest(
     git(improve_monorepo_target, "add", "apps/ledger")
     commit(improve_monorepo_target, "add ledger service")
     _record_phase_tiers(monkeypatch)
-    code = await _run_improve(make_config, improve_monorepo_target, improve_scope="core",
-        file_config=DaydreamFileConfig(improve_service_groups={"core": ["apps/billing", "apps/ledger"]},
-            phases={"plan_write": {"model": "file-plan-model", "reasoning_effort": "medium"}}),
-    )
+    _append_improve_config(improve_monorepo_target,
+        '\n[tool.daydream.improve.service_groups]\ncore = ["apps/billing", "apps/ledger"]\n'
+        '\n[tool.daydream.phases.plan_write]\nmodel = "file-plan-model"\nreasoning_effort = "medium"\n')
+    code = await _run_improve(improve_monorepo_target, ImproveAuditMode(scope="core"))
     assert code == 0
     audit_calls = [call for call in stub.calls if call["marker"] == "audit"]
     assert audit_calls and all("apps/billing" in call["prompt"] and "apps/ledger" in call["prompt"]
@@ -943,27 +958,33 @@ async def test_group_scope_slices_search_but_report_names_the_unaudited_rest(
     assert "limited to `core`" in report
     assert "**catalog** — `apps/catalog`" in report
 
-async def _run_improve(make_config: MakeConfig, repo: Path, **overrides: Any) -> int:
-    return await run(make_config(repo, flow_name="improve", **overrides))
+async def _run_improve(
+    repo: Path, mode: ImproveMode | None = None, *, interactive: bool = False, github_repo: str | None = None,
+) -> int:
+    return await run(RunSpec(
+        mode=mode or ImproveAuditMode(), target=repo, interaction=Interactive() if interactive else Unattended(),
+        presentation=Presentation(cleanup=False),
+        github=LocalRepo() if github_repo is None else PinnedRepo(github_repo),
+    ))
 
-async def _run_publish(make_config: MakeConfig, repo: Path, **overrides: Any) -> int:
-    return await _run_improve(
-        make_config, repo, pr_repo="acme/widgets", file_config=DaydreamFileConfig(improve_github_publish_issues=True),
-        **overrides,
-    )
+_PUBLISH_ISSUES = "\n[tool.daydream.improve.github]\npublish_issues = true\n"
 
-async def _run_plan_subverb(make_config: MakeConfig, repo: Path) -> int:
-    return await _run_improve(make_config, repo, improve_plan_description="add rate limiting")
+async def _run_publish(repo: Path, *, interactive: bool = False) -> int:
+    """Run an audit pinned to a GitHub repository; the caller commits ``_PUBLISH_ISSUES`` first."""
+    return await _run_improve(repo, interactive=interactive, github_repo="acme/widgets")
+
+async def _run_plan_subverb(repo: Path) -> int:
+    return await _run_improve(repo, ImprovePlanMode(description="add rate limiting"))
 
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_plan_subverb_repairs_invalid_plan_once_then_blocks_without_truncating(
-    improve_monorepo_target: Path, stub: ImproveStubBackend, make_config: MakeConfig,
+    improve_monorepo_target: Path, stub: ImproveStubBackend,
 ) -> None:
     """A secret-bearing invalid plan gets one sanitized repair; a still over-length plan blocks whole."""
     stub.return_secret_invalid_enum_once = True
     stub.plan_instruction_override = "Replace service_name. " + "x" * 4000
-    code = await _run_plan_subverb(make_config, improve_monorepo_target)
+    code = await _run_plan_subverb(improve_monorepo_target)
     plan_calls = [call for call in stub.calls if call["marker"] == "plan-writer"]
     assert code == 1
     assert len(plan_calls) == 2
@@ -991,7 +1012,7 @@ async def test_plan_subverb_repairs_invalid_plan_once_then_blocks_without_trunca
 @pytest.mark.usefixtures("fake_gh")
 @pytest.mark.anyio
 async def test_an_edited_file_left_unquoted_is_repaired_before_the_plan_lands(
-    improve_monorepo_target: Path, stub: ImproveStubBackend, make_config: MakeConfig,
+    improve_monorepo_target: Path, stub: ImproveStubBackend,
 ) -> None:
     """Reject and repair missing quotes before publishing an executable drift comparison.
 
@@ -999,7 +1020,7 @@ async def test_an_edited_file_left_unquoted_is_repaired_before_the_plan_lands(
     """
     stub.plan_crash_attempts = 1
     stub.plan_unquoted_path_attempts = 2
-    code = await _run_plan_subverb(make_config, improve_monorepo_target)
+    code = await _run_plan_subverb(improve_monorepo_target)
     plan_calls = [call for call in stub.calls if call["marker"] == "plan-writer"]
     assert code == 0
     assert len(plan_calls) == 3
@@ -1036,7 +1057,7 @@ async def test_retryable_plan_writer_failure_is_not_regenerated(monkeypatch: pyt
 
     monkeypatch.setattr(authoring, "_generate_once", _generate_once)
     with pytest.raises(_RateLimited):
-        await authoring._generate_with_crash_retry(cast(FlowContext, None), cast(Backend, None), "plan")
+        await authoring._generate_with_crash_retry(cast(ImproveRun, None), cast(Backend, None), "plan")
     assert calls == ["plan"]
 
 
@@ -1093,9 +1114,7 @@ def _nested_service_repo(tmp_path: Path) -> Path:
 
 def test_scope_narrowing_does_not_widen_for_a_repo_root_service(tmp_path: Path) -> None:
     repo = _nested_service_repo(tmp_path)
-    services = enumerate_services(
-        repo, DaydreamFileConfig(improve_service_roots=["services/*", "services/api/inner", "."])
-    )
+    services = enumerate_services(repo, ["services/*", "services/api/inner", "."])
     diff = (
         "diff --git a/services/api/inner/main.py b/services/api/inner/main.py\n"
         "--- a/services/api/inner/main.py\n"
@@ -1118,7 +1137,6 @@ def test_scope_narrowing_does_not_widen_for_a_repo_root_service(tmp_path: Path) 
 @pytest.mark.anyio
 async def test_publication_failures_are_not_reported_as_planning_failures(
     improve_monorepo_target: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    make_config: MakeConfig,
 ) -> None:
     """Issue-create and pathless-plan failures are publication failures, never planning failures."""
     repo = improve_monorepo_target
@@ -1128,7 +1146,8 @@ async def test_publication_failures_are_not_reported_as_planning_failures(
         "daydream.git_ops.gh_issue_create", lambda *args, **kwargs: (_ for _ in ()).throw(GitError("offline")),
     )
 
-    code = await _run_publish(make_config, repo)
+    _append_improve_config(repo, _PUBLISH_ISSUES)
+    code = await _run_publish(repo)
     publication = _load_improve_json(repo, "published-issues.json",)
     output = capsys.readouterr().out
     report = improve_artifact(repo, "report.md",).read_text(encoding="utf-8")
@@ -1145,7 +1164,7 @@ async def test_publication_failures_are_not_reported_as_planning_failures(
     monkeypatch.setattr("daydream.git_ops.gh_issue_list_strict",
         lambda *args, **kwargs: pytest.fail("a pathless package must fail before GitHub reconciliation"),
     )
-    code = await _run_publish(make_config, repo)
+    code = await _run_publish(repo)
     publication = _load_improve_json(repo, "published-issues.json",)
     output = capsys.readouterr().out
     assert code == 1

@@ -6,12 +6,12 @@ Journal encoding, the document view, layout, and usage billing each have one own
 independently by daydream.redaction.
 """
 
+from daydream.clock import now_iso as now_iso
 from daydream.redaction import (
     redact_structured_text as redact_structured_text,
     redact_text as redact_text,
     redact_value as redact_value,
 )
-from daydream.timeutil import now_iso as now_iso
 from daydream.trajectory.billing import UsageLedger as UsageLedger, run_usage as run_usage
 from daydream.trajectory.context import (
     current_session_id as current_session_id,

@@ -1,7 +1,7 @@
 """Review Merge And Verifier."""
 from __future__ import annotations
 
-from daydream.deep.diff import _diff_changed_files, bound_deep_diff
+from daydream.deep.diff import _diff_changed_files
 
 
 def test_diff_changed_files_handles_modify_add_delete_binary() -> None:
@@ -38,9 +38,3 @@ def test_diff_changed_files_handles_modify_add_delete_binary() -> None:
     )
     assert _diff_changed_files(mixed) == ["keep.py", "new.py", "old.py", "logo.png",
                                         "removed\tfile.py", 'logo"quoted".png']
-    # Bounding keeps whole byte-identical blocks: an oversized leading block survives, later ones drop by name.
-    big = "diff --git a/0big.py b/0big.py\n--- a/0big.py\n+++ b/0big.py\n@@ -0,0 +1 @@\n+" + "x" * 200 + "\n"
-    bounded, info = bound_deep_diff(big + mixed, budget=100)
-    assert info.marker is not None and bounded == info.marker + big
-    assert "dropped: keep.py, new.py, old.py, logo.png" in info.marker
-    assert (info.retained_blocks, info.oversize_paths) == (1, ["0big.py"])

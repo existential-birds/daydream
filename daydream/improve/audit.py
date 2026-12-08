@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import tempfile
 from dataclasses import dataclass
@@ -19,19 +20,14 @@ from daydream.config import (
     EffortTier,
 )
 from daydream.deep.diff import iter_diff_blocks
-from daydream.extensions.api import Stop
 from daydream.improve import artifacts
-from daydream.improve.context import _audit_repo
 from daydream.improve.manifests import prepare_primary_manifest, reset_primary_manifests
 from daydream.improve.partition import (
     Partition,
     PartitionGroup,
     PartitionStackOmission,
 )
-from daydream.improve.plan_index import (
-    load_rejections,
-    record_rejections,
-)
+from daydream.improve.plan_index import load_rejections, record_rejections
 from daydream.improve.prioritize import (
     _map_axis_severity,
     aggregate_cross_service,
@@ -40,22 +36,21 @@ from daydream.improve.prioritize import (
 from daydream.improve.prompts import (
     AUDIT_FINDINGS_SCHEMA,
     VET_SCHEMA,
+    build_audit_prompt,
+    build_vet_prompt,
 )
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.redaction import redact_value
-from daydream.services import (
-    Service,
-)
+from daydream.run_session import Stop
+from daydream.services import Service
 from daydream.ui import print_error
 
 if TYPE_CHECKING:
-    from daydream.flows.engine import FlowContext
+    from daydream.improve.state import ImproveRun
 
 
 from daydream.improve import audit_scope
-from daydream.improve.reporting import (
-    _findings_table,
-)
+from daydream.improve.reporting import _findings_table
 
 _PROVENANCE_VALUES = {"introduced", "inherited"}
 
@@ -68,13 +63,6 @@ class _AuditAssignment:
     @property
     def key(self) -> str:
         return f"{self.category}:{self.group.name}"
-
-
-def _audit_assignments(
-    categories: tuple[str, ...],
-    groups: list[PartitionGroup],
-) -> list[_AuditAssignment]:
-    return [_AuditAssignment(category=category, group=group) for category in categories for group in groups]
 
 
 def resolve_categories(
@@ -93,9 +81,7 @@ def _schema_with_provenance(
     schema: dict[str, Any],
 ) -> dict[str, Any]:
     """Return a structured-output schema extended with branch provenance."""
-    extended = json.loads(json.dumps(schema))
-    if not isinstance(extended, dict):
-        raise RuntimeError("computed provenance schema is not an object")
+    extended = copy.deepcopy(schema)
     items = extended["properties"][
         "findings" if "findings" in extended["properties"] else "verdicts"
     ]["items"]
@@ -108,7 +94,7 @@ def _schema_with_provenance(
 
 
 async def _run_audit_assignments(
-    ctx: FlowContext,
+    run: ImproveRun,
     *,
     assignments: list[_AuditAssignment],
     branch_focus: bool,
@@ -121,15 +107,16 @@ async def _run_audit_assignments(
     dict[str, str],
 ]:
     """Run audit siblings while binding every attempted fork to one dispatch."""
-    tier: EffortTier = ctx.data["effort_tier"]
+    tier = run.tier
     results: dict[str, tuple[_AuditAssignment, list[dict[str, Any]]]] = {}
     failures: dict[str, str] = {}
-    repo = _audit_repo(ctx)
-    directory: Path = ctx.data["improve_dir"]
+    repo = run.audit_repo
+    directory = run.improve_dir
+    output_schema = _schema_with_provenance(AUDIT_FINDINGS_SCHEMA) if branch_focus else AUDIT_FINDINGS_SCHEMA
     deletions: set[str] = set()
     surviving: set[str] = set()
     if branch_focus:
-        for path, block in iter_diff_blocks(ctx.data["branch_diff"]):
+        for path, block in iter_diff_blocks(run.recon.branch_diff):
             if "\n+++ /dev/null\n" in block or "\ndeleted file mode " in block:
                 deletions.add(path)
             else:
@@ -140,8 +127,7 @@ async def _run_audit_assignments(
     manifests: dict[str, dict[str, Any]] = {}
     descriptors: dict[str, Path] = {}
     preparation_errors: dict[str, str] = {}
-    submodule_references: dict[str, str] = {}
-    ctx.data["submodule_references"] = submodule_references
+    submodule_references = run.audit.submodule_references
     # Large manifests stay within the existing model read root. Only their
     # bounded descriptors cross the sanctioned-input transport; paths in durable
     # manifests remain repository-relative when this temporary snapshot expires.
@@ -193,9 +179,9 @@ async def _run_audit_assignments(
                     if assignment.group.stack
                     else "Audit this group's surface."
                 )
-                if ctx.config.improve_scope:
+                if run.mode.scope:
                     scope_note += (
-                        f"\nService scope slice: `{ctx.config.improve_scope}`. "
+                        f"\nService scope slice: `{run.mode.scope}`. "
                         "The slice bounds where the audit searches. Slicing bounds "
                         "where you search, never what you may read; cross-service "
                         "boundary findings (traffic and data flow between services) "
@@ -209,19 +195,19 @@ async def _run_audit_assignments(
                         "evidence that the branch introduced it; otherwise tag it "
                         '`provenance: "inherited"`.\n'
                         "Merge-base diff:\n```diff\n"
-                        f"{ctx.data['branch_diff']}\n```"
+                        f"{run.recon.branch_diff}\n```"
                     )
-                prompt = ctx.registry.prompt("audit")(
+                prompt = build_audit_prompt(
                     category=assignment.category,
-                    strategy=ctx.strategy(f"improve.audit.{assignment.category}"),
+                    strategy=run.session.strategy(f"improve.audit.{assignment.category}"),
                     group={
                         **audit_scope._group_dict(assignment.group),
                         "primary_manifest": manifests.get(assignment.group.name, {}),
                         "primary_manifest_sanctioned": True,
                     },
                     scope_note=scope_note,
-                    recon_summary=json.dumps(ctx.data["recon"], sort_keys=True),
-                    cwd=_audit_repo(ctx),
+                    recon_summary=json.dumps(run.recon.facts, sort_keys=True),
+                    cwd=repo,
                     tier=tier,
                 )
                 if branch_focus:
@@ -252,11 +238,7 @@ async def _run_audit_assignments(
                                     repo,
                                     task_prompt,
                                     phase=trajectory.DaydreamPhase.AUDIT,
-                                    output_schema=(
-                                        _schema_with_provenance(AUDIT_FINDINGS_SCHEMA)
-                                        if branch_focus
-                                        else AUDIT_FINDINGS_SCHEMA
-                                    ),
+                                    output_schema=output_schema,
                                     read_only=True,
                                     persist_session=False,
                                     sanctioned_inputs=inputs,
@@ -295,17 +277,14 @@ def _finish_fanout(
     phase.finish(status, reason)
 
 
-async def _step_audit(ctx: FlowContext) -> Stop | None:
+async def _step_audit(run: ImproveRun) -> Stop | None:
     """Run tier-driven category audits and persist grounded findings."""
-    directory: Path = ctx.data["improve_dir"]
-    tier: EffortTier = ctx.data["effort_tier"]
-    services: list[Service] = ctx.data["services"]
-    partitions: list[Partition] = ctx.data["partitions"]
-    groups: list[PartitionGroup] = ctx.data["partition_groups"]
-    categories = resolve_categories(tier, ctx.config.improve_focus)
-    branch_focus = ctx.config.improve_focus == "branch"
-    assignments = _audit_assignments(categories, groups)
-    backend = ctx.backend_for("audit")
+    directory, tier = run.improve_dir, run.tier
+    services, partitions, groups = run.recon.services, run.recon.partitions, run.recon.groups
+    categories = resolve_categories(tier, run.focus)
+    branch_focus = run.branch_focus
+    assignments = [_AuditAssignment(category, group) for category in categories for group in groups]
+    backend = run.session.backend_for("audit")
     recorder = trajectory.get_current_recorder()
     limiter = anyio.CapacityLimiter(
         effective_fanout_concurrency(tier.max_concurrency, backend)
@@ -319,7 +298,7 @@ async def _step_audit(ctx: FlowContext) -> Stop | None:
             recorder, phase=trajectory.DaydreamPhase.AUDIT, descriptors=descriptors
         ) as dispatch:
             results, failures = await _run_audit_assignments(
-                ctx,
+                run,
                 assignments=assignments,
                 branch_focus=branch_focus,
                 backend=backend,
@@ -337,12 +316,11 @@ async def _step_audit(ctx: FlowContext) -> Stop | None:
                     trajectory.LifecycleReasonCode.NO_ELIGIBLE_WORK,
                 )
 
-    coverage = _record_audit_coverage(
-        directory, partitions, groups, ctx.data["partition_omissions"],
+    run.audit.coverage = _record_audit_coverage(
+        directory, partitions, groups, run.recon.omissions,
         failures=failures, assignments=assignments,
-        submodule_references=ctx.data["submodule_references"],
+        submodule_references=run.audit.submodule_references,
     )
-    ctx.data["audit_coverage"] = coverage
     if assignments and len(failures) == len(assignments):
         artifacts.write_artifact(
             directory / "audit-findings.json",
@@ -376,7 +354,7 @@ async def _step_audit(ctx: FlowContext) -> Stop | None:
                 assignment.category,
                 services,
                 partitions,
-                repo=_audit_repo(ctx),
+                repo=run.audit_repo,
             )
             if stamped is None:
                 discarded_no_evidence += 1
@@ -407,7 +385,7 @@ async def _step_audit(ctx: FlowContext) -> Stop | None:
         dropped_by_cap += len(ordered) - tier.max_findings
         ordered = ordered[: tier.max_findings]
 
-    combined = artifacts.write_artifact(
+    run.audit.findings = artifacts.write_artifact(
         directory / "audit-findings.json",
         {
             "categories_run": list(categories),
@@ -416,10 +394,9 @@ async def _step_audit(ctx: FlowContext) -> Stop | None:
         },
         phase=trajectory.DaydreamPhase.AUDIT,
     )
-    ctx.data["audit"] = combined
-    ctx.data["audit_discarded_no_evidence"] = discarded_no_evidence
-    ctx.data["audit_dropped_low_confidence"] = dropped_low_confidence
-    ctx.data["audit_dropped_by_cap"] = dropped_by_cap
+    run.audit.discarded_no_evidence = discarded_no_evidence
+    run.audit.dropped_low_confidence = dropped_low_confidence
+    run.audit.dropped_by_cap = dropped_by_cap
     return None
 
 
@@ -530,13 +507,13 @@ def _apply_vet_verdicts(
     return kept, rejected
 
 
-async def _step_vet(ctx: FlowContext) -> Stop | None:
+async def _step_vet(run: ImproveRun) -> Stop | None:
     """Re-verify audit findings and persist model-confirmed rejections."""
-    directory: Path = ctx.data["improve_dir"]
-    plans_dir = ctx.work.repo / "daydream_plans"
+    directory, work, repo = run.improve_dir, run.session.work, run.audit_repo
+    plans_dir = work.repo / "daydream_plans"
     previous = load_rejections(plans_dir)
-    branch_focus = ctx.config.improve_focus == "branch"
-    audit_findings = ctx.data["audit"].get("findings", [])
+    branch_focus = run.branch_focus
+    audit_findings = run.audit.findings.get("findings", [])
     candidates = [
         finding
         for finding in audit_findings
@@ -546,7 +523,7 @@ async def _step_vet(ctx: FlowContext) -> Stop | None:
     previously_rejected = len(audit_findings) - len(candidates)
 
     prefiltered_records: list[dict[str, Any]] = []
-    from daydream.run_config import resolve_system1_client
+    from daydream.system1_clients import resolve_system1_client
 
     if candidates and (s1_client := resolve_system1_client()) is not None:
         from daydream.review_system1 import triage_improve_vet_candidates
@@ -555,8 +532,8 @@ async def _step_vet(ctx: FlowContext) -> Stop | None:
             candidates, prefiltered_records = await triage_improve_vet_candidates(
                 candidates,
                 client=s1_client,
-                repo=_audit_repo(ctx),
-                session_id=ctx.work.run_id,
+                repo=repo,
+                session_id=work.run_id,
             )
         if prefiltered_records:
             artifacts.write_artifact(
@@ -564,7 +541,7 @@ async def _step_vet(ctx: FlowContext) -> Stop | None:
                 {"prefiltered": prefiltered_records},
                 phase=trajectory.DaydreamPhase.VET,
             )
-    ctx.data["vet_system1_prefiltered"] = len(prefiltered_records)
+    run.vet.system1_prefiltered = len(prefiltered_records)
 
     by_category: dict[str, list[dict[str, Any]]] = {}
     for finding in candidates:
@@ -578,8 +555,8 @@ async def _step_vet(ctx: FlowContext) -> Stop | None:
         for category, category_findings in by_category.items()
         for offset in range(0, len(category_findings), VET_BATCH_MAX_FINDINGS)
     ]
-    backend = ctx.backend_for("vet")
-    tier: EffortTier = ctx.data["effort_tier"]
+    backend = run.session.backend_for("vet")
+    tier = run.tier
     recorder = trajectory.get_current_recorder()
     limiter = anyio.CapacityLimiter(
         effective_fanout_concurrency(tier.max_concurrency, backend)
@@ -588,6 +565,7 @@ async def _step_vet(ctx: FlowContext) -> Stop | None:
         ([], []) for _ in batches
     ]
     failed_slots: set[int] = set()
+    output_schema = _schema_with_provenance(VET_SCHEMA) if branch_focus else VET_SCHEMA
 
     descriptors = tuple(
         f"vet-{category}-{index:02d}"
@@ -603,10 +581,8 @@ async def _step_vet(ctx: FlowContext) -> Stop | None:
                         {**finding, "vet_id": vet_id}
                         for vet_id, finding in enumerate(batch, start=1)
                     ]
-                    prompt = ctx.registry.prompt("vet")(
-                        strategy=ctx.strategy("improve.vetting"),
-                        findings=indexed,
-                        cwd=_audit_repo(ctx),
+                    prompt = build_vet_prompt(
+                        strategy=run.session.strategy("improve.vetting"), findings=indexed, cwd=repo,
                     )
                     if branch_focus:
                         prompt += (
@@ -614,7 +590,7 @@ async def _step_vet(ctx: FlowContext) -> Stop | None:
                             "merge-base diff. Return `provenance` as `introduced` only "
                             "when the diff supports that conclusion; otherwise return "
                             "`inherited`.\n```diff\n"
-                            f"{ctx.data['branch_diff']}\n```"
+                            f"{run.recon.branch_diff}\n```"
                         )
 
                     async def _task(
@@ -630,14 +606,10 @@ async def _step_vet(ctx: FlowContext) -> Stop | None:
                                 try:
                                     output, _, _ = await run_agent(
                                         backend,
-                                        _audit_repo(ctx),
+                                        repo,
                                         task_prompt,
                                         phase=trajectory.DaydreamPhase.VET,
-                                        output_schema=(
-                                            _schema_with_provenance(VET_SCHEMA)
-                                            if branch_focus
-                                            else VET_SCHEMA
-                                        ),
+                                        output_schema=output_schema,
                                         read_only=True,
                                         persist_session=False,
                                     )
@@ -664,13 +636,13 @@ async def _step_vet(ctx: FlowContext) -> Stop | None:
                                 results[slot] = _apply_vet_verdicts(
                                     batch_findings,
                                     verdicts,
-                                    rejected_at_sha=ctx.work.head_sha,
-                                    repo=_audit_repo(ctx),
+                                    rejected_at_sha=work.head_sha,
+                                    repo=repo,
                                     default_provenance=(
                                         "inherited" if branch_focus else None
                                     ),
-                                    services=ctx.data["services"],
-                                    partitions=ctx.data["partitions"],
+                                    services=run.recon.services,
+                                    partitions=run.recon.partitions,
                                 )
 
                     task_group.start_soon(_task)
@@ -692,27 +664,26 @@ async def _step_vet(ctx: FlowContext) -> Stop | None:
     record_rejections(plans_dir, rejected)
     findings = aggregate_cross_service(order_by_leverage(kept))
     ordered_defects = order_by_leverage(findings)
-    vetted = artifacts.write_artifact(
+    run.vet.vetted = artifacts.write_artifact(
         (directory / artifacts.VETTED_FINDINGS_FILENAME),
         {"findings": ordered_defects},
         phase=trajectory.DaydreamPhase.VET,
     )
-    ctx.data["vetted"] = vetted
-    ctx.data["previously_rejected"] = previously_rejected
-    ctx.data["vet_rejected"] = len(rejected)
-    ctx.data["vet_undecided"] = undecided = len(candidates) - len(kept) - len(rejected)
-    ctx.data["defects"] = ordered_defects
+    run.vet.previously_rejected = previously_rejected
+    run.vet.rejected = len(rejected)
+    run.vet.undecided = undecided = len(candidates) - len(kept) - len(rejected)
+    run.vet.defects = ordered_defects
     if branch_focus:
         introduced = [finding for finding in ordered_defects if finding.get("provenance") == "introduced"]
         inherited = [finding for finding in ordered_defects if finding.get("provenance") != "introduced"]
-        ctx.data["findings_table"] = (
+        run.vet.findings_table = (
             "### Introduced by this branch\n\n"
             f"{_findings_table(introduced)}\n\n"
             "### Inherited from the base\n\n"
             f"{_findings_table(inherited, start=len(introduced) + 1)}"
         )
     else:
-        ctx.data["findings_table"] = _findings_table(ordered_defects)
+        run.vet.findings_table = _findings_table(ordered_defects)
     if candidates and undecided == len(candidates):
         print_error(console, "Improve vetting failed", "no audit finding received a usable vet verdict")
         return Stop(1)

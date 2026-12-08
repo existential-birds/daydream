@@ -8,11 +8,11 @@ from pathlib import Path
 import anyio
 import pytest
 
-from daydream.config_file import DaydreamFileConfig
-from daydream.run_config import RunConfig
+from daydream.run_spec import FixLoopMode
 from daydream.runner import run
 from tests.harness.execution import host_test_command
 from tests.harness.fake_clock import FakeClock
+from tests.harness.specs import make_spec
 from tests.harness.stub_backend import install_stub_backend
 from tests.test_deep_orchestrator import Mute, _silence
 
@@ -32,16 +32,12 @@ async def test_operator_grant_resumes_the_same_job_without_erasing_history(
     stub.heal_fix_authorized_line = "\n# candidate repair\n"
     stub.runaway_fix_tick = lambda: fake.advance(101.0)
     command = host_test_command(target.parent / "suite", mode="first")
+    (target / ".daydream.toml").write_text(
+        "[fix]\nrepair_execution_wall_s = 100.0\nrepair_job_wall_s = 100.0\nrepair_grant_job_wall_s = 300.0\n")
     mute_side_effects(heal=False)
 
     with anyio.fail_after(90):
-        exit_code = await run(RunConfig(
-            target=str(target), non_interactive=True, cleanup=False, assume="yes", output_mode="loop",
-            test_command=command,
-            file_config=DaydreamFileConfig(
-                repair_execution_wall_s=100.0, repair_job_wall_s=100.0, repair_grant_job_wall_s=300.0,
-            ),
-        ))
+        exit_code = await run(make_spec(target, FixLoopMode(test_command=command)))
     assert exit_code == 0, "the granted allowance let the bounded validation run"
 
     job = json.loads((target / ".daydream" / "deep" / "repair-job.json").read_text(encoding="utf-8"))

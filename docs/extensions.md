@@ -1,77 +1,103 @@
-# Extension contract (`daydream_ext`)
+# Customization and flow contract
 
-Read before changing extension behavior or implementing a fork extension.
-Current API: **12**, the only version accepted. Exact exported types/methods live in
-[api.py](../daydream/extensions/api.py), [registry.py](../daydream/extensions/registry.py),
-and [builtins.py](../daydream/extensions/builtins.py); consult builder signatures
-for prompt names/kwargs instead of maintaining another inventory.
+Read before changing run modes, step order or the customization seam. Run requests
+are typed in [run_spec.py](../daydream/run_spec.py), repository policy in
+[repo_config.py](../daydream/repo_config.py), and the seam in
+[hooks.py](../daydream/hooks.py); consult them instead of maintaining another inventory.
+There is no flow registry, extension package or custom flow: forks and embedders call
+`runner.run(spec, hooks=Hooks(...))`.
 
-## Implement and validate
+## Hooks
 
-1. Create `daydream_ext/__init__.py` with `DAYDREAM_EXT_API = 12` and
-   `register(registry)`. Built-ins are seeded first; registries are per-run.
-2. After creating the package, run `uv sync --reinstall-package daydream` for
-   editable discovery. Fork wheels include it through Hatch configuration.
-3. Run `daydream ext validate`, then exercise the affected flow. Validation
-   resolves registrations without running phases, exporters, or model calls.
+`Hooks` is a frozen value bound to the run context for the whole run, so agent turns,
+comment rendering and tracing read it without a registry. Every field is synchronous and
+defaults to Daydream's own behavior:
 
-Discovery prefers `$DAYDREAM_EXT_DIR/__init__.py`, then importable `daydream_ext`,
-then built-ins. Invalid versions/imports/registration fail before agent work.
-Breaking registry, step, prompt, stable data, or supervision contracts require
-an API bump; additive optional fields/kwargs do not. Validate migrated extensions
-after upgrading Daydream.
+| Field | Contract |
+|---|---|
+| `tool_supervisor` | `(name, tool_input, phase) -> ToolDecision`, see [tool supervision](#tool-supervision) |
+| `filter_findings` | `(items) -> items` over the canonical findings after review, before diagrams, publication and fixing; preserve [finding identity](#finding-identity) |
+| `comment_renderer` | `ReviewRenderers`, see [renderers](#renderers) |
+| `trace_exporters` | Named `--trace-to` destinations, see [trace exporters](#trace-exporters) |
 
-## Flows and custom phases
+`filter_findings` runs in the `review` step, including when the review ends early, and
+its result replaces `merged-items.json`. An exception fails the step. If the returned
+items are unusable, finalization rejects them: the review ends as failed, its report says
+the findings could not be read, and any posted comment says so and posts no findings.
 
-Use `FlowStep` with async `run(ctx)`: return `None`, `Stop(exit_code)`, or
-`BreakLoop()`. `enabled(ctx)` gates execution; configuration uses `config_phase`
-or the step name. Custom phase keys work in `[tool.daydream.phases.NAME]` or
-`.daydream.toml`'s `[phases.NAME]`. Resolution is CLI → phase → global → backend;
-custom phases skip built-in phase defaults.
+### Tool supervision
 
-`set_flow` resolves references at preflight. To reorder a flow, edit the list
-`registry.flow(name)` returns and pass it to `set_flow`; replace a `LoopGroup` to
-edit its members. Custom flows use `--flow`; review and comment are modes of
-`deep`, and the review profile supplies review behavior. The preamble's workspace,
-identity, diff, and recorder work precedes every extension step.
+The supervisor observes each `ToolStartEvent` of every agent turn. A veto needs a
+nonblank reason, closes only the current invocation, retains its partial trajectory and
+returns a stop with code `policy_veto`. A supervisor exception propagates, scrubbed, from
+that invocation and is never a retryable backend failure. Backend dispatch timing remains host-owned, and Claude's
+always-on guards still apply. `[fix.supervisor] mode = "rules"` builds the built-in
+`RuleBasedToolSupervisor` from `deny_globs` and `bash_deny`; combining it with a
+`Hooks.tool_supervisor` is a configuration error before any work.
 
-### Built-in flows and steps
+### Renderers
 
-Read [registration](../daydream/extensions/builtins.py) and
-[deep assembly](../daydream/deep/orchestrator.py) for ordered names/config keys.
-Review and comment runs stop before fixes: `deep` runs its fix steps only when
-[fixing is selected](runtime.md#validation-and-repair). Fix verification preserves
-retained fixes, stops regressions, records unresolved outcomes, and repeats after tests
-alter the tree. Models cannot authorize commits through completion prose.
+`finding(finding, ctx)` returns inner finding Markdown; `summary(ctx)` returns
+inner summary Markdown. Preserve summary finding `body_block` dedup markers and
+`ctx.diagrams` verbatim. The host adds comment count, incomplete warnings, reviewed
+commit, footer, and review event. Empty/invalid output or exceptions fall back to
+the built-in renderer.
 
-`deep` starts with the `review` step, which runs the
-[committed-review program](#committed-review-program) that the flow's preamble planned.
-It runs only in the `deep` flow: a custom-named flow that lists `review` is refused
-with an extension error. Replacing the
-`review` phase (`register_phase(..., replace=True)`) does not replace the reviewer: the
-planned review is never dispatched, so the run seals without evidence and ends as a
-failed review with exit 1. Rewrite findings in a step after `load-items` instead; if that
-step leaves the items unusable, finalization rejects them: the review also ends as failed and
-its report says the findings could not be read. Any posted review comment says so and posts no
-findings, including when a later step damages items finalization accepted.
+### Trace exporters
+
+Factories are synchronous `(ObservabilityConfig) -> SpanExporter` and return fresh
+exporters with finite timeouts/shutdown. Naming a destination never contacts providers
+or requires credentials; the factory runs only when a selected run starts. Operator
+environment owns credentials; runtime owns flush/shutdown, spans, redaction, and content
+policy. Vendor compatibility mutates copies only. See [observability](observability.md).
+A hook entry with a built-in name replaces that exporter; `local` always selects the
+built-in [local trace](observability.md#ownership-and-evidence).
+
+## Built-in flows and steps
+
+Each `RunMode` names one CLI verb and selects one orchestrator, which calls its steps in
+order. A step returns `None`, `Stop(exit_code)` to end the run, or, inside the fix rounds,
+`BreakLoop()` to end them; step exceptions propagate unchanged. Every step runs in its own
+observability span after the runner has resolved the workspace, identity, diff and recorder.
+Review state is typed in [review_state.py](../daydream/deep/review_state.py)
+(`ReviewInput`, `ReviewState`, `FixLoopState`, `DeepRun`).
+
+[`run_review`](../daydream/deep/orchestrator.py) serves `LocalReviewMode`,
+`PRCommentMode`, `FindingsExportMode` and `FixLoopMode`:
+
+1. `review` runs the planned [committed-review program](#committed-review-program) and
+   writes the canonical items.
+2. `diagram`, unless the resolved diagram mode is `off`.
+3. A findings export stops here with its artifact; it never posts or fixes.
+4. `post-review` writes or posts the report.
+5. `FixLoopMode` only: `fix-gate`, `verify`, up to three `fix` / `fix-verify` rounds,
+   `test`, `commit`, then `remote-ci` after a push.
+
+Review and comment runs stop before fixes: fixing runs only when
+[selected](runtime.md#validation-and-repair). Fix verification preserves retained fixes,
+stops regressions, records unresolved outcomes, and repeats after tests alter the tree.
+Models cannot authorize commits through completion prose.
 
 ### Diagram
 
-The diagram-only flow is diagram → post-diagram. The `diagram` step
-object is shared with deep, so replacing it affects both flows. The flow preserves an
-earlier run's deep artifacts/diff keys and records diagram identity, never stale
-review findings. In deep, diagrams are generated by the `diagram` step after the
-review; observers after `diagram` see attached output. Read [grounding](runtime.md#diagrams).
+`DiagramOnlyMode` runs [`run_diagram`](../daydream/deep/orchestrator.py):
+diagram → post-diagram, sharing the `diagram` step with review runs. It preserves an
+earlier run's deep artifacts/diff keys and records diagram identity, never stale review
+findings. In a review run, diagrams are generated after the review and attached before
+`post-review`. Read [grounding](runtime.md#diagrams).
 
 ### Improve
 
-Read [assembly](../daydream/improve/orchestrator.py) and
-[service discovery](../daydream/services.py). All model phases require Claude's
-independent snapshot-root guard. Custom survey strategy text keeps two-pass recon;
-default discovery is combined. Primary manifests define assignment ownership,
-not reads. Gitlinks carry path/commit references, not captured nested content;
-retain explicit unavailable coverage. Issue publication is opt-in and reconciles
-existing issues before creation.
+`ImproveAuditMode` and `ImprovePlanMode` run the Improve orchestrator
+([assembly](../daydream/improve/orchestrator.py)): recon → audit → vet → select-plans →
+write-plans → publish-improve-issues → improve-report; a plan run skips audit, vet and
+select-plans. Read [service discovery](../daydream/services.py). All model phases require
+Claude's independent snapshot-root guard. Custom survey strategy text keeps two-pass recon;
+default discovery is combined. Primary manifests define assignment ownership, not reads.
+Gitlinks carry path/commit references, not captured nested content; retain explicit
+unavailable coverage. Host assembly owns deterministic plan repair and pointered issues;
+legacy Markdown-only plan output blocks publication. Issue publication requires
+`[improve.github] publish_issues = true` and reconciles existing issues before creation.
 
 ### Repair jobs (`test` step)
 
@@ -85,32 +111,19 @@ request/evidence and coordinator approval, never test-output paths alone.
 Read [coordinator](../daydream/deep/repair_coordinator.py),
 [job](../daydream/deep/repair_job.py), [outcomes](../daydream/phases/repair_outcome.py),
 [checkpoints](../daydream/phases/repair_checkpoint.py), and
-[test evidence](../daydream/phases/test_evidence.py) before replacing this step.
-
-## Prompts
-
-Overrides replace whole builders and must accept supplied optional kwargs and
-preserve host schemas. The seeded prompt names are `fix`, `verify`, `fix-verify`,
-`diagram_sequence`, `diagram_flowchart`, `audit`, `vet` and `plan-writer`. The review
-itself has no prompt seam; review behavior is configured through the review profile.
-An extension's own prompt names still register.
+[test evidence](../daydream/phases/test_evidence.py) before changing this step.
 
 ### Committed-review program
 
-The [committed-review API](runtime.md#committed-review-requestresult) owns review
-independently of extension flow steps/builders. Captured local and committed subjects
-follow the [captured-source contract](runtime.md#captured-local-source). Its
+The [committed-review API](runtime.md#committed-review-requestresult) owns review.
+Captured local and committed subjects follow the
+[captured-source contract](runtime.md#captured-local-source). Its
 [assignments](runtime.md#assignment-policy-and-work) and work records are host-owned; profile
 strategy text cannot change work authority or drop host-appended assignment context. The same
-section defines how the profile's `[pipeline]` time and tool-call keys grow with the change. It is the only reviewer: the `review` step of `deep` runs it for the CLI,
-embedded and bot routes ([replaced options](runtime.md#replaced-reviewer-options)).
-
-### Plan-writer
-
-`verification_commands` stays `Sequence[str]`; typed command evidence is in
-`recon_summary`. Request `PlanWriterResult` using the supplied `PLAN_AUTHOR_SCHEMA`
-and `PLAN_WRITER_CONTRACT_INSTRUCTIONS`. Host assembly owns deterministic repair
-and pointered issues. Legacy Markdown-only output blocks plan publication.
+section defines how the profile's `[pipeline]` time and tool-call keys grow with the change.
+It is the only reviewer and has no prompt seam: the `review` step runs it for the CLI,
+embedded and bot routes ([replaced options](runtime.md#replaced-reviewer-options)), and the
+review profile configures its behavior.
 
 ## Invocation-scoped host tools
 
@@ -178,77 +191,28 @@ execution incomplete. No possibly accepted mutation is replayed.
 Native provider/model/authentication, genuine conversation roles, ordinary tools,
 and sibling ownership remain with their existing owners.
 
-The private callback error envelope and typed exception contract are introduced
-by this unreleased change and ship together with the native extensions. Callers
-must use `HostToolRejected` to certify a correctable preacceptance fault; arbitrary
-`ValueError` does not certify that no mutation occurred. No released callback
-protocol needs migration.
-The superseded reader was unpublished PR machinery and has no released migration.
-Prompt overrides must preserve the supplied response schema; sanctioned inputs and
-real `diff_path` / adjacent `hunk-index.json` semantics retain their contracts.
-
-## Tool supervision
-
-Register one synchronous `(name, tool_input, *, phase) -> ToolDecision` callable.
-Vetoes need nonblank reasons and close only the current invocation, retain its
-partial trajectory, and return a stop with code `policy_veto`. Exceptions are extension
-failures, not retryable backend failures. Supervision observes `ToolStartEvent`;
-backend dispatch timing remains host-owned. Extension tool supervision conflicts
-with built-in `tool_supervisor = "rules"`; Claude's always-on guards still apply.
-A flow step that filters findings rewrites `items_file` and round-trips each item's
-identity fields.
-
-## Trace exporters
-
-Factories are synchronous `(ObservabilityConfig) -> SpanExporter` and return fresh
-exporters with finite timeouts/shutdown. Registration/validation never contacts
-providers or requires credentials. Operator environment owns credentials; runtime
-owns flush/shutdown, spans, redaction, and content policy. Vendor compatibility
-mutates copies only. See [observability](observability.md). `local` is reserved for
-the built-in [local trace](observability.md#ownership-and-evidence); registering it
-raises `ExtensionError`.
-
-## Renderers
-
-`finding(finding, ctx)` returns inner finding Markdown; `summary(ctx)` returns
-inner summary Markdown. Preserve summary finding `body_block` dedup markers and
-`ctx.diagrams` verbatim. The host adds comment count, incomplete warnings, reviewed
-commit, footer, and review event. Empty/invalid output or exceptions fall back to
-the built-in renderer.
+Callers must use `HostToolRejected` to certify a correctable preacceptance fault;
+arbitrary `ValueError` does not certify that no mutation occurred. Sanctioned inputs
+and real `diff_path` / adjacent `hunk-index.json` semantics retain their contracts.
 
 ## Working artifact paths
 
-Use the same `ctx.artifacts` session and supplied data paths throughout a flow;
-join writers before finalization. Pass that session and `allow_standalone=False`
-to artifact helpers. Custom outputs belong under `runs/<session_id>/`; map live
-and durable paths with session methods instead of reconstructing public paths.
-Generated model inputs require `prepare_sanctioned_inputs`, bound to exact files,
-backend/cwd/mode and unchanged bytes. Read [runtime contracts](runtime.md#artifacts-and-recovery)
-and [input transport](../daydream/prompt_budget.py) for limits. Standalone calls
-must opt in explicitly; production flows retain session ownership. Live-code
-consumers use `ctx.artifacts.code_workspace.run` for guarded operations; no separate
-path/identity or validation callback is needed.
+Steps use the run's `RunSession.artifacts` session and the paths on `ReviewInput`
+(`diff_path`, `dd`, `items_file`) throughout a run; join writers before finalization. Pass
+that session and `allow_standalone=False` to artifact helpers. Run outputs belong under
+`runs/<session_id>/`; map live and durable paths with session methods instead of
+reconstructing public paths. Generated model inputs require `prepare_sanctioned_inputs`,
+bound to exact files, backend/cwd/mode and unchanged bytes. Read
+[runtime contracts](runtime.md#artifacts-and-recovery) and
+[input transport](../daydream/prompt_budget.py) for limits. A `RunSession` without an
+artifact session is a deliberately constructed standalone run that may write the public
+checkout. Live-code consumers use `session.artifacts.code_workspace.run` for guarded
+operations; no separate path/identity or validation callback is needed.
 
 The run context is bound for every step, so agents and built-in phases inherit it.
-Use `ctx.run_context.confirm`/`choice` with safe defaults for unattended runs. GitHub
-helpers receive `ctx.github_execution.auth` explicitly; keep that capability outside data, logs, and serializers. Only the
-nonsecret login may appear in ordinary identity metadata.
-
-## Stable `ctx.data` keys
-
-These remain readable; other keys are internal:
-
-| Keys | Contract |
-|---|---|
-| `diff`, `diff_path` | Review text and path |
-| `items_file` | Canonical JSON Path after load-items; rewrite items here and preserve identities |
-| `items` | Parsed findings populated by fix-gate; absent earlier |
-| `diagrams` | Optional blocks/payload/results mapping; access with `.get()` |
-| `import_graph` | Changed-file dependency sets, empty when unavailable |
-
-The keys the replaced staged reviewer set are gone: `stacks`, `single_stack_mode`,
-`latency_route`, `risk_summary`, `reuse_cache`, `record_pool`, `intent_path`,
-`alts_path`, `intent_authoritative`, `intent_summary`, `tier` and `exploration_dir`.
+Use `resolve_run_context().confirm`/`choice` with safe defaults for unattended runs.
+GitHub helpers receive `RunSession.github.auth` explicitly; keep that capability outside
+data, logs, and serializers. Only the nonsecret login may appear in ordinary identity metadata.
 
 ### Finding identity
 
@@ -262,8 +226,8 @@ a confined repository path ([terminal check](runtime.md#terminal-review-findings
 identities only at host birth/validation, never from content. Accessors live in
 [records.py](../daydream/deep/records.py).
 
-## Extension boundaries
+## Boundaries
 
-Backends and coupled host parse/test/commit/control-loop prompts are not registry
-extension seams. Host dispatch, preamble, validation, identities, and publication
-remain authoritative under overrides.
+Backends, prompts and the host parse/test/commit/control-loop steps are not
+customization seams. Host dispatch, workspace and diff capture, validation, identities,
+and publication remain authoritative under hooks.

@@ -6,7 +6,9 @@ from pathlib import Path
 from typing import Any
 
 from daydream import pr_review
-from daydream.pr_review import DAYDREAM_FOOTER, PRInfo, finding_marker
+from daydream.pr_review import PRInfo
+from daydream.reviews.identity import DAYDREAM_FOOTER, finding_marker
+from daydream.reviews.rendering import DEFAULT_RENDERERS
 from daydream.training.labeler_signals import (
     CommentResolutionSignal,
     LocalCommitAppliedSignal,
@@ -48,7 +50,7 @@ def test_reviewed_commit_line_does_not_break_daydream_footer_detection() -> None
     payload = payload_for(
         pr,
         pr_review.ClassifiedIssues(),
-        renderers=pr_review.ReviewRenderers(pr_review.default_render_finding, pr_review.default_render_summary),
+        renderers=DEFAULT_RENDERERS,
         run_info="Fixture run info",
     )
     body = payload["body"]

@@ -33,7 +33,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -45,8 +45,6 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 
 from daydream.agent import run_agent
 from daydream.backends.pi import PiBackend
-from daydream.extensions import Registry
-from daydream.extensions.builtins import register_builtins
 from daydream.json_utils import atomic_write_json
 from daydream.observability.config import ObservabilityConfig
 from daydream.observability.runtime import associate_run_trajectory, trace_run
@@ -242,7 +240,7 @@ class _OtlpReceiver:
         receiver = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length)
                 with receiver._lock:
@@ -252,7 +250,7 @@ class _OtlpReceiver:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: Any) -> None:
                 return
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -325,7 +323,7 @@ def _pin_replay_clock(pinned_first_end_ns: int) -> Callable[[], None]:
     # Deliberate operator pin of the host receipt clock inside the REAL
     # backends.pi module, exactly as the task-7 replay requires it; the
     # caller restores via the returned hook in a finally.
-    setattr(time, "time_ns", pinned_time_ns)
+    time.time_ns = pinned_time_ns
     return _restore_pinned_clock
 
 
@@ -385,15 +383,13 @@ async def _run_traced(
     os.environ["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
     marker = "daydream.acceptance.kind=sanitized_protocol_replay"
     os.environ["OTEL_RESOURCE_ATTRIBUTES"] = f"{old_resource},{marker}" if old_resource else marker
-    registry = Registry()
-    register_builtins(registry)
     config = ObservabilityConfig(
         destinations=("otlp", "honeyhive", "langsmith"),
         capture_content=True,  # the manifest fixture is deliberately public and sanitized
     )
     session_id = str(uuid.uuid4())
     try:
-        async with trace_run(config, registry, flow="sanitized_protocol_replay") as root:
+        async with trace_run(config, flow="sanitized_protocol_replay") as root:
             # The run root is owned by trace_run; the trajectory session id
             # association is the same seam the runner uses (runner.py:612).
             associate_run_trajectory(session_id)
@@ -543,8 +539,8 @@ def run_replay(
         print(f"verdict=fail gate=wire detail={type(exc).__name__}")
         return 1
     wire_hashes = [hashlib.sha256(batch).hexdigest() for batch in wire_batches]
-    started_iso = datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=timezone.utc).isoformat()
-    ended_iso = datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=timezone.utc).isoformat()
+    started_iso = datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC).isoformat()
+    ended_iso = datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC).isoformat()
     receipt = {
         "schema_version": 1,
         "contract_version": "94f432d",

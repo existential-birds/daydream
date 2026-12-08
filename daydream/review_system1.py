@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import combinations, islice
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import anyio
 
@@ -33,6 +33,7 @@ from daydream.first_message_context import (
     read_confined_utf8,
 )
 from daydream.prompt_budget import truncate_utf8_to_budget
+from daydream.repo_config import PhaseSettings
 from daydream.repository_paths import git_observed_path_is_confined
 from daydream.system1 import (
     INJECTION_QUESTION_KEY,
@@ -53,6 +54,9 @@ from daydream.system1 import (
 from daydream.trajectory import DaydreamPhase, get_current_recorder
 from daydream.tree_sitter_index import extract_imports, get_parser
 from daydream.tree_sitter_index.runtime import _query_for_language
+
+if TYPE_CHECKING:
+    from daydream.run_spec import ModelPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -330,7 +334,7 @@ def allocate_weighted_calls(total: int, weights: Sequence[float], *, floor: int 
 
 
 def resolve_fast_phase_spec(
-    config: Any,
+    models: ModelPolicy,
     system1_config: System1Config,
     phase: Literal["review", "arbiter"],
     *,
@@ -339,8 +343,6 @@ def resolve_fast_phase_spec(
     """Resolve optional fast ``(backend, model, effort)`` for discovery or arbiter System 1 tier routing."""
     if not system1_config.enabled:
         return None
-    from daydream.run_config import resolved_backend_name, resolved_model, resolved_reasoning_effort
-
     override_backend, override_model, override_effort = (
         (system1_config.fast_review_backend, system1_config.fast_review_model, system1_config.fast_review_effort)
         if phase == "review"
@@ -350,17 +352,13 @@ def resolve_fast_phase_spec(
             system1_config.fast_arbiter_effort,
         )
     )
-    file_fast: Mapping[str, str] = {}
-    if not hosted and config.file_config is not None:
-        raw_fast = config.file_config.phases.get(f"{phase}_fast")
-        if isinstance(raw_fast, Mapping):
-            file_fast = raw_fast
-    eff_backend = override_backend or file_fast.get("backend")
-    eff_model = override_model or file_fast.get("model")
-    eff_effort = override_effort or file_fast.get("reasoning_effort")
+    file_fast = PhaseSettings() if hosted else models.repo.phases.get(f"{phase}_fast", PhaseSettings())
+    eff_backend = override_backend or file_fast.backend
+    eff_model = override_model or file_fast.model
+    eff_effort = override_effort or file_fast.reasoning_effort
     if not any((eff_backend, eff_model, eff_effort)):
         return None
-    base_backend = resolved_backend_name(config, phase)
+    base_backend = models.backend(phase)
     backend_name = eff_backend or base_backend
     if hosted and backend_name != "pi":
         from daydream.hosted_review import UnsupportedHostedPolicy
@@ -368,8 +366,8 @@ def resolve_fast_phase_spec(
         raise UnsupportedHostedPolicy(
             "Hosted review supports only Pi; select the supported operator policy without switching harnesses."
         )
-    model = eff_model or (resolved_model(config, phase) if backend_name == base_backend else None)
-    effort = eff_effort or resolved_reasoning_effort(config, phase)
+    model = eff_model or (models.model(phase) if backend_name == base_backend else None)
+    effort = eff_effort or models.reasoning_effort(phase)
     return backend_name, model, effort
 
 

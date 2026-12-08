@@ -30,6 +30,7 @@ from daydream.backends import (
     BackendExecutionInput,
     ContinuationToken,
     DiagnosticEvent,
+    InputTransport,
     MetricsEvent,
     RequestEvent,
     ResultEvent,
@@ -110,12 +111,10 @@ class AntigravityBackend:
     """
 
     supports_host_tools = True
+    input_transport = InputTransport.EXACT_PATHS
 
     def __init__(
-        self,
-        model: str | None = None,
-        reasoning_effort: str | None = None,
-        *,
+        self, model: str | None = None, reasoning_effort: str | None = None, *,
         execution_input: BackendExecutionInput | None = None,
     ):
         # Without a model agy uses its configured one; the generic label is replaced by init.model.

@@ -1,4 +1,4 @@
-"""Tests for daydream.clipboard.copy_to_clipboard detection + fallback."""
+"""Handoff clipboard copying: tool detection order, bounded subprocess, and fallback."""
 
 from __future__ import annotations
 
@@ -8,8 +8,7 @@ from typing import Any
 
 import pytest
 
-from daydream import clipboard
-from daydream.clipboard import copy_to_clipboard
+from daydream.phases.handoff import copy_to_clipboard
 
 
 def test_copy_to_clipboard_selects_first_tool_and_reports_failures(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -24,7 +23,7 @@ def test_copy_to_clipboard_selects_first_tool_and_reports_failures(monkeypatch: 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert copy_to_clipboard("x") is True
     assert captured == {"argv": ["xsel", "--clipboard", "--input"], "input": "x",
-                        "timeout": clipboard._CLIPBOARD_TIMEOUT_SECONDS}
+                        "timeout": 5}
 
     captured.clear()
     monkeypatch.setattr(shutil, "which", lambda cmd: None)

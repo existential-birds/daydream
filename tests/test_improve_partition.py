@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from daydream.config_file import DaydreamFileConfig
 from daydream.improve.partition import (
     build_partitions,
     group_partitions,
@@ -69,7 +68,7 @@ def test_mixed_service_primary_files_are_disjoint_with_generic_fallback() -> Non
 
 def test_path_equal_to_a_service_root_falls_through_without_a_repo_root_service(tmp_path: Path) -> None:
     repo = _nested_service_repo(tmp_path)
-    services = enumerate_services(repo, DaydreamFileConfig(improve_service_roots=["services/*", "services/api/inner"]))
+    services = enumerate_services(repo, ["services/*", "services/api/inner"])
     assert [(p.name, p.root, p.service, p.source) for p in build_partitions(["services/api"], services)] == [
         ("services", "services", None, "directory")
     ]

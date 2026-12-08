@@ -2,6 +2,8 @@
 
 import json
 import logging
+import shutil
+import subprocess
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -12,14 +14,12 @@ import anyio
 from daydream import agent, git_ops, ui
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.artifacts.session import ArtifactSession, artifact_dir_for, artifact_session_active
-from daydream.backends import (
-    Backend,
-)
-from daydream.clipboard import clipboard_available, copy_to_clipboard
+from daydream.backends import Backend
 from daydream.json_utils import atomic_write_bytes
 from daydream.output_schema import strict_object
-from daydream.phases.inputs import _prepare_existing_phase_inputs, _render_bash_allowlist, _tail_test_output
+from daydream.phases.inputs import _prepare_existing_phase_inputs, _tail_test_output
 from daydream.phases.test_evidence import RepairAttemptEvidence
+from daydream.prompts.grounding import render_bash_allowlist
 from daydream.run_context import resolve_run_context
 from daydream.test_execution import redact_test_output
 from daydream.trajectory import (
@@ -132,9 +132,7 @@ def _build_failure_summarizer_prompt(
         "could not clear.\n\n"
         "## Hard Constraints (read-only contract)\n"
         f"{artifact_read_clause}"
-        "- You MAY use Bash for NON-MUTATING inspection ONLY. Permitted commands: "
-        + _render_bash_allowlist()
-        + ". "
+        f"- You MAY use Bash for NON-MUTATING inspection ONLY. Permitted commands: {render_bash_allowlist()}. "
         "These are read-only — they inspect history and never change the repo. Use "
         "them to VERIFY any claim about cause or history before you write it as fact. "
         "Each command MUST be a single, bare invocation — no pipes (`|`), no chaining "
@@ -469,10 +467,7 @@ async def _run_failure_summarizer(
     """
     recorder = get_current_recorder()
     handoff_path, artifacts = _resolve_handoff_paths(
-        recorder,
-        work,
-        artifact_session=artifact_session,
-        allow_standalone=allow_standalone,
+        recorder, work, artifact_session=artifact_session, allow_standalone=allow_standalone,
     )
 
     # The recorder has not exited yet. Snapshot the live evidence and render a
@@ -556,12 +551,7 @@ async def _run_failure_summarizer(
         )
 
     written = _write_handoff(
-        _handoff_write_path(
-            handoff_path,
-            work,
-            artifact_session=artifact_session,
-            allow_standalone=allow_standalone,
-        ),
+        _handoff_write_path(handoff_path, work, artifact_session=artifact_session, allow_standalone=allow_standalone),
         body + _render_repair_record_section(repairs),
     )
     return body, handoff_path, written
@@ -586,12 +576,7 @@ async def _emit_failure_handoff(
     section, not model prose.
     """
     body, handoff_path, handoff_written = await _run_failure_summarizer(
-        backend,
-        work,
-        output,
-        repairs=repairs,
-        artifact_session=artifact_session,
-        allow_standalone=allow_standalone,
+        backend, work, output, repairs=repairs, artifact_session=artifact_session, allow_standalone=allow_standalone,
     )
     if handoff_written:
         preview_lines = body.splitlines()
@@ -607,37 +592,47 @@ async def _emit_failure_handoff(
         ui.print_info(agent.console, f"Handoff written: {handoff_path}")
     else:
         ui.print_warning(
-            agent.console,
-            f"Failed to write handoff to {handoff_path}; "
-            "printing inline so it is not lost:",
+            agent.console, f"Failed to write handoff to {handoff_path}; printing inline so it is not lost:"
         )
         agent.console.print(body)
 
     if offer_clipboard:
-        if clipboard_available():
-            if resolve_run_context().confirm(
-                safe_default=False,
-                question="Copy handoff to clipboard?",
-                default="y",
-                console=agent.console,
-            ):
-                if await anyio.to_thread.run_sync(copy_to_clipboard, body):
-                    ui.print_success(agent.console, "Handoff copied to clipboard")
-                else:
-                    recovery = (
-                        "copy manually from path above"
-                        if handoff_written
-                        else "copy manually from the inline output above"
-                    )
-                    ui.print_warning(
-                        agent.console, f"Clipboard copy failed; {recovery}",
-                    )
+        await _offer_clipboard(body, handoff_written=handoff_written)
+
+
+# Detection order: macOS, Linux/X11, then WSL/Windows. The first tool on PATH is used.
+_CLIPBOARD_COMMANDS = (
+    ("pbcopy",), ("xclip", "-selection", "clipboard"), ("xsel", "--clipboard", "--input"), ("clip.exe",),
+)
+
+
+def clipboard_available() -> bool:
+    """Return True if a platform clipboard tool is on PATH."""
+    return any(shutil.which(argv[0]) is not None for argv in _CLIPBOARD_COMMANDS)
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Copy with the first available tool under a five-second deadline so a hung tool cannot
+    block; a missing tool, timeout or subprocess failure returns False for manual copying."""
+    argv = next((list(argv) for argv in _CLIPBOARD_COMMANDS if shutil.which(argv[0]) is not None), None)
+    if argv is None:
+        return False
+    try:
+        subprocess.run(argv, input=text, text=True, check=True, timeout=5)
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return True
+
+
+async def _offer_clipboard(body: str, *, handoff_written: bool) -> None:
+    """Offer to copy the handoff body, naming the manual recovery when copying is impossible."""
+    recovery = "copy manually from path above" if handoff_written else "copy manually from the inline output above"
+    if not clipboard_available():
+        ui.print_info(agent.console, f"(clipboard unavailable, {recovery})")
+    elif resolve_run_context().confirm(
+        safe_default=False, question="Copy handoff to clipboard?", default="y", console=agent.console,
+    ):
+        if await anyio.to_thread.run_sync(copy_to_clipboard, body):
+            ui.print_success(agent.console, "Handoff copied to clipboard")
         else:
-            recovery = (
-                "copy manually from path above"
-                if handoff_written
-                else "copy manually from the inline output above"
-            )
-            ui.print_info(
-                agent.console, f"(clipboard unavailable, {recovery})",
-            )
+            ui.print_warning(agent.console, f"Clipboard copy failed; {recovery}")

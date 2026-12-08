@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from daydream.summarize import summarize
+from daydream.commands.admin import summarize
 from daydream.trajectory import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME
 from tests.harness.trajectory import evidence_document
 

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -27,13 +26,14 @@ from daydream.deep.repair_job import (
     repair_job_id,
     write_repair_job_record,
 )
-from daydream.extensions.api import Stop
 from daydream.phases.fix import (
     SCOPE_REQUEST_BEGIN,
     SCOPE_REQUEST_END,
     parse_fix_scope_request,
 )
 from daydream.phases.testing import _repair_turn_wall_budget_s
+from daydream.run_session import Stop
+from daydream.test_execution import TestPolicy
 from tests.deep_orchestrator.support import (
     _base_repo,
     _direct_fix_context,
@@ -92,11 +92,10 @@ def test_repair_turn_wall_budget_follows_the_jobs_own_allowance(
     write_repair_job_record(deep, job)
     allowance = job.execution_allowance_s()
     assert 0.0 < allowance < 900.0, "the fixture must leave a live but reduced allowance"
-    config = SimpleNamespace(file_config=None, repair_execution_wall_s=1800.0)
     # Not the configured 1800.0 ceiling, and not the policy's own 900.0 --
     # what the job has left after its persisted consumption and the reserve.
     assert _repair_turn_wall_budget_s(
-        config,
+        TestPolicy(repair_execution_wall_s=1800.0),
         repo=repo,
         job_id=repair_job_id("s1"),
         artifact_session=None,
@@ -157,7 +156,7 @@ async def test_step_test_refuses_green_next_to_a_non_completed_job(
 
     assert isinstance(outcome, Stop), "a non-completed job must stop the run"
     assert outcome.exit_code == 1
-    verdict = json.loads((ctx.data["dd"] / "test-verdict.json").read_text())
+    verdict = json.loads((ctx.input.dd / "test-verdict.json").read_text())
     assert verdict["passed"] is False, "the persisted verdict must not report green"
 
 
@@ -174,19 +173,22 @@ async def test_fix_steps_stop_closed_on_fix_scope_verify_and_configuration_failu
     """
     from dataclasses import replace
 
-    from daydream.config_file import DaydreamFileConfig
     from daydream.deep import fix_state
     from daydream.deep.fix_steps import _round_dispatch_items, _step_fix, _step_fix_verify, _step_test
-    from daydream.extensions.api import BreakLoop
     from daydream.phases import TestAndHealResult, TestAttemptEvidence
+    from daydream.repo_config import FixConfig, QualityGateConfig, RepoConfig
+    from daydream.run_session import BreakLoop
     from daydream.test_execution import TestCommandDiagnostic
 
     items = [{**_merge_item(1, "a.py", "high"), "item_uid": "item:a"}]
 
     def fresh(name: str) -> tuple[Any, Any]:
         ctx = _direct_fix_context(_base_repo(tmp_path, name), items, changed_files={"a.py"})
-        ctx.config = replace(ctx.config, file_config=DaydreamFileConfig(quality_gate_enabled=False))
-        return ctx, _direct_fix_state(ctx, items, {"a.py"})
+        no_gate = FixConfig(quality_gate=QualityGateConfig(enabled=False))
+        ctx.session = replace(ctx.session, repo=RepoConfig(fix=no_gate))
+        state = _direct_fix_state(ctx, items, {"a.py"})
+        ctx.fix.iteration, ctx.fix.round_snapshot = 1, fix_state.capture_retained_tree(ctx.session.work, state)
+        return ctx, state
 
     async def failed_fix(*_a: Any, **_k: Any) -> dict[str, str]:
         raise RuntimeError("fix fan-out failed")
@@ -223,18 +225,18 @@ async def test_fix_steps_stop_closed_on_fix_scope_verify_and_configuration_failu
 
     # A substantiated regression blocks commit and push, persisting the verdict it acted on.
     ctx, _state = fresh("verify-regressed")
-    ctx.data["iteration"] = 3
+    ctx.fix.iteration = 3
     monkeypatch.setattr("daydream.deep.fix_steps.verify_retained_tree", regressed)
     assert await _step_fix_verify(ctx) == Stop(1)
-    persisted = json.loads((ctx.data["dd"] / "fix-outcomes.json").read_text())["outcomes"]
+    persisted = json.loads((ctx.input.dd / "fix-outcomes.json").read_text())["outcomes"]
     assert persisted["item:a"]["verdict"] == "regressed"
 
     ctx, _state = fresh("verify-exhausted")
-    ctx.data["iteration"] = 3
+    ctx.fix.iteration = 3
     monkeypatch.setattr("daydream.deep.fix_steps.verify_retained_tree", unresolved)
     assert isinstance(await _step_fix_verify(ctx), BreakLoop)
     # A later round carries the unresolved verdict and its reason into the next dispatch.
-    ctx.data["iteration"] = 2
+    ctx.fix.iteration = 2
     assert [(item["fix_verify_verdict"], item["fix_verify_reason"]) for item in _round_dispatch_items(ctx, items)
             ] == [("unresolved", "still broken")]
 
@@ -248,6 +250,6 @@ async def test_fix_steps_stop_closed_on_fix_scope_verify_and_configuration_failu
 
     monkeypatch.setattr("daydream.deep.fix_steps.phase_test_and_heal", unavailable)
     assert await _step_test(ctx) == Stop(1)
-    verdict = json.loads((ctx.data["dd"] / "test-verdict.json").read_text())
+    verdict = json.loads((ctx.input.dd / "test-verdict.json").read_text())
     assert verdict["status"] == "no-execution" and verdict["attempts"][0]["kind"] == "no-execution"
     assert state.latest_test_evidence is None and state.latest_retained is None

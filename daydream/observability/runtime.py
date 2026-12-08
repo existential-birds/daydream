@@ -8,7 +8,7 @@ import logging
 import os
 import threading
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from importlib.metadata import version
@@ -20,7 +20,12 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 
-from daydream.observability.config import LOCAL_TRACE_DESTINATION, ObservabilityConfig, ObservabilityError
+from daydream.observability.config import (
+    LOCAL_TRACE_DESTINATION,
+    ObservabilityConfig,
+    ObservabilityError,
+    TraceExporterFactory,
+)
 from daydream.observability.privacy import (
     RESOURCE_DIAGNOSTIC,
     PrivacyPolicy,
@@ -32,7 +37,6 @@ from daydream.observability.privacy import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.extensions.registry import Registry
     from daydream.observability.spans import SpanScope
 
 _logger = logging.getLogger(__name__)
@@ -47,6 +51,24 @@ _SDK_LANGUAGE = "python"
 #: pins the checked-in semconv fixture manifest's source commit; the upstream
 #: schema URL is a documented omission (dev snapshot, not a released schema).
 CONTRACT_VERSION = "94f432d"
+
+
+def _lazy_exporter(name: str) -> TraceExporterFactory:
+    """Import exporter transports only when a run selects them."""
+
+    def build(config: ObservabilityConfig) -> SpanExporter:
+        from daydream.observability import exporters
+
+        factory: TraceExporterFactory = getattr(exporters, f"{name}_exporter")
+        return factory(config)
+
+    return build
+
+
+#: Built-in destinations; merely naming them never initializes tracing or reads credentials.
+BUILTIN_TRACE_EXPORTERS: Mapping[str, TraceExporterFactory] = {
+    name: _lazy_exporter(name) for name in ("langsmith", "honeyhive", "otlp")
+}
 
 
 def current_session() -> TraceSession | None:
@@ -262,16 +284,16 @@ class TraceSession:
             attributes["service.instance.id"] = self.run_id
         return Resource(attributes)
 
-    def configure(self, config: ObservabilityConfig, registry: Registry) -> None:
+    def configure(self, config: ObservabilityConfig, exporters: Mapping[str, TraceExporterFactory]) -> None:
         """Resolve all names before opening any exporter; retain cleanup ownership."""
+        available = {**BUILTIN_TRACE_EXPORTERS, **exporters}
         factories = []
         for name in config.destinations:
             if name == LOCAL_TRACE_DESTINATION:
                 continue
-            try:
-                factories.append((name, registry.trace_exporter(name)))
-            except Exception:
-                raise ObservabilityError(f"Unknown trace exporter '{name}'") from None
+            if name not in available:
+                raise ObservabilityError(f"Unknown trace exporter '{name}'")
+            factories.append((name, available[name]))
         with diagnostic_scope(self.policy):
             try:
                 importlib.import_module("daydream.observability.otlp_compat")
@@ -349,12 +371,15 @@ class TraceSession:
 @asynccontextmanager
 async def trace_run(
     config: ObservabilityConfig,
-    registry: Registry,
+    exporters: Mapping[str, TraceExporterFactory] | None = None,
     *,
     flow: str,
     cleanup_timeout_s: float = 10,
 ) -> AsyncIterator[SpanScope]:
-    """Own a run workflow and export resources, or provide a zero-export off path."""
+    """Own a run workflow and export resources, or provide a zero-export off path.
+
+    ``exporters`` adds or replaces named destinations over the built-in factories.
+    """
     from daydream.observability.spans import SpanScope
 
     if not config.destinations:
@@ -368,7 +393,7 @@ async def trace_run(
     session = TraceSession(config, cleanup_timeout_s=cleanup_timeout_s)
     try:
         try:
-            await anyio.to_thread.run_sync(session.configure, config, registry)
+            await anyio.to_thread.run_sync(session.configure, config, exporters or {})
         except Exception as exc:
             detail = (
                 session.policy.text(str(exc))

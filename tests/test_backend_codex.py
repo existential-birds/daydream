@@ -7,7 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -38,11 +38,12 @@ from daydream.backends.codex import (
     CodexBackend,
     CodexError,
 )
-from daydream.extensions import Registry, ToolDecision, set_registry
+from daydream.hooks import Hooks, ToolDecision
 from daydream.host_tools import HostToolBinding
 from daydream.phases.schemas import FIX_VERIFY_VERDICTS_SCHEMA
 from daydream.retry_policy import FailureClass, classify_failure
 from daydream.review_budget import BudgetLedger, ReasonCode
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.trajectory import DaydreamPhase
 from tests.harness.codex_replay import (
     make_mock_process,
@@ -594,19 +595,17 @@ class TestUnwrapShellCommand:
             json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}),
         ]
         seen: dict[str, str] = {}
-        def supervisor(tool_name: str, tool_input: dict[str, Any], *, phase: DaydreamPhase) -> ToolDecision:
+        def supervisor(tool_name: str, tool_input: Mapping[str, Any], phase: DaydreamPhase) -> ToolDecision:
             del phase
             assert tool_name == "shell"
             seen["command"] = str(tool_input.get("command", ""))
             if seen["command"].startswith("make"):
                 return ToolDecision(veto=True, reason="^make deny")
             return ToolDecision(veto=False)
-        registry = Registry()
-        registry.register_tool_supervisor(supervisor)
-        set_registry(registry)
         backend = CodexBackend(model="fixture-model")
         mock_proc = make_mock_process(lines)
-        with patch("daydream.backends._transport.asyncio.create_subprocess_exec", return_value=mock_proc):
+        with (bind_run_context(RunContext(InteractionPolicy(), hooks=Hooks(tool_supervisor=supervisor))),
+              patch("daydream.backends._transport.asyncio.create_subprocess_exec", return_value=mock_proc)):
             _, _, budget_reason = await run_agent(backend, Path("/tmp"), "run", phase=DaydreamPhase.REVIEW)
         assert seen["command"] == "make test"
         assert budget_reason is not None and budget_reason.code is ReasonCode.POLICY_VETO

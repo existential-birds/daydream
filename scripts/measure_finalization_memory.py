@@ -99,8 +99,11 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
     from daydream.dataset_capture import capture_run_record
     from daydream.pr_comment_renderer import render_run_info_block
     from daydream.pr_run_info import LiveRunInfoSource, render_live_run_info
+    from daydream.repo_config import RepoConfig
+    from daydream.review_profile import ResolvedProfile, build_default_profile
     from daydream.run_bundle import write_run_bundle
-    from daydream.run_config import RunConfig
+    from daydream.run_session import BackendPool, RunSession
+    from daydream.run_spec import EvidenceOptions, ModelChoice, ModelPolicy, RunSpec
     from daydream.trajectory import (
         DOCUMENT_SUFFIX,
         RUN_DOCUMENT_NAME,
@@ -164,8 +167,13 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
         with Stage(result, "capture"):
             capture_run_record(
                 artifacts=artifacts, artifact_session=SimpleNamespace(code_workspace=None),  # type: ignore[arg-type]
-                selected=final, original_task=None, identity=None, work=work,  # type: ignore[arg-type]
-                config=RunConfig(dataset_store_path=tmp / "store"), outcome="success",
+                selected=final, original_task=None, identity=None, outcome="success",
+                session=RunSession(
+                    spec=RunSpec(evidence=EvidenceOptions(store_path=tmp / "store")), repo=RepoConfig(),
+                    work=work,  # type: ignore[arg-type]
+                    profile=ResolvedProfile(build_default_profile(), "default"),
+                    backends=BackendPool(ModelPolicy(ModelChoice(), RepoConfig())),
+                ),
             )
         assert len(list((tmp / "store" / "runs").glob("*.jsonl"))) == 1
         tracemalloc.stop()

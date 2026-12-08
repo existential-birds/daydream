@@ -175,21 +175,7 @@
     "functions": [
       {
         "name": "main",
-        "complexity": 22
-      }
-    ]
-  },
-  {
-    "path": "daydream/commands/review.py",
-    "file_name": "review.py",
-    "functions": [
-      {
-        "name": "_build_main_parser",
-        "complexity": 16
-      },
-      {
-        "name": "_parse_args",
-        "complexity": 42
+        "complexity": 20
       }
     ]
   },
@@ -207,10 +193,6 @@
     "path": "daydream/committed_review.py",
     "file_name": "committed_review.py",
     "functions": [
-      {
-        "name": "bind_optional_fast_backends",
-        "complexity": 16
-      },
       {
         "name": "Review::lookup",
         "complexity": 20
@@ -241,7 +223,7 @@
       },
       {
         "name": "_run_committed_review",
-        "complexity": 80
+        "complexity": 78
       },
       {
         "name": "Review::open",
@@ -274,16 +256,6 @@
       {
         "name": "render_committed_review",
         "complexity": 19
-      }
-    ]
-  },
-  {
-    "path": "daydream/config_file.py",
-    "file_name": "config_file.py",
-    "functions": [
-      {
-        "name": "_merge_section",
-        "complexity": 16
       }
     ]
   },
@@ -331,11 +303,11 @@
     "functions": [
       {
         "name": "build_hosted_run_record_envelope",
-        "complexity": 31
+        "complexity": 27
       },
       {
         "name": "capture_run_record",
-        "complexity": 52
+        "complexity": 48
       }
     ]
   },
@@ -451,11 +423,11 @@
     "functions": [
       {
         "name": "_run_diagram_kind",
-        "complexity": 31
+        "complexity": 25
       },
       {
         "name": "_run_diagram_step",
-        "complexity": 36
+        "complexity": 32
       }
     ]
   },
@@ -485,11 +457,11 @@
     "functions": [
       {
         "name": "_step_fix",
-        "complexity": 20
+        "complexity": 18
       },
       {
         "name": "_step_test",
-        "complexity": 21
+        "complexity": 19
       },
       {
         "name": "finalize_retained_tree_after_test",
@@ -525,17 +497,7 @@
     "functions": [
       {
         "name": "_step_post_review",
-        "complexity": 24
-      }
-    ]
-  },
-  {
-    "path": "daydream/deep/orchestrator.py",
-    "file_name": "orchestrator.py",
-    "functions": [
-      {
-        "name": "run_deep",
-        "complexity": 116
+        "complexity": 16
       }
     ]
   },
@@ -545,7 +507,7 @@
     "functions": [
       {
         "name": "_evaluate_quality_gate",
-        "complexity": 42
+        "complexity": 35
       }
     ]
   },
@@ -555,7 +517,7 @@
     "functions": [
       {
         "name": "_step_remote_ci",
-        "complexity": 26
+        "complexity": 25
       }
     ]
   },
@@ -882,16 +844,16 @@
         "complexity": 26
       },
       {
+        "name": "_step_vet",
+        "complexity": 30
+      },
+      {
         "name": "_apply_vet_verdicts",
         "complexity": 32
       },
       {
-        "name": "_step_vet",
-        "complexity": 32
-      },
-      {
         "name": "_run_audit_assignments",
-        "complexity": 38
+        "complexity": 36
       }
     ]
   },
@@ -935,7 +897,7 @@
     "functions": [
       {
         "name": "_step_publish_issues",
-        "complexity": 38
+        "complexity": 36
       }
     ]
   },
@@ -1017,7 +979,7 @@
       },
       {
         "name": "_step_write_plans",
-        "complexity": 40
+        "complexity": 39
       }
     ]
   },
@@ -1061,7 +1023,7 @@
     "functions": [
       {
         "name": "_step_recon",
-        "complexity": 40
+        "complexity": 38
       }
     ]
   },
@@ -1164,10 +1126,6 @@
       {
         "name": "_run_failure_summarizer",
         "complexity": 18
-      },
-      {
-        "name": "_emit_failure_handoff",
-        "complexity": 25
       }
     ]
   },
@@ -1177,7 +1135,7 @@
     "functions": [
       {
         "name": "_do_commit",
-        "complexity": 33
+        "complexity": 27
       }
     ]
   },
@@ -1201,12 +1159,12 @@
       },
       {
         "name": "phase_test_and_heal",
-        "complexity": 115
+        "complexity": 113
       }
     ]
   },
   {
-    "path": "daydream/phases/verify.py",
+    "path": "daydream/deep/verify.py",
     "file_name": "verify.py",
     "functions": [
       {
@@ -1238,10 +1196,6 @@
         "complexity": 25
       },
       {
-        "name": "post_review_to_pr_from_report",
-        "complexity": 26
-      },
-      {
         "name": "_post",
         "complexity": 27
       },
@@ -1262,34 +1216,6 @@
       {
         "name": "render_live_run_info",
         "complexity": 27
-      }
-    ]
-  },
-  {
-    "path": "daydream/pricing.py",
-    "file_name": "pricing.py",
-    "functions": [
-      {
-        "name": "_coerce_price",
-        "complexity": 16
-      }
-    ]
-  },
-  {
-    "path": "daydream/prompt_budget.py",
-    "file_name": "prompt_budget.py",
-    "functions": [
-      {
-        "name": "PreparedSanctionedInputs::revalidate",
-        "complexity": 17
-      },
-      {
-        "name": "select_advisory_inputs",
-        "complexity": 19
-      },
-      {
-        "name": "_capture_input",
-        "complexity": 26
       }
     ]
   },
@@ -1432,10 +1358,6 @@
     "file_name": "review_system1.py",
     "functions": [
       {
-        "name": "resolve_fast_phase_spec",
-        "complexity": 16
-      },
-      {
         "name": "collect_supporting_candidates",
         "complexity": 18
       },
@@ -1476,54 +1398,8 @@
     "file_name": "run_artifacts.py",
     "functions": [
       {
-        "name": "_open_recorder",
-        "complexity": 16
-      },
-      {
         "name": "_capture_dataset",
         "complexity": 18
-      },
-      {
-        "name": "capture_manifest_run_identity",
-        "complexity": 32
-      }
-    ]
-  },
-  {
-    "path": "daydream/runner.py",
-    "file_name": "runner.py",
-    "functions": [
-      {
-        "name": "_capture_review_workspace",
-        "complexity": 25
-      },
-      {
-        "name": "_run_workspace",
-        "complexity": 36
-      },
-      {
-        "name": "_run_with_context",
-        "complexity": 37
-      }
-    ]
-  },
-  {
-    "path": "daydream/services.py",
-    "file_name": "services.py",
-    "functions": [
-      {
-        "name": "owning_services",
-        "complexity": 21
-      }
-    ]
-  },
-  {
-    "path": "daydream/supervision.py",
-    "file_name": "supervision.py",
-    "functions": [
-      {
-        "name": "RuleBasedToolSupervisor::__call__",
-        "complexity": 17
       }
     ]
   },
@@ -1541,10 +1417,6 @@
     "path": "daydream/test_execution.py",
     "file_name": "test_execution.py",
     "functions": [
-      {
-        "name": "_recipe_from_payload",
-        "complexity": 20
-      },
       {
         "name": "run_test_command",
         "complexity": 24

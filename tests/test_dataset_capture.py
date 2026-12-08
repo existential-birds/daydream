@@ -3,23 +3,24 @@
 import hashlib
 import json
 import re
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from daydream import git_ops, runner
+from daydream import git_ops
 from daydream.dataset import LocalRecordStore, StoreError, evidence_document_view
 from daydream.deep import review_terminal
-from daydream.extensions import Registry, build_registry
+from daydream.hooks import Hooks
 from daydream.observability.config import ObservabilityConfig
-from daydream.run_config import RunConfig
+from daydream.run_session import GitHubTarget
+from daydream.run_spec import EvidenceOptions, RunSpec
 from daydream.runner import run
 from daydream.training.labeler_versions import reply_evidence_digest
 from tests.harness.dataset import observation, read_records, run_record
 from tests.harness.git_helpers import git
+from tests.harness.specs import make_session, make_spec
 from tests.harness.stub_backend import install_stub_backend, silence
 
 
@@ -52,22 +53,21 @@ def test_invalid_reply_captures_never_enter_the_store(tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def config(multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RunConfig:
+def spec(multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RunSpec:
     silence(monkeypatch)
     install_stub_backend(monkeypatch, multi_stack_target)
-    return RunConfig(target=str(multi_stack_target), output_mode="review", dataset_capture=True,
-                     dataset_store_path=tmp_path / "records", cleanup=False)
+    return make_spec(multi_stack_target, evidence=EvidenceOptions(
+        capture=True, store_path=tmp_path / "records", observability=ObservabilityConfig(destinations=("memory",))))
 
 
-def captured(config: RunConfig) -> dict[str, Any]:
-    assert config.dataset_store_path is not None
-    records = read_records(LocalRecordStore(config.dataset_store_path))
+def captured(spec: RunSpec) -> dict[str, Any]:
+    assert spec.evidence.store_path is not None
+    records = read_records(LocalRecordStore(spec.evidence.store_path))
     assert len(records.runs) == 1
     return records.runs[0]
 
 
-@pytest.fixture
-def memory_exporters(monkeypatch: pytest.MonkeyPatch) -> list[InMemorySpanExporter]:
+def memory_hooks() -> tuple[Hooks, list[InMemorySpanExporter]]:
     exporters: list[InMemorySpanExporter] = []
 
     def factory(config: ObservabilityConfig) -> InMemorySpanExporter:
@@ -75,13 +75,7 @@ def memory_exporters(monkeypatch: pytest.MonkeyPatch) -> list[InMemorySpanExport
         exporters.append(exporter)
         return exporter
 
-    def registry() -> Registry:
-        result = build_registry()
-        result.register_trace_exporter("memory", factory)
-        return result
-
-    monkeypatch.setattr(runner, "build_registry", registry)
-    return exporters
+    return Hooks(trace_exporters={"memory": factory}), exporters
 
 
 def owned_trace_id(exporter: InMemorySpanExporter, run_id: str) -> str:
@@ -95,9 +89,9 @@ def owned_trace_id(exporter: InMemorySpanExporter, run_id: str) -> str:
 
 @pytest.mark.usefixtures("fake_gh")
 async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
-    config: RunConfig, monkeypatch: pytest.MonkeyPatch, memory_exporters: list[InMemorySpanExporter],
+    spec: RunSpec, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo = Path(config.target or "")
+    repo = Path(spec.target or "")
     original_head, original_diff = git(repo, "rev-parse", "HEAD"), git_ops.diff(repo, "main")
     backend = install_stub_backend(monkeypatch, repo)
     backend.review_failure = RuntimeError("terminal offline failure")
@@ -107,18 +101,19 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     too_deep = "[" * 100_000
 
     def with_malformed_evidence(ctx: Any, *args: Any, **kwargs: Any) -> int:
-        (ctx.data["dd"] / "fix-failures.json").write_text(too_deep)
-        (ctx.data["dd"] / "fix-outcomes.json").write_text("{malformed")
+        dd = ctx.input.dd
+        (dd / "fix-failures.json").write_text(too_deep)
+        (dd / "fix-outcomes.json").write_text("{malformed")
         status = finalize(ctx, *args, **kwargs)
-        # An extension step then leaves a finding without a file; capture names the shape failure.
-        (ctx.data["dd"] / "merged-items.json").write_text(json.dumps({"items": [fileless]}))
+        # A later writer then leaves a finding without a file; capture names the shape failure.
+        (dd / "merged-items.json").write_text(json.dumps({"items": [fileless]}))
         return status
 
     monkeypatch.setattr(review_terminal, "finalize_review", with_malformed_evidence)
-    config = replace(config, observability=ObservabilityConfig(destinations=("memory",)))
+    hooks, memory_exporters = memory_hooks()
     # The reviewer retains a provider failure as unfinished work; a review with no usable evidence fails the run.
-    assert await run(config) == 1
-    raw = captured(config)
+    assert await run(spec, hooks=hooks) == 1
+    raw = captured(spec)
     assert raw["outcome"] == "failed"
     coverage = raw["findings"]["value"]["terminal_coverage"]
     assert [scope["status"] for scope in coverage["stack_outcomes"]] == ["incomplete"]
@@ -161,10 +156,13 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
             "terminal_result": {"pipeline_state": "failed", "analysis_state": "incomplete"},
         },
         diff="", target_dir=repo,
-        work=WorkContext(repo=repo, source=repo, base_branch="main", base_sha=original_head,
-                         head_branch="main", head_sha=original_head, is_ephemeral=False, run_id="run-failed-pipe"),
-        config=RunConfig(pr_repo="owner/repo", pr_number=1), identity=None,
+        session=make_session(
+            WorkContext(repo=repo, source=repo, base_branch="main", base_sha=original_head,
+                        head_branch="main", head_sha=original_head, is_ephemeral=False, run_id="run-failed-pipe"),
+            target=GitHubTarget(repo="owner/repo", pr_number=1)),
+        identity=None,
         selected=RunWriteSnapshot(status="complete", cutoff_at="2026-10-04T12:01:00Z",
                                   root_trajectory_id="run-failed-pipe", documents=()),
+        is_partial=False,
     )
     assert hosted_failed["outcome"] == "failed"

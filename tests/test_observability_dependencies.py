@@ -31,17 +31,15 @@ def test_missing_tracing_dependency() -> None:
                 from daydream.cli import main
 
                 import anyio
-                from daydream.extensions import build_registry
                 from daydream.observability.config import ObservabilityConfig, ObservabilityError
-                from daydream.observability.runtime import current_session, trace_run
+                from daydream.observability.runtime import BUILTIN_TRACE_EXPORTERS, current_session, trace_run
 
-                registry = build_registry()
-                assert set(registry.trace_exporter_names()) >= {"langsmith", "honeyhive", "otlp"}
+                assert set(BUILTIN_TRACE_EXPORTERS) >= {"langsmith", "honeyhive", "otlp"}
 
                 async def run(destination):
                     config = ObservabilityConfig(destinations=() if destination == "off" else (destination,))
                     try:
-                        async with trace_run(config, registry, flow="review"):
+                        async with trace_run(config, flow="review"):
                             assert destination == "off", "agent work must not start with missing dependencies"
                     except ObservabilityError as exc:
                         assert destination != "off"

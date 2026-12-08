@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from daydream.backends import AgentEvent
-from daydream.config_file import DaydreamFileConfig
-from daydream.run_config import RunConfig
+from daydream.run_spec import EvidenceOptions, LocalCheckout, ReviewOptions, RunSpec
+from tests.harness.specs import make_spec
 from tests.harness.stub_backend import StubBackend
 
 
@@ -35,18 +35,12 @@ class EmptyReviewBackend(StubBackend):
             yield event
 
 
-def empty_review_config(target: Path, trajectory: Path, **overrides: Any) -> RunConfig:
+def empty_review_spec(target: Path, trajectory: Path, **overrides: Any) -> RunSpec:
     """Use production review/report routing without a publishing or fix gate."""
     fields: dict[str, Any] = {
-        "target": str(target),
-        "base": "main",
-        "output_mode": "review",
-        "assume": "yes",
-        "non_interactive": True,
-        "cleanup": False,
-        "diagram": "off",
-        "file_config": DaydreamFileConfig(),
-        "trajectory_path": trajectory,
+        "git": LocalCheckout(base="main"),
+        "review": ReviewOptions(diagram="off"),
+        "evidence": EvidenceOptions(trajectory_path=trajectory),
     }
     fields.update(overrides)
-    return RunConfig(**fields)
+    return make_spec(target, **fields)

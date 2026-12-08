@@ -16,7 +16,6 @@ from daydream.phases.inputs import (
     append_extended_facts as append_extended_facts,
 )
 from daydream.phases.publish import (
-    CommitPushResult as CommitPushResult,
     PushAttemptError as PushAttemptError,
     PushReceipt as PushReceipt,
     build_commit_message as build_commit_message,
@@ -41,8 +40,4 @@ from daydream.phases.test_evidence import (
 from daydream.phases.testing import (
     SETUP_INVESTIGATOR_SCHEMA as SETUP_INVESTIGATOR_SCHEMA,
     phase_test_and_heal as phase_test_and_heal,
-)
-from daydream.phases.verify import (
-    phase_fix_verify as phase_fix_verify,
-    phase_verify_recommendations as phase_verify_recommendations,
 )

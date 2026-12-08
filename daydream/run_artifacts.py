@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import shutil
-import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal
 
 from daydream.agent import console
 from daydream.artifacts.models import (
@@ -18,32 +17,23 @@ from daydream.artifacts.models import (
     PrivateWorkspaceOwner,
     TrajectoryOutputRoute,
 )
-from daydream.artifacts.session import ArtifactSession, artifact_session_active
+from daydream.artifacts.session import ArtifactSession
 from daydream.backends import BackendExecutionInput
 from daydream.config import DEFAULT_PI_MODEL
-from daydream.extensions import Registry, UnresolvedExtensionError, get_registry
 from daydream.observability.runtime import associate_run_trajectory
-from daydream.review_profile import resolve_from_runconfig
 from daydream.run_bundle import write_run_bundle
-from daydream.run_config import (
-    DEEP_FLOW_ALIASES,
-    RunConfig,
-    _default_backend_name,
-    resolved_backend_name,
-    resolved_model,
-)
-from daydream.run_snapshot import ManifestRunIdentity, RunPhaseCapabilities, RunProfileIdentity
+from daydream.run_spec import FindingsExportMode, LocalReviewMode
 from daydream.trajectory import (
     DaydreamRunFlow,
     EvidenceRecorder,
     RunWriteSnapshot,
     TrajectoryDocumentSnapshot,
-    default_trajectory_path,
-    get_current_recorder,
     run_document_path,
 )
 from daydream.ui import print_error
-from daydream.workspace import WorkContext
+
+if TYPE_CHECKING:
+    from daydream.run_session import RunSession
 
 
 class _RunSnapshotCaptureError(RuntimeError):
@@ -125,232 +115,154 @@ class _FinalizationOutcomes:
             progress(f"{name}: {status}")
 
 
-def _open_recorder(
-    *,
-    config: RunConfig,
-    target_dir: Path,
-    work: WorkContext | None,
-    flow_kind: DaydreamRunFlow,
-    run_artifacts: _RunArtifacts | None = None,
-    allow_standalone: bool = False,
-    immutable_input: dict[str, object] | None = None,
-) -> EvidenceRecorder:
-    """Open every flow's recorder with consistent identity, paths, and retention.
+@dataclass(frozen=True)
+class RunPhaseCapabilities:
+    """Phases the resolved run can execute."""
 
-    Flows must use this factory so dump-artifacts and strict finalization
-    retain their snapshots. Direct standalone callers opt in with
-    ``allow_standalone=True`` and no artifact session; they retain none.
+    merge: bool
+    fix: bool
+    test: bool
+    push: bool
+    remote_ci: bool
+
+
+@dataclass(frozen=True)
+class RunProfileIdentity:
+    """Resolved review-profile identity."""
+
+    schema_version: int
+    name: str
+    source_kind: str
+    digest: str
+
+
+@dataclass(frozen=True)
+class ManifestRunIdentity:
+    """Effective non-recorder identity recorded as a run's effective configuration."""
+
+    backend: str
+    review_backend: str | None
+    review_model: str | None
+    fix_backend: str | None
+    test_backend: str | None
+    review_only: bool
+    profile: RunProfileIdentity
+    phases: RunPhaseCapabilities
+
+
+# Representative trajectory phase and statically owned phases per flow kind.
+_NO_EDITS = RunPhaseCapabilities(merge=False, fix=False, test=False, push=False, remote_ci=False)
+_FLOW_PHASES: dict[DaydreamRunFlow, tuple[str, RunPhaseCapabilities]] = {
+    DaydreamRunFlow.DEEP: ("review", RunPhaseCapabilities(merge=True, fix=True, test=True, push=True, remote_ci=True)),
+    DaydreamRunFlow.TTT: ("review", replace(_NO_EDITS, merge=True)),
+    DaydreamRunFlow.PR: ("review", replace(_NO_EDITS, fix=True)),
+    DaydreamRunFlow.IMPROVE: ("recon", _NO_EDITS),
+    DaydreamRunFlow.DIAGRAM: ("diagram", _NO_EDITS),
+    DaydreamRunFlow.CUSTOM: ("review", _NO_EDITS),
+}
+
+
+def _open_recorder(
+    session: RunSession, run_artifacts: _RunArtifacts, flow_kind: DaydreamRunFlow,
+    *, immutable_input: dict[str, object] | None = None,
+) -> EvidenceRecorder:
+    """Open every flow's recorder inside the run's artifact session, freezing its manifest identity once.
+
+    Flows must use this factory so dump-artifacts and strict finalization retain their snapshots.
     """
-    if run_artifacts is None:
-        if not allow_standalone:
-            raise ArtifactVisibilityError("standalone recorder requires allow_standalone=True")
-        if artifact_session_active():
-            raise ArtifactVisibilityError("standalone recorder cannot run inside an active artifact session")
-        session_id = str(uuid.uuid4())
-        trajectory_path = config.trajectory_path or default_trajectory_path(target_dir, session_id)
-    else:
-        session_id = run_artifacts.session.session_id
-        if (
-            work is None
-            or work.source != run_artifacts.owner.source
-            or work.source != run_artifacts.session.source
-            or session_id != run_artifacts.capture.session_id
-        ):
-            raise ArtifactVisibilityError("recorder artifact identity mismatch")
-        # The recorder's target is the public source once a session owns the run.
-        target_dir = work.source
-        # The root evidence document stays private; an explicit output receives a copy.
-        trajectory_path = run_document_path(run_artifacts.trajectory.run_dir)
-        if run_artifacts.capture.manifest_identity is not None:
-            raise ArtifactVisibilityError("manifest run identity was already captured")
-        _resolve_review_profile(config)
-        run_artifacts.capture.manifest_identity = capture_manifest_run_identity(
-            config, flow_kind, get_registry(), work.repo,
-            execution_input=run_artifacts.execution_input,
-        )
-    # Trajectory labels retain their representative per-flow phase mapping;
-    # manifest identity separately records the general default and capabilities.
-    names = _recorder_backend_names(config, flow_kind)
+    session_id = run_artifacts.session.session_id
+    work = session.work
+    if (
+        work.source != run_artifacts.owner.source
+        or work.source != run_artifacts.session.source
+        or session_id != run_artifacts.capture.session_id
+    ):
+        raise ArtifactVisibilityError("recorder artifact identity mismatch")
+    if run_artifacts.capture.manifest_identity is not None:
+        raise ArtifactVisibilityError("manifest run identity was already captured")
+    run_artifacts.capture.manifest_identity = capture_manifest_run_identity(
+        session, flow_kind, execution_input=run_artifacts.execution_input,
+    )
+    models = session.models
+    representative, phases = _FLOW_PHASES[flow_kind]
     recorder = EvidenceRecorder(
-        path=trajectory_path,
+        # The root evidence document stays private; an explicit output receives a copy.
+        path=run_document_path(run_artifacts.trajectory.run_dir),
         run_flow=flow_kind,
-        target_dir=target_dir,
-        artifact_run_dir=None if run_artifacts is None else run_artifacts.trajectory.run_dir,
-        document_writer=(run_artifacts.write_trajectory_document
-                         if run_artifacts is not None and run_artifacts.trajectory.explicit else None),
+        target_dir=work.source,
+        artifact_run_dir=run_artifacts.trajectory.run_dir,
+        document_writer=run_artifacts.write_trajectory_document if run_artifacts.trajectory.explicit else None,
         agent_model_name="",
         session_id=session_id,
-        explicit_path=config.trajectory_path is not None,
-        pr_number=config.pr_number,
-        pr_repo=config.pr_repo,
+        explicit_path=session.spec.evidence.trajectory_path is not None,
+        pr_number=session.target.pr_number,
+        pr_repo=session.target.repo,
         immutable_input=immutable_input,
-        backend_name=names.backend,
-        review_backend_name=names.backend,
-        fix_backend_name=names.fix,
-        test_backend_name=names.test,
-        on_write=None if run_artifacts is None else run_artifacts.capture.retain,
+        backend_name=models.backend(representative),
+        review_backend_name=models.backend(representative),
+        # Empty names mean the flow does not own the phase and are omitted on serialization.
+        fix_backend_name=models.backend("fix") if phases.fix else "",
+        test_backend_name=models.backend("test") if phases.test else "",
+        on_write=run_artifacts.capture.retain,
     )
+    profile = session.profile
+    recorder.record_profile(schema_version=profile.profile.schema_version, name=profile.name,
+                            source_kind=profile.source_kind, digest=profile.digest)
     associate_run_trajectory(recorder.session_id, pr_repo=recorder.pr_repo, pr_number=recorder.pr_number)
     return recorder
 
 
-def _resolve_review_profile(config: RunConfig) -> None:
-    """Resolve and validate the review profile once at the runner composition root."""
-    if config.review_profile is None:
-        config.review_profile = resolve_from_runconfig(config)
-    _record_review_profile(config)
-
-
-def _record_review_profile(config: RunConfig) -> None:
-    """Record profile version, name, source, and digest when both profile and recorder exist.
-
-    Deep dispatch resolves before opening its recorder, then calls this again from
-    inside the recorder scope to capture the resolved policy.
-    """
-    if config.review_profile is None:
-        return
-    recorder = get_current_recorder()
-    if recorder is None:
-        return
-    recorder.record_profile(
-        schema_version=config.review_profile.profile.schema_version,
-        name=config.review_profile.name,
-        source_kind=config.review_profile.source_kind,
-        digest=config.review_profile.digest,
-    )
-
-
-class RecorderBackendNames(NamedTuple):
-    """Representative, fix, and test backend identities for trajectory and manifest.
-
-    Empty fix/test names mean the phase is absent and are omitted on serialization.
-    """
-
-    backend: str
-    fix: str
-    test: str
-
-
-def _recorder_backend_names(
-    config: RunConfig, flow_kind: DaydreamRunFlow
-) -> RecorderBackendNames:
-    """Resolve identities only for phases statically owned by each flow.
-
-    Custom compositions cannot promise fix/test execution. Empty names suppress
-    those fields; the representative phase for each built-in is listed below.
-    """
-    representative, runs_fix, runs_test = {
-        DaydreamRunFlow.DEEP: ("review", True, True),
-        DaydreamRunFlow.TTT: ("review", False, False),
-        DaydreamRunFlow.IMPROVE: ("recon", False, False),
-        DaydreamRunFlow.DIAGRAM: ("diagram", False, False),
-        DaydreamRunFlow.CUSTOM: ("review", False, False),
-        DaydreamRunFlow.PR: ("review", True, False),
-    }.get(flow_kind, ("review", True, True))
-    return RecorderBackendNames(
-        backend=resolved_backend_name(config, representative),
-        fix=resolved_backend_name(config, "fix") if runs_fix else "",
-        test=resolved_backend_name(config, "test") if runs_test else "",
-    )
-
-
 def capture_manifest_run_identity(
-    config: RunConfig, flow_kind: DaydreamRunFlow, registry: Registry, cwd: Path,
-    *, execution_input: BackendExecutionInput | None = None,
+    session: RunSession, flow_kind: DaydreamRunFlow, *, execution_input: BackendExecutionInput | None = None,
 ) -> ManifestRunIdentity:
-    """Freeze run identity from resolved runner policy before model execution.
-
-    The registry is the run's resolved registry, including built-in overrides.
-    Mode and resume exceptions preserve the historical recorded capabilities;
-    these labels do not evaluate each step's runtime predicate. Backend/model
-    precedence stays owned by the same helpers used to construct backends.
-    """
-    runtime_flow_name: str | None
-    if flow_kind is DaydreamRunFlow.IMPROVE:
-        runtime_flow_name = "improve"
-    elif flow_kind is DaydreamRunFlow.DIAGRAM:
-        runtime_flow_name = "diagram"
-    elif flow_kind is DaydreamRunFlow.CUSTOM:
-        runtime_flow_name = config.flow_name
-    else:
-        runtime_flow_name = "deep"
-    step_names: set[str] = set()
-    if runtime_flow_name:
-        try:
-            entries = registry.flow(runtime_flow_name)
-        except UnresolvedExtensionError:
-            entries = []
-        for entry in entries:
-            if isinstance(entry, str):
-                step_names.add(entry)
-            else:
-                step_names.update(entry.steps)
-
-    if flow_kind is DaydreamRunFlow.TTT:
-        runs_fix, runs_test = False, False
-    elif flow_kind is DaydreamRunFlow.PR:
-        runs_fix, runs_test = True, False
-    else:
-        runs_fix, runs_test = "fix" in step_names, "test" in step_names
-    if flow_kind in (DaydreamRunFlow.PR, DaydreamRunFlow.IMPROVE, DaydreamRunFlow.DIAGRAM):
-        runs_merge = False
-    elif flow_kind is DaydreamRunFlow.CUSTOM:
-        runs_merge = any("merge" in step for step in step_names)
-    else:
-        runs_merge = True
-    phases = RunPhaseCapabilities(
-        merge=runs_merge,
-        fix=runs_fix,
-        test=runs_test,
-        push=flow_kind not in (DaydreamRunFlow.TTT, DaydreamRunFlow.PR) and "commit" in step_names,
-        remote_ci=flow_kind not in (DaydreamRunFlow.TTT, DaydreamRunFlow.PR) and "remote-ci" in step_names,
-    )
+    """Freeze run identity from the resolved model policy before model execution."""
+    models = session.models
+    phases = _FLOW_PHASES[flow_kind][1]
     review_backend: str | None = None
     review_model: str | None = None
-    if (config.flow_name is None or config.flow_name in DEEP_FLOW_ALIASES) and flow_kind is not DaydreamRunFlow.DIAGRAM:
-        review_backend = resolved_backend_name(config, "review")
-        review_model = resolved_model(config, "review")
+    if flow_kind not in (DaydreamRunFlow.DIAGRAM, DaydreamRunFlow.IMPROVE):
+        review_backend, review_model = models.backend("review"), models.model("review")
         if review_model is None and review_backend == "pi":
             from daydream.backends.pi import _configured_pi_model
 
-            review_model = _configured_pi_model(cwd, execution_input=execution_input) or DEFAULT_PI_MODEL
-    profile = config.review_profile
+            review_model = _configured_pi_model(session.work.repo, execution_input=execution_input) or DEFAULT_PI_MODEL
+    profile = session.profile
     return ManifestRunIdentity(
-        backend=_default_backend_name(config),
+        backend=models.default_backend(),
         review_backend=review_backend,
         review_model=review_model,
-        fix_backend=resolved_backend_name(config, "fix") if phases.fix else None,
-        test_backend=resolved_backend_name(config, "test") if phases.test else None,
-        review_only=flow_kind is DaydreamRunFlow.TTT and config.output_mode == "review",
-        profile=None if profile is None else RunProfileIdentity(
-            schema_version=profile.profile.schema_version,
-            name=profile.name,
-            source_kind=profile.source_kind,
-            digest=profile.digest,
+        fix_backend=models.backend("fix") if phases.fix else None,
+        test_backend=models.backend("test") if phases.test else None,
+        review_only=flow_kind is DaydreamRunFlow.TTT and isinstance(
+            session.spec.mode, LocalReviewMode | FindingsExportMode),
+        profile=RunProfileIdentity(
+            schema_version=profile.profile.schema_version, name=profile.name,
+            source_kind=profile.source_kind, digest=profile.digest,
         ),
         phases=phases,
     )
 
 
 def _finalize_run_artifacts(
-    run_artifacts: _RunArtifacts, *, selected: RunWriteSnapshot | None, config: RunConfig,
-    work: WorkContext, successful: bool, interrupted: bool = False,
+    run_artifacts: _RunArtifacts, *, selected: RunWriteSnapshot | None, session: RunSession,
+    successful: bool, interrupted: bool = False,
     progress: Callable[[str], None],
 ) -> _FinalizationOutcomes:
     """Freeze once, publish the joined runtime outputs, then collect optional data with the final outcome."""
     outcomes = run_artifacts.outcomes
-    if config.dataset_capture:
+    evidence = session.spec.evidence
+    if evidence.capture:
         outcomes.capture = "not attempted"
-        if config.trajectory_hub_repo:
+        if evidence.hub_repo:
             outcomes.upload = "not attempted"
-    if config.dump_artifacts:
+    if isinstance(run_artifacts.session.bundle, DumpBundle):
         outcomes.bundle = "not attempted"
     progress("Freezing run evidence")
     # The record and its upload follow every step that can still fail the run, so its outcome is final.
     if selected is None:
         snapshot = run_artifacts.session.freeze_unproduced()
-        capture = partial(_capture_dataset, run_artifacts, snapshot=snapshot, selected=None, config=config,
-                          work=work, interrupted=interrupted, progress=progress)
+        capture = partial(_capture_dataset, run_artifacts, snapshot=snapshot, selected=None, session=session,
+                          interrupted=interrupted, progress=progress)
         try:
             progress("Restoring run outputs")
             outcomes.publication = "failed"
@@ -371,8 +283,8 @@ def _finalize_run_artifacts(
         raise ArtifactVisibilityError("frozen run snapshot was not retained")
     dropped_children = len(snapshot.trajectories.documents) != len(selected.documents)
     selected = snapshot.trajectories
-    capture = partial(_capture_dataset, run_artifacts, snapshot=snapshot, selected=selected, config=config,
-                      work=work, interrupted=interrupted, progress=progress, dropped_children=dropped_children)
+    capture = partial(_capture_dataset, run_artifacts, snapshot=snapshot, selected=selected, session=session,
+                      interrupted=interrupted, progress=progress, dropped_children=dropped_children)
     try:
         if isinstance(run_artifacts.session.bundle, DumpBundle):
             _bundle_dump(run_artifacts, snapshot, selected, run_flow, progress)
@@ -412,14 +324,15 @@ def _bundle_dump(
 
 def _capture_dataset(
     run_artifacts: _RunArtifacts, *, snapshot: ArtifactTreeSnapshot, selected: RunWriteSnapshot | None,
-    config: RunConfig, work: WorkContext, successful: bool, interrupted: bool,
+    session: RunSession, successful: bool, interrupted: bool,
     progress: Callable[[str], None], dropped_children: bool = False,
 ) -> None:
     """Keep dataset failures optional while retaining frozen integrity gates.
 
     A run whose freeze dropped a completed child has incomplete trajectory
     evidence, so it is never captured as a record."""
-    if not config.dataset_capture:
+    evidence = session.spec.evidence
+    if not evidence.capture:
         return
     from daydream.dataset_capture import capture_run_record
 
@@ -433,7 +346,7 @@ def _capture_dataset(
         capture_run_record(
             artifacts=snapshot, artifact_session=run_artifacts.session, selected=selected,
             original_task=run_artifacts.capture.original_task,
-            identity=run_artifacts.capture.manifest_identity, config=config, work=work,
+            identity=run_artifacts.capture.manifest_identity, session=session,
             outcome="interrupted" if interrupted else "success" if successful else "failed",
             forbidden_store_roots=(run_artifacts.owner.root,),
         )
@@ -441,15 +354,15 @@ def _capture_dataset(
         print_error(console, "Data Collection", f"Run evidence could not be persisted ({type(exc).__name__}).")
     else:
         outcomes.capture = "retained"
-        if config.trajectory_hub_repo:
+        if evidence.hub_repo:
             outcomes.upload = "failed"
             progress("Uploading run data")
             try:
                 from daydream.dataset import LocalRecordStore
                 from daydream.dataset_hub import DatasetUploader
 
-                store = LocalRecordStore(config.dataset_store_path or Path.home() / ".daydream" / "dataset")
-                status = DatasetUploader(store, config.trajectory_hub_repo).upload()
+                store = LocalRecordStore(evidence.store_path or Path.home() / ".daydream" / "dataset")
+                status = DatasetUploader(store, evidence.hub_repo).upload()
                 if status.failed or status.error:
                     print_error(console, "Data Collection",
                                 "Upload left some queued records unpublished; they remain in the local queue.")

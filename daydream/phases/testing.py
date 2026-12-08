@@ -19,8 +19,6 @@ from daydream.backends import (
     ContinuationToken,
 )
 from daydream.deep.repair_job import read_repair_job_record, record_diagnostic, repair_job_id
-from daydream.deep.settings import repair_execution_wall_s
-from daydream.extensions import get_registry
 from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.generated_files import (
     GENERATED_FILES_PROMPT_RULE,
@@ -43,7 +41,6 @@ from daydream.phases.fix import (
 from daydream.phases.handoff import _emit_failure_handoff
 from daydream.phases.inputs import (
     TEST_OUTPUT_TAIL_LINES,
-    _render_bash_allowlist,
     _tail_test_output,
     append_extended_facts,
 )
@@ -63,10 +60,12 @@ from daydream.phases.test_evidence import (
     phase_test_once,
     test_command_fact,
 )
+from daydream.prompts.grounding import render_bash_allowlist
 from daydream.redaction import redact_text
 from daydream.review_budget import BudgetLedger, StopRecord
 from daydream.run_context import resolve_run_context
 from daydream.test_execution import (
+    TestPolicy,
     TestRecipe,
 )
 from daydream.trajectory import (
@@ -94,7 +93,7 @@ def _repair_excerpt(text: str) -> tuple[str, ...]:
     return (excerpt,)
 
 
-def _resolve_test_argv(config: Any, recipe: TestRecipe | None) -> list[str]:
+def _resolve_test_argv(config: TestPolicy, recipe: TestRecipe | None) -> list[str]:
     """Return the host's resolved test argv for the checkpoint, or ``[]``.
 
     An unresolvable command is recorded as unknown rather than guessed: the
@@ -119,7 +118,7 @@ def _capture_repair_checkpoint(
     repair_instance: Backend,
     wall_budget_s: float,
     elapsed_s: float,
-    config: Any,
+    config: TestPolicy,
     recipe: TestRecipe | None,
     artifact_session: ArtifactSession | None,
     allow_standalone: bool,
@@ -222,7 +221,7 @@ def _build_fix_prompt(
 
 
 def _repair_turn_wall_budget_s(
-    config: Any,
+    config: TestPolicy,
     *,
     repo: Path,
     job_id: str,
@@ -246,10 +245,7 @@ def _repair_turn_wall_budget_s(
     the configured ceiling rather than launching a turn with no seconds in it.
     """
     phase_bound = float(phase_config.DEFAULT_WALL_BUDGET_S)
-    repair_bound = (
-        repair_execution_wall_s(config) if config is not None
-        else phase_config.DEFAULT_REPAIR_EXECUTION_WALL_S
-    )
+    repair_bound = config.repair_execution_wall_s
     deep = artifact_dir_for(repo, session=artifact_session, allow_standalone=allow_standalone) / "deep"
     stored = read_repair_job_record(deep)
     if stored is not None and stored.job_id == job_id:
@@ -293,7 +289,7 @@ def _build_setup_investigator_prompt(test_output: str) -> str:
         "## Hard Constraints (read-only contract)\n"
         "- You MAY use Read, Grep, and Glob to inspect files.\n"
         "- You MAY use Bash for NON-MUTATING discovery only. Permitted commands: "
-        + _render_bash_allowlist() + ".\n"
+        + render_bash_allowlist() + ".\n"
         "- You MUST NOT run tests, build steps, or installers.\n"
         "- You MUST NOT modify, create, or delete any files.\n"
         "- You MUST NOT invoke Write, Edit, or any file-mutating tool.\n\n"
@@ -502,11 +498,11 @@ async def phase_test_and_heal(
     backend: Backend,
     work: WorkContext,
     feedback_items: list[dict[str, Any]] | None = None,
-    config: Any = None,
     *,
-    session_id: str | None = None,
-    capture_tree_key: Callable[[], str] | None = None,
-    footprint: AuthorizedFixFootprint | None = None,
+    config: TestPolicy,
+    session_id: str,
+    capture_tree_key: Callable[[], str],
+    footprint: AuthorizedFixFootprint,
     repair_backend: Backend | None = None,
     confinement: Callable[[], None] | None = None,
     artifact_session: ArtifactSession | None = None,
@@ -517,9 +513,8 @@ async def phase_test_and_heal(
 
     The host executes canonical commands. Two backends serve any failure loop:
     summarization runs on ``backend`` (the TEST configuration) while
-    the heal turn runs on ``repair_backend`` (the FIX configuration). ``None``
-    reuses ``backend`` for both, which is the single-instance behaviour every
-    caller that predates the split relies on.
+    the heal turn runs on ``repair_backend`` (the FIX configuration); ``None``
+    reuses ``backend`` for both.
 
     ``confinement`` is the host's run-wide footprint confinement, invoked once
     after every repair outcome and before the generated-file guard, so the rerun
@@ -527,10 +522,6 @@ async def phase_test_and_heal(
     as the repair turn left it for a direct caller without confinement.
     """
     run_context = resolve_run_context()
-    if session_id is None or capture_tree_key is None or footprint is None:
-        raise TypeError(
-            "phase_test_and_heal requires session_id, capture_tree_key, and footprint"
-        )
     readiness = test_command_fact(config, recipe, repo=work.repo)
     if readiness.diagnostic is not None:
         # Configuration is not a failed suite. Return before any repair budget,
@@ -589,7 +580,7 @@ async def phase_test_and_heal(
             allow_standalone=allow_standalone,
         )
         fix_prompt = _compose_repair_prompt(
-            get_registry().prompt("fix")(
+            _build_fix_prompt(
                 output, feedback_items, repo=work.repo,
                 concise_mode=_backend_concise_fix_prompts(repair_instance),
             ),
