@@ -14,6 +14,7 @@ from daydream.deep import review_terminal
 from daydream.git.repo import GitRepo
 from daydream.hooks import Hooks
 from daydream.observability.config import ObservabilityConfig
+from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity
 from daydream.run_session import GitHubTarget
 from daydream.run_spec import EvidenceOptions, RunSpec
 from daydream.runner import run
@@ -57,7 +58,13 @@ def spec(multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPat
     silence(monkeypatch)
     install_stub_backend(monkeypatch, multi_stack_target)
     return make_spec(multi_stack_target, evidence=EvidenceOptions(
-        capture=True, store_path=tmp_path / "records", observability=ObservabilityConfig(destinations=("memory",))))
+        capture=True, store_path=tmp_path / "records",
+        observability=ObservabilityConfig(destinations=("memory",)),
+        telemetry=RunTelemetryIdentity(
+            attempt_id="cap-att-1", job_id="cap-job-1", trace_id="f" * 32,
+            producer=ProducerProvenanceOverride(commit="capcommit123", wheel_sha256="b" * 64),
+        ),
+    ))
 
 
 def captured(spec: RunSpec) -> dict[str, Any]:
@@ -122,13 +129,22 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     sealed = json.loads((repo / ".daydream/deep/committed-review.json").read_text())
     assert sealed["terminal_result"]["analysis_state"] == "failed" and sealed["run_id"] == raw["run_id"]
     assert raw["trace_id"] == owned_trace_id(memory_exporters[0], raw["run_id"])
+    assert (
+        raw["provenance"]["attempt_id"],
+        raw["provenance"]["job_id"],
+        raw["provenance"]["external_trace_id"],
+        raw["provenance"]["producer"]["commit"],
+        raw["provenance"]["producer"]["wheel_sha256"],
+    ) == ("cap-att-1", "cap-job-1", "f" * 32, "capcommit123", "b" * 64)
     assert raw["original_task"]["status"] == "available"
-    assert raw["provenance"]["collection_diagnostics"]["fix-failures.json"] == {
-        "status": "failed", "reason": "malformed_json", "raw_text": too_deep}
-    assert raw["provenance"]["collection_diagnostics"]["fix-outcomes.json"] == {
-        "status": "failed", "reason": "malformed_json", "raw_text": "{malformed"}
-    assert raw["provenance"]["collection_diagnostics"]["merged-items.json"] == {
-        "status": "failed", "reason": "malformed_shape", "raw_json": {"items": [fileless]}}
+    assert {
+        k: raw["provenance"]["collection_diagnostics"][k]
+        for k in ("fix-failures.json", "fix-outcomes.json", "merged-items.json")
+    } == {
+        "fix-failures.json": {"status": "failed", "reason": "malformed_json", "raw_text": too_deep},
+        "fix-outcomes.json": {"status": "failed", "reason": "malformed_json", "raw_text": "{malformed"},
+        "merged-items.json": {"status": "failed", "reason": "malformed_shape", "raw_json": {"items": [fileless]}},
+    }
     # A version 5 record names no routing or per-stack setting of the replaced reviewer.
     assert raw["schema_version"] == "daydream.run.v5"
     assert not {"latency_profile", "latency_route", "latency_routing"} & raw["provenance"].keys()

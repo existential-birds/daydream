@@ -34,9 +34,12 @@ from daydream.host_tools import HostToolBinding, UnsubmittedTurn
 from daydream.hosted_review import UnsupportedHostedPolicy, check_hosted_request
 from daydream.retry import classify_failure
 from daydream.review_budget import BudgetExhausted
+from daydream.trajectory import DaydreamPhase, read_document_view
 from tests.harness.fake_cli_process import FakeCliProcess, install_fake_cli_process, patch_stall_when_blocked
 from tests.harness.pi_replay import make_mock_process, make_mock_process_from_fixture
 from tests.harness.process_replay import replay_process
+from tests.harness.trajectory import make_recorder
+from tools.harbor_export.harbor import export_views
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -246,7 +249,7 @@ async def test_compaction_is_billed_and_retained_without_a_generation() -> None:
                                                                      "summary": "private"}), *_turn()]
     events, _ = await _run(PiBackend(model="m"), lines)
     compaction = next(e for e in events if isinstance(e, DiagnosticEvent) and e.code == "pi_compaction")
-    assert compaction.metadata == {"tokensBefore": 900, "reason": "threshold"}
+    assert compaction.metadata == {"phase": "end", "tokensBefore": 900, "reason": "threshold"}
     total = next(e for e in events if isinstance(e, UsageEvent) and e.scope == "total")
     assert (total.usage.input_tokens, total.cost_usd) == (5, 0.5)
     assert not [e for e in events if isinstance(e, UsageEvent) and e.scope == "turn"]
@@ -403,3 +406,140 @@ async def test_hosted_policy_requires_a_fresh_read_only_bound_submission() -> No
         binding.host_tools["unknown"] = binding.host_tools.get("unknown")  # type: ignore[assignment]
         check_hosted_request(AgentRequest("p", HostToolOutput(_SCHEMA, binding), read_only=True,
                                           persist_session=False), bound=True)
+
+
+async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction(tmp_path: Path) -> None:
+    """Pi records wire sampling, headers, ttft, reasoning/cache_write, tool timing, rollout, retry reset, compaction."""
+    frames = [
+        _row("session", id="wire-telemetry"),
+        # Turn 1: sampling, case-insensitive safe headers (+ blocked secrets), delta -> ttft_ns,
+        # stream_meta with upstream_provider + token_ids + logprobs (bytes stripped), reasoning=0 + cacheWrite=15.
+        _row("daydream_provider_request", sampling={
+            "temperature": 0.25, "top_p": 0.9, "max_tokens": 2048, "seed": 7,
+            "logprobs": True, "top_logprobs": 2, "messages": ["ignored"], "api_key": "sk-never",
+        }),
+        _row("daydream_provider_response", status=200, headers={
+            "X-Request-Id": "req-wire-1",
+            "X-OpenRouter-Provider": "HeaderFallbackProvider",
+            "OpenAI-Processing-Ms": "142",
+            "X-RateLimit-Remaining-Requests": "99",
+            "Authorization": "Bearer secret-auth-canary",
+            "Cookie": "session=secret-cookie-canary",
+            "Set-Cookie": "sid=secret-setcookie-canary",
+            "X-Api-Key": "secret-apikey-canary",
+        }),
+        _row("turn_start"),
+        _row("message_start", message={"role": "assistant"}),
+        _row("message_update", assistantMessageEvent={"type": "text_delta", "contentIndex": 0, "delta": "hi"}),
+        _row(
+            "daydream_provider_stream_meta",
+            upstream_provider="Fireworks",
+            prompt_token_ids=[101, 202, 303],
+            token_ids=[404, 505],
+            logprobs=[{
+                "token": "hi", "logprob": -0.1, "bytes": [104, 105],
+                "top_logprobs": [{"token": "hi", "logprob": -0.1}],
+            }],
+        ),
+        _row("message_end", message={
+            "role": "assistant", "model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter",
+            "responseId": "resp-wire-1", "stopReason": "toolUse",
+            "content": [{"type": "text", "text": "hi"}],
+            "usage": {
+                "input": 100, "output": 20, "cacheRead": 5, "cacheWrite": 15, "reasoning": 0,
+                "cost": {"total": 0.002},
+            },
+        }),
+        _row("tool_execution_start", toolCallId="call-timed", toolName="read", args={"path": "a.py"}),
+        _row("tool_execution_end", toolCallId="call-timed", toolName="read", isError=False, durationMs=12.5,
+             result={"content": [{"type": "text", "text": "x = 1"}]}),
+        _row("tool_execution_start", toolCallId="call-mono", toolName="ls", args={}),
+        _row("tool_execution_end", toolCallId="call-mono", toolName="ls", isError=False,
+             result={"content": [{"type": "text", "text": "a.py"}]}),
+        _row("turn_end", message={
+            "role": "assistant", "model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter",
+            "stopReason": "toolUse",
+        }),
+        # Compaction trigger between turns: emits both step diagnostic AND redacted phase event.
+        _row("compaction_start", reason="threshold"),
+        _row("compaction_end", reason="threshold", aborted=False, willRetry=False, result={
+            "summary": "TOKEN=secret-compaction-summary", "tokensBefore": 80000, "estimatedTokensAfter": 20000,
+            "usage": {"input": 50, "output": 10, "reasoning": 4, "cacheWrite": 0, "cost": {"total": 0.001}},
+        }),
+        # Turn 2: stale retry metadata cleared by empty retry daydream_provider_request (B4);
+        # NO message_update delta -> ttft_ns omitted; upstream_provider falls back to routing header.
+        _row("daydream_provider_request", sampling={"temperature": 0.9}),
+        _row("daydream_provider_response", status=429, headers={"X-OpenRouter-Provider": "StaleProvider"}),
+        _row("daydream_provider_stream_meta", upstream_provider="StaleStream", token_ids=[999]),
+        _row("daydream_provider_request", sampling={}),
+        _row("daydream_provider_response", status=200, headers={
+            "X-Upstream-Provider": "Together", "X-Envoy-Upstream-Service-Time": "88",
+        }),
+        _row("turn_start"),
+        _row("message_start", message={"role": "assistant"}),
+        _row("message_end", message={
+            "role": "assistant", "model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter",
+            "stopReason": "stop", "content": [{"type": "text", "text": "done"}],
+            "usage": {
+                "input": 40, "output": 30,
+                "completion_tokens_details": {"reasoning_tokens": 12},
+                "cost": {"total": 0.003},
+            },
+        }),
+        _row("turn_end", message={
+            "role": "assistant", "model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter",
+            "stopReason": "stop",
+        }),
+    ]
+    recorder = make_recorder(tmp_path, agent_model_name="pi-native")
+    async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
+        events, _ = await _run(PiBackend(model="fixture-model"), frames, cwd=tmp_path)
+        for event in events:
+            inv.observe(event)
+
+    raw_bytes = recorder.path.read_bytes()
+    for canary in (b"secret-auth-canary", b"secret-cookie-canary", b"secret-setcookie-canary",
+                   b"secret-apikey-canary", b"secret-compaction-summary", b"sk-never"):
+        assert canary not in raw_bytes
+
+    view = read_document_view(raw_bytes)
+    export_views(view, ())
+    assert view["agent"]["model_name"] == "deepseek/deepseek-v4.1-flash-1017"
+
+    step1, step2, compaction_residual = [step for step in view["steps"] if step["source"] == "agent"]
+    assert compaction_residual["metrics"]["extra"] == {"reasoning_tokens": 4}
+    gen1, gen2 = step1["extra"]["generation"], step2["extra"]["generation"]
+    assert gen1["upstream_provider"] == "Fireworks"
+    assert gen1["response_status"] == 200
+    assert gen1["response_headers"] == {
+        "x-request-id": "req-wire-1", "x-openrouter-provider": "HeaderFallbackProvider",
+        "openai-processing-ms": "142", "x-ratelimit-remaining-requests": "99",
+    }
+    assert gen1["sampling"] == {
+        "temperature": 0.25, "top_p": 0.9, "max_tokens": 2048, "seed": 7, "logprobs": True, "top_logprobs": 2,
+    }
+    assert type(gen1["ttft_ns"]) is int and gen1["ttft_ns"] >= 0
+    assert gen1["prompt_token_ids"] == [101, 202, 303]
+    assert gen1["token_ids"] == [404, 505]
+    assert gen1["logprobs"] == [{"token": "hi", "logprob": -0.1, "top_logprobs": [{"token": "hi", "logprob": -0.1}]}]
+    assert "bytes" not in gen1["logprobs"][0]
+
+    assert "ttft_ns" not in gen2 and "sampling" not in gen2 and "token_ids" not in gen2
+    assert gen2["upstream_provider"] == "Together"
+    assert gen2["response_headers"] == {"x-upstream-provider": "Together", "x-envoy-upstream-service-time": "88"}
+    assert step1["metrics"]["extra"] == {"reasoning_tokens": 0, "cache_write_tokens": 15}
+    assert step2["metrics"]["extra"] == {"reasoning_tokens": 12}
+
+    res_timed, res_mono = step1["observation"]["results"]
+    assert (res_timed["extra"]["duration_ms"], res_timed["extra"]["duration_ns"]) == (12.5, 12_500_000)
+    assert res_timed["extra"]["started_at"] and res_timed["extra"]["completed_at"]
+    assert "duration_ms" not in res_mono["extra"] and type(res_mono["extra"]["duration_ns"]) is int
+    assert res_mono["extra"]["duration_ns"] >= 0
+
+    total = next(event for event in events if isinstance(event, UsageEvent) and event.scope == "total")
+    assert (total.usage.reasoning_tokens, total.usage.cache_creation_tokens) == (16, 15)
+
+    compaction_events = [ev for ev in view["extra"]["phase_events"] if ev["event"] == "compaction"]
+    assert [ev["metadata"]["phase"] for ev in compaction_events] == ["start", "end"]
+    assert compaction_events[1]["metadata"]["tokensBefore"] == 80000
+    assert compaction_events[1]["metadata"]["invocation_id"] == view["extra"]["subtrajectories"][0]["invocation_id"]

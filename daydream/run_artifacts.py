@@ -159,6 +159,7 @@ _FLOW_PHASES: dict[DaydreamRunFlow, tuple[str, RunPhaseCapabilities]] = {
     DaydreamRunFlow.PR: ("review", replace(_NO_EDITS, fix=True)),
     DaydreamRunFlow.IMPROVE: ("recon", _NO_EDITS),
     DaydreamRunFlow.DIAGRAM: ("diagram", _NO_EDITS),
+    DaydreamRunFlow.COMMITTED_REVIEW: ("review", _NO_EDITS),
     DaydreamRunFlow.CUSTOM: ("review", _NO_EDITS),
 }
 
@@ -181,9 +182,10 @@ def _open_recorder(
         raise ArtifactVisibilityError("recorder artifact identity mismatch")
     if run_artifacts.capture.manifest_identity is not None:
         raise ArtifactVisibilityError("manifest run identity was already captured")
-    run_artifacts.capture.manifest_identity = capture_manifest_run_identity(
+    identity = capture_manifest_run_identity(
         session, flow_kind, execution_input=run_artifacts.execution_input,
     )
+    run_artifacts.capture.manifest_identity = identity
     models = session.models
     representative, phases = _FLOW_PHASES[flow_kind]
     recorder = EvidenceRecorder(
@@ -193,12 +195,14 @@ def _open_recorder(
         target_dir=work.source,
         artifact_run_dir=run_artifacts.trajectory.run_dir,
         document_writer=run_artifacts.write_trajectory_document if run_artifacts.trajectory.explicit else None,
-        agent_model_name="",
+        agent_model_name=identity.review_model or models.model(representative) or "",
+        _allow_configured_model_upgrade=True,
         session_id=session_id,
         explicit_path=session.spec.evidence.trajectory_path is not None,
         pr_number=session.target.pr_number,
         pr_repo=session.target.repo,
         immutable_input=immutable_input,
+        telemetry=session.spec.evidence.telemetry,
         backend_name=models.backend(representative),
         review_backend_name=models.backend(representative),
         # Empty names mean the flow does not own the phase and are omitted on serialization.

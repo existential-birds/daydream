@@ -121,3 +121,25 @@ async def test_authoritative_usage_reconciles_onto_steps(tmp_path: Path) -> None
     assert final["total_prompt_tokens"] == step_token_sum(traj, "prompt_tokens") == 1800
     assert final["total_completion_tokens"] == step_token_sum(traj, "completion_tokens") == 181_737
     assert final["total_cost_usd"] == pytest.approx(1.5)
+
+    # B2: reasoning_tokens and cache_write_tokens merge across turn events, restatements never fabricate 0
+    # on later unmetered steps, and positive total residuals merge into open steps that already carry keys.
+    sub_rec = make_recorder(tmp_path / "subsets")
+    async with sub_rec:
+        async with sub_rec.invocation(phase=DaydreamPhase.REVIEW) as inv:
+            inv.observe(TextEvent("turn-1"))
+            inv.observe(UsageEvent("turn", TokenUsage(10, 5, 2, 0, 3), cost_usd=0.01, message_id="m1"))
+            inv.observe(UsageEvent("turn", TokenUsage(20, 4, 1, 7, 0), cost_usd=0.02, message_id="m2"))
+            inv.observe(TurnEndEvent())
+            inv.observe(TextEvent("turn-2"))
+            inv.observe(UsageEvent("turn", TokenUsage(5, 2), message_id="m3"))
+            inv.observe(UsageEvent("total", TokenUsage(35, 11, 3, 7, 3), cost_usd=0.03))
+            inv.observe(TurnEndEvent())
+        async with sub_rec.invocation(phase=DaydreamPhase.REVIEW) as inv2:
+            inv2.observe(TextEvent("open-merge"))
+            inv2.observe(UsageEvent("turn", TokenUsage(10, 5, 0, 2, 3), cost_usd=0.01, message_id="m4"))
+            inv2.observe(UsageEvent("total", TokenUsage(15, 8, 0, 4, 5), cost_usd=0.02))
+    sub_steps = read_trajectory(sub_rec.path)["steps"]
+    assert sub_steps[0]["metrics"]["extra"] == {"reasoning_tokens": 3, "cache_write_tokens": 7}
+    assert "extra" not in sub_steps[1]["metrics"]
+    assert sub_steps[2]["metrics"]["extra"] == {"reasoning_tokens": 5, "cache_write_tokens": 4}

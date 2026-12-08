@@ -223,6 +223,7 @@ class ToolResultEvent:
     cancelled: bool = False
     truncated: bool = False
     details: dict[str, Any] = field(default_factory=dict)
+    duration_ms: float | None = None
 
 
 @dataclass
@@ -278,6 +279,7 @@ class TurnEndEvent:
     model_name: str | None = None
     provider_name: str | None = None
     duration_ms: float | None = None
+    generation: dict[str, Any] | None = None
 
 
 @dataclass

@@ -285,8 +285,15 @@ same artifact session as described below. The ordinary CLI, embedded and bot
 routes run this program as the review step of the `deep` flow and write its sealed
 result to `.daydream/deep/committed-review.json`, where the
 [run bundle](#run-bundle-destination) retains it; `run_committed_review` keeps publishing
-`.daydream/committed-review.json`. Each sealed result has a [summary](#committed-review-summary)
-beside it. External delivery remains separate integration work.
+`.daydream/committed-review.json`. Hosted and embedded callers may attach a strictly validated
+`RunTelemetryIdentity` (with optional `ProducerProvenanceOverride` for `commit`, `wheel_sha256`,
+`runtime_sha256`, `install_source`) via `HostedReviewPolicy.telemetry` or
+`EvidenceOptions.telemetry` (conflicting non-equal values are refused before dispatch); Line 0 of
+hosted `run-record.jsonl` carries those provenance fields alongside the `candidate_claims` ledger
+(including originating `trajectory_id`/`invocation_id` and `challenge_verdicts`) and sealed
+`confidence`/`risk` enriched with System 1 metadata
+([observability contract](observability.md#local-evidence)). Each sealed result has a
+[summary](#committed-review-summary) beside it. External delivery remains separate integration work.
 
 ### Committed-review summary
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import daydream
 from daydream import clock, ui
+from daydream.producer_provenance import RunTelemetryIdentity, open_telemetry_fields
 from daydream.redaction import redact_structured_text, redact_value
 from daydream.trajectory.billing import GENERIC_MODEL_LABELS, UsageLedger
 from daydream.trajectory.context import _RECORDER_VAR
@@ -214,6 +215,7 @@ class EvidenceRecorder:
     pr_number: int | None = None
     pr_repo: str | None = None
     immutable_input: dict[str, object] | None = None
+    telemetry: RunTelemetryIdentity | None = None
     backend_name: str = ""
     review_backend_name: str = ""
     fix_backend_name: str = ""
@@ -238,6 +240,7 @@ class EvidenceRecorder:
     _phase_events: list[PhaseEvent] = field(default_factory=list)
     _subtrajectories: list[dict[str, Any]] = field(default_factory=list)
     _aborted: bool = False
+    _allow_configured_model_upgrade: bool = False
     on_write: TrajectoryWriteCallback | None = None
     _trajectory_id: str = ""
     _run_started_at: str = ""
@@ -294,6 +297,11 @@ class EvidenceRecorder:
         return invocation_scope(self, phase)
 
     @property
+    def active_invocation_id(self) -> str | None:
+        """Return the active invocation ID on this document, if any."""
+        return self._active_invocations[-1].invocation_id if self._active_invocations else None
+
+    @property
     def trajectory_id(self) -> str:
         """Return this recorder's stable, document-qualified identity."""
         if self._trajectory_id:
@@ -306,11 +314,17 @@ class EvidenceRecorder:
 
     def _open_document(self) -> None:
         """Create this document's journal and append its identity record."""
-        writer = self._writer = JournalWriter(self.path, version=daydream.__version__, resource={
-            "service.name": "daydream", "service.version": daydream.__version__,
-            "daydream.session.id": self.session_id, "daydream.trajectory.id": self.trajectory_id,
-        })
-        extra: dict[str, Any] = {"target_dir": str(self.target_dir), "run_started_at": self._run_started_at}
+        tel_resource, tel_extra = open_telemetry_fields(self.telemetry, is_root=self.parent is None)
+        writer = self._writer = JournalWriter(
+            self.path, version=daydream.__version__,
+            resource={"service.name": "daydream", "service.version": daydream.__version__,
+                      "daydream.session.id": self.session_id, "daydream.trajectory.id": self.trajectory_id,
+                      **tel_resource},
+            external_trace_id=None if self.telemetry is None else self.telemetry.trace_id,
+        )
+        extra: dict[str, Any] = {
+            "target_dir": str(self.target_dir), "run_started_at": self._run_started_at, **tel_extra,
+        }
         if self.backend_name:
             # A representative backend plus per-phase keys, each only when the flow runs it.
             extra["backend"] = self.backend_name
@@ -353,23 +367,22 @@ class EvidenceRecorder:
         size, sha256 = self._journal.reference()
         return TrajectoryDocumentReference(self.trajectory_id, self.path, self.path, size, sha256)
 
+    def _append_phase_event(self, phase_event: PhaseEvent) -> None:
+        if phase_event.scope_id is not None:
+            self._phase_events.append(phase_event)
+        self._record(PHASE_EVENT, phase_event.to_dict(),
+                     {"daydream.phase": phase_event.phase.value, "daydream.event": phase_event.event})
+
     def _emit_phase_event(
-        self,
-        phase: DaydreamPhase,
-        event: str,
-        *,
-        session_id: str | None = None,
-        scope_id: str | None = None,
-        status: LifecycleStatus | None = None,
-        reason_code: LifecycleReasonCode | None = None,
-        **metadata: Any,
+        self, phase: DaydreamPhase, event: str, *, session_id: str | None = None,
+        scope_id: str | None = None, status: LifecycleStatus | None = None,
+        reason_code: LifecycleReasonCode | None = None, **metadata: Any,
     ) -> None:
         """Append one :class:`PhaseEvent` stamped with ``clock.now_iso()``."""
-        phase_event = PhaseEvent(phase=phase, event=event, timestamp=clock.now_iso(), session_id=session_id,
-                                 scope_id=scope_id, status=status, reason_code=reason_code, metadata=metadata)
-        if scope_id is not None:
-            self._phase_events.append(phase_event)
-        self._record(PHASE_EVENT, phase_event.to_dict(), {"daydream.phase": phase.value, "daydream.event": event})
+        self._append_phase_event(PhaseEvent(
+            phase=phase, event=event, timestamp=clock.now_iso(), session_id=session_id,
+            scope_id=scope_id, status=status, reason_code=reason_code, metadata=metadata,
+        ))
 
     def record_profile(self, *, schema_version: int, name: str, source_kind: str, digest: str) -> None:
         """Record the resolved policy name, source, and canonical digest for attribution."""
@@ -378,33 +391,20 @@ class EvidenceRecorder:
             "profile_source_kind": source_kind, "profile_digest": digest,
         })
 
-    def emit_repair_outcome(
-        self,
-        *,
-        execution_id: str,
-        outcome: str,
-        repair_reason_code: str | None,
-        changed_paths: tuple[str, ...] = (),
-    ) -> None:
-        """Record one bounded repair turn's host outcome and its concise reason codes.
+    def emit_phase_event(self, phase: DaydreamPhase, event: str, metadata: Mapping[str, Any] | None = None, /) -> None:
+        """Append one content-free host phase event with an explicit metadata mapping."""
+        self._append_phase_event(PhaseEvent(phase=phase, event=event, timestamp=clock.now_iso(),
+                                            metadata=dict(metadata) if metadata else {}))
 
-        Names and counts only: the scan needs to tell an interrupted repair from a
-        completed one without carrying the turn's prose. The converged public
-        reason travels as metadata, never as the lifecycle ``reason_code``.
-        """
-        self._emit_phase_event(
-            DaydreamPhase.TEST, "repair_outcome", execution_id=execution_id, outcome=outcome,
-            repair_reason_code=repair_reason_code, changed_paths=list(changed_paths),
-        )
+    def emit_repair_outcome(
+        self, *, execution_id: str, outcome: str, repair_reason_code: str | None, changed_paths: tuple[str, ...] = (),
+    ) -> None:
+        """Record one bounded repair turn's host outcome and its concise reason codes."""
+        self._emit_phase_event(DaydreamPhase.TEST, "repair_outcome", execution_id=execution_id, outcome=outcome,
+                               repair_reason_code=repair_reason_code, changed_paths=list(changed_paths))
 
     def emit_file_group_budget_exceeded(
-        self,
-        *,
-        file: str,
-        reason: str,
-        items_processed: int,
-        items_skipped: int,
-        elapsed_s: float | None = None,
+        self, *, file: str, reason: str, items_processed: int, items_skipped: int, elapsed_s: float | None = None,
     ) -> None:
         """Record FIX budget counts; omit elapsed_s when absent to retain the wire shape."""
         metadata: dict[str, Any] = {
@@ -423,12 +423,7 @@ class EvidenceRecorder:
         self._emit_phase_event(phase, "tool_veto", tool_name=tool_name, reason=reason)
 
     def emit_command_validation_summary(
-        self,
-        *,
-        total_candidates: int,
-        accepted: int,
-        rejected: int,
-        reasons: dict[str, int],
+        self, *, total_candidates: int, accepted: int, rejected: int, reasons: dict[str, int],
     ) -> None:
         """Record a redacted repository-command validation summary."""
         self._emit_phase_event(DaydreamPhase.RECON, "command_validation", counts={
@@ -521,12 +516,16 @@ class EvidenceRecorder:
                 self._first_phase = (step["step_id"], phase)
 
     def _upgrade_model_name(self, candidate: str) -> None:
-        """Replace provisional backend labels with the first native model name.
+        """Replace provisional or configured model labels with the first native model name.
 
         Already appended agent steps upgrade too: a backend may report its model after TurnEnd."""
-        if candidate and (self.agent_model_name or "") in GENERIC_MODEL_LABELS:
-            self.agent_model_name = candidate
-            self._record(MODEL_EVENT, {"model_name": candidate}, {"gen_ai.response.model": candidate})
+        if not candidate:
+            return
+        if (self.agent_model_name or "") in GENERIC_MODEL_LABELS or self._allow_configured_model_upgrade:
+            self._allow_configured_model_upgrade = False
+            if candidate != self.agent_model_name:
+                self.agent_model_name = candidate
+                self._record(MODEL_EVENT, {"model_name": candidate}, {"gen_ai.response.model": candidate})
 
     def _sibling_path_for(self, descriptor: str, identity: ForkIdentity | None = None) -> Path:
         """Keep sibling documents in the parent run directory.

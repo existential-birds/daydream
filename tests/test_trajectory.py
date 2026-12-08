@@ -780,14 +780,30 @@ async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
             inv.observe(ToolStartEvent(id="t-clean", name="read", input={"path": "a.py"}))
             inv.observe(ToolStartEvent(id="t-secret", name="read", input={"path": "b.py"}))
             inv.observe(ToolStartEvent(id="t-fail", name="read", input={"path": "c.py"}))
-            inv.observe(TurnEndEvent())
+            # Compaction metadata cannot overwrite host-owned invocation_id (B6).
+            inv.observe(DiagnosticEvent(
+                code="pi_compaction", message="Pi native compaction_end",
+                metadata={"phase": "end", "tokensBefore": 1200, "invocation_id": "forged-inv"},
+            ))
+            inv.observe(TurnEndEvent(
+                message_id="resp-sk-secret123456", finish_reason="toolUse", provider_name="openrouter",
+                duration_ms=42.5,
+                generation={
+                    "upstream_provider": "Fireworks",
+                    "sampling": {"temperature": 0.1, "bad_nan": float("nan"), "nested": {"x": 1}},
+                    "prompt_token_ids": [1, 2],
+                    "token_ids": [3, 4],
+                    "logprobs": [{"token": "a", "logprob": -0.5}, {"token": "sk-secret123456", "logprob": -1.2}],
+                },
+            ))
 
-            # Clean late observation leaves closed step extra untouched.
-            inv.observe(ToolResultEvent(id="t-clean", output="clean output", is_error=False))
+            # Clean late observation with invalid NaN duration_ms falls back cleanly to monotonic ns (B5).
+            inv.observe(ToolResultEvent(id="t-clean", output="clean output", is_error=False, duration_ms=float("nan")))
             assert "redacted" not in inv.steps[0]["extra"]
 
-            # Secret in late observation sets redacted=True and surfaces=["observation"].
-            inv.observe(ToolResultEvent(id="t-secret", output="TOKEN=sk-late-obs-canary", is_error=False))
+            # Secret in late observation sets redacted=True and surfaces=["observation"]; negative duration_ms omitted.
+            inv.observe(ToolResultEvent(id="t-secret", output="TOKEN=sk-late-obs-canary", is_error=False,
+                                        duration_ms=-5.0))
             assert inv.steps[0]["extra"]["redacted"] is True
             assert inv.steps[0]["extra"]["redacted_surfaces"] == ["observation"]
             assert "redaction_failed" not in inv.steps[0]["extra"]
@@ -801,7 +817,22 @@ async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
             assert inv.steps[0]["extra"]["redaction_failed"] is True
 
     raw = recorder.path.read_bytes()
-    assert b"sk-late-obs-canary" not in raw and b"sk-late-fail-canary" not in raw
+    assert b"sk-late-obs-canary" not in raw
+    assert b"sk-late-fail-canary" not in raw
+    assert b"sk-secret123456" not in raw
     view = read_document_view(raw)
-    results = view["steps"][0]["observation"]["results"]
+    step = view["steps"][0]
+    results = step["observation"]["results"]
     assert [r["content"] for r in results] == ["clean output", "TOKEN=[REDACTED_ENV_VAR]", "[REDACTION_FAILED]"]
+    for res in results[:2]:
+        assert "duration_ms" not in res["extra"]
+        assert type(res["extra"]["duration_ns"]) is int
+        assert res["extra"]["duration_ns"] >= 0
+    assert step["extra"]["generation_duration_ms"] == 42.5
+    gen = step["extra"]["generation"]
+    assert gen["duration_ns"] == 42_500_000
+    assert gen["sampling"] == {"temperature": 0.1}
+    assert gen["logprobs"] == [{"token": "a", "logprob": -0.5}, {"token": "[REDACTED_API_KEY]", "logprob": -1.2}]
+    assert "[REDACTED" in gen["response_id"]
+    compaction_ev = next(ev for ev in view["extra"]["phase_events"] if ev["event"] == "compaction")
+    assert compaction_ev["metadata"]["invocation_id"] == view["extra"]["subtrajectories"][0]["invocation_id"]

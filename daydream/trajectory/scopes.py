@@ -70,31 +70,23 @@ async def invocation_scope(recorder: EvidenceRecorder, phase: DaydreamPhase) -> 
                 recorder._active_invocations.remove(invocation)
 
 
-@asynccontextmanager
-async def fork_scope(
-    parent: EvidenceRecorder, descriptor: str, dispatch: DispatchHandle | None = None,
-) -> AsyncIterator[EvidenceRecorder]:
-    """Bind a child recorder and fold only sealed, nonempty child evidence."""
-    from daydream.trajectory.recorder import EvidenceRecorder, _admitted_descriptor
+def _build_child_recorder(
+    parent: EvidenceRecorder, descriptor: str, identity: ForkIdentity | None,
+) -> EvidenceRecorder:
+    """Construct a child recorder inheriting run identity, telemetry, and backend labels."""
+    from daydream.trajectory.recorder import EvidenceRecorder
 
-    descriptor = _admitted_descriptor(descriptor)
-    identity: ForkIdentity | None = None
-    if dispatch is not None:
-        if dispatch._recorder is not parent:
-            raise RuntimeError("dispatch belongs to a different recorder")
-        identity = dispatch.register_fork(descriptor)
-    registry = parent._signal_registry
-    if registry is None:
-        raise RuntimeError("cannot enter a fork without an active parent recorder")
     child = EvidenceRecorder(
         path=parent._sibling_path_for(descriptor, identity),
         run_flow=parent.run_flow,
         target_dir=parent.target_dir,
         agent_model_name=parent.agent_model_name,
+        _allow_configured_model_upgrade=parent._allow_configured_model_upgrade,
         session_id=parent.session_id,
         pr_number=parent.pr_number,
         pr_repo=parent.pr_repo,
         immutable_input=fork_immutable_input_ref(parent.immutable_input),
+        telemetry=parent.telemetry,
         backend_name=parent.backend_name,
         review_backend_name=parent.review_backend_name,
         fix_backend_name=parent.fix_backend_name,
@@ -105,6 +97,26 @@ async def fork_scope(
     child.descriptor = descriptor
     if identity is not None:
         child._trajectory_id = identity.fork_id
+    return child
+
+
+@asynccontextmanager
+async def fork_scope(
+    parent: EvidenceRecorder, descriptor: str, dispatch: DispatchHandle | None = None,
+) -> AsyncIterator[EvidenceRecorder]:
+    """Bind a child recorder and fold only sealed, nonempty child evidence."""
+    from daydream.trajectory.recorder import _admitted_descriptor
+
+    descriptor = _admitted_descriptor(descriptor)
+    identity: ForkIdentity | None = None
+    if dispatch is not None:
+        if dispatch._recorder is not parent:
+            raise RuntimeError("dispatch belongs to a different recorder")
+        identity = dispatch.register_fork(descriptor)
+    registry = parent._signal_registry
+    if registry is None:
+        raise RuntimeError("cannot enter a fork without an active parent recorder")
+    child = _build_child_recorder(parent, descriptor, identity)
     child._signal_registry = registry
     entered_at = clock.now_iso()
     child._run_started_at = entered_at

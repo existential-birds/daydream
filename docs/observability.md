@@ -43,14 +43,28 @@ with a `daydream.evidence.seq` attribute and, while tracing is active, the curre
 trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encoding;
 [the document view](../daydream/trajectory/view.py) owns record names and reduction.
 
-- **Records.** `daydream.evidence.open` (run, document and backend identity; when an
-  immutable input is present, the root carries the full `extra.immutable_input` envelope
-  once and forks record a compact digest reference `{"ref": "root", "envelope_sha256", "schema_version"}`),
+- **Records.** `daydream.evidence.open` (run, document and backend identity, including
+  `DaydreamRunFlow.COMMITTED_REVIEW` = `"committed-review"`, populated `agent_model_name`
+  when configured/known — with configured aliases and `"pi-native"` upgrading to the first
+  native `daydream.agent.model` snapshot ID — and optional `RunTelemetryIdentity` fields
+  `attempt_id`, `job_id`, `trace_id`, plus root-only `producer` overrides and OTLP resource
+  `daydream.attempt.id` / `daydream.job.id`; when no OTel span is active, `JournalWriter`
+  stamps `traceId` on each `LogRecord` from the supplied `trace_id`; when an immutable input
+  is present, the root carries the full `extra.immutable_input` envelope once and forks
+  record a compact digest reference `{"ref": "root", "envelope_sha256", "schema_version"}`),
   `daydream.transcript.step` (one finished, redacted transcript step: messages,
-  reasoning, tool calls with their results, usage, diagnostics and `extra.turn_boundary`;
+  reasoning, tool calls with their results — carrying per-tool `duration_ns`, `started_at`,
+  and `completed_at` in `observation.results[].extra` — usage with `metrics.extra` carrying
+  `reasoning_tokens` and `cache_write_tokens` when observed, diagnostics, `extra.turn_boundary`,
+  `extra.generation_duration_ms`, and redacted per-turn `extra.generation` carrying
+  `duration_ns`, `ttft_ns`, `finish_reason`, `response_id`, `provider_name`, `upstream_provider`,
+  `response_status`, `response_headers`, `sampling`, and optional RL rollout `prompt_token_ids`,
+  `token_ids`, `logprobs` without raw `bytes`;
   diagnostic-only agent steps with no model text, reasoning, tool calls, or usage emit
   `llm_call_count: 0`),
-  `daydream.agent.model`, `daydream.phase_event`, `daydream.subtrajectory`
+  `daydream.agent.model`, `daydream.phase_event` (including host planner/scheduler
+  `review_plan`, `work_round`, `work_dispatch` with `queue_wait_ns`, and first-class
+  `compaction` events), `daydream.subtrajectory`
   (invocation and fork summaries, including request controls and backend lifecycle),
   `daydream.profile`, `daydream.evidence.snapshot` (a signal flush's in-flight work) and
   `daydream.evidence.seal`. GenAI attributes (`gen_ai.response.model`,
@@ -73,7 +87,13 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
 - **Consumers.** The `--dump-artifacts` bundle, `daydream summarize`, PR run info and dataset
   capture read documents through one checked read that reduces them to a view.
   Dataset run records (`daydream.run.v5`) embed each document's exact lines with their
-  source SHA-256. Hosted committed reviews also stream a multi-line `daydream.run.v5`
+  source SHA-256, carry validated `RunTelemetryIdentity` fields (`provenance.producer`
+  with overrides, `attempt_id`, `job_id`, `external_trace_id`, and fallback top-level
+  `trace_id`), and for hosted committed reviews project `findings.value.candidate_claims`
+  (every proposed claim with originating `trajectory_id`/`invocation_id`, `challenge_verdicts`,
+  `survived`, `subsumed_by`), `confidence`, and `risk` (enriched with System 1 metadata when
+  present), staying backward-compatible with v0.44/v0.45 shards that omit them. Hosted committed
+  reviews also stream a multi-line `daydream.run.v5`
   file to `hosted.output_dir / "run-record.jsonl"` (or `run-record.jsonl.partial` when
   interrupted, cancelled, or partial) with the envelope on line 1 and the root plus
   every `forks/` document on subsequent lines; `daydream evidence unpack RUN_RECORD OUT_DIR`
@@ -132,11 +152,18 @@ distinct. Never infer provider root causes or missing tools from absent telemetr
 
 ## Pi host-tool lifecycle evidence
 
-Pi records HTTP response status and allowlisted request/retry headers through
-the native response hook, with host receipt time, and reports Pi's assembled wire system prompt via the
-`agent_start` hook (`daydream_system_prompt`). Pi tool observations unwrap
-`AgentToolResult.content` to the exact model-visible text blocks (newline-joined, or
-serialized `content` for non-text blocks) while retaining compact redacted non-redundant
+Pi records scalar wire sampling parameters (`before_provider_request` → `daydream_provider_request`,
+including `max_output_tokens`, emitted on every attempt so retries reset stale wire state),
+HTTP response status and case-insensitively allowlisted safe request/retry/routing/rate-limit/timing
+headers (`after_provider_response`, never auth/cookie/credential headers), passive stream metadata
+(`provider_stream_event` + `message_end` → `daydream_provider_stream_meta` bounded under 4 MiB only
+when `upstream_provider`, `prompt_token_ids`, `token_ids`, or `logprobs` without raw `bytes` appear),
+first-token latency (`ttft_ns` from monotonic `message_start` to first non-empty `message_update`
+delta, omitted without streaming deltas), Pi 1.6.0 `usage.reasoning` (with fallbacks) and
+`cacheWrite`, and assembled wire system prompts via the `agent_start` hook (`daydream_system_prompt`).
+Pi tool observations unwrap `AgentToolResult.content` to the exact model-visible text blocks
+(newline-joined, or serialized `content` for non-text blocks), forward validated native `durationMs`
+on `tool_execution_end`, and retain compact redacted non-redundant
 `details` metadata under `observation.results[].extra.details` (omitting empty
 `details`, `structuredContent`, accepted `structured_output` payloads, and duplicated
 `truncation.content` bodies).
@@ -144,11 +171,11 @@ Missing responses remain unknown: the hook need not run for rejected requests or
 connection failure before headers arrive. These observations do not establish a
 provider outage or change retry decisions.
 
-Native `compaction_start`/`compaction_end` events become `pi_compaction` diagnostics
-on the active step: reason, abort/retry flags, token estimates, summary size and
-SHA-256 (never the summary text) and the summary call's usage when Pi reports it.
-That usage is billed in the invocation's terminal totals rather than as a reviewer
-generation. Readiness also records the model's declared `contextWindow`/`maxTokens`
+Native `compaction_start`/`compaction_end` events become both `pi_compaction` diagnostics
+on the active step and first-class `compaction` `daydream.phase_event` records on the
+recorder: phase, reason, abort/retry flags, and token estimates (never the summary text),
+with the summary call's usage billed in the invocation's terminal totals rather than as a
+reviewer generation. Readiness also records the model's declared `contextWindow`/`maxTokens`
 and compaction settings as a `pi_native_capacity` diagnostic.
 
 On ordinary invocation errors, retain a redacted diagnostic tail (20 lines, up to

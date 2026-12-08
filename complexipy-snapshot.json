@@ -64,12 +64,12 @@
         "complexity": 31
       },
       {
-        "name": "_Schedule::run",
-        "complexity": 40
+        "name": "_Schedule::_dispatch",
+        "complexity": 35
       },
       {
-        "name": "_Schedule::_dispatch",
-        "complexity": 45
+        "name": "_Schedule::run",
+        "complexity": 39
       },
       {
         "name": "Review::plan",
@@ -81,11 +81,11 @@
       },
       {
         "name": "_run_committed_review",
-        "complexity": 73
+        "complexity": 62
       },
       {
         "name": "Review::open",
-        "complexity": 213
+        "complexity": 211
       }
     ]
   },
@@ -1219,7 +1219,7 @@
     "functions": [
       {
         "name": "fork_scope",
-        "complexity": 20
+        "complexity": 19
       }
     ]
   },

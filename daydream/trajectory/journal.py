@@ -127,10 +127,13 @@ class JournalWriter:
     first write or encoding failure stops the writer and is retained in
     ``failure``: later records are refused and no seal can be written."""
 
-    def __init__(self, path: Path, *, resource: Mapping[str, Any], version: str) -> None:
+    def __init__(
+        self, path: Path, *, resource: Mapping[str, Any], version: str, external_trace_id: str | None = None,
+    ) -> None:
         self.path = path
         self.failure: str | None = None
         self.sealed = False
+        self._external_trace_id = external_trace_id
         self._seq = 0
         self._size = 0
         self._hash = hashlib.sha256()
@@ -185,6 +188,8 @@ class JournalWriter:
             ids = _current_trace_ids()
             if ids is not None:
                 record["traceId"], record["spanId"] = ids
+            elif self._external_trace_id is not None:
+                record["traceId"] = self._external_trace_id
             line = self._prefix + _dumps(record).encode() + b"]}]}]}\n"
         except Exception as exc:  # noqa: BLE001 - truthful incomplete capture, never a raised run failure
             self._fail(exc)

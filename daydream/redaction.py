@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -92,8 +93,35 @@ def is_sensitive_key(key: str) -> bool:
     return normalized.endswith(_SENSITIVE_NAMES) or not set(_SENSITIVE_NAMES).isdisjoint(normalized.split("_"))
 
 
+_LOGPROB_LEAF_KEYS = frozenset({"token", "logprob"})
+_LOGPROB_ENTRY_KEYS = frozenset({"token", "logprob", "top_logprobs"})
+
+
+def _is_valid_logprob_entry(container: Mapping[Any, Any], *, allow_top: bool) -> bool:
+    """Return True iff *container* is strictly a valid LLM logprob dict (no raw byte arrays)."""
+    allowed = _LOGPROB_ENTRY_KEYS if allow_top else _LOGPROB_LEAF_KEYS
+    if not container.keys() <= allowed or not isinstance(container.get("token"), str):
+        return False
+    logprob = container.get("logprob")
+    if not isinstance(logprob, (int, float)) or isinstance(logprob, bool) or not math.isfinite(float(logprob)):
+        return False
+    if "top_logprobs" not in container:
+        return True
+    top = container["top_logprobs"]
+    return isinstance(top, list) and all(
+        isinstance(item, dict) and _is_valid_logprob_entry(item, allow_top=False) for item in top
+    )
+
+
+def _is_logprob_token_field(key: object, container: Mapping[Any, Any]) -> bool:
+    """Return True for an LLM logprob entry's ``token`` text (still scanned for inline secrets)."""
+    return key == "token" and _is_valid_logprob_entry(container, allow_top=True)
+
+
 def is_credential_field(key: object, container: Mapping[Any, Any]) -> bool:
     """Sensitive names, plus native ``{"type": "api_key"|"oauth"}`` credential fields."""
+    if _is_logprob_token_field(key, container):
+        return False
     native = _NATIVE_FIELDS.get(str(container.get("type")), ())
     return isinstance(key, str) and (key in native or is_sensitive_key(key))
 

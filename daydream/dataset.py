@@ -68,11 +68,9 @@ def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 RUN_SCHEMA_VERSION = "daydream.run.v5"
-_STRING = {"type": "string"}
+_STRING, _BOOL, _MAP = {"type": "string"}, {"type": "boolean"}, {"type": "object"}
 _ID = {"type": "string", "minLength": 1}
 _SHA = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
-_BOOL = {"type": "boolean"}
-_MAP = {"type": "object"}
 _ITEM = _object(extra=True, item_uid=_ID, source_uids=_array(_ID), fingerprint=_SHA)
 _RUN_PAYLOADS = {
     "original_task": _object(optional=("source_diff_sha256", "redaction"),
@@ -85,11 +83,13 @@ _RUN_PAYLOADS = {
         input_scope={"enum": ["committed", "committed_and_tracked_worktree", "captured_working"]},
         dirty_tracked=_nullable(_BOOL), untracked_files_included=_BOOL),
     "final_state": _object(optional=("source_id",), head_sha=_nullable(_STRING), source_id=_SHA),
-    "recommended_patch": _object(optional=("source_sha256",),
-        patch=_STRING, sha256=_SHA, source_sha256=_nullable(_SHA), capture=_nullable(_MAP)),
+    "recommended_patch": _object(optional=("source_sha256",), patch=_STRING, sha256=_SHA,
+        source_sha256=_nullable(_SHA), capture=_nullable(_MAP)),
     "trajectories": _object(documents={**_array(_MAP), "minItems": 1}, root_trajectory_id=_ID,
                             status={"enum": ["complete", "partial"]}, cutoff_at=_STRING),
-    "findings": _object(items=_array(_ITEM), terminal_coverage=_nullable(_MAP)),
+    "findings": _object(optional=("candidate_claims", "confidence", "risk"), items=_array(_ITEM),
+                        terminal_coverage=_nullable(_MAP), candidate_claims=_array(_MAP),
+                        confidence=_nullable(_MAP), risk=_nullable(_MAP)),
     "verification": {**_object(extra=True), "minProperties": 1},
 }
 _AVAILABILITY = {"enum": ["available", "unavailable", "unproduced", "withheld", "failed"]}
@@ -119,14 +119,13 @@ _OBSERVATION_SCHEMA = _object(
     item_uid=_nullable(_STRING), valid_at=_STRING, observed_at=_STRING, source=_ID, author=_ID,
     role={"enum": ["rater", "adjudicator", "model-suggested", "automatic"]}, policy_version=_ID, rubric_version=_ID,
     classifier_version=_nullable(_STRING), evidence_digest=_SHA, semantic_evidence={},
-    correction=_nullable(_CORRECTION),
-    reply_captures=_array(_REPLY_CAPTURE),
+    correction=_nullable(_CORRECTION), reply_captures=_array(_REPLY_CAPTURE),
     evidence_digest_scheme={"enum": ["canonical-json-v1", "reply-evidence-v1"]}, review_required=_BOOL,
     payload={"oneOf": [
         _object(type={"const": "run-label"}, label={"enum": ["accepted", "rejected", "contested", "unknown"]}),
-        _object(optional=("record_id",), type={"const": "finding-judgment"}, disposition={"enum": [
-            "accepted", "rejected", "ambiguous", "unanswered", "missing", "unknown"]},
-            rationale=_ID, record_id=_nullable(_SHA)),
+        _object(optional=("record_id",), type={"const": "finding-judgment"},
+                disposition={"enum": ["accepted", "rejected", "ambiguous", "unanswered", "missing", "unknown"]},
+                rationale=_ID, record_id=_nullable(_SHA)),
         _object(type={"const": "enrichment"}, kind={"enum": ["pr", "base"]}, evidence=_EVIDENCE)]})
 _HARVEST_ANNOTATION = _object(
     labels=_array(_STRING), pr_state=_nullable(_STRING), valid_at=_nullable(_STRING),

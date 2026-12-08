@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import threading
+import time
 import weakref
 from dataclasses import asdict, dataclass, field
 from functools import singledispatchmethod
@@ -37,6 +38,19 @@ from daydream.trajectory.redactor import (
     merge_step_redaction_extra,
     redact_request_context,
     redact_step,
+)
+from daydream.trajectory.step_metrics import (
+    CostDelta as _CostDelta,
+    assemble_step_generation as _assemble_step_generation,
+    build_metrics as _metrics,
+    build_result as _result,
+    fold_cost_into_existing as _fold_cost_into_existing,
+    merge_metrics as _merge_metrics,
+    metrics_extra as _metrics_extra,
+    reconcile_subset_delta as _reconcile_subset_delta,
+    tool_duration_ns as _tool_duration_ns,
+    valid_duration_ms as _valid_duration_ms,
+    with_observation_result as _with_observation_result,
 )
 from daydream.trajectory.types import DaydreamPhase as DaydreamPhase
 from daydream.trajectory.view import REQUEST_CONTEXT_EVENT
@@ -78,72 +92,6 @@ def _mark_context_seen(recorder: Any, context_key: str) -> bool:
             return False
         seen.add(context_key)
         return True
-
-
-def _reasoning_extra(reasoning_tokens: int | None) -> dict[str, Any] | None:
-    """Metrics ``extra`` carrier for reasoning_tokens (#192), or None when absent."""
-    return {"reasoning_tokens": reasoning_tokens} if reasoning_tokens is not None else None
-
-
-def _metrics(*, prompt_tokens: int | None, completion_tokens: int | None, cached_tokens: int | None,
-             cost_usd: float | None, extra: dict[str, Any] | None) -> dict[str, Any]:
-    """Build a step metrics object; absent dimensions are omitted, never zeroed."""
-    return {key: value for key, value in (
-        ("prompt_tokens", prompt_tokens), ("completion_tokens", completion_tokens),
-        ("cached_tokens", cached_tokens), ("cost_usd", cost_usd), ("extra", extra)) if value is not None}
-
-
-def _add(left: Any, right: Any) -> Any:
-    """Sum two optional numbers, treating None as absent (not zero)."""
-    if left is None:
-        return right
-    if right is None:
-        return left
-    return left + right
-
-
-def _merge_metrics(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-    """Sum billed turn metrics and reasoning tokens; carry other extra fields forward."""
-    merged_extra: dict[str, Any] | None = None
-    if existing.get("extra") is not None or incoming.get("extra") is not None:
-        merged_extra = {**(existing.get("extra") or {}), **(incoming.get("extra") or {})}
-        reasoning = _add((existing.get("extra") or {}).get("reasoning_tokens"),
-                         (incoming.get("extra") or {}).get("reasoning_tokens"))
-        if reasoning is not None:
-            merged_extra["reasoning_tokens"] = reasoning
-    return _metrics(
-        prompt_tokens=_add(existing.get("prompt_tokens"), incoming.get("prompt_tokens")),
-        completion_tokens=_add(existing.get("completion_tokens"), incoming.get("completion_tokens")),
-        cached_tokens=_add(existing.get("cached_tokens"), incoming.get("cached_tokens")),
-        cost_usd=_add(existing.get("cost_usd"), incoming.get("cost_usd")),
-        extra=merged_extra,
-    )
-
-
-@dataclass(frozen=True)
-class _CostDelta:
-    """Nonnegative residual max(0, total usage - summed turn usage), per dimension.
-
-    Repairs missing usage without double-counting backends that restate totals."""
-
-    prompt: int
-    completion: int
-    cached: int
-    cost: float
-    reasoning: int | None
-
-    @property
-    def nonzero(self) -> bool:
-        """True when any residual dimension exists (delta-0 restatement folds nothing)."""
-        return self.prompt != 0 or self.completion != 0 or self.cached != 0 or self.cost != 0.0
-
-    def residual_metrics(self, *, cost_usd: float | None, include_reasoning: bool) -> dict[str, Any]:
-        """Project residual usage; reasoning is included only within completion tokens."""
-        reasoning = None
-        if include_reasoning and self.reasoning is not None and self.reasoning <= self.completion:
-            reasoning = _reasoning_extra(self.reasoning)
-        return _metrics(prompt_tokens=self.prompt, completion_tokens=self.completion, cached_tokens=self.cached,
-                        cost_usd=None if cost_usd is None else self.cost, extra=reasoning)
 
 
 # Fixed-ASCII synthetic content for the incomplete-call marker emitted by
@@ -191,14 +139,26 @@ def _normalize_diagnostic_record(event: "DiagnosticEvent") -> dict[str, Any]:
         return dict(_DIAGNOSTIC_REDACTION_FAILED, metadata={})
 
 
-def _result_extra(event: ToolResultEvent) -> dict[str, Any]:
-    """Project outcome metadata and compact details (redacted at step materialization);
-    never copy result content or call args."""
-    extra: dict[str, Any] = {"is_error": event.is_error}
-    if event.exit_code is not None:
-        extra["exit_code"] = event.exit_code
-    if event.status:
-        extra["status"] = event.status
+def _result_extra(
+    event: ToolResultEvent, *, duration_ns: int, started_at: str, completed_at: str,
+) -> dict[str, Any]:
+    """Project tool outcome metadata, timing, and compact details; never copy result content or call args."""
+    duration_ms = _valid_duration_ms(event.duration_ms)
+    extra: dict[str, Any] = {
+        "is_error": event.is_error,
+        "duration_ns": duration_ns,
+        **{
+            key: value
+            for key, value in (
+                ("exit_code", event.exit_code),
+                ("status", event.status or None),
+                ("duration_ms", event.duration_ms if duration_ms is not None else None),
+                ("started_at", started_at or None),
+                ("completed_at", completed_at or None),
+            )
+            if value is not None
+        },
+    }
     if event.cancelled:
         extra["cancelled"] = True
     if event.truncated:
@@ -206,18 +166,6 @@ def _result_extra(event: ToolResultEvent) -> dict[str, Any]:
     if event.details:
         extra["details"] = dict(event.details)
     return extra
-
-
-def _result(*, source_call_id: str | None, content: Any, extra: dict[str, Any] | None) -> dict[str, Any]:
-    return {key: value for key, value in (
-        ("source_call_id", source_call_id), ("content", content), ("extra", extra)) if value is not None}
-
-
-def _with_observation_result(step: Step, result: dict[str, Any]) -> Step:
-    """Copy a step with one more observation result."""
-    observation = step.get("observation")
-    results = [*(observation or {}).get("results", []), result]
-    return {**step, "observation": {"results": results}}
 
 
 @dataclass
@@ -248,6 +196,10 @@ class Invocation:
     # reconciles against it (per-dimension take-max delta) instead of trusting
     # collapsed per-message digits or re-accumulating restated totals.
     _metered: UsageLedger = field(default_factory=UsageLedger)
+    _metered_reasoning: int = 0
+    _metered_cache_write: int = 0
+    _saw_metered_reasoning: bool = False
+    _saw_metered_cache_write: bool = False
     _backend_lifecycle_snapshot: AttemptLifecycle | None = None
     _backend_lifecycle_collector: LifecycleCollector | None = field(default=None, repr=False)
     _host_dispatch: dict[str, int | str] | None = None
@@ -353,7 +305,14 @@ class Invocation:
             completion=max(0, (usage.output_tokens or 0) - (metered.completion or 0)),
             cached=max(0, (usage.cached_tokens or 0) - (metered.cached or 0)),
             cost=max(0.0, (event.cost_usd or 0.0) - (metered.cost or 0.0)),
-            reasoning=usage.reasoning_tokens,
+            reasoning=_reconcile_subset_delta(
+                usage.reasoning_tokens, metered=self._metered_reasoning, saw_metered=self._saw_metered_reasoning,
+            ),
+            cache_write=_reconcile_subset_delta(
+                usage.cache_creation_tokens,
+                metered=self._metered_cache_write,
+                saw_metered=self._saw_metered_cache_write,
+            ),
         )
 
     def _fold_total(self, event: UsageEvent) -> None:
@@ -361,12 +320,14 @@ class Invocation:
         delta, usage = self._reconcile_total(event), event.usage
         existing = self._open_step_dict["_metrics"] if self._open_step_dict is not None else None
         if existing is not None:
-            self._backfill_open_metrics(existing, delta, event)
+            assert self._open_step_dict is not None
+            self._open_step_dict["_metrics"] = _fold_cost_into_existing(existing, delta, cost_usd=event.cost_usd)
         elif delta.nonzero:
             # No metrics-bearing step is open: mint a residual step holding exactly
             # the delta this total adds beyond the per-message sum (#747).
-            self._ensure_open_step()["_metrics"] = delta.residual_metrics(cost_usd=event.cost_usd,
-                                                                          include_reasoning=True)
+            self._ensure_open_step()["_metrics"] = delta.residual_metrics(
+                cost_usd=event.cost_usd, include_reasoning=True, include_cache_write=True,
+            )
         # A delta-0 restatement with no metrics-bearing step mints no phantom step.
         self._note_model(event.model_name)
         # Per-dimension take-max within the invocation, summed across invocations.
@@ -377,23 +338,6 @@ class Invocation:
             cached_tokens=None if usage.cached_tokens is None else delta.cached,
             cost_usd=None if event.cost_usd is None else delta.cost,
         )
-
-    def _backfill_open_metrics(self, existing: dict[str, Any], delta: _CostDelta, event: UsageEvent) -> None:
-        """Fold a residual onto the open step's turn usage, then backfill cost and reasoning (#747, #192).
-
-        Summed step usage then equals the final total.
-        """
-        if delta.nonzero:
-            existing = _merge_metrics(existing, delta.residual_metrics(cost_usd=event.cost_usd,
-                                                                       include_reasoning=False))
-        updates: dict[str, Any] = {}
-        if existing.get("cost_usd") is None and event.cost_usd is not None:
-            updates["cost_usd"] = event.cost_usd
-        reasoning = event.usage.reasoning_tokens
-        if reasoning is not None and "reasoning_tokens" not in (existing.get("extra") or {}):
-            updates["extra"] = {**(existing.get("extra") or {}), "reasoning_tokens": reasoning}
-        assert self._open_step_dict is not None
-        self._open_step_dict["_metrics"] = {**existing, **updates}
 
     def _note_model(self, model_name: str | None) -> None:
         """Label the open step and upgrade a generic recorder label with an observed native model."""
@@ -419,7 +363,13 @@ class Invocation:
 
     @_dispatch.register
     def _observe_diagnostic(self, event: DiagnosticEvent) -> None:
-        self._ensure_open_step()["_backend_diagnostics"].append(_normalize_diagnostic_record(event))
+        record = _normalize_diagnostic_record(event)
+        self._ensure_open_step()["_backend_diagnostics"].append(record)
+        if event.code == "pi_compaction":
+            metadata = record["metadata"] if isinstance(record.get("metadata"), dict) else {}
+            self.recorder.emit_phase_event(
+                self.phase, "compaction", {**metadata, "invocation_id": self.invocation_id},
+            )
 
     @_dispatch.register
     def _observe_text(self, event: TextEvent) -> None:
@@ -435,7 +385,10 @@ class Invocation:
         step["_tool_calls"].append({"tool_call_id": event.id, "function_name": event.name,
                                     "arguments": event.input or {}})
         # Results stay attached to their originating step, even after it closes.
-        self._in_flight_tools[event.id] = {"open_dict": step, "closed_index": None}
+        self._in_flight_tools[event.id] = {
+            "open_dict": step, "closed_index": None,
+            "started_at": event.timestamp, "started_mono_ns": time.monotonic_ns(),
+        }
 
     @_dispatch.register
     def _observe_tool_result(self, event: ToolResultEvent) -> None:
@@ -444,7 +397,16 @@ class Invocation:
             # Preserve unmatched evidence without emitting an invalid source_call_id.
             self._ensure_open_step()["_unmatched_tool_results"].append(event.id)
             return
-        result = _result(source_call_id=event.id, content=event.output, extra=_result_extra(event))
+        duration_ns = _tool_duration_ns(
+            event.duration_ms, started_mono_ns=host["started_mono_ns"], now_mono_ns=time.monotonic_ns(),
+        )
+        result = _result(
+            source_call_id=event.id,
+            content=event.output,
+            extra=_result_extra(
+                event, duration_ns=duration_ns, started_at=host["started_at"], completed_at=event.timestamp,
+            ),
+        )
         if host["open_dict"] is not None:
             host["open_dict"]["_observation_results"].append(result)
         else:
@@ -517,6 +479,20 @@ class Invocation:
         else:
             self._observe_turn_usage(event)
 
+    def _charge_metered(self, event: UsageEvent) -> None:
+        """Record per-turn usage in both the invocation reconciliation ledger and document ledger."""
+        usage = event.usage
+        if usage.reasoning_tokens is not None:
+            self._metered_reasoning += usage.reasoning_tokens
+            self._saw_metered_reasoning = True
+        if usage.cache_creation_tokens is not None:
+            self._metered_cache_write += usage.cache_creation_tokens
+            self._saw_metered_cache_write = True
+        for ledger in (self._metered, self.recorder.usage):
+            ledger.charge(phase=self.phase.value, prompt_tokens=usage.input_tokens,
+                          completion_tokens=usage.output_tokens, cached_tokens=usage.cached_tokens,
+                          cost_usd=event.cost_usd)
+
     def _observe_turn_usage(self, event: UsageEvent) -> None:
         if self._repeated_message(event):
             return
@@ -525,9 +501,13 @@ class Invocation:
             target = self._ensure_open_step()
         # Cache and reasoning tokens are subsets of input/output, never additive.
         usage = event.usage
-        incoming = _metrics(prompt_tokens=usage.input_tokens, completion_tokens=usage.output_tokens,
-                            cached_tokens=usage.cached_tokens, cost_usd=event.cost_usd,
-                            extra=_reasoning_extra(usage.reasoning_tokens))
+        incoming = _metrics(
+            prompt_tokens=usage.input_tokens, completion_tokens=usage.output_tokens,
+            cached_tokens=usage.cached_tokens, cost_usd=event.cost_usd,
+            extra=_metrics_extra(
+                reasoning_tokens=usage.reasoning_tokens, cache_write_tokens=usage.cache_creation_tokens,
+            ),
+        )
         if target is not None:
             prior = target["_metrics"]
             target["_metrics"] = incoming if prior is None else _merge_metrics(prior, incoming)
@@ -535,11 +515,7 @@ class Invocation:
             # Codex usage may follow TurnEnd: amend that step, without inventing one.
             self._fold_metrics_into_closed_last_step(event, incoming)
         self._note_model(event.model_name)
-        # Invocation totals reconcile total usage; the document ledger bills every turn.
-        for ledger in (self._metered, self.recorder.usage):
-            ledger.charge(phase=self.phase.value, prompt_tokens=usage.input_tokens,
-                          completion_tokens=usage.output_tokens, cached_tokens=usage.cached_tokens,
-                          cost_usd=event.cost_usd)
+        self._charge_metered(event)
 
     @_dispatch.register
     def _observe_result(self, event: ResultEvent) -> None:
@@ -555,8 +531,18 @@ class Invocation:
 
     @_dispatch.register
     def _observe_turn_end(self, event: TurnEndEvent) -> None:
-        if event.duration_ms is not None and self._open_step_dict is not None:
-            self._open_step_dict["_duration_ms"] = event.duration_ms
+        if self._open_step_dict is not None:
+            if event.duration_ms is not None:
+                self._open_step_dict["_duration_ms"] = event.duration_ms
+            generation = _assemble_step_generation(
+                event.generation,
+                message_id=event.message_id,
+                finish_reason=event.finish_reason,
+                provider_name=event.provider_name,
+                duration_ms=event.duration_ms,
+            )
+            if generation is not None:
+                self._open_step_dict["_generation"] = generation
         self._close_open_step("turn_end")
 
     def _ensure_open_step(self) -> dict[str, Any]:
@@ -565,7 +551,7 @@ class Invocation:
             self._open_step_dict = {
                 "_text_chunks": [], "_thinking_chunks": [], "_tool_calls": [], "_observation_results": [],
                 "_metrics": None, "_model_name": self.recorder.agent_model_name,
-                "_unmatched_tool_results": [], "_backend_diagnostics": [],
+                "_unmatched_tool_results": [], "_backend_diagnostics": [], "_generation": None,
             }
         return self._open_step_dict
 
@@ -580,6 +566,8 @@ class Invocation:
             extra["backend_diagnostics"] = list(d["_backend_diagnostics"])
         if d.get("_duration_ms") is not None:
             extra["generation_duration_ms"] = d["_duration_ms"]
+        if d.get("_generation") is not None:
+            extra["generation"] = dict(d["_generation"])
         message = "".join(d["_text_chunks"])
         reasoning = "\n".join(d["_thinking_chunks"]) if d["_thinking_chunks"] else None
         has_llm_activity = bool(message or reasoning is not None or d["_tool_calls"] or d["_metrics"] is not None)
