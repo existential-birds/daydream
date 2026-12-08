@@ -194,9 +194,11 @@ def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     return FakeClock(monotonic_value=1_000.0).install(monkeypatch)
 
 
+@pytest.mark.parametrize("backstop", [False, True], ids=["deadline-read", "wall-backstop"])
 async def test_expiry_cleanup_is_shielded_and_bounded_by_the_grace(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_clock: FakeClock, backstop: bool,
 ) -> None:
+    """Expiry is a wall stop whether an event reads the deadline or the real-time backstop cancels the stream."""
     controlled = ControlledCancelScopes()
 
     async def stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[AgentEvent, None]:
@@ -204,6 +206,9 @@ async def test_expiry_cleanup_is_shielded_and_bounded_by_the_grace(
             yield TextEvent(text="partial-output-sentinel")
             yield ToolStartEvent(id="t", name="Bash", input={"command": "ls"})
             fake_clock.advance(10.0)  # push the next event past the deadline
+            if backstop:  # the stream hangs until the attempt's wall scope fires
+                controlled.scopes[0].cancel()
+                await anyio.sleep_forever()
             yield ToolStartEvent(id="t2", name="Bash", input={"command": "ls"})
         finally:
             for scope in controlled.scopes[1:]:

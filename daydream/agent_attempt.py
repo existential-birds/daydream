@@ -280,6 +280,7 @@ class AttemptLadder:
                     accumulated.record_retry(self.retry_class)
                 accumulated.observe_user_step(request.prompt)
                 # The deadline is read per event and backstopped in real time.
+                code: ReasonCode | None = None
                 with anyio.move_on_after(call.budget.remaining_s()) as wall:
                     code = await self._consume(scope, observers, display) or scope.ledger_stop
                     await display.flush()
