@@ -24,8 +24,6 @@ from daydream.committed_review_prompts import (
     HISTORICAL_PREVIEW_LABEL,
     DispatchPromptOptions,
     build_dispatch_instructions,
-    build_dispatch_opening,
-    incremental_admission_active,
     instruction_json,
 )
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
@@ -116,7 +114,7 @@ class ReviewPlan:
 
 
 class Schedule:
-    """Plans and dispatches every attempt of one review; see the module docstring for its ledgers."""
+    """Plans and dispatches every attempt of one review on the ledgers the module docstring describes."""
 
     def __init__(self, review: Review, backends: dict[str, Backend], settings: Settings, plan: ReviewPlan,
                  system1: System1Hooks, window: Window) -> None:
@@ -309,8 +307,8 @@ class Schedule:
         route, backend = self.system1.route(attempt, self.backends)
         budget = parent.carve(f"committed:{attempt.kind}", limit=self.system1.fast_challenge_allocation(
             allocation or remaining(parent), MIN_WORK_CALLS) if route == "challenge_fast" else allocation)
-        incremental = incremental_admission_active(attempt.kind, target_count=len(attempt.targets),
-                                                   claim_count=len(attempt.claims), supply_fallback=not supply)
+        # review_admit only when one assignment can outgrow a single batch, or on a no-supply fallback.
+        incremental = not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
         binding, schema = review.open(attempt_id, budget=budget, reserves=reserves, incremental=incremental)
         self._announce(attempt, route, budget, incremental=incremental)
         token = secrets.token_hex(16)
@@ -341,11 +339,9 @@ class Schedule:
 
     @property
     def _recorded(self) -> Callable[[str], str] | None:
-        """Evidence and spans record operator guidance only as its withheld marker."""
         return None if self.plan.operator is None else self.plan.operator.recorded
 
     def _announce(self, attempt: Attempt, route: str, budget: BudgetLedger, *, incremental: bool) -> None:
-        """Link the attempt's admissions and its dispatch event to the evidence document it runs in."""
         recorder = get_current_recorder()
         if recorder is not None:
             # Host callbacks run outside the attempt's task context, so they read this captured recorder.
@@ -358,7 +354,7 @@ class Schedule:
 
     def _settle(self, attempt_id: str, budget: BudgetLedger, stop: StopRecord | None, *, settled: bool,
                 cleaned: bool, route: str) -> None:
-        """Close the attempt's authority, then record it; unsettled or uncleaned native work is a backend failure."""
+        # Close authority before recording; unsettled or uncleaned native work is a backend failure.
         self.review.close(attempt_id)
         if stop is None and not (settled and cleaned):
             stop = budget.stop(ReasonCode.BACKEND_FAILURE)
@@ -386,8 +382,10 @@ class Schedule:
             kind, str(strategy), token,
             DispatchPromptOptions(supplied=supplied, incremental_admission=incremental, focused_cross=bool(pairs),
                                   advisory_hints=hints is not None, operator=self.plan.operator))
-        prompt = (build_dispatch_opening(kind, token, incremental_admission=incremental)
-                  + f"\n{token} Committed review assignment: {instruction_json(assignment)}\n")
+        admit = ", admit batches with review_admit" if incremental else ""
+        prompt = (f"{token} Begin the committed review {kind} assignment. Navigate with review_source{admit} and "
+                  f"finish with structured_output.\n"
+                  f"{token} Committed review assignment: {instruction_json(assignment)}\n")
         if supply and (preview := historical_context_preview(review.navigator.historical)) is not None:
             prompt += f"{token} {HISTORICAL_PREVIEW_LABEL} {instruction_json(preview)}\n"
         blocks = await self._blocks(attempt.targets if supplied else (), claims)

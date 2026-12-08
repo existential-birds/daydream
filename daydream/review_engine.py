@@ -34,7 +34,6 @@ from daydream.committed_review_model import (
     System1SkippedDecision,
     TargetDecision,
 )
-from daydream.committed_review_prompts import oversized_submission_message
 from daydream.host_tools import HostTool, HostToolBinding, HostToolFatal, HostToolRejected, NativeCapacityRequirement
 from daydream.json_utils import canonical_json
 from daydream.output_schema import strict_model_schema
@@ -226,8 +225,10 @@ class Review(ReviewTables):
         binding = attempt.bound()
         binding.ensure_open()
         if len(canonical_json(value).encode()) > SUBMISSION_MAX_BYTES:
-            raise HostToolRejected(oversized_submission_message(
-                SUBMISSION_MAX_BYTES, incremental_admission=ADMIT_TOOL in binding.host_tools))
+            remedy = ("split it into smaller review_admit batches and finish with a smaller structured_output batch"
+                      if ADMIT_TOOL in binding.host_tools
+                      else "reduce optional prose or selectors so structured_output fits")
+            raise HostToolRejected(f"submission exceeds {SUBMISSION_MAX_BYTES} UTF-8 bytes; {remedy}")
         model = ChallengeSubmission if attempt.kind == "challenge" else DiscoverySubmission
         sources = SourceResolver(self.subject, self.root, self.inputs.options(), captured=self.inputs.captured,
                                  worktree_snapshot=self.worktree_snapshot)
