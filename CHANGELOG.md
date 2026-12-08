@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-08
+
 ### Changed
 
 - **BREAKING — final convergence & zero-debt ratchets:** Every static ratchet now runs with an empty allowlist:
@@ -4166,7 +4168,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.46.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.47.0...HEAD
+[0.47.0]: https://github.com/existential-birds/daydream/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/existential-birds/daydream/compare/v0.45.0...v0.46.0
 [0.45.0]: https://github.com/existential-birds/daydream/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/existential-birds/daydream/compare/v0.43.0...v0.44.0
