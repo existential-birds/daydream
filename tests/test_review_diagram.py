@@ -15,7 +15,8 @@ from tests.test_committed_review import GROUNDED, LAYERED, _message
 if TYPE_CHECKING:
     from daydream.git.snapshot import IsolatedRepo
 
-TREE = {**LAYERED, "vendor/client.lua": "local function fetch(items)\n  return http.get(items)\nend\n"}
+TREE = {**LAYERED, "vendor/client.lua": "local function fetch(items)\n  return http.get(items)\nend\n",
+        "store/flags.py": "loop = 0\nmatch = pattern.match(text)\n"}
 
 
 class _Tree:
@@ -66,11 +67,14 @@ def _vendor(symbol: str) -> dict[str, Any]:
     (_edit("messages.3.evidence.line", 1), [("message", "3", "NOT_A_REPLY_STATEMENT")], []),
     (_edit("messages.3.evidence.symbol", "place_order"), [("message", "3", "REPLY_NOT_IN_ENCLOSING_FUNCTION")], []),
     (_edit("blocks.0.branches.0.evidence.line", 6), [("branch", "b0.0", "NOT_A_BRANCH_STATEMENT")], []),
+    (_edit("blocks.0.branches.0.evidence", {"file": "store/flags.py", "line": 2}),
+     [("branch", "b0.0", "NOT_A_BRANCH_STATEMENT")], []),
     # Only a file the host cannot index may prove its callee with a token.
     (_vendor("items"), [], []),
     (_vendor("total"), [("message", "4", "CALLEE_NOT_DEFINED_IN_TARGET")], []),
 ], ids=["external-files", "internal-no-files", "duplicate", "missing", "out-of-range", "wrong-owner", "no-symbol",
-        "undefined-callee", "not-return", "not-enclosing", "not-branch", "unindexable-token", "unindexable-absent"])
+        "undefined-callee", "not-return", "not-enclosing", "not-branch", "keyword-variable", "unindexable-token",
+        "unindexable-absent"])
 def test_grounding_drops_each_unproven_element_then_floors_what_survives(
     spec: dict[str, Any], rejected: list[tuple[str, str, str]], omitted: list[str],
 ) -> None:
@@ -135,6 +139,10 @@ def test_alt_branches_render_else_and_labels_cannot_inject_mermaid_or_leak_secre
     # Interleaved branches cannot render as one block without repeating a branch: they render flat too.
     interleaved = [{**branches[0], "messages": [1, 3]}, {**branches[1], "messages": [2]}]
     assert _ground(_edit("blocks.0", {"kind": "alt", "branches": interleaved})).spec.blocks == []
+    # A later block cannot reopen a message an earlier block already wraps.
+    later = {"kind": "alt", "branches": [{**branches[0], "messages": [2]}, {**branches[1], "messages": [3]}]}
+    overlapping = _ground({**GROUNDED, "blocks": [*GROUNDED["blocks"], later]}).spec
+    assert [block.kind for block in overlapping.blocks] == ["opt"]
 
 
 @pytest.mark.parametrize(("files", "graph", "expected"), [

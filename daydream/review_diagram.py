@@ -34,8 +34,9 @@ _PARTICIPANT_LABEL, _MESSAGE_LABEL = 40, 80
 # Nearest line first, above before below at equal distance, so a snapped citation is reproducible.
 _SNAP_OFFSETS = (-1, 1, -2, 2, -3, 3)
 _RETURN = re.compile(r"^\s*return\b")
+# A keyword opening a statement, not a variable of that name being assigned or dereferenced (``match = ...``).
 _BRANCH = re.compile(r"^\s*(?:\}\s*)?(?:if|elif|else|for|while|match|case|switch|select|try|except|catch|loop|"
-                     r"default)\b")
+                     r"default)\b(?!\s*(?:[-+*/%&|^]?=(?!=)|\.))")
 # Mermaid statement, comment, entity, shape and escape syntax, dropped before the HTML escapes below.
 _DROPPED = ";`#|[]{}()\\"
 _ESCAPES = (("<", "#lt;"), (">", "#gt;"), ('"', "#quot;"))
@@ -356,16 +357,19 @@ class _Pass:
 def _remap(blocks: list[Block], position: Mapping[int, int]) -> list[Block]:
     """Surviving message positions; an ``alt`` needs two non-empty branches, ``opt``/``loop`` keep the first.
 
-    A block wraps one run of consecutive messages, branch after branch; any other shape renders flat.
+    A block wraps one run of consecutive messages, branch after branch, that no earlier block wraps; any other
+    shape renders flat.
     """
-    result = []
+    result, claimed = [], set[int]()
     for block in blocks:
         branches = [branch.model_copy(update={"messages": sorted(set(moved))}) for branch in block.branches
                     if (moved := [position[i] for i in branch.messages if i in position])]
         branches = branches if block.kind == "alt" else branches[:1]
         run = [index for branch in branches for index in branch.messages]
-        if len(branches) >= (2 if block.kind == "alt" else 1) and run == list(range(run[0], run[0] + len(run))):
+        if (len(branches) >= (2 if block.kind == "alt" else 1) and run == list(range(run[0], run[0] + len(run)))
+                and claimed.isdisjoint(run)):  # A message an earlier block wraps cannot open a later one.
             result.append(block.model_copy(update={"branches": branches}))
+            claimed.update(run)
     return result
 
 

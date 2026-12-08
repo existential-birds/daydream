@@ -395,8 +395,9 @@ GitHub enforces), not the grounded spec; `generator` is `{"id": "model", "versio
 
 [`review_diagram.py`](../daydream/review_diagram.py) owns eligibility, grounding, the floor
 and rendering. A requested diagram is eligible when the head side changes at least 3 non-test
-files in an indexable language (Python, TS/JS, Go, Rust) across at least 2 top-level
-directories, with at least one changed file importing a changed file in another. After the
+files in an indexable language (Python, TypeScript, JavaScript, Go, Rust) across at least 2 top-level
+directories, with at least one changed file importing a changed file in another; the import graph
+does not resolve JavaScript imports, so a change whose only crossing import is in `.js` is not eligible. After the
 challenge and the other enrichments, one fresh read-only call on the `discovery` backend
 authors a typed spec from a host-token-framed packet of the captured change (the change
 summary's diff packet, the changed code files and their head-side line ranges,
@@ -417,7 +418,7 @@ branch statement. When any element fails, one repair call receives the previous 
 rejected elements with their reason codes. Ungrounded elements are then dropped; surviving
 messages, in order, are kept up to 40 while their participants fit within 10 (only participants a
 kept message uses are drawn); a block that does not wrap one run of consecutive messages,
-branch after branch, renders flat; blocks are capped at 8; and the diagram is omitted when fewer than 3
+branch after branch, that no earlier block wraps renders flat; blocks are capped at 8; and the diagram is omitted when fewer than 3
 messages or 2 participants survive or no surviving message lies in a changed hunk. The host
 renders Mermaid from what survives, redacting credentials in labels, dropping Mermaid syntax and escaping HTML
 delimiters; the model never supplies Mermaid.
