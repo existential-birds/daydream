@@ -5,14 +5,15 @@ handler receives the arguments after its verb and returns an exit code, or a ``R
 that this module runs with the same signal handling and error rendering as review.
 """
 
+from __future__ import annotations
+
 import signal
 import sys
-from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from importlib.metadata import entry_points
+from typing import TYPE_CHECKING
 
 import anyio
-from rich.console import Console
 
 from daydream.agent import console
 from daydream.commands import admin, review, search
@@ -24,81 +25,39 @@ from daydream.run_spec import RunSpec
 from daydream.runner import run
 from daydream.ui import print_error, print_warning
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
 COMMAND_ENTRY_POINTS = "daydream.commands"
+_SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 
 def _command_handlers() -> dict[str, Callable[[list[str]], int]]:
     """Resolve synchronous commands at call time so overrides remain visible."""
     return {
         "search": search.handle_search_command,
-        "summarize": admin._handle_summarize_command,
-        "evidence": admin._handle_evidence_command,
-        "post-findings": admin._handle_post_findings_command,
-        "setup": admin._handle_setup_command,
+        "summarize": admin.handle_summarize_command,
+        "evidence": admin.handle_evidence_command,
+        "post-findings": admin.handle_post_findings_command,
+        "setup": admin.handle_setup_command,
     }
-
-
-def _plugin_command(verb: str) -> Callable[[list[str]], int | RunSpec] | None:
-    """Load only the selected plugin verb, so other plugins stay unimported."""
-    for entry in entry_points(group=COMMAND_ENTRY_POINTS, name=verb):
-        handler: Callable[[list[str]], int | RunSpec] = entry.load()
-        return handler
-    return None
-
-
-# Bare targets and leading flags select review; every other verb owns its parser.
-KNOWN_VERBS = {"review", *_command_handlers(), *entry_points(group=COMMAND_ENTRY_POINTS).names}
-
-
-def _first_verb(argv: list[str]) -> str:
-    """Return a recognized leading verb, else review for empty argv, flags, or bare targets."""
-    if argv and argv[0] in KNOWN_VERBS:
-        return argv[0]
-    return "review"
-
-
-def _verbose_token_in_argv(argv: list[str]) -> bool:
-    """True iff the exact bare ``--verbose`` token appears before any ``--`` separator.
-
-    Joined forms (``--verbose=true``), the removed ``--log`` spelling, and
-    tokens after a ``--`` separator never enable verbose diagnostics.
-    """
-    for token in argv:
-        if token == "--":
-            return False
-        if token == "--verbose":
-            return True
-    return False
-
-
-_SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 
 def _signal_handler(signum: int, _frame: object) -> None:
     """Flush every active sibling trajectory as partial, then request shutdown.
 
-    Use the recorder's run registry, independent of task-local ContextVar routing.
+    Further shutdown signals are ignored once teardown begins: a second SIGINT/SIGTERM (uv
+    forwarding a process-group interrupt, a repeated Ctrl-C) would abort the event loop's close
+    before the root task finishes. Only dispositions this handler owns are disarmed. The recorder
+    registry flushes independently of task-local routing, isolates write failures and never awaits.
     """
-    # Ignore further shutdown signals once teardown begins: a second SIGINT/SIGTERM
-    # (e.g. uv forwarding SIGINT after a process-group interrupt, or a repeated
-    # Ctrl-C) would abort asyncio.Runner.close() before the root task finishes,
-    # leaving AnyIO's non-daemon worker threads stuck in threading._shutdown() and
-    # interrupting shutdown output. Only disarm signals owned by this handler
-    # so direct unit-test calls leave the caller's dispositions intact.
     for sig in _SHUTDOWN_SIGNALS:
         if signal.getsignal(sig) is _signal_handler:
             signal.signal(sig, signal.SIG_IGN)
-
-    signal_name = signal.Signals(signum).name
-
-    # Flush every active recorder before tearing down (D-07). The registry
-    # isolates ordinary write failures per recorder and never awaits.
     flush_active_signal_recorders()
-
-    print_warning(console, f"Received {signal_name}, shutting down")
+    print_warning(console, f"Received {signal.Signals(signum).name}, shutting down")
     if active_backends():
         print_warning(console, "Terminating running agent(s)...")
-
     raise KeyboardInterrupt
 
 
@@ -114,79 +73,60 @@ def _signal_handlers() -> Iterator[None]:
                 signal.signal(sig, handler)
 
 
-def _shutdown_and_exit(
-    console: Console,
-    title: str,
-    message: str,
-    *,
-    verbose_diagnostic: str | None = None,
-) -> None:
-    """Render the error and exit 1.
+def _request(argv: list[str]) -> int | RunSpec:
+    """Dispatch a synchronous verb or plugin; bare targets and leading flags select review."""
+    verb = argv[0] if argv else "review"
+    if handler := _command_handlers().get(verb):
+        return handler(argv[1:])
+    plugins = () if verb == "review" else entry_points(group=COMMAND_ENTRY_POINTS, name=verb)
+    for entry in plugins:  # loading only the selected verb keeps other plugins unimported
+        plugin: Callable[[list[str]], int | RunSpec] = entry.load()
+        return plugin(argv[1:])
+    return review.parse_args(argv)
 
-    Generic fatal errors may add verbose stderr diagnostics after the panel.
-    """
-    console.print()
-    print_error(console, title, message)
-    if verbose_diagnostic is not None:
-        print(verbose_diagnostic, file=sys.stderr)
-    sys.exit(1)
+
+def _run(spec: RunSpec) -> int:
+    try:
+        return anyio.run(run, spec)
+    except BaseExceptionGroup as exc:
+        # A signal inside a task-group body can be wrapped by AnyIO; keep the ordinary
+        # interrupt path without hiding an unrelated failure beside it.
+        interrupts, remainder = exc.split(KeyboardInterrupt)
+        if interrupts is not None and remainder is None:
+            raise KeyboardInterrupt from None
+        raise
 
 
 def main(argv: list[str] | None = None) -> None:
     """Run the verb-first CLI, using ``sys.argv[1:]`` when *argv* is absent.
 
-    Each verb owns its parser and exit code. The default review path accepts
-    a bare target or leading flag. This entry point exits 0 on success, 130
-    on keyboard interrupt, and 1 on fatal errors.
+    Each verb owns its parser and exit code. Exit 0 on success, 130 on keyboard interrupt, 1 on fatal errors.
+    Only an exact bare ``--verbose`` before any ``--`` adds redacted diagnostics, resolved before
+    configuration so startup failures still include them.
     """
+    argv = list(argv) if argv is not None else sys.argv[1:]
+    verbose = "--verbose" in argv[:argv.index("--")] if "--" in argv else "--verbose" in argv
+    # Removed benchmark commands would otherwise become review targets.
+    if argv[:1] in (["bench"], ["benchmark"]):
+        print(f"error: '{argv[0]}' is no longer a command; benchmarks run from "
+              "https://github.com/existential-birds/code-review-benchmarks", file=sys.stderr)
+        sys.exit(2)
     with _signal_handlers():
-        # Verb-first dispatch: non-``review`` verbs are short-circuited here (each
-        # owns its parser and exit code); everything else flows into ``review._parse_args``.
-        argv = list(argv) if argv is not None else sys.argv[1:]
-        # Resolve bare --verbose before config/provenance/tracing so startup failures
-        # can still include diagnostics. Tokens after -- do not enable it.
-        verbose_mode = _verbose_token_in_argv(argv)
-        # Reject removed benchmark commands explicitly; otherwise they would become review targets.
-        if argv and argv[0] in ("bench", "benchmark"):
-            print(
-                f"error: '{argv[0]}' is no longer a command; benchmarks run from "
-                "https://github.com/existential-birds/code-review-benchmarks",
-                file=sys.stderr,
-            )
-            sys.exit(2)
-        verb = _first_verb(argv)
         try:
-            if handler := _command_handlers().get(verb):
-                sys.exit(handler(argv[1:]))
-            plugin = _plugin_command(verb) if verb != "review" else None
-            request = review._parse_args(argv) if plugin is None else plugin(argv[1:])
-            if not isinstance(request, RunSpec):
-                sys.exit(request)
-            spec = request
-            try:
-                exit_code = anyio.run(run, spec)
-            except BaseExceptionGroup as exc:
-                # A signal delivered inside a task-group body can be wrapped by
-                # AnyIO. Preserve the ordinary interrupt path without hiding an
-                # unrelated failure accompanying the interruption.
-                interrupts, remainder = exc.split(KeyboardInterrupt)
-                if interrupts is not None and remainder is None:
-                    raise KeyboardInterrupt from None
-                raise
-            sys.exit(exit_code)
+            request = _request(argv)
+            sys.exit(_run(request) if isinstance(request, RunSpec) else request)
         except KeyboardInterrupt:
             sys.exit(130)
         except WrongBranchError as exc:
-            # ``runner.run`` re-raises so cli.main owns the user-facing rendering for
-            # the silent-failure case where cwd is on the base branch.
+            # The runner re-raises so this entry point owns the base-branch refusal's rendering.
             console.print()
             print_error(console, "Wrong Branch", str(exc))
             sys.exit(1)
-        except Exception as e:
-            # format_verbose_exception fails closed to its unavailable marker itself.
-            diagnostic = format_verbose_exception(e) if verbose_mode else None
-            # The panel message is redacted and control-neutralized exactly like the
-            # verbose diagnostic, so a hostile exception message can never paint
-            # the operator's terminal even when verbose diagnostics are off.
-            safe_message = sanitize_verbose_message(e)
-            _shutdown_and_exit(console, "Fatal Error", safe_message, verbose_diagnostic=diagnostic)
+        except Exception as exc:  # noqa: BLE001 - every unexpected failure renders one fatal panel
+            # The panel is redacted and control-neutralized like the verbose diagnostic, so a
+            # hostile exception message can never paint the operator's terminal.
+            console.print()
+            print_error(console, "Fatal Error", sanitize_verbose_message(exc))
+            if verbose:
+                print(format_verbose_exception(exc), file=sys.stderr)
+            sys.exit(1)

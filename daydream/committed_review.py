@@ -62,7 +62,7 @@ from daydream.run_spec import (
     PRCommentMode,
     RunSpec,
 )
-from daydream.workspace import WorkContext, open_workspace
+from daydream.workspace import WorkContext, WorkspaceRequest, open_workspace
 
 if TYPE_CHECKING:
     from daydream.artifacts.session import ArtifactSession
@@ -256,8 +256,7 @@ class _Run:
                                captured_source=self.prepared)
             return work, work, historical
         original = await lifetime.enter_async_context(open_workspace(
-            self.source, branch=None, base=self.request.base, force_ephemeral=False, skip_tests=True,
-            private_owner=owner))
+            self.source, WorkspaceRequest(base=self.request.base), private_owner=owner))
         assert original.head_sha is not None
         assert original.base_sha is not None
         author = bounded_author_description(spec.review.author)

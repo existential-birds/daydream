@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from daydream.generated_files import match_suffix_glob
 
@@ -32,8 +32,8 @@ class ToolDecision:
             raise ValueError("veto decisions require a non-blank reason")
 
 
-type ToolSupervisor = Callable[[str, Mapping[str, Any], DaydreamPhase], ToolDecision]
-type FindingsFilter = Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
+type ToolSupervisor = Callable[[str, Mapping[str, object], DaydreamPhase], ToolDecision]
+type FindingsFilter = Callable[[list[dict[str, object]]], list[dict[str, object]]]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -50,15 +50,15 @@ class Hooks:
     trace_exporters: Mapping[str, TraceExporterFactory] = field(default_factory=dict)
 
 
-_WRITE_TOOLS = frozenset({"Write", "Edit", "patch"})
-_SHELL_TOOLS = frozenset({"Bash", "shell"})
-
-
-def _written_paths(tool_input: Mapping[str, Any]) -> list[str]:
+def _written_paths(tool_name: str, tool_input: Mapping[str, object]) -> list[str]:
     """Claude's ``file_path``/``path`` and every path in a Codex ``patch`` change list."""
+    if tool_name not in {"Write", "Edit", "patch"}:
+        return []
     changes = tool_input.get("changes")
-    paths = [change.get("path") for change in changes if isinstance(change, Mapping)] if isinstance(
-        changes, list) else [tool_input.get("file_path") or tool_input.get("path")]
+    if isinstance(changes, list):
+        paths = [change.get("path") for change in changes if isinstance(change, Mapping)]
+    else:
+        paths = [tool_input.get("file_path") or tool_input.get("path")]
     return [path for path in paths if isinstance(path, str)]
 
 
@@ -72,15 +72,12 @@ class RuleBasedToolSupervisor:
         self._deny_globs = tuple(deny_globs)
         self._bash_deny = tuple(re.compile(pattern) for pattern in bash_deny)
 
-    def __call__(self, tool_name: str, tool_input: Mapping[str, Any], phase: DaydreamPhase) -> ToolDecision:
-        del phase
-        for path in _written_paths(tool_input) if tool_name in _WRITE_TOOLS else ():
-            matched = match_suffix_glob(path, self._deny_globs)
-            if matched is not None:
+    def __call__(self, tool_name: str, tool_input: Mapping[str, object], _phase: DaydreamPhase) -> ToolDecision:
+        for path in _written_paths(tool_name, tool_input):
+            if (matched := match_suffix_glob(path, self._deny_globs)) is not None:
                 return ToolDecision(veto=True, reason=f"denied by glob '{matched}'")
-        command = tool_input.get("command") if tool_name in _SHELL_TOOLS else None
-        if isinstance(command, str):
-            for pattern in self._bash_deny:
-                if pattern.search(command):
-                    return ToolDecision(veto=True, reason=f"Bash command denied by regex '{pattern.pattern}'")
+        command = tool_input.get("command") if tool_name in {"Bash", "shell"} else None
+        denied = next((p for p in self._bash_deny if isinstance(command, str) and p.search(command)), None)
+        if denied is not None:
+            return ToolDecision(veto=True, reason=f"Bash command denied by regex '{denied.pattern}'")
         return ToolDecision(veto=False)

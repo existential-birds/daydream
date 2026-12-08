@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -11,13 +10,17 @@ from typing import TYPE_CHECKING
 
 from rich.text import Text
 
+from daydream import config
+from daydream.github_app import GitHubIdentity
+from daydream.hooks import Hooks
+from daydream.outage_circuit import OutageCircuit
+
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator
+
     from rich.console import Console
 
     from daydream.backends import Backend
-    from daydream.github_app import GitHubIdentity
-    from daydream.hooks import Hooks
-    from daydream.outage_circuit import OutageCircuit
     from daydream.review_result import FinalizedReview
 
 
@@ -31,100 +34,43 @@ class InteractionPolicy:
     log_mode: bool = False
 
 
-@dataclass
-class _BackendRegistration:
-    run_token: object
-    backend: Backend
-
-
-# Signal handling needs a process-wide view across task-local run contexts. The
-# registry deliberately stores only an opaque run token and backend lifecycle
-# entries; interaction and presentation policy never enter this structure.
+# Signal handling needs a process-wide view across task-local run contexts: each
+# registration maps an opaque token to its run token and backend, nothing else.
 _registry_lock = RLock()
-_active_registrations: dict[object, _BackendRegistration] = {}
-_current_context: ContextVar[RunContext | None] = ContextVar(
-    "daydream_run_context", default=None
-)
+_active_registrations: dict[object, tuple[object, Backend]] = {}
+_current_context: ContextVar[RunContext | None] = ContextVar("daydream_run_context", default=None)
 
 
 class RunContext:
-    """Own the immutable policy, hooks, active backends, and outage circuit for one run."""
+    """Own the immutable policy, hooks, active backends, and outage circuit for one run.
 
-    __slots__ = ("_policy", "_run_token", "github_identity", "review_result_handler", "hooks",
-                 "_outage_circuit", "_circuit_lock", "_used_backends")
+    Concurrent invocations bound to one context share its retry-outage circuit.
+    """
 
     def __init__(
         self, policy: InteractionPolicy, *, github_identity: GitHubIdentity | None = None,
         review_result_handler: Callable[[FinalizedReview], None] | None = None,
         hooks: Hooks | None = None,
     ) -> None:
-        from daydream.github_app import GitHubIdentity
-        from daydream.hooks import Hooks
-
-        self._policy = policy
-        self.hooks = hooks if hooks is not None else Hooks()
-        self._run_token = object()
-        self.github_identity = github_identity if github_identity is not None else GitHubIdentity("unknown")
+        self.policy = policy
+        self.hooks = hooks or Hooks()
+        self.github_identity = github_identity or GitHubIdentity("unknown")
         self.review_result_handler = review_result_handler
-        self._outage_circuit: OutageCircuit | None = None
-        self._circuit_lock = RLock()
-        self._used_backends: list[Backend] = []
+        self.outage_circuit = OutageCircuit(failure_threshold=config.RETRY_CIRCUIT_FAILURE_THRESHOLD,
+                                            probe_interval_s=config.RETRY_CIRCUIT_PROBE_INTERVAL_S)
+        self._run_token = object()
+        self._used_backends: dict[int, Backend] = {}
 
-    @property
-    def policy(self) -> InteractionPolicy:
-        """Return this run's immutable interaction policy."""
-        return self._policy
-
-    @property
-    def outage_circuit(self) -> OutageCircuit:
-        """Return this run's shared retry-outage circuit, constructing it lazily.
-
-        All concurrent invocations in a run share the same ``RunContext`` object,
-        so they share one circuit; a fresh context gets a fresh circuit.
-        """
-        if self._outage_circuit is None:
-            with self._circuit_lock:
-                if self._outage_circuit is None:
-                    from daydream.config import (
-                        RETRY_CIRCUIT_FAILURE_THRESHOLD,
-                        RETRY_CIRCUIT_PROBE_INTERVAL_S,
-                    )
-                    from daydream.outage_circuit import OutageCircuit
-
-                    self._outage_circuit = OutageCircuit(
-                        failure_threshold=RETRY_CIRCUIT_FAILURE_THRESHOLD,
-                        probe_interval_s=RETRY_CIRCUIT_PROBE_INTERVAL_S,
-                    )
-        return self._outage_circuit
-
-    def confirm(
-        self,
-        question: str,
-        *,
-        safe_default: bool,
-        default: str = "n",
-        console: Console | None = None,
-    ) -> bool:
+    def confirm(self, question: str, *, safe_default: bool, console: Console, default: str = "n") -> bool:
         """Resolve a yes/no gate and prompt only when policy permits it."""
-        decision = resolve_gate(
-            assume=self.policy.assume,
-            interactive=self.policy.interactive,
-            safe_default=safe_default,
-        )
+        decision = resolve_gate(assume=self.policy.assume, interactive=self.policy.interactive,
+                                safe_default=safe_default)
         if decision is not None:
             return decision
         with bind_run_context(self):
-            response = _prompt_user(console, question, default)
-        return response.strip().lower() in ("y", "yes")
+            return _prompt_user(console, question, default).strip().lower() in ("y", "yes")
 
-    def choice(
-        self,
-        question: str,
-        *,
-        default: str,
-        safe_default: str,
-        console: Console | None = None,
-    ) -> str:
+    def choice(self, question: str, *, default: str, safe_default: str, console: Console) -> str:
         """Resolve a menu or free-form choice through this run's policy."""
         if not self.policy.interactive:
             return safe_default
@@ -134,33 +80,25 @@ class RunContext:
     @contextmanager
     def backend_registration(self, backend: Backend) -> Iterator[None]:
         """Register one invocation and retain its backend for run-owned shutdown."""
-        with _registry_lock:
-            if not any(existing is backend for existing in self._used_backends):
-                self._used_backends.append(backend)
-        registration_token = object()
+        token = object()
         try:
             with _registry_lock:
-                _active_registrations[registration_token] = _BackendRegistration(
-                    self._run_token, backend
-                )
+                self._used_backends.setdefault(id(backend), backend)
+                _active_registrations[token] = (self._run_token, backend)
             yield
         finally:
             with _registry_lock:
-                _active_registrations.pop(registration_token, None)
+                _active_registrations.pop(token, None)
 
     def used_backends(self) -> tuple[Backend, ...]:
         """Return run-owned backends after attempt registrations have unwound."""
         with _registry_lock:
-            return tuple(self._used_backends)
+            return tuple(self._used_backends.values())
 
     def active_backends(self) -> tuple[Backend, ...]:
         """Return the unique backend identities active in this run."""
         with _registry_lock:
-            return _unique_backends(
-                entry.backend
-                for entry in _active_registrations.values()
-                if entry.run_token is self._run_token
-            )
+            return _unique(backend for run, backend in _active_registrations.values() if run is self._run_token)
 
 
 def current_run_context() -> RunContext | None:
@@ -170,10 +108,7 @@ def current_run_context() -> RunContext | None:
 
 def resolve_run_context() -> RunContext:
     """Return the bound context, or a fresh standalone context when none is bound."""
-    bound = current_run_context()
-    if bound is not None:
-        return bound
-    return RunContext(InteractionPolicy())
+    return current_run_context() or RunContext(InteractionPolicy())
 
 
 @contextmanager
@@ -189,46 +124,30 @@ def bind_run_context(context: RunContext) -> Iterator[RunContext]:
 def active_backends() -> tuple[Backend, ...]:
     """Return a process-wide snapshot of unique active backend identities."""
     with _registry_lock:
-        return _unique_backends(
-            entry.backend for entry in _active_registrations.values()
-        )
+        return _unique(backend for _run, backend in _active_registrations.values())
 
 
-def _unique_backends(backends: Iterator[Backend]) -> tuple[Backend, ...]:
-    """Deduplicate a registration snapshot by object identity."""
-    seen: set[int] = set()
-    snapshot: list[Backend] = []
-    for backend in backends:
-        identity = id(backend)
-        if identity not in seen:
-            seen.add(identity)
-            snapshot.append(backend)
-    return tuple(snapshot)
+def _unique(backends: Iterable[Backend]) -> tuple[Backend, ...]:
+    """Deduplicate by object identity, keeping first-registration order."""
+    return tuple({id(backend): backend for backend in backends}.values())
 
 
 def resolve_gate(*, assume: str | None, interactive: bool, safe_default: bool) -> bool | None:
     """Resolve a yes/no interaction gate without performing I/O."""
     if assume is not None:
         return assume == "yes"
-    if not interactive:
-        return safe_default
-    return None
+    return None if interactive else safe_default
 
 
-def _prompt_user(console: Console | None, message: str, default: str) -> str:
+def _prompt_user(console: Console, message: str, default: str) -> str:
     """Read stdin without policy lookup; use the default for empty input or EOF."""
-    if console is None:
-        from daydream.agent import console as agent_console
-
-        console = agent_console
     prompt = Text(f"▶ {message}", style="cyan")
     if default:
         prompt.append(f" [{default}]", style="dim")
     prompt.append(": ", style="cyan")
     console.print(prompt, end="")
     try:
-        user_input = input()
+        return input() or default
     except EOFError:
         console.print(Text(f"[prompt] stdin closed (EOF) — using default: {default!r}", style="yellow"))
         return default
-    return user_input or default
