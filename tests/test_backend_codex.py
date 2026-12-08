@@ -22,6 +22,7 @@ from daydream.backends import (
     BackendExecutionInput,
     ContinuationToken,
     DiagnosticEvent,
+    JsonOutput,
     RequestEvent,
     ResultEvent,
     TextEvent,
@@ -220,8 +221,8 @@ async def test_continuation_token_resumes_only_persisted_sessions(
         return process
 
     token = ContinuationToken(backend="codex", data={"thread_id": "th_prev"})
-    request = make_request("Continue", continuation=token, read_only=read_only, persist_session=persist_session,
-                           output_schema=schema)
+    request = AgentRequest("Continue", JsonOutput(schema), continuation=token, read_only=read_only,
+                           persist_session=persist_session)
     with patch(_SPAWN, side_effect=spawn) as mock_exec:
         events = [event async for event in _codex().execute(tmp_path, request)]
     argv = list(mock_exec.call_args.args)

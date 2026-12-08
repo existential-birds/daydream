@@ -1,5 +1,7 @@
 """Synthetic public JSONL through Codex transports and real MCP host-tool executables."""
 
+from __future__ import annotations
+
 import asyncio
 import errno
 import json
@@ -8,8 +10,7 @@ import socket
 import threading
 from contextlib import aclosing
 from dataclasses import replace
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
 
@@ -42,6 +43,10 @@ from tests.harness.process_replay import make_request
 from tests.harness.processes import wait_for_process_group_gone
 from tests.harness.trajectory import make_recorder, read_trajectory
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
+    from pathlib import Path
+
 _TERMINAL = {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}
 _BASE_TURN = (
     {"type": "thread.started", "thread_id": "synthetic-1"},
@@ -57,12 +62,17 @@ def _jsonl(*rows: dict[str, Any]) -> list[str]:
     return [json.dumps(row) for row in rows]
 
 
+async def _collect(stream: AsyncIterator[AgentEvent], observed: list[AgentEvent]) -> None:
+    async for event in stream:
+        observed.append(event)  # noqa: PERF401 - events before the raise must survive it
+
+
 def _codex(**allowances: float) -> CodexBackend:
     execution = BackendExecutionInput.from_environment(dict(os.environ), backend="codex")
     return CodexBackend("fixture-model", execution_input=replace(execution, settings=CodexSettings(**allowances)))
 
 
-@pytest.mark.parametrize("mode,category,expected_metrics", [
+@pytest.mark.parametrize(("mode", "category", "expected_metrics"), [
     ("completed_next_turn", None, 2), ("unfinished_next_turn", "TRANSPORT", 1), ("completed_chatter", "TIMEOUT", 1),
 ])
 async def test_delayed_consumer_drains_finished_child_without_skipping_latest_turn(
@@ -98,24 +108,23 @@ async def test_delayed_consumer_drains_finished_child_without_skipping_latest_tu
         snapshot = collector.finalize()
         collector.reset(token)
     assert (error.category if error else None) == category
-    assert snapshot is not None and snapshot.returncode == 0 and snapshot.terminal_s is not None
-    assert snapshot.expired == ("terminal_drain" if mode == "completed_chatter" else None)
-    assert snapshot.stdout_eof is (mode != "completed_chatter")
+    assert snapshot is not None
+    assert (snapshot.returncode, snapshot.terminal_s is not None, snapshot.expired, snapshot.stdout_eof) == (
+        0, True, "terminal_drain" if mode == "completed_chatter" else None, mode != "completed_chatter")
     assert [(row.usage.input_tokens, row.usage.output_tokens) for row in seen if isinstance(row, UsageEvent)] == (
         [(10, 5)] * expected_metrics
     )
     assert len([row for row in seen if isinstance(row, ResultEvent)]) == (1 if category is None else 0)
     assert any(isinstance(row, TextEvent) and "Synthetic lifecycle response" in row.text for row in seen)
-    if category is not None:
-        assert error is not None and error.retryable is False
-        if mode == "completed_chatter":
-            assert "terminal_drain" in str(error) and "child exit 0 observed" in str(error)
-    else:
-        assert any(isinstance(row, TextEvent) and row.text == "Latest public turn" for row in seen)
-    assert len(spawner.procs) == 1 and spawner.procs[0].reaped
+    assert (error.retryable if error else None) is (False if category else None)
+    assert ("terminal_drain" in str(error), "child exit 0 observed" in str(error)) == (
+        (mode == "completed_chatter",) * 2)
+    assert any(isinstance(row, TextEvent) and row.text == "Latest public turn" for row in seen) is (
+        mode == "completed_next_turn")
+    assert (len(spawner.procs), spawner.procs[0].reaped) == (1, True)
 
 
-@pytest.mark.parametrize("mode,stage", [
+@pytest.mark.parametrize(("mode", "stage"), [
     ("terminal_eof_live_child", "process_reap"),
     ("repeated_terminal", "terminal_drain"),  # repeated terminal events cannot extend the tail allowance
 ])
@@ -138,21 +147,19 @@ async def test_completed_codex_turn_has_bounded_failure_and_retains_evidence(
 
     backend = _codex(terminal_drain_timeout_s=0.15, process_reap_timeout_s=0.15, cleanup_timeout_s=0.5)
     seen: list[AgentEvent] = []
-    with pytest.raises(CodexError) as failure:
+
+    async def consume() -> None:
         async for event in backend.execute(tmp_path, make_request("synthetic lifecycle request")):
             seen.append(event)
-            if isinstance(event, UsageEvent):
-                if mode == "terminal_eof_live_child":
-                    # Child closes stdout after turn.completed without exiting.
-                    spawner.procs[0].stdout.feed_eof()
-                else:
-                    fake.advance(0.05)
-    assert failure.value.category == "TIMEOUT"
-    assert failure.value.retryable is False
-    assert stage in str(failure.value)
-    assert "timeout after 0.15s" in str(failure.value)
-    assert ("stdout EOF was not observed" if stage == "terminal_drain"
-            else "actual child exit was not observed") in str(failure.value)
+            if isinstance(event, UsageEvent) and mode == "terminal_eof_live_child":
+                spawner.procs[0].stdout.feed_eof()  # stdout closes after turn.completed without an exit
+            elif isinstance(event, UsageEvent):
+                fake.advance(0.05)
+
+    unobserved = "stdout EOF" if stage == "terminal_drain" else "actual child exit"
+    with pytest.raises(CodexError, match=f"{stage}.*timeout after 0.15s.*{unobserved} was not observed") as failure:
+        await consume()
+    assert (failure.value.category, failure.value.retryable) == ("TIMEOUT", False)
     if mode == "repeated_terminal":
         # Remaining tail window shrank by 0.05s and was not reset by the repeated turn.completed frames.
         assert seen_timeouts[-1] == pytest.approx(0.10)
@@ -162,36 +169,62 @@ async def test_completed_codex_turn_has_bounded_failure_and_retains_evidence(
     usage = [event.usage for event in seen if isinstance(event, UsageEvent)]
     assert [(turn.input_tokens, turn.output_tokens) for turn in usage] == [(10, 5)]
     assert not any(isinstance(event, ResultEvent) for event in seen)
-    assert len(spawner.procs) == 1 and spawner.procs[0].reaped
+    assert (len(spawner.procs), spawner.procs[0].reaped) == (1, True)
 
 
-async def test_codex_process_outcomes_require_completion_and_zero_exit(
+async def test_silent_child_stalls_without_inventing_a_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A child that goes quiet after commentary is a retryable stall, never a completed result."""
+    spawner = install_fake_cli_process(monkeypatch, "codex", lines=_jsonl(*_BASE_TURN[:2]), hang=True)
+    patch_stall_when_blocked(monkeypatch)
+    monkeypatch.setenv("DAYDREAM_STREAM_IDLE_TIMEOUT_S", "1")
+    seen: list[AgentEvent] = []
+    with pytest.raises(StreamStalledError) as failure:
+        await _collect(_codex().execute(tmp_path, make_request("synthetic lifecycle request")), seen)
+    assert (failure.value.cli, failure.value.timeout_s, failure.value.retryable) == ("codex", 1.0, True)
+    assert not any(isinstance(event, (ResultEvent, UsageEvent)) for event in seen)
+    assert any(isinstance(event, TextEvent) and "initial commentary" in event.text for event in seen)
+    assert (len(spawner.procs), spawner.procs[0].reaped) == (1, True)
+
+
+def _binding(limit: int, validate: Callable[[], None] | None = None) -> HostToolBinding:
+    ledger = BudgetLedger("host", deadline=200.0, limit=limit, start_floor=1)
+    return HostToolBinding(budget=ledger, accept=lambda value: {"final": value}, validate=validate)
+
+
+async def _host_attempt(tmp_path: Path, name: str, bound: HostToolBinding, prompt: str,
+                        checking: threading.Event) -> tuple[list[AgentEvent], str | None]:
+    """Run one bound invocation as a consumer that may revoke the attempt or leave mid-check."""
+    events: list[AgentEvent] = []
+    request = make_request(prompt, output_schema={"type": "object"}, read_only=True,
+                           review_instructions=_INSTRUCTIONS, host_tools=bound)
+    try:
+        async with aclosing(_codex().execute(tmp_path, request)) as stream:
+            async for event in stream:
+                events.append(event)
+                if name == "revoked" and isinstance(event, RequestEvent):
+                    bound.close_attempt()  # as a consumer that stops reading does
+                if name == "ended during a check" and isinstance(event, ToolStartEvent):
+                    # The consumer leaves while the submission's check is on a worker thread.
+                    assert await asyncio.to_thread(checking.wait, 30)
+                    break
+    except (CodexError, HostToolFatal, UnsubmittedTurn) as exc:
+        return events, getattr(exc, "code", None) or getattr(exc, "category", None)
+    return events, None
+
+
+# Codex reads the instructions as a TOML string; every character must survive that reading.
+_INSTRUCTIONS = 'policy "quoted" back\\slash\ttab\r\nline \x01\x7f \u00e9 \U0001f600 \'\'\' # ${HOME}'
+
+
+async def test_host_tool_outcomes_require_acceptance_and_zero_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Success needs a completed latest turn and an observed zero exit.
+    """A real MCP peer: only an accepted submission with a zero exit is the settled result.
 
-    A completed public turn followed by a nonzero exit is a process failure with no result,
-    and a silent child cannot turn its initial commentary into a completed result.
-    A submission the host accepted over MCP survives that exit unsettled, a turn that completes
-    with nothing accepted is a retryable truncation, and Codex-owned starts stay bounded after acceptance.
-    Unlisted host tools, a host call Codex failed itself, a Codex-owned start past the allowance
-    and instructions too large to pass stop the invocation with what happened. An attempt that
-    ends while the binding's slow check for a submission is still running closes its endpoint
-    at once and completely: waiting for the check left the cleanup incomplete.
+    A nonzero exit keeps the acceptance unsettled, a revoked attempt is a retryable truncation,
+    Codex-owned starts past the allowance stop the invocation, and an attempt that ends during
+    the binding's slow check closes its endpoint at once.
     """
-    with monkeypatch.context() as mp:
-        spawner = install_fake_cli_process(mp, "codex", lines=_jsonl(*_BASE_TURN[:2]), hang=True)
-        patch_stall_when_blocked(mp)
-        mp.setenv("DAYDREAM_STREAM_IDLE_TIMEOUT_S", "1")
-        seen: list[AgentEvent] = []
-        with pytest.raises(StreamStalledError) as failure:
-            async for event in _codex().execute(tmp_path, make_request("synthetic lifecycle request")):
-                seen.append(event)
-        assert failure.value.cli == "codex" and failure.value.timeout_s == 1.0 and failure.value.retryable is True
-        assert not any(isinstance(event, (ResultEvent, UsageEvent)) for event in seen)
-        assert any(isinstance(event, TextEvent) and "initial commentary" in event.text for event in seen)
-        assert len(spawner.procs) == 1 and spawner.procs[0].reaped
-
     FakeClock(monotonic_value=100.0).install(monkeypatch)
     checking, checked = threading.Event(), threading.Event()
 
@@ -199,14 +232,7 @@ async def test_codex_process_outcomes_require_completion_and_zero_exit(
         checking.set()
         checked.wait(30)
 
-    def binding(limit: int, **check_kwargs: Any) -> HostToolBinding:
-        ledger = BudgetLedger("host", deadline=200.0, limit=limit, start_floor=1)
-        return HostToolBinding(budget=ledger, accept=lambda value: {"final": value}, **check_kwargs)
-
-    # Codex reads the instructions as a TOML string; every character must survive that reading.
-    instructions = 'policy "quoted" back\\slash\ttab\r\nline \x01\x7f \u00e9 \U0001f600 \'\'\' # ${HOME}'
-    environment = dict(os.environ)
-    outcomes = {}
+    environment, outcomes = dict(os.environ), {}
     rows: tuple[tuple[str, LifecycleMode, str, int], ...] = (
         ("settled", "healthy", '{"ok": true}', 4), ("failed exit", "nonzero_exit", '{"ok": true}', 4),
         ("revoked", "healthy", '{"ok": true}', 4), ("overrun", "healthy", '{"ok": true, "shells": 2}', 2),
@@ -215,29 +241,15 @@ async def test_codex_process_outcomes_require_completion_and_zero_exit(
         for name, mode, prompt, limit in rows:
             served = install_codex_lifecycle_cli(tmp_path / mode / name, mode=mode)
             monkeypatch.setenv("PATH", f"{served.bin_dir}{os.pathsep}{environment['PATH']}")
-            ending = name == "ended during a check"
-            bound, events, stop = binding(limit, **({"validate": check} if ending else {})), [], None
+            bound = _binding(limit, check if name == "ended during a check" else None)
             async with asyncio.timeout(30):
-                try:
-                    request = make_request(prompt, output_schema={"type": "object"}, read_only=True,
-                                           review_instructions=instructions, host_tools=bound)
-                    async with aclosing(_codex().execute(tmp_path, request)) as stream:
-                        async for event in stream:
-                            events.append(event)
-                            if name == "revoked" and isinstance(event, RequestEvent):
-                                bound.close_attempt()  # as a consumer that stops reading does
-                            if ending and isinstance(event, ToolStartEvent):
-                                # The consumer leaves while the submission's check is on a worker thread.
-                                assert await asyncio.to_thread(checking.wait, 30)
-                                break
-                except (CodexError, HostToolFatal, UnsubmittedTurn) as exc:
-                    stop = getattr(exc, "code", None) or getattr(exc, "category", None)
+                events, stop = await _host_attempt(tmp_path, name, bound, prompt, checking)
             (observation,) = served.observations()
             await wait_for_process_group_gone(observation["pid"])
-            # The request carries exactly the instructions, the child decoded exactly them, the host
-            # environment kept neither the secret nor a changed exemption, and the endpoint is gone.
-            assert [event.system_prompt for event in events if isinstance(event, RequestEvent)] == [instructions]
-            assert observation["host"]["instructions"] == instructions
+            # The request and the child carry exactly the instructions, the host environment kept neither
+            # the secret nor a changed exemption, and the endpoint is gone.
+            assert [event.system_prompt for event in events if isinstance(event, RequestEvent)] == [_INSTRUCTIONS]
+            assert observation["host"]["instructions"] == _INSTRUCTIONS
             monkeypatch.setenv("PATH", environment["PATH"])
             assert dict(os.environ) == environment
             with pytest.raises(ConnectionRefusedError):
@@ -250,45 +262,48 @@ async def test_codex_process_outcomes_require_completion_and_zero_exit(
         checked.set()
     accepted = {"final": {"ok": True}}
     assert outcomes == {
-        # The accepted submission is the settled result.
         "settled": (accepted, True, True, True, None, [accepted], 1),
-        # The failed exit keeps its accepted submission unsettled.
         "failed exit": (accepted, False, True, True, "PROCESS_EXIT", [], 1),
-        # A callback after the attempt was revoked changes nothing, so the completed turn submitted
-        # nothing: a retryable truncation, and the binding may open another attempt.
+        # A callback after revocation changes nothing; the binding may open another attempt.
         "revoked": (None, False, True, False, "STREAM_TRUNCATION", [None], 0),
-        # Codex-owned starts after acceptance stay charged; one past the allowance stops the invocation.
+        # Codex-owned starts after acceptance stay charged.
         "overrun": ({"final": {"ok": True, "shells": 2}}, False, True, True, "capacity_exhausted", [], 2),
         # Nothing was submitted or charged, and the endpoint's cleanup did not wait for the check.
         "ended during a check": (None, False, True, False, None, [], 0),
     }
-    native_failure = {"type": "item.completed", "item": {
-        "id": "item_1", "type": "mcp_tool_call", "server": "daydream", "tool": "structured_output", "arguments": {},
-        "result": None, "error": {"message": "tool call requires approval"}, "status": "failed"}}
-    shell = {"type": "item.started", "item": {"type": "command_execution", "id": "shell", "command": "ls"}}
-    patched = {"type": "item.completed", "item": {"type": "file_change", "id": "patch", "file_path": "a.py"}}
-    stops: tuple[tuple[list[dict[str, Any]] | OSError, str | None, str], ...] = (
-        # Codex's own error text is reported as what happened, and the binding stays retryable.
-        ([native_failure], None, "Codex failed a host tool call itself before acceptance.*requires approval"),
-        ([{"type": "turn.started"}], "native_readiness", "did not list"),
-        # Codex-owned starts cannot be denied, so one past the allowance stops the invocation.
-        ([shell, patched], "capacity_exhausted", "allocation exhausted"),
-        # The instructions travel in one argument, whose size the platform bounds.
-        (OSError(errno.E2BIG, "Argument list too long"), None, "exceed this platform's single-argument size"),
-    )
-    for lines, code, reason in stops:
-        bound = binding(1)
-        spawn = {"side_effect": lines} if isinstance(lines, OSError) else {"return_value": make_mock_process(
-            _jsonl({"type": "thread.started", "thread_id": "t"}, *lines))}
-        request = make_request("stopped", output_schema={"type": "object"}, read_only=True,
-                               review_instructions="policy", host_tools=bound)
-        with patch("daydream.backends.driver.asyncio.create_subprocess_exec", **spawn):
-            with pytest.raises((CodexError, HostToolFatal), match=reason) as stopped:
-                async for _ in _codex().execute(tmp_path, request):
-                    pass
-        assert (getattr(stopped.value, "code", None), bound.fatal_error) == (
-            code, stopped.value if code else None)
-        assert bound.closed is (code is not None) and bound.cleanup_complete and not bound.possibly_accepted
+
+
+_NATIVE_FAILURE = {"type": "item.completed", "item": {
+    "id": "item_1", "type": "mcp_tool_call", "server": "daydream", "tool": "structured_output", "arguments": {},
+    "result": None, "error": {"message": "tool call requires approval"}, "status": "failed"}}
+_SHELL = {"type": "item.started", "item": {"type": "command_execution", "id": "shell", "command": "ls"}}
+_PATCHED = {"type": "item.completed", "item": {"type": "file_change", "id": "patch", "file_path": "a.py"}}
+
+
+@pytest.mark.parametrize(("lines", "code", "reason"), [
+    # Codex's own error text is reported as what happened, and the binding stays retryable.
+    ([_NATIVE_FAILURE], None, "Codex failed a host tool call itself before acceptance.*requires approval"),
+    ([{"type": "turn.started"}], "native_readiness", "did not list"),
+    # Codex-owned starts cannot be denied, so one past the allowance stops the invocation.
+    ([_SHELL, _PATCHED], "capacity_exhausted", "allocation exhausted"),
+    # The instructions travel in one argument, whose size the platform bounds.
+    (OSError(errno.E2BIG, "Argument list too long"), None, "exceed this platform's single-argument size"),
+])
+async def test_bound_invocation_stops_report_what_happened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lines: list[dict[str, Any]] | OSError, code: str | None,
+    reason: str,
+) -> None:
+    FakeClock(monotonic_value=100.0).install(monkeypatch)
+    bound = _binding(1)
+    spawn = {"side_effect": lines} if isinstance(lines, OSError) else {"return_value": make_mock_process(
+        _jsonl({"type": "thread.started", "thread_id": "t"}, *lines))}
+    request = make_request("stopped", output_schema={"type": "object"}, read_only=True,
+                           review_instructions="policy", host_tools=bound)
+    with patch("daydream.backends.driver.asyncio.create_subprocess_exec", **spawn), pytest.raises(
+            (CodexError, HostToolFatal), match=reason) as stopped:
+        await _collect(_codex().execute(tmp_path, request), [])
+    assert (getattr(stopped.value, "code", None), bound.fatal_error) == (code, stopped.value if code else None)
+    assert (bound.closed, bound.cleanup_complete, bound.possibly_accepted) == (code is not None, True, False)
 
 
 async def test_codex_cleanup_expiry_preserves_primary_drain_error_and_recorded_evidence(
@@ -312,7 +327,7 @@ async def test_codex_cleanup_expiry_preserves_primary_drain_error_and_recorded_e
     attempts = trajectory["extra"]["subtrajectories"]
     assert len(attempts) == 1
     lifecycle = attempts[0]["backend_lifecycle"]
-    assert lifecycle["expired"] == "terminal_drain" and lifecycle["terminal_s"] is not None
+    assert (lifecycle["expired"], lifecycle["terminal_s"] is not None) == ("terminal_drain", True)
     agent_steps = [step for step in trajectory["steps"] if step["source"] == "agent"]
     assert any("Synthetic lifecycle response" in step.get("message", "") for step in agent_steps)
     assert any(step.get("metrics", {}).get("prompt_tokens") == 10 for step in agent_steps)
