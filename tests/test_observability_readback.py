@@ -57,7 +57,7 @@ async def test_immutable_budget_truncates_slow_peers(monkeypatch: pytest.MonkeyP
         result = await _verifier.verify_readback(receipt, _verifier.load_matrix(FIXTURES / "readback-matrix.json"), 0.5)
         assert (result["stored_contract_passed"], result["terminal"]) == (False, _verifier.DISPOSITION_TIMEOUT)
         assert controlled.delays == [pytest.approx(0.5)]
-        assert peer.chunk_sent.is_set()
+        assert peer.chunk_sent.wait(10), "peer never sent its first chunk"  # set after flush: wait, never race
         assert peer.peer_closed.wait(10), "peer never observed client closure"
     assert [entry["op"] for entry in result["request_log"]] == ["search"]
     assert all(entry["offset_ms"] < 500 for entry in result["request_log"])
