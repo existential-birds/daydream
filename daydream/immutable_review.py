@@ -8,62 +8,79 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Literal, TypedDict, cast
 
-import jsonschema
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, with_config
 
-from daydream.json_utils import canonical_json, validate_json_schema
-from daydream.output_schema import strict_object
+from daydream.json_utils import canonical_json
 
-_SHA = {"type": "string", "pattern": "^[0-9a-f]{40}$|^[0-9a-f]{64}$"}
-_DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 # Captured author text is bounded before any of it reaches a model assignment: a pull request's title and
-# body by GitHub's own limits in characters (code points, as the schema counts them), so every pull request
-# GitHub accepts parses, and other captured context by UTF-8 bytes.
-HISTORICAL_TEXT_MAX_CHARS = {"title": 256, "body": 65536}
+# body by GitHub's own limits in characters, so every pull request GitHub accepts parses, and other
+# captured context by UTF-8 bytes.
 HISTORICAL_CONTEXT_MAX_BYTES = 65536
-IMMUTABLE_REVIEW_INPUT_SCHEMA = strict_object({
-    "schema_version": {"const": 1},
-    "provenance": strict_object({
-        "repository": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", "maxLength": 256},
-        "pr_number": {"type": "integer", "minimum": 1},
-        **{key: _SHA for key in ("head_sha", "requested_base_sha", "comparison_base_sha")},
-        **{key: {"type": "string", "maxLength": limit} for key, limit in HISTORICAL_TEXT_MAX_CHARS.items()},
-        "context": {"type": "string", "maxLength": HISTORICAL_CONTEXT_MAX_BYTES},
-    }),
-    "materialization": strict_object({
-        "kind": {"enum": ["exact", "synthetic"]},
-        **{key: _SHA for key in (
-            "head_sha", "requested_base_sha", "comparison_base_sha", "head_tree_sha", "comparison_tree_sha",
-        )},
-        "review_diff_key": _DIGEST,
-        "bundle_sha256": {"anyOf": [_DIGEST, {"type": "null"}]},
-    }),
-})
+_STRICT = ConfigDict(extra="forbid", strict=True)
+_Sha = Annotated[str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
+_Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
-def validate_immutable_input(value: dict[str, Any]) -> None:
+@with_config(_STRICT)
+class Provenance(TypedDict):
+    repository: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", max_length=256)]
+    pr_number: Annotated[int, Field(ge=1)]
+    head_sha: _Sha
+    requested_base_sha: _Sha
+    comparison_base_sha: _Sha
+    title: Annotated[str, Field(max_length=256)]
+    body: Annotated[str, Field(max_length=65536)]
+    context: Annotated[str, Field(max_length=HISTORICAL_CONTEXT_MAX_BYTES)]
+
+
+@with_config(_STRICT)
+class Materialization(TypedDict):
+    kind: Literal["exact", "synthetic"]
+    head_sha: _Sha
+    requested_base_sha: _Sha
+    comparison_base_sha: _Sha
+    head_tree_sha: _Sha
+    comparison_tree_sha: _Sha
+    review_diff_key: _Digest
+    bundle_sha256: _Digest | None
+
+
+@with_config(_STRICT)
+class ImmutableInput(TypedDict):
+    schema_version: Annotated[int, Field(ge=1, le=1)]
+    provenance: Provenance
+    materialization: Materialization
+
+
+_ADAPTER = TypeAdapter(ImmutableInput)
+
+
+def _identity(side: Provenance | Materialization) -> tuple[str, str, str]:
+    return side["head_sha"], side["requested_base_sha"], side["comparison_base_sha"]
+
+
+def validate_immutable_input(value: object) -> ImmutableInput:
     """Reject unknown fields/versions and contradictory original/local identities."""
     try:
-        validate_json_schema(value, IMMUTABLE_REVIEW_INPUT_SCHEMA)
-    except jsonschema.ValidationError as exc:
-        raise ValueError(f"invalid immutable review input at {exc.json_path}") from exc
-    original, local = value["provenance"], value["materialization"]
-    if type(value["schema_version"]) is not int:
-        raise ValueError("immutable input version must be an exact integer")
+        valid = _ADAPTER.validate_python(value)
+    except ValidationError as exc:
+        location = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in exc.errors()[0]["loc"])
+        raise ValueError(f"invalid immutable review input at ${location}") from None
+    original, local = valid["provenance"], valid["materialization"]
     if any(part in {".", ".."} for part in original["repository"].split("/")):
         raise ValueError("immutable repository identity is malformed")
-    if type(original["pr_number"]) is not int:
-        raise ValueError("immutable PR number must be an exact positive integer")
-    # Encoding also refuses author text that is not well-formed Unicode; only context has a byte bound.
-    encoded = {key: original[key].encode() for key in ("title", "body", "context")}
-    if len(encoded["context"]) > HISTORICAL_CONTEXT_MAX_BYTES:
+    # Strict strings already refuse text that is not well-formed Unicode; only context has a byte bound.
+    if len(original["context"].encode()) > HISTORICAL_CONTEXT_MAX_BYTES:
         raise ValueError("immutable historical context exceeds its UTF-8 bound")
-    if local["kind"] == "exact":
-        if any(original[key] != local[key] for key in ("head_sha", "requested_base_sha", "comparison_base_sha")):
-            raise ValueError("exact immutable objects differ from captured original identity")
-    elif local["requested_base_sha"] != local["comparison_base_sha"] or local["bundle_sha256"] is None:
+    if local["kind"] == "exact" and _identity(original) != _identity(local):
+        raise ValueError("exact immutable objects differ from captured original identity")
+    if local["kind"] == "synthetic" and (
+        local["requested_base_sha"] != local["comparison_base_sha"] or local["bundle_sha256"] is None
+    ):
         raise ValueError("synthetic immutable input requires a two-commit base and frozen bundle evidence")
+    return valid
 
 
 @dataclass(frozen=True, init=False)
@@ -72,10 +89,8 @@ class ImmutableReviewInput:
 
     json_text: str
 
-    def __init__(self, value: dict[str, Any]) -> None:
-        validate_immutable_input(value)
-        object.__setattr__(self, "json_text", canonical_json(value))
+    def __init__(self, value: object) -> None:
+        object.__setattr__(self, "json_text", canonical_json(validate_immutable_input(value)))
 
-    def to_dict(self) -> dict[str, Any]:
-        value: dict[str, Any] = json.loads(self.json_text)
-        return value
+    def to_dict(self) -> ImmutableInput:
+        return cast("ImmutableInput", json.loads(self.json_text))

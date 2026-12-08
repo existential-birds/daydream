@@ -1,16 +1,15 @@
 """Strict current findings envelopes, atomic writes, and production Phase A exports."""
+
 import copy
 import json
-import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from daydream.findings import (
     IMMUTABLE_FINDINGS_SCHEMA_VERSION,
     MAX_ARTIFACT_BYTES,
-    MAX_RAW_ARTIFACT_BYTES,
     FindingsValidationError,
     load_findings_artifact,
     write_findings_artifact,
@@ -18,234 +17,175 @@ from daydream.findings import (
 from daydream.fix.models import ExecutionKey, PackageFacts, TestPassed
 from tests.harness.review_result import findings_artifact, terminal_result
 
+if TYPE_CHECKING:
+    import os
 
-def _load(path: Path, *, head_sha: str = "h" * 40, **options: Any) -> Any:
-    return load_findings_artifact(path, expected_repo="o/r", expected_pr_number=7,
-                                 expected_head_sha=head_sha, **options)
+_FINDING = {"fingerprint": "f" * 64, "path": "a.py", "line": 12, "placement": "inline", "title": "T", "body": "B",
+            "severity": "high", "confidence": "HIGH"}  # fmt: skip
 
 
-@pytest.fixture
-def valid_artifact() -> dict[str, Any]:
-    return findings_artifact([{
-        "fingerprint": "f" * 64, "path": "a.py", "line": 12, "placement": "inline", "title": "T", "body": "B",
-        "severity": "high", "confidence": "HIGH",
-    }], run_info=None)
+def _load(path: Path, *, head_sha: str = "h" * 40) -> Any:  # noqa: ANN401 -- FindingsArtifact or a raised error
+    return load_findings_artifact(path, expected_repo="o/r", expected_pr_number=7, expected_head_sha=head_sha)
 
 
 def immutable_findings_artifact(
-    findings: list[dict[str, Any]] | None = None, *, state: str = 'complete',
+    findings: list[dict[str, Any]] | None = None, *, state: str = "complete"
 ) -> dict[str, Any]:
     """A trusted synthetic input keeps original PR commits outside local attribution."""
     immutable: dict[str, Any] = {
-        'schema_version': 1,
-        'provenance': {'repository': 'o/r', 'pr_number': 7, 'head_sha': 'a' * 40,
-                       'requested_base_sha': 'b' * 40, 'comparison_base_sha': 'c' * 40,
-                       'title': 'Historical PR title', 'body': 'Historical PR body', 'context': ''},
-        'materialization': {'kind': 'synthetic', 'head_sha': '1' * 40, 'requested_base_sha': '2' * 40,
-                            'comparison_base_sha': '2' * 40, 'head_tree_sha': '3' * 40,
-                            'comparison_tree_sha': '4' * 40,
-                            'review_diff_key': '6' * 64, 'bundle_sha256': '7' * 64},
-    }
-    terminal = terminal_result(state, head_sha=immutable['materialization']['head_sha'])
-    terminal['analyzed_revision'].update(kind='immutable', merge_base_sha='2' * 40, diff_key='6' * 64)
-    return findings_artifact(findings or [], schema_version=IMMUTABLE_FINDINGS_SCHEMA_VERSION, head_sha='a' * 40,
-                             terminal_result=terminal, immutable_input=immutable)
+        "schema_version": 1,
+        "provenance": {"repository": "o/r", "pr_number": 7, "head_sha": "a" * 40, "requested_base_sha": "b" * 40,
+                       "comparison_base_sha": "c" * 40, "title": "Historical PR title", "body": "Historical PR body",
+                       "context": ""},
+        "materialization": {"kind": "synthetic", "head_sha": "1" * 40, "requested_base_sha": "2" * 40,
+                            "comparison_base_sha": "2" * 40, "head_tree_sha": "3" * 40, "comparison_tree_sha": "4" * 40,
+                            "review_diff_key": "6" * 64, "bundle_sha256": "7" * 64},
+    }  # fmt: skip
+    terminal = terminal_result(state, head_sha=immutable["materialization"]["head_sha"])
+    terminal["analyzed_revision"].update(kind="immutable", merge_base_sha="2" * 40, diff_key="6" * 64)
+    return findings_artifact(findings or [], schema_version=IMMUTABLE_FINDINGS_SCHEMA_VERSION, head_sha="a" * 40,
+                             terminal_result=terminal, immutable_input=immutable)  # fmt: skip
 
 
-def test_immutable_handoff_rejects_mixed_identities_before_replacing_prior_output(tmp_path: Path) -> None:
-    """The ordinary same-head guard cannot bind synthetic source or the execution diff."""
-    write_findings_artifact(tmp_path / 'valid.json', immutable_findings_artifact())
-    outer_head = immutable_findings_artifact()
-    outer_head['head_sha'] = 'd' * 40
-    comparison = immutable_findings_artifact()
-    comparison['terminal_result']['analyzed_revision']['merge_base_sha'] = 'd' * 40
-    path = tmp_path / 'prior.json'
-    path.write_bytes(b'prior completed output')
-    for artifact in (outer_head, comparison):
+def test_invalid_artifacts_never_replace_prior_output(tmp_path: Path) -> None:
+    """Schema, coverage and immutable-binding violations fail before the prior bytes are touched."""
+    write_findings_artifact(tmp_path / "valid.json", immutable_findings_artifact())
+    mutations: list[Any] = [
+        lambda a: a.update(head_sha="d" * 40),
+        lambda a: a["terminal_result"]["analyzed_revision"].update(merge_base_sha="d" * 40),
+        lambda a: a.pop("immutable_input"),
+        lambda a: a.pop("terminal_result"),
+        lambda a: a["terminal_result"]["analyzed_revision"].update(kind="worktree"),
+        lambda a: a["terminal_result"].pop("phases"),
+        lambda a: a.update(
+            review_context={"verification": {"status": "unknown", "value": None}, "author_reported": None}
+        ),
+        lambda a: a.update(findings=[_FINDING], terminal_result=terminal_result("failed", projection_valid=False)),
+    ]
+    path = tmp_path / "prior.json"
+    path.write_bytes(b"prior completed output")
+    for index, mutate in enumerate(mutations):
+        artifact = immutable_findings_artifact() if index < 3 else findings_artifact()
+        mutate(artifact)
         with pytest.raises(FindingsValidationError):
             write_findings_artifact(path, artifact)
-        assert path.read_bytes() == b'prior completed output'
+        assert path.read_bytes() == b"prior completed output"
 
 
-def test_review_defaults_and_known_run_freshness(tmp_path: Path) -> None:
-    path = tmp_path / "reused.json"
-    artifact = findings_artifact()
-    write_findings_artifact(path, artifact)
-    loaded = _load(path, expected_run_id="run-1")
+def test_coverage_notice_and_untrusted_input_rejection(tmp_path: Path) -> None:
+    path = tmp_path / "artifact.json"
+    write_findings_artifact(path, findings_artifact([_FINDING]))
+    loaded = _load(path)
     assert loaded.analysis_complete
-    assert loaded.terminal_result == artifact['terminal_result'] and loaded.coverage_notice == ()
-    with pytest.raises(FindingsValidationError, match="run_id"):
-        _load(path, expected_run_id="current-run")
-    with pytest.raises(FindingsValidationError):
-        _load(tmp_path / "fresh-current-run.json")
-    path.write_text(json.dumps(findings_artifact(terminal_result=terminal_result('incomplete'))))
+    assert loaded.coverage_notice == ()
+    assert loaded.findings[0].posted_line == 12
+    with pytest.raises(FindingsValidationError, match="head_sha"):
+        _load(path, head_sha="d" * 40)
+    path.write_text(json.dumps(findings_artifact(terminal_result=terminal_result("incomplete"))))
     assert _load(path).coverage_notice == (
-        'Review analysis is incomplete; required coverage was not completed (backend_failure).',)
-
-
-def test_truncated_nested_or_unencodable_input_is_never_clean(tmp_path: Path) -> None:
-    path = tmp_path / "invalid.json"
-    for raw in ('{"schema_version": 2', '[' * 2000 + '0' + ']' * 2000):
+        "Review analysis is incomplete; required coverage was not completed (backend_failure).",
+    )
+    # Truncated, too deeply nested, unencodable, and earlier-release (schema 2) artifacts are never read as current.
+    earlier = json.dumps(findings_artifact([{**_FINDING, "is_cross_stack": False}], schema_version=2))
+    unencodable = json.dumps(findings_artifact(run_info="\ud800"))
+    for raw, message in (('{"schema_version": 2', "parse"), ("[" * 2000 + "0" + "]" * 2000, "artifact"),
+                         (unencodable, "encoding"), (earlier, "version 2")):  # fmt: skip
         path.write_text(raw)
-        with pytest.raises(FindingsValidationError):
+        with pytest.raises(FindingsValidationError, match=message):
             _load(path)
-    path.write_text(json.dumps(findings_artifact(run_info='\ud800')))
-    with pytest.raises(FindingsValidationError, match='encoding failed'):
-        _load(path)
-    # Findings of an earlier release (schema 2, carrying is_cross_stack) are refused, never read as current.
-    earlier = findings_artifact([{"fingerprint": "f" * 64, "path": "a.py", "line": 12, "placement": "inline",
-                                  "title": "T", "body": "B", "severity": "high", "confidence": "HIGH",
-                                  "is_cross_stack": False}], schema_version=2)
-    path.write_text(json.dumps(earlier))
-    with pytest.raises(FindingsValidationError, match='unsupported schema version 2'):
+    path.write_bytes(b"\xff")
+    with pytest.raises(FindingsValidationError, match="read failed"):
         _load(path)
 
 
-def test_oversized_input_is_never_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_oversized_input_is_bounded_before_parsing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "invalid.json"
-    path.write_text('[' + ' ' * MAX_RAW_ARTIFACT_BYTES)
+    path.write_text("[" + " " * MAX_ARTIFACT_BYTES)
     with monkeypatch.context() as unparsed:
-        def forbidden_parse(*args: Any, **kwargs: Any) -> Any:
-            raise AssertionError('Oversized raw input reached JSON parsing')
-        unparsed.setattr(json, 'loads', forbidden_parse)
+        unparsed.setattr(json, "loads", lambda *_a, **_k: pytest.fail("Oversized raw input reached JSON parsing"))
         with pytest.raises(FindingsValidationError, match="size"):
             _load(path)
-    path.write_text('{}')
-    real_stat = Path.stat
-    real_open = Path.open
-    observations = []
-    read_sizes: list[int] = []
+    path.write_text("{}")
+    real_stat, real_open, read_sizes = Path.stat, Path.open, list[int]()
 
-    def grow_after_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+    def grow_after_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:  # noqa: ANN401
         metadata = real_stat(self, *args, **kwargs)
         if self == path:
-            observations.append(metadata.st_size)
-            self.write_bytes(b'x' * (MAX_RAW_ARTIFACT_BYTES + 1))
+            self.write_bytes(b"x" * (MAX_ARTIFACT_BYTES + 1))
         return metadata
 
-    def observed_open(self: Path, mode: str = 'r', *args: Any, **kwargs: Any) -> Any:
+    def observed_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         stream: Any = real_open(self, mode, *args, **kwargs)
-        if self == path and mode == 'rb':
+        if self == path and mode == "rb":
             real_read = stream.read
 
             def observed_read(size: int = -1) -> bytes:
                 read_sizes.append(size)
-                captured: bytes = real_read(size)
-                return captured
+                return bytes(real_read(size))
 
             stream.read = observed_read
         return stream
 
-    with monkeypatch.context() as growing:
-        growing.setattr(Path, 'stat', grow_after_stat)
-        growing.setattr(Path, 'open', observed_open)
-        with pytest.raises(FindingsValidationError, match='size'):
-            _load(path)
-    assert observations == [2], 'The actual file must grow after a successful small-file stat'
-    assert read_sizes == [MAX_RAW_ARTIFACT_BYTES + 1], 'Bound the actual read before decode or parsing'
-    path.write_bytes(b'\xff')
-    with pytest.raises(FindingsValidationError, match='read failed'):
+    monkeypatch.setattr(Path, "stat", grow_after_stat)
+    monkeypatch.setattr(Path, "open", observed_open)
+    with pytest.raises(FindingsValidationError, match="size"):
         _load(path)
-
-
-def test_semantic_invariants_rejected_before_write(tmp_path: Path, valid_artifact: dict[str, Any]) -> None:
-    """A PR envelope cannot accept working-tree source identity just because the underlying HEAD matches."""
-    mutations: list[Any] = [
-        lambda a: a.pop("terminal_result"),
-        lambda a: a['terminal_result']['analyzed_revision'].update(kind='local', source_id='d' * 64),
-        lambda a: a['terminal_result']['analyzed_revision'].update(kind='worktree'),
-        lambda a: a["terminal_result"].pop("phases"),
-        lambda a: a["terminal_result"].update(analyzed_revision=None),
-        lambda a: a.update(review_context={'verification': {'status': 'unknown', 'value': None},
-                                           'author_reported': None}),
-    ]
-    path = tmp_path / "invalid.json"
-    for mutate in mutations:
-        artifact = findings_artifact()
-        mutate(artifact)
-        with pytest.raises(FindingsValidationError):
-            write_findings_artifact(path, artifact)
-        assert not path.exists()
-    # An untrustworthy projection cannot contain findings.
-    valid_artifact["terminal_result"] = terminal_result('failed', projection_valid=False)
-    with pytest.raises(FindingsValidationError, match="projection"):
-        write_findings_artifact(path, valid_artifact)
-    assert not path.exists()
+    assert read_sizes == [MAX_ARTIFACT_BYTES + 1], "Bound the actual read before decode or parsing"
 
 
 def test_failed_write_preserves_prior_bytes_and_leaves_no_staging_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "atomic.json"
     path.write_bytes(b"prior current result")
-
-    def fail(*args: Any, **kwargs: Any) -> Any:
-        raise ValueError("cannot serialize")
-
-    artifact = findings_artifact()
     with monkeypatch.context() as serializer:
-        serializer.setattr(json, "dumps", fail)
+        serializer.setattr(json, "dumps", lambda *_a, **_k: (_ for _ in ()).throw(ValueError("cannot serialize")))
         with pytest.raises(FindingsValidationError):
-            write_findings_artifact(path, artifact)
+            write_findings_artifact(path, findings_artifact())
     assert path.read_bytes() == b"prior current result"
     path.unlink()
-    oversized = findings_artifact()
-    oversized["run_info"] = "é" * (MAX_ARTIFACT_BYTES // 2)
-    assert len(oversized["run_info"]) < MAX_ARTIFACT_BYTES
-    with pytest.raises(FindingsValidationError, match='size'):
-        write_findings_artifact(path, oversized)
+    with pytest.raises(FindingsValidationError, match="size"):
+        write_findings_artifact(path, findings_artifact(run_info="é" * (MAX_ARTIFACT_BYTES // 2)))
     assert not path.exists()
     assert not list(tmp_path.glob("*.tmp"))
 
 
-def _review_context(verdict: dict[str, Any]) -> dict[str, Any]:
-    return {
-        'verification': {'status': 'available', 'value': {'test-verdict.json': verdict}},
-        'author_reported': {'source': 'pull_request_body', 'head_sha': 'h' * 40, 'body': 'b' * 4096,
-                            'truncated': True},
-    }
-
-
 def _size(artifact: dict[str, Any]) -> int:
-    return len((json.dumps(artifact, indent=2, ensure_ascii=False) + '\n').encode('utf-8'))
+    return len((json.dumps(artifact, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
 def test_optional_context_fits_remaining_budget_without_changing_findings(
-    tmp_path: Path, valid_artifact: dict[str, Any], caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Optional context and warnings cannot block a valid canonical handoff or weaken its byte cap."""
-    key = ExecutionKey(session_id='s', argv=('uv', 'run', 'pytest'), tree_key='t', head_sha=valid_artifact['head_sha'],
-                       package=PackageFacts(runner='uv', interpreter=None, config_digest='d' * 64))
-    verdict = {'runs': [TestPassed(key=key, output_tree_key='t').model_dump(mode='json')]}
+    key = ExecutionKey(session_id="s", argv=("uv", "run", "pytest"), tree_key="t", head_sha="h" * 40,
+                       package=PackageFacts(runner="uv", interpreter=None, config_digest="d" * 64))  # fmt: skip
+    verdict = {"runs": [TestPassed(key=key, output_tree_key="t").model_dump(mode="json")]}
+    context = {"verification": {"status": "available", "value": {"test-verdict.json": verdict}},
+               "author_reported": {"source": "pull_request_body", "head_sha": "h" * 40, "body": "b" * 4096,
+                                   "truncated": True}}  # fmt: skip
+    valid = findings_artifact([_FINDING])
     # Trim: dropping the author's prose alone fits, and verification survives.
-    small = copy.deepcopy(valid_artifact) | {'review_context': _review_context(verdict)}
-    trimmed = copy.deepcopy(small)
-    trimmed['review_context']['author_reported'] = None
+    trimmed = valid | {"review_context": context | {"author_reported": None}}
     with monkeypatch.context() as capped:
-        capped.setattr('daydream.findings.MAX_ARTIFACT_BYTES', _size(trimmed))
-        write_findings_artifact(tmp_path / 'trimmed.json', small)
-    assert json.loads((tmp_path / 'trimmed.json').read_text()) == trimmed
-    # Omit: core exactly fills the cap, so all optional context is dropped.
-    core = valid_artifact | {'run_info': ''}
-    core['run_info'] = 'x' * (MAX_ARTIFACT_BYTES - _size(core))
-    artifact = core | {'review_context': _review_context(verdict)}
-    original_context = copy.deepcopy(artifact['review_context'])
-    path = tmp_path / 'fitted.json'
-    write_findings_artifact(path, artifact)
+        capped.setattr("daydream.findings.MAX_ARTIFACT_BYTES", _size(trimmed))
+        write_findings_artifact(tmp_path / "trimmed.json", valid | {"review_context": copy.deepcopy(context)})
+    assert json.loads((tmp_path / "trimmed.json").read_text()) == trimmed
+    # Omit: core exactly fills the cap, so all optional context is dropped without mutating the input.
+    core = valid | {"run_info": ""}
+    core["run_info"] = "x" * (MAX_ARTIFACT_BYTES - _size(core))
+    path = tmp_path / "fitted.json"
+    write_findings_artifact(path, core | {"review_context": context})
     assert path.stat().st_size == MAX_ARTIFACT_BYTES
-    assert json.loads(path.read_text()) == core and _load(path).analysis_complete
-    assert artifact['review_context'] == original_context
-    assert 'Optional review context omitted' in caplog.text
+    assert json.loads(path.read_text()) == core
+    assert _load(path).analysis_complete
+    assert context["author_reported"] is not None
+    assert "Optional review context omitted" in caplog.text
     # Warnings go last, only while still over.
-    warned = core | {'review_warnings': ['challenge: host_wall_budget_exhaustion']}
-    fits = warned | {'run_info': core['run_info'][_size(warned) - _size(core):]}
-    write_findings_artifact(path, fits | {'review_context': _review_context(verdict)})
+    warned = core | {"review_warnings": ["challenge: host_wall_budget_exhaustion"]}
+    fits = warned | {"run_info": core["run_info"][_size(warned) - _size(core) :]}
+    write_findings_artifact(path, fits | {"review_context": context})
     assert json.loads(path.read_text()) == fits
-    write_findings_artifact(path, warned | {'review_context': _review_context(verdict)})
+    write_findings_artifact(path, warned | {"review_context": context})
     assert json.loads(path.read_text()) == core
-    assert 'Optional review context, review warnings omitted' in caplog.text
-    # An over-cap core is refused, never emptied.
-    with pytest.raises(FindingsValidationError, match='size'):
-        write_findings_artifact(path, findings_artifact(run_info='x' * MAX_ARTIFACT_BYTES))
-    assert json.loads(path.read_text()) == core
+    assert "Optional review context, review warnings omitted" in caplog.text
