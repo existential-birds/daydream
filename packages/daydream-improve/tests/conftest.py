@@ -109,6 +109,7 @@ class ImproveBackend:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
         self.audit_root: Path | None = None
+        self.efforts: set[str | None] = set()
         self.responders: dict[str, Responder] = {
             "recon": lambda _prompt: {"languages": ["python"], "commands": RECON_COMMANDS, "conventions": [],
                                       "intent_docs": ["README.md"], "guidelines": []},
@@ -188,6 +189,7 @@ def backend(monkeypatch: pytest.MonkeyPatch) -> ImproveBackend:
 
     def factory(*_args: Any, **kwargs: Any) -> ImproveBackend:  # noqa: ANN401
         fake.audit_root = kwargs.get("audit_root")
+        fake.efforts.add(kwargs.get("reasoning_effort"))
         return fake
 
     monkeypatch.setattr("daydream.run_session.create_backend", factory)

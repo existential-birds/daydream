@@ -38,6 +38,7 @@ async def test_audit_lands_a_vetted_plan_in_the_index_from_an_isolated_snapshot(
     assert backend.audit_root is not None
     assert not backend.audit_root.is_relative_to(improve_repo.resolve())
     assert {phase for phase, _ in backend.calls} == {"recon", "audit", "vet", "plan"}
+    assert backend.efforts == {"low", "high", "xhigh", "max"}  # Improve's per-phase defaults: vet xhigh, plans max
     recon = improve_artifact(improve_repo, "recon.json")
     assert [command["id"] for command in recon["commands"]] == ["test-suite", "make-check"]
     assert recon["commands"][1]["evidence"]["kind"] == "host-derived"  # `make install` is not a gate
@@ -146,8 +147,10 @@ async def test_isolation_preflight_and_unborn_anchors_fail_before_any_model_turn
     improve_repo: Path, tmp_path: Path, backend: ImproveBackend, make_spec: Callable[..., RunSpec],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_k: backend)  # no audit-root binding
-    assert await run(_spec(make_spec, improve_repo, ImproveAuditMode())) == 1
+    monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_k: backend)
+    for bound in (None, improve_repo):  # no audit-root binding, then one bound to the public checkout
+        backend.audit_root = bound
+        assert await run(_spec(make_spec, improve_repo, ImproveAuditMode())) == 1
     assert backend.calls == []
 
     unborn = tmp_path / "unborn"

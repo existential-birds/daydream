@@ -156,7 +156,7 @@ _FLOW_PHASES: dict[DaydreamRunFlow, tuple[str, RunPhaseCapabilities]] = {
 }
 
 
-def _open_recorder(
+def open_recorder(
     session: RunSession, run_artifacts: _RunArtifacts, flow_kind: DaydreamRunFlow,
     *, immutable_input: dict[str, object] | None = None,
 ) -> EvidenceRecorder:

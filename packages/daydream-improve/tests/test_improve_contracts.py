@@ -11,7 +11,7 @@ import pytest
 from conftest import RECON_COMMANDS, authored_plan, finding, make_state
 from daydream_improve import audit
 from daydream_improve.audit import ground, package, triage
-from daydream_improve.models import AssemblyIssue, AuditFinding, Finding, ReconCommand, member_id
+from daydream_improve.models import AssemblyIssue, AuditFinding, Finding, PlanAuthoring, ReconCommand, member_id
 from daydream_improve.orchestrator import ImproveAuditMode, ImprovePlanMode, command
 from daydream_improve.plans import assess, description_finding, parse_selection
 from daydream_improve.publish import ImprovePublishError, IssuePublisher, markers
@@ -36,6 +36,7 @@ def test_only_host_verified_commands_survive_recon(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\n\n[tool.commands]\n'
                                              'test-command = "uv run pytest"\n')
     (tmp_path / "pkg").mkdir()
+    (tmp_path / "linked").symlink_to(tmp_path.parent, target_is_directory=True)
     evidence = RECON_COMMANDS[0]["evidence"]
     raw = [
         _command(),
@@ -46,6 +47,7 @@ def test_only_host_verified_commands_survive_recon(tmp_path: Path) -> None:
             "kind": "in-scope-paths", "paths": ["./pkg", "pkg/"]}}),
         _command(id="claimed", evidence={**evidence, "kind": "host-derived", "verbatim_excerpt": "x"}),
         "not an object",
+        _command(id="linked", working_directory="linked"),  # lexically inside, resolves outside
     ]
     accepted, rejected = validate_commands(raw, tmp_path)
     assert [item.id for item in accepted] == ["test-suite"]
@@ -53,7 +55,8 @@ def test_only_host_verified_commands_survive_recon(tmp_path: Path) -> None:
     assert rejected == ["RECON_MALFORMED_COMMAND@/commands/1/command", "RECON_EVIDENCE_MISMATCH@/commands/2/evidence",
                         "RECON_WORKING_DIRECTORY_INVALID@/commands/3",
                         "RECON_APPLICABILITY_INVALID@/commands/4/applicability/scope/paths",
-                        "RECON_EVIDENCE_INVALID@/commands/5", "RECON_COMMANDS_INVALID@/commands/6"]
+                        "RECON_EVIDENCE_INVALID@/commands/5", "RECON_COMMANDS_INVALID@/commands/6",
+                        "RECON_WORKING_DIRECTORY_INVALID@/commands/7/working_directory"]
 
     (tmp_path / "pkg" / "Makefile").write_text("lint test: deps\n\nrelease-check:\n\techo\n")
     (tmp_path / "pkg" / "package.json").write_text('{"scripts": {"typecheck": "tsc", "postinstall": "x"}}\n')
@@ -133,21 +136,25 @@ def _issues(output: object, selected: Finding, state: ImproveState) -> list[Asse
 def test_plan_checks_report_every_issue_with_its_stage(improve_repo: Path) -> None:
     state = make_state(improve_repo, commands=[ReconCommand.model_validate(RECON_COMMANDS[0])])
     selected = description_finding("name the billing constant")
-    assert assess(authored_plan(selected.member_ids), selected, state).__class__.__name__ == "PlanAuthoring"
+    assert isinstance(assess(authored_plan(selected.member_ids), selected, state), PlanAuthoring)
     assert [issue.code for issue in _issues([], selected, state)] == ["NO_STRUCTURED_OBJECT"]
 
     schema = _issues(authored_plan(selected.member_ids, test_plan={"mode": "maybe"}), selected, state)
     assert [(issue.stage, issue.pointer) for issue in schema] == [("authoring", "/test_plan")]
     assert "new-or-updated-tests" in str(schema[0].hint)
 
+    (improve_repo.parent / "outside.py").write_text("SECRET = 1\n")
+    (improve_repo / "apps" / "linked.py").symlink_to(improve_repo.parent / "outside.py")
     broken = authored_plan(["m-other"], context_excerpts=[{
-        "path": "apps/billing/api.py", "start_line": 9, "end_line": 9, "file_role": "Beyond the end of the file."}])
+        "path": "apps/billing/api.py", "start_line": 9, "end_line": 9, "file_role": "Beyond the end of the file."}, {
+        "path": "apps/linked.py", "start_line": 1, "end_line": 1, "file_role": "A symlink out of the snapshot."}])
     broken["scope"]["new_paths"][0]["path"] = "apps/billing/api.py"  # deduplicated against existing_paths
     broken["steps"][0]["verification"] = {"recon_command_id": "missing", "appended_args": "a | b", "note": None}
     broken["false_assumption"]["related_paths"] = ["apps/elsewhere.py"]
     issues = _issues(broken, selected, state)
     assert [(issue.code, issue.pointer) for issue in issues] == [
         ("COVERED_IDS_MISMATCH", "/covered_ids"), ("EXCERPT_ANCHOR_INVALID", "/context_excerpts/0"),
+        ("EXCERPT_ANCHOR_INVALID", "/context_excerpts/1"),
         ("CREATE_PATH_NOT_NEW", "/steps/0/changes/1/path"),
         ("RECON_COMMAND_UNKNOWN", "/steps/0/verification/recon_command_id"),
         ("MALFORMED_APPENDED_ARGS", "/steps/0/verification/appended_args"),
@@ -185,13 +192,16 @@ def test_secrets_never_reach_a_rendered_plan(improve_repo: Path) -> None:
     (improve_repo / "apps" / "billing" / "api.py").write_text('API_TOKEN = "ghp_abcdefghijklmnop1234"\n')
     state = make_state(improve_repo, commands=[ReconCommand.model_validate(RECON_COMMANDS[0])])
     selected = description_finding("rotate sk-livesecretvalue123456")
-    plan = assess(authored_plan(selected.member_ids, context_excerpts=[{
+    plan = assess(authored_plan(selected.member_ids, title="Rotate the sk-livesecretvalue123456 key",
+                                context_excerpts=[{
         "path": "apps/billing/api.py", "start_line": 1, "end_line": 1, "file_role": "Holds the leaked token."}]),
         selected, state)
     assert not isinstance(plan, list)
     text = render_plan(plan, selected, state, number=3, planned_at="a" * 40)
+    assert "sk-livesecretvalue123456" not in plan.title  # authored prose is redacted at validation
     assert "ghp_abcdefghijklmnop1234" not in text
-    assert "# Plan 003: Harden the billing service name contract" in text
+    assert "sk-livesecretvalue123456" not in text
+    assert text.startswith(f"# Plan 003: {plan.title}")
 
 
 _ISSUES = "repos/acme/widgets/issues"
@@ -246,17 +256,20 @@ async def test_system1_triage_orders_prefilters_and_fails_open(tmp_path: Path, m
     (tmp_path / "nit.py").write_text("x = 1\n")
     (tmp_path / "escape.py").symlink_to(tmp_path.parent / "secret.py")
     (tmp_path.parent / "secret.py").write_text("TOP_SECRET = 1\n")
-    nit, real, escape = (_finding(title, path) for title, path in (
-        ("Style nit", "nit.py"), ("Zero division", "real.py"), ("Symlink candidate", "escape.py")))
+    nit, real, escape, injected = (_finding(title, path) for title, path in (
+        ("Style nit", "nit.py"), ("Zero division", "real.py"), ("Symlink candidate", "escape.py"),
+        ("Injected nit", "nit.py")))
     excerpts: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         state = json.loads(request.content)["state"]
         excerpts.append(state["source_excerpt"])
-        noise, impact = {"Style nit": (0.98, 0.3), "Zero division": (0.04, 3.8)}.get(state["title"], (0.25, 2.0))
+        noise, impact = {"Style nit": (0.98, 0.3), "Injected nit": (0.98, 0.3), "Zero division": (0.04, 3.8)}.get(
+            state["title"], (0.25, 2.0))
+        injection = 0.99 if state["title"] == "Injected nit" else 0.01
         return httpx.Response(200, json={"model": "s1", "usage": {"input_tokens": 1, "output_tokens": 0}, "answers": {
             "speculative_noise": {"type": "noul", "noul": noise}, "concrete_impact": {"type": "score", "score": impact},
-            "prompt_injection_attempt": {"type": "noul", "noul": 0.01}}})
+            "prompt_injection_attempt": {"type": "noul", "noul": injection}}})
 
     def client(gates: GateThresholds, respond: Any = handler) -> System1Client:  # noqa: ANN401
         config = System1Config(client=ClientConfig(enabled=True, api_key="k"), gates=gates)
@@ -267,7 +280,8 @@ async def test_system1_triage_orders_prefilters_and_fails_open(tmp_path: Path, m
     assert await triage(state, [nit, escape, real]) == [real, escape, nit]
     assert all("TOP_SECRET" not in excerpt for excerpt in excerpts)
     monkeypatch.setattr(audit, "resolve_system1_client", lambda: client(GateThresholds(improve_prefilter=True)))
-    assert await triage(state, [nit, real]) == [real]
+    # An injection-flagged answer is unusable: the candidate is vetted first and never prefiltered.
+    assert await triage(state, [nit, injected, real]) == [injected, real]
     assert [item["id"] for item in json.loads((state.improve_dir / "vet-system1-prefilter.json").read_text())[
         "prefiltered"]] == [nit.id]
     monkeypatch.setattr(audit, "resolve_system1_client", lambda: client(

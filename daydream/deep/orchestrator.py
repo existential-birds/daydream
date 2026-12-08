@@ -41,7 +41,7 @@ from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.review_budget import StopRecord
 from daydream.review_publish import placement
 from daydream.review_result import AnalyzedSubject, analyzed_subject, capture_revision
-from daydream.run_artifacts import _open_recorder
+from daydream.run_artifacts import open_recorder
 from daydream.run_context import resolve_run_context
 from daydream.run_session import Stop
 from daydream.run_spec import FixLoopMode, PRCommentMode
@@ -359,7 +359,7 @@ async def run_review(session: RunSession, run_artifacts: _RunArtifacts) -> int:
         print_warning(console, "No diff found -- nothing to review")
     review_input = _review_input(session, captured, mode)
     flow = DaydreamRunFlow.DEEP if mode == "loop" else DaydreamRunFlow.TTT
-    async with _open_recorder(session, run_artifacts, flow) as recorder:
+    async with open_recorder(session, run_artifacts, flow) as recorder:
         _print_preamble(session, captured.work)
         run = DeepRun(session=session, input=review_input)
         if not await _plan(run, captured, recorder.session_id, started):

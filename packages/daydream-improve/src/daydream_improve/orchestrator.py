@@ -19,7 +19,7 @@ from daydream.config import DEFAULT_CLAUDE_MODEL, DEFAULT_CODEX_MODEL
 from daydream.evidence.models import DaydreamRunFlow
 from daydream.evidence.recorder import current_session_id
 from daydream.observability.spans import step_scope
-from daydream.run_artifacts import _open_recorder
+from daydream.run_artifacts import open_recorder
 from daydream.run_session import Stop
 from daydream.run_spec import FlowMode, PhaseTable, RunSpec
 from daydream.ui import print_error, print_info, print_success
@@ -153,7 +153,7 @@ async def run_improve(session: RunSession, mode: ImproveAuditMode | ImprovePlanM
     base = work.base_branch if branch else None
     # The standalone snapshot gives Improve independent Git storage; the root-bound backend
     # capability is the separate filesystem-tool boundary. Neither is an OS sandbox.
-    async with _open_recorder(session, run_artifacts, DaydreamRunFlow.IMPROVE), open_audit_workspace(
+    async with open_recorder(session, run_artifacts, DaydreamRunFlow.IMPROVE), open_audit_workspace(
         work.repo, run_id=work.run_id, branch_base_ref=base, expected_head_sha=work.head_sha if base else None,
     ) as audit:
         state = ImproveState(session=replace(session, audit_workspace=audit), improve_dir=directory,
