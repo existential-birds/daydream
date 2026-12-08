@@ -1,9 +1,4 @@
-"""Recording Backend fake for orchestration tests.
-
-Each execute consumes one scripted turn; the final turn repeats. Turns contain
-events and exceptions, allowing partial output before failure. Responders support
-fan-out independent of completion order. Prompt-based review/fix routing belongs
-to StubBackend."""
+"""Recording Backend fake: each execute consumes one scripted turn (the last repeats) of events and exceptions."""
 
 from __future__ import annotations
 
@@ -22,20 +17,14 @@ if TYPE_CHECKING:
 
 Turn = Sequence[AgentEvent | BaseException]
 
-# A per-call hook: returns a ``Turn`` to yield, an async iterator to stream,
-# ``None`` to fall through to the script, or an awaitable of any of those
-# (awaited before the turn — the rendezvous shape).
+# A per-call hook returning a turn, an async iterator, None (use the script), or an awaitable of those.
 Responder = Callable[..., "Turn | AsyncIterator[AgentEvent] | Awaitable[Any] | None"]
 
 _DEFAULT_TURN: Turn = (ResultEvent(structured_output=None, continuation=None),)
 
 
 def harness_capabilities(backend: object) -> BackendCapabilities:
-    """Capabilities a fake declares through plain attributes, so tests can toggle them per instance.
-
-    ``retry_policy`` wins; otherwise ``retry_attempts``/``retry_base_delay_s``/``retry_max_delay_s``
-    fill in the ambient policy, as the production defaults would.
-    """
+    """Capabilities from plain attributes; ``retry_policy`` wins over ``retry_*`` overrides of the ambient policy."""
     retry = getattr(backend, "retry_policy", None)
     if retry is None:
         ambient = retry_policy_from_environment(os.environ, backend="default")
@@ -63,8 +52,7 @@ def scripted_agent(run: Callable[..., Awaitable[tuple[Any, Any, Any]]]) -> Simpl
 
 
 class ScriptedBackend:
-    """Record execute arguments in calls and expose ordered prompt, schema and
-    read-only projections. Count cancellation separately."""
+    """Record execute arguments in ``calls`` and count cancellation separately."""
 
     input_transport = InputTransport.EXACT_PATHS
 
@@ -72,11 +60,7 @@ class ScriptedBackend:
         responder: Responder | None = None, model: str | None = "test-model", fanout_concurrency: int = 4,
         **attrs: object,
     ) -> None:
-        """Choose either per-call script turns or an events turn repeated on every call.
-
-        A responder, consulted first, receives the six execute arguments and may return a
-        turn, async iterator, None, or an awaitable of those. Async iterators close with
-        their consumer. With no script, emit a bare ResultEvent. Extra attrs advertise optional Backend capabilities."""
+        """``script`` turns per call or ``events`` every call; a responder goes first; attrs set capabilities."""
         if script is not None and events is not None:
             raise ValueError("pass either script= or events=, not both")
         if events is not None:
@@ -90,8 +74,6 @@ class ScriptedBackend:
         self.calls: list[dict[str, Any]] = []
         self.cancel_calls = 0
 
-    # --- Observables ---------------------------------------------------------
-
     @property
     def call_count(self) -> int:
         return len(self.calls)
@@ -101,14 +83,8 @@ class ScriptedBackend:
         return [call["prompt"] for call in self.calls]
 
     @property
-    def schemas(self) -> list[dict[str, Any] | None]:
-        return [call["output_schema"] for call in self.calls]
-
-    @property
     def read_only_calls(self) -> list[bool]:
         return [call["read_only"] for call in self.calls]
-
-    # --- Backend surface -----------------------------------------------------
 
     capabilities = property(harness_capabilities)
 
@@ -141,8 +117,6 @@ class ScriptedBackend:
 
     @staticmethod
     async def _raise_or_yield(turn: Iterable[AgentEvent | BaseException]) -> AsyncIterator[AgentEvent]:
-        """Raise scripted exceptions at their exact position in either selected or
-        responder-provided turns."""
         for item in turn:
             if isinstance(item, BaseException):
                 raise item
