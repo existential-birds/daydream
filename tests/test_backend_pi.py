@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -30,10 +30,10 @@ from daydream.backends import (
 )
 from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
+from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_request
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.models import DaydreamPhase
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
-from daydream.hosted_review import UnsupportedHostedPolicy, check_hosted_request
 from daydream.retry import classify_failure
 from daydream.review_budget import BudgetExhausted
 from tests.harness.fake_cli_process import FakeCliProcess, install_fake_cli_process, patch_stall_when_blocked
@@ -45,14 +45,15 @@ from tools.harbor_export.harbor import export_views
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+_SPAWN = "daydream.backends.driver.asyncio.create_subprocess_exec"
 _SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
 
 
-def _row(kind: str, **fields: Any) -> str:
+def _row(kind: str, **fields: object) -> str:
     return json.dumps({"type": kind, **fields})
 
 
-def _turn(stop: str = "stop", **message: Any) -> list[str]:
+def _turn(stop: str = "stop", **message: object) -> list[str]:
     return [_row("turn_start"), _row("turn_end", message={"role": "assistant", "stopReason": stop, **message})]
 
 
@@ -65,10 +66,16 @@ def _submission(answer: str, *, call_id: str = "submit", error: bool = False) ->
 
 
 async def _run(backend: PiBackend, lines: list[str], request: AgentRequest | str = "p", *,
-               returncode: int = 0, cwd: Path = Path("/tmp")) -> tuple[list[AgentEvent], Any]:
+               returncode: int = 0, cwd: Path = Path("/tmp")) -> tuple[list[AgentEvent], AsyncMock]:
     process = make_mock_process(lines)
     process.returncode = process.wait.return_value = returncode
     return await replay_process(backend, process, cwd, request)
+
+
+async def _collect(stream: AsyncIterator[AgentEvent], observed: list[AgentEvent]) -> None:
+    """Drain *stream* into *observed*, keeping what arrived before a failure."""
+    async for event in stream:
+        observed.append(event)  # noqa: PERF401 - events before the raise must survive it
 
 
 @pytest.fixture
@@ -82,7 +89,8 @@ def pi_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-async def test_request_argv_controls_and_prompt_files(pi_workspace: Path) -> None:
+@pytest.mark.usefixtures("pi_workspace")
+async def test_request_argv_controls_and_prompt_files() -> None:
     """The recorded request matches the exact argv; private prompt and packet files leave with the invocation."""
     request = AgentRequest("Review it", JsonOutput(_SCHEMA), read_only=True, persist_session=False,
                            instructions="Assigned files only", tool_call_budget=7)
@@ -90,9 +98,9 @@ async def test_request_argv_controls_and_prompt_files(pi_workspace: Path) -> Non
                                ["{}", *_submission("done"), *_turn(), _row("agent_settled")], request)
     argv = list(spawn.call_args.args)
     assert argv[:3] == ["pi", "--mode", "json"]
-    assert argv[argv.index("--model") + 1] == "fixture-model" and argv[argv.index("--provider") + 1] == "nous"
-    assert argv[argv.index("--thinking") + 1] == "high"
-    assert argv[argv.index("--tools") + 1] == "read,find,ls,grep,structured_output"
+    flags = {flag: argv[argv.index(flag) + 1] for flag in ("--model", "--provider", "--thinking", "--tools")}
+    assert flags == {"--model": "fixture-model", "--provider": "nous", "--thinking": "high",
+                     "--tools": "read,find,ls,grep,structured_output"}
     assert {"--no-session", "--no-skills", "--no-extensions"} <= set(argv)
     assert argv[argv.index("--extension") + 1].endswith("pi_extension.ts")
     env = spawn.call_args.kwargs["env"]
@@ -100,19 +108,21 @@ async def test_request_argv_controls_and_prompt_files(pi_workspace: Path) -> Non
     controls = request_event.controls
     assert (controls.read_only, controls.persist_session, controls.native_schema, controls.tool_count) == (
         True, False, True, 5)
-    assert "7 calls" in str(request_event.system_prompt) and "Assigned files only" in str(request_event.system_prompt)
+    system = str(request_event.system_prompt)
+    assert ("7 calls" in system, "Assigned files only" in system) == (True, True)
     assert request_event.prompt.endswith("structured_output alone as your final action.")
     assert next(event for event in events if isinstance(event, ResultEvent)).structured_output == {"answer": "done"}
     prompt_file = Path(argv[-1].removeprefix("@"))
-    assert not prompt_file.exists() and not Path(env["DAYDREAM_PI_PACKET"]).exists()
+    assert (prompt_file.exists(), Path(env["DAYDREAM_PI_PACKET"]).exists()) == (False, False)
 
 
-async def test_prose_schema_and_text_requests_never_claim_native_output(pi_workspace: Path) -> None:
+@pytest.mark.usefixtures("pi_workspace")
+async def test_prose_schema_and_text_requests_never_claim_native_output() -> None:
     """``JsonOutput(validate=False)`` serializes the schema into the prompt and ignores submissions."""
     prose = AgentRequest("Answer", JsonOutput(_SCHEMA, validate=False))
     events, spawn = await _run(PiBackend(model="m"), ["{}", *_submission("ignored"), *_turn()], prose)
     request = next(event for event in events if isinstance(event, RequestEvent))
-    assert request.controls.native_schema is False and json.dumps(_SCHEMA) in request.prompt
+    assert (request.controls.native_schema, json.dumps(_SCHEMA) in request.prompt) == (False, True)
     assert next(event for event in events if isinstance(event, ResultEvent)).structured_output is None
     assert "--no-extensions" not in spawn.call_args.args
     events, _ = await _run(PiBackend(model="m"), ["{}", *_turn()], AgentRequest("Hello"))
@@ -125,12 +135,11 @@ async def test_default_model_does_not_override_pi_settings(pi_workspace: Path) -
     for candidate in (backend, PiBackend()):  # settings found only at execution select the same argv
         _, spawn = await replay_process(candidate, make_mock_process_from_fixture("simple_text.jsonl"), pi_workspace,
                                         "p")
-        assert "--model" not in spawn.call_args.args and "--provider" not in spawn.call_args.args
+        assert {"--model", "--provider"}.isdisjoint(spawn.call_args.args)
 
 
-async def test_pi_api_key_maps_to_provider_credentials_and_never_enters_argv(
-    pi_workspace: Path, caplog: pytest.LogCaptureFixture,
-) -> None:
+@pytest.mark.usefixtures("pi_workspace")
+async def test_pi_api_key_maps_to_provider_credentials_and_never_enters_argv(caplog: pytest.LogCaptureFixture) -> None:
     """A mapped provider receives the captured key in its own variable; an unmapped one warns and skips it."""
     for provider, expected in (("zai", "ZAI_API_KEY"), ("custom-provider", None)):
         execution = BackendExecutionInput.from_environment(
@@ -138,8 +147,8 @@ async def test_pi_api_key_maps_to_provider_credentials_and_never_enters_argv(
         with caplog.at_level("WARNING"):
             _, spawn = await _run(PiBackend(model="m", execution_input=execution), ["{}", *_turn()])
         argv, env = list(spawn.call_args.args), spawn.call_args.kwargs["env"]
-        assert argv[argv.index("--provider") + 1] == provider and "captured-run-key" not in argv
-        assert "PI_API_KEY" not in env
+        assert (argv[argv.index("--provider") + 1], "captured-run-key" in argv, "PI_API_KEY" in env) == (
+            provider, False, False)
         assert env.get(expected or "unset") == ("captured-run-key" if expected else None)
     assert any("PI_API_KEY" in record.getMessage() for record in caplog.records)
     assert "captured-run-key" not in caplog.text
@@ -153,11 +162,11 @@ async def test_bound_pi_context_preserves_native_configuration_and_auth_refresh(
     snapshot.mkdir()
     backend = PiBackend(cwd=pi_workspace)
     identity = backend.bind_review_context(pi_workspace)
-    assert backend.bind_review_context(pi_workspace) == identity and backend.model == "pi-native"
+    assert (backend.bind_review_context(pi_workspace), backend.model) == (identity, "pi-native")
     (agent_dir / "auth.json").write_text('{"refreshed": true}')
     events, spawn = await _run(backend, ["{}", *_turn()], cwd=snapshot)
     argv = list(spawn.call_args.args)
-    assert "--model" not in argv and "--provider" not in argv and "--no-context-files" in argv
+    assert ({"--model", "--provider"}.isdisjoint(argv), "--no-context-files" in argv) == (True, True)
     assert spawn.call_args.kwargs["cwd"] == str(pi_workspace)
     assert spawn.call_args.kwargs["env"]["PI_CODING_AGENT_DIR"] == str(agent_dir)
     packet_request = next(event for event in events if isinstance(event, RequestEvent))
@@ -173,7 +182,7 @@ async def test_bound_pi_context_preserves_native_configuration_and_auth_refresh(
     ("socket hang up", "STREAM_DROP", True),
 ])
 async def test_error_turn_records_totals_then_raises_with_provider_hints(
-    message: str, category: str, retryable: bool,
+    message: str, category: str, retryable: bool,  # noqa: FBT001
 ) -> None:
     """A native error closes the step, records totals and Result, then raises with the response's hints."""
     usage = {"input": 50, "output": 10, "cacheRead": 20, "cacheWrite": 30, "cost": {"total": 0.01}}
@@ -183,12 +192,8 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints(
                                           "model": "native-model", "provider": "native-provider"}),
              *_turn("error", errorMessage=message)]
     events: list[AgentEvent] = []
-    with pytest.raises(PiError) as raised:
-        process = make_mock_process(lines)
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", AsyncMock(return_value=process))
-            async for event in PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")):
-                events.append(event)
+    with patch(_SPAWN, return_value=make_mock_process(lines)), pytest.raises(PiError) as raised:
+        await _collect(PiBackend(model="m").execute(Path("/tmp"), AgentRequest("p")), events)
     error = raised.value
     assert (str(error), error.category, error.retry_after, error.status) == (message, category, 7.0, 429)
     assert classify_failure(error).retries_allowed is retryable
@@ -267,14 +272,14 @@ async def test_wire_system_prompt_and_auth_literals(tmp_path: Path, monkeypatch:
                  {"type": "text", "text": "the key is sk-native-secret"}]}), *_turn()]
     events, _ = await _run(PiBackend(model="m"), lines, cwd=tmp_path)
     requests = [event for event in events if isinstance(event, RequestEvent)]
-    assert len(requests) == 2 and requests[1].system_prompt == "assembled prompt"
+    assert [request.system_prompt for request in requests][1:] == ["assembled prompt"]
     assert "sk-native-secret" not in repr(events)
 
 
 @pytest.mark.parametrize(("active_tool", "deadline_s", "expected"), [
     (False, None, 600.0), (True, None, 2700.0), (False, 5.0, 5.0)])
 async def test_idle_window_follows_active_tools_and_the_deadline_is_a_budget_stop(
-    monkeypatch: pytest.MonkeyPatch, active_tool: bool, deadline_s: float | None, expected: float,
+    monkeypatch: pytest.MonkeyPatch, active_tool: bool, deadline_s: float | None, expected: float,  # noqa: FBT001
 ) -> None:
     lines = ["{}", *([_row("tool_execution_start", toolCallId="t", toolName="read", args={})] if active_tool else [])]
     install_fake_cli_process(monkeypatch, "pi", lines=lines, hang=True)
@@ -301,7 +306,7 @@ async def test_cancel_terminates_then_kills(monkeypatch: pytest.MonkeyPatch) -> 
     await spawner.wait_for_read()
     await backend.cancel()
     proc = spawner.procs[0]
-    assert proc.terminate_calls == 1 and proc.kill_calls == 1 and proc.reaped
+    assert (proc.terminate_calls, proc.kill_calls, proc.reaped) == (1, 1, True)
     with pytest.raises(PiError):
         await consumer
 
@@ -325,15 +330,13 @@ raise SystemExit(7)
     child.chmod(0o700)
     monkeypatch.setenv("PATH", str(binary) + os.pathsep + os.environ["PATH"])
     events: list[AgentEvent] = []
-    with pytest.raises(PiError) as raised:
-        async for event in PiBackend(model="m").execute(tmp_path, AgentRequest("p")):
-            events.append(event)
-    assert raised.value.category == "PROCESS_EXIT" and "return code 7" in str(raised.value)
-    assert raised.value.retryable is False
+    with pytest.raises(PiError, match="return code 7") as raised:
+        await _collect(PiBackend(model="m").execute(tmp_path, AgentRequest("p")), events)
+    assert (raised.value.category, raised.value.retryable) == ("PROCESS_EXIT", False)
     failure = next(e for e in events if isinstance(e, DiagnosticEvent) and e.code == "pi_process_failure")
     tail = failure.metadata["diagnostic_tail"]
-    assert failure.metadata["process_returncode"] == 7 and len(tail) == 20
-    assert all(len(line) <= 1024 for line in tail) and "canary" not in json.dumps(tail)
+    assert (failure.metadata["process_returncode"], len(tail)) == (7, 20)
+    assert (max(map(len, tail)) <= 1024, "canary" in json.dumps(tail)) == (True, False)
 
 
 def _host_binding(accepted: list[Any]) -> HostToolBinding:
@@ -362,15 +365,15 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, *, submit: bool, version: str = 
                 assert reply["is_error"] is False
         proc.finish([*lines, *_turn("toolUse"), _row("agent_settled")])
 
-    async def fake_exec(*argv: str, **kwargs: Any) -> FakeCliProcess:
+    async def fake_exec(*argv: str, env: dict[str, str], **_kwargs: object) -> FakeCliProcess:
         assert argv[0] == "pi"
         proc = FakeCliProcess([version] if "--version" in argv else [], hang="--version" not in argv)
         procs.append(proc)
         if "--version" not in argv:
-            asyncio.get_running_loop().create_task(converse(kwargs["env"], proc))
+            asyncio.get_running_loop().create_task(converse(env, proc))
         return proc
 
-    monkeypatch.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(_SPAWN, fake_exec)
     return procs
 
 
@@ -383,16 +386,14 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
     binding = _host_binding(accepted)
     procs = _host_peer(monkeypatch, submit=case == "accepted", version="1.5.0" if case == "old-version" else "1.6.0")
     request = AgentRequest("Review", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
-    events: list[AgentEvent] = []
     expected = {"accepted": None, "unsubmitted": UnsubmittedTurn, "old-version": PiError}[case]
-    if expected is None:
-        events = [event async for event in PiBackend(model="m").execute(Path("/tmp"), request)]
-    else:
+    if expected is not None:
         with pytest.raises(expected):
-            events = [event async for event in PiBackend(model="m").execute(Path("/tmp"), request)]
+            await _collect(PiBackend(model="m").execute(Path("/tmp"), request), [])
         assert accepted == []
         return
-    assert accepted == [{"answer": "ok"}] and binding.calls == 2 and binding.cleanup_complete
+    events = [event async for event in PiBackend(model="m").execute(Path("/tmp"), request)]
+    assert (accepted, binding.calls, binding.cleanup_complete) == ([{"answer": "ok"}], 2, True)
     assert next(e for e in events if isinstance(e, ResultEvent)).structured_output == {"answer": "ok"}
     assert any(isinstance(e, DiagnosticEvent) and e.code == "pi_native_capacity" for e in events)
     assert all(proc.reaped or proc.returncode is not None for proc in procs)
@@ -403,10 +404,10 @@ async def test_hosted_policy_requires_a_fresh_read_only_bound_submission() -> No
     binding = _host_binding([])
     with pytest.raises(UnsupportedHostedPolicy, match="fresh, nonpersistent"):
         check_hosted_request(AgentRequest("p", HostToolOutput(_SCHEMA, binding), read_only=True), bound=True)
+    binding.host_tools["unknown"] = binding.host_tools.get("unknown")  # type: ignore[assignment]
+    request = AgentRequest("p", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
     with pytest.raises(UnsupportedHostedPolicy, match="exact operator"):
-        binding.host_tools["unknown"] = binding.host_tools.get("unknown")  # type: ignore[assignment]
-        check_hosted_request(AgentRequest("p", HostToolOutput(_SCHEMA, binding), read_only=True,
-                                          persist_session=False), bound=True)
+        check_hosted_request(request, bound=True)
 
 
 async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction(tmp_path: Path) -> None:
@@ -508,9 +509,9 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction(tmp_
             inv.observe(event)
 
     raw_bytes = recorder.path.read_bytes()
-    for canary in (b"secret-auth-canary", b"secret-cookie-canary", b"secret-setcookie-canary",
-                   b"secret-apikey-canary", b"secret-compaction-summary", b"sk-never"):
-        assert canary not in raw_bytes
+    assert not [canary for canary in (b"secret-auth-canary", b"secret-cookie-canary", b"secret-setcookie-canary",
+                                      b"secret-apikey-canary", b"secret-compaction-summary", b"sk-never")
+                if canary in raw_bytes]
 
     view = read_document_view(raw_bytes)
     export_views(view, ())
@@ -519,8 +520,7 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction(tmp_
     step1, step2, compaction_residual = [step for step in view["steps"] if step["source"] == "agent"]
     assert compaction_residual["metrics"]["extra"] == {"reasoning_tokens": 4}
     gen1, gen2 = step1["extra"]["generation"], step2["extra"]["generation"]
-    assert gen1["upstream_provider"] == "Fireworks"
-    assert gen1["response_status"] == 200
+    assert (gen1["upstream_provider"], gen1["response_status"]) == ("Fireworks", 200)
     assert gen1["response_headers"] == {
         "x-request-id": "req-wire-1", "x-openrouter-provider": "HeaderFallbackProvider",
         "openai-processing-ms": "142", "x-ratelimit-remaining-requests": "99",
@@ -528,29 +528,27 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction(tmp_
     assert gen1["sampling"] == {
         "temperature": 0.25, "top_p": 0.9, "max_tokens": 2048, "seed": 7, "logprobs": True, "top_logprobs": 2,
     }
-    assert type(gen1["ttft_ns"]) is int and gen1["ttft_ns"] >= 0
+    assert gen1["ttft_ns"] >= 0
     assert gen1["prompt_token_ids"] == [101, 202, 303]
     assert gen1["token_ids"] == [404, 505]
     assert gen1["logprobs"] == [
         {"token": "h", "logprob": -0.1, "top_logprobs": [{"token": "h", "logprob": -0.1}]},
         {"token": "i", "logprob": -0.2},
     ]
-    assert all("bytes" not in entry for entry in gen1["logprobs"]) and "truncated" not in gen1
-
-    assert "ttft_ns" not in gen2 and "sampling" not in gen2 and "token_ids" not in gen2
-    assert gen2["logprobs"] == [{"token": "done", "logprob": -0.3}] and gen2["truncated"] is True
+    assert "truncated" not in gen1
+    assert {"ttft_ns", "sampling", "token_ids"}.isdisjoint(gen2)
+    assert (gen2["logprobs"], gen2["truncated"]) == ([{"token": "done", "logprob": -0.3}], True)
     assert gen2["upstream_provider"] == "Together"
     assert gen2["response_headers"] == {"x-upstream-provider": "Together", "x-envoy-upstream-service-time": "88"}
     res_overflow = step2["observation"]["results"][0]
-    assert "duration_ms" not in res_overflow["extra"] and type(res_overflow["extra"]["duration_ns"]) is int
+    assert ("duration_ms" in res_overflow["extra"], type(res_overflow["extra"]["duration_ns"])) == (False, int)
     assert step1["metrics"]["extra"] == {"reasoning_tokens": 0, "cache_write_tokens": 15}
     assert step2["metrics"]["extra"] == {"reasoning_tokens": 12}
 
     res_timed, res_mono = step1["observation"]["results"]
     assert (res_timed["extra"]["duration_ms"], res_timed["extra"]["duration_ns"]) == (12.5, 12_500_000)
-    assert res_timed["extra"]["started_at"] and res_timed["extra"]["completed_at"]
-    assert "duration_ms" not in res_mono["extra"] and type(res_mono["extra"]["duration_ns"]) is int
-    assert res_mono["extra"]["duration_ns"] >= 0
+    assert all(res_timed["extra"][key] for key in ("started_at", "completed_at"))
+    assert ("duration_ms" in res_mono["extra"], res_mono["extra"]["duration_ns"] >= 0) == (False, True)
 
     total = next(event for event in events if isinstance(event, UsageEvent) and event.scope == "total")
     assert (total.usage.reasoning_tokens, total.usage.cache_creation_tokens) == (16, 15)

@@ -1,342 +1,345 @@
-"""Pure wire-metadata admission and per-turn state tracking for Pi's JSONL event decoder."""
+"""Pydantic models and per-generation telemetry state for Pi's ``--mode json`` wire (#2080).
+
+Every field admits independently: a malformed value becomes None rather than dropping
+its event, and only bounded, allowlisted, redacted metadata is ever retained.
+"""
 
 from __future__ import annotations
 
-import math
+import json
 import time
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard
+from dataclasses import dataclass
+from typing import Annotated, Literal, Self
 
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BeforeValidator,
+    Field,
+    JsonValue,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
+
+from daydream.backends import TokenUsage
+from daydream.backends.wire import Soft, Wire
 from daydream.diagnostics import has_unicode_controls
 from daydream.redaction import redact_structured_text
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-
 _INT64_MAX = 2**63 - 1
-_MAX_DURATION_MS = _INT64_MAX / 1_000_000
-_MAX_PROMPT_TOKEN_IDS = 131_072
-_MAX_TOKEN_IDS = 32_768
-_MAX_LOGPROBS = 4096
-_MAX_TOP_LOGPROBS = 10
-_MAX_LOGPROB_TOKEN_CHARS = 256
-_STREAM_DELTA_KINDS = frozenset({"text_delta", "thinking_delta", "toolcall_delta"})
-
-_PI_RESPONSE_HEADERS: frozenset[str] = frozenset({
-    "x-request-id", "request-id", "x-amzn-requestid", "x-amz-request-id", "cf-ray",
-    "retry-after", "retry-after-ms", "x-openrouter-provider", "x-provider", "x-upstream-provider",
-    "x-served-by", "x-model", "x-ratelimit-remaining-requests", "x-ratelimit-remaining-tokens",
-    "openai-processing-ms", "x-envoy-upstream-service-time",
+_HEADERS = frozenset({
+    "x-request-id", "request-id", "x-amzn-requestid", "x-amz-request-id", "cf-ray", "retry-after", "retry-after-ms",
+    "x-openrouter-provider", "x-provider", "x-upstream-provider", "x-served-by", "x-model",
+    "x-ratelimit-remaining-requests", "x-ratelimit-remaining-tokens", "openai-processing-ms",
+    "x-envoy-upstream-service-time",
 })
-_ROUTING_PROVIDER_HEADERS: tuple[str, ...] = (
-    "x-openrouter-provider", "x-upstream-provider", "x-provider", "x-served-by",
-)
+_ROUTING_HEADERS = ("x-openrouter-provider", "x-upstream-provider", "x-provider", "x-served-by")
+_ROLLOUT = ("prompt_token_ids", "token_ids", "logprobs", "truncated")
+_STREAM_DELTAS = ("text_delta", "thinking_delta", "toolcall_delta")
 
 
-def _is_finite_number(value: object) -> TypeGuard[int | float]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
+def _plain(value: str) -> str:
+    if has_unicode_controls(value):
+        raise ValueError("control characters")
+    return value
+
+
+def _present[T](items: list[T | None]) -> list[T] | None:
+    return [item for item in items if item is not None] or None
+
+
+def _logprob_list(value: object) -> object:
+    content = value.get("content") if isinstance(value, dict) else value
+    return content[:4096] if isinstance(content, list) else content
+
+
+U64 = Annotated[int, Field(ge=0, le=_INT64_MAX)]
+Finite = Annotated[float, Field(allow_inf_nan=False)]
+Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128), AfterValidator(_plain)]
+_LABEL = TypeAdapter(Soft[Label])
+_DURATION = TypeAdapter(Soft[Annotated[float, Field(ge=0, le=_INT64_MAX / 1_000_000, allow_inf_nan=False)]])
+
+
+class Sampling(Wire):
+    """Scalar sampling parameters from ``before_provider_request``; never prompts or tools."""
+
+    temperature: Soft[Finite] = None
+    top_p: Soft[Finite] = None
+    max_tokens: Soft[U64] = None
+    top_logprobs: Soft[U64] = None
+    seed: Soft[Annotated[int, Field(ge=-_INT64_MAX, le=_INT64_MAX)]] = None
+    logprobs: Soft[bool | Annotated[int, Field(ge=0, le=100)]] = None
+
+
+class TopLogprob(Wire):
+    token: Annotated[str, AfterValidator(lambda token: token[:256])]
+    logprob: Finite
+
+
+class Logprob(TopLogprob):
+    top_logprobs: Soft[Annotated[list[Soft[TopLogprob]], BeforeValidator(lambda v: v[:10] if isinstance(
+        v, list) else v), AfterValidator(_present)]] = None
+
+
+class StreamMeta(Wire):
+    """Bounded upstream provider and optional RL rollout token_ids/logprobs metadata."""
+
+    upstream_provider: Soft[Label] = Field(None, validation_alias=AliasChoices("upstream_provider", "upstreamProvider"))
+    prompt_token_ids: Soft[Annotated[list[U64], Field(min_length=1, max_length=131_072)]] = None
+    token_ids: Soft[Annotated[list[U64], Field(min_length=1, max_length=32_768)]] = None
+    logprobs: Soft[Annotated[list[Soft[Logprob]], BeforeValidator(_logprob_list), AfterValidator(_present)]] = None
+    truncated: Soft[Literal[True]] = None
+
+    @model_validator(mode="after")
+    def _aligned(self) -> Self:
+        if self.token_ids and self.logprobs and len(self.token_ids) != len(self.logprobs):
+            return self.model_copy(update={"token_ids": None, "truncated": True})
+        return self
+
+
+class Block(Wire):
+    type: Soft[str] = None
+    text: Soft[str] = None
+    thinking: Soft[str] = None
+
+
+class Cost(Wire):
+    total: Soft[float] = None
+
+
+class Details(Wire):
+    reasoning_tokens: Soft[U64] = None
+
+
+class Usage(Wire):
+    input: Soft[int] = None
+    output: Soft[int] = None
+    cacheRead: Soft[int] = None
+    cacheWrite: Soft[int] = None
+    reasoning: Soft[U64] = None
+    reasoningTokens: Soft[U64] = None
+    reasoning_tokens: Soft[U64] = None
+    completion_tokens_details: Soft[Details] = None
+    cost: Soft[Cost] = None
+
+    def tokens(self) -> TokenUsage:
+        """Pi 1.6.0 ``usage.reasoning`` or a common provider spelling; input includes cache reads and writes."""
+        details = self.completion_tokens_details or Details()
+        spellings = (self.reasoning, self.reasoningTokens, self.reasoning_tokens, details.reasoning_tokens)
+        total_input = None if self.input is None else self.input + (self.cacheRead or 0) + (self.cacheWrite or 0)
+        return TokenUsage(total_input, self.output, self.cacheRead, self.cacheWrite,
+                          next((count for count in spellings if count is not None), None))
+
+
+class Message(StreamMeta):
+    role: Soft[str] = None
+    content: Soft[list[Soft[Block]]] = None
+    usage: Soft[Usage] = None
+    model: Soft[str] = None
+    responseModel: Soft[str] = None
+    provider: Soft[str] = None
+    stopReason: Soft[str] = None
+    responseId: Soft[str] = None
+    errorMessage: Soft[str] = None
+
+
+class Update(Wire):
+    type: Soft[str] = None
+    delta: Soft[str] = None
+
+
+class Bare(Wire):
+    type: Literal["daydream_host_tools_ready", "turn_start", "agent_settled"]
+
+
+class SystemPrompt(Wire):
+    type: Literal["daydream_system_prompt"]
+    system_prompt: Soft[str] = None
+
+
+class ProviderRequest(Wire):
+    type: Literal["daydream_provider_request"]
+    sampling: Soft[Sampling] = None
+
+
+class ProviderResponse(Wire):
+    type: Literal["daydream_provider_response"]
+    status: Soft[Annotated[int, Field(ge=100, le=599)]] = None
+    headers: Soft[dict[str, JsonValue]] = None
+
+
+class StreamMetaEvent(StreamMeta):
+    type: Literal["daydream_provider_stream_meta"]
+
+
+class HostEvent(Wire):
+    type: Literal["daydream_host_tools_failed", "daydream_host_tool_fatal"]
+    code: JsonValue = None
+    error: JsonValue = None
+    id: Soft[str] = None
+    outcome: JsonValue = None
+
+
+class MessageEvent(Wire):
+    type: Literal["message_start", "message_update", "message_end", "turn_end"]
+    message: Soft[Message] = None
+    assistantMessageEvent: Soft[Update] = None
+
+
+class ToolEvent(Wire):
+    type: Literal["tool_execution_start", "tool_execution_end"]
+    toolCallId: Soft[str] = None
+    toolName: JsonValue = None
+    parentToolCallId: JsonValue = None
+    args: Soft[dict[str, JsonValue]] = None
+    isError: JsonValue = None
+    cancelled: JsonValue = None
+    durationMs: JsonValue = None
+    result: JsonValue = None
+
+
+class CompactionResult(Wire):
+    tokensBefore: Soft[int] = None
+    estimatedTokensAfter: Soft[int] = None
+    usage: Soft[Usage] = None
+
+
+class Compaction(Wire):
+    type: Literal["compaction_start", "compaction_end"]
+    reason: Soft[str | bool] = None
+    aborted: Soft[str | bool] = None
+    willRetry: Soft[str | bool] = None
+    result: Soft[CompactionResult] = None
+
+    def metadata(self) -> dict[str, JsonValue]:
+        """Compact, summary-free metadata for diagnostics and phase events."""
+        counts = (self.result or CompactionResult()).model_dump(exclude={"usage"}, exclude_none=True)
+        flags = self.model_dump(include={"reason", "aborted", "willRetry"}, exclude_none=True)
+        return {"phase": self.type.removeprefix("compaction_"), **counts, **flags}
+
+
+PiEvent = Annotated[Bare | SystemPrompt | ProviderRequest | ProviderResponse | StreamMetaEvent | HostEvent
+                     | MessageEvent | ToolEvent | Compaction, Field(discriminator="type")]
+EVENT: TypeAdapter[PiEvent] = TypeAdapter(PiEvent)
+
+
+class Text(Wire):
+    text: str
+
+
+_TEXT_BLOCKS = TypeAdapter(list[Text])
+
+
+def tool_output(result: JsonValue) -> str:
+    """Pi's model-visible tool text: text blocks joined by newlines, never ``details``."""
+    content = result.get("content") if isinstance(result, dict) else result
     try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
+        return "\n".join(block.text for block in _TEXT_BLOCKS.validate_python(content))
+    except ValidationError:
+        return content if isinstance(content, str) else "" if content is None else json.dumps(content,
+                                                                                               ensure_ascii=False)
 
 
-def _admit_label(value: object, *, max_chars: int = 128) -> str | None:
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip()
-    if not cleaned or len(cleaned) > max_chars or has_unicode_controls(cleaned):
-        return None
-    return cleaned
+def tool_exit_code(result: JsonValue) -> int | None:
+    structured = result.get("structuredContent") if isinstance(result, dict) else None
+    code = structured.get("exit_code") if isinstance(structured, dict) else None
+    return code if type(code) is int else None
 
 
-def _admit_response_metadata(event: Mapping[str, object]) -> dict[str, Any] | None:
-    """Independently admit safe HTTP status and case-insensitive allowlisted response headers."""
-    status = event.get("status")
-    if type(status) is not int or not 100 <= status <= 599:
-        return None
-    headers = event.get("headers")
-    selected: dict[str, str] = {}
-    truncated = False
-    if isinstance(headers, dict):
-        for raw_name, value in headers.items():
-            if not isinstance(raw_name, str) or not isinstance(value, str):
-                continue
-            name = raw_name.lower()
-            if name in _PI_RESPONSE_HEADERS:
-                redacted = redact_structured_text(value)
-                selected[name] = redacted[:512]
-                truncated |= len(redacted) > 512
-    return {"status": status, "headers": selected, **({"headers_truncated": True} if truncated else {})}
+def tool_details(result: JsonValue) -> dict[str, JsonValue]:
+    details = result.get("details") if isinstance(result, dict) else None
+    if not isinstance(details, dict):
+        return {}
+    truncation = details.get("truncation")
+    if isinstance(truncation, dict):
+        details = {**details, "truncation": {k: v for k, v in truncation.items() if k != "content"}}
+    return details
 
 
-def _admit_request_sampling(event: Mapping[str, object]) -> dict[str, Any] | None:
-    """Admit scalar sampling parameters emitted by ``before_provider_request``; never prompts or tools."""
-    raw = event.get("sampling")
-    if not isinstance(raw, dict):
-        return None
-    admitted: dict[str, Any] = {}
-    for key in ("temperature", "top_p"):
-        val = raw.get(key)
-        if _is_finite_number(val):
-            admitted[key] = float(val)
-    for key in ("max_tokens", "top_logprobs"):
-        val = raw.get(key)
-        if type(val) is int and 0 <= val <= _INT64_MAX:
-            admitted[key] = val
-    seed = raw.get("seed")
-    if type(seed) is int and -_INT64_MAX <= seed <= _INT64_MAX:
-        admitted["seed"] = seed
-    logprobs = raw.get("logprobs")
-    if type(logprobs) is bool or (type(logprobs) is int and 0 <= logprobs <= 100):
-        admitted["logprobs"] = logprobs
-    return admitted or None
+def tool_duration(event: ToolEvent) -> float | None:
+    """A validated finite non-negative native ``durationMs`` from the event, result or its details."""
+    sources = [event.result, event.result.get("details")] if isinstance(event.result, dict) else []
+    candidates = [event.durationMs, *(source.get("durationMs") for source in sources if isinstance(source, dict))]
+    return next((value for raw in candidates if (value := _DURATION.validate_python(raw)) is not None), None)
 
 
-def _admit_token_id_list(value: object, *, max_items: int) -> list[int] | None:
-    if not isinstance(value, list) or not value or len(value) > max_items:
-        return None
-    if any(type(item) is not int or not 0 <= item <= _INT64_MAX for item in value):
-        return None
-    return list(value)
+@dataclass(frozen=True)
+class Response:
+    """Independently admitted HTTP status and case-insensitive allowlisted, redacted response headers."""
+
+    status: int
+    headers: dict[str, str]
+    truncated: bool
+
+    @classmethod
+    def admit(cls, event: ProviderResponse) -> Response | None:
+        if event.status is None:
+            return None
+        headers = {name.lower(): redact_structured_text(value) for name, value in (event.headers or {}).items()
+                   if isinstance(value, str) and name.lower() in _HEADERS}
+        return cls(event.status, {name: value[:512] for name, value in headers.items()},
+                   any(len(value) > 512 for value in headers.values()))
+
+    def metadata(self) -> dict[str, JsonValue]:
+        truncated: dict[str, JsonValue] = {"headers_truncated": True} if self.truncated else {}
+        return {"status": self.status, "headers": dict(self.headers), **truncated}
+
+    def generation(self, upstream: str | None) -> dict[str, JsonValue]:
+        """Generation fields; a stream-reported upstream provider outranks the routing headers."""
+        routed = next((label for name in _ROUTING_HEADERS if (label := _LABEL.validate_python(
+            self.headers.get(name))) is not None), None)
+        return {"upstream_provider": upstream or routed, "response_status": self.status,
+                "response_headers": dict(self.headers) or None}
 
 
-def _admit_logprob_item(item: object) -> dict[str, Any] | None:
-    if not isinstance(item, dict):
-        return None
-    token, logprob = item.get("token"), item.get("logprob")
-    if not isinstance(token, str) or not _is_finite_number(logprob):
-        return None
-    entry: dict[str, Any] = {"token": token[:_MAX_LOGPROB_TOKEN_CHARS], "logprob": float(logprob)}
-    raw_top = item.get("top_logprobs")
-    if isinstance(raw_top, list):
-        top = [
-            {"token": cand["token"][:_MAX_LOGPROB_TOKEN_CHARS], "logprob": float(cand["logprob"])}
-            for cand in raw_top[:_MAX_TOP_LOGPROBS]
-            if isinstance(cand, dict) and isinstance(cand.get("token"), str) and _is_finite_number(cand.get("logprob"))
-        ]
-        if top:
-            entry["top_logprobs"] = top
-    return entry
-
-
-def _admit_logprobs(value: object) -> list[dict[str, Any]] | None:
-    if isinstance(value, dict) and isinstance(value.get("content"), list):
-        value = value["content"]
-    if not isinstance(value, list) or not value:
-        return None
-    entries = [admitted for raw in value[:_MAX_LOGPROBS] if (admitted := _admit_logprob_item(raw)) is not None]
-    return entries or None
-
-
-def _enforce_rollout_alignment(meta: dict[str, Any]) -> None:
-    token_ids = meta.get("token_ids")
-    logprobs = meta.get("logprobs")
-    if isinstance(token_ids, list) and isinstance(logprobs, list) and len(token_ids) != len(logprobs):
-        meta.pop("token_ids", None)
-        meta["truncated"] = True
-
-
-def _admit_stream_meta(source: Mapping[str, object]) -> dict[str, Any] | None:
-    """Admit bounded upstream provider and optional RL rollout token_ids/logprobs metadata."""
-    admitted: dict[str, Any] = {}
-    label = _admit_label(source.get("upstream_provider") or source.get("upstreamProvider"))
-    if label is not None:
-        admitted["upstream_provider"] = label
-    prompt_ids = _admit_token_id_list(source.get("prompt_token_ids"), max_items=_MAX_PROMPT_TOKEN_IDS)
-    if prompt_ids is not None:
-        admitted["prompt_token_ids"] = prompt_ids
-    token_ids = _admit_token_id_list(source.get("token_ids"), max_items=_MAX_TOKEN_IDS)
-    if token_ids is not None:
-        admitted["token_ids"] = token_ids
-    logprobs = _admit_logprobs(source.get("logprobs"))
-    if logprobs is not None:
-        admitted["logprobs"] = logprobs
-    _enforce_rollout_alignment(admitted)
-    if source.get("truncated") is True:
-        admitted["truncated"] = True
-    return admitted or None
-
-
-def _resolve_upstream_provider(
-    stream_meta: Mapping[str, Any] | None,
-    response_meta: Mapping[str, Any] | None,
-) -> str | None:
-    if stream_meta and isinstance(stream_meta.get("upstream_provider"), str):
-        return str(stream_meta["upstream_provider"])
-    headers = response_meta.get("headers") if isinstance(response_meta, dict) else None
-    if not isinstance(headers, dict):
-        return None
-    for header in _ROUTING_PROVIDER_HEADERS:
-        label = _admit_label(headers.get(header))
-        if label is not None:
-            return label
-    return None
-
-
-def _is_stream_token_delta(update: object) -> bool:
-    if not isinstance(update, dict):
-        return False
-    update_type, delta = update.get("type"), update.get("delta")
-    return isinstance(update_type, str) and update_type in _STREAM_DELTA_KINDS and isinstance(delta, str) and bool(
-        delta
-    )
-
-
-def extract_reasoning_tokens(usage: Mapping[str, object]) -> int | None:
-    """Extract Pi 1.6.0 ``usage.reasoning`` with fallback to common provider spellings."""
-    candidates: list[object] = [
-        usage.get("reasoning"),
-        usage.get("reasoningTokens"),
-        usage.get("reasoning_tokens"),
-    ]
-    details = usage.get("completion_tokens_details")
-    if isinstance(details, dict):
-        candidates.append(details.get("reasoning_tokens"))
-    for raw in candidates:
-        if type(raw) is int and 0 <= raw <= _INT64_MAX:
-            return raw
-    return None
-
-
-def validated_duration_ms(event: Mapping[str, object], result: object) -> float | None:
-    """Extract a validated finite non-negative native ``durationMs`` from a Pi tool completion."""
-    candidates: list[object] = [event.get("durationMs")]
-    if isinstance(result, dict):
-        candidates.append(result.get("durationMs"))
-        details = result.get("details")
-        if isinstance(details, dict):
-            candidates.append(details.get("durationMs"))
-    for raw in candidates:
-        if _is_finite_number(raw) and 0 <= float(raw) <= _MAX_DURATION_MS:
-            return float(raw)
-    return None
-
-
-def compaction_metadata(event: Mapping[str, object], *, phase: Literal["start", "end"]) -> dict[str, Any]:
-    """Extract compact, summary-free metadata for Pi native compaction diagnostics and phase events."""
-    metadata: dict[str, Any] = {"phase": phase}
-    native = event.get("result")
-    result: dict[str, Any] = native if isinstance(native, dict) else {}
-    for key in ("tokensBefore", "estimatedTokensAfter"):
-        if type(result.get(key)) is int:
-            metadata[key] = result[key]
-    for key in ("reason", "aborted", "willRetry"):
-        if type(event.get(key)) in {str, bool}:
-            metadata[key] = event[key]
-    return metadata
-
-
-def _nonempty_str(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None
-
-
-def _duration_ns(duration_ms: float | None) -> int | None:
-    return (
-        round(float(duration_ms) * 1_000_000)
-        if _is_finite_number(duration_ms) and 0 <= float(duration_ms) <= _MAX_DURATION_MS
-        else None
-    )
-
-
-def _response_status_and_headers(response: Mapping[str, Any] | None) -> tuple[int | None, dict[str, str] | None]:
-    if not isinstance(response, dict):
-        return None, None
-    raw_status = response.get("status")
-    status = raw_status if type(raw_status) is int and 100 <= raw_status <= 599 else None
-    raw_headers = response.get("headers")
-    headers = dict(raw_headers) if isinstance(raw_headers, dict) and raw_headers else None
-    return status, headers
-
-
-class PiWireTracker:
-    """Track per-attempt Pi wire sampling, headers, TTFT, and stream rollout state safely across retries."""
+class WireState:
+    """One generation's sampling, response, TTFT and stream rollout state; each provider attempt resets it."""
 
     def __init__(self) -> None:
-        self._start_mono_ns: int | None = None
-        self._first_token_mono_ns: int | None = None
-        self._pending_sampling: dict[str, Any] | None = None
-        self._active_sampling: dict[str, Any] | None = None
-        self._pending_response: dict[str, Any] | None = None
-        self._active_response: dict[str, Any] | None = None
-        self._pending_stream_meta: dict[str, Any] | None = None
-        self.turn_generation: dict[str, Any] | None = None
+        self.started_ns: int | None = None
+        self.first_token_ns: int | None = None
+        self.sampling: Sampling | None = None
+        self.response: Response | None = None
+        self.last_response: Response | None = None  # the attempt's retry hints survive message_end
+        self.stream: StreamMeta | None = None
+        self.generation: dict[str, JsonValue] | None = None
 
-    def on_request(self, event: Mapping[str, object]) -> None:
-        """Reset pending response/stream state on each provider attempt and admit sampling."""
-        self._pending_sampling = _admit_request_sampling(event)
-        self._pending_response = self._pending_stream_meta = None
+    def request(self, event: ProviderRequest) -> None:
+        self.sampling, self.response, self.last_response, self.stream = event.sampling, None, None, None
 
-    def on_response(self, event: Mapping[str, object]) -> dict[str, Any] | None:
-        """Admit and store safe provider HTTP status and headers."""
-        response = _admit_response_metadata(event)
-        if response is not None:
-            self._pending_response = response
-        return response
+    def assistant_started(self) -> None:
+        self.started_ns, self.first_token_ns, self.stream, self.generation = time.monotonic_ns(), None, None, None
 
-    def on_stream_meta(self, event: Mapping[str, object]) -> None:
-        """Admit stream metadata emitted before assistant ``message_end``."""
-        self._pending_stream_meta = _admit_stream_meta(event)
+    def delta(self, update: Update | None) -> None:
+        """Record the first non-empty streaming delta for TTFT."""
+        if self.started_ns is not None and self.first_token_ns is None and update and update.delta and (
+                update.type in _STREAM_DELTAS):
+            self.first_token_ns = time.monotonic_ns()
 
-    def on_assistant_start(self) -> None:
-        """Promote pending request/response state onto the active generation and clear stale stream meta."""
-        self._start_mono_ns, self._first_token_mono_ns = time.monotonic_ns(), None
-        self._active_sampling, self._pending_sampling = self._pending_sampling, None
-        self._active_response, self._pending_response = self._pending_response, None
-        self._pending_stream_meta = None
-        self.turn_generation = None
+    def finish(self, message: Message, *, duration_ms: float | None, provider: str | None) -> None:
+        """Assemble per-turn generation metadata and unconditionally clear the attempt's wire state."""
+        stream = self.stream.model_dump(exclude_none=True) if self.stream else {}
+        merged = StreamMeta.model_validate({**message.model_dump(include={*_ROLLOUT, "upstream_provider"},
+                                                                 exclude_none=True), **stream})
+        upstream = merged.upstream_provider
+        values: dict[str, JsonValue] = {
+            "duration_ns": None if duration_ms is None else round(duration_ms * 1_000_000), "ttft_ns": self._ttft(),
+            "finish_reason": message.stopReason or None, "response_id": message.responseId or None,
+            "provider_name": provider or None,
+            **(self.response.generation(upstream) if self.response else {"upstream_provider": upstream}),
+            "sampling": self.sampling.model_dump(exclude_none=True) or None if self.sampling else None,
+            **merged.model_dump(include=set(_ROLLOUT), exclude_none=True),
+        }
+        self.started_ns = self.first_token_ns = self.stream = self.sampling = self.response = None
+        self.generation = {key: value for key, value in values.items() if value is not None} or None
 
-    def on_message_update(self, event: Mapping[str, object]) -> None:
-        """Record first non-empty streaming delta timestamp for TTFT."""
-        if (
-            self._start_mono_ns is not None
-            and self._first_token_mono_ns is None
-            and _is_stream_token_delta(event.get("assistantMessageEvent"))
-        ):
-            self._first_token_mono_ns = time.monotonic_ns()
+    def _ttft(self) -> int | None:
+        if self.started_ns is None or self.first_token_ns is None:
+            return None
+        return max(0, self.first_token_ns - self.started_ns)
 
-    def _pop_state(self) -> tuple[int | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
-        ttft_ns = (
-            max(0, self._first_token_mono_ns - self._start_mono_ns)
-            if self._start_mono_ns is not None and self._first_token_mono_ns is not None
-            else None
-        )
-        sampling = self._active_sampling if self._active_sampling is not None else self._pending_sampling
-        response = self._active_response if self._active_response is not None else self._pending_response
-        stream_meta = self._pending_stream_meta
-        self._start_mono_ns = self._first_token_mono_ns = None
-        self._active_sampling = self._pending_sampling = None
-        self._active_response = self._pending_response = self._pending_stream_meta = None
-        return ttft_ns, sampling, response, stream_meta
-
-    def finish_assistant(
-        self, message: Mapping[str, object], *, duration_ms: float | None, provider_name: str | None,
-    ) -> dict[str, Any] | None:
-        """Assemble per-turn generation metadata and unconditionally clear active/pending wire state."""
-        ttft_ns, sampling, response, stream_meta = self._pop_state()
-        merged_stream = {**(_admit_stream_meta(message) or {}), **(stream_meta or {})}
-        _enforce_rollout_alignment(merged_stream)
-        status, headers = _response_status_and_headers(response)
-        items: list[tuple[str, Any]] = [
-            ("duration_ns", _duration_ns(duration_ms)),
-            ("ttft_ns", ttft_ns),
-            ("finish_reason", _nonempty_str(message.get("stopReason"))),
-            ("response_id", _nonempty_str(message.get("responseId"))),
-            ("provider_name", _nonempty_str(provider_name)),
-            ("upstream_provider", _resolve_upstream_provider(merged_stream, response)),
-            ("response_status", status),
-            ("response_headers", headers),
-            ("sampling", dict(sampling) if sampling else None),
-            ("prompt_token_ids", merged_stream.get("prompt_token_ids")),
-            ("token_ids", merged_stream.get("token_ids")),
-            ("logprobs", merged_stream.get("logprobs")),
-            ("truncated", True if merged_stream.get("truncated") is True else None),
-        ]
-        self.turn_generation = {key: value for key, value in items if value is not None} or None
-        return self.turn_generation
-
-    def take_turn_generation(self) -> dict[str, Any] | None:
-        """Consume and clear the pending turn generation dict at ``turn_end``."""
-        generation = self.turn_generation
-        self.turn_generation = None
+    def take_generation(self) -> dict[str, JsonValue] | None:
+        generation, self.generation = self.generation, None
         return generation

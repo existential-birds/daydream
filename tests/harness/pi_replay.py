@@ -1,10 +1,4 @@
-"""Shared Pi mock-process builder.
-
-Mirrors :mod:`tests.harness.codex_replay`, differing only in the subprocess
-shape the backend drives: Pi's prompt travels through a positional @file attachment (not stdin like
-Codex), so ``PiBackend.execute`` opens the process with ``stdin=DEVNULL`` and
-never writes, and the mock sets ``stdin=None`` accordingly.
-"""
+"""Pi mock processes: the prompt travels as an @file attachment, so stdin is None."""
 
 from pathlib import Path
 

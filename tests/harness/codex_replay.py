@@ -1,16 +1,8 @@
-"""Shared Codex mock-process builder.
-
-The returned ``MagicMock`` reproduces the
-exact ``stdout``/``stdin``/``wait``/``returncode``/``terminate``/``kill`` shape
-that ``CodexBackend.execute`` drives via
-``daydream.backends.driver.asyncio.create_subprocess_exec``.
-"""
+"""Codex mock processes: the prompt is written to stdin."""
 
 from pathlib import Path
 
-from tests.harness.process_replay import (
-    bind_replay,
-)
+from tests.harness.process_replay import bind_replay
 
 FIXTURES_DIR = Path(__file__).parent.parent / "fixtures" / "codex_jsonl"
 

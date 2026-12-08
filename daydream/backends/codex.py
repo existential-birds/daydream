@@ -12,12 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
-from collections.abc import AsyncGenerator, Iterator
-from contextlib import AsyncExitStack, aclosing, contextmanager
+from contextlib import AsyncExitStack, aclosing
 from functools import partial
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 from daydream.backends import (
     AgentEvent,
@@ -25,20 +22,23 @@ from daydream.backends import (
     BackendCapabilities,
     BackendExecutionInput,
     CodexSettings,
-    ContinuationToken,
     InputTransport,
     RequestControls,
     RequestEvent,
-    ResultEvent,
 )
 from daydream.backends.codex_stream import CodexCodec, CodexError, CodexLifecycleError
 from daydream.backends.driver import SpawnSpec, SubprocessJsonlDriver, selection_identity
 from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint, exempt_loopback_from_proxy
 from daydream.backends.lifecycle import current_lifecycle
+from daydream.backends.wire import private_file
 from daydream.config import DEFAULT_CODEX_MODEL
 from daydream.disposable_checkout import DisposableCheckouts, isolated_child_environment, rebind_source_paths
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+    from pathlib import Path
 
 __all__ = ["CodexBackend", "CodexError", "CodexLifecycleError"]
 # The child reads this attempt's callback secret from its environment, never from argv or a prompt.
@@ -53,10 +53,8 @@ class CodexBackend:
 
     def __init__(self, model: str | None, *, reasoning_effort: str | None = None,
                  execution_input: BackendExecutionInput) -> None:
-        self.model = model or DEFAULT_CODEX_MODEL
-        self.reasoning_effort = reasoning_effort
-        self._execution = execution_input
-        settings = execution_input.settings
+        self.model, self.reasoning_effort = model or DEFAULT_CODEX_MODEL, reasoning_effort
+        self._execution, settings = execution_input, execution_input.settings
         self._settings = settings if isinstance(settings, CodexSettings) else CodexSettings()
         self.capabilities = BackendCapabilities(host_tools=True, fanout_concurrency=execution_input.fanout_concurrency,
                                                 retry=execution_input.retry_policy)
@@ -84,22 +82,18 @@ class CodexBackend:
                 binding.configure_schema(request.schema)
                 host = await stack.enter_async_context(binding.attempt(partial(McpHostEndpoint, native_owner="Codex")))
             checkout = await self._checkout(stack, cwd, request)
-            schema_path = None if host is not None or request.schema is None else stack.enter_context(
-                _schema_file(request.schema))
-            request_event, spec = await self._prepare(cwd, checkout, request, host, schema_path)
+            schema = None if host is not None or request.schema is None else private_file(
+                stack, json.dumps(request.schema, separators=(",", ":")) + "\n", prefix="daydream-schema-",
+                suffix=".json")
+            request_event, spec = await self._prepare(cwd, checkout, request, host, schema)
             yield request_event
-            codec = CodexCodec(spec, self._settings, idle_s=self._execution.stream_idle_timeout_s, host=host,
-                                result=partial(self._result, request, isolated=checkout is not None))
+            # A disposable checkout is deleted and an ephemeral thread never stored: neither can resume.
+            codec = CodexCodec(spec, self._settings, idle_s=self._execution.stream_idle_timeout_s,
+                                host=host, resumable=request.persist_session and checkout is None)
             # The process is reaped before its endpoint's transport is released.
             stream = await stack.enter_async_context(aclosing(self._driver.run(codec)))
             async for event in stream:
                 yield event
-
-    def _result(self, request: AgentRequest, thread_id: str | None, *, isolated: bool) -> ResultEvent:
-        # A disposable checkout is deleted and an ephemeral thread never stored: neither can resume.
-        resumable = request.persist_session and thread_id and not isolated
-        token = ContinuationToken("codex", {"thread_id": thread_id}) if resumable else None
-        return ResultEvent(structured_output=None, continuation=token, model_name=self.model, session_id=thread_id)
 
     async def _checkout(self, stack: AsyncExitStack, cwd: Path, request: AgentRequest) -> Path | None:
         """Hold a shared disposable checkout for a read-only turn at a worktree root."""
@@ -116,8 +110,8 @@ class CodexBackend:
         except (GitError, OSError) as exc:
             raise CodexError("failed to create disposable read-only checkout") from exc
 
-    async def _prepare(self, cwd: Path, checkout: Path | None, request: AgentRequest,
-                       host: McpHostEndpoint | None, schema_path: str | None) -> tuple[RequestEvent, SpawnSpec]:
+    async def _prepare(self, cwd: Path, checkout: Path | None, request: AgentRequest, host: McpHostEndpoint | None,
+                       schema: Path | None) -> tuple[RequestEvent, SpawnSpec]:
         prompt, instructions, environment = request.prompt, request.instructions, self._execution.child_environment()
         if checkout is not None:
             # No spelling of the caller's source path reaches the isolated child's stdin.
@@ -130,13 +124,12 @@ class CodexBackend:
                 "read-only" if request.read_only else "danger-full-access", "--cd", str(checkout or cwd),
                 *(["--ephemeral"] if not request.persist_session else []),
                 *(["-c", f'model_reasoning_effort="{self.reasoning_effort}"'] if self.reasoning_effort else []),
-                *(["--output-schema", schema_path] if schema_path else [])]
+                *(["--output-schema", str(schema)] if schema else [])]
         if host is not None:
             argv += _host_overrides(host, instructions)
             environment[_HOST_TOKEN_ENV] = host.token
             exempt_loopback_from_proxy(environment)  # a proxy must never see the callback or its secret
-        if resumed is not None:
-            argv += ["resume", resumed]
+        argv += ["resume", resumed] if resumed is not None else []
         controls = RequestControls(
             "codex", read_only=request.read_only, persist_session=request.persist_session,
             resumed=resumed is not None, native_schema=None if request.schema is None else False,
@@ -171,17 +164,3 @@ def _host_overrides(host: McpHostEndpoint, instructions: str | None) -> list[str
         overrides.append("developer_instructions=" + json.dumps(instructions, ensure_ascii=False).replace(
             "\x7f", "\\u007f"))
     return [part for override in overrides for part in ("-c", override)]
-
-
-@contextmanager
-def _schema_file(schema: dict[str, Any]) -> Iterator[str]:
-    """A temporary ``--output-schema`` file, removed after the child exits."""
-    handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json",  # noqa: SIM115
-                                         prefix="daydream-schema-", delete=False)
-    try:
-        with handle:
-            json.dump(schema, handle, separators=(",", ":"))
-            handle.write("\n")
-        yield handle.name
-    finally:
-        Path(handle.name).unlink(missing_ok=True)
