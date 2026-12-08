@@ -17,7 +17,8 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from daydream_improve.models import AssemblyIssue, EffortTier, Finding, ReconCommand
+    from daydream_improve.models import EffortTier, Finding, ReconCommand
+    from daydream_improve.outcomes import AssemblyIssue
 
 PLAYBOOKS: dict[str, str] = {
     "correctness": """## Correctness / Bugs

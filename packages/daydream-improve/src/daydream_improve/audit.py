@@ -40,24 +40,23 @@ from daydream_improve.models import (
     AuditFinding,
     AuditFindings,
     Finding,
-    Rejection,
     VetVerdict,
     VetVerdicts,
-    digest,
     member_id,
-    normalize_title,
 )
+from daydream_improve.outcomes import Rejection
 from daydream_improve.plans import save_index
 from daydream_improve.prompts import build_audit_prompt, build_vet_prompt
 from daydream_improve.recon import read_source
 from daydream_improve.state import fanout_phase
+from daydream_improve.work_packages import package
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from daydream.backends import Backend
-    from daydream.system1 import Decided
-    from daydream_improve.recon import PartitionGroup
+    from daydream.system1 import Decided, GateThresholds
+    from daydream_improve.coverage import PartitionGroup
     from daydream_improve.state import ImproveState
 
 _EVIDENCE = re.compile(r"^`?(.+?):(\d+)(?::(\d+))?(?:`|\b)")
@@ -65,8 +64,6 @@ _REUSE_TARGET = re.compile(r"^(?:repo:[^#\s]+#\S+|stdlib:\S+|dep:[^:\s]+:\S+)$")
 MANIFEST_INLINE_MAX_BYTES = 8192
 MANIFEST_MAX_BYTES = 1_048_576
 VET_BATCH_MAX_FINDINGS = 20
-PACKAGE_MAX_MEMBERS = 5
-PACKAGE_MAX_PATHS = 8
 _CORRECTABLE = ("impact", "effort", "risk", "confidence", "path", "line", "maintenance_signals", "change_shape",
                 "provenance")
 
@@ -95,14 +92,15 @@ def ground(raw: AuditFinding, category: str, state: ImproveState) -> Finding | N
     paths = _evidence_paths(state.audit_repo, raw.evidence)
     if paths is None:
         return None
-    partitions = sorted(state.coverage.partitions if state.coverage else (), key=lambda part: -len(part.root))
+    coverage = state.recon.coverage
+    partitions = sorted(coverage.partitions if coverage else (), key=lambda part: -len(part.root))
     owner = next((part.name for part in partitions if part.root == "." or paths[0].startswith(f"{part.root}/")), None)
     base = raw.model_copy(update={
         "category": category, "reuse_target": _reuse_target(raw.reuse_target),
         "maintenance_signals": list(dict.fromkeys(raw.maintenance_signals)),
         "provenance": raw.provenance if state.focus == "branch" else None})
     identity = member_id(base)
-    services = [service.name for service in state.services if any(service.contains(path) for path in paths)]
+    services = [service.name for service in state.recon.services if any(service.contains(path) for path in paths)]
     return Finding(**base.model_dump(), id=identity, member_ids=[identity], partition=owner, services=services)
 
 
@@ -112,7 +110,7 @@ def _manifest(state: ImproveState, group: PartitionGroup, deleted: frozenset[str
     candidates = [path for path in files if path not in deleted and not (repo / path).is_file()]
     references = {entry.path: entry.digest for entry in snapshot_index_paths(repo, candidates)
                   if isinstance(entry, GitlinkPath)}
-    state.submodules.update(references)
+    state.recon.submodules.update(references)
     for path in files:
         if (not git_observed_path_is_confined(repo, path, allow_leaf_symlink=True)
                 or not (repo / path).resolve().is_relative_to(repo.resolve())
@@ -146,12 +144,12 @@ def _prepare_manifests(state: ImproveState, spill: Path, inputs: Path) -> dict[s
     """Each group's sanctioned descriptor file, or the error that fails only that group's assignments."""
     deletions: set[str] = set()
     surviving: set[str] = set()
-    for path, block in iter_diff_blocks(state.branch_diff or ""):
+    for path, block in iter_diff_blocks(state.recon.branch_diff or ""):
         removed = "\n+++ /dev/null\n" in block or "\ndeleted file mode " in block
         (deletions if removed else surviving).add(path)
     deleted = frozenset(deletions - surviving)  # a type change also emits a surviving block
     prepared: dict[str, Path | str] = {}
-    for group in state.groups:
+    for group in state.recon.groups:
         try:
             manifest = _manifest(state, group, deleted, spill)
         except Exception as exc:  # noqa: BLE001 - fails only this group's assignments
@@ -172,7 +170,7 @@ def _scope_note(state: ImproveState, group: PartitionGroup) -> str:
     if state.focus == "branch":
         note += ("\nThis is a branch-focused audit. Limit findings to the changed-file scope above. Tag every finding "
                  '`provenance: "introduced"` when the supplied diff is evidence that the branch introduced it; '
-                 f'otherwise `provenance: "inherited"`.\nMerge-base diff:\n```diff\n{state.branch_diff}\n```')
+                 f'otherwise `provenance: "inherited"`.\nMerge-base diff:\n```diff\n{state.recon.branch_diff}\n```')
     return note
 
 
@@ -210,27 +208,10 @@ def _cap(findings: list[Finding], limit: int | None, counts: dict[str, int]) -> 
     return ordered[:limit]
 
 
-async def step_audit(state: ImproveState) -> Stop | None:
-    """Fan out every category over every owned group, then keep grounded, tier-eligible findings."""
-    focus = state.focus  # a single-category focus narrows the audit; otherwise the tier's categories, else all
-    state.categories = (focus,) if focus in {"security", "performance", "tests"} else (
-        state.tier.categories or AUDIT_CATEGORIES)
-    assignments = [(category, group) for category in state.categories for group in state.groups]
-    backend = state.session.backend_for("audit")
-    with (tempfile.TemporaryDirectory(prefix=".daydream-audit-inputs-", dir=state.audit_repo) as spill,
-          tempfile.TemporaryDirectory(prefix="primary-inputs-", dir=state.improve_dir) as inputs):
-        descriptors = _prepare_manifests(state, Path(spill), Path(inputs))
-        jobs = [(f"audit-{category}-{group.name}", partial(_audit, state, backend, category, group,
-                                                           descriptors[group.name])) for category, group in assignments]
-        results = await fanout_phase(DaydreamPhase.AUDIT, jobs,
-                                     limit=effective_fanout_concurrency(state.tier.max_concurrency, backend))
-    state.failed_assignments = {f"{category}:{group.name}": result
-                                for (category, group), result in zip(assignments, results, strict=True)
-                                if isinstance(result, str)}
-    assert state.coverage is not None  # recon planned coverage before any audit
-    state.write("coverage.json", state.coverage.ledger(state.categories, state.failed_assignments, state.submodules),
-                phase=DaydreamPhase.AUDIT)
-    counts = state.counts
+def _grounded(state: ImproveState, assignments: list[tuple[str, PartitionGroup]],
+              results: Sequence[list[AuditFinding] | str]) -> list[Finding]:
+    """Grounded, tier-eligible findings, capped per group first so one noisy group cannot take the budget."""
+    counts = state.result.counts
     counts.update(discarded_no_evidence=0, dropped_low_confidence=0, dropped_by_cap=0)
     per_group: dict[str, list[Finding]] = defaultdict(list)
     seen: set[str] = set()
@@ -244,15 +225,38 @@ async def step_audit(state: ImproveState) -> Stop | None:
             elif finding.id not in seen:  # lenses can rediscover one defect; the first assignment keeps it
                 seen.add(finding.id)
                 per_group[group.name].append(finding)
-    # Cap per group first so one noisy group cannot consume the whole tier budget.
-    state.findings = _cap([finding for group in state.groups
-                           for finding in _cap(per_group[group.name], state.tier.max_findings, counts)],
-                          state.tier.max_findings, counts)
-    state.write("audit-findings.json", {"categories_run": list(state.categories),
-                                        "failed": dict(sorted(state.failed_assignments.items())),
-                                        "findings": [finding.model_dump() for finding in state.findings]},
+    limit = state.tier.max_findings
+    return _cap([kept for group in state.recon.groups for kept in _cap(per_group[group.name], limit, counts)],
+                limit, counts)
+
+
+async def step_audit(state: ImproveState) -> Stop | None:
+    """Fan out every category over every owned group, then keep grounded, tier-eligible findings."""
+    focus, result, recon = state.focus, state.result, state.recon
+    # A single-category focus narrows the audit; otherwise the tier's categories, else all.
+    result.categories = (focus,) if focus in {"security", "performance", "tests"} else (
+        state.tier.categories or AUDIT_CATEGORIES)
+    assignments = [(category, group) for category in result.categories for group in recon.groups]
+    backend = state.session.backend_for("audit")
+    with (tempfile.TemporaryDirectory(prefix=".daydream-audit-inputs-", dir=state.audit_repo) as spill,
+          tempfile.TemporaryDirectory(prefix="primary-inputs-", dir=state.improve_dir) as inputs):
+        descriptors = _prepare_manifests(state, Path(spill), Path(inputs))
+        jobs = [(f"audit-{category}-{group.name}", partial(_audit, state, backend, category, group,
+                                                           descriptors[group.name])) for category, group in assignments]
+        results = await fanout_phase(DaydreamPhase.AUDIT, jobs,
+                                     limit=effective_fanout_concurrency(state.tier.max_concurrency, backend))
+    result.failed_assignments = {f"{category}:{group.name}": outcome
+                                 for (category, group), outcome in zip(assignments, results, strict=True)
+                                 if isinstance(outcome, str)}
+    assert recon.coverage is not None  # recon planned coverage before any audit
+    state.write("coverage.json", recon.coverage.ledger(result.categories, result.failed_assignments, recon.submodules),
                 phase=DaydreamPhase.AUDIT)
-    if assignments and len(state.failed_assignments) == len(assignments):
+    result.findings = _grounded(state, assignments, results)
+    state.write("audit-findings.json", {"categories_run": list(result.categories),
+                                        "failed": dict(sorted(result.failed_assignments.items())),
+                                        "findings": [finding.model_dump() for finding in result.findings]},
+                phase=DaydreamPhase.AUDIT)
+    if assignments and len(result.failed_assignments) == len(assignments):
         print_error(console, "Improve audit failed", "every audit assignment failed")
         return Stop(1)
     return None
@@ -282,6 +286,18 @@ def _triage_key(decided: Decided | None, index: int) -> tuple[float, float, int]
     return (-(2.0 if impact is None else impact.score), 0.5 if noise is None else noise, index)
 
 
+def _prefiltered(finding: Finding, decided: Decided | None, gates: GateThresholds) -> dict[str, Any] | None:
+    """The opt-in prefilter's record of clear noise with minimal impact; ``None`` keeps the candidate."""
+    noise = None if decided is None else decided.noul("speculative_noise")
+    impact = None if decided is None else decided.score("concrete_impact")
+    if (decided is None or not gates.improve_prefilter or noise is None or impact is None
+            or noise < gates.improve_reject_threshold or impact.score > PREFILTER_IMPACT_MAX):
+        return None
+    return {"id": finding.id, "title": finding.title, "path": finding.path, "p_noise": round(noise, 4),
+            "concrete_impact": round(impact.score, 4), "threshold": gates.improve_reject_threshold,
+            "model": decided.response.model}
+
+
 async def triage(state: ImproveState, candidates: list[Finding]) -> list[Finding]:
     """System 1 orders candidates for vetting; the opt-in prefilter records clear noise and never vets it.
 
@@ -291,7 +307,7 @@ async def triage(state: ImproveState, candidates: list[Finding]) -> list[Finding
     ready = client.with_remaining_budget() if client is not None else None
     if ready is None:
         return candidates
-    repo, gates = state.audit_repo, ready.config.gates
+    repo = state.audit_repo
     async with phase_scope(DaydreamPhase.VET, stage="system1-vet-triage"):
         states = await anyio.to_thread.run_sync(lambda: [{
             **finding.model_dump(include={"category", "title", "path", "line", "confidence", "body", "evidence"}),
@@ -302,18 +318,13 @@ async def triage(state: ImproveState, candidates: list[Finding]) -> list[Finding
     keyed, prefiltered = [], []
     for index, (finding, outcome) in enumerate(zip(candidates, outcomes, strict=True)):
         decided = usable(outcome)
-        noise = None if decided is None else decided.noul("speculative_noise")
-        impact = None if decided is None else decided.score("concrete_impact")
-        if (decided is not None and gates.improve_prefilter and noise is not None and impact is not None
-                and noise >= gates.improve_reject_threshold and impact.score <= PREFILTER_IMPACT_MAX):
-            prefiltered.append({"id": finding.id, "title": finding.title, "path": finding.path,
-                                "p_noise": round(noise, 4), "concrete_impact": round(impact.score, 4),
-                                "threshold": gates.improve_reject_threshold, "model": decided.response.model})
+        if (entry := _prefiltered(finding, decided, ready.config.gates)) is not None:
+            prefiltered.append(entry)
         else:
             keyed.append((_triage_key(decided, index), finding))
     if prefiltered:
         state.write("vet-system1-prefilter.json", {"prefiltered": prefiltered}, phase=DaydreamPhase.VET)
-    state.counts["system1_prefiltered"] = len(prefiltered)
+    state.result.counts["system1_prefiltered"] = len(prefiltered)
     return [finding for _, finding in sorted(keyed, key=lambda item: item[0])]
 
 
@@ -363,7 +374,7 @@ def _apply(state: ImproveState, batch: Sequence[Finding], output: object) -> tup
 async def _vet(state: ImproveState, backend: Backend, batch: list[Finding]) -> tuple[list[Finding], list[Rejection],
                                                                                       bool]:
     prompt = build_vet_prompt(strategy=state.strategy("improve.vetting"), findings=batch, cwd=state.audit_repo,
-                              branch_diff=state.branch_diff if state.focus == "branch" else None)
+                              branch_diff=state.recon.branch_diff if state.focus == "branch" else None)
     output = (await run_agent(backend, state.audit_repo, prompt, phase=DaydreamPhase.VET,
                               output_schema=strict_model_schema(VetVerdicts), read_only=True,
                               persist_session=False)).output
@@ -372,9 +383,9 @@ async def _vet(state: ImproveState, backend: Backend, batch: list[Finding]) -> t
 
 async def step_vet(state: ImproveState) -> Stop | None:
     """Re-verify every new candidate in bounded per-category batches and persist confirmed rejections."""
-    previous = {rejection.id for rejection in state.index.rejected}
-    candidates = [finding for finding in state.findings if finding.id not in previous]
-    state.counts["previously_rejected"] = len(state.findings) - len(candidates)
+    previous = {rejection.id for rejection in state.result.index.rejected}
+    candidates = [finding for finding in state.result.findings if finding.id not in previous]
+    state.result.counts["previously_rejected"] = len(state.result.findings) - len(candidates)
     candidates = await triage(state, candidates)
     by_category: dict[str, list[Finding]] = defaultdict(list)
     for finding in candidates:
@@ -389,73 +400,14 @@ async def step_vet(state: ImproveState) -> Stop | None:
         limit=effective_fanout_concurrency(state.tier.max_concurrency, backend), incomplete=lambda result: result[2])
     kept = [finding for result in results if not isinstance(result, str) for finding in result[0]]
     rejected = [entry for result in results if not isinstance(result, str) for entry in result[1]]
-    state.index = state.index.model_copy(update={"rejected": [*state.index.rejected, *rejected]})
+    state.result.index = state.result.index.model_copy(update={"rejected": [*state.result.index.rejected, *rejected]})
     if rejected:
         save_index(state)
-    state.findings = sorted(package(kept), key=Finding.rank)
-    state.counts.update(rejected=len(rejected), undecided=len(candidates) - len(kept) - len(rejected))
-    state.write("vetted-findings.json", {"findings": [finding.model_dump() for finding in state.findings]},
+    state.result.findings = sorted(package(kept), key=Finding.rank)
+    state.result.counts.update(rejected=len(rejected), undecided=len(candidates) - len(kept) - len(rejected))
+    state.write("vetted-findings.json", {"findings": [finding.model_dump() for finding in state.result.findings]},
                 phase=DaydreamPhase.VET)
-    if candidates and state.counts["undecided"] == len(candidates):
+    if candidates and state.result.counts["undecided"] == len(candidates):
         print_error(console, "Improve vetting failed", "no audit finding received a usable vet verdict")
         return Stop(1)
     return None
-
-
-def _bigrams(title: str) -> set[str]:
-    text = normalize_title(title)
-    return {text[i:i + 2] for i in range(len(text) - 1)} if len(text) > 1 else {text} - {""}
-
-
-def _compatible(left: Finding, right: Finding) -> bool:
-    """Two findings form one coherent implementation unit: one reuse migration, or a corroborated similar title."""
-    if left.reuse_target and right.reuse_target:
-        return left.reuse_target.casefold() == right.reuse_target.casefold()
-    a, b = _bigrams(left.title), _bigrams(right.title)
-    similarity = len(a & b) / len(a | b) if a and b else 0.0
-    corroborated = left.path == right.path or bool(set(left.maintenance_signals) & set(right.maintenance_signals))
-    localities = {*left.services, left.partition} - {None}, {*right.services, right.partition} - {None}
-    distinct = bool(localities[0] and localities[1] and not localities[0] & localities[1])
-    if left.category == right.category and similarity >= 0.5:
-        return corroborated or distinct
-    return similarity >= 0.7 and corroborated
-
-
-def _merge(members: list[Finding]) -> Finding:
-    """One package: the strongest member's prose, conservative axes, and every member's identity."""
-    lead = members[0]
-    if len(members) == 1:
-        return lead
-    order = {"LOW": 0, "MED": 1, "HIGH": 2}
-    shapes = {member.change_shape for member in members}
-    shape = next(iter(shapes)) if len(shapes) == 1 else next(
-        (candidate for candidate in ("additive", "unknown", "neutral") if candidate in shapes), "consolidate")
-    units = sum({"S": 1, "M": 2, "L": 3}[member.effort] for member in members)
-    targets = {member.reuse_target for member in members} - {None}
-    locations = "\n".join(f"- `{member.path}:{member.line}` — {member.title}" for member in members)
-    member_ids = sorted(identity for member in members for identity in member.member_ids)
-    return lead.model_copy(update={
-        "id": "p-" + digest(member_ids)[:40], "member_ids": member_ids,
-        "body": f"{lead.body.rstrip()}\n\nCombined work-package locations:\n{locations}",
-        "evidence": sorted({entry for member in members for entry in member.evidence}),
-        "services": sorted({service for member in members for service in member.services}),
-        "maintenance_signals": sorted({signal for member in members for signal in member.maintenance_signals}),
-        "reuse_target": next(iter(targets)) if len(targets) == 1 else None, "change_shape": shape,
-        "impact": max((member.impact for member in members), key=order.__getitem__),
-        "risk": max((member.risk for member in members), key=order.__getitem__),
-        "confidence": min((member.confidence for member in members), key=order.__getitem__),
-        "effort": "S" if units <= 1 else "M" if units <= 3 else "L"})
-
-
-def package(findings: Sequence[Finding]) -> list[Finding]:
-    """Issue-sized work packages: each member is compatible with every other, never transitively bridged."""
-    groups: list[list[Finding]] = []
-    for finding in sorted(findings, key=lambda item: (*item.rank(), item.id)):
-        target = next((group for group in groups if len(group) < PACKAGE_MAX_MEMBERS
-                       and len({member.path for member in [*group, finding]}) <= PACKAGE_MAX_PATHS
-                       and all(_compatible(finding, member) for member in group)), None)
-        if target is None:
-            groups.append([finding])
-        else:
-            target.append(finding)
-    return [_merge(group) for group in groups]

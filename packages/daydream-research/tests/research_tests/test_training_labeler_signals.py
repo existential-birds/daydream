@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from daydream_research.training.labeler_signals import (
-    CommentResolutionSignal,
+from daydream_research.training.applied_signals import (
     LocalCommitAppliedSignal,
-    comment_resolution_signal,
     fix_applied_signal,
     local_commit_applied_signal,
+)
+from daydream_research.training.labeler_signals import (
+    CommentResolutionSignal,
+    comment_resolution_signal,
     per_finding_resolution_signal,
     pr_link_signal,
     pr_merge_signal,
@@ -20,15 +21,19 @@ from daydream.review_publish.models import DAYDREAM_FOOTER, DEFAULT_RENDERERS, P
 from daydream.review_publish.publish import ReviewSubmission, review_body
 from tests.harness.trajectory import diff_adding
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+    from pathlib import Path
 
-def _fake_gh_responder(responses: Any) -> Any:
-    def responder(repo: Any, endpoint: Any, **kwargs: Any) -> Any:
+
+def _fake_gh_responder(responses: Mapping[tuple[str, str], object]) -> Callable[..., object]:
+    def responder(repo: str, endpoint: str, **_kwargs: object) -> object:
         return responses[(repo, endpoint)]
 
     return responder
 
 
-def _row(**overrides: Any) -> dict[str, Any]:
+def _row(**overrides: object) -> dict[str, Any]:
     """Captured labeler inputs; callers supply the recommendation and branches."""
     return {"repo_slug": "org/repo", "head_sha": "abc", "recommended_patch": "", **overrides}
 
@@ -67,9 +72,9 @@ def test_fix_applied_signal_without_matching_changes(
         row,
         changed_files=["app.py"],
         repo_clone=tmp_path,
-        diff_fetcher=lambda repo, base, head: files,
-        commits_in_window_fetcher=lambda repo, base, head: commits,
-        file_at_fetcher=lambda repo, path, sha: "",
+        diff_fetcher=lambda _repo, _base, _head: files,
+        commits_in_window_fetcher=lambda _repo, _base, _head: commits,
+        file_at_fetcher=lambda _repo, _path, _sha: "",
     )
     assert sig.verdict == verdict
 
@@ -94,9 +99,9 @@ def test_fix_applied_signal_50pct_hunk_threshold(tmp_path: Path) -> None:
         row,
         changed_files=["app.py"],
         repo_clone=tmp_path,
-        diff_fetcher=lambda repo, base, head: ["app.py"],
-        commits_in_window_fetcher=lambda repo, base, head: ["c1"],
-        file_at_fetcher=lambda repo, path, sha: "foo = 1\nbar = 2\n",
+        diff_fetcher=lambda _repo, _base, _head: ["app.py"],
+        commits_in_window_fetcher=lambda _repo, _base, _head: ["c1"],
+        file_at_fetcher=lambda _repo, _path, _sha: "foo = 1\nbar = 2\n",
     )
     assert sig.verdict == "applied"
     assert sig.hunks_applied == 2
@@ -112,7 +117,7 @@ def test_local_commit_applied_signal_unreadable_window_returns_unknown(tmp_path:
         row,
         repo_clone=tmp_path,
         commits_since_fetcher=lambda _repo, _branch, _since_sha: None,
-        file_at_fetcher=lambda repo, path, sha: "",
+        file_at_fetcher=lambda _repo, _path, _sha: "",
     )
     assert sig == LocalCommitAppliedSignal(verdict="unknown")
     # No recommended hunks means no applied change; an empty search must not vacuously prove success.
@@ -121,7 +126,7 @@ def test_local_commit_applied_signal_unreadable_window_returns_unknown(tmp_path:
         row,
         repo_clone=tmp_path,
         commits_since_fetcher=lambda _repo, _branch, _since_sha: None,
-        file_at_fetcher=lambda repo, path, ref: "anything at all\n",
+        file_at_fetcher=lambda _repo, _path, _ref: "anything at all\n",
     )
     assert sig == LocalCommitAppliedSignal(verdict="unknown")
 
@@ -135,7 +140,7 @@ def test_local_commit_applied_signal_base_branch_fallback(
     row = _row(recommended_patch=diff_adding("foo = 1"), branch="feat/squashed-away", base_branch="main")
     seen_refs: list[str] = []
 
-    def _file_at(repo: Path, path: str, ref: str) -> str:
+    def _file_at(_repo: Path, _path: str, ref: str) -> str:
         seen_refs.append(ref)
         return "existing\nfoo = 1\n" if ref == available_ref else ""
 
@@ -149,9 +154,9 @@ def test_local_commit_applied_signal_base_branch_fallback(
     assert seen_refs == expected_refs
 
 
-def _fake_commits_pulls(pulls: Any) -> Any:
-    # pulls: list returned by repos/{slug}/commits/{sha}/pulls
-    def responder(repo: Any, endpoint: str, **kwargs: Any) -> Any:
+def _fake_commits_pulls(pulls: list[dict[str, Any]]) -> Callable[..., object]:
+    """Answer only repos/{slug}/commits/{sha}/pulls with ``pulls``."""
+    def responder(_repo: str, endpoint: str, **_kwargs: object) -> object:
         assert endpoint == "repos/org/repo/commits/abc123/pulls"
         return pulls
 
@@ -191,36 +196,23 @@ def test_per_finding_resolution_signal_deleted_comment() -> None:
     ]
 
 
-def _comment(
-    cid: int,
-    body: str,
-    in_reply_to: int | None = None,
-    login: str = "alice",
-    assoc: str = "MEMBER",
-    bot: str = "User",
-    created: str = "2026-08-01T00:00:00Z",
-    **extra: Any,
-) -> dict[str, Any]:
-    self_reply = extra.pop("_self", False)
-    comment: dict[str, Any] = {
+def _comment(cid: int, body: str, in_reply_to: int | None = None) -> dict[str, Any]:
+    return {
         "id": cid,
         "in_reply_to_id": in_reply_to,
-        "user": {"login": login, "type": bot},
-        "author_association": assoc,
+        "user": {"login": "alice", "type": "User"},
+        "author_association": "MEMBER",
         "body": body,
-        "created_at": created,
+        "created_at": "2026-08-01T00:00:00Z",
     }
-    if self_reply:
-        comment["is_self_reply"] = True
-    comment.update(extra)
-    return comment
 
 
 def test_pr_merge_signal_legacy_payload_defaults() -> None:
     """A payload without state/draft (cached fixtures) degrades to safe defaults, not 'closed'."""
     gh = _fake_gh_responder({("org/repo", "repos/org/repo/pulls/3"): {"merged": False, "merged_at": None}})
     sig = pr_merge_signal({"pr_repo": "org/repo", "pr_number": 3}, gh_api=gh)
-    assert sig.state == "unknown" and sig.draft is False
+    assert sig.state == "unknown"
+    assert sig.draft is False
 
 
 def test_local_commit_applied_signal_uses_recommended_patch(tmp_path: Path) -> None:

@@ -42,7 +42,7 @@ from daydream_research.training.projection import (
     refuse_posterior_evidence,
     share_caps_report,
 )
-from daydream_research.training.record_evidence import sessions_from_snapshot
+from daydream_research.training.record_evidence import section_value, sessions_from_snapshot
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -90,16 +90,14 @@ class BuildFrozenCorpusConfig:
         if self.holdout_rate < 0 or self.val_rate < 0 or self.holdout_rate + self.val_rate > 1:
             raise ValueError("split rates must be nonnegative and sum to at most 1")
         if self.as_of is not None:
-            value = datetime.fromisoformat(self.as_of)
-            if value.tzinfo is None or value.utcoffset() != timedelta(0):
-                raise ValueError("as_of must be a UTC timestamp")
-            object.__setattr__(self, "as_of", value.astimezone(UTC).isoformat())
+            object.__setattr__(self, "as_of", _utc_iso(self.as_of))
 
 
-# Share caps
-
-
-# Projection
+def _utc_iso(as_of: str) -> str:
+    value = datetime.fromisoformat(as_of)
+    if value.tzinfo is None or value.utcoffset() != timedelta(0):
+        raise ValueError("as_of must be a UTC timestamp")
+    return value.astimezone(UTC).isoformat()
 
 
 def _max_valid_at(evidence: Sequence[object], base: str | None) -> str | None:
@@ -112,6 +110,10 @@ def _max_valid_at(evidence: Sequence[object], base: str | None) -> str | None:
     return result
 
 
+def _slug(value: object) -> str:
+    return normalize_repo_slug(value) if isinstance(value, str) else ""
+
+
 def _repo_slugs(frozen: SnapshotRecords, run_ids: Sequence[str]) -> dict[str, str]:
     """Admit every run's repository identity, or refuse the whole projection (C5 exclusions included)."""
     runs = {run["run_id"]: run for run in frozen.runs}
@@ -119,15 +121,11 @@ def _repo_slugs(frozen: SnapshotRecords, run_ids: Sequence[str]) -> dict[str, st
     refusals: list[tuple[str, str]] = []
     excluded = {slug.casefold() for slug in load_exclusion_list()}
     for run_id in run_ids:
-        original_task = runs[run_id]["original_task"]
-        task = original_task["value"] if original_task["status"] == "available" else {}
-        raw_slug = task.get("repository", {}).get("repo_slug")
-        slug = normalize_repo_slug(raw_slug) if isinstance(raw_slug, str) else ""
-        pr_repo = task.get("pr", {}).get("repo")
-        pr_slug = normalize_repo_slug(pr_repo) if isinstance(pr_repo, str) else ""
+        task = section_value(runs[run_id], "original_task") or {}
+        slug = _slug(task.get("repository", {}).get("repo_slug"))
         if not slug:
             refusals.append((run_id, REASON_CODE_REPO_IDENTITY_MISSING))
-        elif slug.casefold() in excluded or pr_slug.casefold() in excluded:
+        elif {slug.casefold(), _slug(task.get("pr", {}).get("repo")).casefold()} & excluded:
             refusals.append((run_id, REASON_CODE_C5_EXCLUDED_REPO))
         else:
             repo_slugs[run_id] = slug
@@ -286,14 +284,10 @@ def _write_outputs(
     _write_artifact(out_dir / "_SUCCESS", b"ok\n")
 
 
-def build_frozen_corpus(config: BuildFrozenCorpusConfig) -> dict[str, Any]:
-    """Project verified snapshot evidence; gate all admission before writing any output.
-
-    IDs use stable host UID identities; source lineage pins captured run/trajectory
-    identity and immutable snapshot membership.
-    """
-    frozen = LocalRecordStore(config.store_dir).read_snapshot(config.snapshot_id)
-    as_of = _pinned_as_of(frozen, config.as_of)
+def _project_snapshot(
+    frozen: SnapshotRecords, config: BuildFrozenCorpusConfig, as_of: str | None
+) -> tuple[list[Record], list[Record]]:
+    """Project every run behind the repository identity gate, sorted by record id and fingerprint."""
     source = frozen.snapshot.get("source") or {}
     sessions = sessions_from_snapshot(frozen)
     repo_slugs = _repo_slugs(frozen, [row["session_id"] for row in sessions])
@@ -303,73 +297,82 @@ def build_frozen_corpus(config: BuildFrozenCorpusConfig) -> dict[str, Any]:
     for row in sessions:
         run_id = row["session_id"]
         observation_ids = {obs["observation_id"] for obs in frozen.eligible_observations if obs["run_id"] == run_id}
+        observation_digests = sorted(
+            member["record_digest"] for member in frozen.snapshot["observations"]
+            if member["identity"] in observation_ids
+        )
         pins = _RunPins(
             config=config,
             as_of=as_of,
             hub_commit=source.get("revision"),
             repo_slug=repo_slugs[run_id],
             run_digest=run_digests[run_id],
-            content_digests=[
-                run_digests[run_id],
-                *sorted(
-                    member["record_digest"]
-                    for member in frozen.snapshot["observations"]
-                    if member["identity"] in observation_ids
-                ),
-            ],
+            content_digests=[run_digests[run_id], *observation_digests],
         )
         run_records, run_adjudication = _project_run(frozen, row, pins)
         records.extend(run_records)
         adjudication.extend(run_adjudication)
     records.sort(key=lambda r: str(r["record_id"]))
     adjudication.sort(key=lambda r: str(r["fingerprint"]))
+    return records, adjudication
 
+
+def _lineage(
+    frozen: SnapshotRecords, config: BuildFrozenCorpusConfig, as_of: str | None, records: list[Record],
+    splits: Mapping[Split, list[Record]], extra: Mapping[str, Any],
+) -> dict[str, Any]:
+    source = frozen.snapshot.get("source") or {}
+    return {
+        "schema_version": "lineage",
+        "source_identity_version": SOURCE_IDENTITY_VERSION,
+        "snapshot_id": config.snapshot_id,
+        "snapshot": {key: value for key, value in frozen.snapshot.items() if key != "diagnostics"},
+        "hub_commit": source.get("revision"),
+        "source_hub_commit": source.get("revision"),
+        "source_repository": source.get("repository"),
+        "content_digests": {
+            f"{kind}/{member['identity']}": member["record_digest"]
+            for kind in ("runs", "observations")
+            for member in frozen.snapshot[kind]
+        },
+        "labeler_policy_version": LABELER_POLICY_VERSION,
+        "reply_classifier_version": REPLY_CLASSIFIER_VERSION,
+        "rubric_schema_version": RUBRIC_SCHEMA_VERSION,
+        "as_of": as_of,
+        # Aggregate only emitted evidence; capped-out records must not advance lineage valid_at.
+        "valid_at": _max_valid_at([cast("Record", rec["lineage"]) for rec in records], as_of),
+        "salt": config.salt,
+        "holdout_rate": config.holdout_rate,
+        "val_rate": config.val_rate,
+        "trajectory_set_hash": hashlib.sha256(
+            "\n".join(sorted({str(r["session_id"]) for r in records})).encode("utf-8")
+        ).hexdigest(),
+        "split_counts": {name: len(split) for name, split in splits.items()},
+        **extra,
+        "exclusion_list_digest": hashlib.sha256(EXCLUSION_PATH.read_bytes()).hexdigest(),
+    }
+
+
+def build_frozen_corpus(config: BuildFrozenCorpusConfig) -> dict[str, Any]:
+    """Project verified snapshot evidence; gate all admission before writing any output.
+
+    IDs use stable host UID identities; source lineage pins captured run/trajectory
+    identity and immutable snapshot membership.
+    """
+    frozen = LocalRecordStore(config.store_dir).read_snapshot(config.snapshot_id)
+    as_of = _pinned_as_of(frozen, config.as_of)
+    records, adjudication = _project_snapshot(frozen, config, as_of)
     exclusions_by_reason = {"non-decisive-adjudication": len(adjudication)}
-    share_caps: dict[str, Any] = {}
+    extra: dict[str, Any] = {}
     share_limits = {name: getattr(config, f"max_{name}_share") for name in SHARE_DIMENSION_NAMES}
     if any(limit is not None for limit in share_limits.values()):
         records, share_exclusions = apply_share_caps(records, share_limits)
         exclusions_by_reason.update({f"share-cap:{k}": n for k, n in share_exclusions.items()})
-        share_caps["share_caps"] = share_caps_report(records, share_exclusions, share_limits)
-
+        extra["share_caps"] = share_caps_report(records, share_exclusions, share_limits)
+    extra.update(adjudication_count=len(adjudication), exclusions_by_reason=dict(sorted(exclusions_by_reason.items())))
     splits = {
         name: [r for r in records if cast("dict[str, Any]", r["lineage"])["split"] == name] for name in SPLIT_FILENAMES
     }
-    _write_outputs(
-        config.out_dir,
-        records,
-        splits,
-        adjudication,
-        {
-            "schema_version": "lineage",
-            "source_identity_version": SOURCE_IDENTITY_VERSION,
-            "snapshot_id": config.snapshot_id,
-            "snapshot": {key: value for key, value in frozen.snapshot.items() if key != "diagnostics"},
-            "hub_commit": source.get("revision"),
-            "source_hub_commit": source.get("revision"),
-            "source_repository": source.get("repository"),
-            "content_digests": {
-                f"{kind}/{member['identity']}": member["record_digest"]
-                for kind in ("runs", "observations")
-                for member in frozen.snapshot[kind]
-            },
-            "labeler_policy_version": LABELER_POLICY_VERSION,
-            "reply_classifier_version": REPLY_CLASSIFIER_VERSION,
-            "rubric_schema_version": RUBRIC_SCHEMA_VERSION,
-            "as_of": as_of,
-            # Aggregate only emitted evidence; capped-out records must not advance lineage valid_at.
-            "valid_at": _max_valid_at([cast("Record", rec["lineage"]) for rec in records], as_of),
-            "salt": config.salt,
-            "holdout_rate": config.holdout_rate,
-            "val_rate": config.val_rate,
-            "trajectory_set_hash": hashlib.sha256(
-                "\n".join(sorted({str(r["session_id"]) for r in records})).encode("utf-8")
-            ).hexdigest(),
-            "split_counts": {name: len(split) for name, split in splits.items()},
-            "exclusions_by_reason": dict(sorted(exclusions_by_reason.items())),
-            **share_caps,
-            "adjudication_count": len(adjudication),
-            "exclusion_list_digest": hashlib.sha256(EXCLUSION_PATH.read_bytes()).hexdigest(),
-        },
-    )
+    lineage = _lineage(frozen, config, as_of, records, splits, extra)
+    _write_outputs(config.out_dir, records, splits, adjudication, lineage)
     return {"emitted": len(records), "adjudication": len(adjudication)}

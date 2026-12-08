@@ -38,10 +38,12 @@ def test_digest_drift_reopens_item_and_missing_digest_fails_closed() -> None:
         "review_required": True,  # e.g. a stored model-suggested label
     }
     fresh = build_queue([_session("s1", "fp-a", "ambiguous", "d" * 64)], prior_observations={record_id_val: prior})
-    assert fresh[0]["status"] == "open" and fresh[0]["prior_disposition"] is None
+    assert fresh[0]["status"] == "open"
+    assert fresh[0]["prior_disposition"] is None
     assert fresh[0]["review_required"] is True  # stored flag propagates to the queue item
     drifted = build_queue([_session("s1", "fp-a", "ambiguous", "e" * 64)], prior_observations={record_id_val: prior})
-    assert drifted[0]["status"] == "reopened" and drifted[0]["prior_disposition"] == "accepted"
+    assert drifted[0]["status"] == "reopened"
+    assert drifted[0]["prior_disposition"] == "accepted"
     assert drifted[0]["review_required"] is True
     auto = dict(prior, role="automatic")
     auto_item = build_queue([_session("s1", "fp-a", "ambiguous", "e" * 64)], prior_observations={record_id_val: auto})

@@ -4,7 +4,7 @@ import hashlib
 from typing import Any
 
 import pytest
-from daydream_research.store import reply_evidence_digest
+from daydream_research.observation import reply_evidence_digest
 from daydream_research.training.adjudication.ledger import canonical_record
 from daydream_research.training.models import record_evidence_digest
 

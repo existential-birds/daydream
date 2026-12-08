@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import pytest
 from daydream_research.store import LocalRecordStore
-from daydream_research.system1_calibration import (
+from daydream_research.system1_calibration import run_shadow_calibration
+from daydream_research.system1_cases import (
     ShadowCase,
     ShadowDataset,
     discover_run_dirs,
     load_shadow_cases_from_runs,
     load_shadow_cases_from_store,
-    run_shadow_calibration,
 )
 
 from daydream.config import DEFAULT_SYSTEM1_MODEL

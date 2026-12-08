@@ -3,19 +3,31 @@
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
-from daydream_research.store import LocalRecordStore, semantic_evidence_digest
+from daydream_research.observation import semantic_evidence_digest
+from daydream_research.store import LocalRecordStore
 from daydream_research.training.corpus import BuildFrozenCorpusConfig
 
 from research_tests.harness.dataset import observation
 from tests.harness.dataset import run_record
 from tests.harness.trajectory import portable_document
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 CAPTURED_AT = "2026-10-04T10:00:00Z"
 VALID_AT = "2026-10-04T11:00:00Z"
 AS_OF = "2026-10-05T00:00:00+00:00"
+
+
+class ProjectionRunFields(TypedDict, total=False):
+    run_id: str
+    dispositions: tuple[str, ...]
+    repo_slug: str | None
+    siblings: int
+    profile: str
+    original_task: object
 
 
 def projection_run(
@@ -25,7 +37,7 @@ def projection_run(
     repo_slug: str | None = "owner/repo-a",
     profile: str = "deep-review",
     siblings: int = 0,
-    **overrides: Any,
+    **overrides: object,
 ) -> dict[str, Any]:
     items = [
         {
@@ -58,9 +70,9 @@ def projection_run(
             "profile_digest": "d" * 64,
         }
     }
-    sections = dict(
-        provenance=provenance,
-        original_task={
+    sections = {
+        "provenance": provenance,
+        "original_task": {
             "status": "available",
             "value": {
                 "analyzed_revision": {
@@ -79,7 +91,7 @@ def projection_run(
                 "untracked_files_included": False,
             },
         },
-        trajectories={
+        "trajectories": {
             "status": "available",
             "value": {
                 "documents": documents,
@@ -88,8 +100,8 @@ def projection_run(
                 "cutoff_at": CAPTURED_AT,
             },
         },
-        findings={"status": "available", "value": {"items": items, "terminal_coverage": None}},
-    )
+        "findings": {"status": "available", "value": {"items": items, "terminal_coverage": None}},
+    }
     return run_record(run_id, **{**sections, **overrides})
 
 
@@ -101,7 +113,7 @@ def append_projection_evidence(
 ) -> None:
     """Append per-host-item judgments to an already committed run."""
     run_id = run["run_id"]
-    for item, disposition in zip(run["findings"]["value"]["items"], dispositions):
+    for item, disposition in zip(run["findings"]["value"]["items"], dispositions, strict=False):
         evidence = (
             [
                 {
@@ -129,23 +141,27 @@ def append_projection_evidence(
         )
 
 
-def seed_projection_store(root: Path, **kwargs: Any) -> LocalRecordStore:
+def seed_projection_store(root: Path, **fields: Unpack[ProjectionRunFields]) -> LocalRecordStore:
     store = LocalRecordStore(root / "records")
-    add_projection_run(store, **kwargs)
+    add_projection_run(store, **fields)
     return store
 
 
-def add_projection_run(store: LocalRecordStore, **kwargs: Any) -> dict[str, Any]:
-    run = projection_run(**kwargs)
+def add_projection_run(store: LocalRecordStore, **fields: Unpack[ProjectionRunFields]) -> dict[str, Any]:
+    run = projection_run(**fields)
     store.commit_run(run)
     append_projection_evidence(
-        store, run, dispositions=kwargs.get("dispositions", ("accepted", "rejected", "ambiguous"))
+        store, run, dispositions=fields.get("dispositions", ("accepted", "rejected", "ambiguous"))
     )
     return run
 
 
-def projection_config(store: LocalRecordStore, root: Path, **kwargs: Any) -> BuildFrozenCorpusConfig:
+def projection_config(
+    store: LocalRecordStore, root: Path, *, out_dir: Path | None = None, as_of: str | None = None,
+    max_repo_share: float | None = None, max_profile_share: float | None = None,
+) -> BuildFrozenCorpusConfig:
     snapshot = store.select_snapshot(observed_before=AS_OF, valid_before=AS_OF)
     return BuildFrozenCorpusConfig(
-        store_dir=store.root, snapshot_id=snapshot["snapshot_id"], out_dir=kwargs.pop("out_dir", root / "out"), **kwargs
+        store_dir=store.root, snapshot_id=snapshot["snapshot_id"], out_dir=out_dir or root / "out", as_of=as_of,
+        max_repo_share=max_repo_share, max_profile_share=max_profile_share,
     )

@@ -3,8 +3,7 @@
 import fcntl
 import hashlib
 import json
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from daydream_research.store import LocalRecordStore
@@ -13,6 +12,11 @@ from daydream.run_record.store import record_name
 from research_tests.harness.cli import cli_main
 from research_tests.harness.dataset import observation
 from tests.harness.dataset import run_record
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from research_tests.harness.dataset_hub import FakeDatasetHub
 
 
 @pytest.fixture(autouse=True)
@@ -57,7 +61,7 @@ def test_dataset_download_rejects_moving_revision_before_network(
 
 
 def test_cli_rival_manifest_commit_preserves_both_record_sets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], dataset_hub: Any,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], dataset_hub: FakeDatasetHub,
 ) -> None:
     hub = dataset_hub
     first = LocalRecordStore(tmp_path / "first")
@@ -69,23 +73,23 @@ def test_cli_rival_manifest_commit_preserves_both_record_sets(
     first.commit_run(run_record("refused", provenance={
         "key": "-----BEGIN PRIVATE KEY-----\nprivate-sensitive-body\n-----END PRIVATE KEY-----"}))
     blocked: list[bool] = []
-    read_bytes = LocalRecordStore._read_bytes
+    read_record = LocalRecordStore.read_record
 
-    def commit_while_publish_reads(store: LocalRecordStore, path: Path) -> bytes:
-        with open(first.root / ".lock", "rb") as lock:
+    def commit_while_publish_reads(store: LocalRecordStore, kind: str, name: str) -> tuple[bytes, dict[str, Any]]:
+        with (first.root / ".lock").open("rb") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 blocked.append(True)
         if not blocked and not (first.root / "runs" / record_name("later")).exists():
             first.commit_run(run_record("later"))
-        return read_bytes(store, path)
+        return read_record(store, kind, name)
 
     def publish_rival() -> None:
         assert cli_main(["dataset", "publish", "--store", str(rival.root)]) == 0
         assert json.loads(capsys.readouterr().out)["published"] == 2
 
-    monkeypatch.setattr(LocalRecordStore, "_read_bytes", commit_while_publish_reads)
+    monkeypatch.setattr(LocalRecordStore, "read_record", commit_while_publish_reads)
     hub.before_commit = publish_rival
     assert cli_main(["dataset", "publish", "--store", str(first.root)]) == 1
     published = json.loads(capsys.readouterr().out)

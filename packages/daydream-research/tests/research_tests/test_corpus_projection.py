@@ -2,12 +2,12 @@
 
 import hashlib
 import json
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jsonschema
 import pytest
-from daydream_research.store import LocalRecordStore, reply_evidence_digest, semantic_evidence_digest
+from daydream_research.observation import reply_evidence_digest, semantic_evidence_digest
+from daydream_research.store import LocalRecordStore
 from daydream_research.training.corpus import BuildFrozenCorpusConfig, build_frozen_corpus
 from daydream_research.training.models import EXCLUSION_PATH
 from daydream_research.training.projection import (
@@ -27,6 +27,9 @@ from research_tests.harness.record_projection import (
     projection_run,
     seed_projection_store,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -117,7 +120,7 @@ def test_cli_build_records_keeps_finding_population_and_lineage(tmp_path: Path) 
     config = projection_config(store, tmp_path)
     assert cli_main(_cli_args(config)) == 0
     rows = _read_jsonl(config.out_dir / "corpus.jsonl")
-    assert len(rows) == 6 and len({row["record_id"] for row in rows}) == 6
+    assert (len(rows), len({row["record_id"] for row in rows})) == (6, 6)
     assert {row["session_id"]: row["lineage"]["repo_slug"] for row in rows} == {
         "sess-a": "owner/repo-a",
         "mixed-case": "OWNER/Repo",
@@ -127,26 +130,21 @@ def test_cli_build_records_keeps_finding_population_and_lineage(tmp_path: Path) 
     }
     assert all(row["task_identity"]["repo_slug"] == row["lineage"]["repo_slug"] for row in rows)
     base_rows = [row for row in rows if row["session_id"] == "sess-a"]
-    assert {row["outcome_label"] for row in base_rows} == {"accepted", "rejected"}
-    assert {row["trajectory_id"] for row in base_rows} == {"sess-a:fix-0"}
-    assert {row["task_segment"] for row in base_rows} == {"seg-0"}
+    assert sorted((row["outcome_label"], row["trajectory_id"], row["task_segment"]) for row in base_rows) == [
+        ("accepted", "sess-a:fix-0", "seg-0"), ("rejected", "sess-a:fix-0", "seg-0")]
     frozen = store.read_snapshot(config.snapshot_id)
     runs = {run["run_id"]: run for run in frozen.runs}
     # Every emitted row conforms to the schema file shipped beside the corpus.
     schema = json.loads((config.out_dir / "schema.json").read_text())
     for row in rows:
         jsonschema.validate(row, schema)
-    for row in rows:
-        run = runs[row["session_id"]]
-        assert row["finding_text"] == f"{row['disposition']} finding body"
-        assert row["finding_text_sha256"] == hashlib.sha256(row["finding_text"].encode()).hexdigest()
-        assert row["diff"] == run["original_task"]["value"]["diff"]
-        assert row["task_identity"]["base_sha"] == "1" * 40
-        assert row["task_identity"]["head_sha"] == "2" * 40
-        assert row["task_identity"]["diff_ref"]["run_id"] == row["session_id"]
-        assert row["lineage"]["snapshot_id"] == config.snapshot_id
-        assert row["lineage"]["source_identity_version"] == "record-snapshot-v2"
-        assert row["profile"]["profile_name"] == "deep-review"
+        identity, lineage = row["task_identity"], row["lineage"]
+        assert (row["finding_text"], row["finding_text_sha256"], row["diff"], identity["base_sha"],
+                identity["head_sha"], identity["diff_ref"]["run_id"], lineage["snapshot_id"],
+                lineage["source_identity_version"], row["profile"]["profile_name"]) == (
+            f"{row['disposition']} finding body", hashlib.sha256(row["finding_text"].encode()).hexdigest(),
+            runs[row["session_id"]]["original_task"]["value"]["diff"], "1" * 40, "2" * 40, row["session_id"],
+            config.snapshot_id, "record-snapshot-v2", "deep-review")
     report = json.loads((config.out_dir / "adjudication-report.json").read_text())
     assert {(entry["session_id"], entry["item_uid"]): entry["disposition"] for entry in report} == {
         ("sess-a", "item:2"): "ambiguous",
@@ -155,14 +153,14 @@ def test_cli_build_records_keeps_finding_population_and_lineage(tmp_path: Path) 
         ("missing-judgments", "item:2"): "unanswered",
     }
     undecided = next(entry for entry in report if entry["session_id"] == "sess-a")
-    assert undecided["evidence"] == [semantic] and undecided["reply_captures"] == [capture]
+    assert (undecided["evidence"], undecided["reply_captures"]) == ([semantic], [capture])
     lineage = json.loads((config.out_dir / "lineage.json").read_text())
-    assert lineage["adjudication_count"] == 4
-    assert lineage["exclusions_by_reason"] == {"non-decisive-adjudication": 4}
-    assert lineage["exclusion_list_digest"] == hashlib.sha256(EXCLUSION_PATH.read_bytes()).hexdigest()
-    assert lineage["snapshot"]["snapshot_id"] == config.snapshot_id
+    assert (lineage["adjudication_count"], lineage["exclusions_by_reason"], lineage["exclusion_list_digest"],
+            lineage["snapshot"]["snapshot_id"]) == (
+        4, {"non-decisive-adjudication": 4}, hashlib.sha256(EXCLUSION_PATH.read_bytes()).hexdigest(),
+        config.snapshot_id)
     assert len(lineage["content_digests"]) == 14  # six captured runs and eight observations
-    assert (config.out_dir / "SHA256SUMS").is_file() and (config.out_dir / "_SUCCESS").is_file()
+    assert [(config.out_dir / name).is_file() for name in ("SHA256SUMS", "_SUCCESS")] == [True, True]
 
 
 def test_cli_identity_and_benchmark_refusal_writes_no_projection(
@@ -180,7 +178,8 @@ def test_cli_identity_and_benchmark_refusal_writes_no_projection(
     fork["original_task"]["value"]["pr"]["repo"] = "https://github.com/GetSentry/Sentry.git"
     (store := LocalRecordStore(tmp_path / "fork")).commit_run(fork)
     assert cli_main(_cli_args(config := projection_config(store, tmp_path / "fork-out"))) == 1
-    assert "c5_excluded_repo" in "".join(capsys.readouterr()) and not config.out_dir.exists()
+    assert "c5_excluded_repo" in "".join(capsys.readouterr())
+    assert not config.out_dir.exists()
 
 
 def test_required_frozen_inputs_fail_before_output(tmp_path: Path) -> None:

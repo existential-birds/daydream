@@ -27,7 +27,7 @@ from daydream.backends import (
 )
 from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, process_exit_message
 from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint
-from daydream.backends.lifecycle import current_lifecycle
+from daydream.backends.lifecycle import LifecycleStage, current_lifecycle
 from daydream.host_tools import UnsubmittedTurn
 from daydream.redaction import redact_structured_text
 from daydream_backend_antigravity.run_directory import MCP_TOOL
@@ -83,6 +83,24 @@ def _tool_result(step_id: str, state: str, info: Json) -> ToolResultEvent:
     return ToolResultEvent(id=step_id, output=output, is_error=state == "ERROR" or bool(error), status=state.lower())
 
 
+def _parse_event(line: str) -> tuple[Json, str, Json] | str:
+    """The event, its kind and its body, or the coverage reason it was not admitted."""
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return "non_json_line"
+    kind = event.get("event") if isinstance(event, dict) else None
+    body = event.get(kind) if isinstance(event, dict) and isinstance(kind, str) else None
+    if not isinstance(body, dict):
+        return "malformed_event"
+    return event, str(kind), body
+
+
+def _expire(reason: LifecycleStage) -> None:
+    if (lifecycle := current_lifecycle()) is not None:
+        lifecycle.expiry(reason)
+
+
 @dataclass
 class _Turn:
     """The open assistant step: its usage waits for the step's first event so evidence pairs them."""
@@ -91,6 +109,22 @@ class _Turn:
     text: bool = False
     usage: UsageEvent | None = None
     duration_ms: float | None = None
+
+
+@dataclass
+class _Stream:
+    """What the stream has shown so far: coverage gaps, identities, the terminal result and the open turn."""
+
+    coverage: Counter[str] = field(default_factory=Counter)
+    unrecognized: set[str] = field(default_factory=set)
+    started: set[str] = field(default_factory=set)
+    metered: set[int] = field(default_factory=set)
+    stderr_error: Json = field(default_factory=dict)
+    conversation_id: str | None = None
+    native_model: str | None = None
+    initialized: bool = False
+    terminal: Json | None = None
+    turn: _Turn = field(default_factory=_Turn)
 
 
 @dataclass
@@ -106,16 +140,7 @@ class AgyCodec:
     idle_timeout_s: float | None
     reap_timeout_s: float | None = _REAP_TIMEOUT_S
     cleanup_timeout_s: float | None = _CLEANUP_TIMEOUT_S
-    coverage: Counter[str] = field(default_factory=Counter)
-    unrecognized: set[str] = field(default_factory=set)
-    started: set[str] = field(default_factory=set)
-    metered: set[int] = field(default_factory=set)
-    stderr_error: Json = field(default_factory=dict)
-    conversation_id: str | None = None
-    native_model: str | None = None
-    initialized: bool = False
-    terminal: Json | None = None
-    turn: _Turn = field(default_factory=_Turn)
+    seen: _Stream = field(default_factory=_Stream)
 
     def __post_init__(self) -> None:
         self.spec.stderr_sink = self._keep_stderr
@@ -128,7 +153,7 @@ class AgyCodec:
             except json.JSONDecodeError:
                 return
             if isinstance(parsed, dict):
-                self.stderr_error = parsed
+                self.seen.stderr_error = parsed
 
     def line_timeout(self) -> float | None:
         return self.idle_timeout_s
@@ -139,11 +164,11 @@ class AgyCodec:
             self.host.binding.close_attempt()
 
     def _close_turn(self) -> Iterator[AgentEvent]:
-        turn, self.turn = self.turn, _Turn()
+        turn, self.seen.turn = self.seen.turn, _Turn()
         if turn.usage is not None:
             yield turn.usage
         if turn.message_id is not None:
-            yield TurnEndEvent(message_id=turn.message_id, model_name=self.native_model,
+            yield TurnEndEvent(message_id=turn.message_id, model_name=self.seen.native_model,
                                duration_ms=turn.duration_ms)
 
     def decode(self, line: str) -> Iterator[AgentEvent]:
@@ -152,17 +177,13 @@ class AgyCodec:
             raise self.host.binding.fatal_error
         if not line:
             return
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            self.coverage["non_json_line"] += 1
+        parsed = _parse_event(line)
+        if isinstance(parsed, str):
+            self.seen.coverage[parsed] += 1
             return
-        kind = event.get("event") if isinstance(event, dict) else None
-        body = event.get(kind) if isinstance(event, dict) and isinstance(kind, str) else None
-        if not isinstance(body, dict):
-            self.coverage["malformed_event"] += 1
-        elif self.terminal is not None:
-            self.coverage["event_after_result"] += 1  # nothing after the terminal result changes it
+        event, kind, body = parsed
+        if self.seen.terminal is not None:
+            self.seen.coverage["event_after_result"] += 1  # nothing after the terminal result changes it
         elif kind == "init":
             self._init(event, body)
         elif kind == "step_update":
@@ -170,34 +191,34 @@ class AgyCodec:
         elif kind == "result":
             self._result(body)
         else:
-            self.coverage["unknown_event"] += 1
-            self.unrecognized.add(f"event:{_label(kind)}")
+            self.seen.coverage["unknown_event"] += 1
+            self.seen.unrecognized.add(f"event:{_label(kind)}")
 
     def _init(self, event: Json, body: Json) -> None:
         if body.get("agent") != self.agent:
             raise AntigravityError(
                 f"agy did not select Daydream's custom agent (init.agent was {_bounded(body.get('agent'))!r}); "
                 "the invocation was stopped before any model step", category="TRANSPORT", retryable=False)
-        self.initialized = True
+        self.seen.initialized = True
         model, conversation = body.get("model"), event.get("conversation_id")
-        self.native_model = model if isinstance(model, str) and model else None
-        self.conversation_id = conversation if isinstance(conversation, str) and conversation else None
+        self.seen.native_model = model if isinstance(model, str) and model else None
+        self.seen.conversation_id = conversation if isinstance(conversation, str) and conversation else None
 
     def _result(self, body: Json) -> None:
-        self.terminal = body
+        self.seen.terminal = body
         if (lifecycle := current_lifecycle()) is not None:
             lifecycle.terminal()
         conversation = body.get("conversation_id")
         if isinstance(conversation, str) and conversation:
-            self.conversation_id = conversation
+            self.seen.conversation_id = conversation
 
     def _step(self, body: Json) -> Iterator[AgentEvent]:
-        if not self.initialized:
+        if not self.seen.initialized:
             raise AntigravityError("agy emitted a step before naming its agent in init; the invocation was stopped",
                                    category="TRANSPORT", retryable=False)
         step_type, index = body.get("step_type"), body.get("step_index")
         if type(index) is not int:
-            self.coverage["malformed_step"] += 1
+            self.seen.coverage["malformed_step"] += 1
             return
         step_id = f"step-{index}"
         if step_type in ("agent_response", "tool") and self.host is not None and not self.host.ready:
@@ -208,73 +229,74 @@ class AgyCodec:
         elif step_type == "tool":
             yield from self._tool(body, step_id)
         elif step_type not in ("user_input", "finish"):
-            self.coverage["unknown_step_type"] += 1
-            self.unrecognized.add(f"step_type:{_label(step_type)}")
+            self.seen.coverage["unknown_step_type"] += 1
+            self.seen.unrecognized.add(f"step_type:{_label(step_type)}")
 
     def _usage(self, body: Json, index: int) -> UsageEvent | None:
         usage = body.get("usage")
-        if not isinstance(usage, dict) or index in self.metered:
+        if not isinstance(usage, dict) or index in self.seen.metered:
             return None
         uncached, output = _count(usage.get("input_tokens")), _count(usage.get("output_tokens"))
         if uncached is None or output is None:
-            self.coverage["malformed_usage"] += 1
+            self.seen.coverage["malformed_usage"] += 1
             return None
         # One charge per step; agy reports no cost. Its input_tokens exclude cache reads, so the prompt is their sum.
-        self.metered.add(index)
+        self.seen.metered.add(index)
         cached = _count(usage.get("cache_read_tokens"))
-        return UsageEvent(scope="turn", message_id=f"step-{index}", model_name=self.native_model or self.model,
+        return UsageEvent(scope="turn", message_id=f"step-{index}", model_name=self.seen.native_model or self.model,
                           usage=TokenUsage(input_tokens=uncached + (cached or 0), output_tokens=output,
                                            cached_tokens=cached, reasoning_tokens=_count(usage.get("thinking_tokens"))))
 
     def _response(self, body: Json, index: int, step_id: str) -> Iterator[AgentEvent]:
-        if self.turn.message_id not in (None, step_id):
+        if self.seen.turn.message_id not in (None, step_id):
             # The previous response's tool steps are over: its turn closes with them inside.
             yield from self._close_turn()
         delta = body.get("text_delta")
         if isinstance(delta, str) and delta:
-            self.turn.text = True
+            self.seen.turn.text = True
             yield TextEvent(text=delta)
         if (usage := self._usage(body, index)) is not None:
-            self.turn.duration_ms = _milliseconds(body.get("duration_seconds"))
-            if self.turn.text:
+            self.seen.turn.duration_ms = _milliseconds(body.get("duration_seconds"))
+            if self.seen.turn.text:
                 yield usage
             else:
-                self.turn.usage = usage  # the recorder folds usage without an open step into the previous turn
+                self.seen.turn.usage = usage  # the recorder folds usage without an open step into the previous turn
         if body.get("state") == "DONE":
-            self.turn.message_id = step_id
+            self.seen.turn.message_id = step_id
 
     def _tool(self, body: Json, step_id: str) -> Iterator[AgentEvent]:
         info = body.get("tool_info")
         info = info if isinstance(info, dict) else {}
         name, state = body.get("tool_name") or info.get("name"), body.get("state")
         if not isinstance(name, str) or not name:
-            self.coverage["malformed_step"] += 1
-        elif state != "ACTIVE" and state not in _COMPLETED_TOOL_STATES:
-            self.coverage["unknown_tool_state"] += 1
-        else:
+            self.seen.coverage["malformed_step"] += 1
+            return
+        if state != "ACTIVE" and state not in _COMPLETED_TOOL_STATES:
+            self.seen.coverage["unknown_tool_state"] += 1
+            return
+        if step_id not in self.seen.started:
             parameters = info.get("parameters")
-            if step_id not in self.started:
-                yield from self._tool_start(step_id, name, parameters if isinstance(parameters, dict) else {})
-            if state in _COMPLETED_TOOL_STATES:
-                yield _tool_result(step_id, str(state), info)
+            yield from self._tool_start(step_id, name, parameters if isinstance(parameters, dict) else {})
+        if state in _COMPLETED_TOOL_STATES:
+            yield _tool_result(step_id, str(state), info)
 
     def _tool_start(self, step_id: str, name: str, parameters: Json) -> Iterator[AgentEvent]:
-        self.started.add(step_id)
+        self.seen.started.add(step_id)
         if self.host is not None and not (name == MCP_TOOL and parameters.get("ServerName") == HOST_SERVER):
             # agy ran this start itself; the endpoint charges this attempt's own host calls.
             self.host.observe_native_start(step_id, name)
         yield ToolStartEvent(id=step_id, name=name, input=parameters)
-        if self.turn.usage is not None:
-            yield self.turn.usage
-            self.turn.usage = None
+        if self.seen.turn.usage is not None:
+            yield self.seen.turn.usage
+            self.seen.turn.usage = None
 
     def _coverage(self) -> Iterator[AgentEvent]:
-        if self.coverage:
-            _logger.warning("antigravity parser coverage gaps: %s", dict(self.coverage))
+        if self.seen.coverage:
+            _logger.warning("antigravity parser coverage gaps: %s", dict(self.seen.coverage))
             yield DiagnosticEvent(
                 code="antigravity_parser_coverage",
                 message="The agy stream contained shapes outside the recorded contract; they were not interpreted.",
-                metadata={"reasons": dict(self.coverage), "unrecognized": sorted(self.unrecognized)[:16]})
+                metadata={"reasons": dict(self.seen.coverage), "unrecognized": sorted(self.seen.unrecognized)[:16]})
 
     def _denied(self, terminal: Json) -> Iterator[AgentEvent]:
         denied = terminal.get("denied_actions")
@@ -296,54 +318,52 @@ class AgyCodec:
             raise AntigravityError(f"agy process cleanup did not complete within {self.cleanup_timeout_s or 0:g}s",
                                    category="TIMEOUT", retryable=False)
         yield from self._coverage()
-        terminal = self.terminal
-        if terminal is None or terminal.get("status") != "SUCCESS" or not self.initialized or status.returncode:
+        terminal = self.seen.terminal
+        if terminal is None or terminal.get("status") != "SUCCESS" or not self.seen.initialized or status.returncode:
             raise self._failure(status)
         yield from self._denied(terminal)
         response = terminal.get("response")
-        if isinstance(response, str) and response.strip() and not self.turn.text:
+        if isinstance(response, str) and response.strip() and not self.seen.turn.text:
             # The final message did not stream as deltas; the terminal response is its only copy.
             yield from self._close_turn()
             yield TextEvent(text=response)
-            self.turn.message_id = ""
+            self.seen.turn.message_id = ""
         yield from self._close_turn()
         yield self._result_event(terminal)
         if self.host is not None and not self.host.binding.closed:
             raise UnsubmittedTurn("Antigravity completed its turn without an accepted structured_output submission")
 
     def _result_event(self, terminal: Json) -> ResultEvent:
-        continuation = (ContinuationToken(backend="antigravity", data={"conversation_id": self.conversation_id})
-                        if self.persist_session and self.conversation_id else None)
+        continuation = (ContinuationToken(backend="antigravity", data={"conversation_id": self.seen.conversation_id})
+                        if self.persist_session and self.seen.conversation_id else None)
         structured = terminal.get("structured_output") if self.native_schema else None
         if self.host is not None:
             # Host acceptance is the only result; SUCCESS, EOF, zero exit and cleanup settle it.
             structured = self.host.binding.accepted_result
             self.host.binding.native_settled = self.host.binding.accepted
         return ResultEvent(structured_output=structured, continuation=continuation,
-                           model_name=self.native_model or self.model, session_id=self.conversation_id,
+                           model_name=self.seen.native_model or self.model, session_id=self.seen.conversation_id,
                            duration_ms=_milliseconds(terminal.get("duration_seconds")))
 
     def failed(self, error: Exception, status: ExitStatus) -> Iterator[AgentEvent]:
         del status  # a stall or reap expiry is classified from protocol state alone
-        lifecycle = current_lifecycle()
+        done = self.seen.terminal is not None
         if isinstance(error, StreamStalledError):
-            if lifecycle is not None:
-                lifecycle.expiry("terminal_drain" if self.terminal is not None else "preterminal_stream")
-            if self.terminal is not None:
+            _expire("terminal_drain" if done else "preterminal_stream")
+            if done:
                 # The turn may have completed its work: a fresh attempt could repeat a mutation.
                 raise AntigravityError("agy reported its result but did not close its output; the turn was not "
                                        "retried", category="TIMEOUT", retryable=False) from error
         elif isinstance(error, TimeoutError):  # only the reap allowance raises one here
-            if lifecycle is not None:
-                lifecycle.expiry("process_reap")
+            _expire("process_reap")
             raise AntigravityError(
                 f"agy closed its output but its exit was not observed within {self.reap_timeout_s or 0:g}s",
-                category="TIMEOUT", retryable=False if self.terminal is not None else None) from error
+                category="TIMEOUT", retryable=False if done else None) from error
         return iter(())
 
     def _failure(self, status: ExitStatus) -> AntigravityError:
         """Classify a turn that did not reach SUCCESS with an observed zero exit."""
-        error = self.terminal.get("error") if self.terminal is not None else None
+        error = self.seen.terminal.get("error") if self.seen.terminal is not None else None
         error_text = error if isinstance(error, str) else ""
         if error_text == "interrupted":
             return AntigravityError("Antigravity turn was interrupted before it completed",
@@ -353,17 +373,17 @@ class AgyCodec:
                 "Antigravity authentication failed or timed out. Sign in by running `agy` interactively with the "
                 f"agy home this run selects ({_HOME_HINT}), or provide API-key or Vertex credentials, then retry.",
                 category="AUTH_CONFIG", retryable=False)
-        stated = self.stderr_error.get("retryable")
+        stated = self.seen.stderr_error.get("retryable")
         retryable = stated if type(stated) is bool else None
-        detail = self.stderr_error.get("short_error") or error_text
+        detail = self.seen.stderr_error.get("short_error") or error_text
         if status.returncode:
             message = process_exit_message("Antigravity", status.returncode, status.excerpt)
             message = f"Antigravity turn failed: {_bounded(detail)}\n{message}" if detail else message
             return AntigravityError(message, category="PROCESS_EXIT", retryable=bool(retryable))
-        if self.terminal is None:
+        if self.seen.terminal is None:
             # Nothing completed: a truncated stream may be retried unless agy said otherwise.
             return AntigravityError("agy exited without a terminal result event", category="TRANSPORT",
                                     retryable=retryable)
         return AntigravityError(
-            f"Antigravity turn did not succeed (status {_bounded(self.terminal.get('status'))!r}): "
+            f"Antigravity turn did not succeed (status {_bounded(self.seen.terminal.get('status'))!r}): "
             f"{_bounded(detail) or 'no error text'}", category="TRANSPORT", retryable=bool(retryable))

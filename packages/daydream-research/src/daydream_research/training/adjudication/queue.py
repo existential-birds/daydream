@@ -112,6 +112,15 @@ def _queue_item(session: Mapping[str, object], entry: Mapping[str, object], reco
     }
 
 
+def _with_prior(item: dict[str, object], prior: Mapping[str, Any] | None) -> dict[str, object]:
+    """Carry a stored review-required flag; reopen a human judgment on any exact digest change."""
+    if prior is not None:
+        item["review_required"] = bool(prior.get("review_required", False))
+        if prior.get("role") in HUMAN_ROLES and str(prior["evidence_digest"]) != item["evidence_digest"]:
+            item.update(status="reopened", prior_disposition=str(prior["disposition"]))
+    return item
+
+
 def build_queue(
     sessions: Sequence[Mapping[str, object]],
     *,
@@ -143,16 +152,7 @@ def build_queue(
             prior = prior_by_record.get(record_id)
             if not include_decisive and entry["disposition"] not in NON_DECISIVE_DISPOSITIONS and prior is None:
                 continue
-            item = _queue_item(session, entry, record_id)
-            if prior is not None:
-                # Propagate a stored review-required flag (e.g. model-suggested labels) so
-                # `show` can render the item as needing review.
-                item["review_required"] = bool(prior.get("review_required", False))
-                # Judgments cannot transfer silently to changed evidence: reopen on any
-                # exact digest difference, without normalization or fallback.
-                if prior.get("role") in HUMAN_ROLES and str(prior["evidence_digest"]) != item["evidence_digest"]:
-                    item.update(status="reopened", prior_disposition=str(prior["disposition"]))
-            items.append(item)
+            items.append(_with_prior(_queue_item(session, entry, record_id), prior))
     items.sort(key=lambda item: str(item["record_id"]))
     return items
 
@@ -206,6 +206,30 @@ def resolve_finding_tiers(
     return resolved_items
 
 
+def _count(item: Mapping[str, Any], counts: Counter[str]) -> None:
+    disposition = str(item["disposition"])
+    observations: Sequence[Mapping[str, Any]] = item.get("observations") or []
+    # Every role except automatic/model-suggested counts as a human decision.
+    human = {
+        str(obs["disposition"])
+        for obs in observations
+        if str(obs.get("role", "automatic")) not in {"automatic", "model-suggested"}
+    }
+    if disposition not in DECISIVE_DISPOSITIONS:
+        counts["silver_task_only"] += 1
+    elif (item.get("tier") == "gold" and item.get("posterior_eligible") and str(item.get("profile", "")) == "pr_review"
+          and not item.get("evidence_after_as_of", False)):
+        counts[disposition] += 1
+        counts["unresolved"] += not human
+    # Inter-rater agreement means a decisive adjudicator resolved disagreeing human observations.
+    if len(human) > 1:
+        counts["inter_rater_items"] += 1
+        counts["inter_rater_agreeing"] += any(
+            obs.get("role") == "adjudicator" and obs.get("disposition") in DECISIVE_DISPOSITIONS
+            for obs in observations
+        )
+
+
 def build_report(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Report coverage over decisive gold, posterior-eligible pr_review records, excluding
     evidence_after_as_of. This shared scope keeps ineligible records out of the outcome count;
@@ -218,37 +242,12 @@ def build_report(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """
     counts: Counter[str] = Counter()
     strata: Counter[str] = Counter()
-    evidence_after_as_of: list[str] = []
     for item in items:
         if missing := [field for field in ("record_id", "disposition") if item.get(field) is None]:
             raise ValueError(f"adjudication item missing required field {missing[0]!r}")
-        disposition = str(item["disposition"])
-        profile = str(item.get("profile", ""))
-        strata[profile] += 1
-        observations: Sequence[Mapping[str, Any]] = item.get("observations") or []
-        # Every role except automatic/model-suggested counts as a human decision.
-        human = {
-            str(obs["disposition"])
-            for obs in observations
-            if str(obs.get("role", "automatic")) not in {"automatic", "model-suggested"}
-        }
-        after_as_of = bool(item.get("evidence_after_as_of", False))
-        if after_as_of:
-            evidence_after_as_of.append(str(item["record_id"]))
-        if disposition not in DECISIVE_DISPOSITIONS:
-            counts["silver_task_only"] += 1
-        elif (
-            item.get("tier") == "gold" and item.get("posterior_eligible") and profile == "pr_review" and not after_as_of
-        ):
-            counts[disposition] += 1
-            counts["unresolved"] += not human
-        # Inter-rater agreement means a decisive adjudicator resolved disagreeing human observations.
-        if len(human) > 1:
-            counts["inter_rater_items"] += 1
-            counts["inter_rater_agreeing"] += any(
-                obs.get("role") == "adjudicator" and obs.get("disposition") in DECISIVE_DISPOSITIONS
-                for obs in observations
-            )
+        strata[str(item.get("profile", ""))] += 1
+        _count(item, counts)
+    evidence_after_as_of = [str(item["record_id"]) for item in items if item.get("evidence_after_as_of", False)]
     return {
         "outcome_coverage": {"adjudicated": counts["accepted"] + counts["rejected"]},
         "silver_task_only_count": counts["silver_task_only"],

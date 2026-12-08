@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.git.models import GitHubAuth
-    from daydream_improve.models import PlanAttemptResult, PlanEntry
+    from daydream_improve.outcomes import PlanAttemptResult, PlanEntry
     from daydream_improve.state import ImproveState
 
 _IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -98,9 +98,9 @@ class IssuePublisher:
 
 def _candidates(state: ImproveState, publication: dict[str, Any]) -> list[tuple[dict[str, Any], Path]]:
     """Plans with a validated local file; every other selected package is a recorded local failure."""
-    entries = {entry.number: entry for entry in state.index.plans}
+    entries = {entry.number: entry for entry in state.result.index.plans}
     candidates = []
-    for attempt in state.attempts:
+    for attempt in state.result.attempts:
         identity = _identity(attempt, entries.get(attempt.number) if attempt.number is not None else None)
         path = None if attempt.status == "blocked" else attempt.path
         if path is not None and (state.plans_dir / path).is_file():
@@ -132,7 +132,7 @@ async def step_publish(state: ImproveState) -> None:
     session = state.session
     publication: dict[str, Any] = {"enabled": state.publish_issues, "repository": session.target.repo,
                                    "published": [], "failed": []}
-    state.publication = publication
+    state.result.publication = publication
     candidates = _candidates(state, publication) if state.publish_issues else []
     try:
         publisher = IssuePublisher.connect(session.work.repo, slug=session.target.repo,

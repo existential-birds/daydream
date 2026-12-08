@@ -29,7 +29,7 @@ from daydream_improve.models import EFFORT_TIERS
 from daydream_improve.plans import load_index, save_index, step_select, step_write_plans
 from daydream_improve.publish import step_publish
 from daydream_improve.recon import step_recon
-from daydream_improve.render import render_report
+from daydream_improve.report import render_report
 from daydream_improve.state import ImproveState
 
 if TYPE_CHECKING:
@@ -113,8 +113,8 @@ async def step_report(state: ImproveState) -> Stop | None:
                     "see .daydream/improve/report.md and plan-write-diagnostics.json")
         return Stop(state.exit_code)
     print_success(console, "Description plan complete." if state.description is not None else
-                  f"Improve audit complete: {len(state.services)} services, {len(state.stacks)} stacks, "
-                  f"{len(state.findings)} vetted findings.")
+                  f"Improve audit complete: {len(state.recon.services)} services, {len(state.recon.stacks)} stacks, "
+                  f"{len(state.result.findings)} vetted findings.")
     return None
 
 
@@ -137,11 +137,26 @@ async def _run_steps(state: ImproveState, steps: tuple[tuple[str, _Step], ...]) 
     return 0
 
 
+def _isolated(state: ImproveState) -> bool:
+    """Run the audit-isolation preflight, reporting a refused backend."""
+    try:
+        preflight_audit_isolation(state.session)
+    except AuditIsolationError as exc:
+        print_error(console, "Improve Audit Isolation",
+                    f"Phase {exc.phase or 'unknown'!r} selected backend {exc.backend_name!r}, which cannot "
+                    f"provide strict audit isolation ({exc.reason}). Use backend 'claude' for every improve "
+                    "model phase.")
+        return False
+    return True
+
+
 async def run_improve(session: RunSession, mode: ImproveAuditMode | ImprovePlanMode,
                       run_artifacts: _RunArtifacts) -> int:
     """Audit the repository, or plan one described change, inside an independent snapshot."""
-    work, branch = session.work, isinstance(mode, ImproveAuditMode) and mode.focus == "branch"
-    if work.is_unborn and (branch or isinstance(mode, ImprovePlanMode)):
+    auditing = isinstance(mode, ImproveAuditMode)
+    focus, description = (mode.focus, None) if isinstance(mode, ImproveAuditMode) else (None, mode.description)
+    work, branch = session.work, focus == "branch"
+    if work.is_unborn and (branch or not auditing):
         print_error(console, "Unborn Improve Unsupported", "--focus branch and improve plan need a commit anchor; "
                                                            "create the initial commit first.")
         return 1
@@ -154,24 +169,17 @@ async def run_improve(session: RunSession, mode: ImproveAuditMode | ImprovePlanM
         work.repo, run_id=work.run_id, branch_base_ref=base, expected_head_sha=work.head_sha if base else None,
     ) as audit:
         state = ImproveState(session=replace(session, audit_workspace=audit), improve_dir=directory,
-                             tier=EFFORT_TIERS[mode.effort], effort=mode.effort, scope=mode.scope,
-                             focus=mode.focus if isinstance(mode, ImproveAuditMode) else None,
-                             description=mode.description if isinstance(mode, ImprovePlanMode) else None)
-        state.index = load_index(state.plans_dir)
-        try:
-            preflight_audit_isolation(state.session)
-        except AuditIsolationError as exc:
-            print_error(console, "Improve Audit Isolation",
-                        f"Phase {exc.phase or 'unknown'!r} selected backend {exc.backend_name!r}, which cannot "
-                        f"provide strict audit isolation ({exc.reason}). Use backend 'claude' for every improve "
-                        "model phase.")
+                             tier=EFFORT_TIERS[mode.effort], effort=mode.effort, scope=mode.scope, focus=focus,
+                             description=description)
+        state.result.index = load_index(state.plans_dir)
+        if not _isolated(state):
             return 1
         publishing = "enabled" if state.publish_issues else "disabled"
         for line in (f"Target directory: {work.repo}", f"Effort: {mode.effort}", f"Focus: {state.focus or 'all'}",
                      f"GitHub issue publishing: {publishing}", f"Model: {state.session.backend_for('recon').model}",
                      f"GitHub identity: {session.target.identity}"):
             print_info(console, line)
-        steps = _AUDIT_STEPS if isinstance(mode, ImproveAuditMode) else _AUDIT_STEPS[:1]
+        steps = _AUDIT_STEPS if auditing else _AUDIT_STEPS[:1]
         return await _run_steps(state, (*steps, *_CLOSING_STEPS))
 
 
