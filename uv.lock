@@ -11,6 +11,7 @@ members = [
     "daydream",
     "daydream-backend-antigravity",
     "daydream-improve",
+    "daydream-research",
 ]
 
 [[package]]
@@ -403,17 +404,13 @@ dependencies = [
     { name = "uvicorn" },
 ]
 
-[package.optional-dependencies]
-hub = [
-    { name = "huggingface-hub" },
-]
-
 [package.dev-dependencies]
 dev = [
     { name = "actionlint-py" },
     { name = "complexipy" },
     { name = "daydream-backend-antigravity" },
     { name = "daydream-improve" },
+    { name = "daydream-research", extra = ["hub"] },
     { name = "import-linter" },
     { name = "mypy" },
     { name = "pytest" },
@@ -433,7 +430,6 @@ requires-dist = [
     { name = "anyio", specifier = ">=4.16.0" },
     { name = "claude-agent-sdk", specifier = "==0.2.189" },
     { name = "httpx", specifier = ">=0.29.0" },
-    { name = "huggingface-hub", marker = "extra == 'hub'", specifier = ">=2.5.0" },
     { name = "jsonschema", specifier = ">=4.0" },
     { name = "mcp", specifier = ">=2.3.0,<3" },
     { name = "opentelemetry-api", specifier = ">=1.45.2,<2" },
@@ -452,7 +448,6 @@ requires-dist = [
     { name = "tree-sitter-typescript", specifier = "==0.23.2" },
     { name = "uvicorn", specifier = ">=0.54.0,<1" },
 ]
-provides-extras = ["hub"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -460,6 +455,7 @@ dev = [
     { name = "complexipy", specifier = ">=9.0.0" },
     { name = "daydream-backend-antigravity", editable = "packages/daydream-backend-antigravity" },
     { name = "daydream-improve", editable = "packages/daydream-improve" },
+    { name = "daydream-research", extras = ["hub"], editable = "packages/daydream-research" },
     { name = "import-linter", specifier = ">=2.0" },
     { name = "mypy", specifier = ">=2.4.1" },
     { name = "pytest", specifier = ">=9.2.0" },
@@ -495,6 +491,26 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "daydream", editable = "." }]
+
+[[package]]
+name = "daydream-research"
+version = "0.1.0"
+source = { editable = "packages/daydream-research" }
+dependencies = [
+    { name = "daydream" },
+]
+
+[package.optional-dependencies]
+hub = [
+    { name = "huggingface-hub" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "daydream", editable = "." },
+    { name = "huggingface-hub", marker = "extra == 'hub'", specifier = ">=2.5.0" },
+]
+provides-extras = ["hub"]
 
 [[package]]
 name = "execnet"

@@ -7,7 +7,6 @@ import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from daydream.agent import console
@@ -27,6 +26,7 @@ from daydream.evidence.recorder import EvidenceRecorder
 from daydream.observability.spans import associate_run_trajectory
 from daydream.producer_provenance import open_telemetry_fields
 from daydream.run_bundle import write_run_bundle
+from daydream.run_record.capture import ManifestRunIdentity, RunPhaseCapabilities, RunProfileIdentity
 from daydream.run_spec import FindingsExportMode, LocalReviewMode
 from daydream.ui import print_error
 
@@ -95,53 +95,20 @@ class _FinalizationOutcomes:
     """Independent host receipts, retained even when a later stage raises."""
 
     capture: str = "not requested"
-    upload: str = "not requested"
     bundle: str = "not requested"
     publication: str = "not attempted"
 
     @property
     def successful(self) -> bool:
-        return "failed" not in (self.capture, self.upload, self.bundle, self.publication)
+        return "failed" not in (self.capture, self.bundle, self.publication)
 
     def report(self, progress: Callable[[str], None]) -> None:
-        for name, status in (("Local JSONL capture", self.capture), ("Configured upload", self.upload),
-                             ("Run bundle", self.bundle), ("Public publication", self.publication)):
+        for name, status in (
+            ("Local JSONL capture", self.capture),
+            ("Run bundle", self.bundle),
+            ("Public publication", self.publication),
+        ):
             progress(f"{name}: {status}")
-
-
-@dataclass(frozen=True)
-class RunPhaseCapabilities:
-    """Phases the resolved run can execute."""
-
-    merge: bool
-    fix: bool
-    test: bool
-    push: bool
-    remote_ci: bool
-
-
-@dataclass(frozen=True)
-class RunProfileIdentity:
-    """Resolved review-profile identity."""
-
-    schema_version: int
-    name: str
-    source_kind: str
-    digest: str
-
-
-@dataclass(frozen=True)
-class ManifestRunIdentity:
-    """Effective non-recorder identity recorded as a run's effective configuration."""
-
-    backend: str
-    review_backend: str | None
-    review_model: str | None
-    fix_backend: str | None
-    test_backend: str | None
-    review_only: bool
-    profile: RunProfileIdentity
-    phases: RunPhaseCapabilities
 
 
 # Representative trajectory phase and statically owned phases per flow kind.
@@ -251,12 +218,10 @@ def _finalize_run_artifacts(
     evidence = session.spec.evidence
     if evidence.capture:
         outcomes.capture = "not attempted"
-        if evidence.hub_repo:
-            outcomes.upload = "not attempted"
     if isinstance(run_artifacts.session.bundle, DumpBundle):
         outcomes.bundle = "not attempted"
     progress("Freezing run evidence")
-    # The record and its upload follow every step that can still fail the run, so its outcome is final.
+    # The record follows every step that can still fail the run, so its outcome is final.
     if selected is None:
         snapshot = run_artifacts.session.freeze_unproduced()
         capture = partial(_capture_dataset, run_artifacts, snapshot=snapshot, selected=None, session=session,
@@ -329,7 +294,7 @@ def _capture_dataset(
     evidence = session.spec.evidence
     if not evidence.capture:
         return
-    from daydream.dataset_capture import capture_run_record
+    from daydream.run_record.capture import capture_run_record
 
     outcomes = run_artifacts.outcomes
     outcomes.capture = "failed"
@@ -349,20 +314,3 @@ def _capture_dataset(
         print_error(console, "Data Collection", f"Run evidence could not be persisted ({type(exc).__name__}).")
     else:
         outcomes.capture = "retained"
-        if evidence.hub_repo:
-            outcomes.upload = "failed"
-            progress("Uploading run data")
-            try:
-                from daydream.dataset import LocalRecordStore
-                from daydream.dataset_hub import DatasetUploader
-
-                store = LocalRecordStore(evidence.store_path or Path.home() / ".daydream" / "dataset")
-                status = DatasetUploader(store, evidence.hub_repo).upload()
-                if status.failed or status.error:
-                    print_error(console, "Data Collection",
-                                "Upload left some queued records unpublished; they remain in the local queue.")
-                else:
-                    outcomes.upload = "uploaded"
-            except Exception as exc:
-                print_error(console, "Data Collection", f"Run evidence upload failed ({type(exc).__name__}).")
-

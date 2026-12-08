@@ -12,7 +12,6 @@ from daydream.backends import (
     ResultEvent,
     TextEvent,
 )
-from daydream.dataset import portable_evidence_document
 from daydream.evidence.documents import TrajectoryDocumentReference
 from daydream.evidence.journal import JournalWriter, read_document_view
 from daydream.evidence.models import (
@@ -26,6 +25,7 @@ from daydream.evidence.models import (
     SummaryRecord,
 )
 from daydream.evidence.recorder import EvidenceRecorder
+from daydream.run_record.model import portable_evidence_document
 
 if TYPE_CHECKING:
     from daydream.evidence.accumulator import AttemptAccumulator

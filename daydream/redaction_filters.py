@@ -10,6 +10,10 @@ vars, or private keys.
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 #: Exact framing prefix emitted by committed-review prompts for per-dispatch nonces.
 HOST_TOKEN_FRAMING_PREFIX = "This dispatch's host token: "
@@ -61,12 +65,6 @@ _CALL_SUBSCRIPT_START_PATTERN = re.compile(
     r"|[A-Za-z_][A-Za-z0-9_.]*(?=$|[\s,)\]\(=:+\-*/%&|<>!\[])"
     r"))"
 )
-_CALL_SCAN_TOKEN = re.compile(
-    r'"(?:\\.|[^"\\])*(?:"|\\?$)'
-    r"|'(?:\\.|[^'\\])*(?:'|\\?$)"
-    r"|`(?:\\.|[^`\\])*(?:`|\\?$)"
-    r"|[@$#\\()\[\]\n\r]"
-)
 _INVALID_UNQUOTED_CALL_CHARS = frozenset("@$#\\")
 _PREFIX_OPERAND_PATTERN = re.compile(r"[^\S\n\r]+(?=[A-Za-z_(\"'\[\{!~])")
 _BINARY_EXPR_TAIL_PATTERN = re.compile(
@@ -79,9 +77,7 @@ _LOGICAL_EXPR_TAIL_PATTERN = re.compile(
     r"|\"[^\"]*\"|'[^']*'|[\[\(\{])"
 )
 _TEMPLATE_INTERP_INNER = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:![rsa])?$")
-_CODE_BLOCK_HEADER_PREFIX = re.compile(
-    r"[ \t]*[+-]?[ \t]*(?:class|if|elif|while|for|with|except|match|case)\s+"
-)
+_CODE_BLOCK_HEADER_KEYWORDS = ("class", "if", "elif", "while", "for", "with", "except", "match", "case")
 _ENV_CALL_OR_SUBSCRIPT_PREFIX = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:\??\.[A-Za-z_][A-Za-z0-9_]*)*)([(\[])")
 
 
@@ -196,13 +192,47 @@ def _is_spaced_assign(sep: str) -> bool:
     return len(sep) >= 3 and sep[0] in " \t" and sep[-1] in " \t"
 
 
+def _quoted_end(tail: str, start: int) -> int | None:
+    """Index after the string opened at ``start``; an unterminated string runs to the end.
+
+    A backslash escapes the next character except a newline, so a backslash-continued line
+    before the final one is not a call argument (None).
+    """
+    quote, index = tail[start], start + 1
+    while index < len(tail):
+        char = tail[index]
+        if char == quote:
+            return index + 1
+        if char == "\\" and tail[index + 1 : index + 2] == "\n":
+            return index + 1 if index + 2 == len(tail) else None
+        index += 2 if char == "\\" else 1
+    return len(tail)
+
+
+def _call_tokens(tail: str) -> Iterator[tuple[int, str]]:
+    """Yield the index and character of each unquoted token; a backslash-continued string yields ``"\\"``."""
+    index = 0
+    while index < len(tail):
+        if tail[index] not in "\"'`":
+            yield index, tail[index]
+            index += 1
+            continue
+        end = _quoted_end(tail, index)
+        if end is None:
+            yield index, "\\"
+            return
+        index = end
+
+
 def _scan_call_closer(tail: str) -> int | None:
-    """Return matching closer index for ``tail[0]`` in ``([``, or -1 if unclosed, or None if invalid."""
+    """Return matching closer index for ``tail[0]`` in ``([``, or -1 if unclosed, or None if invalid.
+
+    One left-to-right pass skips quoted strings, so the scan stays linear in ``tail``.
+    """
     opener = tail[0]
     closer = ")" if opener == "(" else "]"
     depth = 0
-    for token in _CALL_SCAN_TOKEN.finditer(tail):
-        ch = token.group(0)
+    for index, ch in _call_tokens(tail):
         if ch in "\n\r":
             return -1
         if ch in _INVALID_UNQUOTED_CALL_CHARS:
@@ -212,7 +242,7 @@ def _scan_call_closer(tail: str) -> int | None:
         elif ch == closer:
             depth -= 1
             if depth == 0:
-                return token.start()
+                return index
     return -1
 
 
@@ -366,7 +396,11 @@ def _is_exempt_code_block_header(text: str, pair: re.Match[str]) -> bool:
     newline_pos = text.rfind("\n", lookback, pair.start())
     if newline_pos == -1 and lookback > 0:
         return False
-    return _CODE_BLOCK_HEADER_PREFIX.match(text, newline_pos + 1, pair.start()) is not None
+    # Hand-scanned (an optional diff marker, then a keyword and whitespace) so the lookback stays linear.
+    line = text[newline_pos + 1 : pair.start()].lstrip(" \t")
+    if line.startswith(("+", "-")):
+        line = line[1:].lstrip(" \t")
+    return any(line.startswith(word) and line.removeprefix(word)[:1].isspace() for word in _CODE_BLOCK_HEADER_KEYWORDS)
 
 
 def is_exempt_block(text: str, pair: re.Match[str], block_start: int, block_end: int) -> bool:

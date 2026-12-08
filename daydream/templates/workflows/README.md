@@ -41,9 +41,10 @@ Each Daydream install line — producer (`daydream-review.yml`) and poster
 tag `v<version>` of the Daydream that runs it (an annotated tag is peeled to its
 commit), so the bot runs the release that installed it and a moved tag cannot
 change the executable code. A build whose version has no release tag (a
-development build) refuses to install the workflows. `--verify` compares the
-installed files with the templates pinned the same way, so workflows installed by
-another release read as customized until `daydream setup` is rerun. For a manual
+development build) refuses to install the workflows. `--verify` compares each
+installed file byte-for-byte with its template rendered at the file's own pin, so any
+edit (including an unpinned placeholder) fails, while workflows another release
+installed pass until that release's template changes. For a manual
 install, replace each placeholder with the commit on the `^{}` line of
 `git ls-remote https://github.com/existential-birds/daydream 'refs/tags/vX.Y.Z*'`.
 

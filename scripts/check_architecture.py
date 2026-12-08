@@ -416,10 +416,11 @@ def _scan_test_private_imports(root: Path) -> list[str]:
 
 
 def _scan_prod_vulture(root: Path) -> list[str]:
-    # Workspace plugin packages are production code and callers of core, so they are scanned with it.
+    # Workspace plugin packages are production code and callers of core, so they are scanned with it;
+    # Pydantic validators run through their decorators, never by name.
     prod_dirs = _workspace_dirs(root, "src")
     resolved_root = root.resolve()
-    scanner = Vulture(verbose=False)
+    scanner = Vulture(verbose=False, ignore_decorators=["@model_validator", "@field_validator"])
     scanner.scavenge([str(path) for path in prod_dirs])
     if scanner.exit_code not in (ExitCode.NoDeadCode, ExitCode.DeadCode):
         raise ArchitectureCheckError(f"prod-only vulture scan failed with exit code {scanner.exit_code}")

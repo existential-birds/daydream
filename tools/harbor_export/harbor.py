@@ -30,9 +30,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from daydream.dataset import StoreError, materialize_run_directory
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.models import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, run_document_path, siblings_directory
+from daydream.run_record.model import StoreError
+from daydream.run_record.stream import materialize_run_directory
 from tools.harbor_export.atif import TrajectoryValidator
 from tools.harbor_export.atif.models import Agent, FinalMetrics, Step, Trajectory
 

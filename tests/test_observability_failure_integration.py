@@ -28,7 +28,6 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
-from daydream.dataset import LocalRecordStore
 from daydream.deep.review_state import DeepRun
 from daydream.evidence.models import DaydreamPhase
 from daydream.hooks import Hooks
@@ -36,6 +35,7 @@ from daydream.observability.config import ObservabilityConfig
 from daydream.review_budget import BudgetLedger
 from daydream.run_spec import EvidenceOptions, FixLoopMode, PinnedPRTarget, PinnedRepo, RunSpec
 from tests.harness.backend import ScriptedBackend
+from tests.harness.dataset import read_runs
 from tests.harness.otlp import TraceCollector, attributes, kind_of as _kind, otlp_collector
 from tests.harness.specs import install_review_probe
 from tests.harness.trajectory import read_trajectory
@@ -126,9 +126,8 @@ async def test_runner_cleanup_outage_preserves_captured_root_and_review_output(
     trace_id = f"{root.context.trace_id:032x}"
     assert len(trace_id) == 32 and int(trace_id, 16) != 0
     assert spec.evidence.store_path is not None
-    store = LocalRecordStore(spec.evidence.store_path)
-    records = store.read_snapshot(store.select_snapshot(observed_before="2100-01-01T00:00:00Z")["snapshot_id"])
-    record, = records.runs
+    runs = read_runs(spec.evidence.store_path)
+    (record,) = runs
     assert record["outcome"] == "success" and record["trace_id"] == trace_id
     assert "review completed during outage" in json.dumps(record["trajectories"]["value"])
 

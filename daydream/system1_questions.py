@@ -1,7 +1,7 @@
 """The one home of review-domain System 1 rubrics, shared by live review gates and shadow calibration.
 
 Every set carries the parallel prompt-injection guard. Rubric wording is calibrated: change it only with
-a fresh shadow calibration (``daydream corpus calibrate-system1``).
+a fresh shadow calibration (``daydream-research calibrate-system1``).
 """
 
 from __future__ import annotations

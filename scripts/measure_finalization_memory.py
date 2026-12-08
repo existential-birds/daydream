@@ -89,13 +89,11 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
     import anyio
 
     # Import lazily loaded consumers up front so stage figures exclude module loading.
-    import daydream.dataset  # noqa: F401
     import daydream.git.snapshot  # noqa: F401
     import daydream.immutable_review  # noqa: F401
     import daydream.producer_provenance  # noqa: F401
     import daydream.retry  # noqa: F401
     from daydream.artifacts.models import ArtifactTreeSnapshot
-    from daydream.dataset_capture import capture_run_record
     from daydream.evidence.journal import read_document_view
     from daydream.evidence.lifecycle import fork_scope
     from daydream.evidence.models import (
@@ -113,6 +111,7 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
     from daydream.review_profile import ResolvedProfile, build_default_profile
     from daydream.review_publish.models import render_run_info, usage_from_documents
     from daydream.run_bundle import write_run_bundle
+    from daydream.run_record.capture import capture_run_record
     from daydream.run_session import BackendPool, RunSession
     from daydream.run_spec import EvidenceOptions, ModelChoice, ModelPolicy, RunSpec
 
@@ -190,9 +189,9 @@ def main() -> None:
     parser.add_argument("--scenario", nargs=2, type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.scenario:
-        from daydream.dataset import LocalRecordStore
+        from daydream.run_record.store import commit_run
 
-        store_defaults = LocalRecordStore.__init__.__kwdefaults__
+        store_defaults = commit_run.__kwdefaults__
         assert store_defaults is not None
         store_defaults["max_record_bytes"] = 1 << 34  # admit every scenario
         forks, body_kb = args.scenario

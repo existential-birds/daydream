@@ -1,0 +1,65 @@
+"""Adjudication queue build: deterministic ordering over projector adjudication entries."""
+
+import pytest
+from daydream_research.training.adjudication import queue as queue_module
+from daydream_research.training.adjudication.queue import build_queue
+from daydream_research.training.models import record_finding_id
+from daydream_research.training.projection import project_findings
+
+
+def _session(sid: str, fingerprint: str, disposition: str, digest: str) -> dict[str, object]:
+    return {
+        "session_id": sid,
+        "trajectory_id": f"{sid}-traj",
+        "segment_id": f"{sid}-seg",
+        "resolutions": [
+            {
+                "fingerprint": fingerprint,
+                "item_uid": fingerprint,
+                "disposition": disposition,
+                "evidence": [{"reply_id": "r1", "body_sha256": "abc"}],
+                "evidence_digest": digest,
+                "evidence_digest_scheme": "canonical-json-v1",
+                "profile": "pr_review",
+            }
+        ],
+    }
+
+
+def test_digest_drift_reopens_item_and_missing_digest_fails_closed() -> None:
+    record_id_val = record_finding_id("s1", "s1-traj", "s1-seg", "fp-a")
+    prior = {
+        "record_id": record_id_val,
+        "role": "rater",
+        "disposition": "accepted",
+        "evidence_digest": "d" * 64,
+        "labeler": "alice",
+        "observed_at": "2026-08-30T10:00:00+00:00",
+        "review_required": True,  # e.g. a stored model-suggested label
+    }
+    fresh = build_queue([_session("s1", "fp-a", "ambiguous", "d" * 64)], prior_observations={record_id_val: prior})
+    assert fresh[0]["status"] == "open" and fresh[0]["prior_disposition"] is None
+    assert fresh[0]["review_required"] is True  # stored flag propagates to the queue item
+    drifted = build_queue([_session("s1", "fp-a", "ambiguous", "e" * 64)], prior_observations={record_id_val: prior})
+    assert drifted[0]["status"] == "reopened" and drifted[0]["prior_disposition"] == "accepted"
+    assert drifted[0]["review_required"] is True
+    auto = dict(prior, role="automatic")
+    auto_item = build_queue([_session("s1", "fp-a", "ambiguous", "e" * 64)], prior_observations={record_id_val: auto})
+    assert auto_item[0]["status"] == "open"
+    session = _session("s1", "fp-a", "ambiguous", "e" * 64)
+    del session["resolutions"][0]["evidence_digest"]  # type: ignore[index]
+    with pytest.raises(ValueError, match="fp-a"):
+        build_queue([session])
+
+
+def test_decisive_adjudication_entry_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _session("s1", "fp-a", "ambiguous", "d1")
+
+    def _forge_decisive(s: dict[str, object]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        # Forge a decisive record outside the projector to prove the queue guard is independent.
+        _, adjudication = project_findings(s)
+        return [], [dict(e, disposition="accepted") for e in adjudication]
+
+    monkeypatch.setattr(queue_module, "project_findings", _forge_decisive)
+    with pytest.raises(ValueError, match="fp-a"):
+        build_queue([session])

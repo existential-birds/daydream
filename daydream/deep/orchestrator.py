@@ -20,7 +20,6 @@ from daydream.artifacts.session import artifact_dir_for, review_output_path_for
 from daydream.config import REVIEW_OUTPUT_FILE
 from daydream.deep.artifacts import DeepArtifact, deep_dir, diff_key
 from daydream.deep.merge_steps import _step_post_review
-from daydream.deep.records import stamp_item_uids
 from daydream.deep.review_state import DeepMode, DeepRun, ImportGraph, ReviewInput
 from daydream.deep.review_terminal import (
     _step_committed_review,
@@ -36,6 +35,7 @@ from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, GitTimeoutError
 from daydream.git.repo import GitRepo
 from daydream.import_graph import build_import_graph_with_status
+from daydream.item_identity import stamp_item_uids
 from daydream.observability.spans import step_scope
 from daydream.prompt_budget import SanctionedInputUnavailable
 from daydream.review_budget import StopRecord
@@ -169,11 +169,14 @@ def _capture(session: RunSession) -> _Captured | int:
 def _retain_task(session: RunSession, run_artifacts: _RunArtifacts, captured: _Captured) -> None:
     if not session.spec.evidence.capture:
         return
-    from daydream.dataset_capture import retain_original_task
+    from daydream.run_record.capture import original_task_value
 
     try:
-        retain_original_task(run_artifacts, session=replace(session, work=captured.work),
-                             analyzed_revision=capture_revision(captured.subject()), diff=captured.diff)
+        run_artifacts.capture.original_task = original_task_value(
+            replace(session, work=captured.work),
+            analyzed_revision=capture_revision(captured.subject()),
+            diff=captured.diff,
+        )
     except Exception as exc:
         print_warning(console, f"Original run evidence could not be retained ({type(exc).__name__}).")
 

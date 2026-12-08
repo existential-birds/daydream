@@ -1,0 +1,80 @@
+"""Publish queued JSONL evidence and download exact private Hub snapshots."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from dataclasses import asdict
+from functools import partial
+from pathlib import Path
+
+from daydream.commands import common
+from daydream.run_record.model import StoreError
+from daydream.ui import create_console, print_error
+from daydream_research.store import LocalRecordStore
+
+
+def _handle_dataset_operation(argv: list[str], *, operation: str) -> int:
+    from daydream_research.dataset_hub import DatasetUploader, download_snapshot
+
+    parser = argparse.ArgumentParser(prog=f"daydream-research dataset {operation}")
+    configured_repo = os.environ.get("DAYDREAM_TRAJECTORY_HUB_REPO") or None
+    parser.add_argument("--trajectory-hub-repo", default=configured_repo,
+                        required=configured_repo is None, metavar="OWNER/REPO",
+                        help="Private Hugging Face dataset; overrides DAYDREAM_TRAJECTORY_HUB_REPO.")
+    if operation == "download":
+        parser.add_argument("--revision", required=True, help="Exact 40-character Hub commit SHA.")
+        parser.add_argument("--output", type=Path, required=True, help="Fresh local record-store directory.")
+    else:
+        parser.add_argument("--store", type=Path, default=Path.home() / ".daydream" / "dataset",
+                            help="Private local JSONL store (default: ~/.daydream/dataset).")
+    args = parser.parse_args(argv)
+    try:
+        if operation == "download":
+            listed = download_snapshot(args.trajectory_hub_repo, args.revision, args.output).record_index()
+            summary = {"revision": args.revision, "runs": len(listed["runs"]),
+                       "observations": len(listed["observations"])}
+            failed = False
+        else:
+            uploader = DatasetUploader(LocalRecordStore(args.store), args.trajectory_hub_repo)
+            status = uploader.upload() if operation == "publish" else uploader.status()
+            summary = asdict(status)
+            failed = bool(status.failed or status.error)
+        print(json.dumps(summary, sort_keys=True))
+        return 1 if failed else 0
+    except Exception as exc:
+        # No exception payloads, repository content, credentials, or local paths.
+        code = exc.code if isinstance(exc, StoreError) else type(exc).__name__
+        print_error(create_console(), "Data Collection", f"Dataset {operation} failed ({code}).")
+        return 1
+
+
+def _handle_snapshot(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="daydream-research dataset snapshot")
+    parser.add_argument("--store", type=Path, default=Path.home() / ".daydream" / "dataset")
+    parser.add_argument("--observed-before", required=True, help="Observe-time membership cutoff (ISO-8601).")
+    parser.add_argument("--valid-before", help="Optional valid-time eligibility cutoff (ISO-8601).")
+    args = parser.parse_args(argv)
+    try:
+        snapshot = LocalRecordStore(args.store).select_snapshot(
+            observed_before=args.observed_before, valid_before=args.valid_before)
+        print(json.dumps(snapshot, sort_keys=True))
+        return 0
+    except (StoreError, ValueError, OSError) as exc:
+        code = exc.code if isinstance(exc, StoreError) else type(exc).__name__
+        print_error(create_console(), "Data Collection", f"Dataset snapshot failed ({code}).")
+        return 1
+
+
+def handle_dataset(argv: list[str]) -> int:
+    return common._dispatch_namespace(
+        argv,
+        {
+            "publish": partial(_handle_dataset_operation, operation="publish"),
+            "status": partial(_handle_dataset_operation, operation="status"),
+            "download": partial(_handle_dataset_operation, operation="download"),
+            "snapshot": _handle_snapshot,
+        },
+        "usage: daydream-research dataset {publish,status,download,snapshot} ...\n"
+        "\nPublish the local queue, inspect status, download an exact private Hub commit, or freeze local membership.",
+    )

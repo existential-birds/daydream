@@ -1433,10 +1433,11 @@ recorder encodes each record once, straight to an ASCII-escaped OTLP/JSON line, 
 appends it; no document is rewritten. [The finalization measurement](../scripts/measure_finalization_memory.py)
 reports each stage's peak memory and runtime and the bundle's bytes read.
 
-Finalization reports local JSONL capture, configured upload, run bundle,
-and public installation separately. Capture and upload run last, so a record's
-outcome is the run's final one: a run that bundle integrity or public installation
-fails is recorded as failed, and nothing is stored or uploaded before that failure.
+Finalization reports local JSONL capture, run bundle and public installation
+separately. Capture runs last, so a record's outcome is the run's final one: a run that
+bundle integrity or public installation fails is recorded as failed, and nothing is
+stored before that failure. Runs never upload; `daydream-research dataset publish`
+publishes the local store.
 Body failures and cancellation remain primary when finalization also fails.
 
 Pass generated model inputs through exact sanctioned paths or bounded inline

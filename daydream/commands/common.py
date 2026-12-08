@@ -77,9 +77,10 @@ def _add_capture_arguments(parser: argparse.ArgumentParser, *, full_help: bool) 
         if full_help else argparse.SUPPRESS,
     )
     parser.add_argument(
-        "--no-capture-data", action="store_true", dest="dataset_capture_disabled",
-        help="Disable JSONL collection and upload, including an explicitly configured Hub destination"
-        if full_help else argparse.SUPPRESS,
+        "--no-capture-data",
+        action="store_true",
+        dest="dataset_capture_disabled",
+        help="Disable local JSONL run-record capture" if full_help else argparse.SUPPRESS,
     )
     parser.add_argument(
         "--dataset-store", type=Path, dest="dataset_store_path", metavar="DIR",
@@ -94,15 +95,6 @@ def _add_capture_arguments(parser: argparse.ArgumentParser, *, full_help: bool) 
              "files. Always copies exact assembled bytes, including credentials and binary files, "
              "without scanning or sanitizing. "
              "Works on every flow."
-        if full_help else argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--trajectory-hub-repo",
-        metavar="REPO",
-        help="Capture and upload immutable JSONL evidence to this private Hugging Face dataset repo "
-             "(owner/repo). Requires HF credentials; rejects public destinations. "
-             "Always refuses blocking credentials and scanner failures. Advisory findings are allowed. "
-             "Unpublished evidence remains in the local retry queue."
         if full_help else argparse.SUPPRESS,
     )
 
@@ -203,8 +195,7 @@ def spec_from_args(
     git: GitTarget | None = None, review: ReviewOptions | None = None,
 ) -> RunSpec:
     """Build the run request from shared flags; repository policy loads in the runner after target resolution."""
-    capture = (False if args.dataset_capture_disabled
-               else True if args.dataset_capture or args.dataset_store_path is not None else None)
+    capture = not args.dataset_capture_disabled and (args.dataset_capture or args.dataset_store_path is not None)
     return RunSpec(
         mode=mode,
         target=Path(args.target) if args.target else None,
@@ -214,8 +205,10 @@ def spec_from_args(
         review=replace(review or ReviewOptions(), profile_path=(
             Path(args.review_profile_path) if args.review_profile_path else None)),
         evidence=EvidenceOptions(
-            observability=_resolve_cli_observability(parser, args), trajectory_path=args.trajectory_path,
-            capture=capture, store_path=args.dataset_store_path, hub_repo=args.trajectory_hub_repo,
+            observability=_resolve_cli_observability(parser, args),
+            trajectory_path=args.trajectory_path,
+            capture=capture,
+            store_path=args.dataset_store_path,
         ),
         archive=DumpBundle(Path(args.dump_artifacts)) if args.dump_artifacts else NoArchive(),
         presentation=Presentation(log_mode=args.log_mode, cleanup=getattr(args, "cleanup", None)),

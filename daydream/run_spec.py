@@ -204,13 +204,12 @@ class ReviewOptions:
 
 @dataclass(frozen=True, kw_only=True)
 class EvidenceOptions:
-    """Operator evidence routes; ``capture=None`` captures only when a Hub destination is configured."""
+    """Operator evidence routes; ``capture`` commits the run record to the local store at ``store_path``."""
 
     observability: ObservabilityConfig | None = None
     trajectory_path: Path | None = None
-    capture: bool | None = None
+    capture: bool = False
     store_path: Path | None = None
-    hub_repo: str | None = None
     telemetry: RunTelemetryIdentity | None = None
 
     def __post_init__(self) -> None:

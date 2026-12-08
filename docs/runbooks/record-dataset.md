@@ -1,19 +1,24 @@
 # Record dataset workflow
 
-Capture writes immutable run evidence under the private local dataset store.
-Credentials alone do not enable remote publication; configure an explicit private
-HF dataset using `--trajectory-hub-repo` or `DAYDREAM_TRAJECTORY_HUB_REPO`.
+Review runs with `--capture-data` (or `--dataset-store DIR`) commit one immutable
+`daydream.run.v6` record to the private local store; core `daydream` never uploads.
+Publication, download, snapshots, harvest, adjudication, corpus projection and System 1
+calibration live in the `daydream-research` workspace package
+([packages/daydream-research](../../packages/daydream-research)), installed with
+`uv sync --all-extras` in this checkout or `pip install 'daydream-research[hub]'`.
+Credentials alone do not enable remote publication; pass an explicit private HF dataset
+with `--trajectory-hub-repo` or `DAYDREAM_TRAJECTORY_HUB_REPO` to `daydream-research dataset`.
 
 ```bash
-daydream corpus dataset publish --store RECORD_STORE --trajectory-hub-repo OWNER/REPO
-daydream corpus dataset download --trajectory-hub-repo OWNER/REPO --revision COMMIT_SHA --output FRESH_STORE
-daydream corpus dataset snapshot --store FRESH_STORE --observed-before ISO_TIMESTAMP
+daydream-research dataset publish --store RECORD_STORE --trajectory-hub-repo OWNER/REPO
+daydream-research dataset download --trajectory-hub-repo OWNER/REPO --revision COMMIT_SHA --output FRESH_STORE
+daydream-research dataset snapshot --store FRESH_STORE --observed-before ISO_TIMESTAMP
 ```
 
 Use the printed snapshot ID for harvest, adjudication, and corpus build. Harvest
 appends PR/base enrichment and outcome annotations without rewriting run
-evidence. Human run labels append with `corpus label`. Per-finding labels append
-through the adjudication CLI; use `corpus adjudicate --help` for queue and preview
+evidence. Human run labels append with `daydream-research label`. Per-finding labels append
+through the adjudication CLI; use `daydream-research adjudicate --help` for queue and preview
 inputs. Queues can be recreated from records and contain no remote checkpoint.
 
 After annotation, publish through the same `dataset publish` command. Download
@@ -39,7 +44,7 @@ download preserve complete reply captures through the common dataset workflow;
 the existing publication secret scanner checks retained reply text too.
 
 ```bash
-daydream corpus build --store FRESH_STORE --snapshot-id SNAPSHOT_ID \
+daydream-research build --store FRESH_STORE --snapshot-id SNAPSHOT_ID \
   --out PROJECTION_DIR/corpus.jsonl
 ```
 
@@ -72,13 +77,10 @@ there, or put the store on the container's own disk and copy it out.
 
 ## Separate publication
 
-To keep Hub work out of review processes, run reviews with `--capture-data` and no
-destination: each review commits its one record to the local store and never loads
-stored history. Publish the store separately, by hand or from a timer such as cron
-or a systemd timer, with `daydream corpus dataset publish --store RECORD_STORE
---trajectory-hub-repo OWNER/REPO`. A review uploads synchronously whenever
-`--trajectory-hub-repo` or `DAYDREAM_TRAJECTORY_HUB_REPO` reaches it, so give the
-destination only to the publish command.
+Hub work never runs inside a review: each review commits its one record to the local
+store and never loads stored history. Publish the store separately, by hand or from a
+timer such as cron or a systemd timer, with `daydream-research dataset publish --store
+RECORD_STORE --trajectory-hub-repo OWNER/REPO`.
 
 Publishers of one store and destination take turns. A publish holds the store lock
 only while listing record files, so reviews keep committing while it runs; records

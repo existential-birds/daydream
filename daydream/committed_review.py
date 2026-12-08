@@ -403,7 +403,7 @@ class _Run:
         selected = capture.final or capture.partial
         if outputs.run_record is None:
             return session.freeze(selected) if selected is not None else session.freeze_unproduced()
-        from daydream.dataset_capture import stage_hosted_run_record  # noqa: PLC0415
+        from daydream.run_record.hosted import stage_hosted_run_record  # noqa: PLC0415
 
         is_partial = (self.cancellation is not None or self.unsupported is not None or selected is None
                       or selected.status == "partial" or capture.validation_error is not None
@@ -434,7 +434,7 @@ def _refuse_external_routes(spec: RunSpec) -> None:
     if not isinstance(spec.mode, LocalReviewMode | PRCommentMode):
         raise ValueError("committed review requires a review-only mode")  # noqa: TRY004 -- public contract
     evidence = spec.evidence
-    if evidence.capture or evidence.trajectory_path or evidence.hub_repo or isinstance(spec.archive, DumpBundle):
+    if evidence.capture or evidence.trajectory_path or isinstance(spec.archive, DumpBundle):
         raise ValueError("committed review owns its bundle; external export routes belong to entry integration")
 
 
