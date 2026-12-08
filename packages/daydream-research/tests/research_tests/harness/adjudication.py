@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from daydream_research.observation import reply_evidence_digest
 from daydream_research.store import LocalRecordStore, SnapshotRecords
@@ -15,6 +14,9 @@ from daydream_research.training.reply_classifier import classify_reply
 from daydream.run_record.model import StoreError
 from research_tests.harness.dataset import observation
 from research_tests.harness.record_projection import projection_run
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def reply_evidence(reply_id: str, text: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -46,7 +48,7 @@ def record_store(
     store = LocalRecordStore(root)
     run = projection_run("run-1", dispositions=dispositions, profile="pr_review")
     store.commit_run(run)
-    for item, disposition in zip(run["findings"]["value"]["items"], dispositions):
+    for item, disposition in zip(run["findings"]["value"]["items"], dispositions, strict=False):
         semantic, capture = reply_evidence(item["item_uid"], "context")
         evidence = [semantic]
         store.append_observation(
@@ -74,7 +76,7 @@ def append_replies(
 ) -> None:
     """Append an immutable automatic generation using the real source-hash projection."""
     original = store.read_records()["observations"][0]
-    evidence, captures = zip(*(reply_evidence(reply_id, text) for reply_id, text in replies))
+    evidence, captures = zip(*(reply_evidence(reply_id, text) for reply_id, text in replies), strict=False)
     value = {
         **original,
         "observation_id": observation_id,
@@ -103,7 +105,7 @@ def judgment(
     item_index: int = 0,
     observed_at: str = "2026-10-05T10:00:00Z",
     valid_at: str = "2026-10-04T11:00:00Z",
-    **overrides: Any,
+    **overrides: object,
 ) -> dict[str, Any]:
     run = store.read_records()["runs"][0]
     item = run["findings"]["value"]["items"][item_index]

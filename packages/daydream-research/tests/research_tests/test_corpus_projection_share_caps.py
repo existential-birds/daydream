@@ -1,6 +1,6 @@
 """Tests for the projection share-cap stage and its build wiring."""
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from daydream_research.training.corpus import build_frozen_corpus
@@ -9,6 +9,9 @@ from daydream_research.training.projection import apply_share_caps
 from research_tests.harness.cli import cli_main
 from research_tests.harness.record_projection import add_projection_run, projection_config, seed_projection_store
 from research_tests.test_corpus_projection import _read_jsonl
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_empty_population_with_configured_caps_stays_empty() -> None:
@@ -41,7 +44,7 @@ def test_real_cli_applies_caps_and_pins_matching_report(
         "--max-profile-share",
         "0.7",
     ]
-    assert cli_main(args + ["--dry-run"]) == 0
+    assert cli_main([*args, "--dry-run"]) == 0
     dry_text = capsys.readouterr().out
     assert not config.out_dir.exists()
     assert cli_main(args) == 0

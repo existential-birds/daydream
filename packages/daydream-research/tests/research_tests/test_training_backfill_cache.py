@@ -5,19 +5,23 @@ from __future__ import annotations
 import json
 import os
 from datetime import UTC, datetime
-from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
-import pytest
 from daydream_research.training import backfill_cache, models
 from daydream_research.training.backfill_cache import CACHE_TTL_SECONDS, BackfillCache, GHApiFn
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import pytest
 
 _FROZEN_EPOCH = 1_760_000_000.0
 _FROZEN_ISO = datetime.fromtimestamp(_FROZEN_EPOCH, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _counting_gh(calls: list[tuple[str, str]]) -> GHApiFn:
-    def real_gh(repo: str, endpoint: str, **kwargs: object) -> dict[str, object]:
+    def real_gh(repo: str, endpoint: str, **_kwargs: object) -> dict[str, object]:
         calls.append((repo, endpoint))
         return {"merged": True, "n": len(calls)}
 
@@ -57,7 +61,7 @@ def test_completed_sessions_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         + json.dumps({"session_id": "s-legacy", "completed_at": now}) + "\n"
         + json.dumps({"session_id": "s-old", "labeler_policy_version": "980-policy-r0", "completed_at": now}) + "\n"
         + json.dumps({"session_id": "s-stale", "labeler_policy_version": current, "completed_at": stale}) + "\n")
-    cache = BackfillCache(cache_dir=tmp_path, inner=lambda r, e, **_kw: {})
+    cache = BackfillCache(cache_dir=tmp_path, inner=lambda _r, _e, **_kw: {})
     assert cache.completed_sessions() == {"s1"}
     cache.mark_session_done("session-abc")
     cache.mark_session_done("session-xyz")

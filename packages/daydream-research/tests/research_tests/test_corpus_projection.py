@@ -2,8 +2,7 @@
 
 import hashlib
 import json
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jsonschema
 import pytest
@@ -28,6 +27,9 @@ from research_tests.harness.record_projection import (
     projection_run,
     seed_projection_store,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -118,7 +120,8 @@ def test_cli_build_records_keeps_finding_population_and_lineage(tmp_path: Path) 
     config = projection_config(store, tmp_path)
     assert cli_main(_cli_args(config)) == 0
     rows = _read_jsonl(config.out_dir / "corpus.jsonl")
-    assert len(rows) == 6 and len({row["record_id"] for row in rows}) == 6
+    assert len(rows) == 6
+    assert len({row["record_id"] for row in rows}) == 6
     assert {row["session_id"]: row["lineage"]["repo_slug"] for row in rows} == {
         "sess-a": "owner/repo-a",
         "mixed-case": "OWNER/Repo",
@@ -156,14 +159,16 @@ def test_cli_build_records_keeps_finding_population_and_lineage(tmp_path: Path) 
         ("missing-judgments", "item:2"): "unanswered",
     }
     undecided = next(entry for entry in report if entry["session_id"] == "sess-a")
-    assert undecided["evidence"] == [semantic] and undecided["reply_captures"] == [capture]
+    assert undecided["evidence"] == [semantic]
+    assert undecided["reply_captures"] == [capture]
     lineage = json.loads((config.out_dir / "lineage.json").read_text())
     assert lineage["adjudication_count"] == 4
     assert lineage["exclusions_by_reason"] == {"non-decisive-adjudication": 4}
     assert lineage["exclusion_list_digest"] == hashlib.sha256(EXCLUSION_PATH.read_bytes()).hexdigest()
     assert lineage["snapshot"]["snapshot_id"] == config.snapshot_id
     assert len(lineage["content_digests"]) == 14  # six captured runs and eight observations
-    assert (config.out_dir / "SHA256SUMS").is_file() and (config.out_dir / "_SUCCESS").is_file()
+    assert (config.out_dir / "SHA256SUMS").is_file()
+    assert (config.out_dir / "_SUCCESS").is_file()
 
 
 def test_cli_identity_and_benchmark_refusal_writes_no_projection(
@@ -181,7 +186,8 @@ def test_cli_identity_and_benchmark_refusal_writes_no_projection(
     fork["original_task"]["value"]["pr"]["repo"] = "https://github.com/GetSentry/Sentry.git"
     (store := LocalRecordStore(tmp_path / "fork")).commit_run(fork)
     assert cli_main(_cli_args(config := projection_config(store, tmp_path / "fork-out"))) == 1
-    assert "c5_excluded_repo" in "".join(capsys.readouterr()) and not config.out_dir.exists()
+    assert "c5_excluded_repo" in "".join(capsys.readouterr())
+    assert not config.out_dir.exists()
 
 
 def test_required_frozen_inputs_fail_before_output(tmp_path: Path) -> None:

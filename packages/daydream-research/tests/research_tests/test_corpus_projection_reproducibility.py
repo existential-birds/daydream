@@ -1,6 +1,7 @@
 """Offline pinned membership, deterministic bytes, and chronological evidence eligibility."""
 
-from pathlib import Path
+
+from typing import TYPE_CHECKING
 
 import pytest
 from daydream_research.observation import semantic_evidence_digest
@@ -12,6 +13,9 @@ from research_tests.harness.record_projection import (
     seed_projection_store,
 )
 from research_tests.test_corpus_projection import _read_jsonl
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_observation_temporal_eligibility_and_embedded_posterior_leak_are_distinct(tmp_path: Path) -> None:

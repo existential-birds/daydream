@@ -1,10 +1,8 @@
 """Real CLI annotation history and disposable queue behavior over records."""
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
-import pytest
-from daydream_research.store import LocalRecordStore
 from daydream_research.training.record_evidence import sessions_from_snapshot
 
 from research_tests.harness.adjudication import (
@@ -17,6 +15,12 @@ from research_tests.harness.adjudication import (
 )
 from research_tests.harness.cli import cli_main
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import pytest
+    from daydream_research.store import LocalRecordStore
+
 
 def command(store: LocalRecordStore, verb: str, *args: str, pin: str | None = None) -> int:
     return cli_main(["adjudicate", verb, "--store", str(store.root), "--snapshot-id", pin or snapshot_id(store), *args])
@@ -27,7 +31,8 @@ def test_cli_label_writes_durable_judgments_and_show_drains(tmp_path: Path, caps
     state = tmp_path / "state"
     assert command(store, "build", "--state-dir", str(state)) == 0
     queue = json.loads((state / "queue.json").read_text())
-    assert len(queue) == 2 and all(item["item_uid"] for item in queue)
+    assert len(queue) == 2
+    assert all(item["item_uid"] for item in queue)
     assert (
         cli_main(
             [
@@ -160,7 +165,8 @@ def test_cli_retains_source_bound_correction_after_human_judgment(tmp_path: Path
     assert json.loads((state / "queue.json").read_text())[0]["correction"] == capture
     assert command(store, "materialize", "--out-dir", str(out), pin=pin) == 0
     row = json.loads((out / "annotations.jsonl").read_text())
-    assert row["disposition"] == "accepted" and row["correction"] == capture
+    assert row["disposition"] == "accepted"
+    assert row["correction"] == capture
     assert effective_judgment(store.read_snapshot(pin), "run-1", automatic["item_uid"])["correction"] == capture
 
 
@@ -183,8 +189,10 @@ def test_cli_conflicting_raters_resolve_only_with_adjudicator(
     store.append_observation(judgment(store, "rejected", author="bob", observed_at="2026-10-05T11:00:00.500000+00:00"))
     conflicted = store.read_snapshot(snapshot_id(store))
     effective = effective_judgment(conflicted, "run-1", "item:0")
-    assert effective["labeler"] == "bob" and effective["disposition"] == "rejected"
-    assert effective["conflict"] is True and effective["gold_eligible"] is False
+    assert effective["labeler"] == "bob"
+    assert effective["disposition"] == "rejected"
+    assert effective["conflict"] is True
+    assert effective["gold_eligible"] is False
     reversed_history = replace(conflicted, eligible_observations=tuple(reversed(conflicted.eligible_observations)))
     assert effective_judgment(reversed_history, "run-1", "item:0") == effective
     assert sessions_from_snapshot(conflicted)[0]["resolutions"][0]["disposition"] == "ambiguous"
@@ -200,8 +208,10 @@ def test_cli_conflicting_raters_resolve_only_with_adjudicator(
     store.append_observation(judgment(store, "rejected", author="dave", observed_at="2026-10-05T12:00:00Z"))
     resolved = store.read_snapshot(snapshot_id(store))
     verdict = effective_judgment(resolved, "run-1", "item:0")
-    assert verdict["labeler"] == "carol" and verdict["disposition"] == "accepted"
-    assert verdict["conflict"] is False and verdict["gold_eligible"] is True
+    assert verdict["labeler"] == "carol"
+    assert verdict["disposition"] == "accepted"
+    assert verdict["conflict"] is False
+    assert verdict["gold_eligible"] is True
     assert command(store, "report", "--conflicts") == 0
     assert capsys.readouterr().out == ""
     assert command(store, "report") == 0
@@ -209,7 +219,8 @@ def test_cli_conflicting_raters_resolve_only_with_adjudicator(
     assert report["inter_rater"] == {"items": 1, "agreeing": 1}
     assert report["outcome_coverage"] == {"adjudicated": 1}
     row = sessions_from_snapshot(resolved)[0]["resolutions"][0]
-    assert row["disposition"] == "accepted" and row["gold_eligible"]
+    assert row["disposition"] == "accepted"
+    assert row["gold_eligible"]
     assert effective_judgment(store.read_snapshot(conflicted.snapshot["snapshot_id"]), "run-1", "item:0") == effective
     assert effective_judgment(first, "run-1", "item:0")["disposition"] == "accepted"
     assert effective_judgment(automatic, "run-1", "item:0")["disposition"] == "unanswered"

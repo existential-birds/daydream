@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING
 
 from daydream_research.hub import HfDatasetHub, HubConflict, HubError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
 
 
 class FakeDatasetHub(HfDatasetHub):

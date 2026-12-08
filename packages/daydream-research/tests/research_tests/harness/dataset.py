@@ -1,12 +1,14 @@
 """Observation records and public snapshot reads shared by record-store tests."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from daydream_research.observation import semantic_evidence_digest
-from daydream_research.store import LocalRecordStore, SnapshotRecords
+
+if TYPE_CHECKING:
+    from daydream_research.store import LocalRecordStore, SnapshotRecords
 
 
-def observation(observation_id: str = "judgment-1", **overrides: Any) -> dict[str, Any]:
+def observation(observation_id: str = "judgment-1", **overrides: object) -> dict[str, Any]:
     return {
         "schema_version": "daydream.observation.v4",
         "observation_id": observation_id,
@@ -26,6 +28,6 @@ def observation(observation_id: str = "judgment-1", **overrides: Any) -> dict[st
     }
 
 
-def read_records(store: LocalRecordStore, **cutoffs: Any) -> SnapshotRecords:
-    snapshot = store.select_snapshot(**{"observed_before": "2100-01-01T00:00:00Z", **cutoffs})
+def read_records(store: LocalRecordStore) -> SnapshotRecords:
+    snapshot = store.select_snapshot(observed_before="2100-01-01T00:00:00Z")
     return store.read_snapshot(snapshot["snapshot_id"])

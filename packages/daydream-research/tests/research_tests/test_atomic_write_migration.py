@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 def _fail_all_renames(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make every rename fail (ENOSPC) — the failure mode the temp cleanup exists for."""
 
-    def failing(src: object, dst: object, **kwargs: object) -> None:
+    def failing(_src: object, _dst: object, **_kwargs: object) -> None:
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(os, "replace", failing)
@@ -54,7 +54,8 @@ class TestRecordExportPersistence:
                 "--state-dir", str(state)]
         assert main(args) == 0
         before = {path.name: path.read_bytes() for path in state.iterdir()}
-        assert "queue.json" in before and "reference.json" in before
+        assert "queue.json" in before
+        assert "reference.json" in before
         assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in state.iterdir())
         _fail_all_renames(monkeypatch)
         assert main(args) == 1

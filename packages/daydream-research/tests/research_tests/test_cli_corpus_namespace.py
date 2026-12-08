@@ -1,15 +1,19 @@
 """Public record corpus commands, benchmark gates, and retired command refusals."""
 
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
-import pytest
 from daydream_research.store import LocalRecordStore, SnapshotRecords
 from daydream_research.training.record_evidence import latest_annotation
 
 from research_tests.harness.cli import cli_main
 from research_tests.harness.dataset import observation
 from tests.harness.dataset import run_record
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import pytest
 
 
 def test_bare_corpus_prints_supported_help(capsys: pytest.CaptureFixture[str]) -> None:
@@ -55,7 +59,9 @@ def test_run_label_appends_human_history_and_refuses_ambiguous_prefix(
     resolved = latest_annotation(
         SnapshotRecords({}, current["runs"], current["observations"], current["observations"]), "run-first"
     )
-    assert resolved is not None and resolved["labels"] == [] and resolved["human_labeler"] == "alice"
+    assert resolved is not None
+    assert resolved["labels"] == []
+    assert resolved["human_labeler"] == "alice"
     history = current["observations"]
     assert len(history) == 4
     assert {

@@ -3,8 +3,7 @@
 import fcntl
 import hashlib
 import json
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from daydream_research.store import LocalRecordStore
@@ -13,6 +12,9 @@ from daydream.run_record.store import record_name
 from research_tests.harness.cli import cli_main
 from research_tests.harness.dataset import observation
 from tests.harness.dataset import run_record
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture(autouse=True)
