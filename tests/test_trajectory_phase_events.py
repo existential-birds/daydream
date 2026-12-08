@@ -9,9 +9,9 @@ import anyio
 import pytest
 
 from daydream import remote_ci
-from daydream.review_output import phase_wall_seconds
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase, LifecycleReasonCode, LifecycleStatus
+from daydream.review_output import phase_wall_seconds
 from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo
 from daydream.runner import run
 from tests.harness.execution import host_test_command

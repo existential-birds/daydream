@@ -31,6 +31,8 @@ from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
 from daydream.committed_review_prompts import HISTORICAL_PREVIEW_LABEL
 from daydream.dataset import LocalRecordStore
+from daydream.evidence.journal import read_document_view
+from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.git.models import GitError, SourceTooLargeError
 from daydream.git.repo import GitRepo
 from daydream.git.snapshot import materialize_immutable_source
@@ -43,10 +45,10 @@ from daydream.hosted_review import (
 )
 from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput
 from daydream.operator_instructions import OPERATOR_GUIDANCE_LINE
+from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.run_spec import EvidenceOptions, FrozenAuthorDescription, ModelChoice, ReviewOptions, RunSpec
-from daydream.evidence.models import RUN_DOCUMENT_NAME
 from tests.harness.claude_provider import LoopbackProvider, Turn, claude_cli_env, tool
 from tests.harness.codex_lifecycle_cli import install_codex_lifecycle_cli
 from tests.harness.fake_clock import FakeClock
@@ -1110,6 +1112,11 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     install(monkeypatch, reviewer)
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", _readiness)
     guidance = "Focus on tenant isolation (HOSTED-SENTINEL)."
+    telemetry = RunTelemetryIdentity(
+        attempt_id="hosted-att-42", job_id="hosted-job-99", trace_id="0123456789abcdef0123456789abcdef",
+        producer=ProducerProvenanceOverride(commit="abc123def456", wheel_sha256="a" * 64, runtime_sha256="c" * 64,
+                                            install_source="cloud-wheel"))
+    operator_policy = replace(operator_policy, telemetry=telemetry)
     request = CommittedReviewRequest(
         source, identity.to_dict()["materialization"]["requested_base_sha"], hosted_policy=operator_policy,
         immutable_input=identity, immutable_bundle=bundle, change_summary=True, risk=True,
@@ -1126,6 +1133,12 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
         assert LocalRecordStore(tmp_path / "store").commit_run(partial).committed
         assert record() == before
         return
+    if mode == "complete":
+        # Telemetry conflicting between the hosted policy and the RunSpec is refused before dispatch.
+        conflict = RunSpec(target=source, evidence=EvidenceOptions(
+            telemetry=RunTelemetryIdentity(attempt_id="other-attempt")))
+        with pytest.raises(ValueError, match="conflicting telemetry"):
+            await run_committed_review(replace(request, spec=conflict))
     value = (await run_committed_review(request)).to_dict()
     assert {Path(call["cwd"]) for call in reviewer.calls} == {source}
     assert not list(operator_policy.private_base.rglob("*.py"))
@@ -1154,6 +1167,28 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     assert envelope["provenance"]["immutable_input"]["envelope_sha256"] == hashlib.sha256(
         identity.json_text.encode()).hexdigest()
     assert [json.loads(line)["trajectory_id"] for line in lines[1:2]] == [envelope["run_id"]]
+    prov = envelope["provenance"]
+    assert (prov["producer"]["commit"], prov["producer"]["install_source"]) == ("abc123def456", "cloud-wheel")
+    assert (prov["attempt_id"], prov["job_id"]) == ("hosted-att-42", "hosted-job-99")
+    assert prov["external_trace_id"] == envelope["trace_id"] == telemetry.trace_id
+    candidates = envelope["findings"]["value"]["candidate_claims"]
+    assert sum(c["survived"] for c in candidates) == 2
+    # Each claim and verdict links to the trajectory of the attempt that produced it.
+    def trajectory(attempt_id: str) -> str:
+        return f"{envelope['run_id']}:committed-{attempt_id}"
+
+    assert all(c["trajectory_id"] == trajectory(c["attempt_id"]) and c["challenge_verdicts"] for c in candidates)
+    assert all(v["trajectory_id"] == trajectory(v["attempt_id"]) for c in candidates for v in c["challenge_verdicts"])
+    root_view = read_document_view(json.loads(lines[1])["evidence_jsonl"].encode("ascii"))
+    assert root_view["run_flow"] == "committed-review"
+    assert (root_view["extra"]["attempt_id"], root_view["extra"]["trace_id"]) == ("hosted-att-42", telemetry.trace_id)
+    events = {name: [e["metadata"] for e in root_view["extra"]["phase_events"] if e["event"] == name]
+              for name in ("review_plan", "work_round", "work_dispatch")}
+    assert [(plan["decomposed"], plan["total_targets"]) for plan in events["review_plan"]] == [(True, 17)]
+    assert {"discovery", "challenge"} <= {round_["kind"] for round_ in events["work_round"]}
+    assert len(events["work_dispatch"]) == len(reviewer.calls) - reviewer.kinds().count("summary")
+    assert all(type(d["queue_wait_ns"]) is int and d["queue_wait_ns"] >= 0 and d["trajectory_id"] and d["route"]
+               for d in events["work_dispatch"])
     store = LocalRecordStore(tmp_path / "store")
     assert store.commit_run(output / "run-record.jsonl").committed
     assert not store.commit_run(output / "run-record.jsonl").committed
