@@ -297,6 +297,137 @@ class TraceCliTests(unittest.TestCase):
                 report = self.cli("mine", "--doc", "1")
                 self.assertTrue(any(r["kind"] == "unmatched_result_failure" for r in report["items"]))
 
+    def test_measure_reports_cross_assignment_roi_and_slow_reasoning_turns(self):
+        cross_doc = {
+            "trajectory_id": "cross-fork",
+            "parent_trajectory_id": "root",
+            "session_id": "run",
+            "steps": [
+                {"step_id": 1, "source": "user", "extra": {"daydream_phase": "review"},
+                 "message": 'tok Committed review assignment: {"kind":"cross_assignment","work":{"work_id":"work:6"}}'},
+                {"step_id": 2, "source": "agent", "extra": {"daydream_phase": "review"},
+                 "tool_calls": [
+                     {"tool_call_id": "c1", "function_name": "review_source", "arguments": {"target_id": None}},
+                     {"tool_call_id": "c2", "function_name": "structured_output",
+                      "arguments": {"targets": [], "claims": [{"uid": "", "title": "Cross bug"}]}},
+                 ],
+                 "observation": {"results": [
+                     {"source_call_id": "c1", "content": "{}"},
+                     {"source_call_id": "c2",
+                      "content": json.dumps({"admitted": {"claims": [{"uid": "run:claim:1"}]}})},
+                 ]}},
+            ],
+            "extra": {
+                "phase_events": [
+                    {"event": "phase_start", "session_id": "run", "scope_id": "work:6", "phase": "review",
+                     "timestamp": "2026-10-17T00:00:00Z", "metadata": {"stage": "committed-cross-assignment"}},
+                    {"event": "phase_end", "session_id": "run", "scope_id": "work:6", "phase": "review",
+                     "timestamp": "2026-10-17T00:01:15Z", "metadata": {"stage": "committed-cross-assignment"}},
+                ],
+                "subtrajectories": [{
+                    "invocation_id": "inv-cross",
+                    "scope_id": "work:6",
+                    "phase": "review",
+                    "step_ids": [1, 2],
+                    "generation_lifecycle": {
+                        "drafts": [
+                            {"generation_id": "g-fast", "duration_ns": 12_000_000_000, "model_name": "m",
+                             "finish_reason": "tool_calls", "usage": {"output_tokens": 200, "reasoning_tokens": 50,
+                                                                      "cost_usd": 0.05},
+                             "choice_parts": [{"type": "thinking", "text": "quick"}, {"type": "toolCall"}]},
+                            {"generation_id": "g-slow", "duration_ns": 45_500_000_000, "model_name": "m",
+                             "finish_reason": "tool_calls", "usage": {"output_tokens": 2400, "reasoning_tokens": 2100,
+                                                                      "cost_usd": 0.45},
+                             "choice_parts": [{"type": "thinking", "text": "spiral " * 20}, {"type": "toolCall"}]},
+                        ],
+                    },
+                }],
+            },
+            "final_metrics": {"total_cost_usd": 1.25, "total_prompt_tokens": 5000,
+                              "total_completion_tokens": 2600, "extra": {"reasoning_tokens": 2150}},
+        }
+        root = self.record["trajectories"]["value"]["documents"][1]
+        self.record["trajectories"]["value"]["documents"] = [cross_doc, root]
+        self.record["findings"] = {"status": "available", "value": {"items": [{"item_uid": "run:item:1"}]}}
+        self.save(self.record)
+
+        report = self.cli("measure", "--slow-turn-s", "30")
+        roi = report["cross_assignment_roi"]
+        self.assertEqual(roi["count"], 1)
+        self.assertEqual(roi["zero_claim_count"], 0)
+        self.assertEqual(roi["total_claims_proposed"], 1)
+        self.assertEqual(roi["total_delivered_findings"], 1)
+        self.assertEqual(roi["total_cost_usd"], 1.25)
+        entry = roi["items"][0]
+        self.assertEqual(entry["work_id"], "work:6")
+        self.assertEqual(entry["duration_s"], 75.0)
+        self.assertEqual(entry["cost_share"], 0.25)
+        self.assertEqual(entry["reasoning_tokens"], 2150)
+
+        slow = report["slow_reasoning_turns"]
+        self.assertEqual(slow["total_timed_generations"], 2)
+        self.assertEqual(slow["slow_turn_count"], 1)
+        self.assertEqual(slow["slow_reasoning_turn_count"], 1)
+        self.assertEqual(slow["max_duration_s"], 45.5)
+        self.assertEqual(slow["slow_turn_cost_usd"], 0.45)
+        # Root document invocations have no generation_lifecycle timing, reported honestly instead of invented.
+        self.assertEqual(slow["timing_unavailable_invocations"], 2)
+        slow_item = slow["items"][0]
+        self.assertEqual(slow_item["generation_id"], "g-slow")
+        self.assertEqual(slow_item["stage"], "committed-cross-assignment")
+        self.assertEqual(slow_item["reasoning_tokens"], 2100)
+        self.assertTrue(slow_item["has_reasoning"])
+        # Exact RFC 6901 pointer resolves back to the recorded draft.
+        shown = self.cli("show", "--pointer", slow_item["pointer"], "--chars", "400")
+        self.assertEqual(json.loads(shown["text"])["generation_id"], "g-slow")
+
+        # Directory & cohort manifest aggregation across multiple runs (including a zero-claim cross-assignment).
+        zero_cross = json.loads(json.dumps(cross_doc))
+        zero_cross["session_id"] = "run-2"
+        zero_cross["steps"][1]["tool_calls"][1]["arguments"] = {"targets": [], "claims": []}
+        zero_cross["steps"][1]["observation"]["results"][1]["content"] = json.dumps({"admitted": {"claims": []}})
+        zero_cross["extra"]["subtrajectories"][0]["generation_lifecycle"]["drafts"] = [
+            {"generation_id": "g-non-reason", "duration_ns": 35_000_000_000, "model_name": "m",
+             "finish_reason": "stop", "usage": {"output_tokens": 100}, "choice_parts": [{"type": "text", "text": "ok"}]}
+        ]
+        second = {"schema_version": "daydream.run.v5", "run_id": "run-2", "outcome": "success",
+                  "captured_at": "2026-10-17T01:00:00Z",
+                  "trajectories": {"status": "available", "value": {
+                      "root_trajectory_id": "root-2",
+                      "documents": [zero_cross, {"trajectory_id": "root-2", "session_id": "run-2", "steps": [],
+                                                 "final_metrics": {"total_cost_usd": 5.0}}]}},
+                  "completeness": {"trajectory": "complete"}}
+        self.record["captured_at"] = "2026-10-17T00:00:00Z"
+        self.save(self.record, second)
+
+        dir_proc = subprocess.run([sys.executable, str(SCRIPT), "measure", self.temp.name, "--slow-turn-s", "30"],
+                                  capture_output=True, text=True)
+        self.assertEqual(dir_proc.returncode, 0, dir_proc.stderr)
+        agg = json.loads(dir_proc.stdout)
+        self.assertEqual(agg["runs_analyzed"], 2)
+        self.assertEqual(agg["cross_assignment_roi"]["runs_with_cross_assignment"], 2)
+        self.assertEqual(agg["cross_assignment_roi"]["zero_claim_runs"], 1)
+        self.assertEqual(agg["cross_assignment_roi"]["total_claims_proposed"], 1)
+        self.assertEqual(agg["cross_assignment_roi"]["total_delivered_findings"], 1)
+        self.assertEqual(agg["slow_reasoning_turns"]["slow_turn_count"], 2)
+        self.assertEqual(agg["slow_reasoning_turns"]["slow_reasoning_turn_count"], 1)
+        self.assertEqual(agg["slow_reasoning_turns"]["runs_with_slow_reasoning_turns"], 1)
+
+        cohort_script = Path(__file__).with_name("cohort.py")
+        manifest_path = Path(self.temp.name) / "manifest.json"
+        sel = subprocess.run([sys.executable, str(cohort_script), "select", str(self.path)],
+                             capture_output=True, text=True)
+        self.assertEqual(sel.returncode, 0, sel.stderr)
+        manifest_path.write_text(sel.stdout, encoding="utf-8")
+        coh_proc = subprocess.run([sys.executable, str(SCRIPT), "measure", "--manifest", str(manifest_path)],
+                                  capture_output=True, text=True)
+        self.assertEqual(coh_proc.returncode, 0, coh_proc.stderr)
+        coh = json.loads(coh_proc.stdout)
+        self.assertEqual(coh["scope"], "cohort")
+        self.assertEqual(coh["runs_analyzed"], 2)
+        self.assertEqual(coh["cross_assignment_roi"]["zero_claim_runs"], 1)
+        self.cli("measure", "--slow-turn-s", "0", ok=False)
+
 
 if __name__ == "__main__":
     unittest.main()

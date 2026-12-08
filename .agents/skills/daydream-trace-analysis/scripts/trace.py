@@ -22,6 +22,7 @@ from pathlib import Path
 
 from cohort import iter_runs, load_manifest, run_labels
 from evidence import is_evidence_line, reduce, with_views
+from measure import measure_trace, measure_traces
 
 
 def serialized(value):
@@ -93,15 +94,7 @@ def load(path, run_id=None, line=None):
     if len(selected) != 1:
         raise ValueError(f"{path}: found {len(selected)} matching records; select one with --run-id or --line")
     line, record = selected[0]
-    if record.get("schema_version") != "daydream.run.v5":
-        raise ValueError(f"{path}:{line}: unsupported schema {record.get('schema_version')!r}")
-    record = with_views(record)
-    bundle = unwrap(record.get("trajectories")) or {}
-    docs = [document["view"] for document in bundle.get("documents", [])]
-    prefix = "/trajectories/value/documents"
-    root_id = bundle.get("root_trajectory_id")
-    return {"source": str(path.resolve()), "line": line, "run_id": record.get("run_id", record.get("session_id")),
-            "record": record, "docs": docs, "prefix": prefix, "root_id": root_id}
+    return _trace_from_v5(record, source=path, line=line)
 
 
 def base(trace):
@@ -448,12 +441,58 @@ def inventory(args):
             "files_examined": len(paths), **page(rows, args)}
 
 
+def _trace_from_v5(record, *, source, line):
+    if record.get("schema_version") != "daydream.run.v5":
+        raise ValueError(f"{source}:{line}: unsupported schema {record.get('schema_version')!r}")
+    record = with_views(record)
+    bundle = unwrap(record.get("trajectories")) or {}
+    docs = [document["view"] for document in bundle.get("documents", [])]
+    return {"source": str(Path(source).resolve()), "line": line,
+            "run_id": record.get("run_id", record.get("session_id")), "record": record,
+            "docs": docs, "prefix": "/trajectories/value/documents",
+            "root_id": bundle.get("root_trajectory_id")}
+
+
+def measure_command(args):
+    if args.slow_turn_s <= 0:
+        raise ValueError("--slow-turn-s must be positive")
+    if args.manifest is not None:
+        manifest = load_manifest(args.manifest)
+        traces = [_trace_from_v5(record, source=row["source"], line=row["line"])
+                  for row, record in iter_runs(manifest["runs"], manifest.get("labels"))]
+        return {"manifest": str(Path(args.manifest).expanduser().resolve()), "cohort_id": manifest["cohort_id"],
+                **measure_traces(traces, slow_turn_s=args.slow_turn_s, offset=args.offset, limit=args.limit,
+                                 scope_label="cohort")}
+    target = Path(args.input).expanduser()
+    if target.is_dir():
+        if args.recent < 1:
+            raise ValueError("--recent must be positive")
+        paths = sorted(target.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:args.recent]
+        traces = []
+        for path in paths:
+            for number, record in records(path):
+                if not isinstance(record, dict):
+                    raise ValueError(f"{path}:{number}: expected an object")
+                traces.append(_trace_from_v5(record, source=path, line=number))
+        return {"directory": str(target.resolve()), "files_examined": len(paths),
+                **measure_traces(traces, slow_turn_s=args.slow_turn_s, offset=args.offset, limit=args.limit,
+                                 scope_label="directory")}
+    trace = load(target, args.run_id, args.line)
+    if args.doc is not None and not 0 <= args.doc < len(trace["docs"]):
+        raise ValueError("--doc is outside the embedded document list")
+    return measure_trace(trace, doc=args.doc, phase=args.phase, slow_turn_s=args.slow_turn_s,
+                         offset=args.offset, limit=args.limit)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("list", "summary", "timeline", "tools", "mine", "search", "show", "window"):
+    for command in ("list", "summary", "timeline", "tools", "mine", "measure", "search", "show", "window"):
         sub = commands.add_parser(command)
-        sub.add_argument("input", help="Capture JSONL or one evidence.otlp.jsonl document; directory for list")
+        if command == "measure":
+            sub.add_argument("input", nargs="?", help="Capture JSONL, evidence document, or directory (omit with --manifest)")
+        else:
+            sub.add_argument("input", help="Capture JSONL or one evidence.otlp.jsonl document; directory for list")
         sub.add_argument("--limit", type=int, default=12, help="Maximum rows per table")
         sub.add_argument("--evidence-limit", type=int, default=3, help="Maximum examples per group/results per call")
         sub.add_argument("--offset", type=int, default=0, help="Row offset; character offset for show")
@@ -461,14 +500,17 @@ def main():
         sub.add_argument("--run-id", help="Select a record in a multi-record JSONL file")
         if command != "list":
             sub.add_argument("--line", type=int, help="Select an exact physical record line; cohort row line")
-        if command == "summary":
-            sub.add_argument("--manifest", help="Cohort manifest whose frozen finding labels to show for this run")
+        if command in ("summary", "measure"):
+            sub.add_argument("--manifest", help="Cohort manifest whose frozen runs or finding labels to use")
         sub.set_defaults(doc=None, phase=None, manifest=None)
-        if command in ("tools", "mine", "timeline"):
+        if command in ("tools", "mine", "timeline", "measure"):
             sub.add_argument("--doc", type=int, help="Zero-based embedded document index")
             sub.add_argument("--phase", help="Exact recorded phase (arbiter may be deep)")
-        if command == "list":
-            sub.add_argument("--recent", type=int, default=20, help="Maximum newest files to read")
+        if command in ("list", "measure"):
+            sub.add_argument("--recent", type=int, default=20, help="Maximum newest files to read for directories")
+        if command == "measure":
+            sub.add_argument("--slow-turn-s", type=float, default=30.0,
+                             help="Minimum generation duration in seconds to count as a slow turn (default: 30.0)")
         if command == "mine":
             sub.add_argument("--large-chars", type=int, default=12000)
         if command == "search":
@@ -483,11 +525,15 @@ def main():
         parser.error("--limit/--chars/--evidence-limit must be positive and --offset nonnegative")
     if args.command == "window" and min(args.before, args.after) < 0:
         parser.error("--before/--after must be nonnegative")
+    if args.command == "measure" and args.manifest is None and not args.input:
+        parser.error("measure requires an input path or --manifest")
     try:
         if args.command == "list":
             if not Path(args.input).expanduser().is_dir() or args.recent < 1:
                 raise ValueError("list requires a directory and positive --recent")
             report = inventory(args)
+        elif args.command == "measure":
+            report = measure_command(args)
         else:
             trace = load(Path(args.input).expanduser(), args.run_id, args.line)
             if args.doc is not None and not 0 <= args.doc < len(trace["docs"]):

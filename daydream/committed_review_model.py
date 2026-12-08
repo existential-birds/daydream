@@ -14,6 +14,7 @@ from typing import Any
 
 import jsonschema
 
+from daydream import committed_review_prompts as _prompts
 from daydream.backends import has_unicode_controls
 from daydream.deep.diff import assignment_file_sets, diff_file_churn_key
 from daydream.host_tools import _MAX_ARGUMENT_BYTES
@@ -36,18 +37,11 @@ from daydream.severity import model_facing_levels
 
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 4096}
 _ID = {"type": "string", "maxLength": 512}
-# An unsplit file's target id is its path.
 _TARGET_ID = {"type": "string", "maxLength": REPOSITORY_FILE_PATH_MAX_LENGTH}
 _NULLABLE_SELECTOR = {"type": ["string", "null"], "maxLength": 4096}
-# Each native submission admits a bounded batch; the population itself is unbounded
-# here and limited only by capture, retained-coverage and transport bounds below.
-# One maximal claim must stay submittable; reuse the existing host argument bound.
 COMMITTED_SUBMISSION_MAX_BYTES = _MAX_ARGUMENT_BYTES
-# Instructions ask for batches this size; preflight requires one to fit native output.
 COMMITTED_BATCH_OUTPUT_BYTES = 32 * 1024
-# Reasons stay small enough that a full shard of worst-case decisions (four refs
-# each, target ids up to 4096 path bytes without control characters) always fits
-# the shared 256 KiB per-scope retained attribution bound.
+# Reasons stay small enough that a full shard of worst-case decisions fits the 256 KiB scope bound.
 COMMITTED_REASON_MAX_CHARS = 1024
 COVERAGE_SHARD_TARGETS = 12
 COVERAGE_MAX_SHARDS = 10000
@@ -70,17 +64,18 @@ def _array(items: dict[str, Any], limit: int = 128, **constraints: Any) -> dict[
     return {"type": "array", "maxItems": limit, "items": items, **constraints}
 
 
+def _evidence_refs_schema(description: str, *, selectors: bool) -> dict[str, Any]:
+    return {**SOURCE_SELECTORS_SCHEMA, "description": description} if selectors else SOURCE_REFS_SCHEMA
+
+
 def _claim_schema(*, selectors: bool) -> dict[str, Any]:
     return strict_object({
-        "uid": _ID,
-        "revision": {"type": "integer", "minimum": 0},
-        "source_uids": _array(_ID, uniqueItems=True),
-        "title": _TEXT,
+        "uid": _ID, "revision": {"type": "integer", "minimum": 0},
+        "source_uids": _array(_ID, uniqueItems=True), "title": _TEXT,
         "payload": strict_object({
             **{key: _TEXT for key in ("claim", "trigger", "consequence", "grounds", "file")},
-            "line": {"type": ["integer", "null"], "minimum": 1},
-            "severity": severity_enum_schema(),
-            "evidence_refs": SOURCE_SELECTORS_SCHEMA if selectors else SOURCE_REFS_SCHEMA,
+            "line": {"type": ["integer", "null"], "minimum": 1}, "severity": severity_enum_schema(),
+            "evidence_refs": _evidence_refs_schema(_prompts.EVIDENCE_REFS_CLAIM_DESC, selectors=selectors),
         }),
     })
 
@@ -94,7 +89,8 @@ def assignment_schema(kind: str, *, selectors: bool) -> dict[str, Any]:
         {"uid": _ID, "revision": {"type": "integer", "minimum": 1},
          "verdict": {"enum": ["confirmed", "rejected", "unresolved"]}, "grounds": _TEXT}
     )
-    fields["evidence_refs"] = SOURCE_SELECTORS_SCHEMA if selectors else SOURCE_REFS_SCHEMA
+    desc = _prompts.EVIDENCE_REFS_TARGET_DESC if kind == "discovery" else _prompts.EVIDENCE_REFS_VERDICT_DESC
+    fields["evidence_refs"] = _evidence_refs_schema(desc, selectors=selectors)
     return strict_object({
         "targets" if kind == "discovery" else "verdicts": _array(strict_object(fields)),
         "claims": _array(_claim_schema(selectors=selectors)),

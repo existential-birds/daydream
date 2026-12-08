@@ -176,18 +176,39 @@ async def test_snapshot_boundaries(
             {'title': f'Route defect in {route}', 'file': route, 'line': 2, 'severity': 'low'} for route in routes)]
         scripted = review.backend._scripted_review
 
+        synthesized = False
+
         def synthesize(prompt: str, binding: Any) -> dict[str, Any]:
-            # Discovery admits its claim, then a claim that restates it in more detail and names it as its
-            # predecessor. The challenge confirms both, and the synthesis alone is delivered.
+            # Discovery submits its claims; challenge round 1 confirms them and synthesizes the api.py
+            # claim with source_uids naming its predecessor; challenge round 2 confirms the synthesis alone.
+            nonlocal synthesized
             value = scripted(prompt, binding)
-            if 'verdicts' in value:
+            if 'verdicts' not in value or synthesized:
                 return value
-            binding.admit('admit', 'review_admit', value)
-            predecessor, *_ = binding.call('admit', 'review_admit', value)['admitted']['claims']
-            claim, *_ = value['claims']
-            return {'targets': [], 'claims': [{
-                **claim, 'source_uids': [predecessor['uid']], 'title': 'Grounded defect, restated',
-                'payload': {**claim['payload'], 'claim': 'api.py line 2 changes the grounded behavior.'}}]}
+            synthesized = True
+            token = prompt.split(' ', 1)[0]
+            assignment = json.loads(prompt.split('\n')[1].removeprefix(f'{token} Committed review assignment: '))
+            predecessor = next(c for c in assignment['claims'] if c['title'] == 'Grounded defect')
+            lookup = binding.host_tools['review_source'].callback
+            option = next(
+                opt
+                for opt in lookup({'target_id': 'api.py', 'path': None, 'historical_context': None, 'cursor': None})[
+                    'target'
+                ]['source_options']
+                if opt['side'] == 'new'
+            )
+            return {
+                **value,
+                'claims': [{
+                    'uid': '', 'revision': 0, 'source_uids': [predecessor['uid']],
+                    'title': 'Grounded defect, restated',
+                    'payload': {
+                        **predecessor['payload'],
+                        'claim': 'api.py line 2 changes the grounded behavior.',
+                        'evidence_refs': [{key: option[key] for key in ('source_id', 'basis', 'source_range')}],
+                    },
+                }],
+            }
 
         review.patch.setattr(review.backend, '_scripted_review', synthesize)
         assert await review.run(change_summary=True, risk=True) == 0
@@ -248,8 +269,20 @@ async def test_snapshot_boundaries(
             value = scripted(prompt, binding)
             if 'verdicts' in value:
                 return value
-            binding.admit('admit', 'review_admit', value)
-            binding.call('admit', 'review_admit', value)
+            token = prompt.split(' ', 1)[0]
+            assignment = json.loads(prompt.split('\n')[1].removeprefix(f'{token} Committed review assignment: '))
+            undecided_id = next(tid for tid in assignment['work']['targets']['ids']
+                                if tid not in {t['target_id'] for t in value['targets']})
+            # A rejected final batch keeps its valid decisions and claim on close, leaving the rejected target
+            # undecided so the incomplete review still exports its admitted finding with truthful coverage.
+            rejected_final = {
+                'targets': [*value['targets'], {'target_id': undecided_id, 'status': 'not_reviewed',
+                                                'reason': '', 'evidence_refs': []}],
+                'claims': value['claims'],
+            }
+            binding.admit('final-partial', 'structured_output', rejected_final, terminal=True)
+            with contextlib.suppress(HostToolRejected):
+                binding.submit('final-partial', rejected_final)
             while True:
                 with contextlib.suppress(HostToolRejected):
                     binding.admit(f'read-{binding.calls}', 'read', {})

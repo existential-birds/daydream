@@ -7,7 +7,7 @@ the operator's preparation responsibility.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -16,12 +16,27 @@ from daydream.backends import BackendExecutionInput
 from daydream.review_profile import ResolvedProfile
 
 HOSTED_PI_TOOLS = frozenset({"read", "find", "ls", "grep", "review_source", "review_admit", "structured_output"})
+# Narrower read-only review grant when incremental review_admit batching is not active.
+HOSTED_PI_SINGLE_BATCH_TOOLS = HOSTED_PI_TOOLS - {"review_admit"}
 # Narrower grant for read-only structured submissions without review lookup/admission tools (e.g. change summary).
 HOSTED_PI_SUBMISSION_TOOLS = HOSTED_PI_TOOLS - {"review_source", "review_admit"}
+_HOSTED_PI_GRANTS: Mapping[frozenset[str], frozenset[str]] = MappingProxyType({
+    frozenset({"review_source", "review_admit"}): HOSTED_PI_TOOLS,
+    frozenset({"review_source"}): HOSTED_PI_SINGLE_BATCH_TOOLS,
+    frozenset(): HOSTED_PI_SUBMISSION_TOOLS,
+})
 
 
 class UnsupportedHostedPolicy(ValueError):
     """The requested authority cannot be established before native model work."""
+
+
+def hosted_pi_expected_tools(host_tool_names: Collection[str]) -> frozenset[str]:
+    """Return the exact hosted Pi read-only grant for *host_tool_names*, or refuse unknown sets."""
+    expected = _HOSTED_PI_GRANTS.get(frozenset(host_tool_names))
+    if expected is None:
+        raise UnsupportedHostedPolicy("Hosted Pi requires the exact operator read/search/submission grant")
+    return expected
 
 
 @dataclass(frozen=True, kw_only=True)
