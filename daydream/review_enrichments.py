@@ -18,9 +18,6 @@ from pydantic import Field, ValidationError
 from daydream import agent, clock
 from daydream.committed_review_model import (
     CHANGE_SUMMARY_MAX_FILES,
-    REVIEW_CONFIDENCE_CRITERIA,
-    REVIEW_RISK_CRITERIA,
-    REVIEW_RISK_INSTRUCTION,
     BuiltChangeSummary,
     Bullet,
     Claim,
@@ -35,7 +32,12 @@ from daydream.committed_review_model import (
     UnratedRisk,
     UnscoredConfidence,
 )
-from daydream.committed_review_prompts import instruction_json
+from daydream.committed_review_prompts import (
+    REVIEW_CONFIDENCE_CRITERIA,
+    REVIEW_RISK_CRITERIA,
+    REVIEW_RISK_INSTRUCTION,
+    instruction_json,
+)
 from daydream.diagnostics import has_unicode_controls
 from daydream.diff_parser import diff_file_stats
 from daydream.evidence.lifecycle import phase_scope

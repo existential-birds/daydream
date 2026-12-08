@@ -297,3 +297,32 @@ def oversized_submission_message(max_bytes: int, *, incremental_admission: bool)
     remedy = ("split it into smaller review_admit batches and finish with a smaller structured_output batch"
               if incremental_admission else "reduce optional prose or selectors so structured_output fits")
     return f"submission exceeds {max_bytes} UTF-8 bytes; {remedy}"
+
+
+REVIEW_CONFIDENCE_CRITERIA: tuple[str, ...] = (
+    "Critical problems: the change is broken or unsafe on a main path "
+    "(data loss, a security hole, or a crash) and needs rework before merge.",
+    "Critical problems: at least one confirmed finding is a severe defect that must be fixed before merge.",
+    "Significant bugs: the confirmed findings are real bugs in behaviour that users or callers depend on.",
+    "Implementation issues: the confirmed findings are real but contained problems with limited impact.",
+    "Minor polish: the confirmed findings are small, low-risk improvements.",
+)
+REVIEW_RISK_INSTRUCTION = (
+    "Classify the inherent operational and security risk level of this code change "
+    "based strictly on what the changed code does, not on file names or paths."
+)
+REVIEW_RISK_CRITERIA: dict[str, str] = {
+    "low": "Low risk: isolated, easily reversible change with narrow behavioral impact (docs, comments, formatting, "
+           "tests, local refactoring, or non-critical logging/UI tweaks that cannot corrupt data, weaken security, "
+           "or disrupt core paths).",
+    "medium": "Medium risk: routine behavioral change with contained blast radius (application logic, APIs, state "
+              "handling, or configuration where a defect affects a feature or subset of users and recovery is "
+              "straightforward).",
+    "high": "High risk: complex or wide-blast-radius change to core workflows (concurrency, external contracts, "
+            "persistence/caching, error recovery, build/deploy automation, or shared libraries where a mistake "
+            "could cause outage, silent corruption, or broad regressions).",
+    "critical": "Critical risk: change to security, auth, billing, or irreversible data boundaries (authentication, "
+                "authorization, cryptography, secrets/credentials, financial flows, irreversible schema/data "
+                "migrations, or access controls where a mistake could cause a breach, data loss, or severe "
+                "irreversible harm).",
+}

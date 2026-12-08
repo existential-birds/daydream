@@ -6,7 +6,7 @@ a fresh shadow calibration (``daydream-research calibrate-system1``).
 
 from __future__ import annotations
 
-from daydream.committed_review_model import REVIEW_CONFIDENCE_CRITERIA, REVIEW_RISK_CRITERIA, REVIEW_RISK_INSTRUCTION
+from daydream.committed_review_prompts import REVIEW_CONFIDENCE_CRITERIA, REVIEW_RISK_CRITERIA, REVIEW_RISK_INSTRUCTION
 from daydream.system1 import ChoiceQuestion, DecisionQuestion, NoulQuestion, ScoreQuestion, with_injection_guard
 
 TARGET_TRIAGE_QUESTIONS: dict[str, DecisionQuestion] = with_injection_guard({
