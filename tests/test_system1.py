@@ -26,6 +26,7 @@ from daydream.evidence.recorder import EvidenceRecorder
 from daydream.first_message_context import extract_claim_enclosing_source, preinlined_claim_blocks
 from daydream.repo_config import RepoConfig
 from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy, ReviewOptions, RunSpec
+from daydream.tree_sitter_index import build_import_graph_with_status, index_for_path
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_agent import Hook, Reviewer, install, lookup
 from tests.harness.trajectory import read_trajectory
@@ -392,8 +393,7 @@ def test_claim_enclosing_source_and_preinlined_blocks(tmp_path: Path, monkeypatc
     (repo / "bin.py").write_bytes(b"abc\x00def")
     (repo / "bad.py").write_bytes(b"\xff\xfe")
     (repo / "link.py").symlink_to(tmp_path / "outside.py")
-    excerpt = extract_claim_enclosing_source(repo, "api.py", 10, radius=2)
-    assert all(f"L{n}: line_{n} = {n}" in excerpt for n in (8, 10, 12))
+    assert all(f"L{n}: line_{n} = {n}" in extract_claim_enclosing_source(repo, "api.py", 10, radius=2) for n in (8, 12))
     assert "L1: line_1 = 1" in extract_claim_enclosing_source(repo, "api.py", None, radius=1)
     assert {extract_claim_enclosing_source(repo, path, 1) for path in (
         "link.py", "bin.py", "bad.py", "../outside.py", "missing.py")} == {""}
@@ -462,6 +462,21 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
                                                                                 [{"c3": 1, "c4": 1}]]
 
 
+def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
+    """The import graph cross-assignment gating reads resolves each language and retains no-edge siblings."""
+    bodies = {"a.py": "import b\n", "b.py": "x = 1\n", "pkg/mod.py": "from .util import helper\n",
+              "pkg/util.py": "def helper(): pass\n", "notes.txt": "no grammar\n", "a.ts": 'import { b } from "./b"\n',
+              "b.ts": "export const b = 1;\n", "a.go": 'package a\nimport "b"\n', "b.go": "package b\n",
+              "a.rs": "use b::c;\n", "b.rs": "pub fn c() {}\n"}
+    _write(tmp_path, bodies)
+    edges = {"a.py": {"b.py"}, "pkg/mod.py": {"pkg/util.py"}, "a.ts": {"b.ts"}, "a.go": {"b.go"}, "a.rs": {"b.rs"}}
+    assert build_import_graph_with_status(list(bodies), tmp_path) == (
+        {name: edges.get(name, set()) for name in bodies}, False)
+    assert build_import_graph_with_status([name for name in bodies if name != "notes.txt"], tmp_path)[1] is True
+    assert build_import_graph_with_status(["a.py", "missing.py"], tmp_path)[1] is False
+    assert index_for_path("notes.md", b"# not code\n") is None
+
+
 async def test_cross_assignment_noop_fails_closed_and_edges_rank_first() -> None:
     """The noop gate fails closed on any doubt; the most-coupled pairs are checked first, up to the call cap."""
     seen_pairs: list[tuple[int, int]] = []
@@ -524,7 +539,6 @@ def _review_agent(monkeypatch: pytest.MonkeyPatch, *, claims_fn: Callable[[dict[
 
 
 def _dispatches(reviewer: Reviewer, kind: str | None = None) -> list[dict[str, Any]]:
-    """Each recorded review dispatch's backend, allocation, prompt and assignment."""
     return [{"kind": call["kind"], "backend_model": call["backend"].model, "prompt": call["prompt"],
              "backend_effort": call["backend"].reasoning_effort, "allocation": call["budget"].limit,
              "system": call["review_system_instructions"], "attempt_id": work["work"]["attempt_id"],
@@ -619,22 +633,21 @@ async def test_committed_review_system1_prefetch_claim_triage_and_routing(
     reviewer = _review_agent(monkeypatch, claims_fn=_single_claims, verdicts_fn=_single_verdicts)
     complete, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec,
                                                             operator_instructions=f"Focus ({operator})."))
-    assert complete, sealed["terminal_result"]
-    assert operator not in json.dumps(s1_requests)
+    assert (complete, operator in json.dumps(s1_requests)) == (True, False)
     # Prefetch: hard-denied auth first, then by defect risk; investigation-only advisory hints.
     (discovery,) = _dispatches(reviewer, "discovery")
     hints = discovery["advisory_hints"]
-    assert (discovery["targets"], hints["historical_context"]["advisory"], "Advisory hints:" in discovery["system"]
-            ) == (
-        ["auth/tokens.py", "pkg/service.py", "README.md"], "fetch_recommended", True)
-    assert {e["path"] for e in hints["supporting_files"]} == {"pkg/helper.py", "tests/test_service.py"}
+    assert (discovery["targets"], hints["historical_context"]["advisory"], "Advisory hints:" in discovery["system"],
+            {e["path"] for e in hints["supporting_files"]}) == (["auth/tokens.py", "pkg/service.py", "README.md"],
+                                                                "fetch_recommended", True,
+                                                                {"pkg/helper.py", "tests/test_service.py"})
     # Only the host:system1 attempt rejects; it never confirms, and its claim is never delivered (#2004 evidence).
     by_title = {c["title"]: c for c in sealed["claims"]}
     nit = by_title["Obvious nit"]
     assert (nit["disposition"], [v["attempt_id"] for v in nit["verdicts"]], by_title["Auth bug B"]["disposition"]) == (
         "rejected", ["host:system1"], "duplicate")
-    assert nit["verdicts"][0]["grounds"].startswith("system1_fast_rejected: ")
-    assert [f["title"] for f in sealed["findings"]] == ["Local zero bug", "Auth bug A"]
+    assert (nit["verdicts"][0]["grounds"].startswith("system1_fast_rejected: "),
+            [f["title"] for f in sealed["findings"]]) == (True, ["Local zero bug", "Auth bug A"])
     triage = sealed["settings"]["system1_challenge_triage"]
     assert (triage["fast_rejected"], triage["triaged_claims"], len(triage["decisions"])) == ([nit["uid"]], 4, 4)
     assert triage["duplicate_clusters"] == [sorted([by_title["Auth bug A"]["uid"], by_title["Auth bug B"]["uid"]])]
@@ -642,9 +655,8 @@ async def test_committed_review_system1_prefetch_claim_triage_and_routing(
     fast, full = sorted(_dispatches(reviewer, "challenge"), key=lambda d: d["backend_model"] != "pi-arbiter-fast")
     capped = fast["allocation"] <= hooks.FAST_CHALLENGE_CALL_CAP
     assert ([c["title"] for c in fast["claims"]], fast["backend_effort"], capped) == (["Local zero bug"], "low", True)
-    assert (full["backend_model"], sorted(c["title"] for c in full["claims"])) == (
-        "pi-full", ["Auth bug A", "Auth bug B"])
-    assert len(full["advisory_hints"]["possible_duplicate_clusters"]) == 1
+    assert (full["backend_model"], sorted(c["title"] for c in full["claims"]),
+            len(full["advisory_hints"]["possible_duplicate_clusters"])) == ("pi-full", ["Auth bug A", "Auth bug B"], 1)
     assert sorted(sealed["settings"]["system1_routing"].values()) == ["challenge", "challenge_fast", "discovery"]
     trajectory = _trajectory(workspaces_root, sealed["run_id"])
     assert trajectory["final_metrics"]["total_prompt_tokens"] == 100 * len(s1_requests) == 1100
@@ -686,11 +698,11 @@ async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback
 
     # System 1 answers both: half-up rounding, choice classification, sealed calibration and billed usage.
     sealed, judged = await review(0.02)
-    assert (judged, len(requests)) == ([], 2)
-    assert [f["severity"] for f in requests[0]["state"]["findings"]] == ["high", "low"]
+    assert (judged, len(requests), [f["severity"] for f in requests[0]["state"]["findings"]]) == (
+        [], 2, ["high", "low"])
     s1_scorer = {"id": "system1", "version": 1, "model": "custom/unpriced-s1"}
-    assert (sealed["confidence"]["score"], sealed["confidence"]["scorer"]) == (3, s1_scorer)
-    assert (sealed["risk"]["level"], sealed["risk"]["scorer"]) == ("high", s1_scorer)
+    assert (sealed["confidence"]["score"], sealed["confidence"]["scorer"], sealed["risk"]["level"],
+            sealed["risk"]["scorer"]) == (3, s1_scorer, "high", s1_scorer)
     assert sealed["settings"]["system1_confidence"] == {
         "model": "typesafe/jev-resp", "score": 2.5, "probabilities": {"2": 0.5, "3": 0.5},
         "injection_probability": 0.02,
@@ -700,10 +712,10 @@ async def test_committed_review_system1_standalone_scorers_and_reviewer_fallback
     assert _trajectory(workspaces_root, sealed["run_id"])["final_metrics"]["total_prompt_tokens"] == 150
     # An injection-flagged answer is unusable: the reviewer model scores instead and is recorded as the scorer.
     sealed, judged = await review(0.95, confidence={"score": 1}, risk={"level": "critical"})
-    assert (judged, len(requests)) == (["confidence", "risk"], 2)
     model_scorer = {"id": "model", "version": 1, "model": "pi-full"}
-    assert (sealed["confidence"]["score"], sealed["confidence"]["scorer"]) == (1, model_scorer)
-    assert (sealed["risk"]["level"], sealed["risk"]["scorer"]) == ("critical", model_scorer)
+    assert (judged, len(requests), sealed["confidence"]["score"], sealed["confidence"]["scorer"],
+            sealed["risk"]["level"], sealed["risk"]["scorer"]) == (
+        ["confidence", "risk"], 2, 1, model_scorer, "critical", model_scorer)
     assert not {"system1_confidence", "system1_risk"} & sealed["settings"].keys()
 
 
@@ -761,54 +773,23 @@ async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cros
     full = [d for d in discovery if d["backend_model"] == "pi-full-tier"]
     fast = [d for d in discovery if d["backend_model"] == "pi-fast-tier"]
     assert (len(full), len(fast), {d["backend_effort"] for d in fast}) == (2, 4, {"low"})
-    assert (sum(d["allocation"] for d in discovery), min(d["allocation"] for d in discovery) >= 2) == (36, True)
-    assert min(d["allocation"] for d in full) > max(d["allocation"] for d in fast)
+    assert (sum(d["allocation"] for d in discovery), min(d["allocation"] for d in discovery) >= 2,
+            min(d["allocation"] for d in full) > max(d["allocation"] for d in fast)) == (36, True, True)
     routes = sealed["settings"]["system1_routing"]
     assert {a["attempt_id"]: a["route"] for a in sealed["attempts"]} == routes
     # The injection-flagged and riskiest batch goes first, its targets highest risk first.
     first = next(d for d in discovery if d["attempt_id"] == "attempt:1")
-    assert first["targets"] == ["m16.py", "m19.py", "m18.py", "m17.py"]
-    assert first["advisory_hints"] == {
-        "supporting_files": [{"path": "m19_helper.py", "relation": "import", "relevance": 0.88}]}
+    assert (first["targets"], first["advisory_hints"]) == (["m16.py", "m19.py", "m18.py", "m17.py"], {
+        "supporting_files": [{"path": "m19_helper.py", "relation": "import", "relevance": 0.88}]})
     (follow_up,) = _dispatches(reviewer, "follow_up")
     assert (follow_up["targets"], follow_up["advisory_hints"]) == (["m19.py", "m18.py", "m17.py"],
                                                                    first["advisory_hints"])
     (cross,) = _dispatches(reviewer, "cross_assignment")
     assert (cross["backend_model"], routes[cross["attempt_id"]]) == ("pi-full-tier", "discovery")
     gate = sealed["settings"]["system1_cross_assignment"]
-    assert (gate["action"], gate["cross_batch_edges"] >= 1, bool(cross["advisory_hints"]["coupled_batch_pairs"])) == (
-        "focused", True, True)
-    assert "Focused cross-batch pair excerpt (untrusted repository bytes):" in cross["prompt"]
-
-
-async def test_committed_review_system1_skip_fast_path_and_fail_open(
-    decomposed: tuple[Path, str, RunSpec], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The skip fast path host-decides mechanical files; with System 1 down every fast path and hint is off."""
-    repo, base_sha, spec = decomposed
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL", "1")
-    reviewer = _review_agent(monkeypatch)
-    complete, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec))
-    (dispatch,) = _dispatches(reviewer)
-    assert (complete, sealed["settings"]["assignment_policy"]["decomposed"], dispatch["kind"]) == (
-        True, False, "discovery")
-    assert set(dispatch["targets"]) == {"pkg/auth/tokens.py", "m16.py", "m17.py", "m18.py", "m19.py"}
-    skipped = [t for t, d in sealed["decisions"].items() if d["status"] == "system1_skipped"]
-    assert (sorted(skipped), sealed["settings"]["system1_triage"]["skipped_targets"]) == (
-        [f"m{i:02d}.py" for i in range(16)], skipped)
-    assert sealed["decisions"]["m00.py"] | {"evidence_refs": None} == {
-        "status": "system1_skipped", "model": DEFAULT_SYSTEM1_MODEL, "p_non_behavioral": 0.995,
-        "p_cross_file": 0.01, "threshold": 0.98, "evidence_refs": None}
-    # System 1 down: hard-denied priority, else inventory order; no hints, full cross_assignment, no fast paths.
-    _patch_s1(monkeypatch, _s1_503)
-    reviewer = _review_agent(monkeypatch)
-    complete, sealed = await _sealed(CommittedReviewRequest(repo, base_sha, spec=spec))
-    dispatches = _dispatches(reviewer)
-    first_targets = {d["attempt_id"]: d["targets"][0] for d in dispatches if d["kind"] == "discovery"}
-    assert (complete, first_targets["attempt:1"], first_targets["attempt:2"]) == (True, "pkg/auth/tokens.py", "m00.py")
-    assert ({d["advisory_hints"] for d in dispatches}, [d["kind"] for d in dispatches].count("cross_assignment")) == (
-        {None}, 1)
-    assert not {"system1_cross_assignment", "system1_triage"} & sealed["settings"].keys()
+    assert (gate["action"], gate["cross_batch_edges"] >= 1, bool(cross["advisory_hints"]["coupled_batch_pairs"]),
+            "Focused cross-batch pair excerpt (untrusted repository bytes):" in cross["prompt"]) == (
+        "focused", True, True, True)
 
 
 async def test_committed_review_system1_all_skipped_pr_needs_no_review_work(

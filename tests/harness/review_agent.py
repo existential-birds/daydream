@@ -87,7 +87,6 @@ class Reviewer:
 
 
 def install(monkeypatch: pytest.MonkeyPatch, reviewer: Reviewer) -> None:
-    """Answer every review dispatch and enrichment judge with *reviewer*."""
     fake = scripted_agent(reviewer)
     monkeypatch.setattr(review_scheduler, "agent", fake)
     monkeypatch.setattr(review_enrichments, "agent", fake)

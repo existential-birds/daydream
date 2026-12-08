@@ -13,7 +13,7 @@ import tracemalloc
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import httpx
 import pytest
@@ -67,7 +67,6 @@ SUPPLIED = "Supplied target, as review_source returns it:"
 SENTINEL = "OPERATOR-SENTINEL-7f3a"
 GUIDANCE = f'Prioritize division guards ({SENTINEL}).\n\tNo raw "quotes".'
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-POPULATION = "reconstructed object population exceeds the supported size"
 
 
 @pytest.fixture(autouse=True)
@@ -76,12 +75,11 @@ def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
 
 
 def subject_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / "subject"
-    seed_feature_branch(repo, base={"api.py": "VALUE = 1\nOTHER = 1\n", "caller.py": "TOTAL = 10 / 1\n",
-                                    "logo.bin": b"\x00\x01"},
-                        feature={"api.py": "VALUE = 0\nOTHER = 0\n", "caller.py": "TOTAL = 00 / 0\n",
-                                 "logo.bin": b"\x00\x02"})
-    return repo
+    base: dict[str, str | bytes] = {"api.py": "VALUE = 1\nOTHER = 1\n", "caller.py": "TOTAL = 10 / 1\n",
+                                    "logo.bin": b"\x00\x01"}
+    seed_feature_branch(tmp_path / "subject", base=base, feature={
+        **base, "api.py": "VALUE = 0\nOTHER = 0\n", "caller.py": "TOTAL = 00 / 0\n", "logo.bin": b"\x00\x02"})
+    return tmp_path / "subject"
 
 
 def request_for(repo: Path, *, profile: ResolvedProfile | None = None, backend: str = "pi",
@@ -94,8 +92,7 @@ def request_for(repo: Path, *, profile: ResolvedProfile | None = None, backend: 
 
 
 def sealed_of(result: CommittedReviewResult) -> dict[str, Any]:
-    value: dict[str, Any] = json.loads(result.json_text)
-    return value
+    return cast("dict[str, Any]", json.loads(result.json_text))
 
 
 def outcome(entry: dict[str, Any]) -> tuple[str, bool, str | None]:
@@ -160,15 +157,14 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     result = await run_committed_review(request_for(repo, author=description, change_summary=True, risk=True,
                                                     operator_instructions=GUIDANCE))
     value = sealed_of(result)
-    assert (result.complete, result.capture_state) == (True, "complete")
-    assert reviewer.kinds() == ["discovery", "challenge", "confidence", "risk", "summary"]
+    assert (result.complete, result.capture_state, reviewer.kinds(), value["decisions"]["logo.bin"]["status"]) == (
+        True, "complete", ["discovery", "challenge", "confidence", "risk", "summary"], "host_binary")
     assert [outcome(e) for e in value["attempts"]] == [("discovery", True, None), ("challenge", True, None)]
-    assert value["decisions"]["logo.bin"]["status"] == "host_binary"
     (finding,) = value["findings"]
     assert (finding["title"], finding["disposition"], finding["item_uid"]) == (
         "Zero in api.py", "confirmed", f"{value['run_id']}:item:1")
-    assert finding["verdicts"][0]["attempt_id"] != finding["revised_by"]
-    assert (value["confidence"]["score"], value["confidence"]["scorer"]["id"]) == (3, "model")
+    assert (finding["verdicts"][0]["attempt_id"] != finding["revised_by"], value["confidence"]["score"],
+            value["confidence"]["scorer"]["id"]) == (True, 3, "model")
     assert (value["risk"]["level"], value["change_summary"]["total_files"]) == ("low", 3)
     assert "sk-secret" not in value["change_summary"]["overview"]
     assert ("by its exact path" in rejections[0], "HTML tags/comments" in rejections[1]) == (True, True)
@@ -247,10 +243,10 @@ async def test_cancelled_challenge_installs_truthful_partial_output_then_propaga
     assert (terminal["pipeline_state"], terminal["analysis_state"], "interruption" in terminal["reason_codes"],
             terminal["targets"]["reviewed"]) == ("cancelled", "incomplete", True, 2)
     assert [outcome(e) for e in value["attempts"]] == [("discovery", True, None), ("challenge", False, "interruption")]
-    assert [c["disposition"] for c in value["claims"]] == ["unresolved"]
+    assert ([c["disposition"] for c in value["claims"]], value["change_summary"]) == (
+        ["unresolved"], {"kind": "unavailable", "reason": "incomplete_review"})
     assert {(s["kind"], s["stop"]["code"], s["cleanup_complete"]) for s in value["host_stops"]} == {
         ("cleanup", "backend_failure", False)}
-    assert value["change_summary"] == {"kind": "unavailable", "reason": "incomplete_review"}
     assert json.loads((repo / ".daydream/review-summary.json").read_text())["counts"]["findings"]["delivered"] == 0
 
 
@@ -288,9 +284,7 @@ async def test_committed_review_completes_through_native_codex_host_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A native Codex process, a real MCP client of the loopback server, reviews and challenges captured source."""
-    repo = tmp_path / "subject"
-    base = {"api.py": "VALUE = 1\n", "caller.py": "TOTAL = 10 / 1\n"}
-    seed_feature_branch(repo, base=base, feature={name: text.replace("1", "0") for name, text in base.items()})
+    repo = subject_repo(tmp_path)
     request = request_for(repo, backend="codex", operator_instructions=GUIDANCE,
                           profile=_profile_with_pipeline(reviewer_investigation_budget_s=90,
                                                          reviewer_tool_call_budget=12))
@@ -316,6 +310,7 @@ async def test_committed_review_completes_through_native_codex_host_tools(
     for host in rows:
         registration = {k: v for k, v in host["overrides"].items() if k != "model_reasoning_effort"}
         assert registration.pop("mcp_servers.daydream.url").startswith("http://127.0.0.1:")
+        assert not evidence_holds(repo, host["token"])
         assert registration == {
             "mcp_servers.daydream.bearer_token_env_var": "DAYDREAM_HOST_TOOLS_TOKEN",
             "mcp_servers.daydream.required": True,
@@ -323,13 +318,11 @@ async def test_committed_review_completes_through_native_codex_host_tools(
             "shell_environment_policy.set.DAYDREAM_HOST_TOOLS_TOKEN": ""}
         assert (host["token_exposed"], host["refused"], host["no_proxy"], sorted(host["tools"])) == (
             False, [403, 403, 405], ["proxied.invalid,127.0.0.1"] * 2, ["review_source", "structured_output"])
-        assert not evidence_holds(repo, host["token"])
         # Operator guidance reaches each dispatch's system instructions once, and no local evidence.
         system, prompt = host["instructions"], host["prompt"]
-        assert sum(line.startswith(OPERATOR_GUIDANCE_LINE) for line in system.split("\n")) == 1
-        assert (SENTINEL in prompt, prompt.count(REPOSITORY_SEARCH_GUIDANCE), "review_admit" in system + prompt) == (
-            False, 1, False)
-        assert prompt.count(SUPPLIED) == (2 if assignment_of(prompt)["kind"] == "discovery" else 0)
+        assert (sum(line.startswith(OPERATOR_GUIDANCE_LINE) for line in system.split("\n")), SENTINEL in prompt,
+                prompt.count(REPOSITORY_SEARCH_GUIDANCE), "review_admit" in system + prompt,
+                prompt.count(SUPPLIED)) == (1, False, 1, False, 2 * (assignment_of(prompt)["kind"] == "discovery"))
     value = sealed_of(result)
     assert (result.output_installed, value["terminal_result"]["analysis_state"]) == (True, "complete")
     assert [f["title"] for f in value["findings"]] == ["Zero divides the caller"]
@@ -349,14 +342,11 @@ async def test_committed_review_completes_through_native_codex_host_tools(
 
 @pytest.fixture
 def operator_policy(tmp_path: Path) -> HostedReviewPolicy:
-    """Nominal isolated authority under the default profile; each journey owns its faults."""
-    operator = tmp_path / "operator"
-    operator.mkdir()
+    (tmp_path / "operator").mkdir()
     return HostedReviewPolicy(
-        agent_dir=operator, environment={"PATH": os.environ["PATH"]}, output_dir=tmp_path / "output",
+        agent_dir=tmp_path / "operator", environment={"PATH": os.environ["PATH"]}, output_dir=tmp_path / "output",
         private_base=tmp_path / "private", profile=ResolvedProfile(build_default_profile(), "operator"),
-        trusted_prepared_source=True,
-    )
+        trusted_prepared_source=True)
 
 
 @pytest.fixture
@@ -403,7 +393,6 @@ def _identity(repo: Path, head: str, base: str, *, kind: str = "exact",
 
 
 def immutable_envelope(repo: Path, *, requested_base: str | None = None) -> dict[str, Any]:
-    """Independently computed original/local evidence for real Git journeys."""
     head = git(repo, "rev-parse", "HEAD")
     requested = requested_base or git(repo, "rev-parse", "main")
     comparison = git(repo, "merge-base", requested, head)
@@ -682,7 +671,6 @@ def _assert_inert_discovery(reviewer: Reviewer, value: dict[str, Any], repo: Pat
 
 def _assert_offline_export(result: CommittedReviewResult, envelope: dict[str, Any], output: Path,
                            fake_gh: FakeGitHubClient) -> None:
-    """A clean export carries the captured provenance, and posting it approves."""
     assert json.loads((output / "review-summary.json").read_text()) == result.summary
     exported = json.loads((output / "findings.json").read_text())
     assert (exported["findings"], exported["head_sha"], exported["terminal_result"]) == (
@@ -805,7 +793,6 @@ TELEMETRY = RunTelemetryIdentity(
 
 
 def _materialized_bundle(tmp_path: Path) -> tuple[ImmutableReviewInput, Path, Path]:
-    """Seventeen changed modules frozen as a synthetic bundle and materialized into a sealed tree."""
     original = tmp_path / "original"
     modules = {f"m{index:02d}.py": "VALUE = 1\n" for index in range(17)}
     seed_feature_branch(original, base=modules, feature=dict.fromkeys(modules, "VALUE = 0\n"))
