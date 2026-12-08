@@ -37,17 +37,47 @@ if TYPE_CHECKING:
 
     from tests.harness.remote_ci import NoCIRemote
 
+pytestmark = pytest.mark.usefixtures("fake_gh")
+
 
 def _artifact(repo: Path, name: str) -> dict[str, Any]:
     payload: dict[str, Any] = json.loads((repo / ".daydream" / "deep" / name).read_text())
     return payload
 
 
-def _verifier_turns(calls: list[dict[str, Any]]) -> int:
-    return sum("you are the recommendation-verifier agent" in call["prompt"].lower() for call in calls)
+def _kinds(repo: Path) -> tuple[list[str], list[str], str]:
+    verdict = _artifact(repo, "test-verdict.json")
+    return [r["kind"] for r in verdict["runs"]], [r["kind"] for r in verdict["repairs"]], verdict["outcome"]
 
 
-@pytest.mark.usefixtures("fake_gh")
+def _events(repo: Path) -> set[tuple[str, str]]:
+    return {(event["action"], event["path"]) for event in _artifact(repo, "fix-footprint.json")["events"]}
+
+
+def _spy_commits(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    commits: list[object] = []
+
+    async def spy(*args: object, **_kwargs: object) -> None:
+        commits.append(args)
+
+    monkeypatch.setattr("daydream.fix.finalize.commit_push", spy)
+    return commits
+
+
+def _ask(monkeypatch: pytest.MonkeyPatch, answer: str = "y") -> Interactive:
+    """Answer every interactive prompt; ``Choice`` menus take ``answer``, yes/no gates take ``y``."""
+    _force_interactive(monkeypatch)
+    monkeypatch.setattr("daydream.run_context._prompt_user",
+                        lambda _console, message, *_a, **_k: answer if "Choice" in message else "y")
+    return Interactive()
+
+
+async def _fix(target: Path, command: str | None, interaction: Interactive | None = None, **spec: object) -> int:
+    # make_spec supplies a passing suite by default; the run gets exactly ``command``.
+    spec_ = make_spec(target, FixLoopMode(), interaction=interaction or Interactive("yes"), **spec)
+    return await run(replace(spec_, mode=FixLoopMode(test_command=command)))
+
+
 @pytest.mark.parametrize(("pr_branch", "ci"), [(None, "no_ci"), ("someone-else", "unavailable")])
 async def test_fix_commits_only_the_confined_retained_tree_then_verifies_exact_sha_ci(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute, no_ci_remote: NoCIRemote,
@@ -65,11 +95,8 @@ async def test_fix_commits_only_the_confined_retained_tree_then_verifies_exact_s
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_k: stub)
     suite = tmp_path / "suite"
 
-    exit_code = await run(make_spec(
-        target, FixLoopMode(test_command=host_test_command(suite)), interaction=Interactive("yes"),
-        git=PinnedPRTarget(number=no_ci_remote.pr_number), github=PinnedRepo(no_ci_remote.base_repository)))
-
-    assert exit_code == (ci != "no_ci")
+    assert await _fix(target, host_test_command(suite), git=PinnedPRTarget(number=no_ci_remote.pr_number),
+                      github=PinnedRepo(no_ci_remote.base_repository)) == (ci != "no_ci")
     assert (target / "unrelated.py").read_text() == unrelated
     assert git(target, "show", "--name-only", "--format=", "HEAD").split() == ["api.py"]
     assert "# daydream fix" in git(target, "show", "HEAD:api.py")
@@ -77,15 +104,13 @@ async def test_fix_commits_only_the_confined_retained_tree_then_verifies_exact_s
     assert [verdict["verdict"] for verdict in outcomes["outcomes"].values()] == ["resolved"]
     assert outcomes["recommendations"][0]["verdict"] == "consistent"
     assert outcomes["recommended_capture"]["capture_point"] == "post_test"
-    events = _artifact(target, "fix-footprint.json")["events"]
-    assert {"restore", "stage"} <= {event["action"] for event in events}
-    assert any(event["path"] == "unrelated.py" and event["action"] == "restore" for event in events)
+    assert {("restore", "unrelated.py"), ("stage", "api.py")} <= _events(target)
     verdict = _artifact(target, "test-verdict.json")
     assert (verdict["outcome"], [run["kind"] for run in verdict["runs"]]) == ("passed", ["passed"])
-    pushed = git(target, "rev-parse", "HEAD")
     assert verdict["runs"][0]["key"]["argv"][-1] == str(suite / "suite.py")
-    push = _artifact(target, "push-verdict.json")
-    assert (push["status"], push["sha"]) == ("succeeded", pushed)
+    pushed = git(target, "rev-parse", "HEAD")
+    assert (_artifact(target, "push-verdict.json")["status"], _artifact(target, "push-verdict.json")["sha"]) == (
+        "succeeded", pushed)
     remote = _artifact(target, "remote-ci-verdict.json")
     if ci == "unavailable":
         assert (remote["status"], remote["target"]) == ("unavailable", None)
@@ -95,7 +120,6 @@ async def test_fix_commits_only_the_confined_retained_tree_then_verifies_exact_s
     assert "Checks actually executed by the recorded host runner" in (target / REVIEW_OUTPUT_FILE).read_text()
 
 
-@pytest.mark.usefixtures("fake_gh")
 @pytest.mark.parametrize(("blocker", "code"), [("no-test-command", 1), ("staged-index", 1), ("declined", 0)])
 async def test_fix_preflight_stops_before_any_verifier_or_fixer(
     tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute, blocker: str, code: int,
@@ -104,36 +128,31 @@ async def test_fix_preflight_stops_before_any_verifier_or_fixer(
     _silence(monkeypatch)
     mute_side_effects()
     stub = _install_stub_backend(monkeypatch, tiny_diff_target)
-    command = None if blocker == "no-test-command" else host_test_command(tiny_diff_target.parent / "suite")
+    suite = tiny_diff_target.parent / "suite"
     head = git(tiny_diff_target, "rev-parse", "HEAD")
     if blocker == "staged-index":
         (tiny_diff_target / "App.tsx").write_text("// owner staged\n")
         git(tiny_diff_target, "add", "App.tsx")
     staged = git(tiny_diff_target, "diff", "--cached")
-
-    interaction = Interactive("yes")
+    interaction = None
     if blocker == "declined":
         _force_interactive(monkeypatch)
         monkeypatch.setattr("daydream.run_context._prompt_user", lambda *_a, **_k: "n")
         interaction = Interactive()
-    spec = make_spec(tiny_diff_target, FixLoopMode(), interaction=interaction)
-    # The harness supplies a passing suite by default; this request genuinely names none.
-    exit_code = await run(replace(spec, mode=FixLoopMode(test_command=command)))
 
-    assert exit_code == code
-    assert (_verifier_turns(stub.calls), _fix_prompts(stub)) == (0, [])
+    command = None if blocker == "no-test-command" else host_test_command(suite)
+    assert await _fix(tiny_diff_target, command, interaction) == code
+    assert _fix_prompts(stub) == []
+    assert not any("recommendation-verifier" in call["prompt"].lower() for call in stub.calls)
     assert git(tiny_diff_target, "diff", "--cached") == staged
-    assert (git(tiny_diff_target, "rev-parse", "HEAD"), (tiny_diff_target.parent / "suite" / "suite-count.txt")
-            .exists()) == (head, False)
+    assert (git(tiny_diff_target, "rev-parse", "HEAD"), (suite / "suite-count.txt").exists()) == (head, False)
     verdict_path = tiny_diff_target / ".daydream" / "deep" / "test-verdict.json"
+    assert verdict_path.exists() == (blocker == "no-test-command")
     if blocker == "no-test-command":
         verdict = json.loads(verdict_path.read_text())
         assert (verdict["outcome"], verdict["runs"][0]["command"]["reason"]) == ("blocked", "missing")
-    else:
-        assert not verdict_path.exists()
 
 
-@pytest.mark.usefixtures("fake_gh")
 async def test_heal_restores_existing_generated_output_and_keeps_new_generated_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute,
 ) -> None:
@@ -145,78 +164,38 @@ async def test_heal_restores_existing_generated_output_and_keeps_new_generated_f
     stub = _install_stub_backend(monkeypatch, project)
     stub.heal_fix_generated = "migrations/0001_init.sql"
     stub.heal_fix_new_generated = "migrations/0002_add_x.sql"
-    suite = tmp_path / "suite"
 
-    exit_code = await run(make_spec(project, FixLoopMode(test_command=host_test_command(suite, mode="first")),
-                                    interaction=Interactive("yes")))
-
-    assert exit_code == 0
+    assert await _fix(project, host_test_command(tmp_path / "suite", mode="first")) == 0
     assert migration.read_bytes() == original
     assert (project / "migrations" / "0002_add_x.sql").read_text() == "-- new healing migration\n"
     events = _artifact(project, "fix-footprint.json")["events"]
     assert any((event["action"], event["path"], event["phase"]) == ("restore", "migrations/0001_init.sql",
                                                                      "test_heal") for event in events)
-    assert any((event["action"], event["path"]) == ("approve_generated", "migrations/0002_add_x.sql")
-               for event in events)
-    verdict = _artifact(project, "test-verdict.json")
-    assert ([run["kind"] for run in verdict["runs"]], [repair["kind"] for repair in verdict["repairs"]]) == (
-        ["failed", "passed"], ["done"])
+    assert ("approve_generated", "migrations/0002_add_x.sql") in _events(project)
+    assert _kinds(project)[:2] == (["failed", "passed"], ["done"])
 
 
-@pytest.mark.usefixtures("fake_gh")
 async def test_a_regressed_verdict_reruns_bounded_rounds_then_blocks_tests_and_commit(
     tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute,
 ) -> None:
     """Regressions stay actionable for exactly three rounds and never reach the suite or the commit."""
     _silence(monkeypatch)
-    commits: list[object] = []
-
-    async def spy_commit(*args: object, **_kwargs: object) -> None:
-        commits.append(args)
-
     mute_side_effects(commit=False)
-    monkeypatch.setattr("daydream.fix.finalize.commit_push", spy_commit)
+    commits = _spy_commits(monkeypatch)
 
-    async def regressed(_backend: object, _repo: object, items: list[FixItem], **_kw: object) -> list[Any]:
-        return [FixVerdict(verdict="regressed", issue_id=item.id, reason="new instance", path=None)
-                for item in items]
+    async def regressed(_backend: object, _repo: object, items: list[FixItem], **_kw: object) -> list[FixVerdict]:
+        return [FixVerdict(verdict="regressed", issue_id=item.id, reason="new instance") for item in items]
 
-    monkeypatch.setattr("daydream.fix.run.verify_fixes", regressed)
+    monkeypatch.setattr("daydream.fix.verify.verify_fixes", regressed)
     stub = _install_stub_backend(monkeypatch, tiny_diff_target)
     suite = tiny_diff_target.parent / "suite"
 
-    exit_code = await run(make_spec(tiny_diff_target, FixLoopMode(test_command=host_test_command(suite)),
-                                    interaction=Interactive("yes")))
-
-    assert exit_code == 1
+    assert await _fix(tiny_diff_target, host_test_command(suite)) == 1
     assert len(_fix_prompts(stub)) == 3
     assert "Previous round fix-verify verdict: regressed" in _fix_prompts(stub)[-1]
     assert (commits, (suite / "suite-count.txt").exists()) == ([], False)
     assert [v["verdict"] for v in _artifact(tiny_diff_target, "fix-outcomes.json")["outcomes"].values()] == [
         "regressed"]
-
-
-@pytest.mark.usefixtures("fake_gh")
-async def test_operator_ignore_records_the_red_suite_and_commits_nothing(
-    tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute,
-) -> None:
-    """An explicit ignore of an unrepaired red suite proceeds, recording the failed host run as such."""
-    _force_interactive(monkeypatch)
-    monkeypatch.setattr("daydream.run_context._prompt_user",
-                        lambda _console, message, *_a, **_k: "3" if "Choice" in message else "y")
-    mute_side_effects(heal=False, commit=False)
-    _install_stub_backend(monkeypatch, tiny_diff_target)
-    suite = tiny_diff_target.parent / "suite"
-    head = git(tiny_diff_target, "rev-parse", "HEAD")
-
-    exit_code = await run(make_spec(tiny_diff_target, FixLoopMode(test_command=host_test_command(suite, mode="all")),
-                                    interaction=Interactive()))
-
-    assert exit_code == 0
-    verdict = _artifact(tiny_diff_target, "test-verdict.json")
-    assert (verdict["outcome"], verdict["passed"], [run["kind"] for run in verdict["runs"]]) == (
-        "ignored", False, ["failed"])
-    assert ((suite / "suite-count.txt").read_text(), git(tiny_diff_target, "rev-parse", "HEAD")) == ("1", head)
 
 
 def _mutating_suite(directory: Path) -> str:
@@ -233,40 +212,32 @@ def _mutating_suite(directory: Path) -> str:
     return shlex.join([sys.executable, str(script)])
 
 
-@pytest.mark.usefixtures("fake_gh")
-@pytest.mark.parametrize(("answer", "code", "outcome"), [("assumed", 1, "failed"), ("fresh-ignore", 0, "ignored")])
-async def test_a_suite_that_changes_the_tree_must_pass_again_before_commit(
-    tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute, answer: str, code: int,
-    outcome: str,
+@pytest.mark.parametrize(("case", "runs", "outcome"), [
+    pytest.param("heal-ignore", ["failed"], "ignored", id="unrepaired-red-suite-ignored"),
+    pytest.param("retest-assumed", ["passed", "failed"], "failed", id="tree-changing-suite-red-rerun"),
+    pytest.param("retest-ignore", ["passed", "failed"], "ignored", id="tree-changing-suite-fresh-ignore"),
+])
+async def test_red_validation_commits_only_after_a_fresh_unrepaired_ignore(
+    tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute, case: str,
+    runs: list[str], outcome: str,
 ) -> None:
-    """The passing run no longer describes the tree it left; a red rerun blocks unless freshly overridden."""
-    commits: list[object] = []
-
-    async def spy_commit(*args: object, **_kwargs: object) -> None:
-        commits.append(args)
-
+    """A red suite, or a pass that no longer describes the tree it left, proceeds only on an explicit ignore."""
     _silence(monkeypatch)
     mute_side_effects(heal=False, commit=False)
-    monkeypatch.setattr("daydream.fix.finalize.commit_push", spy_commit)
-    interaction = Interactive("yes")
-    if answer == "fresh-ignore":
-        _force_interactive(monkeypatch)
-        monkeypatch.setattr("daydream.run_context._prompt_user", lambda *_a, **_k: "y")
-        interaction = Interactive()
+    commits = _spy_commits(monkeypatch)
     _install_stub_backend(monkeypatch, tiny_diff_target)
-    command = _mutating_suite(tiny_diff_target.parent / "suite")
+    suite = tiny_diff_target.parent / "suite"
+    command = host_test_command(suite, mode="all") if case == "heal-ignore" else _mutating_suite(suite)
 
-    exit_code = await run(make_spec(tiny_diff_target, FixLoopMode(test_command=command), interaction=interaction))
-
-    assert exit_code == code
-    verdict = _artifact(tiny_diff_target, "test-verdict.json")
-    assert ([run["kind"] for run in verdict["runs"]], verdict["outcome"]) == (["passed", "failed"], outcome)
+    interaction = None if case == "retest-assumed" else _ask(monkeypatch, "3")
+    assert await _fix(tiny_diff_target, command, interaction) == (outcome != "ignored")
+    assert _kinds(tiny_diff_target)[::2] == (runs, outcome)
+    assert _artifact(tiny_diff_target, "test-verdict.json")["passed"] is False
+    assert (suite / "suite-count.txt").read_text() == str(len(runs))
     assert len(commits) == (outcome == "ignored")
-    stabilization = _artifact(tiny_diff_target, "fix-outcomes.json")["stabilization"]
-    assert (stabilization is None) == (outcome == "ignored")
+    assert (_artifact(tiny_diff_target, "fix-outcomes.json")["stabilization"] is None) == (outcome == "ignored")
 
 
-@pytest.mark.usefixtures("fake_gh")
 async def test_a_budget_cut_repair_turn_gets_one_validated_rerun_and_may_widen_scope(
     tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute,
 ) -> None:
@@ -278,24 +249,18 @@ async def test_a_budget_cut_repair_turn_gets_one_validated_rerun_and_may_widen_s
     request = json.dumps({"paths": ["docs/notes.md"], "evidence": {"docs/notes.md": "the fixture lives here"}})
     stub.heal_fix_partial = f"diagnosis\n{SCOPE_REQUEST_BEGIN}\n{request}\n{SCOPE_REQUEST_END}\n"
     stub.runaway_fix_tick = lambda: fake.advance(config.DEFAULT_WALL_BUDGET_S + 1)
-    suite = tiny_diff_target.parent / "suite"
 
-    exit_code = await run(make_spec(tiny_diff_target, FixLoopMode(test_command=host_test_command(suite, mode="first")),
-                                    interaction=Interactive("yes")))
-
-    assert exit_code == 0
-    verdict = _artifact(tiny_diff_target, "test-verdict.json")
-    assert ([run["kind"] for run in verdict["runs"]], [repair["kind"] for repair in verdict["repairs"]]) == (
-        ["failed", "passed"], ["budget_cut"])
-    assert verdict["repairs"][0]["record"]["requested_paths"] == ["docs/notes.md"]
+    assert await _fix(tiny_diff_target, host_test_command(tiny_diff_target.parent / "suite", mode="first")) == 0
+    assert _kinds(tiny_diff_target)[:2] == (["failed", "passed"], ["budget_cut"])
+    assert _artifact(tiny_diff_target, "test-verdict.json")["repairs"][0]["record"]["requested_paths"] == [
+        "docs/notes.md"]
     events = _artifact(tiny_diff_target, "fix-footprint.json")["events"]
     assert any((event["action"], event["path"], event["reason"]) == (
         "approve_scope", "docs/notes.md", "the fixture lives here") for event in events)
 
 
-@pytest.mark.usefixtures("fake_gh")
 @pytest.mark.parametrize("broken", ["daydream.fix.loop.fix_round", "daydream.fix.loop.confine",
-                                    "daydream.fix.run.verify_fixes"])
+                                    "daydream.fix.verify.verify_fixes"])
 async def test_a_failing_fix_step_stops_before_the_suite_and_the_commit(
     tiny_diff_target: Path, monkeypatch: pytest.MonkeyPatch, mute_side_effects: Mute, broken: str,
 ) -> None:
@@ -311,8 +276,5 @@ async def test_a_failing_fix_step_stops_before_the_suite_and_the_commit(
     suite = tiny_diff_target.parent / "suite"
     head = git(tiny_diff_target, "rev-parse", "HEAD")
 
-    exit_code = await run(make_spec(tiny_diff_target, FixLoopMode(test_command=host_test_command(suite)),
-                                    interaction=Interactive("yes")))
-
-    assert exit_code == 1
+    assert await _fix(tiny_diff_target, host_test_command(suite)) == 1
     assert (git(tiny_diff_target, "rev-parse", "HEAD"), (suite / "suite-count.txt").exists()) == (head, False)

@@ -1,7 +1,7 @@
-"""Typed fix-loop records: findings, test commands and runs, fix verdicts, repair turns and push receipts.
+"""Typed fix-loop records; unions are discriminated by ``kind``.
 
-Unions are discriminated by ``kind`` so callers ``match`` exhaustively. ``ExecutionKey`` is the one
-identity evidence reuse compares: a passing run is reused only when its key equals the target's.
+``ExecutionKey`` is the one identity evidence reuse compares: a passing run is reused only
+when its key equals the target's.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ class Frozen(BaseModel):
 
 class FixArtifact(StrEnum):
     """The retained fix-loop evidence files in the run's deep directory."""
-
     FOOTPRINT = "fix-footprint.json"
     OUTCOMES = "fix-outcomes.json"
     TEST_VERDICT = "test-verdict.json"
@@ -53,7 +52,6 @@ class ResolvedCommand(Frozen):
 
 class UnresolvedCommand(Frozen):
     """A configuration miss: never a failed suite, and never permission to repair."""
-
     kind: Literal["unresolved"] = "unresolved"
     reason: UnresolvedReason
     source: CommandSource
@@ -70,7 +68,6 @@ type TestCommand = Annotated[ResolvedCommand | UnresolvedCommand, Field(discrimi
 
 class PackageFacts(Frozen):
     """Root package facts; a ``None`` digest (unreadable configuration) makes every run non-reusable."""
-
     runner: str | None
     interpreter: str | None
     config_digest: str | None
@@ -86,7 +83,6 @@ class TestRecipe(Frozen):
 
 class ExecutionKey(Frozen):
     """Everything a passing run must share with a target before it can be reused."""
-
     session_id: str
     argv: tuple[str, ...]
     package: PackageFacts
@@ -96,7 +92,6 @@ class ExecutionKey(Frozen):
 
 class TestPassed(Frozen):
     """A host run that exited zero; truncated output keeps it from being reused."""
-
     __test__ = False
     kind: Literal["passed"] = "passed"
     key: ExecutionKey
@@ -112,7 +107,6 @@ class TestPassed(Frozen):
 
 class TestFailed(Frozen):
     """A non-zero, timed-out or truncated host run; ``output`` is never persisted."""
-
     __test__ = False
     kind: Literal["failed"] = "failed"
     key: ExecutionKey
@@ -123,7 +117,6 @@ class TestFailed(Frozen):
 
 class TestBlocked(Frozen):
     """Configuration prevented execution; nothing ran."""
-
     __test__ = False
     kind: Literal["blocked"] = "blocked"
     command: UnresolvedCommand
@@ -135,7 +128,6 @@ type TestRun = Annotated[TestPassed | TestFailed | TestBlocked, Field(discrimina
 
 class CheckResult(Frozen):
     """One repository-declared check the host ran to substantiate a regression claim."""
-
     command: tuple[str, ...]
     passed: bool
     exit_status: int
@@ -144,7 +136,6 @@ class CheckResult(Frozen):
 
 class FixVerdict(Frozen):
     """``wrong_target``/``regressed`` carry the named ``path``; ``resolved`` carries the last targeted one."""
-
     verdict: Literal["resolved", "unresolved", "wrong_target", "regressed"]
     issue_id: int
     reason: str = ""
@@ -158,7 +149,6 @@ class FixVerdict(Frozen):
 
 class FixItem(BaseModel):
     """One canonical finding as the fix loop reads it, plus the advisory verdicts attached to it."""
-
     model_config = ConfigDict(frozen=True, extra="ignore")
     id: int
     item_uid: str = Field(min_length=1)
@@ -174,7 +164,6 @@ class FixItem(BaseModel):
 
 class RepairRecord(Frozen):
     """The host's record of one bounded test-repair turn, built from Git-observed state."""
-
     turn: int
     stop_code: str | None
     backend: str
@@ -190,7 +179,6 @@ class RepairRecord(Frozen):
 
 class RepairTurn(Frozen):
     """``done`` reruns the suite; ``budget_cut`` earns one bounded rerun; ``aborted`` (with ``reason``) never."""
-
     kind: Literal["done", "budget_cut", "aborted"]
     record: RepairRecord
     reason: str | None = None
@@ -198,7 +186,6 @@ class RepairTurn(Frozen):
 
 class PushReceipt(Frozen):
     """Exact identity of one ordinary push attempt."""
-
     remote: str
     branch: str
     sha: str

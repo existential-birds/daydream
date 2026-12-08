@@ -10,7 +10,7 @@ import pytest
 
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase, LifecycleReasonCode, LifecycleStatus
-from daydream.remote_ci.wait import Limits
+from daydream.remote_ci import Limits
 from daydream.review_output import phase_wall_seconds
 from daydream.run_spec import FixLoopMode, PinnedPRTarget, PinnedRepo, RunSpec
 from daydream.runner import run

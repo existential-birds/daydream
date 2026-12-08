@@ -11,6 +11,7 @@ import pytest
 from daydream.fix.finalize import report_ci
 from daydream.remote_ci import (
     CIObservation,
+    Limits,
     ObservationState,
     Policy,
     Poll,
@@ -19,10 +20,12 @@ from daydream.remote_ci import (
     RemoteCITarget,
     RequiredContext,
     Timing,
+    branch_policy,
     evaluate,
     observations,
+    wait,
 )
-from daydream.remote_ci.wait import Limits, branch_policy, wait
+from tests.harness.remote_ci import serve_commit_ci, serve_no_ci_policy
 
 if TYPE_CHECKING:
     from tests.harness.fake_gh import FakeGitHubClient
@@ -150,32 +153,22 @@ def test_policy_unions_rulesets_and_classic_protection_with_pinned_apps_winning(
     assert branch_policy([], None, []) == Policy()
 
 
-class _Clock:
-    """A virtual monotonic clock that only ``sleep`` advances."""
-
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    async def sleep(self, delay: float) -> None:
-        self.now += delay
-        await anyio.lowlevel.checkpoint()
-
-
 def _serve(fake_gh: FakeGitHubClient, pulls: list[dict[str, object]], checks: list[dict[str, object]]) -> None:
     """Serve an unprotected branch, successive PR rows (the last repeats), and fixed head check runs."""
-    fake_gh.set_response("GET", f"{BASE}/rules/branches/main?per_page=100&page=1", [])
-    fake_gh.set_response("GET", f"{BASE}/branches/main/protection/required_status_checks", None)
-    fake_gh.set_response("GET", f"{BASE}/actions/workflows?per_page=100&page=1", {"total_count": 0, "workflows": []})
+    serve_no_ci_policy(fake_gh, "example/project")
     fake_gh.set_response("GET", f"{BASE}/pulls/42", lambda _payload: pulls.pop(0) if len(pulls) > 1 else pulls[0])
-    fake_gh.set_response("GET", f"{BASE}/commits/{PUSHED}/check-runs?filter=latest&per_page=100&page=1",
-                         {"total_count": len(checks), "check_runs": checks})
-    fake_gh.set_response("GET", f"{BASE}/commits/{PUSHED}/statuses?per_page=100&page=1", [])
+    serve_commit_ci(fake_gh, "example/project", PUSHED, checks)
 
 
 async def _wait(published: list[RemoteCIOutcome]) -> RemoteCIOutcome:
-    clock = _Clock()
+    now = [0.0]
+
+    async def sleep(delay: float) -> None:  # a virtual clock only sleep advances
+        now[0] += delay
+        await anyio.lowlevel.checkpoint()
+
     return await wait(TARGET, auth=None, publish=published.append, limits=Limits(poll_s=10, discovery_s=60,
-                      completion_s=120), clock=lambda: clock.now, sleep=clock.sleep)
+                      completion_s=120), clock=lambda: now[0], sleep=sleep)
 
 
 async def test_wait_reads_policy_once_publishes_every_poll_and_supersedes_a_moved_head(

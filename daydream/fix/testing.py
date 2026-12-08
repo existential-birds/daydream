@@ -136,7 +136,6 @@ def redact_test_output(output: str, env: dict[str, str] | None = None) -> str:
 @dataclass(frozen=True)
 class Execution:
     """One bounded host command: exit status, timeout, capped output."""
-
     exit_status: int
     timed_out: bool
     output: str
@@ -148,7 +147,6 @@ class Execution:
 
 
 async def _pump(stream: asyncio.StreamReader | None, chunks: list[str]) -> bool:
-    """Decode one pipe into the shared capped buffer; return whether output was dropped."""
     decoder, dropped, data = codecs.getincrementaldecoder("utf-8")(errors="replace"), False, b"-"
     while stream is not None and data:
         data = await stream.read(64 * 1024)

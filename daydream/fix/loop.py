@@ -1,13 +1,15 @@
 """The fix loop: gate, recommendation verify, up to three fix/fix-verify rounds, then test, commit and CI.
 
-Command readiness is checked before any verifier or fixer runs: an unresolved suite is
-recorded as configuration evidence and stops the run untouched. Every failure after the
-cycle opens restores protected state before the run stops.
+``deep`` hands ``run_fix_loop`` a ``FixRun``. Command readiness is checked before any verifier or
+fixer runs: an unresolved suite is recorded as configuration evidence and stops the run untouched.
+Every failure after the cycle opens restores protected state before the run stops.
 """
 
 from __future__ import annotations
 
+from dataclasses import InitVar, dataclass, field
 from functools import partial
+from typing import TYPE_CHECKING
 
 from daydream import agent, ui
 from daydream.artifacts.session import review_output_path_for
@@ -18,21 +20,101 @@ from daydream.fix import finalize
 from daydream.fix.confine import FixCycle, confine, require_empty_index
 from daydream.fix.dispatch import BUDGET_STOP, FanOut, fix_round
 from daydream.fix.models import FixArtifact, FixItem, TestBlocked, UnresolvedCommand
-from daydream.fix.run import FixRun, step, verify_tree
 from daydream.fix.testing import resolve_recipe
-from daydream.fix.verify import verify_recommendations
+from daydream.fix.verify import verify_recommendations, verify_tree
 from daydream.git.models import GitError
+from daydream.json_utils import atomic_write_json
+from daydream.observability.spans import step_scope
 from daydream.run_context import resolve_run_context
 from daydream.run_spec import FixLoopMode
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from pathlib import Path
+
+    from daydream.fix.heal import Healer
+    from daydream.fix.models import FixVerdict, PushReceipt, TestRecipe, TestRun
+    from daydream.fix.verify import Recommendation
+    from daydream.run_session import RunSession
 
 FIX_ROUNDS = 3
 
 
+@dataclass
+class FixRecord:
+    """What ``fix-outcomes.json`` records beyond its evidence key."""
+    outcomes: dict[str, FixVerdict] = field(default_factory=dict)
+    recommendations: list[Recommendation] = field(default_factory=list)
+    failures: dict[str, str] = field(default_factory=dict)
+    recommended_capture: dict[str, object] | None = None
+    stabilization: str | None = None
+
+
+@dataclass
+class FixRun:
+    """One accepted fix cycle's canonical findings, typed state and session-bound artifact writers."""
+    session: RunSession
+    dd: Path
+    reviewed: frozenset[str]
+    items: InitVar[Sequence[Mapping[str, object]]]
+    findings: list[FixItem] = field(init=False)
+    recipe: TestRecipe | None = None
+    opened: FixCycle | None = None
+    record: FixRecord = field(default_factory=FixRecord)
+    receipt: PushReceipt | None = None
+    settled: bool = False
+
+    def __post_init__(self, items: Sequence[Mapping[str, object]]) -> None:
+        self.findings = [FixItem.model_validate(item) for item in items]
+
+    @property
+    def cycle(self) -> FixCycle:
+        assert self.opened is not None, "fix steps run inside an opened cycle"
+        return self.opened
+
+    @property
+    def session_id(self) -> str:
+        return self.cycle.session_id if self.opened else current_session_id() or self.session.work.run_id
+
+    def write(self, artifact: FixArtifact, payload: object) -> None:
+        atomic_write_json(artifact.at(self.dd), payload, sort_keys=True)
+
+    def audit(self, tree_key: str) -> None:
+        self.write(FixArtifact.FOOTPRINT, self.cycle.footprint.audit_payload(
+            self.session_id, self.cycle.evidence_key(tree_key)))
+
+    def record_outcomes(self, tree_key: str) -> None:
+        """Verdicts by uid, advisory recommendations, failures, capture and stabilization under one evidence key."""
+        record = self.record
+        self.write(FixArtifact.OUTCOMES, {
+            "session_id": self.session_id, "evidence_key": self.cycle.evidence_key(tree_key),
+            "outcomes": {uid: verdict.model_dump(mode="json") for uid, verdict in record.outcomes.items()},
+            "recommendations": [entry.model_dump(mode="json") for entry in record.recommendations],
+            "failures": record.failures, "recommended_capture": record.recommended_capture,
+            "stabilization": record.stabilization})
+
+    def record_tests(self, outcome: str, runs: list[TestRun], heal: Healer | None = None) -> None:
+        self.write(FixArtifact.TEST_VERDICT, {
+            "session_id": self.session_id, "outcome": outcome, "passed": outcome == "passed",
+            "runs": [run.model_dump(mode="json") for run in runs],
+            "repairs": [repair.model_dump(mode="json") for repair in (heal.repairs if heal else [])]})
+
+    def fail(self, phase: str, title: str, detail: str | None = None, *, round_number: int | None = None) -> int:
+        """Restore protected state, report the failure, and stop the run."""
+        try:
+            confine(self.cycle, phase=phase, round_number=round_number)
+        except Exception as exc:  # noqa: BLE001 - reported next to the original failure, which still stops the run
+            ui.print_error(agent.console, "Fix failure confinement failed", str(exc))
+        if detail is None:
+            ui.print_warning(agent.console, title)
+        else:
+            ui.print_error(agent.console, title, detail)
+        return 1
+
+
 async def _gate(run: FixRun) -> int | None:
-    """The fix-apply gate, an empty-index preflight, then command readiness, the baseline and footprint."""
     session, work = run.session, run.session.work
-    if not resolve_run_context().confirm(safe_default=False, question="Apply fixes now? [y/N]", default="n",
-                                         console=agent.console):
+    if not resolve_run_context().confirm("Apply fixes now? [y/N]", safe_default=False, console=agent.console):
         report = review_output_path_for(work.repo, session=session.artifacts,
                                         allow_standalone=session.allow_standalone_artifacts)
         ui.print_success(agent.console, f"Report written to {report}. Exiting.")
@@ -52,7 +134,6 @@ async def _gate(run: FixRun) -> int | None:
 
 
 def _open(run: FixRun) -> int | None:
-    """Command readiness before any verifier or fixer, then the cycle's baseline and footprint."""
     session, work = run.session, run.session.work
     mode = session.spec.mode
     run.recipe = resolve_recipe(mode.test_command if isinstance(mode, FixLoopMode) else None, session.repo.test,
@@ -62,8 +143,7 @@ def _open(run: FixRun) -> int | None:
         ui.print_error(agent.console, "Test command configuration prevents execution", run.recipe.command.message)
         return 1
     try:
-        run.opened = FixCycle.open(work, current_session_id() or work.run_id, reviewed=set(run.reviewed),
-                                   items=run.findings)
+        run.opened = FixCycle.open(work, run.session_id, reviewed=set(run.reviewed), items=run.findings)
         run.audit(run.cycle.tree_key())
     except (OSError, ValueError, GitError) as exc:
         ui.print_error(agent.console, "Fix preflight failed", str(exc))
@@ -72,7 +152,6 @@ def _open(run: FixRun) -> int | None:
 
 
 async def _verify(run: FixRun) -> int | None:
-    """Advisory recommendation verdicts, attached to the items the fixer reads."""
     assert run.recipe is not None
     async with phase_scope(DaydreamPhase.VERIFY):
         run.record.recommendations = await verify_recommendations(
@@ -151,13 +230,18 @@ async def _fix_verify(run: FixRun, round_number: int) -> int | None:
 
 async def run_fix_loop(run: FixRun) -> int:
     """Fix gate, verify, up to three fix/fix-verify rounds, test, commit, then remote CI after a push."""
-    for name, body in (("fix-gate", _gate), ("verify", _verify)):
-        if (code := await step(run, name, body)) is not None:
+    rounds = [(name, partial(body, round_number=number), number) for number in range(1, FIX_ROUNDS + 1)
+              for name, body in (("fix", _fix), ("fix-verify", _fix_verify))]
+    steps: list[tuple[str, Callable[[FixRun], Awaitable[int | None]], int | None]] = [
+        ("fix-gate", _gate, None), ("verify", _verify, None), *rounds, ("test", finalize.run_tests, None),
+        ("commit", finalize.commit, None), ("remote-ci", finalize.check_remote_ci, None)]
+    for name, body, iteration in steps:
+        if (iteration is not None and run.settled) or (name == "remote-ci" and run.receipt is None):
+            continue
+        # The commit step runs on the fix backend, so its span carries the fix phase.
+        with step_scope(name, phase="fix" if name == "commit" else name, iteration=iteration) as observed:
+            code = await body(run)
+            observed.finish(code or 0)
+        if code is not None:
             return code
-    for number in range(1, FIX_ROUNDS + 1):
-        for name, round_step in (("fix", _fix), ("fix-verify", _fix_verify)):
-            if (code := await step(run, name, partial(round_step, round_number=number), iteration=number)) is not None:
-                return code
-        if run.settled:
-            break
-    return await finalize.finish(run)
+    return 0

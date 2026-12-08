@@ -59,7 +59,7 @@ order. A step returns `None`, or `Stop(exit_code)` (an exit code inside the fix 
 the run; step exceptions propagate unchanged. Every step runs in its own observability span
 after the runner has resolved the workspace, identity, diff and recorder. Review state is
 typed in [review_state.py](../daydream/deep/review_state.py) (`ReviewInput`, `ReviewState`,
-`DeepRun`); the fix loop's state is [`FixRun`](../daydream/fix/run.py), which `deep` builds
+`DeepRun`); the fix loop's state is [`FixRun`](../daydream/fix/loop.py), which `deep` builds
 from the sealed items and hands to [`daydream.fix`](../daydream/fix/), which never imports `deep`.
 
 [`run_review`](../daydream/deep/orchestrator.py) serves `LocalReviewMode`,

@@ -10,6 +10,7 @@ equals the gate's target; otherwise the suite runs for real.
 
 from __future__ import annotations
 
+import itertools
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +19,7 @@ from typing import TYPE_CHECKING
 import anyio
 
 import daydream
-from daydream import agent, ui
+from daydream import agent, remote_ci, ui
 from daydream.clock import now_iso
 from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
@@ -34,26 +35,24 @@ from daydream.fix.models import (
     TestBlocked,
     TestPassed,
 )
-from daydream.fix.run import step, verify_tree
 from daydream.fix.testing import head_sha, run_command, run_suite
+from daydream.fix.verify import verify_tree
 from daydream.git import worktree_state as ws
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, MissingPath, RegularPath, RepoId, RepoProvenance
 from daydream.git.repo import GitRepo
-from daydream.redaction import redact_structured_text
-from daydream.remote_ci import RemoteCIOutcome, RemoteCITarget, wait as remote_wait
+from daydream.remote_ci import RemoteCIOutcome, RemoteCITarget
 from daydream.review_publish.placement import find_pr_by_number
 from daydream.run_context import resolve_run_context
 
 if TYPE_CHECKING:
     from daydream.fix.confine import FixCycle, RetainedTree
-    from daydream.fix.heal import HealResult
+    from daydream.fix.loop import FixRun
     from daydream.fix.models import FixItem, TestRecipe, TestRun
-    from daydream.fix.run import FixRun
     from daydream.git.models import GitPathState
 
 
-async def _test(run: FixRun) -> int | None:
+async def run_tests(run: FixRun) -> int | None:
     """The canonical suite with bounded repair; only a pass or an unrepaired ignore goes on to stabilize."""
     assert run.recipe is not None
     async with phase_scope(DaydreamPhase.TEST):
@@ -89,9 +88,11 @@ def _unstable(run: FixRun, reason: str, pass_number: int | None) -> int:
     return run.fail("post_test_failure", "Post-test stabilization failed", reason, round_number=pass_number)
 
 
-async def _retest(run: FixRun, heal: HealResult) -> str | None:
-    """One no-heal rerun on the changed tree, recorded with the heal loop's runs and repairs."""
+async def _retest(run: FixRun, heal: Healer, tree: RetainedTree) -> str | None:
+    """One no-heal rerun when the last run does not describe the changed tree."""
     assert run.recipe is not None
+    if _matches(heal.runs[-1], run, tree):
+        return None
     try:
         evidence = await run_suite(run.cycle.work.repo, run.recipe, session_id=run.cycle.session_id,
                                    tree_key=run.cycle.tree_key)
@@ -106,8 +107,8 @@ async def _retest(run: FixRun, heal: HealResult) -> str | None:
     context = resolve_run_context()
     heal.outcome = "passed" if isinstance(evidence, TestPassed) else "ignored" if (
         not heal.repairs and context.policy.assume is None and context.confirm(
-            safe_default=False, question="Final no-heal validation is still red. Ignore and continue? [y/N]",
-            default="n", console=agent.console)) else "failed"
+            "Final no-heal validation is still red. Ignore and continue? [y/N]", safe_default=False,
+            console=agent.console)) else "failed"
     run.record_tests(heal.outcome, heal.runs, heal)
     return None
 
@@ -129,7 +130,7 @@ async def _pass(run: FixRun, pass_number: int) -> tuple[RetainedTree, bool] | st
     return "final verifier remains actionable" if _worsened(previous, run.record.outcomes) else (tree, mutated)
 
 
-async def _stabilize(run: FixRun, heal: HealResult, pass_number: int = 1) -> int | None:
+async def _stabilize(run: FixRun, heal: Healer, pass_number: int = 1) -> int | None:
     """A first pass that changed the tree or needs a rerun earns exactly one more; the last pass must settle."""
     result = await _pass(run, pass_number)
     if isinstance(result, str):
@@ -137,20 +138,18 @@ async def _stabilize(run: FixRun, heal: HealResult, pass_number: int = 1) -> int
     tree, mutated = result
     settled = not mutated and _matches(heal.runs[-1], run, tree)
     if pass_number == 1 and not settled:
-        if not _matches(heal.runs[-1], run, tree) and (failure := await _retest(run, heal)) is not None:
-            return _unstable(run, failure, pass_number)
-        return await _stabilize(run, heal, 2)
-    if not settled or not (isinstance(heal.runs[-1], TestPassed) or heal.outcome == "ignored"):
-        return _unstable(run, "post-test tree did not stabilize", pass_number)
-    return _capture(run, tree, heal.runs[-1])
+        failure = await _retest(run, heal, tree)
+        return _unstable(run, failure, pass_number) if failure else await _stabilize(run, heal, 2)
+    if settled and (isinstance(heal.runs[-1], TestPassed) or heal.outcome == "ignored"):
+        return _capture(run, tree, heal.runs[-1])
+    return _unstable(run, "post-test tree did not stabilize", pass_number)
 
 
 def _capture(run: FixRun, tree: RetainedTree, evidence: TestRun) -> int | None:
-    """The finalized tree and the evidence that validated it become one commit authorization."""
     try:
         (run.dd.parent / "recommended.patch").write_bytes(tree.patch)
         run.record.recommended_capture = {"capture_point": "post_test", "tree_key": tree.tree_key,
-                                          "evidence_key": run.cycle.evidence_key(tree.tree_key)}
+                                   "evidence_key": run.cycle.evidence_key(tree.tree_key)}
         run.record_outcomes(tree.tree_key)
     except OSError as exc:
         return _unstable(run, f"recommended capture failed: {exc}", None)
@@ -161,7 +160,6 @@ def _capture(run: FixRun, tree: RetainedTree, evidence: TestRun) -> int | None:
 
 class PushAttemptError(GitError):
     """A push or its exact remote-ref verification failed; ``receipt`` names what was attempted."""
-
     def __init__(self, message: str, *, receipt: PushReceipt) -> None:
         super().__init__(message)
         self.receipt = receipt
@@ -177,7 +175,6 @@ def _index_projection(state: GitPathState) -> GitPathState:
 @dataclass(frozen=True)
 class TreeGuard:
     """The staged retained tree plus every worktree path a hook could disturb."""
-
     repo: Path
     sha_before: str
     retained: frozenset[str]
@@ -266,8 +263,8 @@ async def _push(git: GitRepo) -> PushReceipt:
     if branch is None:
         raise GitError(f"Cannot push: {git.root} is in a detached-HEAD state with no current branch")
     sha, raw_remote = git.head_sha(), git.remote_url("origin")
-    provenance = None if raw_remote is None else RepoProvenance.from_remote_url(raw_remote)
-    repository = None if provenance is None else provenance.repository
+    provenance = RepoProvenance.from_remote_url(raw_remote or "")
+    repository = provenance.repository if provenance else None
     receipt = PushReceipt(remote="origin", branch=branch, sha=sha,
                           pushed_repository=None if repository is None else repository.slug.lower())
     async with phase_scope(DaydreamPhase.PUSH, host=True):
@@ -291,8 +288,7 @@ async def commit_push(cycle: FixCycle, tree: RetainedTree, recipe: TestRecipe,
     """Commit and push the retained tree, or validate it uncommitted when the operator declines."""
     agent.console.print()
     git = GitRepo(cycle.work.repo)
-    if not resolve_run_context().confirm(safe_default=False, question="Commit and push changes? [y/N]",
-                                         default="n", console=agent.console):
+    if not resolve_run_context().confirm("Commit and push changes? [y/N]", safe_default=False, console=agent.console):
         ui.print_dim(agent.console, "Skipping commit and push")
         await _validate(cycle, tree, recipe, "declined-commit", head_sha(cycle.work.repo))
         ui.print_success(agent.console, "Commit declined; post-fix validation passed (changes left uncommitted)")
@@ -319,10 +315,10 @@ def _push_verdict(run: FixRun, receipt: PushReceipt, started_at: str, diagnostic
     run.write(FixArtifact.PUSH_VERDICT, {
         "session_id": run.cycle.session_id, "status": "failed" if diagnostic else "succeeded",
         **receipt.model_dump(mode="json"), "started_at": started_at, "updated_at": now_iso(),
-        "diagnostic": None if diagnostic is None else redact_structured_text(diagnostic)[:2_000]})
+        "diagnostic": remote_ci.diagnostic(diagnostic)})
 
 
-async def _commit(run: FixRun) -> int | None:
+async def commit(run: FixRun) -> int | None:
     """Stage the finalized retained paths once, then commit and push them through ordinary hooks."""
     cycle, tree, started = run.cycle, run.cycle.retained, now_iso()
     assert tree is not None, "stabilization finalizes the retained tree"
@@ -337,14 +333,12 @@ async def _commit(run: FixRun) -> int | None:
         run.receipt = await commit_push(cycle, tree, run.recipe, resolved)
         if run.receipt is not None:
             _push_verdict(run, run.receipt, started)
-    except PushAttemptError as exc:
-        try:
-            _push_verdict(run, exc.receipt, started, str(exc))
-        except OSError as artifact_exc:
-            ui.print_error(agent.console, "Push verdict persistence failed", str(artifact_exc))
-        ui.print_error(agent.console, "Commit/Push Failed", str(exc))
-        return 1
     except Exception as exc:  # noqa: BLE001 - every commit failure stops the run with its message
+        if isinstance(exc, PushAttemptError):
+            try:
+                _push_verdict(run, exc.receipt, started, str(exc))
+            except OSError as artifact_exc:
+                ui.print_error(agent.console, "Push verdict persistence failed", str(artifact_exc))
         ui.print_error(agent.console, "Commit/Push Failed", str(exc))
         return 1
     return None
@@ -372,28 +366,27 @@ def report_ci(outcome: RemoteCIOutcome) -> None:
     """Render only normalized GitHub evidence."""
     console, evidence = agent.console, outcome.evidence
     ui.print_info(console, f"Remote CI result: {outcome.status} — {outcome.reason}")
-    groups = () if evidence is None else (
-        ("Failing", evidence.failing), ("Pending", evidence.pending), ("Missing", evidence.missing),
-        ("Advisory not green", [o.context for o in evidence.advisory if o.state != "pass"]))
-    for label, names in groups:
-        if names:
-            ui.print_warning(console, f"{label} CI: {', '.join(names)}")
-    for url in () if evidence is None else evidence.urls:
-        ui.print_info(console, f"CI details: {url}")
+    if evidence is not None:
+        for label, names in (("Failing", evidence.failing), ("Pending", evidence.pending),
+                             ("Missing", evidence.missing),
+                             ("Advisory not green", [o.context for o in evidence.advisory if o.state != "pass"])):
+            if names:
+                ui.print_warning(console, f"{label} CI: {', '.join(names)}")
+        for url in evidence.urls:
+            ui.print_info(console, f"CI details: {url}")
     if outcome.status in ("passed", "no_ci"):
         ui.print_success(console, "Exact pushed-SHA remote CI passed." if outcome.status == "passed"
                          else "Remote CI was observably not configured.")
 
 
-async def _remote_ci(run: FixRun) -> int | None:
+async def check_remote_ci(run: FixRun) -> int | None:
     """Wait for the exact pushed SHA's CI, recording every complete poll; anything but green fails."""
     assert run.receipt is not None
-    started, polls = now_iso(), [0]
+    started, polls = now_iso(), itertools.count(1)
 
     def publish(outcome: RemoteCIOutcome) -> None:
-        polls[0] += 1
         run.write(FixArtifact.REMOTE_CI_VERDICT, {"session_id": run.cycle.session_id, "started_at": started,
-                                                  "updated_at": now_iso(), "polls": polls[0],
+                                                  "updated_at": now_iso(), "polls": next(polls),
                                                   **outcome.model_dump(mode="json")})
 
     interrupted: BaseException | None = None
@@ -403,7 +396,7 @@ async def _remote_ci(run: FixRun) -> int | None:
                 target = _target(run, run.receipt)
                 ui.print_info(agent.console, f"Verifying remote CI for {target.base_repository} PR "
                                              f"#{target.pr_number} at {target.pushed_sha}")
-                outcome = await remote_wait.wait(target, auth=run.session.github.auth, publish=publish)
+                outcome = await remote_ci.wait(target, auth=run.session.github.auth, publish=publish)
             except (GitError, ValueError) as exc:
                 outcome = RemoteCIOutcome(status="unavailable", reason="remote CI target identity is unavailable",
                                           diagnostic=str(exc))
@@ -420,13 +413,3 @@ async def _remote_ci(run: FixRun) -> int | None:
         raise interrupted
     report_ci(outcome)
     return None if outcome.status in ("passed", "no_ci") else 1
-
-
-async def finish(run: FixRun) -> int:
-    """Test, then commit (on the fix backend), then remote CI after a push."""
-    code = await step(run, "test", _test)
-    if code is None:
-        code = await step(run, "commit", _commit, phase="fix")
-    if code is None and run.receipt is not None:
-        code = await step(run, "remote-ci", _remote_ci)
-    return code or 0

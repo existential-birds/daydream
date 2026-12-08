@@ -10,6 +10,7 @@ leaving the index byte-identical. It is the only generated-file guard.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from daydream.config import REVIEW_OUTPUT_FILE
@@ -45,7 +46,6 @@ def _byte_order(path: str) -> bytes:
 @dataclass(frozen=True, kw_only=True)
 class FixFootprintEvent:
     """One ordered authorization or enforcement decision; ``model`` paths came from model text."""
-
     action: FixFootprintAction
     path: str
     origin: FixFootprintOrigin
@@ -64,7 +64,6 @@ class AuthorizedFixFootprint:
     The run union applies only after parallel work joins; each fix group gets the exact
     union of its own items through :meth:`group_paths`.
     """
-
     run_allowed_paths: frozenset[str] = frozenset()
     policy_revision: int = 1
     items: dict[str, FixItem] = field(default_factory=dict, repr=False)
@@ -148,7 +147,6 @@ def require_empty_index(work: WorkContext) -> ws.IndexSnapshot:
 @dataclass(frozen=True)
 class RetainedTree:
     """The authorized patch relative to HEAD plus the run-relative full tree key."""
-
     paths: frozenset[str]
     states: tuple[GitPathState, ...]
     tree_key: str
@@ -158,7 +156,6 @@ class RetainedTree:
 @dataclass(frozen=True)
 class Baseline:
     """The tree the cycle started from: a stash-or-HEAD ref, HEAD, the empty index and owner-held paths."""
-
     stable_ref: str
     stable_head: str
     initial_index: ws.IndexSnapshot
@@ -169,7 +166,6 @@ class Baseline:
 @dataclass
 class FixCycle:
     """One accepted fix gate's stable baseline, authorization and latest evidence."""
-
     work: WorkContext
     session_id: str
     base: Baseline
@@ -212,38 +208,31 @@ class FixCycle:
         return self.verified_tree == (tree_key, self.footprint.policy_revision)
 
 
-def _guard_event(action: FixFootprintAction, path: str, reason: str, *, origin: FixFootprintOrigin = "guard",
-                 phase: str, round_number: int | None) -> FixFootprintEvent:
-    return FixFootprintEvent(action=action, path=path, origin=origin, phase=phase, round_number=round_number,
-                             reason=reason)
-
-
-def _approve_generated(cycle: FixCycle, path: str, *, phase: str, round_number: int | None) -> None:
+def _approve_generated(cycle: FixCycle, path: str, event: partial[FixFootprintEvent]) -> None:
     current = cycle.work.repo / path
     if current.is_file() and is_generated_file(path, current.read_bytes()):
-        cycle.footprint.widen(cycle.work.repo, _guard_event(
-            "approve_generated", path, "new generated output approved by generated-file policy", origin="generated",
-            phase=phase, round_number=round_number))
+        cycle.footprint.widen(cycle.work.repo, event(action="approve_generated", path=path, origin="generated",
+                                                     reason="new generated output approved by generated-file policy"))
 
 
-def restore_generated(cycle: FixCycle, *, phase: str, round_number: int | None) -> list[str]:
+def _restore_generated(cycle: FixCycle, event: partial[FixFootprintEvent]) -> list[str]:
     """Restore edits to existing generated output and its lockfile manifests; approve new generated files."""
-    git, ref, restores = GitRepo(cycle.work.repo), cycle.base.stable_ref, set[str]()
-    for path in git.confined_changed_paths(ref):
+    repo, ref, restores = cycle.work.repo, cycle.base.stable_ref, set[str]()
+    for path in GitRepo(repo).confined_changed_paths(ref):
         if path.startswith(".daydream/") or path == REVIEW_OUTPUT_FILE:
             continue
         try:
-            baseline = git.show(ref, path)
+            baseline = GitRepo(repo).show(ref, path)
         except PathAbsentError:
-            _approve_generated(cycle, path, phase=phase, round_number=round_number)
+            _approve_generated(cycle, path, event)
             continue
         if is_generated_file(path, baseline):
             restores.update((path, *related_manifest_paths(path)))
     if restores:
-        ws.restore_worktree_paths_from_ref(cycle.work.repo, ref, sorted(restores))
+        ws.restore_worktree_paths_from_ref(repo, ref, sorted(restores))
     for path in sorted(restores):
-        cycle.footprint.record(_guard_event("restore", path, "restored an edit to existing generated output or its "
-                                            "manifest", phase=phase, round_number=round_number))
+        cycle.footprint.record(event(action="restore", path=path,
+                                     reason="restored an edit to existing generated output or its manifest"))
     return sorted(restores)
 
 
@@ -271,7 +260,7 @@ def _reason(base: Baseline, path: str, new: set[str]) -> tuple[Literal["remove",
     return "restore", "restored tracked content outside the authorized run footprint"
 
 
-def enforce_footprint(cycle: FixCycle, *, phase: str, round_number: int | None) -> bool:
+def _enforce_footprint(cycle: FixCycle, event: partial[FixFootprintEvent]) -> bool:
     """Restore every run-external edit while preserving authorized siblings; return whether anything moved."""
     repo, base, index_before = cycle.work.repo, cycle.base, ws.snapshot_index(cycle.work.repo)
     tracked, new, mutated, links = _residuals(cycle)
@@ -286,7 +275,7 @@ def enforce_footprint(cycle: FixCycle, *, phase: str, round_number: int | None) 
                        for path in mutated | (tracked & set(base.preexisting_untracked))}), to_restore)
     for path in sorted(to_restore, key=_byte_order):
         action, reason = _reason(base, path, new)
-        cycle.footprint.record(_guard_event(action, path, reason, phase=phase, round_number=round_number))
+        cycle.footprint.record(event(action=action, path=path, reason=reason))
     if ws.snapshot_index(repo) != index_before:
         raise GitError("scope enforcement changed the repository index")
     if any(_residuals(cycle)):
@@ -296,9 +285,9 @@ def enforce_footprint(cycle: FixCycle, *, phase: str, round_number: int | None) 
 
 def confine(cycle: FixCycle, *, phase: str, round_number: int | None) -> bool:
     """Generated-file guard, footprint enforcement, then quote scrub; return whether the tree changed."""
-    before = cycle.tree_key()
-    restored = restore_generated(cycle, phase=phase, round_number=round_number)
-    moved = enforce_footprint(cycle, phase=phase, round_number=round_number)
+    before, event = cycle.tree_key(), partial(FixFootprintEvent, origin="guard", phase=phase, round_number=round_number)
+    restored = _restore_generated(cycle, event)
+    moved = _enforce_footprint(cycle, event)
     retained = set(GitRepo(cycle.work.repo).confined_changed_paths(cycle.base.stable_ref)) & (
         cycle.footprint.run_allowed_paths - set(cycle.base.preexisting_untracked))
     scrub_smart_quotes_changed_files(cycle.work.repo, sorted(retained), pre_fix_ref=cycle.base.stable_ref)
