@@ -1,6 +1,7 @@
 """Real-path tests for subprocess termination: process-group reaping and fd release."""
 
 import asyncio
+import contextlib
 import os
 import signal
 import sys
@@ -29,7 +30,8 @@ async def test_cancel_processes_kills_groups_and_releases_fds() -> None:
             sys.executable, "-c", _GROUP_HOLDER, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT, start_new_session=True,
         )
-        assert proc.stdout is not None and await proc.stdout.readline() == b"UP\n"
+        assert proc.stdout is not None
+        assert await proc.stdout.readline() == b"UP\n"
         procs.append(proc)
     pgids = [os.getpgid(p.pid) for p in procs]
     assert pgids == [p.pid for p in procs]
@@ -68,9 +70,7 @@ async def test_terminate_process_does_not_wait_for_escaped_pipe_writer() -> None
     finally:
         # The escaped session intentionally cannot be cleaned by killpg(proc.pid).
         # Release it even when the baseline remains blocked in proc.wait().
-        try:
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(writer_pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         async with asyncio.timeout(30):
             await cleanup

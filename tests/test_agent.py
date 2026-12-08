@@ -1,11 +1,11 @@
-"""Tests for agent execution and supporting helpers."""
+"""Agent supervision failures and the sanctioned inputs run_agent revalidates before dispatch."""
 
 import os
 from typing import TYPE_CHECKING
 
 import pytest
 
-from daydream.agent import AgentOutcome, run_agent
+from daydream.agent import run_agent
 from daydream.agent_stream import ToolSupervisorFailure
 from daydream.backends import InputTransport, ResultEvent, ToolStartEvent
 from daydream.evidence.models import DaydreamPhase
@@ -29,35 +29,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def _strict_backend() -> ScriptedBackend:
-    """A backend whose strict audit-root isolation declares the inline transport."""
-    return ScriptedBackend(input_transport=InputTransport.INLINE)
-
-
-def _captured_artifact(
-    tmp_path: Path, *, backend: ScriptedBackend | None = None
-) -> tuple[Path, ScriptedBackend, PreparedSanctionedInputs]:
+def _captured_artifact(tmp_path: Path) -> tuple[Path, ScriptedBackend, PreparedSanctionedInputs]:
     """A captured exact input file with its backend and prepared input set."""
     artifact = tmp_path / "artifact.txt"
     artifact.write_text("captured", encoding="utf-8")
-    backend = backend or ScriptedBackend()
-    prepared = prepare_sanctioned_inputs(backend, tmp_path, {"artifact": artifact}, read_only=False)
-    return artifact, backend, prepared
-
-
-async def _run_with_inputs(backend: ScriptedBackend, root: Path, prepared: PreparedSanctionedInputs) -> AgentOutcome:
-    """Enter ``run_agent`` with *prepared* sanctioned inputs attached."""
-    return await run_agent(backend, root, "inspect", phase=DaydreamPhase.REVIEW, sanctioned_inputs=prepared)
-
-
-def _sized_inputs(tmp_path: Path, count: int, size: int) -> dict[str, Path]:
-    """*count* real files of exactly *size* bytes, labelled ``input-<n>``."""
-    inputs: dict[str, Path] = {}
-    for index in range(count):
-        path = tmp_path / f"input-{index}.txt"
-        path.write_bytes(b"x" * size)
-        inputs[f"input-{index}"] = path
-    return inputs
+    backend = ScriptedBackend()
+    return artifact, backend, prepare_sanctioned_inputs(backend, tmp_path, {"artifact": artifact}, read_only=False)
 
 
 def test_prepare_sanctioned_inputs_selects_transport_and_enforces_aggregate_bytes(tmp_path: Path) -> None:
@@ -76,7 +53,7 @@ def test_prepare_sanctioned_inputs_selects_transport_and_enforces_aggregate_byte
     assert prompt.endswith(f"- zeta: {second.resolve()}")
     assert prepared.render_prompt(prompt) == prompt
     assert "x" * 100 not in prepared.render()
-    strict = _strict_backend()
+    strict = ScriptedBackend(input_transport=InputTransport.INLINE)  # strict audit-root isolation
     inline = prepare_sanctioned_inputs(strict, tmp_path, {"alpha": first, "zeta": second}, read_only=True)
     assert inline.transport is SanctionedInputTransport.INLINE
     assert "x" * 100 in inline.render()
@@ -102,7 +79,9 @@ def test_prepare_sanctioned_exact_inputs_enforces_resource_caps(tmp_path: Path) 
         prepare_sanctioned_inputs(backend, tmp_path, {"maximum": maximum}, read_only=False)
     count = SANCTIONED_EXACT_INPUT_AGGREGATE_MAX_BYTES // SANCTIONED_EXACT_INPUT_FILE_MAX_BYTES + 1
     size, remainder = divmod(SANCTIONED_EXACT_INPUT_AGGREGATE_MAX_BYTES, count)
-    files = _sized_inputs(tmp_path, count, size)
+    files = {f"input-{index}": tmp_path / f"input-{index}.txt" for index in range(count)}
+    for path in files.values():
+        path.write_bytes(b"x" * size)
     files[f"input-{count - 1}"].write_bytes(b"x" * (size + remainder))
     boundary = prepare_sanctioned_inputs(backend, tmp_path, files, read_only=False)
     assert len(boundary.inputs) == count
@@ -152,7 +131,7 @@ async def test_run_agent_rejects_same_backend_object_when_transport_mode_changes
     _artifact, backend, prepared = _captured_artifact(tmp_path)
     backend.input_transport = InputTransport.INLINE
     with pytest.raises(SanctionedInputUnavailable, match="transport mode changed"):
-        await _run_with_inputs(backend, tmp_path, prepared)
+        await run_agent(backend, tmp_path, "inspect", phase=DaydreamPhase.REVIEW, sanctioned_inputs=prepared)
     assert backend.call_count == 0
 
 

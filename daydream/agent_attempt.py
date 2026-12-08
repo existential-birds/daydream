@@ -384,8 +384,9 @@ class AttemptLadder:
     def _outcome(self) -> AgentOutcome:
         output, request = self.output, self.call.request
         raw, overflow = output.raw()
-        policy = OutputPolicy(request.schema, not isinstance(request.output, JsonOutput) or request.output.validate,
-                              self.call.require_full_schema, staged=self.call.committed)
+        policy = None if request.schema is None else OutputPolicy(
+            request.schema, not isinstance(request.output, JsonOutput) or request.output.validate,
+            self.call.require_full_schema, staged=self.call.committed)
         resolved = resolve_output(None if output.native_output and self.stop is not None else output.result, raw,
                                   policy, native_output=output.native_output, text_overflow=overflow)
         if self.stop is not None:
