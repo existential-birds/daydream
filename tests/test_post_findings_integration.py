@@ -22,7 +22,7 @@ from tests.test_findings import immutable_findings_artifact
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 _REVIEWS = "/repos/o/r/pulls/7/reviews"
 _IMMUTABLE: dict[str, Any] = {"head_sha": "a" * 40, "base_sha": "b" * 40, "comparison_sha": "c" * 40}
@@ -47,7 +47,7 @@ def _write_artifact(path: Path, findings: list[dict[str, Any]], *, head_sha: str
     return path
 
 
-def test_post_findings_rejects_invalid_provenance_before_github(fake_gh: FakeGh, tmp_path: Path) -> None:
+def test_post_findings_rejects_invalid_provenance_before_github(fake_gh: FakeGitHubClient, tmp_path: Path) -> None:
     """Every rejected immutable provenance fact fails before any GitHub read.
 
     A schema-2 PR/head check does not protect immutable requested/comparison bases,
@@ -63,11 +63,11 @@ def test_post_findings_rejects_invalid_provenance_before_github(fake_gh: FakeGh,
     assert publish_findings_artifact(path, ArtifactEvent(
         pr_number=True, head_sha="a" * 40, repo="o/r", base_sha="b" * 40, comparison_sha="c" * 40,
     ), auth=None, console=Console()) == 1
-    assert fake_gh.requests() == [], "Rejected provenance must not reach even GitHub inventory reads"
+    assert fake_gh.records == [], "Rejected provenance must not reach even GitHub inventory reads"
 
 
 def test_immutable_publisher_uses_original_head_and_gates_approval_on_complete_coverage(
-    fake_gh: FakeGh, tmp_path: Path,
+    fake_gh: FakeGitHubClient, tmp_path: Path,
 ) -> None:
     """The synthetic analyzed revision survives export while posting targets captured original A.
 
@@ -89,7 +89,7 @@ def test_immutable_publisher_uses_original_head_and_gates_approval_on_complete_c
 
 
 def test_post_findings_approves_only_on_the_flag_and_minimizes_stale_threads(
-    fake_gh: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    fake_gh: FakeGitHubClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Repository config never approves; a complete review folds its own stale thread."""
     monkeypatch.chdir(tmp_path)
@@ -105,16 +105,12 @@ def test_post_findings_approves_only_on_the_flag_and_minimizes_stale_threads(
     assert sum("minimizeComment" in call.payload.get("query", "") for call in fake_gh.calls("POST", "graphql")) == 2
 
 
-@pytest.mark.parametrize("immutable", [False, True], ids=["mutable", "immutable"])
-def test_post_findings_matched_blocking_finding_prevents_approval(
-    fake_gh: FakeGh, tmp_path: Path, *, immutable: bool,
-) -> None:
-    """Deduplication must retain blockers without reposting the matched findings."""
-    findings = [_finding(title="Retained concern", severity=None if immutable else "medium"),
+def test_post_findings_matched_blocking_finding_prevents_approval(fake_gh: FakeGitHubClient, tmp_path: Path) -> None:
+    """Deduplication must retain blockers (an unrated one fails closed) without reposting matched findings."""
+    findings = [_finding(title="Retained concern", severity=None),
                 _finding("b" * 64, path="b.py", line=5, title="New nit", severity="low")]
-    artifact = tmp_path / "f.json"
-    write_findings_artifact(artifact, (immutable_findings_artifact if immutable else findings_artifact)(findings))
-    argv = [*_post_argv(artifact, **(_IMMUTABLE if immutable else {})), "--approve-on-clean", "--bot-login", "daydream"]
+    artifact = _write_artifact(tmp_path / "f.json", findings)
+    argv = [*_post_argv(artifact), "--approve-on-clean", "--bot-login", "daydream"]
     fake_gh.serve_prior_threads(fingerprints=["a" * 64], viewer_did_author=True)
     assert cli_main(argv) == 0
     (post,) = fake_gh.calls("POST", _REVIEWS)
@@ -127,7 +123,7 @@ def test_post_findings_matched_blocking_finding_prevents_approval(
 
 
 def test_artifact_post_never_acquires_live_trajectory_details(
-    fake_gh: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    fake_gh: FakeGitHubClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     artifact = _write_artifact(tmp_path / "findings.json", [_finding(title="Finding")])
     document = json.loads(artifact.read_text())
@@ -145,7 +141,6 @@ def test_artifact_post_never_acquires_live_trajectory_details(
     with monkeypatch.context() as patch:
         # Every get_current_recorder alias reads this ContextVar at call time, including names bound before patching.
         patch.setattr("daydream.evidence.recorder.CURRENT_RECORDER", SimpleNamespace(get=forbidden))
-        patch.setattr("daydream.review_publish.models.live_usage", forbidden)
         patch.setattr("tempfile.TemporaryDirectory", forbidden)
         assert cli_main(_post_argv(artifact)) == 0
     assert attempts == []
@@ -156,7 +151,7 @@ def test_artifact_post_never_acquires_live_trajectory_details(
 
 
 def test_post_findings_orders_file_writes_and_folds_failed_thread_once(
-    fake_gh: FakeGh, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    fake_gh: FakeGitHubClient, tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     artifact = _write_artifact(tmp_path / "findings.json", [
         _finding("a" * 64, path="first.py", line=None, placement="file", title="First thread"),
@@ -182,7 +177,7 @@ def test_post_findings_orders_file_writes_and_folds_failed_thread_once(
 
 @pytest.mark.parametrize("file_posts", [False, True], ids=["zero-writes", "partial-write"])
 def test_post_findings_final_failure_reports_writes_without_echoing_github(
-    fake_gh: FakeGh, tmp_path: Path, capsys: pytest.CaptureFixture[str], *, file_posts: bool,
+    fake_gh: FakeGitHubClient, tmp_path: Path, capsys: pytest.CaptureFixture[str], *, file_posts: bool,
 ) -> None:
     artifact = _write_artifact(tmp_path / "findings.json", [
         _finding(path="first.py", line=None, placement="file", title="File finding")])
@@ -206,7 +201,7 @@ def _review(review_id: int, commit_id: str, body: str, *, login: str = "daydream
 @pytest.mark.parametrize("case", ["not_superseded", "already_superseded", "matched_findings", "same_head",
                                   "ancestor"])
 def test_complete_clean_review_supersedes_only_a_current_unfinished_notice(
-    fake_gh: FakeGh, tmp_path: Path, case: str,
+    fake_gh: FakeGitHubClient, tmp_path: Path, case: str,
 ) -> None:
     """A complete review with no findings answers the latest unfinished Daydream notice on its head or an ancestor.
 

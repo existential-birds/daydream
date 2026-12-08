@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from daydream_improve.outcomes import AssemblyIssue
     from daydream_improve.state import ImproveState
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 
 def _command(**overrides: Any) -> dict[str, Any]:  # noqa: ANN401
@@ -229,7 +229,7 @@ def _issue(number: int, package_id: str, members: tuple[str, ...] = ()) -> dict[
             "html_url": f"https://github.com/acme/widgets/issues/{number}"}
 
 
-def test_issue_publication_is_idempotent_and_refuses_partial_overlap(fake_gh: FakeGh, tmp_path: Path) -> None:
+def test_issue_publication_is_idempotent_and_refuses_partial_overlap(fake_gh: FakeGitHubClient, tmp_path: Path) -> None:
     plan = tmp_path / "001-plan.md"
     plan.write_text("# Plan\n")
     with pytest.raises(ImprovePublishError, match="identities"):

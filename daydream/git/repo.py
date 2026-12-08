@@ -47,7 +47,6 @@ def decode_diff(raw: bytes, *, strict: bool = False) -> str:
 @dataclass(frozen=True)
 class Entry:
     """One ``ls-tree`` (mode type oid [size]) or ``ls-files --stage`` (mode oid stage) record."""
-
     mode: str
     oid: str
     path: str
@@ -73,7 +72,6 @@ def parse_entries(raw: bytes) -> list[Entry]:
 @dataclass(frozen=True)
 class GitRepo:
     """One repository root and the exact environment its commands run with (``None`` inherits)."""
-
     root: Path
     env: Mapping[str, str] | None = field(default=None, repr=False)
 

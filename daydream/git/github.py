@@ -1,9 +1,7 @@
 """GitHub REST and GraphQL over httpx: one client, typed responses, and App installation tokens.
 
-No GitHub API traffic shells out. ``gh`` is used only for ``gh auth token`` (the interactive
-credential fallback) and ``gh secret set`` (which owns secret encryption). Repository
-provenance resolves locally: explicit slug, ``GH_REPO``, then Git's ``gh-resolved`` remote,
-``upstream`` and ``origin``.
+``gh`` runs only for ``gh auth token`` and ``gh secret set``. Repository provenance resolves
+locally: explicit slug, ``GH_REPO``, then Git's ``gh-resolved`` remote, ``upstream`` and ``origin``.
 """
 
 from __future__ import annotations
@@ -12,6 +10,7 @@ import os
 import re
 import subprocess
 import time
+from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Annotated, Literal, assert_never
 
@@ -37,27 +36,20 @@ from daydream.git.repo import GitRepo
 from daydream.redaction import redact_text
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
     from pathlib import Path
 
-API_URL = "https://api.github.com"
 JSON = "application/vnd.github+json"
-DIFF = "application/vnd.github.diff"
 _HEADERS = {"X-GitHub-Api-Version": "2022-11-28", "User-Agent": "daydream"}
-_REFRESH_SKEW_SECONDS = 300
-_READ_RETRIES = 2
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 # Tests install an ``httpx.MockTransport`` here; production uses httpx's default transport.
 TRANSPORT: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-_OBJECT = TypeAdapter(dict[str, JsonValue])
 _ROWS = TypeAdapter(list[dict[str, JsonValue]])
-_TOTAL = TypeAdapter(Annotated[int, Field(ge=0, strict=True)])
 
 
 class GHModel(BaseModel):
     """A GitHub response object: unknown fields are ignored, known ones are validated."""
-
     model_config = ConfigDict(extra="ignore", frozen=True)
 
 
@@ -66,24 +58,19 @@ class GHUser(GHModel):
 
 
 class GHRepository(GHModel):
-    name: str
     full_name: str
-    owner: GHUser | None = None
 
 
 class GHBranch(GHModel):
     ref: str
     sha: str
     repo: GHRepository | None = None
-    user: GHUser | None = None
 
 
 class GHPullRequest(GHModel):
     number: int
-    title: str = ""
     body: str | None = None
     state: str
-    merged_at: str | None = None
     html_url: str
     head: GHBranch
     base: GHBranch
@@ -118,12 +105,14 @@ class GHIssue(GHModel):
     state: str
 
 
-# --- authentication ----------------------------------------------------------------------
+class _Envelope(GHModel):
+    total_count: Annotated[int, Field(ge=0, strict=True)]
 
 
-def default_auth() -> GitHubAuth:
-    """The session's ambient credential: an environment token, else the ``gh`` CLI login."""
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+def default_auth(environment: Mapping[str, str] | None = None) -> GitHubAuth:
+    """The environment's token (``GH_TOKEN``, ``GITHUB_TOKEN``), else the ``gh`` CLI login."""
+    env = os.environ if environment is None else environment
+    token = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN")
     return EnvTokenAuth(token=token) if token else GhCliTokenAuth()
 
 
@@ -140,6 +129,16 @@ def _gh_cli_token() -> str:
     return proc.stdout.strip()
 
 
+def _exchange(auth: AppInstallationAuth) -> tuple[str, float]:
+    """Mint an installation token scoped to exactly one repository, with GitHub's expiry."""
+    try:
+        minted = _InstallationToken.model_validate(GitHubClient(bearer=mint_jwt(auth.app_id, auth.private_key)).post(
+            f"/app/installations/{auth.installation_id}/access_tokens", {"repositories": [auth.repository.name]}))
+        return minted.token, parse_iso_timestamp(minted.expires_at).timestamp()
+    except (GitError, ValueError, pyjwt.PyJWTError):
+        raise GitError("failed to refresh GitHub App installation token") from None
+
+
 def bearer_token(auth: GitHubAuth) -> str:
     """The current bearer for one request; App tokens refresh before expiry under their lock."""
     match auth:
@@ -148,22 +147,9 @@ def bearer_token(auth: GitHubAuth) -> str:
         case GhCliTokenAuth():
             return auth.token(_gh_cli_token)
         case AppInstallationAuth():
-            def exchange() -> tuple[str, float]:
-                """Mint a token scoped to exactly one repository, with GitHub's expiry."""
-                try:
-                    minted = _InstallationToken.model_validate(GitHubClient(
-                        bearer=mint_jwt(auth.app_id, auth.private_key),
-                    ).post(f"/app/installations/{auth.installation_id}/access_tokens",
-                           {"repositories": [auth.repository.name]}))
-                    return minted.token, parse_iso_timestamp(minted.expires_at).timestamp()
-                except (GitError, ValueError, pyjwt.PyJWTError):
-                    raise GitError("failed to refresh GitHub App installation token") from None
-            return auth.token(exchange, now=time.time(), skew=_REFRESH_SKEW_SECONDS)
+            return auth.token(lambda: _exchange(auth), now=time.time(), skew=300)
         case _:
             assert_never(auth)
-
-
-# --- client ------------------------------------------------------------------------------
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -172,9 +158,8 @@ def _retry_after(response: httpx.Response) -> float | None:
             return float(value)
         except ValueError:
             return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
-    if reset := response.headers.get("x-ratelimit-reset"):
-        return max(0.0, float(reset) - time.time())
-    return None
+    reset = response.headers.get("x-ratelimit-reset")
+    return None if reset is None else max(0.0, float(reset) - time.time())
 
 
 def _raise_for(response: httpx.Response, what: str) -> None:
@@ -185,12 +170,20 @@ def _raise_for(response: httpx.Response, what: str) -> None:
     except ValueError:
         detail = response.text[:200]
     message = redact_text(f"GitHub {what} failed: HTTP {response.status_code}: {detail}")
-    limited = response.status_code == 429 or (
-        response.status_code == 403 and (response.headers.get("x-ratelimit-remaining") == "0"
-                                         or "rate limit" in detail.lower()))
-    if limited:
+    if response.status_code == 429 or (response.status_code == 403 and (
+            response.headers.get("x-ratelimit-remaining") == "0" or "rate limit" in detail.lower())):
         raise RateLimitError(message, status=response.status_code, retry_after=_retry_after(response))
     raise GitHubHTTPError(message, status=response.status_code)
+
+
+@contextmanager
+def _transport_errors(what: str, timeout: str = "") -> Iterator[None]:
+    try:
+        yield
+    except httpx.TimeoutException as exc:
+        raise GitTimeoutError(f"GitHub {what} timed out{timeout}") from exc
+    except httpx.HTTPError as exc:
+        raise GitError(f"GitHub {what} failed: {type(exc).__name__}") from exc
 
 
 class GitHubClient:
@@ -198,10 +191,9 @@ class GitHubClient:
 
     def __init__(self, auth: GitHubAuth | None = None, *, bearer: str | None = None,
                  base_url: str | None = None, timeout: float = 60) -> None:
-        self.auth, self._bearer = auth, bearer
+        self.auth, self._bearer, self.timeout = auth, bearer, timeout
         host = os.environ.get("GH_HOST", "github.com").lower()
-        self.base_url = base_url or (API_URL if host == "github.com" else f"https://{host}/api/v3")
-        self.timeout = timeout
+        self.base_url = base_url or ("https://api.github.com" if host == "github.com" else f"https://{host}/api/v3")
 
     def url(self, path: str, params: Mapping[str, str | int] | None = None) -> httpx.URL:
         """An absolute API URL; ``params`` merge into (never replace) a query already in ``path``."""
@@ -214,19 +206,17 @@ class GitHubClient:
 
     def request(self, method: str, path: str, *, body: object = None, accept: str = JSON,
                 params: Mapping[str, str | int] | None = None) -> httpx.Response:
-        url = self.url(path, params)
-        retries = _READ_RETRIES if method == "GET" else 0
+        url, retries = self.url(path, params), 2 if method == "GET" else 0
         transport = TRANSPORT if isinstance(TRANSPORT, httpx.BaseTransport) else None
         with httpx.Client(transport=transport, timeout=self.timeout) as http:
             for attempt in range(retries + 1):
                 try:
-                    response = http.request(method, url, json=body, headers=self._headers(accept))
-                except httpx.TimeoutException as exc:
+                    with _transport_errors(f"{method} {path}"):
+                        response = http.request(method, url, json=body, headers=self._headers(accept))
+                except GitTimeoutError:
                     if attempt == retries:
-                        raise GitTimeoutError(f"GitHub {method} {path} timed out") from exc
+                        raise
                     continue
-                except httpx.HTTPError as exc:
-                    raise GitError(f"GitHub {method} {path} failed: {type(exc).__name__}") from exc
                 _raise_for(response, f"{method} {path}")
                 return response
         raise AssertionError("unreachable")
@@ -234,8 +224,8 @@ class GitHubClient:
     def get(self, path: str, **params: str | int) -> JsonValue:
         return _JSON.validate_json(self.request("GET", path, params=params or None).content)
 
-    def text(self, path: str, accept: str = DIFF) -> str:
-        return self.request("GET", path, accept=accept).text
+    def text(self, path: str) -> str:
+        return self.request("GET", path, accept="application/vnd.github.diff").text
 
     def post(self, path: str, body: object = None, *, method: str = "POST") -> JsonValue:
         response = self.request(method, path, body=body)
@@ -254,7 +244,8 @@ class GitHubClient:
             if not isinstance(page, list):
                 raise GitError(f"GitHub {path} returned a non-list page")
             rows.extend(page)
-            url, query = (link[1] if (link := _LINK_NEXT_RE.search(response.headers.get("link", ""))) else None), None
+            link = _LINK_NEXT_RE.search(response.headers.get("link", ""))
+            url, query = (link[1] if link else None), None
         return rows
 
     def graphql(self, query: str, variables: Mapping[str, object]) -> dict[str, JsonValue]:
@@ -271,12 +262,8 @@ class GitHubClient:
         headers = self._headers(JSON)
         transport = TRANSPORT if isinstance(TRANSPORT, httpx.AsyncBaseTransport) else None
         async with httpx.AsyncClient(transport=transport, timeout=timeout) as http:
-            try:
+            with _transport_errors(f"GET {path}", f" after {timeout:g}s"):
                 response = await http.get(self.url(path, params), headers=headers)
-            except httpx.TimeoutException as exc:
-                raise GitTimeoutError(f"GitHub GET {path} timed out after {timeout:g}s") from exc
-            except httpx.HTTPError as exc:
-                raise GitError(f"GitHub GET {path} failed: {type(exc).__name__}") from exc
         _raise_for(response, f"GET {path}")
         return _JSON.validate_json(response.content)
 
@@ -288,7 +275,7 @@ class GitHubClient:
         rows: list[dict[str, JsonValue]] = []
         for page in range(1, limits.max_pages + 1):
             value = await self.aget(path, budget=budget, params={"per_page": limits.per_page, "page": page})
-            items, total = _page_rows(value, envelope, path, limits)
+            items, total = _page(value, envelope, path, limits)
             rows.extend(items)
             if _listing_ended(len(rows), total, path, short_page=len(items) < limits.per_page):
                 return rows
@@ -306,42 +293,32 @@ def _listing_ended(collected: int, total: int | None, path: str, *, short_page: 
     return collected == total
 
 
-def _validate[T](adapter: TypeAdapter[T], value: object, message: str) -> T:
-    try:
-        return adapter.validate_python(value, strict=True)
-    except ValidationError:
-        raise GitError(message) from None
-
-
-def _page_rows(value: JsonValue, envelope: str | None, path: str,
-               limits: GitHubPageLimits) -> tuple[list[dict[str, JsonValue]], int | None]:
-    """One bounded page's rows and, for an envelope, its declared total."""
+def _page(value: JsonValue, envelope: str | None, path: str,
+          limits: GitHubPageLimits) -> tuple[list[dict[str, JsonValue]], int | None]:
     shape, total = f"GitHub {path} returned an invalid page shape", None
     if envelope is not None:
-        body = _validate(_OBJECT, value, shape)
-        total, value = _validate(_TOTAL, body.get("total_count"), shape), body.get(envelope)
+        total = _parse(_Envelope, value, shape).total_count
         if total > limits.per_page * limits.max_pages:
             raise GitError(f"GitHub {path} exceeded pagination limit")
-    rows = _validate(_ROWS, value, shape)
+        value = value.get(envelope) if isinstance(value, dict) else None
+    rows = _parse(_ROWS, value, shape, strict=True)
     if len(rows) > limits.per_page:
         raise GitError(shape)
     return rows, total
 
 
-# --- repository operations ---------------------------------------------------------------
-
-
-def _models[M: GHModel](model: type[M], rows: list[JsonValue], what: str) -> list[M]:
+def _parse[T](kind: type[T] | TypeAdapter[T], value: object, message: str, *, strict: bool = False) -> T:
     try:
-        return [model.model_validate(row) for row in rows]
+        return (kind if isinstance(kind, TypeAdapter) else TypeAdapter(kind)).validate_python(value, strict=strict)
     except ValidationError as exc:
-        raise GitError(f"GitHub returned a malformed {what}") from exc
+        raise GitError(message) from exc
 
 
 def pull_request(client: GitHubClient, repo: RepoId, number: int) -> GHPullRequest | None:
     """One PR, or None when GitHub proves it absent (HTTP 404)."""
     try:
-        return _models(GHPullRequest, [client.get(f"/repos/{repo.slug}/pulls/{number}")], "pull request")[0]
+        return _parse(GHPullRequest, client.get(f"/repos/{repo.slug}/pulls/{number}"),
+                      "GitHub returned a malformed pull request")
     except GitHubHTTPError as exc:
         if exc.status == 404:
             return None
@@ -350,20 +327,22 @@ def pull_request(client: GitHubClient, repo: RepoId, number: int) -> GHPullReque
 
 def open_pull_requests(client: GitHubClient, repo: RepoId, branch: str) -> list[GHPullRequest]:
     """Open PRs whose head ref is ``branch`` from any owner (REST filters heads only by owner)."""
-    pulls = _models(GHPullRequest, client.paginate(f"/repos/{repo.slug}/pulls", state="open"), "pull request")
+    pulls = _parse(list[GHPullRequest], client.paginate(f"/repos/{repo.slug}/pulls", state="open"),
+                   "GitHub returned a malformed pull request")
     return [pull for pull in pulls if pull.head.ref == branch]
 
 
 def list_issues(client: GitHubClient, repo: RepoId, *, state: Literal["open", "closed", "all"]) -> list[GHIssue]:
     """Every issue in ``state``, strictly validated; pull requests listed by the issues API are excluded."""
-    rows = _validate(_ROWS, client.paginate(f"/repos/{repo.slug}/issues", state=state),
-                     "GitHub issue lookup returned a non-object row")
-    return _models(GHIssue, [row for row in rows if row.get("pull_request") is None], "issue row")
+    rows = _parse(_ROWS, client.paginate(f"/repos/{repo.slug}/issues", state=state),
+                  "GitHub issue lookup returned a non-object row", strict=True)
+    return _parse(list[GHIssue], [row for row in rows if row.get("pull_request") is None],
+                  "GitHub returned a malformed issue row")
 
 
 def create_issue(client: GitHubClient, repo: RepoId, *, title: str, body: str) -> GHIssue:
     created = client.post(f"/repos/{repo.slug}/issues", {"title": title, "body": body})
-    return _models(GHIssue, [created], "issue")[0]
+    return _parse(GHIssue, created, "GitHub returned a malformed issue")
 
 
 def set_secret(target_dir: Path, name: str, value: str, *, scope: str) -> None:
@@ -392,11 +371,8 @@ def repository_from_git(target_dir: Path, environment: Mapping[str, str] | None 
             return RepoId.parse(value)
         url = git.remote_url(key.removeprefix("remote.").removesuffix(".gh-resolved"))
         return None if url is None else RepoId.from_github_url(url, ssh=True)
-    for remote in ("upstream", "origin"):
-        url = git.remote_url(remote)
-        if url is not None:
-            return RepoId.from_github_url(url, ssh=True)
-    return None
+    url = git.remote_url("upstream") or git.remote_url("origin")
+    return None if url is None else RepoId.from_github_url(url, ssh=True)
 
 
 def resolve_repository(target_dir: Path, explicit: str | None = None, *,

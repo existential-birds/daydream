@@ -21,7 +21,7 @@ from tests.harness.git_helpers import commit, configure_identity, git, init_repo
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 
 def _owner(repo: Path, tmp_path: Path) -> PrivateWorkspaceOwner:
@@ -29,7 +29,7 @@ def _owner(repo: Path, tmp_path: Path) -> PrivateWorkspaceOwner:
 
 
 async def test_worktree_base_prefers_the_open_pr_base_and_warns_on_the_checked_out_branch(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo_with_origin: Path, fake_gh: FakeGh,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo_with_origin: Path, fake_gh: FakeGitHubClient,
 ) -> None:
     repo = repo_with_origin
     git(repo, "branch", "develop")
@@ -53,7 +53,7 @@ async def test_worktree_base_prefers_the_open_pr_base_and_warns_on_the_checked_o
     assert await base("acme/widgets") == "develop"
     # Without a known repository nothing is asked.
     assert await base(None) == "main"
-    assert len(fake_gh.requests()) == 2
+    assert len(fake_gh.records) == 2
     assert warnings == ["feature is checked out in cwd and is 2 commits behind origin/feature — "
                         "reviewing origin/feature."] * 3
 

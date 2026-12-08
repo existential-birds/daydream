@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 
 def _load_trajectory(project: Path, session_id: str) -> dict[str, Any]:
@@ -37,7 +37,7 @@ def _remote_ci_phase_end(trajectory: dict[str, Any]) -> dict[str, Any]:
     return end
 
 
-async def _wait_for_blocked_remote_ci(fake_gh: FakeGh, *, runner_task: asyncio.Task[int]) -> None:
+async def _wait_for_blocked_remote_ci(fake_gh: FakeGitHubClient, *, runner_task: asyncio.Task[int]) -> None:
     """Return once the remote-CI request blocks; fail if the runner ends first."""
     waiter = asyncio.ensure_future(asyncio.to_thread(fake_gh.blocked.wait, 30))
     done, _ = await asyncio.wait({waiter, runner_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -53,7 +53,7 @@ def _live_deep_dir(workspaces_root: Path) -> Path:
     assert len(matches) == 1, f"expected exactly one live deep dir, got {matches}"
     return matches[0]
 
-def _seed_stale_verdict_project(tmp_path: Path, fake_gh: FakeGh) -> tuple[Path, Path]:
+def _seed_stale_verdict_project(tmp_path: Path, fake_gh: FakeGitHubClient) -> tuple[Path, Path]:
     """Seed a fork-pushed feature branch, its PR identity and a stale remote-CI verdict."""
     project = tmp_path / "remote ci project"
     old_sha = seed_feature_branch(
@@ -76,7 +76,7 @@ def _seed_stale_verdict_project(tmp_path: Path, fake_gh: FakeGh) -> tuple[Path, 
 
 async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
     tmp_path: Path, workspaces_root: Path, install_backend: Callable[[object], object],
-    make_spec: Callable[..., RunSpec], fake_gh: FakeGh,
+    make_spec: Callable[..., RunSpec], fake_gh: FakeGitHubClient,
 ) -> None:
     """Cancellation releases the in-flight GitHub request before durable operator state; a stale verdict never
     survives."""
@@ -105,17 +105,17 @@ async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
     assert (verdict["status"], verdict["session_id"] != "old-session") == ("cancelled", True)
     assert verdict["target"]["pushed_sha"] == _git(project, "rev-parse", "HEAD")
     verdict_bytes = verdict_path.read_bytes()
-    calls = len(fake_gh.requests())
+    calls = len(fake_gh.records)
     await asyncio.sleep(0)
     assert verdict_path.read_bytes() == verdict_bytes
-    assert len(fake_gh.requests()) == calls
+    assert len(fake_gh.records) == calls
     trajectory = _load_trajectory(project, verdict["session_id"])
     assert trajectory["session_id"] == verdict["session_id"]
     end = _remote_ci_phase_end(trajectory)
     assert (end["status"], end["reason_code"], end["metadata"]["stop_reason"]) == ("cancelled",) * 3
 
 async def test_run_comment_pr_lookup_failure_and_absence_exit_nonzero(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec], fake_gh: FakeGh,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec], fake_gh: FakeGitHubClient,
 ) -> None:
     """A failed (auth) or empty PR lookup stops comment mode before model dispatch or posting."""
     seed_feature_branch(tmp_path, base={"app.py": "print('hello')"}, feature={"app.py": "print('world')"})

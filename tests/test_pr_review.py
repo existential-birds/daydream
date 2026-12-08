@@ -21,7 +21,6 @@ from daydream.review_publish.models import (
     FileComment,
     InlineComment,
     NoPullRequest,
-    NothingToPost,
     PostedReview,
     PRInfo,
     PublishFailed,
@@ -45,7 +44,7 @@ from tests.harness.review_profile import sample_pr
 from tests.harness.review_result import terminal_result
 
 if TYPE_CHECKING:
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 SNAP = Path(__file__).parent / "fixtures" / "comment_snapshots"
 _RUN_INFO = "- **Cost:** $0.10\n- **Reviewed commit:** [`forged`](https://example.invalid)"
@@ -134,7 +133,7 @@ def test_review_body_keeps_warning_display_bounded(pr: PRInfo) -> None:
         assert "Transport evidence unavailable." not in body
 
 
-def _feature_pr(repo: Path, fake_gh: FakeGh, *, slug: str = "o/r", head_owner: str = "o") -> tuple[str, str]:
+def _feature_pr(repo: Path, fake_gh: FakeGitHubClient, *, slug: str = "o/r", head_owner: str = "o") -> tuple[str, str]:
     """Commit a feature branch, select ``slug`` and serve the branch as its PR #7; return (base, head)."""
     base = _git(repo, "rev-parse", "HEAD")
     _git(repo, "checkout", "-b", "feature")
@@ -147,7 +146,7 @@ def _feature_pr(repo: Path, fake_gh: FakeGh, *, slug: str = "o/r", head_owner: s
     return base, head
 
 
-def test_pr_lookup_binds_fork_identity_to_the_upstream_base(git_repo: Path, fake_gh: FakeGh) -> None:
+def test_pr_lookup_binds_fork_identity_to_the_upstream_base(git_repo: Path, fake_gh: FakeGitHubClient) -> None:
     """Both lookup routes agree; a fork PR posts to the base repository but links its own commits.
 
     Base-remote matching never echoes remote credentials, and lookup failures are hard errors.
@@ -255,7 +254,7 @@ def test_place_findings_against_real_changed_ranges(git_repo: Path) -> None:
                                                      frozen_only=True)] == ["file"]
 
 
-async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: FakeGh) -> None:
+async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: FakeGitHubClient) -> None:
     """Approval gating, unreadable findings, empty reports and the missing-PR route."""
     _feature_pr(git_repo, fake_gh)
     target = LiveTarget(git=GitRepo(git_repo), publication_dir=git_repo, pr_number=7)
@@ -288,9 +287,12 @@ async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: Fa
 
 
 async def test_pinned_publication_revalidates_and_places_the_captured_comparison(
-    git_repo: Path, fake_gh: FakeGh,
+    git_repo: Path, fake_gh: FakeGitHubClient,
 ) -> None:
-    """Real placement covers dirty bytes and bracketed paths; any moved PR identity refuses to post."""
+    """Real placement covers dirty bytes and bracketed paths; any moved PR identity refuses to post.
+
+    A complete, findings-free pinned review then answers its author's own unfinished notice.
+    """
     base, _ = _feature_pr(git_repo, fake_gh)
     paths = ("feature.py", "routes/[slug]/+page.py", "docs/notes[/x].md")
     for path in paths[1:]:
@@ -328,35 +330,23 @@ async def test_pinned_publication_revalidates_and_places_the_captured_comparison
     # A moved PR fails before placement, so only the unmoved run reports a plan.
     assert printed.getvalue().count("PR #7: 3 inline, 0 file-level, 0 folded into body") == 1
 
-
-async def test_complete_pinned_comment_review_supersedes_its_unfinished_notice(
-    git_repo: Path, fake_gh: FakeGh,
-) -> None:
-    """A complete, findings-free pinned review answers its author's own unfinished notice through the real fake."""
-    base, head = _feature_pr(git_repo, fake_gh)
-    pinned = PRInfo(number=7, owner="o", repo="r", base_sha=base, pr_base_sha=base, head_sha=head,
-                    base_ref="main", head_ref="feature", url="https://github.com/o/r/pull/7", head_repo="o/r")
+    fake_gh.serve_pull("o/r", 7, head=("feature", head), base=("main", base), head_repo="o/r")
     notice = review_body(ReviewSubmission(pr=pinned, placements=(), run_info=_RUN_INFO,
                                           review_warnings=("structure: Review limit exhausted",)), ())
     fake_gh.set_response("GET", "repos/o/r/pulls/7/reviews",
                          [{"id": 1, "user": {"login": "Octocat"}, "commit_id": head, "body": notice}])
-    target = LiveTarget(git=GitRepo(git_repo), publication_dir=git_repo, pinned=pinned,
-                        snapshot_diff=GitRepo(git_repo).diff(base, head), author="octocat")
-
-    def publish(*, complete: bool) -> object:
-        return publish_sealed_review(SealedReview(findings=(), run_info=_RUN_INFO, complete=complete), target,
-                                     auth=None, console=Console(file=StringIO()))
-
-    assert isinstance(publish(complete=False), NothingToPost)
-    assert not fake_gh.calls("GET", "repos/o/r/pulls/7/reviews")
-    assert isinstance(publish(complete=True), PostedReview)
-    (post,) = fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")
+    target = LiveTarget(git=git, publication_dir=git_repo, pinned=pinned, snapshot_diff=snapshot, author="octocat")
+    results = [publish_sealed_review(SealedReview(findings=(), run_info=_RUN_INFO, complete=complete), target,
+                                     auth=None, console=Console(file=StringIO())) for complete in (False, True)]
+    assert [result.kind for result in results] == ["nothing", "posted"]
+    assert len(fake_gh.calls("GET", "repos/o/r/pulls/7/reviews")) == 1  # the incomplete review never looks
+    post = fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")[-1]
     assert (post.payload["event"], post.payload["commit_id"]) == ("COMMENT", head)
     assert f"✅ **Review complete.** No findings in the complete review of `{head[:7]}`" in post.payload["body"]
 
 
 def test_pr_diff_falls_back_to_github_only_when_git_cannot_read_the_base(git_repo: Path, pr: PRInfo,
-                                                                          fake_gh: FakeGh) -> None:
+                                                                          fake_gh: FakeGitHubClient) -> None:
     """Local objects win; an unreachable base asks GitHub, and a GitHub failure degrades to no diff."""
     numbered = "".join(f"{n}\n" for n in range(1, 21))
     base = _commit_file(git_repo, "r/[id].py", numbered, "route")
@@ -364,9 +354,9 @@ def test_pr_diff_falls_back_to_github_only_when_git_cannot_read_the_base(git_rep
     git = GitRepo(git_repo)
     local = placement.pr_diff(git, replace(pr, base_sha=base, head_sha=head), client=GitHubClient(None))
     assert parse_diff(local)["r/[id].py"].ranges == [(1, 5)]
-    assert not fake_gh.requests()
+    assert not fake_gh.records
     missing = replace(pr, base_sha="d" * 40, head_sha=head)
     fake_gh.set_response("GET", "repos/acme/widgets/pulls/42", {"__error__": "HTTP 502: gh blew up"})
     assert placement.pr_diff(git, missing, client=GitHubClient(None)) == ""
-    (request,) = fake_gh.requests()
-    assert request["accept"] == "application/vnd.github.diff"
+    (request,) = fake_gh.records
+    assert request.accept == "application/vnd.github.diff"

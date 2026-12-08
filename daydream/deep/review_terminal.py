@@ -48,7 +48,7 @@ from daydream.review_output import (
     risk_sentence,
     write_committed_review_output,
 )
-from daydream.review_publish.models import PRInfo, ReviewFinding, live_usage, render_run_info
+from daydream.review_publish.models import PRInfo, ReviewFinding, render_run_info
 from daydream.review_result import FinalizedReview, render_review_warnings, review_warnings, validate_terminal_result
 from daydream.review_scheduler import ReviewChange, ReviewPlan
 from daydream.run_context import current_run_context, resolve_run_context
@@ -315,7 +315,7 @@ def _export_findings(ctx: DeepRun, items: list[dict[str, JsonValue]]) -> int:
     if pr is None or out is None or terminal is None:
         return 1
     context = ctx.review.report_context
-    handoff = Handoff(terminal.result, ctx.input.snapshot_diff, run_info=render_run_info(live_usage()),
+    handoff = Handoff(terminal.result, ctx.input.snapshot_diff, run_info=render_run_info(root_usage()),
                       review_warnings=review_warnings(terminal.result),
                       review_context=None if context is None else context.model_dump(mode="json"))  # fmt: skip
     write = partial(write_findings_for, review_git(ctx.session.work), out, findings_from_items(items), captured_pr=pr)

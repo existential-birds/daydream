@@ -25,7 +25,7 @@ from tests.harness.github import generate_rsa_pem
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 _TEST_PEM = generate_rsa_pem()
 _APP_ENV = {"DAYDREAM_APP_ID": "12345", "DAYDREAM_APP_PRIVATE_KEY": _TEST_PEM}
@@ -33,7 +33,7 @@ _TOKENS = "app/installations/999/access_tokens"
 _CONVERSION = "app-manifests/abc123/conversions"
 
 
-def test_app_credentials_fail_closed_and_hide_secrets(fake_gh: FakeGh, tmp_path: Path) -> None:
+def test_app_credentials_fail_closed_and_hide_secrets(fake_gh: FakeGitHubClient, tmp_path: Path) -> None:
     """Partial config, unmatched installations and GitHub failures abort typed; secrets never reach repr."""
     for env in ({"DAYDREAM_APP_PRIVATE_KEY": "x"}, {"DAYDREAM_APP_ID": "not-an-int", "DAYDREAM_APP_PRIVATE_KEY": "x"}):
         with pytest.raises(ValueError, match="DAYDREAM_APP_ID"):
@@ -48,7 +48,7 @@ def test_app_credentials_fail_closed_and_hide_secrets(fake_gh: FakeGh, tmp_path:
     assert sessions[0] == sessions[1]
     assert "secret" not in repr(sessions[0]) + repr(sessions[0].execution)
 
-    fake_gh.serve_installations([{"id": 1, "account": {"login": "other"}}])
+    fake_gh.set_response("GET", "app/installations", [{"id": 1, "account": {"login": "other"}}])
     with pytest.raises(GitHubAppError) as excinfo:
         resolve_run_identity(tmp_path, "myorg/myrepo", is_posting=True, base_environment=_APP_ENV)
     assert str(excinfo.value) == "App token resolution failed"
@@ -70,15 +70,13 @@ def test_app_credentials_fail_closed_and_hide_secrets(fake_gh: FakeGh, tmp_path:
     assert exchange_manifest_code("abc123") == (AppCredentials(app_id=42, private_key="PEM"), "acme-bot")
 
 
-def test_installation_token_is_repository_scoped_and_refreshed_once(fake_gh: FakeGh, tmp_path: Path) -> None:
+def test_installation_token_is_repository_scoped_and_refreshed_once(fake_gh: FakeGitHubClient, tmp_path: Path) -> None:
     """App calls carry the JWT; the run token names one repository and remints before expiry. A failed
     refresh is cause-free and leaks no response text."""
-    fake_gh.serve_installations(
-        [
-            {"id": 1, "account": {"login": "other"}},
-            {"id": 999, "account": {"login": "MyOrg"}, "app_slug": "daydream-bot"},
-        ]
-    )
+    fake_gh.set_response("GET", "app/installations", [
+        {"id": 1, "account": {"login": "other"}},
+        {"id": 999, "account": {"login": "MyOrg"}, "app_slug": "daydream-bot"},
+    ])
     fake_gh.set_response("POST", _TOKENS, {"token": "ghs_expired", "expires_at": "1970-01-01T00:00:00Z"})
     session = resolve_run_identity(
         tmp_path, "myorg/myrepo", is_posting=True, base_environment={**_APP_ENV, "GH_REPO": "conflicting/repository"}
@@ -128,7 +126,7 @@ def test_concurrent_refresh_reuses_the_exchange_in_flight() -> None:
     assert tokens == ["ghs_fresh", "ghs_fresh"]
 
 
-def test_read_only_sessions_validate_app_config_but_never_mint(fake_gh: FakeGh, tmp_path: Path) -> None:
+def test_read_only_sessions_validate_app_config_but_never_mint(fake_gh: FakeGitHubClient, tmp_path: Path) -> None:
     """Partial App config fails even read-only; complete config uses the supplied ambient token instead."""
     with pytest.raises(GitHubAppError, match="DAYDREAM_APP_PRIVATE_KEY"):
         resolve_run_identity(tmp_path, None, is_posting=False, base_environment={"DAYDREAM_APP_ID": "12345"})

@@ -71,7 +71,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from daydream.committed_review_model import CommittedReviewResult
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 SUPPLIED = "Supplied target, as review_source returns it:"
 SENTINEL = "OPERATOR-SENTINEL-7f3a"
@@ -1061,7 +1061,7 @@ def _assert_inert_discovery(reviewer: Reviewer, value: dict[str, Any], repo: Pat
 
 
 def _assert_offline_export(result: CommittedReviewResult, envelope: dict[str, Any], output: Path,
-                           fake_gh: FakeGh) -> None:
+                           fake_gh: FakeGitHubClient) -> None:
     """A clean export carries the captured provenance, and posting it approves."""
     assert json.loads((output / "review-summary.json").read_text()) == result.summary
     exported = json.loads((output / "findings.json").read_text())
@@ -1081,7 +1081,7 @@ def _assert_offline_export(result: CommittedReviewResult, envelope: dict[str, An
 
 @pytest.mark.parametrize("outcome", ["no-diff", "install-failure", "copy-cancel"])
 async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, fake_gh: FakeGh,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, fake_gh: FakeGitHubClient,
     outcome: str,
 ) -> None:
     """Hostile Git configuration, hooks, filters and diff drivers stay inert; no GitHub call or credential read happens.
@@ -1106,7 +1106,7 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
         if outcome == "copy-cancel":
             _cancel_private_copy(boundaries, private, cancellation)
         result = await run_committed_review(request)
-    assert (attempts, fake_gh.requests(), marker.exists(), (repo / ".daydream").exists()) == ([], [], False, False)
+    assert (attempts, fake_gh.records, marker.exists(), (repo / ".daydream").exists()) == ([], [], False, False)
     if outcome == "copy-cancel":
         assert caught is not None
         assert caught.value is cancellation

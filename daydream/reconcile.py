@@ -1,11 +1,10 @@
-"""Reconcile marked findings against bot-authored GitHub history. GitHub is the cross-run
-store; current fingerprints partition into new, matched, and stale. Minimize stale
-inline comments as OUTDATED using least-privilege App access, which cannot resolve
-review threads. Without GraphQL, REST still deduplicates but nothing is minimized.
+"""Reconcile marked findings against bot-authored GitHub history, the cross-run store.
 
-A prior inventory maps each fingerprint to the node id of the open GraphQL inline
-comment carrying it, or ``None`` when nothing is minimizable: review bodies, REST-read
-comments, resolved threads and minimized comments.
+A prior inventory maps each fingerprint to the node id of the open GraphQL inline comment
+carrying it, or ``None`` when nothing is minimizable (review bodies, REST-read comments,
+resolved threads and minimized comments). Stale inline comments are minimized as OUTDATED
+with least-privilege App access, which cannot resolve threads; without GraphQL, REST still
+deduplicates but nothing is minimized.
 """
 
 from __future__ import annotations
@@ -30,10 +29,8 @@ if TYPE_CHECKING:
 
 @dataclass
 class ReconcilePlan:
-    """New fingerprints retain current order; matched findings stay closed even after human
-    resolution. Stale maps absent minimizable fingerprints to their comment node ids.
-    """
-
+    """New fingerprints in current order, matched ones (closed even after human resolution), and stale
+    absent fingerprints mapped to their minimizable comment node ids."""
     new: list[str]
     matched: set[str]
     stale: dict[str, str]
@@ -47,13 +44,8 @@ _MINIMIZE_COMMENT_MUTATION = """mutation($subjectId: ID!) {
   minimizeComment(input: {subjectId: $subjectId, classifier: OUTDATED}) { minimizedComment { isMinimized } } }"""
 
 
-def _graphql_refused(exc: GitError) -> bool:
-    """GitHub refused the GraphQL endpoint itself (HTTP 403/404 that is not a rate limit)."""
-    return isinstance(exc, GitHubHTTPError) and not isinstance(exc, RateLimitError) and exc.status in (403, 404)
-
-
+# ``(author login, viewer authored, minimizable node id, body)`` of one prior comment.
 Row = tuple[str | None, bool, str | None, str]
-"""``(author login, viewer authored, minimizable node id, body)`` of one prior comment."""
 
 
 class _Login(BaseModel):
@@ -83,8 +75,6 @@ class _PageInfo(BaseModel):
 
 
 class _Threads(BaseModel):
-    """One page of GitHub GraphQL review threads, under its own field names."""
-
     pageInfo: _PageInfo
     nodes: list[_Thread]
 
@@ -95,7 +85,6 @@ class _RestItem(BaseModel):
 
 
 def _dig(value: object, *keys: str) -> object:
-    """The JSON value at ``keys``, or None when any level is absent or not an object."""
     for key in keys:
         value = value.get(key) if isinstance(value, dict) else None
     return value
@@ -120,9 +109,7 @@ def _graphql_rows(client: GitHubClient, repo_slug: str, pr_number: int) -> Itera
 
 
 def _collect(prior: dict[str, str | None], rows: Iterable[Row], bot_login: str | None) -> None:
-    """Admit markers by server-proven viewer authorship or a normalized bot-login match; first occurrence wins.
-
-    Without bot identity, REST cannot prove authorship and no REST marker is trusted."""
+    """Admit markers by server-proven viewer authorship or a bot-login match; first occurrence wins."""
     for login, viewer, node_id, body in rows:
         if viewer or (bot_login is not None and bot_login_matches(login, bot_login)):
             for fingerprint in parse_finding_markers(body):
@@ -141,7 +128,8 @@ def fetch_prior_findings(
     try:
         _collect(prior, _graphql_rows(client, repo_slug, pr_number), bot_login)
     except GitError as exc:
-        if not _graphql_refused(exc):
+        # Only GitHub refusing the endpoint itself (403/404, not a rate limit) falls back to REST.
+        if not isinstance(exc, GitHubHTTPError) or isinstance(exc, RateLimitError) or exc.status not in (403, 404):
             raise
         print_warning(console, "GitHub GraphQL is unavailable; reading prior inline findings over REST. "
                       "Stale inline findings stay visible because only GraphQL can minimize them.")  # fmt: skip
@@ -153,9 +141,7 @@ def fetch_prior_findings(
 
 
 def partition(current: Sequence[str], prior: dict[str, str | None]) -> ReconcilePlan:
-    """Keep prior matches closed, including human-resolved findings. Only absent findings
-    with a minimizable comment become stale; the rest simply stop appearing.
-    """
+    """Only absent findings with a minimizable comment become stale; the rest simply stop appearing."""
     current_set = set(current)
     return ReconcilePlan(
         new=[fp for fp in current if fp not in prior],
@@ -165,9 +151,7 @@ def partition(current: Sequence[str], prior: dict[str, str | None]) -> Reconcile
 
 
 def minimize_comment(client: GitHubClient, node_id: str) -> bool:
-    """Mark one carrying comment OUTDATED; transport, shape, or unsuccessful-result errors
-    return False. The least-privilege token cannot use resolveReviewThread.
-    """
+    """Mark one carrying comment OUTDATED; any failure, or an unproven fold, is False."""
     try:
         response = client.graphql(_MINIMIZE_COMMENT_MUTATION, {"subjectId": node_id})
     except GitError:
@@ -176,9 +160,7 @@ def minimize_comment(client: GitHubClient, node_id: str) -> bool:
 
 
 def resolve_threads(client: GitHubClient, stale: dict[str, str], *, console: Console) -> tuple[int, int]:
-    """Minimize stale comments best-effort and return success/failure counts. Failed
-    mutations warn and do not stop later findings.
-    """
+    """Minimize stale comments best-effort, warning per failure; return success/failure counts."""
     resolved = 0
     for fingerprint, node_id in stale.items():
         if minimize_comment(client, node_id):

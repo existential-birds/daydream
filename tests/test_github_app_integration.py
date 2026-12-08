@@ -13,11 +13,12 @@ if TYPE_CHECKING:
 
     import pytest
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 
 async def test_posting_aborts_when_owner_repo_undeterminable(
-    feature_branch_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fake_gh: FakeGh,
+    feature_branch_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    fake_gh: FakeGitHubClient,
     make_spec: Callable[..., RunSpec],
 ) -> None:
     """A posting run without a resolvable remote aborts instead of falling back to ambient auth.
@@ -29,7 +30,7 @@ async def test_posting_aborts_when_owner_repo_undeterminable(
     spec = make_spec(feature_branch_repo, PRCommentMode(), presentation=Presentation(quiet=False, cleanup=False))
     assert await run(spec) == 1
     assert "Cannot determine owner/repo" in capsys.readouterr().out
-    assert fake_gh.requests() == []
+    assert fake_gh.records == []
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *_a, **_k: StubBackend(feature_branch_repo))
     assert await run(make_spec(feature_branch_repo)) == 0
     assert fake_gh.calls("POST") == []

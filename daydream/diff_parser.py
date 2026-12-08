@@ -35,7 +35,6 @@ def unquote_git_path(quoted: str) -> str:
 @dataclass(frozen=True)
 class Hunk:
     """One hunk's inclusive head-side bounds."""
-
     new_start: int
     new_end: int
 
@@ -43,7 +42,6 @@ class Hunk:
 @dataclass
 class FileDiff:
     """One file's head-side hunks and added lines (new line → (hunk ordinal, text))."""
-
     hunks: list[Hunk] = field(default_factory=list)
     added_text: dict[int, tuple[int, str]] = field(default_factory=dict)
 

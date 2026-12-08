@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
     import pytest
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 
 def _described(text: str) -> dict[str, object]:
@@ -45,7 +45,7 @@ def _assert_truncated_preview(instructions: str, prompt: str, body: str) -> None
 
 
 async def test_pr_body_reaches_the_reviewer_as_bounded_untrusted_context(
-    multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh,
+    multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGitHubClient,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The pinned PR's body reaches each assignment via a bounded preview + review_source; oversized text is cut.

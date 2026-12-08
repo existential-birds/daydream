@@ -20,12 +20,12 @@ if TYPE_CHECKING:
 
     import pytest
 
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 
 async def test_runner_injected_execution_reaches_a_real_review_with_one_backend_per_phase(
     feature_branch_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec],
-    fake_gh: FakeGh,
+    fake_gh: FakeGitHubClient,
 ) -> None:
     """An injected execution input owns every created backend and GitHub call, bypassing ambient App env.
 

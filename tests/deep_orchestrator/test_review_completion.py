@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from daydream.host_tools import HostToolBinding
     from daydream.review_publish.models import PRInfo
     from tests.deep_orchestrator.empty_synthesis_support import ReviewAnswer, ReviewScript
-    from tests.harness.fake_gh import FakeGh
+    from tests.harness.fake_gh import FakeGitHubClient
 
 ALLOWANCE = ('The review used up its allowance before it finished; raise {0}reviewer_tool_call_budget{1} '
              'under {0}[pipeline]{1} in the review profile. The review multiplies '
@@ -52,7 +52,7 @@ ALLOWANCE = ('The review used up its allowance before it finished; raise {0}revi
 UNREADABLE = 'The findings could not be read after the review; the sealed result keeps them.'
 REVIEWS = 'repos/o/r/pulls/7/reviews'
 ROUTES = ('src/routes/[slug]/+page.ts', 'app/routes/users.$userId.tsx')
-# Every run answers ``gh`` through FakeGh, never the host binary or its credentials.
+# Every run answers ``gh`` through FakeGitHubClient, never the host binary or its credentials.
 pytestmark = pytest.mark.usefixtures('fake_gh')
 
 
@@ -182,7 +182,7 @@ def review(multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyP
 
 
 async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
-    review: ReviewRun, fake_gh: FakeGh, capsys: pytest.CaptureFixture[str],
+    review: ReviewRun, fake_gh: FakeGitHubClient, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Pin PR bytes independently; late capture corruption cannot authorize clean approval."""
     committed = GitRepo(review.repo).show(review.pr.head_sha, 'api.py').decode()
@@ -258,7 +258,7 @@ async def test_dirty_checkout_without_a_diff_replaces_prior_outputs(review: Revi
 
 
 async def test_moved_pr_head_stays_pinned_and_posts_only_for_its_event(
-    review: ReviewRun, fake_gh: FakeGh, capsys: pytest.CaptureFixture[str],
+    review: ReviewRun, fake_gh: FakeGitHubClient, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A PR head that moves after capture is never rebound: the pinned head is analyzed, placed and posted."""
     _route_review(review)
@@ -305,7 +305,7 @@ async def test_moved_pr_head_stays_pinned_and_posts_only_for_its_event(
 
 
 async def test_spent_challenge_exports_truthful_incomplete_coverage(
-    review: ReviewRun, fake_gh: FakeGh, capsys: pytest.CaptureFixture[str],
+    review: ReviewRun, fake_gh: FakeGitHubClient, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """An unfinished review exports its confirmed finding with the allowance to raise, and never approves."""
     _route_review(review)
@@ -502,7 +502,7 @@ def _rewrite_items(review: ReviewRun, rewrite: Callable[[str], str]) -> None:
 # A retired lens is rewritten in comment mode, where the failed outcome is also posted.
 @pytest.mark.parametrize(('key', 'value'), [('file', '../api.py'), ('lens', 'wonder')])
 async def test_unusable_items_are_never_delivered(
-    review: ReviewRun, fake_gh: FakeGh, capsys: pytest.CaptureFixture[str], key: str, value: str,
+    review: ReviewRun, fake_gh: FakeGitHubClient, capsys: pytest.CaptureFixture[str], key: str, value: str,
 ) -> None:
     """Items on an unconfined path or a retired lens are neither exported nor posted; the sealed result keeps them."""
     def rewrite(text: str) -> str:
