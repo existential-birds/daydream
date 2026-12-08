@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
+from daydream.backends.driver import CliProcess, StreamStalledError
+
+if TYPE_CHECKING:
+    import pytest
 
 SIGTERM_RC = -15
 SIGKILL_RC = -9
@@ -70,7 +73,7 @@ class _FakePipeTransport:
 
     def close(self) -> None:
         self.closed = True
-        self._proc._release_pipes()
+        self._proc.release_pipes()
 
     def get_pipe_transport(self, _fd: int) -> None:
         """Pipes close only with the whole transport."""
@@ -85,8 +88,12 @@ class _ObservedStdout(asyncio.StreamReader):
         super().__init__()
         self.blocked = asyncio.Event()
 
+    def waiting(self) -> bool:
+        """Every scripted byte is consumed and the stream is still open."""
+        return not self._buffer and not self.at_eof()
+
     async def readline(self) -> bytes:
-        if not self._buffer and not self.at_eof():
+        if self.waiting():
             self.blocked.set()
         return await super().readline()
 
@@ -123,10 +130,10 @@ class FakeCliProcess:
             # A descendant holding the inherited stderr fd keeps its EOF from
             # arriving; the child's own death alone does not end the drain.
             if not self._stderr_held_open:
-                self._release_pipes()
+                self.release_pipes()
             self._exited.set()
 
-    def _release_pipes(self) -> None:
+    def release_pipes(self) -> None:
         """Model the teardown's fd release (real: ``proc._transport.close()``)."""
         if self.stderr is not None:
             self.stderr.feed_eof()
@@ -181,10 +188,17 @@ class FakeCliScript:
     exit_code: int = 0
 
 
+class ProcessOptions(TypedDict, total=False):
+    """Process behaviour shared by every launch of one installed CLI."""
+
+    ignore_sigterm: bool
+    stderr_lines: list[str] | None
+    stderr_held_open: bool
+
+
 def install_fake_cli_process(
     monkeypatch: pytest.MonkeyPatch, cli: str, *, lines: list[str], hang: bool = False, exit_code: int = 0,
-    ignore_sigterm: bool = False, stderr_lines: list[str] | None = None, stderr_held_open: bool = False,
-    scripts: list[FakeCliScript] | None = None,
+    scripts: list[FakeCliScript] | None = None, **process: Unpack[ProcessOptions],
 ) -> FakeCliSpawner:
     """Patch spawning at the transport seam and assert the declared CLI is argv[0]. Each launch gets a
     fresh process recorded by the returned spawner. stderr options model a separate stderr pipe,
@@ -192,17 +206,13 @@ def install_fake_cli_process(
     """
     spawner = FakeCliSpawner()
 
-    async def fake_exec(*args: Any, **kwargs: Any) -> FakeCliProcess:
+    async def fake_exec(*args: object, **kwargs: object) -> FakeCliProcess:
         assert args[0] == cli, (f"spawned CLI argv[0] {args[0]!r} does not match declared cli {cli!r}")
         script = scripts[len(spawner.argvs)] if scripts is not None else FakeCliScript(lines, hang, exit_code)
         spawner.argvs.append(tuple(str(a) for a in args))
         spawner.kwargs.append(kwargs)
         spawner.entered.set()
-        proc = FakeCliProcess(
-            script.lines, hang=script.hang, exit_code=script.exit_code,
-            ignore_sigterm=ignore_sigterm, stderr_lines=stderr_lines,
-            stderr_held_open=stderr_held_open,
-        )
+        proc = FakeCliProcess(script.lines, hang=script.hang, exit_code=script.exit_code, **process)
         spawner.procs.append(proc)
         return proc
 
@@ -212,16 +222,14 @@ def install_fake_cli_process(
 
 def patch_stall_when_blocked(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
     """Raise the driver's ``StreamStalledError`` once fake stdout drains while a read window is set."""
-    from daydream.backends.driver import CliProcess, StreamStalledError
-
     seen_timeouts: list[float | None] = []
 
-    async def deterministic_readline(self: CliProcess, stdout: Any, timeout_s: float | None) -> bytes:
+    async def deterministic_readline(self: CliProcess, stdout: asyncio.StreamReader, timeout_s: float | None) -> bytes:
         seen_timeouts.append(timeout_s)
-        if timeout_s is not None and isinstance(stdout, _ObservedStdout) and not stdout._buffer and not stdout.at_eof():
+        if timeout_s is not None and isinstance(stdout, _ObservedStdout) and stdout.waiting():
             stdout.blocked.set()
             raise StreamStalledError(self.cli, timeout_s)
-        return cast(bytes, await stdout.readline())
+        return await stdout.readline()
 
     monkeypatch.setattr(CliProcess, "_readline", deterministic_readline)
     return seen_timeouts
