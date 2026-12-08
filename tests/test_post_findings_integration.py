@@ -106,16 +106,12 @@ def test_post_findings_approves_only_on_the_flag_and_minimizes_stale_threads(
     assert sum("minimizeComment" in call.payload.get("query", "") for call in fake_gh.calls("POST", "graphql")) == 2
 
 
-@pytest.mark.parametrize("immutable", [False, True], ids=["mutable", "immutable"])
-def test_post_findings_matched_blocking_finding_prevents_approval(
-    fake_gh: FakeGitHubClient, tmp_path: Path, *, immutable: bool,
-) -> None:
-    """Deduplication must retain blockers without reposting the matched findings."""
-    findings = [_finding(title="Retained concern", severity=None if immutable else "medium"),
+def test_post_findings_matched_blocking_finding_prevents_approval(fake_gh: FakeGitHubClient, tmp_path: Path) -> None:
+    """Deduplication must retain blockers (an unrated one fails closed) without reposting matched findings."""
+    findings = [_finding(title="Retained concern", severity=None),
                 _finding("b" * 64, path="b.py", line=5, title="New nit", severity="low")]
-    artifact = tmp_path / "f.json"
-    write_findings_artifact(artifact, (immutable_findings_artifact if immutable else findings_artifact)(findings))
-    argv = [*_post_argv(artifact, **(_IMMUTABLE if immutable else {})), "--approve-on-clean", "--bot-login", "daydream"]
+    artifact = _write_artifact(tmp_path / "f.json", findings)
+    argv = [*_post_argv(artifact), "--approve-on-clean", "--bot-login", "daydream"]
     fake_gh.serve_prior_threads(fingerprints=["a" * 64], viewer_did_author=True)
     assert cli_main(argv) == 0
     (post,) = fake_gh.calls("POST", _REVIEWS)

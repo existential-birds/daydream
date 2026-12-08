@@ -21,7 +21,6 @@ from daydream.review_publish.models import (
     FileComment,
     InlineComment,
     NoPullRequest,
-    NothingToPost,
     PostedReview,
     PRInfo,
     PublishFailed,
@@ -290,7 +289,10 @@ async def test_live_publication_follows_review_state(git_repo: Path, fake_gh: Fa
 async def test_pinned_publication_revalidates_and_places_the_captured_comparison(
     git_repo: Path, fake_gh: FakeGitHubClient,
 ) -> None:
-    """Real placement covers dirty bytes and bracketed paths; any moved PR identity refuses to post."""
+    """Real placement covers dirty bytes and bracketed paths; any moved PR identity refuses to post.
+
+    A complete, findings-free pinned review then answers its author's own unfinished notice.
+    """
     base, _ = _feature_pr(git_repo, fake_gh)
     paths = ("feature.py", "routes/[slug]/+page.py", "docs/notes[/x].md")
     for path in paths[1:]:
@@ -328,29 +330,17 @@ async def test_pinned_publication_revalidates_and_places_the_captured_comparison
     # A moved PR fails before placement, so only the unmoved run reports a plan.
     assert printed.getvalue().count("PR #7: 3 inline, 0 file-level, 0 folded into body") == 1
 
-
-async def test_complete_pinned_comment_review_supersedes_its_unfinished_notice(
-    git_repo: Path, fake_gh: FakeGitHubClient,
-) -> None:
-    """A complete, findings-free pinned review answers its author's own unfinished notice through the real fake."""
-    base, head = _feature_pr(git_repo, fake_gh)
-    pinned = PRInfo(number=7, owner="o", repo="r", base_sha=base, pr_base_sha=base, head_sha=head,
-                    base_ref="main", head_ref="feature", url="https://github.com/o/r/pull/7", head_repo="o/r")
+    fake_gh.serve_pull("o/r", 7, head=("feature", head), base=("main", base), head_repo="o/r")
     notice = review_body(ReviewSubmission(pr=pinned, placements=(), run_info=_RUN_INFO,
                                           review_warnings=("structure: Review limit exhausted",)), ())
     fake_gh.set_response("GET", "repos/o/r/pulls/7/reviews",
                          [{"id": 1, "user": {"login": "Octocat"}, "commit_id": head, "body": notice}])
-    target = LiveTarget(git=GitRepo(git_repo), publication_dir=git_repo, pinned=pinned,
-                        snapshot_diff=GitRepo(git_repo).diff(base, head), author="octocat")
-
-    def publish(*, complete: bool) -> object:
-        return publish_sealed_review(SealedReview(findings=(), run_info=_RUN_INFO, complete=complete), target,
-                                     auth=None, console=Console(file=StringIO()))
-
-    assert isinstance(publish(complete=False), NothingToPost)
-    assert not fake_gh.calls("GET", "repos/o/r/pulls/7/reviews")
-    assert isinstance(publish(complete=True), PostedReview)
-    (post,) = fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")
+    target = LiveTarget(git=git, publication_dir=git_repo, pinned=pinned, snapshot_diff=snapshot, author="octocat")
+    results = [publish_sealed_review(SealedReview(findings=(), run_info=_RUN_INFO, complete=complete), target,
+                                     auth=None, console=Console(file=StringIO())) for complete in (False, True)]
+    assert [result.kind for result in results] == ["nothing", "posted"]
+    assert len(fake_gh.calls("GET", "repos/o/r/pulls/7/reviews")) == 1  # the incomplete review never looks
+    post = fake_gh.calls("POST", "repos/o/r/pulls/7/reviews")[-1]
     assert (post.payload["event"], post.payload["commit_id"]) == ("COMMENT", head)
     assert f"✅ **Review complete.** No findings in the complete review of `{head[:7]}`" in post.payload["body"]
 

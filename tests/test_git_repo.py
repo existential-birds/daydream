@@ -25,12 +25,15 @@ def _identity(repo: Path) -> tuple[str, str, bytes, str]:
             git(repo, "for-each-ref", "--format=%(refname) %(objectname)"))
 
 
-def test_run_redacts_failures_and_retries_only_timeouts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Credentials in Git diagnostics never reach errors; reads retry timeouts, mutations never replay."""
-    calls: list[list[str]] = []
+def test_run_and_clone_redact_credentials_and_retry_only_read_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Credentials never reach argv or errors (a clone token travels only in Git's environment);
+    reads retry timeouts, mutations never replay."""
+    calls: list[tuple[list[str], dict[str, str]]] = []
 
     def failing(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:  # noqa: ANN401 -- run double
-        calls.append(cmd)
+        calls.append((cmd, kwargs["env"] or {}))
         if cmd[1] == "slow":
             raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
         stderr = b"fatal: unable to access 'https://user:ghp_canaryfake123@unreachable.invalid/o/r.git/'"
@@ -38,17 +41,19 @@ def test_run_redacts_failures_and_retries_only_timeouts(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(subprocess, "run", failing)
     repo = GitRepo(tmp_path)
-    with pytest.raises(GitError) as raised:
-        repo.run("fetch", check="git fetch failed")
-    assert "ghp_canaryfake123" not in str(raised.value)
-    calls.clear()
-    with pytest.raises(GitError, match="timed out"):
-        repo.read("slow")
-    assert len(calls) == 3
-    calls.clear()
-    with pytest.raises(GitError, match="timed out"):
-        repo.run("slow")
-    assert len(calls) == 1
+    for attempt in (lambda: repo.run("fetch", check="git fetch failed"),
+                    lambda: clone("https://github.com/o/r.git", tmp_path / "out", token="ghp_canaryfake123")):
+        with pytest.raises(GitError) as raised:
+            attempt()
+        assert "ghp_canaryfake123" not in str(raised.value)
+    argv, env = calls[-1]
+    assert "ghp_canaryfake123" not in " ".join(argv)
+    assert b64encode(b"x-access-token:ghp_canaryfake123").decode() in env["GIT_CONFIG_VALUE_0"]
+    for operation, attempts in ((repo.read, 3), (repo.run, 1)):
+        calls.clear()
+        with pytest.raises(GitError, match="timed out"):
+            operation("slow")
+        assert len(calls) == attempts
 
 
 def test_ref_remote_and_base_queries_fail_closed(tmp_path: Path, git_repo: Path) -> None:
@@ -175,23 +180,6 @@ def test_pre_push_hook_discovery(tmp_path: Path, git_repo: Path) -> None:
     custom.mkdir()
     git(git_repo, "config", "core.hooksPath", str(custom))
     assert not repo.has_executable_pre_push_hook()
-
-
-def test_clone_keeps_tokens_out_of_argv_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The clone token reaches Git only through its environment; argv and failure text never carry it."""
-    seen: dict[str, Any] = {}
-
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:  # noqa: ANN401 -- run double
-        seen.update(cmd=cmd, env=kwargs["env"])
-        return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: https://user:ghp_canaryfake123@host/o/r failed")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    with pytest.raises(GitError) as raised:
-        clone("https://github.com/o/r.git", tmp_path / "out", token="ghp_canaryfake123", blobless=True)
-    assert "ghp_canaryfake123" not in " ".join(seen["cmd"])
-    assert "ghp_canaryfake123" not in str(raised.value)
-    assert any("ghp_canaryfake123" in value or b64encode(b"x-access-token:ghp_canaryfake123").decode() in value
-               for value in seen["env"].values())
 
 
 def test_writable_copy_preserves_mixed_index_and_worktree_and_refuses_symlinked_parents(
