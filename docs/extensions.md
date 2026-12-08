@@ -99,7 +99,7 @@ existing issues before creation.
 
 [`Healer`](../daydream/fix/heal.py) runs the canonical suite and, after a failure, at most
 the repair turns the operator allows (`--yes` allows one). Every turn is classified in memory
-as `RepairTurnResult = RepairTurnDone | RepairBudgetCut | RepairAborted`; a host
+as one `RepairTurn` whose `kind` is `done`, `budget_cut` or `aborted`; a host
 [stop](runtime.md#budget-ledger) outranks model claims. Every outcome is confined before
 anything reruns. A completed turn reruns the suite; a budget cut earns exactly one bounded rerun
 of its confined partial work; an aborted turn, a second cut, or a red suite with no repair left

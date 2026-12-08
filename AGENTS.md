@@ -43,6 +43,9 @@ make check      # lockcheck + install + static + test + coverage-report (the gat
 The pre-push hook checks signatures and runs this gate. Follow
 [CONTRIBUTING.md's setup and focused checks](CONTRIBUTING.md#everyday-commands-and-the-required-gate).
 Follow [the coverage ratchet](docs/coverage.md) without lowering it.
+Every static ratchet is at zero debt (no Ruff per-file ignores, complexipy snapshot,
+import-linter `ignore_imports`, explicit `Any` in `daydream/`, or architecture-baseline
+entries): fix a violation instead of allowlisting it.
 
 ## Testing standard (mandatory)
 

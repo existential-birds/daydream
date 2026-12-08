@@ -781,12 +781,10 @@ model work and retained in the sealed result's `immutable_input`; the sealed res
 
 ```python
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
-from daydream.git.snapshot import materialize_immutable_source
 from daydream.immutable_review import ImmutableReviewInput
 
 identity = ImmutableReviewInput(captured_envelope)
-# 1. Materialize: verify the bundle and write its head tree to an absent or empty directory.
-materialize_immutable_source(identity, frozen_bundle, source_tree, environment=policy.environment)
+# 1. Materialize: the host writes the bundle's head tree to an absent or empty directory.
 # 2. Protect: optionally make source_tree read-only and lock its parents until teardown.
 # 3. Review that tree in place.
 result = await run_committed_review(CommittedReviewRequest(
@@ -799,10 +797,10 @@ result = await run_committed_review(CommittedReviewRequest(
 ```
 
 When `bundle_sha256` is set, `immutable_bundle` supplies the frozen bytes and `source`
-is the tree `materialize_immutable_source` wrote: the head tree's raw blobs, modes and
-symlink targets plus an empty `.git` directory, with which stock `grep` applies the
-tree's `.gitignore`. The materializer runs no native or model process and leaves no
-Git storage behind. The review restores the bundle into private Git storage under
+is the materialized head tree: the head tree's raw blobs, modes and symlink targets plus
+an empty `.git` directory, with which stock `grep` applies the tree's `.gitignore`. The
+host materializes it (Daydream ships no materializer) without running a native or model
+process and without leaving Git storage behind. The review restores the bundle into private Git storage under
 `private_base/immutable-inputs/`, checks the identities below, and verifies that
 `source` holds exactly that tree, all before resolving a backend. It then reviews
 `source` itself, never writing, renaming or removing anything in it or in its parent,
@@ -825,8 +823,9 @@ The envelope has two strict groups:
 
 `requested_base_sha` is the captured base tip; `comparison_base_sha` is the resolved
 comparison/merge base. They can differ. Validated commits and trees establish
-source identity. Compute `review_diff_key` from `immutable_review_diff` for the
-current execution; it binds the patch actually reviewed, without requiring a
+source identity. `review_diff_key` is the SHA-256 of the current execution's
+`git diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/` between the
+comparison base and head, read with the head's tracked attributes (`--attr-source=<head>`); it binds the patch actually reviewed, without requiring a
 saved rendered-diff checksum to survive Daydream upgrades. The inert Git owner
 uses an independent Git view with the captured head's tracked attributes,
 ignoring ambient/local configuration and `.git/info/attributes`.
@@ -1339,9 +1338,9 @@ and, after an aborted heal, `handoff.md`; `recommended.patch` sits beside `deep/
 
 Remote CI ([`daydream/remote_ci/`](../daydream/remote_ci/)) reads branch protection, active
 rulesets and the workflow inventory once, then polls the pull request and the pushed SHA's
-check runs and statuses as Pydantic REST rows. Each complete poll is a
-`RemoteCIOutcome = CIPending | CIPassed | CINoCI | CIFailed | CIMissingOrTimedOut |
-CIUnavailableOrAborted`, recorded in `remote-ci-verdict.json`. Required contexts pinned to an
+check runs and statuses as Pydantic REST rows. Each complete poll is one
+`RemoteCIOutcome` whose `status` is `pending`, `passed`, `no_ci`, `failed`, `missing`,
+`timed_out`, `unavailable`, `superseded` or `cancelled`, recorded in `remote-ci-verdict.json`. Required contexts pinned to an
 app match only that app's check runs; with no required contexts every reported observation
 must finish; no CI is concluded only after discovery and stable polls with no active workflow.
 
