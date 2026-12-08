@@ -76,9 +76,19 @@ def _remote_tags(origin: Path) -> dict[str, str]:
     return dict(line.split(" ") for line in lines)
 
 
-def test_a_merged_release_is_tagged_once_and_published_from_its_tagged_notes_until_released(
+def test_a_release_is_tagged_once_when_consistent_and_published_from_its_tagged_notes_until_released(
         repos: Repos, release: Release) -> None:
     origin, work = repos
+    # An inconsistent release commit is refused before anything is tagged.
+    for changelog, declared, message in (
+        (_CHANGELOG, "0.1.9", r'does not declare __version__ = "0.2.0"'),
+        (_CHANGELOG.replace("## [0.2.0] - 2026-11-23", "## [0.2.0]"), None, r"no dated section '## \[0.2.0\]"),
+        (_CHANGELOG.replace(_NOTES, "### Fixed\n"), None, "section 0.2.0 has no entries"),
+    ):
+        _commit(work, "0.2.0", changelog, declared)
+        with pytest.raises(SystemExit, match=message):
+            release()
+        assert (list(_remote_tags(origin)), git(work, "tag", "--list", "v0.2.0")) == (["v0.1.0"], ""), message
     head = _commit(work, "0.2.0")
     with pytest.raises(SystemExit, match=r"gh release create v0\.2\.0 failed: HTTP 403"):
         release(create_fails=True)
@@ -92,19 +102,3 @@ def test_a_merged_release_is_tagged_once_and_published_from_its_tagged_notes_unt
     assert release() == [_VIEW, _CREATE]
     assert release(published=True) == [_VIEW]
     assert _remote_tags(origin)["v0.2.0"] == head
-
-
-@pytest.mark.parametrize(("changelog", "declared", "message"), [
-    (_CHANGELOG, "0.1.9", r'does not declare __version__ = "0.2.0"'),
-    (_CHANGELOG.replace("## [0.2.0] - 2026-11-23", "## [0.2.0]"), None, r"no dated section '## \[0.2.0\]"),
-    (_CHANGELOG.replace(_NOTES, "### Fixed\n"), None, "section 0.2.0 has no entries"),
-], ids=["package-version-differs", "section-undated", "section-with-only-a-heading"])
-def test_an_inconsistent_release_commit_is_refused_before_anything_is_tagged(
-        repos: Repos, release: Release, changelog: str, declared: str | None, message: str) -> None:
-    origin, work = repos
-    tagged = _remote_tags(origin)
-    _commit(work, "0.2.0", changelog, declared)
-    with pytest.raises(SystemExit, match=message):
-        release()
-    assert _remote_tags(origin) == tagged
-    assert git(work, "tag", "--list", "v0.2.0") == ""

@@ -45,26 +45,20 @@ def _commit(repo: Path, path: str) -> str:
     return commit(repo, f"change {path}")
 
 
-def _patched(value: dict[str, Any], fields: dict[str, object]) -> dict[str, Any]:
-    return {key: item for key, item in {**value, **fields}.items() if item is not _DROP}
-
-
 @pytest.fixture
 def ci_cli(git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Invoke:
     namespace = runpy.run_path(str(_SCRIPT))
     responses: dict[str, Any] = {}
     event_path, output, summary = tmp_path / "event.json", tmp_path / "output", tmp_path / "summary"
     monkeypatch.chdir(git_repo)
-    for name, value in (("GITHUB_REPOSITORY", _REPO), ("GITHUB_EVENT_PATH", str(event_path)),
-                        ("GITHUB_OUTPUT", str(output)), ("GITHUB_RUN_ID", "101"),
-                        ("GITHUB_STEP_SUMMARY", str(summary))):
+    for name, value in (("GITHUB_REPOSITORY", _REPO), ("GITHUB_EVENT_PATH", str(event_path)), ("GITHUB_RUN_ID", "101"),
+                        ("GITHUB_OUTPUT", str(output)), ("GITHUB_STEP_SUMMARY", str(summary))):
         monkeypatch.setenv(name, value)
 
     def api_bytes(endpoint: str) -> bytes:
         url = urlsplit(endpoint)
         query = parse_qs(url.query)
         if url.path == _RUNS:
-            # Exercise the actual query too: successful queue evidence only.
             assert (query["event"], query["status"]) == (["merge_group"], ["success"])
         if url.path.startswith(f"repos/{_REPO}/rulesets/"):
             assert query["includes_parents"] == ["true"]
@@ -145,8 +139,9 @@ def test_ci_cli_pr_gate_is_basic_only_under_a_verified_bypass_free_queue(git_rep
         assert ci_cli(_pr(base, head), replies={_RULES: [rule, _CHECK_RULE], _RULESET: origin})[0] == _BASIC
     # Every unverifiable queue or bypassable ruleset keeps the complete PR gate.
     for fault, (event_fields, rule_fields, ruleset_fields, raw) in _PR_FAULTS.items():
-        replies = {_RULES: [_patched(_QUEUE_RULE, rule_fields), _CHECK_RULE],
-                   _RULESET: _patched(_QUEUE_RULESET, ruleset_fields), **raw}
+        rule, ruleset = ({k: v for k, v in {**base, **fields}.items() if v is not _DROP}
+                         for base, fields in ((_QUEUE_RULE, rule_fields), (_QUEUE_RULESET, ruleset_fields)))
+        replies = {_RULES: [rule, _CHECK_RULE], _RULESET: ruleset, **raw}
         assert ci_cli(_pr(base, head, **event_fields), replies=replies)[0] == _FULL, fault
 
 
@@ -165,15 +160,11 @@ def _successful_merge_proof(repo: Path, ci_cli: Invoke, tmp_path: Path) -> tuple
     assert (proof["event"], proof["gate"], proof["schema"]) == ("merge_group", "full", 2)
     # Real local transport proves historical checkout object retrieval.
     git(repo, "remote", "add", "origin", str(repo))
-    replies: dict[str, Any] = {
-        _RUNS: {"workflow_runs": [{
-            "id": 101, "event": "merge_group", "conclusion": "success", "path": ".github/workflows/ci.yml",
-            "repository": {"full_name": _REPO}, "head_sha": merge,
-            "head_branch": _QUEUE_REF.removeprefix("refs/heads/"),
-            "html_url": "https://github.com/acme/widgets/actions/runs/101",
-        }]},
-        _ARTIFACTS: {"artifacts": [{"id": 202, "name": "ci-proof", "expired": False, "size_in_bytes": 800}]},
-    }
+    replies: dict[str, Any] = {_RUNS: {"workflow_runs": [{
+        "id": 101, "event": "merge_group", "conclusion": "success", "path": ".github/workflows/ci.yml",
+        "repository": {"full_name": _REPO}, "head_sha": merge, "head_branch": _QUEUE_REF.removeprefix("refs/heads/"),
+        "html_url": "https://github.com/acme/widgets/actions/runs/101"}]},
+        _ARTIFACTS: {"artifacts": [{"id": 202, "name": "ci-proof", "expired": False, "size_in_bytes": 800}]}}
     return base, proof, replies
 
 
@@ -198,7 +189,6 @@ def test_ci_cli_reuses_last_verified_queue_tree_from_run_inventory(
 ) -> None:
     base, old_proof, replies = _successful_merge_proof(git_repo, ci_cli, tmp_path)
     tested = _commit(git_repo, "daydream/base_change.py")
-    assert ci_cli(_group(base, tested), event_name="merge_group")[0] == _FULL
     ci_cli(_group(base, tested), event_name="merge_group", record=tmp_path / "proof")
     proof = json.loads((tmp_path / "proof/proof.json").read_text())
     git(git_repo, "reset", "--soft", base)
@@ -243,31 +233,6 @@ def test_ci_cli_reuses_last_verified_queue_tree_from_run_inventory(
     assert f"https://github.com/acme/widgets/actions/runs/{100 + len(candidates)}" in summary
 
 
-def test_ci_cli_record_rejects_non_queue_or_unverified_checkouts(
-    git_repo: Path, ci_cli: Invoke, tmp_path: Path,
-) -> None:
-    base, proof, _ = _successful_merge_proof(git_repo, ci_cli, tmp_path)
-    head = proof["commit"]
-    group = _group(base, head)
-    cases: dict[str, tuple[str, dict[str, Any], str]] = {
-        "event": ("pull_request", group, head),
-        "action": ("merge_group", {**group, "action": "destroyed"}, head),
-        "repo": ("merge_group", {**group, "repository": {"full_name": "other/repo"}}, head),
-        "head": ("merge_group", _group(base, head, head_sha="f" * 40), head),
-        "checkout": ("merge_group", group, "f" * 40),
-        "base": ("merge_group", _group(base, head, base_sha=head), head),
-        "ref": ("merge_group", _group(base, head, head_ref="refs/heads/feature"), head),
-        # "dirty" mutates the checkout, so it runs last.
-        "dirty": ("merge_group", group, head),
-    }
-    for fault, (name, event, github_sha) in cases.items():
-        if fault == "dirty":
-            (git_repo / "daydream/app.py").write_text("unverified edit\n")
-        with pytest.raises((ValueError, subprocess.CalledProcessError)):
-            ci_cli(event, event_name=name, github_sha=github_sha, record=tmp_path / fault)
-        assert not (tmp_path / fault / "proof.json").exists(), fault
-
-
 def _orphan_commit(repo: Path, branch: str) -> tuple[str, str]:
     git(repo, "checkout", "--orphan", branch)
     commit = _commit(repo, "unrelated.txt")
@@ -276,7 +241,7 @@ def _orphan_commit(repo: Path, branch: str) -> tuple[str, str]:
     return commit, tree
 
 
-def test_ci_cli_push_without_proven_authority_or_readable_proof_runs_full_gate(
+def test_ci_cli_never_trusts_an_unproven_push_or_records_an_unverified_checkout(
     git_repo: Path, ci_cli: Invoke, tmp_path: Path,
 ) -> None:
     sha = git(git_repo, "rev-parse", "HEAD")
@@ -314,3 +279,22 @@ def test_ci_cli_push_without_proven_authority_or_readable_proof_runs_full_gate(
         output, summary = ci_cli(event, event_name="push", github_sha=github_sha, replies=replies)
         assert output == _FULL, fault
         assert detail in summary, fault
+    # Only a clean, exact merge-group checkout may publish reusable proof.
+    group = _group(base, tip)
+    cases: dict[str, tuple[str, dict[str, Any], str]] = {
+        "event": ("pull_request", group, tip),
+        "action": ("merge_group", {**group, "action": "destroyed"}, tip),
+        "repo": ("merge_group", {**group, "repository": {"full_name": "other/repo"}}, tip),
+        "head": ("merge_group", _group(base, tip, head_sha="f" * 40), tip),
+        "checkout": ("merge_group", group, "f" * 40),
+        "base": ("merge_group", _group(base, tip, base_sha=tip), tip),
+        "ref": ("merge_group", _group(base, tip, head_ref="refs/heads/feature"), tip),
+        # "dirty" mutates the checkout, so it runs last.
+        "dirty": ("merge_group", group, tip),
+    }
+    for fault, (name, event, github_sha) in cases.items():
+        if fault == "dirty":
+            (git_repo / "daydream/app.py").write_text("unverified edit\n")
+        with pytest.raises((ValueError, subprocess.CalledProcessError)):
+            ci_cli(event, event_name=name, github_sha=github_sha, record=tmp_path / fault)
+        assert not (tmp_path / fault / "proof.json").exists(), fault

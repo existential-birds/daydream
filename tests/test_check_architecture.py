@@ -16,25 +16,14 @@ if TYPE_CHECKING:
     import pytest
 
 _MAIN = "if __name__ == '__main__':\n"
-# Clean shapes that must not trip any rule: validated Pydantic schemas, tagged dataclasses, TypedDicts,
-# multi-impl Protocols, core code used only by a workspace package and allowlisted framework hooks.
+# Clean shapes that must not trip any rule: a validated Pydantic schema with a private validator and core code
+# used only by a workspace package (the gate's own run over the real tree covers the other clean shapes).
 _CLEAN = (
-    "from dataclasses import dataclass\nfrom typing import ClassVar, Literal, Protocol, TypedDict\n"
     "from pydantic import BaseModel, model_validator\n"
     "class StrictPayload(BaseModel):\n    name: str\n"
     "    @model_validator(mode='after')\n    def _named(self) -> 'StrictPayload':\n        return self\n"
     "def called_by_workspace_package() -> int:\n    return 3\n"
-    "PAYLOAD_SCHEMA = StrictPayload.model_json_schema()\n"
-    "@dataclass(frozen=True)\nclass CleanResult:\n    status: Literal['ok'] = 'ok'\n    detail: str | None = None\n"
-    "    TAG: ClassVar[str] = 'clean'\n"
-    "class CleanRow(TypedDict):\n    key: str\n"
-    "class MultiRunner(Protocol):\n    name: str\n    def execute(self) -> int: ...\n"
-    "class AlphaRunner:\n    def __init__(self) -> None:\n        self.name = 'alpha'\n"
-    "    def execute(self) -> int:\n        return 1\n"
-    "class BetaRunner(AlphaRunner):\n    def execute(self) -> int:\n        return 2\n"
-    "def use_all(runner: MultiRunner, row: CleanRow) -> tuple[object, ...]:\n"
-    "    return (PAYLOAD_SCHEMA, CleanResult(), row, runner.execute())\n"
-    f"{_MAIN}    use_all(AlphaRunner(), {{'key': 'a'}})\n    use_all(BetaRunner(), {{'key': 'b'}})\n"
+    f"PAYLOAD_SCHEMA = StrictPayload.model_json_schema()\n{_MAIN}    print(PAYLOAD_SCHEMA)\n"
 )
 _FILES = {
     "daydream/__init__.py": '__version__ = "0.1.0"\n',

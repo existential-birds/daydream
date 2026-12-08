@@ -37,8 +37,8 @@ def _job(name: str, start: int, end: int, **fields: object) -> dict[str, Any]:
 def _sample(run_id: int, count: int, gate: int, **run_fields: object) -> Sample:
     run = {"id": run_id, "head_sha": _SHA, "head_branch": "benchmark", "event": "workflow_dispatch",
            "path": ".github/workflows/ci.yml", "repository": {"full_name": _REPO}, "run_attempt": 1,
-           "html_url": f"https://github.com/{_REPO}/actions/runs/{run_id}", "created_at": _time(0),
-           "status": "completed", "conclusion": "success", **run_fields}
+           "html_url": f"https://github.test/{run_id}", "created_at": _time(0), "status": "completed",
+           "conclusion": "success", "display_title": f"CI benchmark {_DISPATCH_ID}", **run_fields}
     durations = {1: [120], 2: [60, 40], 4: [40, 30, 20, 10]}.get(count, [30] * count)
     jobs = [_job("plan", 10, 20)] + ([] if count == 1 else [_job("static-checks", 25, 45)])
     jobs += [_job("legacy-check" if count == 1 else f"test-shard ({index})", 30, 42 + duration, steps=[
@@ -52,7 +52,6 @@ def _sample(run_id: int, count: int, gate: int, **run_fields: object) -> Sample:
 
 
 class _Gh:
-    """Serve gh calls in-process: API reads, paginated job pages and workflow dispatch."""
 
     def __init__(self) -> None:
         self.responses: dict[str, object] = {}
@@ -90,7 +89,7 @@ def bench(monkeypatch: pytest.MonkeyPatch) -> Bench:
     return gh, invoke
 
 
-def _report(tmp_path: Path, bench: Bench, samples: list[Sample], *, dispatch_id: str | None = None) -> Path:
+def _report(tmp_path: Path, bench: Bench, samples: list[Sample], *, dispatch_id: str = _DISPATCH_ID) -> Path:
     gh, invoke = bench
     entries = []
     for count, run, jobs in samples:
@@ -98,8 +97,7 @@ def _report(tmp_path: Path, bench: Bench, samples: list[Sample], *, dispatch_id:
         gh.responses[endpoint] = run
         # Two pages exercise the report's actual flattening of --paginate --slurp.
         gh.responses[endpoint + "/jobs?per_page=100"] = [{"jobs": jobs[:2]}, {"jobs": jobs[2:]}]
-        identity = {} if dispatch_id is None else {"dispatch_id": dispatch_id}
-        entries.append({"id": run["id"], "jobs": count, "attempt": 1, **identity})
+        entries.append({"id": run["id"], "jobs": count, "attempt": 1, "dispatch_id": dispatch_id})
     tmp_path.mkdir(parents=True, exist_ok=True)
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({"schema": 1, **_HEAD, "runs": entries}))
@@ -112,7 +110,7 @@ def _treatments(groups: dict[int, list[int]]) -> list[Sample]:
             enumerate(((count, gate) for count, gates in groups.items() for gate in gates), 1)]
 
 
-def test_report_measures_successful_treatments_and_keeps_failed_or_active_runs_pending(
+def test_report_measures_owned_successes_keeps_incomplete_runs_pending_and_rejects_foreign_runs(
     tmp_path: Path, bench: Bench,
 ) -> None:
     samples = _treatments({1: [210, 190, 250], 2: [120, 120, 120], 4: [100, 100, 100], 20: [95, 90, 105]})
@@ -145,16 +143,10 @@ def test_report_measures_successful_treatments_and_keeps_failed_or_active_runs_p
     assert [(row["conclusion"], row["complete"], "gate_seconds" in row) for row in measurements[-2:]] == [
         ("failure", True, False), (None, False, False)]
     assert (output / "run-7.json").is_file()
-
-
-def test_report_rejects_foreign_revision_attempt_runner_or_dispatch(tmp_path: Path, bench: Bench) -> None:
-    title = f"CI benchmark {_DISPATCH_ID}"
-    output = _report(tmp_path / "owned", bench, [_sample(1, 4, 100, display_title=title)], dispatch_id=_DISPATCH_ID)
-    assert json.loads((output / "measurements.json").read_text())["measurements"][0]["id"] == 1
-    # fault -> (run fields, manifest dispatch id, expected error)
-    faults: dict[str, tuple[dict[str, object], str | None, str]] = {
-        "sha": ({"head_sha": "b" * 40}, None, "does not match the benchmark identity"),
-        "runner": ({}, None, "used a different runner class"),
+    # A foreign revision, runner class or dispatch is rejected after its raw evidence is retained.
+    faults: dict[str, tuple[dict[str, object], str, str]] = {
+        "sha": ({"head_sha": "b" * 40}, _DISPATCH_ID, "does not match the benchmark identity"),
+        "runner": ({}, _DISPATCH_ID, "used a different runner class"),
         "foreign": ({"display_title": "CI benchmark foreign"}, _DISPATCH_ID, "dispatch"),
         "invalid-uuid": ({"display_title": "CI benchmark invalid"}, "invalid", "dispatch"),
     }
@@ -170,8 +162,8 @@ def test_report_rejects_foreign_revision_attempt_runner_or_dispatch(tmp_path: Pa
         assert not (tmp_path / fault / "report/report.md").exists()
 
 
-def test_launch_ignores_foreign_dispatch_until_its_persisted_marker_is_visible(tmp_path: Path, bench: Bench) -> None:
-    """Same-SHA, same-size treatments must still belong to this invocation."""
+def test_launch_and_resolve_record_only_this_invocations_dispatch(tmp_path: Path, bench: Bench) -> None:
+    """Same-SHA, same-size treatments must still belong to this invocation; launch waits for its persisted marker."""
     gh, invoke = bench
     manifest = tmp_path / "manifest.json"
     gh.responses[f"repos/{_REPO}/commits/benchmark"] = {"sha": _SHA}
@@ -196,16 +188,11 @@ def test_launch_ignores_foreign_dispatch_until_its_persisted_marker_is_visible(t
     assert UUID(marker).version == 4
     assert {f"benchmark_id={marker}", "test_jobs=20"} <= set(sent)
     assert recorded == {"schema": 1, **_HEAD, "runs": [{"id": 111, "jobs": 20, "attempt": 1, "dispatch_id": marker}]}
-
-
-def test_resolve_refuses_an_ambiguous_dispatch_until_a_run_id_selects_one(tmp_path: Path, bench: Bench) -> None:
-    """Launch already proves foreign titles are ignored; resolve must not guess between owned candidates."""
-    gh, invoke = bench
-    owned = _sample(1, 4, 100, display_title=f"CI benchmark {_DISPATCH_ID}")[1]
+    # Resolve never guesses between owned candidates until a run id selects one.
+    owned = _sample(1, 4, 100)[1]
     gh.on_runs = lambda: {"workflow_runs": [owned, {**owned, "id": 2}]}
-    manifest = tmp_path / "manifest.json"
-    original = json.dumps({**_HEAD, "runs": [], "pending": {"jobs": 4, "before": [], "dispatch_id": _DISPATCH_ID}})
-    manifest.write_text(original)
+    manifest.write_text(original := json.dumps({**_HEAD, "runs": [], "pending": {
+        "jobs": 4, "before": [], "dispatch_id": _DISPATCH_ID}}))
     with pytest.raises(ValueError, match="dispatch"):
         invoke("resolve", "--manifest", str(manifest))
     assert manifest.read_text() == original

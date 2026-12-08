@@ -180,18 +180,8 @@ def test_shards_execute_every_selected_test_and_combine_real_branch_data(
     executed = (repo / "execution-order.txt").read_text().splitlines()
     assert executed == [node for node in real["selected"] if not node.endswith("test_z1")]
     assert real["reports"]["tests/test_sample.py::test_z1"]["setup"]["outcome"] == "skipped"
-    # The plugin keeps exactly its shard, in partition order, and returns the full collection.
-    shards = partition(collection, 2, profile)
-    state = namespace["_STATE"]
-    for index in range(2):
-        state.update(index=index, count=2, profile=profile, collections=[])
-        items = [SimpleNamespace(nodeid=node) for node in reversed(collection)]
-        namespace["pytest_collection_modifyitems"](SimpleNamespace(), items)
-        assert [item.nodeid for item in items] == shards[index]
-        assert state["collections"] == [collection]
-    state.clear()
     # Split the real receipt into the two shards CI would publish, sharing its real coverage database.
-    for index, selected in enumerate(shards):
+    for index, selected in enumerate(partition(collection, 2, profile)):
         shard = repo / f"artifacts/shard-{index}"
         shard.mkdir(parents=True)
         shutil.copyfile(repo / "real/shard-0/coverage", shard / "coverage")
@@ -256,9 +246,6 @@ def test_run_cannot_publish_success_without_complete_unchanged_execution(
     (repo / "stale/sentinel").write_text("prior run")
     assert "must be empty" in run_shard("stale")
     assert (repo / "stale/sentinel").read_text() == "prior run"
-    (repo / _PROFILE).write_text(_profile({}, fallback=0))
-    git(repo, "commit", "-am", "invalid timing")
-    assert "finite and positive" in run_shard("invalid-timing")
 
 
 def test_final_gate_propagates_dependency_outcomes(

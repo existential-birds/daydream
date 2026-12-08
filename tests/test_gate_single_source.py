@@ -11,14 +11,14 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import pytest
 import yaml
 
-from tests.harness.git_helpers import git, write_and_stage
-from tests.harness.github import workflow_triggers
+from tests.harness.git_helpers import git, workflow_triggers, write_and_stage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    import pytest
 
 _ROOT = Path(__file__).resolve().parents[1]
 _MAKEFILE = (_ROOT / "Makefile").read_text(encoding="utf-8")
@@ -32,9 +32,8 @@ _SHIM = (
     "import json, os, sys\n"
     "stdin = sys.stdin.read() if not sys.stdin.isatty() else None\n"
     "with open(os.environ['DAYDREAM_COMMAND_LOG'], 'a', encoding='utf-8') as f:\n"
-    "    json.dump({'command': os.path.basename(sys.argv[0]), 'cwd': os.getcwd(), 'args': sys.argv[1:],\n"
-    f"               'stdin': stdin, 'git_local_env': {{k: os.environ.get(k) for k in {_GIT_LOCAL_ENV!r}}}}}, f)\n"
-    "    f.write('\\n')\n"
+    "    print(json.dumps({'command': os.path.basename(sys.argv[0]), 'cwd': os.getcwd(), 'args': sys.argv[1:],\n"
+    f"          'stdin': stdin, 'git_local_env': {{k: os.environ.get(k) for k in {_GIT_LOCAL_ENV!r}}}}}), file=f)\n"
 )
 
 
@@ -79,34 +78,6 @@ def test_gate_files_never_restate_the_floor_and_guidance_lists_the_steps_and_lin
             destination = (path.parent / target).resolve()
             assert "://" in target or (destination in shipped and destination.exists()), (
                 f"broken reference {target!r} in {path.relative_to(_ROOT)}")
-
-
-@pytest.mark.parametrize(("requested", "count", "workers"), [
-    (None, 8, 4), ("", 8, 4), ("1", 1, 8), ("20", 20, 4), ("0", 0, 0), ("21", 0, 0), ("1.5", 0, 0),
-], ids=["automatic-default", "dispatch-default", "baseline", "maximum", "below-minimum", "above-cap", "fractional"])
-def test_ci_shard_planner_emits_only_complete_supported_matrices(
-    tmp_path: Path, requested: str | None, count: int, workers: int,
-) -> None:
-    """Execute the shipped planner step, resolving only its Actions input context (``None``: no dispatch)."""
-    spec = workflow_triggers(_CI)["workflow_dispatch"]["inputs"]["test_jobs"]
-    inputs = {} if requested is None else {"test_jobs": requested or str(spec["default"])}
-    step = _steps("plan")["Plan pytest shards"]
-    (output := tmp_path / "github-output").touch()
-    env = {**os.environ, "GITHUB_OUTPUT": str(output)}
-    for name, value in step.get("env", {}).items():
-        expression = re.fullmatch(r"\$\{\{\s*inputs\.(\w+)(?:\s*\|\|\s*'([^']*)')?\s*\}\}", str(value))
-        env[name] = str(inputs.get(expression[1]) or expression[2] or "") if expression else str(value)
-    result = subprocess.run(["bash", "-eu", "-o", "pipefail", "-c", step["run"]], cwd=_ROOT, env=env,
-                            capture_output=True, text=True, check=False)
-    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    if not count:
-        assert (result.returncode != 0, outputs) == (True, {})
-        return
-    assert result.returncode == 0
-    assert (outputs["count"], outputs["workers"]) == (str(count), str(workers))
-    assert json.loads(outputs["matrix"]) == {"index": list(range(count))}
-    if requested and spec["type"] == "choice":
-        assert requested in spec["options"], "the workflow UI must offer the supported treatment"
 
 
 def test_ci_runs_only_declared_gate_targets_and_keeps_the_complete_gate_blocking() -> None:

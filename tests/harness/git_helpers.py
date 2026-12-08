@@ -1,4 +1,4 @@
-"""Real Git helpers, deterministic seed repositories and no-follow tree snapshots."""
+"""Real Git helpers, seed repositories, no-follow tree snapshots, workflow triggers and signable App keys."""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ import hashlib
 import os
 import stat
 import subprocess
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from daydream.workspace import WorkContext
 
@@ -111,3 +114,16 @@ def tree_entries(root: Path, *paths: Path) -> tuple[TreeEntry, ...]:
 def public_tree(root: Path) -> tuple[TreeEntry, ...]:
     """The checkout's generated public roots."""
     return tree_entries(root, root / ".daydream", root / ".review-output.md")
+
+
+def workflow_triggers(wf: dict[str, Any]) -> dict[str, Any]:
+    """The ``on:`` trigger map; PyYAML parses the bare key as ``True``."""
+    on = next((value for key, value in wf.items() if key in ("on", True)), None)
+    return on if isinstance(on, dict) else {}
+
+
+def generate_rsa_pem() -> str:
+    """A real RSA private-key PEM so JWT signing can be exercised."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                             serialization.NoEncryption()).decode()

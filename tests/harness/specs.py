@@ -9,6 +9,7 @@ from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import AsyncMock
 
 from rich.console import Console
 
@@ -25,7 +26,6 @@ if TYPE_CHECKING:
 
     import pytest
 
-    from daydream.artifacts.session import ArtifactSession
     from daydream.workspace import WorkContext
 
 PASSING_TEST_COMMAND = f"{sys.executable} -c pass"
@@ -44,15 +44,12 @@ def make_spec(
     return replace(spec, **overrides)
 
 
-def make_session(
-    work: WorkContext, *, spec: RunSpec | None = None, repo: RepoConfig | None = None,
-    profile: ResolvedProfile | None = None, target: GitHubTarget | None = None,
-    artifacts: ArtifactSession | None = None,
-) -> RunSession:
-    """A session over ``work``; without ``artifacts`` it is a standalone run writing the checkout."""
+def make_session(work: WorkContext, *, spec: RunSpec | None = None, repo: RepoConfig | None = None,
+                 target: GitHubTarget | None = None) -> RunSession:
+    """A standalone session over ``work`` that writes the checkout."""
     spec, repo = spec or make_spec(work.repo, FixLoopMode()), repo or RepoConfig()
-    return RunSession(spec=spec, repo=repo, work=work, target=target or GitHubTarget(), artifacts=artifacts,
-                      profile=profile or ResolvedProfile(build_default_profile(), "default"),
+    return RunSession(spec=spec, repo=repo, work=work, target=target or GitHubTarget(), artifacts=None,
+                      profile=ResolvedProfile(build_default_profile(), "default"),
                       backends=BackendPool(ModelPolicy(spec.models, repo)))
 
 
@@ -74,10 +71,7 @@ def install_review_probe(
             observed.finish(exit_code)
             return exit_code
 
-    async def planned(*_args: object) -> bool:
-        return True
-
-    monkeypatch.setattr("daydream.deep.orchestrator._plan", planned)
+    monkeypatch.setattr("daydream.deep.orchestrator._plan", AsyncMock(return_value=True))
     monkeypatch.setattr("daydream.deep.orchestrator._execute_review", execute)
 
 

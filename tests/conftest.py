@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -73,7 +74,6 @@ _APP = ('import React from "react"; export const App = () => <div>hello</div>;\n
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    """A fresh repository with one initial commit on ``main``."""
     return repo_with_main(tmp_path)
 
 
@@ -101,7 +101,6 @@ def linked_worktree(tmp_path: Path) -> tuple[Path, Path]:
 
 @pytest.fixture
 def repo_with_origin(tmp_path: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A working repo pushed to a bare ``origin``, ready for push/fetch."""
     origin = bare_remote(tmp_path_factory.mktemp("origin") / "remote.git")
     repo = repo_with_main(tmp_path)
     git(repo, "remote", "add", "origin", str(origin))
@@ -119,19 +118,16 @@ def _stack(repo: Path, *, readme: bool) -> Path:
 
 @pytest.fixture
 def multi_stack_target(tmp_path: Path) -> Path:
-    """Feature-branch diff with one Python, React, and Markdown file."""
     return _stack(tmp_path / "multi_stack", readme=True)
 
 
 @pytest.fixture
 def tiny_diff_target(tmp_path: Path) -> Path:
-    """Two-language diff of two small files."""
     return _stack(tmp_path / "tiny_diff", readme=False)
 
 
 @pytest.fixture
 def make_work() -> Callable[..., WorkContext]:
-    """Build a synthetic WorkContext anchored at a repo path, with stable fake SHAs."""
     return lambda repo: WorkContext(repo=repo, source=repo, base_branch="main", base_sha="DEADBEEF",
                                     head_branch="feat/x", head_sha="CAFEBABE", run_id="20260101000000-deadbeef")
 
@@ -156,9 +152,6 @@ def install_backend(monkeypatch: pytest.MonkeyPatch) -> Callable[[object], objec
 def mute_side_effects(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
     """Stub publication, healing and commit for flow tests; pass post/heal/commit=False for the one under test."""
 
-    async def _no_post(*_args: object, **_kwargs: object) -> None:
-        return None
-
     async def _passed(repo: Path, recipe: TestRecipe, *, session_id: str, tree_key: Callable[[], str]) -> TestPassed:
         key, command = tree_key(), recipe.command
         assert isinstance(command, ResolvedCommand)
@@ -171,7 +164,7 @@ def mute_side_effects(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
         if heal:
             monkeypatch.setattr("daydream.fix.heal.run_suite", _passed)
         if commit:
-            monkeypatch.setattr("daydream.fix.finalize.commit_push", _no_post)
+            monkeypatch.setattr("daydream.fix.finalize.commit_push", AsyncMock(return_value=None))
 
     return _mute
 
