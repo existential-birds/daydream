@@ -1,9 +1,5 @@
-"""Pure decoding of the Codex CLI's public JSONL stream for one invocation.
-
-The codec turns public events into normalized events, keeps bounded parser coverage,
-fixes the terminal-drain allowance at the first ``turn.completed`` and decides the
-outcome after the driver's reap and cleanup. It spawns nothing and owns no process.
-"""
+"""Pure decoding of one invocation's public Codex JSONL: events, bounded parser coverage, the
+terminal-drain allowance fixed at the first ``turn.completed``, and the outcome after reap and cleanup."""
 
 from __future__ import annotations
 
@@ -186,17 +182,23 @@ def _mcp_result_text(result: Mapping[str, JsonValue]) -> str:
         return json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+def _changes(item: dict[str, JsonValue]) -> dict[str, JsonValue] | None:
+    """Changes by path: a native list or mapping, or the legacy scalar shape as one change."""
+    changes = item.get("changes")
+    if isinstance(changes, list):
+        entries = [entry for entry in changes if isinstance(entry, dict)]
+        return {str(path): entry for entry in entries if (path := entry.get("path") or entry.get("file_path"))}
+    if changes is None and "file_path" in item:
+        return {str(item["file_path"]): {"type": item.get("action", "modified")}}
+    return changes if isinstance(changes, dict) else None
+
+
 def _file_change_events(item: dict[str, JsonValue], root: Path) -> tuple[ToolStartEvent, ToolResultEvent]:
     """A synthetic patch start/result pair; in-checkout absolute paths become relative, no status means success.
 
     Scalar ``file``/``action`` stay for supervisors; the legacy scalar shape is one change."""
-    item_id, changes = str(item.get("id") or uuid.uuid4()), item.get("changes")
-    if isinstance(changes, list):
-        entries = [entry for entry in changes if isinstance(entry, dict)]
-        changes = {str(path): entry for entry in entries if (path := entry.get("path") or entry.get("file_path"))}
-    elif changes is None and "file_path" in item:
-        changes = {str(item["file_path"]): {"type": item.get("action", "modified")}}
-    if not isinstance(changes, dict):
+    item_id, changes = str(item.get("id") or uuid.uuid4()), _changes(item)
+    if changes is None:
         fields = {key: value for key, value in item.items() if key != "type" and value != "unknown"}
         return (ToolStartEvent(item_id, "patch", {"file_change": fields}),
                 ToolResultEvent(item_id, f"unparseable file_change item: {json.dumps(fields)[:500]}", is_error=True,
@@ -262,25 +264,32 @@ class CodexCodec:
                 self._coverage.malformed["event_type_not_scalar"] += 1
             case "thread.started":
                 self._thread_id = str(event.get("thread_id") or "") or None
-            case "turn.started" | "turn.completed" | "turn.failed":
-                yield from self._turn(event)
+            case "turn.started" | "turn.failed" | "turn.completed":
+                yield from self._turn(kind, event)
             case "item.started" | "item.updated" | "item.completed":
                 yield from self._item(kind, event.get("item", {}))
             case _:
                 self._coverage.record_unknown("unknown_event_types", kind)
 
-    def _turn(self, event: dict[str, JsonValue]) -> Iterator[AgentEvent]:
-        if event["type"] == "turn.started":
-            self._completed = False  # only an explicit public turn.started opens a new accounting boundary
-            if self._host is not None and not self._host.ready:
-                raise self._host.fatal("Codex did not list the host tools before model work", code="native_readiness")
-            return
-        if event["type"] == "turn.failed":
-            error = event.get("error")
-            metadata = error if isinstance(error, dict) else None
+    def _turn(self, kind: str, event: dict[str, JsonValue]) -> Iterator[AgentEvent]:
+        if kind == "turn.started":
+            self._turn_started()
+        elif kind == "turn.failed":
             yield from self._coverage.take(final=True)
-            raise CodexError(str((metadata or {}).get("message", "Unknown Codex error")), error_metadata=metadata,
+            error = event.get("error")
+            metadata = error if isinstance(error, dict) else {}
+            raise CodexError(str(metadata.get("message", "Unknown Codex error")), error_metadata=metadata,
                              retryable=False if self._terminal is not None else None)
+        else:
+            yield from self._turn_completed(event.get("usage", {}))
+
+    def _turn_started(self) -> None:
+        self._completed = False  # only an explicit public turn.started opens a new accounting boundary
+        if self._host is not None and not self._host.ready:
+            raise self._host.fatal("Codex did not list the host tools before model work", code="native_readiness")
+
+
+    def _turn_completed(self, usage: JsonValue) -> Iterator[AgentEvent]:
         if self._completed:
             return  # a repeated completion never duplicates usage or replaces the captured result
         self._completed = True
@@ -288,7 +297,6 @@ class CodexCodec:
             self._terminal = clock.monotonic() + self._drain_s
             if self._lifecycle is not None:
                 self._lifecycle.terminal()
-        usage = event.get("usage", {})
         if not isinstance(usage, dict):
             self._coverage.malformed["usage_not_object"] += 1
         yield self._usage(_Usage.model_validate(usage if isinstance(usage, dict) else {}))
@@ -297,9 +305,7 @@ class CodexCodec:
                                     if resumable else None, model_name=self._model, session_id=self._thread_id)
 
     def _usage(self, usage: _Usage) -> UsageEvent:
-        """Estimate cost from the price table: turn usage carries no id, model, finish reason or cost.
-
-        Reasoning tokens are an output subset; unspecified cache_write_input_tokens are priced as input."""
+        """Estimated cost (turn usage carries no cost); reasoning is an output subset, cache writes price as input."""
         tokens = TokenUsage(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
                             cached_tokens=usage.cached_input_tokens, reasoning_tokens=usage.reasoning_output_tokens)
         cost = compute_cost_from_totals(
@@ -356,11 +362,7 @@ class CodexCodec:
     def _item_completed(self, raw: dict[str, JsonValue], item: _Item, kind: str) -> Iterator[AgentEvent]:
         match kind:
             case "agent_message" | "reasoning":
-                text = item.message() or "".join(self._updated.pop(item.id or "", []))
-                if text:
-                    yield ThinkingEvent(text) if kind == "reasoning" else TextEvent(text)
-                if kind == "agent_message":
-                    yield TurnEndEvent()  # an empty completed message also delimits the final answer
+                yield from self._text_completed(item, kind)
             case "file_change":
                 start, result = _file_change_events(raw, self._root)
                 if self._host is not None:
@@ -372,25 +374,36 @@ class CodexCodec:
                 self._tools(-1)
                 yield self._tool_result(item, item.id or self._claim(kind), kind, has_result="result" in raw)
 
+    def _text_completed(self, item: _Item, kind: str) -> Iterator[AgentEvent]:
+        text = item.message() or "".join(self._updated.pop(item.id or "", []))
+        if text:
+            yield ThinkingEvent(text) if kind == "reasoning" else TextEvent(text)
+        if kind == "agent_message":
+            yield TurnEndEvent()  # an empty completed message also delimits the final answer
+
     def _tool_result(self, item: _Item, item_id: str, kind: str, *, has_result: bool) -> ToolResultEvent:
         if kind == "command_execution" and item.status == "declined":
             return ToolResultEvent(item_id, "Command declined by sandbox", is_error=True, status="declined")
         if kind == "command_execution":
             return ToolResultEvent(item_id, item.aggregated_output or "", is_error=item.exit_code != 0,
                                    exit_code=item.exit_code, status=item.status or None)
-        result, error = item.result if isinstance(item.result, dict) else None, item.error
+        result = item.result if isinstance(item.result, dict) else None
         if has_result and result is None:
             self._coverage.warn("tool_result_not_object")
-        if self._host is not None and error and item.server == HOST_SERVER and not self._host.binding.possibly_accepted:
-            # The host never saw this call (often a refused approval); resubmission cannot fix it.
-            detail = error.get("message") if isinstance(error, dict) else error
-            raise CodexError("Codex failed a host tool call itself before acceptance and the invocation was "
-                             f"stopped: {redact_structured_text(str(detail))[:256]}", category="TRANSPORT",
-                             retryable=False)
+        self._refuse_native_failure(item)
         # A result its MCP server marked as an error arrives only as a failed status.
-        failed = bool(error) or item.status == "failed" or (result or {}).get("isError") is True
+        failed = bool(item.error) or item.status == "failed" or (result or {}).get("isError") is True
         return ToolResultEvent(item_id, "" if result is None else _mcp_result_text(result), is_error=failed,
                                status=item.status)
+
+    def _refuse_native_failure(self, item: _Item) -> None:
+        """The host never saw this failed call (often a refused approval); resubmission cannot fix it."""
+        error = item.error
+        if not error or item.server != HOST_SERVER or self._host is None or self._host.binding.possibly_accepted:
+            return
+        detail = error.get("message") if isinstance(error, dict) else error
+        raise CodexError("Codex failed a host tool call itself before acceptance and the invocation was "
+                         f"stopped: {redact_structured_text(str(detail))[:256]}", category="TRANSPORT", retryable=False)
 
     def closing(self) -> None:
         if self._host is not None:

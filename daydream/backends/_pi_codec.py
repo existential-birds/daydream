@@ -53,6 +53,7 @@ from daydream.backends._pi_wire import (
     WireState,
     tool_details,
     tool_duration,
+    tool_exit_code,
     tool_output,
 )
 from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, process_exit_message
@@ -308,22 +309,23 @@ class PiStream:
         call_id = event.toolCallId or str(uuid.uuid4())
         submission = event.toolName == "structured_output"
         if event.type == "tool_execution_start":
-            self._set_active(1)
-            if submission and event.parentToolCallId is not None:
-                raise PiError("Nested output call", category="STREAM_TRUNCATION", retryable=False)
-            name = event.toolName if isinstance(event.toolName, str) else "unknown"
-            yield ToolStartEvent(id=call_id, name=name, input=event.args or {})
+            yield self._tool_start(event, call_id, submission=submission)
             return
         self._set_active(-1)
         is_error, native = event.isError is True, self.plan.native_output and submission
         if native and not is_error and self.binding is None:
             self._submit(event.result)
-        structured = event.result.get("structuredContent") if isinstance(event.result, dict) else None
-        exit_code = structured.get("exit_code") if isinstance(structured, dict) else None
         yield ToolResultEvent(id=call_id, output=tool_output(event.result), is_error=is_error,
                               details=tool_details(event.result) if is_error or not native else {},
-                              exit_code=exit_code if type(exit_code) is int else None,
-                              cancelled=event.cancelled is True, duration_ms=tool_duration(event))
+                              exit_code=tool_exit_code(event.result), cancelled=event.cancelled is True,
+                              duration_ms=tool_duration(event))
+
+    def _tool_start(self, event: ToolEvent, call_id: str, *, submission: bool) -> ToolStartEvent:
+        self._set_active(1)
+        if submission and event.parentToolCallId is not None:
+            raise PiError("Nested output call", category="STREAM_TRUNCATION", retryable=False)
+        name = event.toolName if isinstance(event.toolName, str) else "unknown"
+        return ToolStartEvent(id=call_id, name=name, input=event.args or {})
 
     def _submit(self, result: JsonValue) -> None:
         details = result.get("details") if isinstance(result, dict) else None

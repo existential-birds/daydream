@@ -41,22 +41,26 @@ def check_hosted_resources(agent_dir: Path) -> None:
     resource-free operator directory is required besides the CLI's native switches.
     """
     try:
-        for name in ("settings.json", "models.json", "auth.json"):
-            path = agent_dir / name
-            if path.is_symlink() or (path.exists() and not path.is_file()):
-                raise UnsupportedHostedPolicy("Hosted Pi requires regular operator-owned configuration/authentication "
-                                              f"files; {name} cannot be a link or special file")
-        path = agent_dir / "settings.json"
-        settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        if not isinstance(settings, dict) or any(settings.get(name) for name in _RESOURCE_SETTINGS):
-            raise UnsupportedHostedPolicy(
-                "Hosted Pi requires operator settings without packages, extensions, skills, prompts or themes")
-        for name in _RESOURCES:
-            if (agent_dir / name).exists() or (agent_dir / name).is_symlink():
-                raise UnsupportedHostedPolicy(
-                    f"Hosted Pi requires an isolated resource-free operator directory; remove {name}")
+        refusal = _resource_refusal(agent_dir)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise UnsupportedHostedPolicy("Hosted Pi operator settings could not be validated") from exc
+    if refusal is not None:
+        raise UnsupportedHostedPolicy(refusal)
+
+
+def _resource_refusal(agent_dir: Path) -> str | None:
+    irregular = next((name for name in ("settings.json", "models.json", "auth.json") if (path := agent_dir / name)
+                      .is_symlink() or (path.exists() and not path.is_file())), None)
+    if irregular is not None:
+        return (f"Hosted Pi requires regular operator-owned configuration/authentication files; {irregular} cannot "
+                "be a link or special file")
+    path = agent_dir / "settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not isinstance(settings, dict) or any(settings.get(name) for name in _RESOURCE_SETTINGS):
+        return "Hosted Pi requires operator settings without packages, extensions, skills, prompts or themes"
+    leftover = next((name for name in _RESOURCES if (agent_dir / name).exists() or (agent_dir / name).is_symlink()),
+                    None)
+    return leftover and f"Hosted Pi requires an isolated resource-free operator directory; remove {leftover}"
 
 
 def hosted_agent_dir(settings: PiSettings, environment: Mapping[str, str], model: str | None, source: Path) -> Path:

@@ -242,6 +242,12 @@ def tool_output(result: JsonValue) -> str:
                                                                                                ensure_ascii=False)
 
 
+def tool_exit_code(result: JsonValue) -> int | None:
+    structured = result.get("structuredContent") if isinstance(result, dict) else None
+    code = structured.get("exit_code") if isinstance(structured, dict) else None
+    return code if type(code) is int else None
+
+
 def tool_details(result: JsonValue) -> dict[str, JsonValue]:
     details = result.get("details") if isinstance(result, dict) else None
     if not isinstance(details, dict):
@@ -280,9 +286,12 @@ class Response:
         truncated: dict[str, JsonValue] = {"headers_truncated": True} if self.truncated else {}
         return {"status": self.status, "headers": dict(self.headers), **truncated}
 
-    def upstream(self) -> str | None:
-        return next((label for name in _ROUTING_HEADERS if (label := _LABEL.validate_python(
+    def generation(self, upstream: str | None) -> dict[str, JsonValue]:
+        """Generation fields; a stream-reported upstream provider outranks the routing headers."""
+        routed = next((label for name in _ROUTING_HEADERS if (label := _LABEL.validate_python(
             self.headers.get(name))) is not None), None)
+        return {"upstream_provider": upstream or routed, "response_status": self.status,
+                "response_headers": dict(self.headers) or None}
 
 
 class WireState:
@@ -311,24 +320,25 @@ class WireState:
 
     def finish(self, message: Message, *, duration_ms: float | None, provider: str | None) -> None:
         """Assemble per-turn generation metadata and unconditionally clear the attempt's wire state."""
-        ttft = None if self.started_ns is None or self.first_token_ns is None else max(
-            0, self.first_token_ns - self.started_ns)
-        sampling, response = self.sampling, self.response
         stream = self.stream.model_dump(exclude_none=True) if self.stream else {}
         merged = StreamMeta.model_validate({**message.model_dump(include={*_ROLLOUT, "upstream_provider"},
                                                                  exclude_none=True), **stream})
+        upstream = merged.upstream_provider
         values: dict[str, JsonValue] = {
-            "duration_ns": None if duration_ms is None else round(duration_ms * 1_000_000), "ttft_ns": ttft,
+            "duration_ns": None if duration_ms is None else round(duration_ms * 1_000_000), "ttft_ns": self._ttft(),
             "finish_reason": message.stopReason or None, "response_id": message.responseId or None,
             "provider_name": provider or None,
-            "upstream_provider": merged.upstream_provider or (response.upstream() if response else None),
-            "response_status": response.status if response else None,
-            "response_headers": dict(response.headers) or None if response else None,
-            "sampling": sampling.model_dump(exclude_none=True) or None if sampling else None,
+            **(self.response.generation(upstream) if self.response else {"upstream_provider": upstream}),
+            "sampling": self.sampling.model_dump(exclude_none=True) or None if self.sampling else None,
             **merged.model_dump(include=set(_ROLLOUT), exclude_none=True),
         }
         self.started_ns = self.first_token_ns = self.stream = self.sampling = self.response = None
         self.generation = {key: value for key, value in values.items() if value is not None} or None
+
+    def _ttft(self) -> int | None:
+        if self.started_ns is None or self.first_token_ns is None:
+            return None
+        return max(0, self.first_token_ns - self.started_ns)
 
     def take_generation(self) -> dict[str, JsonValue] | None:
         generation, self.generation = self.generation, None

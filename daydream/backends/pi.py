@@ -260,13 +260,8 @@ class PiBackend:
         """Pin the fail-closed extension loader (and Node, when hosted) before host authority is used."""
         hosted = self._settings.hosted_read_only
         for command, expected in [*([("node", "v24.18.1")] if hosted else []), ("pi", "1.6.0")]:
-            timeout = max(0.0, min(host_policy.SETUP_TIMEOUT_S, deadline - clock.monotonic()))
-            try:
-                code, lines = await self._driver.probe([command, "--version"], env, cwd=cwd, timeout_s=timeout)
-                observed = "timed out" if code is None else f"exit {code}" if code else repr(" ".join(lines)[:64])
-            except (OSError, ValueError) as exc:
-                code, lines, observed = -1, [], f"failed to start ({type(exc).__name__})"
-            if code == 0 and lines == [expected]:
+            observed = await self._mismatch(command, expected, env, cwd=cwd, deadline=deadline)
+            if observed is None:
                 continue
             message = f"`{command} --version` reported {observed}; expected {expected}"
             if hosted:
@@ -274,20 +269,34 @@ class PiBackend:
                     f"Hosted read-only policy requires official Pi 1.6.0 / Node 24.18.1; {message}")
             raise PiError(f"Native host tools require Pi 1.6.0; {message}", category="HOST_TOOLS")
 
+    async def _mismatch(self, command: str, expected: str, env: dict[str, str], *, cwd: Path,
+                        deadline: float) -> str | None:
+        """What ``command --version`` reported, unless exactly *expected*."""
+        timeout = max(0.0, min(host_policy.SETUP_TIMEOUT_S, deadline - clock.monotonic()))
+        try:
+            code, lines = await self._driver.probe([command, "--version"], env, cwd=cwd, timeout_s=timeout)
+        except (OSError, ValueError) as exc:
+            return f"failed to start ({type(exc).__name__})"
+        if code == 0 and lines == [expected]:
+            return None
+        return "timed out" if code is None else f"exit {code}" if code else repr(" ".join(lines)[:64])
+
     def _selection(self, cwd: Path) -> tuple[list[str], str | None, str | None]:
         """Model/provider/thinking argv and the selected provider and thinking level."""
-        context, settings = self._context, self._settings
-        if context is not None:
-            provider, thinking = context.provider, context.thinking
-        else:
-            if self._model_override is None:
-                self._configured = configured_pi_model(cwd, settings.agent_dir)
-                self.model = self._configured or DEFAULT_PI_MODEL
-            provider = settings.provider or (None if self._configured else _DEFAULT_PROVIDER)
-            thinking = self.reasoning_effort or settings.thinking
+        context = self._context
+        provider, thinking = (context.provider, context.thinking) if context else self._native_selection(cwd)
         argv = ["--model", self.model] if self._model_override or (context is None and not self._configured) else []
         argv += [*(["--provider", provider] if provider else []), *(["--thinking", thinking] if thinking else [])]
         return argv, provider, thinking
+
+    def _native_selection(self, cwd: Path) -> tuple[str | None, str | None]:
+        """Re-read Pi's configured model at execution; the default model brings the default provider."""
+        settings = self._settings
+        if self._model_override is None:
+            self._configured = configured_pi_model(cwd, settings.agent_dir)
+            self.model = self._configured or DEFAULT_PI_MODEL
+        return settings.provider or (None if self._configured else _DEFAULT_PROVIDER), (
+            self.reasoning_effort or settings.thinking)
 
     def _environment(self, provider: str | None) -> dict[str, str]:
         env = self._execution.child_environment()
@@ -341,12 +350,9 @@ class PiBackend:
         extension = stack.enter_context(as_file(files("daydream.backends").joinpath("pi_extension.ts")))
         hosted = ["--no-approve", "--no-mcp", "--no-prompt-templates", "--no-themes"]
         argv = ["pi", "--mode", "json", *(hosted if self._settings.hosted_read_only else []), *selection,
-                *(["--no-context-files"] if self._context else []),
-                "--append-system-prompt", str(private(system)),
-                *(["--tools", ",".join(tools)] if request.read_only else []),
-                *(["--session-id", session] if session else ["--no-session"]), "--no-skills",
-                *(["--no-extensions"] if request.read_only and (native or self._context) else []),
-                "--extension", str(extension), f"@{private(prompt)}"]
+                *(["--no-context-files"] if self._context else []), "--append-system-prompt", str(private(system)),
+                *self._scope(request, tools, session, native=native), "--extension", str(extension),
+                f"@{private(prompt)}"]
         controls = RequestControls("pi", read_only=request.read_only, persist_session=request.persist_session,
                                    resumed=resume is not None, tool_count=len(tools) if request.read_only else None,
                                    native_schema=None if request.schema is None else native,
@@ -358,6 +364,13 @@ class PiBackend:
         agent_dir = env.get("PI_CODING_AGENT_DIR") or str(self._settings.agent_dir or Path.home() / ".pi/agent")
         literals = native_auth_literals(process_cwd / agent_dir)
         return PiPlan(argv, env, process_cwd, prompt, system, packet, event, literals, native)
+
+    def _scope(self, request: AgentRequest, tools: list[str], session: str | None, *, native: bool) -> list[str]:
+        """Tool, session, skill and extension switches."""
+        read_only = request.read_only
+        return [*(["--tools", ",".join(tools)] if read_only else []),
+                *(["--session-id", session] if session else ["--no-session"]), "--no-skills",
+                *(["--no-extensions"] if read_only and (native or self._context) else [])]
 
     async def execute(self, cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
         """Yield Pi events; a turn error raises PiError and stdout silence a retryable StreamStalledError."""
