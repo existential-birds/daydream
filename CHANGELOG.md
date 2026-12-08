@@ -67,6 +67,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **remote CI:** A PR with no configured CI could be reported `missing` at the discovery deadline when
   float rounding of the elapsed time fell one ulp short of the deadline; the deadline verdict now counts
   the full span ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
+- **Pi trajectory fidelity:** Unwrap Pi `AgentToolResult` envelopes so
+  `observation.results[].content` records exact model-visible text blocks (newline-joined as sent on
+  the wire, or serialized `content` for non-text blocks) and store compact, redacted non-redundant
+  `details` metadata in `observation.results[].extra.details`—dropping empty `details: {}`,
+  `structuredContent`, accepted `structured_output` payloads, and duplicated `truncation.content`
+  bodies on truncated `read` calls; capture Pi's full assembled wire system prompt via
+  `pi_diagnostics.ts` (`agent_start`) and native `role: "system"` fallback, superseding the
+  pre-spawn prompt in `daydream.request.context` and reconciling `host_dispatch.system_utf8_bytes`;
+  and emit `llm_call_count: 0` on diagnostic-only terminal steps (such as `pi_host_tools_lifecycle`)
+  so downstream training projections do not treat them as empty trainable assistant turns
+  ([#2077](https://github.com/existential-birds/daydream/issues/2077)).
 
 ## [0.45.0] - 2026-12-07
 

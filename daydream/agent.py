@@ -104,9 +104,7 @@ def _scrubbed_supervisor_error(original: BaseException) -> BaseException:
     Preserve retryable for outer retry consumers; custom str/repr and OSError fields
     must never leak the original credential.
     """
-    scrubbed_args = tuple(
-        redact_text(a) if isinstance(a, str) else a for a in original.args
-    )
+    scrubbed_args = tuple(redact_text(a) if isinstance(a, str) else a for a in original.args)
     try:
         clone = type(original)(*scrubbed_args)
     except (AttributeError, TypeError):
@@ -218,10 +216,7 @@ class _LogRedactingConsole(Console):
     def print(self, *objects: Any, **kwargs: Any) -> None:
         context = current_run_context()
         if context is not None and context.policy.log_mode:
-            objects = tuple(
-                redact_text(obj) if isinstance(obj, str) else obj
-                for obj in objects
-            )
+            objects = tuple(redact_text(obj) if isinstance(obj, str) else obj for obj in objects)
         super().print(*objects, **kwargs)
 
 
@@ -232,17 +227,10 @@ def is_environmental_failure(test_output: str) -> bool:
     """Recognize infrastructure failures case-insensitively to stop futile code-heal turns."""
     if not test_output:
         return False
-
     output_lower = test_output.lower()
-
-    infra_signatures = [
-        "connection refused",
-        "localhost:5432",
-        ":6379",
-        "container is not running",
-        "make db-up",
-        "econnrefused",
-    ]
+    infra_signatures = (
+        "connection refused", "localhost:5432", ":6379", "container is not running", "make db-up", "econnrefused",
+    )
     return any(signature in output_lower for signature in infra_signatures)
 
 
@@ -372,19 +360,14 @@ def _measure_host_dispatch(
     *, prompt: str, system_instructions: str | None, system_instructions_supported: bool,
     attempt: int, stage_scope_id: str | None,
 ) -> dict[str, int | str] | None:
-    """Measure exact UTF-8 sizes of the final host execute arguments, or warn and return None.
-
-    Backend-internal prompts, schemas, history and transport envelopes are
-    outside this boundary. An unsent system argument has no byte count.
-    """
+    """Measure exact UTF-8 sizes of host execute arguments, or warn and return None."""
     try:
+        disposition = (
+            "supplied" if system_instructions is not None else
+            "absent" if system_instructions_supported else "unsupported"
+        )
         measured: dict[str, int | str] = {
-            "attempt": attempt,
-            "user_utf8_bytes": len(prompt.encode("utf-8")),
-            "system_disposition": (
-                "supplied" if system_instructions is not None else
-                "absent" if system_instructions_supported else "unsupported"
-            ),
+            "attempt": attempt, "user_utf8_bytes": len(prompt.encode("utf-8")), "system_disposition": disposition,
         }
         if system_instructions is not None:
             measured["system_utf8_bytes"] = len(system_instructions.encode("utf-8"))
@@ -394,6 +377,27 @@ def _measure_host_dispatch(
     except Exception as exc:  # noqa: BLE001 - measurement must never interrupt agent work
         print_warning(console, f"Host dispatch measurement failed: {type(exc).__name__}")
         return None
+
+
+def _sync_request_event(
+    event: AgentEvent, dispatch: dict[str, int | str] | None, observed: Any, inv: Any,
+    recorded_system_prompt: Callable[[str], str] | None,
+) -> AgentEvent:
+    """Reconcile host_dispatch bytes with the effective request prompt, then apply recording redaction."""
+    if not isinstance(event, RequestEvent) or event.system_prompt is None:
+        return event
+    if dispatch is not None and dispatch.get("system_disposition") != "unsupported":
+        try:
+            updated = {**dispatch, "system_disposition": "supplied",
+                       "system_utf8_bytes": len(event.system_prompt.encode("utf-8"))}
+            observed.record_host_dispatch(updated)
+            if inv is not None:
+                inv.record_host_dispatch(updated)
+        except Exception as exc:  # noqa: BLE001 - measurement must never interrupt agent work
+            print_warning(console, f"Host dispatch measurement failed: {type(exc).__name__}")
+    if recorded_system_prompt is not None:
+        return replace(event, system_prompt=recorded_system_prompt(event.system_prompt))
+    return event
 
 
 async def _run_agent(
@@ -621,13 +625,7 @@ async def _run_agent(
                                 # Host tools charge the ledger at admission, before Pi emits the start.
                                 over_limit = (isinstance(event, ToolStartEvent) and host_tools is None
                                               and not budget.charge())
-                                if (
-                                    recorded_system_prompt is not None
-                                    and isinstance(event, RequestEvent)
-                                    and event.system_prompt is not None
-                                ):
-                                    # Evidence and spans record this form; the backend already sent the full text.
-                                    event = replace(event, system_prompt=recorded_system_prompt(event.system_prompt))
+                                event = _sync_request_event(event, dispatch, observed, inv, recorded_system_prompt)
                                 # The sole telemetry observer runs before UI callbacks,
                                 # supervision and budgets can interrupt event handling.
                                 observed.observe(event)

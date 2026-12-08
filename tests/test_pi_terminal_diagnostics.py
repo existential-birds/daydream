@@ -67,8 +67,11 @@ while True:
         # An ordinary nonzero exit is a permanent process failure that names its return code.
         assert failure.value.retryable is False and "return code 7" in str(failure.value)
     document = read_trajectory(recorder.path)
-    diagnostic = next(item for step in document["steps"]
-                      for item in step.get("extra", {}).get("backend_diagnostics", [])
+    diagnostic_step = next(step for step in document["steps"]
+                           if any(item["code"] == "pi_process_failure"
+                                  for item in step.get("extra", {}).get("backend_diagnostics", [])))
+    assert diagnostic_step["llm_call_count"] == 0
+    diagnostic = next(item for item in diagnostic_step["extra"]["backend_diagnostics"]
                       if item["code"] == "pi_process_failure")
     metadata = diagnostic["metadata"]
     assert metadata["process_running_at_cleanup"] is (failure_kind == "native-error")

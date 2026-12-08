@@ -9,7 +9,7 @@
       },
       {
         "name": "_run_agent",
-        "complexity": 252
+        "complexity": 248
       }
     ]
   },
@@ -272,10 +272,6 @@
     "file_name": "pi.py",
     "functions": [
       {
-        "name": "_render_tool_result",
-        "complexity": 16
-      },
-      {
         "name": "PiBackend::bind_review_context",
         "complexity": 20
       },
@@ -289,7 +285,7 @@
       },
       {
         "name": "PiBackend::execute",
-        "complexity": 713
+        "complexity": 702
       }
     ]
   },
@@ -1913,10 +1909,6 @@
       },
       {
         "name": "Invocation::_fold_cost_event",
-        "complexity": 20
-      },
-      {
-        "name": "Invocation::_observe_request",
         "complexity": 20
       }
     ]

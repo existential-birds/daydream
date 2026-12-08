@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import anyio
 import httpx
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from daydream import clock as clock_mod
 from daydream.agent import run_agent
@@ -44,7 +45,10 @@ from daydream.backends.pi import (
     PiBackend,
     PiError,
 )
+from daydream.extensions.registry import Registry
 from daydream.host_tools import HostTool, HostToolBinding, HostToolEndpoint, UnsubmittedTurn
+from daydream.observability.config import ObservabilityConfig
+from daydream.observability.runtime import trace_run
 from daydream.operator_instructions import OPERATOR_GUIDANCE_LINE, OperatorInstructions
 from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
@@ -58,12 +62,34 @@ from tests.harness.fake_clock import ControlledCancelScopes, FakeClock
 from tests.harness.pi_replay import FIXTURES_DIR, make_mock_process, make_mock_process_from_fixture
 from tests.harness.process_replay import replay_process
 from tests.harness.trajectory import make_recorder, read_trajectory
+from tools.harbor_export.harbor import export_views
 
 
 def _case_dir(tmp_path: Path, index: int) -> Path:
     case = tmp_path / f"case-{index}"
     case.mkdir()
     return case
+
+
+async def _complete_host_tools_handshake(
+    env: dict[str, str], *, submit_args: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Post /ready (and optional terminal /admit + /submit) against a spawned Pi host-tools packet."""
+    packet: dict[str, Any] = json.loads(Path(env["DAYDREAM_PI_HOST_PACKET"]).read_text(encoding="utf-8"))
+    ready_payload: dict[str, Any] = {"tool_name": packet["tool_name"], "schema": packet["schema"]}
+    if "host_tools" in packet:
+        ready_payload["host_tools"] = packet["host_tools"]
+    async with httpx.AsyncClient(
+        base_url=packet["url"], trust_env=False, headers={"Authorization": packet["authorization"]},
+    ) as client:
+        await client.post("/ready", json=ready_payload)
+        if submit_args is not None:
+            await client.post(
+                "/admit",
+                json={"id": "submit", "name": "structured_output", "arguments": submit_args, "terminal": True},
+            )
+            await client.post("/submit", json={"id": "submit", "arguments": submit_args})
+    return packet
 
 
 async def _interrupted_pi_updates_retain_only_admitted_progress_case(
@@ -757,14 +783,7 @@ async def test_pi_truncated_streams_and_exits_classify_without_misattributing_re
                 return make_mock_process(["1.6.0"])
             submitted = submits[len(conversations)]
             conversations.append((submitted, run_context.outage_circuit.state()))
-            packet = json.loads(Path(env["DAYDREAM_PI_HOST_PACKET"]).read_text())
-            async with httpx.AsyncClient(base_url=packet["url"], trust_env=False,
-                                         headers={"Authorization": packet["authorization"]}) as client:
-                await client.post("/ready", json={"tool_name": packet["tool_name"], "schema": packet["schema"]})
-                if submitted:
-                    await client.post("/admit", json={"id": "submit", "name": "structured_output",
-                                                      "arguments": {"done": True}, "terminal": True})
-                    await client.post("/submit", json={"id": "submit", "arguments": {"done": True}})
+            await _complete_host_tools_handshake(env, submit_args={"done": True} if submitted else None)
             stop = "toolUse" if submitted else "stop"
             reply = {"role": "assistant", "content": [call] if submitted else [], "stopReason": stop}
             return make_mock_process([json.dumps(frame) for frame in [
@@ -945,25 +964,7 @@ async def test_pi_request_event_hygiene_and_tool_schemas(tmp_path: Path, monkeyp
             captured["system_arg"] = system_arg
             captured["system_file_text"] = Path(system_arg).read_text(encoding="utf-8")
             if with_host_tools:
-                packet = json.loads(Path(env["DAYDREAM_PI_HOST_PACKET"]).read_text(encoding="utf-8"))
-                captured["host_packet"] = packet
-                async with httpx.AsyncClient(
-                    base_url=packet["url"], trust_env=False, headers={"Authorization": packet["authorization"]},
-                ) as client:
-                    await client.post(
-                        "/ready",
-                        json={
-                            "tool_name": packet["tool_name"],
-                            "schema": packet["schema"],
-                            "host_tools": packet["host_tools"],
-                        },
-                    )
-                    await client.post(
-                        "/admit",
-                        json={"id": "submit", "name": "structured_output", "arguments": {"findings": []},
-                              "terminal": True},
-                    )
-                    await client.post("/submit", json={"id": "submit", "arguments": {"findings": []}})
+                captured["host_packet"] = await _complete_host_tools_handshake(env, submit_args={"findings": []})
             submit_call = {"type": "toolCall", "id": "submit", "name": "structured_output",
                            "arguments": {"findings": []}}
             reply = (
@@ -983,7 +984,10 @@ async def test_pi_request_event_hygiene_and_tool_schemas(tmp_path: Path, monkeyp
                         {"type": "tool_execution_start", "toolCallId": "submit", "toolName": "structured_output",
                          "args": {"findings": []}},
                         {"type": "tool_execution_end", "toolCallId": "submit", "toolName": "structured_output",
-                         "isError": False, "result": {"content": [], "details": {"findings": []}}},
+                         "isError": False, "result": {
+                             "content": [{"type": "text", "text": "Review result accepted."}],
+                             "details": {"findings": []}, "terminate": True,
+                         }},
                         {"type": "message_end", "message": {"role": "toolResult", "toolName": "structured_output",
                                                             "toolCallId": "submit", "isError": False,
                                                             "details": {"findings": []}}},
@@ -1038,6 +1042,9 @@ async def test_pi_request_event_hygiene_and_tool_schemas(tmp_path: Path, monkeyp
             packet = captured["host_packet"]
             for secret in (packet["url"], packet["authorization"]):
                 assert secret not in request.system_prompt
+            submit_result = next(e for e in events if isinstance(e, ToolResultEvent) and e.id == "submit")
+            assert submit_result.output == "Review result accepted."
+            assert submit_result.details == {}
 
         if case == "writable":
             assert request.tools is None
@@ -1148,9 +1155,39 @@ async def test_native_pi_tool_batch_and_resumed_turn_record_literal_observations
 ) -> None:
     """A native conversation preserves heterogeneous observations and partial-turn telemetry."""
     monkeypatch.delenv("DAYDREAM_FANOUT_CONCURRENCY", raising=False)
+    truncated_text = "body-slice\n\n[Showing lines 1-1 of 10 (50KB limit). Use offset=2 to continue.]"
     batch = [
         ("blocks", {"content": [{"type": "text", "text": "line1"}, {"type": "text", "text": "line2"}]}),
         ("content", {"content": "raw"}),
+        (
+            "review_src",
+            {
+                "content": [{"type": "text", "text": '{"target_id":1}'}, {"type": "text", "text": "+added"}],
+                "details": {"host_tool": "review_source"},
+            },
+        ),
+        ("grep_empty", {"content": [{"type": "text", "text": "match.py:1:hit"}], "details": {}}),
+        (
+            "truncated_read",
+            {
+                "content": [{"type": "text", "text": truncated_text}],
+                "details": {
+                    "truncation": {
+                        "content": "body-slice",
+                        "truncated": True,
+                        "truncatedBy": "bytes",
+                        "totalLines": 10,
+                        "totalBytes": 60000,
+                        "outputLines": 1,
+                        "outputBytes": 51200,
+                        "maxLines": 2000,
+                        "maxBytes": 51200,
+                    },
+                    "fullOutputPath": "/tmp/full.out",
+                },
+                "structuredContent": {"content": truncated_text},
+            },
+        ),
         ("details", {"details": {"note": "x"}}),
         ("plain", "plain"),
         ("empty", None),
@@ -1286,13 +1323,16 @@ async def test_native_pi_tool_batch_and_resumed_turn_record_literal_observations
     assert not any(isinstance(event, MetricsEvent) for event in events[:first_end])
     results = [event for event in events if isinstance(event, ToolResultEvent)]
     expected = {
-        "blocks": "line1line2",
+        "blocks": "line1\nline2",
         "content": "raw",
-        "details": '{"details": {"note": "x"}}',
+        "review_src": '{"target_id":1}\n+added',
+        "grep_empty": "match.py:1:hit",
+        "truncated_read": truncated_text,
+        "details": "",
         "plain": "plain",
         "empty": "",
-        "image": '{"content": [{"type": "text", "text": "caption"}, '
-        '{"type": "image", "data": "public-image", "mimeType": "image/png"}], "details": {"count": 1}}',
+        "image": '[{"type": "text", "text": "caption"}, '
+        '{"type": "image", "data": "public-image", "mimeType": "image/png"}]',
         "failed": "permission denied",
     }
     assert {event.id: event.output for event in results} == expected
@@ -1302,7 +1342,28 @@ async def test_native_pi_tool_batch_and_resumed_turn_record_literal_observations
     recorded = next(step for step in agent_steps if step["message"] == "Inspecting")
     assert recorded["reasoning_content"] == "Inspect these results"
     assert [call["tool_call_id"] for call in recorded["tool_calls"]] == list(expected)
-    assert {result["source_call_id"]: result["content"] for result in recorded["observation"]["results"]} == expected
+    by_call = {result["source_call_id"]: result for result in recorded["observation"]["results"]}
+    assert {call_id: result["content"] for call_id, result in by_call.items()} == expected
+    assert "details" not in by_call["grep_empty"].get("extra", {})
+    assert by_call["review_src"]["extra"]["details"] == {"host_tool": "review_source"}
+    assert by_call["details"]["extra"]["details"] == {"note": "x"}
+    assert by_call["image"]["extra"]["details"] == {"count": 1}
+    trunc_result = by_call["truncated_read"]
+    assert trunc_result["extra"]["truncated"] is True
+    assert trunc_result["extra"]["details"] == {
+        "truncation": {
+            "truncated": True,
+            "truncatedBy": "bytes",
+            "totalLines": 10,
+            "totalBytes": 60000,
+            "outputLines": 1,
+            "outputBytes": 51200,
+            "maxLines": 2000,
+            "maxBytes": 51200,
+        },
+        "fullOutputPath": "/tmp/full.out",
+    }
+    assert json.dumps(trunc_result).count("body-slice") == 1
     assert document["final_metrics"]["total_prompt_tokens"] == 300
     assert document["final_metrics"]["total_completion_tokens"] == 150
     assert [step["message"] for step in agent_steps] == ["Inspecting", "Complete", "Fixed"]
@@ -1452,3 +1513,121 @@ async def test_shell_free_read_only_search_guidance_names_only_native_tools(tmp_
     for start, text in texts:
         assert text is not None and text.startswith(start + quoted) and text.endswith("\n\n" + expected)
         assert [text.count(variant) for variant in variants] == [1 + (variant is expected) for variant in variants]
+
+
+@pytest.mark.parametrize("source_mode", ["diagnostic", "system-message"])
+async def test_pi_wire_system_prompt_host_dispatch_and_diagnostic_step_fidelity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_mode: str,
+) -> None:
+    """Pi records the full wire prompt, reconciles dispatch bytes, and marks diagnostic-only steps llm_call_count=0."""
+    agent_dir = tmp_path / "pi-agent"
+    agent_dir.mkdir()
+    (agent_dir / "settings.json").write_text(json.dumps({"defaultProvider": "zai", "defaultModel": "glm-5.2"}))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+    schema = {"type": "object", "properties": {"findings": {"type": "array"}}, "required": ["findings"]}
+    ledger = BudgetLedger("wire", deadline=clock_mod.monotonic() + 60, limit=5)
+    binding = HostToolBinding(deadline=ledger.deadline or 0.0, accept=lambda value: value, budget=ledger)
+    guidance = "Check auth invariants (WIRE-OP-SENTINEL)."
+    guidance_line = f"{OPERATOR_GUIDANCE_LINE}{json.dumps(guidance)}"
+    op = OperatorInstructions(guidance)
+    expected_wire: list[str] = []
+
+    async def spawn(*args: str, env: dict[str, str], **kwargs: Any) -> Any:
+        if args[1:] == ("--version",):
+            return make_mock_process(["1.6.0"])
+        append_text = Path(args[args.index("--append-system-prompt") + 1]).read_text(encoding="utf-8")
+        base = "You are a coding assistant running inside pi."
+        addendum = f"<addendum>\n{append_text}\n</addendum>"
+        cwd_section = f"<cwd>\n{tmp_path.as_posix()}\n</cwd>"
+        wire_prompt = "\n\n".join((base, addendum, cwd_section))
+        expected_wire.append(wire_prompt)
+        await _complete_host_tools_handshake(env, submit_args={"findings": []})
+        submit_call = {"type": "toolCall", "id": "submit", "name": "structured_output", "arguments": {"findings": []}}
+        reply = {
+            "role": "assistant", "model": "glm-5.2", "provider": "zai",
+            "content": [submit_call], "stopReason": "toolUse",
+            "usage": {"input": 120, "output": 20, "cost": {"total": 0.001}},
+        }
+        prompt_frame = (
+            {"type": "daydream_system_prompt", "system_prompt": wire_prompt}
+            if source_mode == "diagnostic"
+            else {
+                "type": "message_end",
+                "message": {"role": "system", "content": "",
+                            "sections": {"preamble": base, "addendum": addendum, "cwd": cwd_section}},
+            }
+        )
+        frames = [
+            {"type": "session", "id": "pi_ses_wire"},
+            {"type": "daydream_host_tools_ready"},
+            prompt_frame,
+            {"type": "agent_start"},
+            {"type": "turn_start"},
+            {"type": "message_start", "message": reply},
+            {"type": "message_end", "message": reply},
+            {"type": "tool_execution_start", "toolCallId": "submit", "toolName": "structured_output",
+             "args": {"findings": []}},
+            {"type": "tool_execution_end", "toolCallId": "submit", "toolName": "structured_output", "isError": False,
+             "result": {
+                 "content": [{"type": "text", "text": "Review result accepted."}],
+                 "details": {"findings": []}, "terminate": True,
+             }},
+            {"type": "message_end", "message": {"role": "toolResult", "toolName": "structured_output",
+                                                "toolCallId": "submit", "isError": False, "details": {"findings": []}}},
+            {"type": "turn_end", "message": reply},
+            {"type": "agent_end", "messages": []},
+            {"type": "agent_settled"},
+        ]
+        return make_mock_process([json.dumps(frame) for frame in frames])
+
+    exporter = InMemorySpanExporter()
+    registry = Registry()
+    registry.register_trace_exporter("memory", lambda _: exporter)
+    recorder = make_recorder(tmp_path)
+    use_op = source_mode == "diagnostic"
+    with patch("daydream.backends._transport.asyncio.create_subprocess_exec", side_effect=spawn):
+        async with trace_run(ObservabilityConfig(destinations=("memory",), capture_content=True), registry,
+                             flow="review"):
+            async with recorder:
+                result = await run_agent(
+                    PiBackend(model="glm-5.2"), tmp_path, "Review", phase=DaydreamPhase.REVIEW,
+                    output_schema=schema, read_only=True, persist_session=False,
+                    review_system_instructions=(f"Review diff.\n{guidance_line}" if use_op else "Review diff."),
+                    recorded_system_prompt=(op.recorded if use_op else None),
+                    host_tools=binding, budget=ledger,
+                )
+    assert result[0] == {"findings": []}
+    wire_prompt = expected_wire[0]
+    raw_bytes = recorder.path.read_bytes()
+    if use_op:
+        assert guidance.encode("utf-8") not in raw_bytes
+    document = read_trajectory(recorder.path)
+    export_views(document, ())
+
+    (context,) = document["extra"]["request_contexts"].values()
+    expected_recorded = op.recorded(wire_prompt) if use_op else wire_prompt
+    assert context["system_prompt"] == expected_recorded
+    sub = document["extra"]["subtrajectories"][0]
+    assert len(sub["requests"]) == 1
+    assert sub["requests"][0]["context_sha256"] == context["context_sha256"]
+    assert sub["host_dispatch"]["system_disposition"] == "supplied"
+    assert sub["host_dispatch"]["system_utf8_bytes"] == len(wire_prompt.encode("utf-8"))
+    (attempt_span,) = [
+        span for span in exporter.get_finished_spans()
+        if (span.attributes or {}).get("daydream.span.kind") == "attempt"
+    ]
+    assert (attempt_span.attributes or {})["daydream.host_dispatch.system_utf8_bytes"] == len(wire_prompt.encode())
+    if use_op:
+        assert guidance not in str(attempt_span.attributes)
+
+    agent_steps = [step for step in document["steps"] if step["source"] == "agent"]
+    submit_step, diag_step = agent_steps
+    assert submit_step["llm_call_count"] == 1
+    (submit_obs,) = submit_step["observation"]["results"]
+    assert submit_obs["content"] == "Review result accepted."
+    assert "details" not in submit_obs.get("extra", {})
+    assert diag_step["llm_call_count"] == 0
+    assert diag_step["message"] == ""
+    assert "metrics" not in diag_step and "reasoning_content" not in diag_step
+    assert diag_step["extra"]["turn_boundary"] == "result"
+    assert [item["code"] for item in diag_step["extra"]["backend_diagnostics"]] == ["pi_host_tools_lifecycle"]

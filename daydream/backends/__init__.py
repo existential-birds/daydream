@@ -570,10 +570,9 @@ def request_config_controls(config: EffectiveRequestConfig) -> dict[str, Any]:
 class RequestEvent:
     """Effective Daydream request, after adapter transformations.
 
-    Only exposed request data belongs here; backend-internal prompts and
-    environment/configuration dictionaries are never inferred or copied.
-    ``system_prompt`` contains only the system text explicitly sent by Daydream;
-    ``run_agent`` may replace it with a recorded form before observers see it.
+    ``system_prompt`` records the system text sent by Daydream or observed natively
+    from the backend (``system_prompt_source="native"``); ``run_agent`` may replace
+    it with a recorded form before observers see it.
     """
 
     prompt: str
@@ -591,6 +590,7 @@ class RequestEvent:
     session_source: EvidenceSource | None = None
     timestamp_source: Literal["host_observed", "native"] = "host_observed"
     tools: list[dict[str, Any]] | None = None
+    system_prompt_source: EvidenceSource | None = None
 
 
 @dataclass
@@ -622,11 +622,7 @@ class ToolStartEvent:
 
 @dataclass
 class ToolResultEvent:
-    """Tool completion correlated with ToolStartEvent.id.
-
-    Native exit/status/duration metadata stays None when unavailable; cancellation
-    and truncation flags default to False.
-    """
+    """Tool completion correlated with ToolStartEvent.id; absent metadata stays None."""
 
     id: str
     output: str
@@ -638,6 +634,7 @@ class ToolResultEvent:
     duration_ms: float | None = None
     cancelled: bool = False
     truncated: bool = False
+    details: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

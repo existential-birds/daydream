@@ -26,7 +26,7 @@ import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import AsyncExitStack, ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from importlib.resources import as_file, files
 from pathlib import Path
@@ -60,6 +60,12 @@ from daydream.backends import (
     fanout_concurrency_from_environment,
     retry_policy_from_environment,
     unix_ms_to_ns,
+)
+from daydream.backends._pi_observation import (
+    extract_pi_tool_details,
+    extract_wire_system_prompt,
+    record_pi_stream_progress,
+    render_pi_tool_result,
 )
 from daydream.backends._subprocess import (
     DEFAULT_PI_RESPONSE_IDLE_TIMEOUT_S,
@@ -132,6 +138,7 @@ _PI_EVENT_TYPES: frozenset[str] = frozenset(
         "daydream_host_tools_failed",
         "daydream_host_tool_fatal",
         "daydream_provider_response",
+        "daydream_system_prompt",
         "turn_start",
         "turn_end",
         "message_start",
@@ -611,26 +618,6 @@ class PiError(Exception):
         self.category = category
         self.retry_after = retry_after
         self.status = status
-
-
-def _render_tool_result(result: Any) -> str:
-    """Flatten plain text; preserve details and mixed/image/resource blocks as JSON."""
-    if not isinstance(result, dict):
-        return result if isinstance(result, str) else ("" if result is None else json.dumps(result))
-    content = result.get("content")
-    if result.get("details") not in (None, "") or (
-        isinstance(content, list)
-        and any(not isinstance(block, dict) or block.get("type") != "text" for block in content)
-    ):
-        return json.dumps(result, ensure_ascii=False)
-    if isinstance(content, list):
-        joined = "".join(block.get("text", "") for block in content)
-        if joined:
-            return joined
-    if isinstance(content, str) and content:
-        return content
-    # Last resort — preserve the payload rather than dropping the observation.
-    return json.dumps(result, ensure_ascii=False) if result else ""
 
 
 def _tool_completion_metadata(event: dict[str, Any], *, output_control: bool = False) -> dict[str, Any]:
@@ -1286,7 +1273,7 @@ class PiBackend:
         # argv built above. Native schemas validate tool arguments, not provider decoding.
         if lifecycle is not None:
             lifecycle.request_prepared()
-        yield RequestEvent(
+        initial_request = RequestEvent(
             prompt=full_prompt,
             system_prompt=system_prompt,
             model_name=self._model_override if review_context else self.model,
@@ -1309,7 +1296,9 @@ class PiBackend:
             provider_source="configured" if provider is not None else None,
             session_source="host_generated" if resume_id is None else "configured",
             tools=_effective_tool_definitions(selected_tools, host_tools, output_schema) if read_only else None,
+            system_prompt_source="configured",
         )
+        yield initial_request
 
         attachments = AsyncExitStack()
         native_failed = False
@@ -1435,6 +1424,7 @@ class PiBackend:
 
             active_tool_calls = 0
             is_first_line = True
+            observed_wire_system_prompt: str | None = None
             setup_deadline = clock.monotonic() + host_policy._SETUP_TIMEOUT_S + 2 if host_tools else None
 
             def line_timeout() -> float | None:
@@ -1476,6 +1466,14 @@ class PiBackend:
                         continue
 
                 event_type = event.get("type", "")
+                wire_prompt = extract_wire_system_prompt(
+                    event, allow_system_message=observed_wire_system_prompt is None and resume_id is None,
+                )
+                if wire_prompt is not None and wire_prompt != observed_wire_system_prompt:
+                    observed_wire_system_prompt = wire_prompt
+                    yield replace(initial_request, system_prompt=wire_prompt, system_prompt_source="native")
+                if event_type == "daydream_system_prompt":
+                    continue
                 if event_type == "daydream_provider_response":
                     if pending_response is not None:
                         yield pending_response
@@ -1579,19 +1577,7 @@ class PiBackend:
                             pending_response = None
 
                 elif event_type == "message_update":
-                    # Pi's JSON mode emits delta-only assistantMessageEvent frames;
-                    # no outer message role or content is needed for admission.
-                    update = event.get("assistantMessageEvent")
-                    if lifecycle is not None and isinstance(update, dict):
-                        content_index, delta = update.get("contentIndex"), update.get("delta")
-                        if type(content_index) is int and content_index >= 0 and isinstance(delta, str) and delta:
-                            update_type = update.get("type")
-                            if update_type == "text_delta":
-                                lifecycle.progress("text")
-                            elif update_type == "thinking_delta":
-                                lifecycle.progress("thinking")
-                            elif update_type == "toolcall_delta":
-                                lifecycle.progress("toolcall")
+                    record_pi_stream_progress(lifecycle, event.get("assistantMessageEvent"))
 
                 elif event_type == "message_end":
                     msg = event.get("message") or {}
@@ -1740,15 +1726,15 @@ class PiBackend:
                             and result.get("details") == {"host_submission_status": "indeterminate"}):
                         host_submission_indeterminate = True
                         host_tools.close_authority()
+                    is_error = bool(event.get("isError", False))
+                    output_control = native_output and event.get("toolName") == "structured_output"
                     yield ToolResultEvent(
-                        id=call_id or str(uuid.uuid4()), output=_render_tool_result(result),
-                        is_error=bool(event.get("isError", False)),
-                        **_tool_completion_metadata(event,
-                            output_control=native_output and event.get("toolName") == "structured_output"),
-                    )
+                        id=call_id or str(uuid.uuid4()), output=render_pi_tool_result(result), is_error=is_error,
+                        details=extract_pi_tool_details(result, output_control=output_control, is_error=is_error),
+                        **_tool_completion_metadata(event, output_control=output_control))
                     if isinstance(call_id, str):
                         incomplete_calls.discard(call_id)
-                    if native_output and event.get("toolName") == "structured_output":
+                    if output_control:
                         if type(event.get("isError")) is not bool:
                             raise PiError("Invalid output status", retryable=False, category="STREAM_TRUNCATION")
                         associate_submission(event.get("toolCallId"), "started",

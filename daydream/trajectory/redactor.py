@@ -5,7 +5,10 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from daydream import ui
 from daydream.json_utils import canonical_json
@@ -114,30 +117,48 @@ def _redact_arguments_tracked(arguments: dict[str, Any]) -> tuple[dict[str, Any]
     return out, changed, failed
 
 
+def _redact_tracked(value: Any, fn: Callable[[Any], Any]) -> tuple[Any, bool, bool]:
+    try:
+        redacted = fn(value)
+    except Exception:  # noqa: BLE001 - REDA-05 redact-or-omit
+        return _FAILED, True, True
+    failed = _introduced_failed(value, redacted)
+    changed = failed or redacted != value
+    return (redacted if changed else value), changed, failed
+
+
+def _wipe_observation_result(result: dict[str, Any]) -> dict[str, Any]:
+    wiped = {**result, "content": _FAILED}
+    extra = result.get("extra")
+    if isinstance(extra, dict) and "details" in extra:
+        wiped["extra"] = {**extra, "details": _FAILED}
+    return wiped
+
+
 def redact_result_content_tracked(result: dict[str, Any]) -> tuple[dict[str, Any], bool, bool]:
     """Return ``(redacted_result, changed, failed)`` with fail-closed observation redaction."""
     content = result.get("content")
     if isinstance(content, str):
-        try:
-            redacted_content = redact_structured_text(content)
-        except Exception:  # noqa: BLE001 - REDA-05 redact-or-omit
-            return {**result, "content": _FAILED}, True, True
-        failed = _introduced_failed(content, redacted_content)
-        changed = failed or redacted_content != content
-        if not changed:
-            return dict(result), False, False
-        return {**result, "content": redacted_content}, True, failed
-    if isinstance(content, list):
-        try:
-            redacted_parts = _redact_text_parts(content)
-        except Exception:  # noqa: BLE001 - REDA-05 redact-or-omit
-            return {**result, "content": _FAILED}, True, True
-        failed = _introduced_failed(content, redacted_parts)
-        changed = failed or redacted_parts != content
-        if not changed:
-            return dict(result), False, False
-        return {**result, "content": redacted_parts}, True, failed
-    return dict(result), False, False
+        redacted_content, content_changed, content_failed = _redact_tracked(content, redact_structured_text)
+    elif isinstance(content, list):
+        redacted_content, content_changed, content_failed = _redact_tracked(content, _redact_text_parts)
+    else:
+        redacted_content, content_changed, content_failed = content, False, False
+    extra = result.get("extra")
+    if isinstance(extra, dict) and "details" in extra:
+        redacted_details, details_changed, details_failed = _redact_tracked(extra["details"], redact_value)
+    else:
+        redacted_details, details_changed, details_failed = None, False, False
+    changed = content_changed or details_changed
+    failed = content_failed or details_failed
+    if not changed:
+        return dict(result), False, False
+    updated = dict(result)
+    if content_changed:
+        updated["content"] = redacted_content
+    if details_changed and isinstance(extra, dict):
+        updated["extra"] = {**extra, "details": redacted_details}
+    return updated, True, failed
 
 
 def redact_result_content(result: dict[str, Any]) -> dict[str, Any]:
@@ -224,7 +245,7 @@ def redact_step(step: dict[str, Any]) -> dict[str, Any]:
             wiped.add("tool_calls")
         if isinstance(step.get("observation"), dict) and isinstance(step["observation"].get("results"), list):
             safe["observation"] = {
-                "results": [{**result, "content": _FAILED} for result in step["observation"]["results"]]
+                "results": [_wipe_observation_result(result) for result in step["observation"]["results"]]
             }
             wiped.add("observation")
         safe["extra"] = merge_step_redaction_extra(step.get("extra"), surfaces=wiped, failed=True)

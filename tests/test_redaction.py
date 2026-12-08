@@ -109,11 +109,11 @@ def test_redactor_fails_closed_per_rule_per_key_and_per_field(monkeypatch: pytes
         tool_calls=[dict(
                 tool_call_id="tc1", function_name="Edit", arguments={"old_string": "sk-leak3", "new_string": "x"},
             ),
-        ], observation=dict(results=[dict(content="result with sk-leak4")],),
+        ], observation=dict(results=[dict(content="result with sk-leak4", extra={"details": {"secret": "sk-leak5"}})],),
     )
     out = redact_step(step)
     serialized = str(out)
-    for leak in ("sk-leak1", "sk-leak2", "sk-leak3", "sk-leak4"):
+    for leak in ("sk-leak1", "sk-leak2", "sk-leak3", "sk-leak4", "sk-leak5"):
         assert leak not in serialized, f"{leak} leaked through fallback: {serialized!r}"
     assert out["message"] == "[REDACTION_FAILED]"
     assert out.get("reasoning_content") == "[REDACTION_FAILED]"
@@ -121,6 +121,7 @@ def test_redactor_fails_closed_per_rule_per_key_and_per_field(monkeypatch: pytes
     assert out["tool_calls"][0]["arguments"] == {"_redaction": "[REDACTION_FAILED]"}
     assert out.get("observation") is not None
     assert out["observation"]["results"][0]["content"] == "[REDACTION_FAILED]"
+    assert out["observation"]["results"][0]["extra"]["details"] == "[REDACTION_FAILED]"
     assert out["extra"] == {
         "daydream_phase": "review",
         "daydream_run_flow": "normal",
@@ -534,6 +535,42 @@ def test_credential_rotation_diagnostic_redacts_independent_documents_and_preser
     ]
 
 
+def _assert_observation_details_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Observation extra.details is redacted cleanly, tracks observation surface, and fails closed on exception."""
+    clean_details = {"source_call_id": "cd", "content": "ok", "extra": {"details": {"host_tool": "review_source"}}}
+    assert redact_result_content_tracked(clean_details) == (clean_details, False, False)
+    secret_details_step = redact_step(
+        _agent_step(
+            message="clean message",
+            observation={
+                "results": [{
+                    "source_call_id": "sd",
+                    "content": "clean body",
+                    "extra": {"details": {"fullOutputPath": "/tmp/out", "note": "TOKEN=sk-details-secret"}},
+                }]
+            },
+        )
+    )
+    assert "sk-details-secret" not in json.dumps(secret_details_step)
+    assert secret_details_step["observation"]["results"][0]["extra"]["details"] == {
+        "fullOutputPath": "/tmp/out",
+        "note": "TOKEN=[REDACTED_ENV_VAR]",
+    }
+    assert secret_details_step["extra"]["redacted"] is True
+    assert secret_details_step["extra"]["redacted_surfaces"] == ["observation"]
+    with monkeypatch.context() as patch:
+        patch.setattr(redactor_mod, "redact_value", lambda _v, _s=False: (_ for _ in ()).throw(RuntimeError("boom")))
+        failed_details, changed, failed = redact_result_content_tracked(
+            {"source_call_id": "fd", "content": "ok", "extra": {"details": {"secret": "sk-details-fail"}}}
+        )
+        assert failed_details == {
+            "source_call_id": "fd",
+            "content": "ok",
+            "extra": {"details": "[REDACTION_FAILED]"},
+        }
+        assert changed is True and failed is True
+
+
 def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
     """redact_step stamps canonical surfaces only when modified and isolates result/fail-closed errors."""
     # Clean step without extra does not gain an empty extra dict.
@@ -603,6 +640,7 @@ def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: 
         False,
         False,
     )
+    _assert_observation_details_redaction(monkeypatch)
     with monkeypatch.context() as patch:
         patch.setattr(redactor_mod, "redact_structured_text", lambda _v: (_ for _ in ()).throw(RuntimeError("boom")))
         assert redact_result_content_tracked({"source_call_id": "d", "content": "sk-secret"}) == (

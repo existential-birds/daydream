@@ -630,9 +630,9 @@ class EvidenceRecorder:
     def _snapshot_body(self) -> dict[str, Any] | None:
         """In-flight invocations, dispatches and child forks; ``None`` when they cannot be captured."""
         try:
-            next_id = self._step_id_counter + 1
-            active: list[dict[str, Any]] = []
+            next_id, active = self._step_id_counter + 1, []
             for invocation in self._active_invocations:
+                invocation.flush_request_contexts()
                 active.append({"summary": invocation.summary(partial=True),
                                "steps": invocation.snapshot_steps(snapshot_step_id=next_id)})
                 if invocation._open_step_dict is not None:

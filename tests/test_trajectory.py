@@ -51,6 +51,7 @@ from tests.harness.trajectory import (
     observe_text_and_result,
     read_trajectory,
 )
+from tools.harbor_export.harbor import export_views
 
 
 def _agent_steps(traj: dict[str, Any]) -> list[dict[str, Any]]:
@@ -70,13 +71,22 @@ async def test_diagnostic_is_json_safe_redacted_and_persisted_in_arrival_order(t
         ), DiagnosticEvent(code="second", message="safe", metadata={"count": 2}),
         MetricsEvent(message_id="m1", prompt_tokens=5, completion_tokens=3, cached_tokens=0, cost_usd=0.001),
         TurnEndEvent(message_id="m1"),
+        DiagnosticEvent(code="post_turn_lifecycle", message="cleanup", metadata={"calls": 0}),
         ResultEvent(structured_output=None, continuation=None),
+        MetricsEvent(message_id="m-late", prompt_tokens=2, completion_tokens=1, cached_tokens=0, cost_usd=0.002),
     )
 
     lifecycle = inv._generation_ledger.to_dict()
     assert lifecycle["drafts"] == [] and lifecycle["billing_owner"] == "unresolved"
-    assert "generation_lifecycle" not in read_trajectory(inv.recorder.path)["extra"]["subtrajectories"][0]
-    assert len(steps) == 1
+    document = read_trajectory(inv.recorder.path)
+    export_views(document, ())
+    assert "generation_lifecycle" not in document["extra"]["subtrajectories"][0]
+    assert len(steps) == 2
+    assert steps[0]["llm_call_count"] == 1
+    assert steps[0]["metrics"]["prompt_tokens"] == 7 and steps[0]["metrics"]["completion_tokens"] == 4
+    assert steps[1]["llm_call_count"] == 0
+    assert steps[1]["message"] == "" and "metrics" not in steps[1]
+    assert [item["code"] for item in steps[1]["extra"]["backend_diagnostics"]] == ["post_turn_lifecycle"]
     records = steps[0]["extra"]["backend_diagnostics"]
     assert [record["code"] for record in records] == ["[REDACTED_API_KEY]", "second"]
     encoded = json.dumps(records, allow_nan=False)
@@ -100,6 +110,7 @@ async def test_diagnostic_redaction_failure_persists_fixed_safe_record(tmp_path:
     )
 
     records = steps[0]["extra"]["backend_diagnostics"]
+    assert steps[0]["llm_call_count"] == 0
     assert records == [
         {"code": "diagnostic_redaction_failed", "message": "[DIAGNOSTIC_REDACTION_FAILED]", "metadata": {}}
     ]
@@ -732,6 +743,30 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
         "redacted_surfaces": ["system_prompt"],
         "redaction_failed": True,
     }
+
+    # A native RequestEvent supersedes its preceding configured request context; an un-superseded one still flushes.
+    supersede_rec = make_recorder(tmp_path / "supersede")
+    async with supersede_rec:
+        async with supersede_rec.invocation(phase=DaydreamPhase.REVIEW) as sup_inv:
+            sup_inv.observe(RequestEvent(
+                prompt="p", system_prompt="configured-only", tools=None,
+                config=PiRequestConfig(read_only=True), system_prompt_source="configured",
+            ))
+            sup_inv.observe(RequestEvent(
+                prompt="p", system_prompt="full-wire-prompt", tools=None,
+                config=PiRequestConfig(read_only=True), system_prompt_source="native",
+            ))
+            observe_text_and_result(sup_inv, "ok")
+        async with supersede_rec.invocation(phase=DaydreamPhase.FIX) as fallback_inv:
+            fallback_inv.observe(RequestEvent(
+                prompt="p2", system_prompt="startup-configured", tools=None,
+                config=PiRequestConfig(read_only=True), system_prompt_source="configured",
+            ))
+    sup_view = read_document_view(supersede_rec.path.read_bytes())
+    prompts = {ctx["system_prompt"] for ctx in sup_view["extra"]["request_contexts"].values()}
+    assert prompts == {"full-wire-prompt", "startup-configured"}
+    assert len(sup_view["extra"]["subtrajectories"][0]["requests"]) == 1
+    assert len(sup_view["extra"]["subtrajectories"][1]["requests"]) == 1
 
 
 async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(

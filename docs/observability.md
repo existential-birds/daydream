@@ -46,7 +46,9 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
 
 - **Records.** `daydream.evidence.open` (run, document and backend identity),
   `daydream.transcript.step` (one finished, redacted transcript step: messages,
-  reasoning, tool calls with their results, usage, diagnostics, `extra.turn_boundary`),
+  reasoning, tool calls with their results, usage, diagnostics, `extra.turn_boundary`;
+  diagnostic-only agent steps with no model text, reasoning, tool calls, or usage emit
+  `llm_call_count: 0`),
   `daydream.agent.model`, `daydream.phase_event`, `daydream.subtrajectory`
   (invocation and fork summaries, including generation billing and backend lifecycle),
   `daydream.profile`, `daydream.evidence.snapshot` (a signal flush's in-flight work) and
@@ -95,11 +97,15 @@ evidence steps and attempt spans report the same totals (except two Codex turns 
 invocation, [#1796](https://github.com/existential-birds/daydream/issues/1796)). Pi
 generation intervals need native boundaries; unfinished generations create no invented
 completion or billing.
-Use interval unions for overlapping wall time. Host-rendered request sizes measure
-exact attempt inputs, not provider tokenization or provider-hidden context. Each attempt
-span records them as attributes before backend startup, so a startup failure keeps them,
-and records each backend diagnostic as an event in observed order: the code always, the
-message and metadata only with full content. The run span carries the run's GitHub
+Use interval unions for overlapping wall time. Host-rendered request sizes measure exact attempt inputs, not provider tokenization or
+provider-hidden context. Each attempt span records them as attributes before backend
+startup, so a startup failure keeps them; when a backend reports its effective wire
+system prompt (such as Pi's assembled system prompt via `pi_diagnostics.ts` or its
+initial native `system` message), `daydream.request.context` supersedes the pre-spawn
+configured prompt and `host_dispatch.system_utf8_bytes` reconciles to the wire prompt
+byte length (preserving operator-instruction redaction in recorded prompt text). Each
+attempt span records each backend diagnostic as an event in observed order: the code
+always, the message and metadata only with full content. The run span carries the run's GitHub
 repository and, when known, its pull request number as `daydream.pr_repo` and
 `daydream.pr_number`, and spans inside a forked recorder carry that fork's evidence document
 id as `daydream.trajectory.id`. Each phase scope adds `daydream.phase.start` and
@@ -122,7 +128,13 @@ distinct. Never infer provider root causes or missing tools from absent telemetr
 
 Pi records HTTP response status and allowlisted request/retry headers through
 the native response hook, with host receipt time and correlation to the following
-assistant generation.
+assistant generation, and reports Pi's assembled wire system prompt via the
+`agent_start` hook (`daydream_system_prompt`). Pi tool observations unwrap
+`AgentToolResult.content` to the exact model-visible text blocks (newline-joined, or
+serialized `content` for non-text blocks) while retaining compact redacted non-redundant
+`details` metadata under `observation.results[].extra.details` (omitting empty
+`details`, `structuredContent`, accepted `structured_output` payloads, and duplicated
+`truncation.content` bodies).
 Responses without an observed generation retain a null generation ID. Missing
 responses remain unknown: the hook need not run for rejected requests or a
 connection failure before headers arrive. These observations do not establish a
