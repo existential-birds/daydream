@@ -1,21 +1,30 @@
-"""CLI lifecycle and verb dispatch. Command parsers and handlers live in commands/."""
+"""CLI lifecycle and verb dispatch. Command parsers and handlers live in commands/.
+
+Installed packages add verbs under the ``daydream.commands`` entry-point group. A plugin
+handler receives the arguments after its verb and returns an exit code, or a ``RunSpec``
+that this module runs with the same signal handling and error rendering as review.
+"""
 
 import signal
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from importlib.metadata import entry_points
 
 import anyio
 from rich.console import Console
 
 from daydream.agent import console
-from daydream.commands import admin, corpus, improve, review, search
+from daydream.commands import admin, corpus, review, search
 from daydream.diagnostics import format_verbose_exception, sanitize_verbose_message
 from daydream.evidence.documents import flush_active_signal_recorders
 from daydream.git.models import WrongBranchError
 from daydream.run_context import active_backends
+from daydream.run_spec import RunSpec
 from daydream.runner import run
 from daydream.ui import print_error, print_warning
+
+COMMAND_ENTRY_POINTS = "daydream.commands"
 
 
 def _command_handlers() -> dict[str, Callable[[list[str]], int]]:
@@ -30,8 +39,16 @@ def _command_handlers() -> dict[str, Callable[[list[str]], int]]:
     }
 
 
+def _plugin_command(verb: str) -> Callable[[list[str]], int | RunSpec] | None:
+    """Load only the selected plugin verb, so other plugins stay unimported."""
+    for entry in entry_points(group=COMMAND_ENTRY_POINTS, name=verb):
+        handler: Callable[[list[str]], int | RunSpec] = entry.load()
+        return handler
+    return None
+
+
 # Bare targets and leading flags select review; every other verb owns its parser.
-KNOWN_VERBS = {"review", "improve", *_command_handlers()}
+KNOWN_VERBS = {"review", *_command_handlers(), *entry_points(group=COMMAND_ENTRY_POINTS).names}
 
 
 def _first_verb(argv: list[str]) -> str:
@@ -142,19 +159,11 @@ def main(argv: list[str] | None = None) -> None:
         try:
             if handler := _command_handlers().get(verb):
                 sys.exit(handler(argv[1:]))
-
-            # Synchronous Improve cleanup bypasses anyio.run. Use the parser's shared
-            # sub-verb set so routing stays aligned.
-            if verb == "improve" and (argv[1] if len(argv) > 1 else None) in improve.IMPROVE_SYNC_SUB_VERBS:
-                sys.exit(improve.handle_sync_subverb(argv))
-
-            # ``improve list-reanchored`` is a sync, read-only one-purpose command
-            # (mirroring the corpus short-circuit), so it never spins up
-            # a flow through ``improve._parse_improve_args``/``anyio.run``.
-            if verb == "improve" and len(argv) > 1 and argv[1] == "list-reanchored":
-                sys.exit(improve._handle_list_reanchored_command(argv[2:]))
-
-            spec = improve._parse_improve_args(argv) if verb == "improve" else review._parse_args(argv)
+            plugin = _plugin_command(verb) if verb != "review" else None
+            request = review._parse_args(argv) if plugin is None else plugin(argv[1:])
+            if not isinstance(request, RunSpec):
+                sys.exit(request)
+            spec = request
             try:
                 exit_code = anyio.run(run, spec)
             except BaseExceptionGroup as exc:

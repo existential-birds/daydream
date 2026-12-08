@@ -26,14 +26,21 @@ from daydream.run_spec import (
 )
 
 
-def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = True) -> None:
-    """Add flags shared by review and improve.
+def add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = True) -> None:
+    """Add flags shared by review and plugin run commands.
 
     CLI globals outrank file phase overrides, file globals, and backend defaults.
     Per-phase settings live in [tool.daydream.phases.<phase>]; review's pre-parse
     scan rejects their removed flags with a config pointer. With full_help=False,
     advanced flags still parse but hide their help until --help-all.
     """
+    _add_tracing_arguments(parser, full_help=full_help)
+    _add_capture_arguments(parser, full_help=full_help)
+    _add_agent_arguments(parser, full_help=full_help)
+
+
+def _add_tracing_arguments(parser: argparse.ArgumentParser, *, full_help: bool) -> None:
+    """Tracing and trajectory flags."""
     tracing = parser.add_mutually_exclusive_group()
     tracing.add_argument(
         "--trace-to", action="append", default=None, metavar="NAME",
@@ -60,6 +67,10 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
             "with its sibling documents after finalization; explicit external paths receive live updates)"
         ) if full_help else argparse.SUPPRESS,
     )
+
+
+def _add_capture_arguments(parser: argparse.ArgumentParser, *, full_help: bool) -> None:
+    """Dataset capture, upload and artifact-bundle flags."""
     parser.add_argument(
         "--capture-data", action="store_true", dest="dataset_capture",
         help="Capture validated run evidence in the private local JSONL store (opt-in)"
@@ -86,6 +97,19 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
         if full_help else argparse.SUPPRESS,
     )
     parser.add_argument(
+        "--trajectory-hub-repo",
+        metavar="REPO",
+        help="Capture and upload immutable JSONL evidence to this private Hugging Face dataset repo "
+             "(owner/repo). Requires HF credentials; rejects public destinations. "
+             "Always refuses blocking credentials and scanner failures. Advisory findings are allowed. "
+             "Unpublished evidence remains in the local retry queue."
+        if full_help else argparse.SUPPRESS,
+    )
+
+
+def _add_agent_arguments(parser: argparse.ArgumentParser, *, full_help: bool) -> None:
+    """Review profile, backend/model selection and interaction flags."""
+    parser.add_argument(
         "--review-profile",
         metavar="PATH",
         dest="review_profile_path",
@@ -94,15 +118,6 @@ def _add_shared_arguments(parser: argparse.ArgumentParser, *, full_help: bool = 
             "beats DAYDREAM_REVIEW_PROFILE, the repo-committed "
             "review_profile setting, and the packaged default)"
         ),
-    )
-    parser.add_argument(
-        "--trajectory-hub-repo",
-        metavar="REPO",
-        help="Capture and upload immutable JSONL evidence to this private Hugging Face dataset repo "
-             "(owner/repo). Requires HF credentials; rejects public destinations. "
-             "Always refuses blocking credentials and scanner failures. Advisory findings are allowed. "
-             "Unpublished evidence remains in the local retry queue."
-        if full_help else argparse.SUPPRESS,
     )
     parser.add_argument(
         "--backend", "-b",

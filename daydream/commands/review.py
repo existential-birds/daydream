@@ -213,7 +213,7 @@ def _build_main_parser(*, full_help: bool = False) -> argparse.ArgumentParser:
         if full_help else argparse.SUPPRESS,
     )
 
-    common._add_shared_arguments(parser, full_help=full_help)
+    common.add_shared_arguments(parser, full_help=full_help)
 
     return parser
 

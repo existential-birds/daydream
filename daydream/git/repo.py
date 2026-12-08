@@ -401,24 +401,12 @@ class GitRepo:
         """Push with upstream tracking and the user's pre-push hook."""
         self.run("push", "-u", remote, branch, timeout=None, check=f"git push -u {remote} {branch} failed")
 
-    def worktree_add(self, path: Path, ref: str, *, lock_reason: str | None = None) -> None:
-        lock = ("--lock", "--reason", lock_reason) if lock_reason is not None else ()
-        self.run("worktree", "add", "--detach", *lock, str(path), ref, check=f"git worktree add {path} failed")
-
-    def worktree_unlock(self, path: Path) -> None:
-        """Best-effort release of Git's removal guard; an already-unlocked worktree is not an error."""
-        self.run("worktree", "unlock", str(path))
+    def worktree_add(self, path: Path, ref: str) -> None:
+        self.run("worktree", "add", "--detach", str(path), ref, check=f"git worktree add {path} failed")
 
     def worktree_remove(self, path: Path) -> None:
         """Force-remove a linked worktree; Git still refuses a locked one."""
         self.run("worktree", "remove", "--force", str(path), check=f"git worktree remove {path} failed")
-
-    def worktree_lock_mtime(self) -> float | None:
-        """When this linked worktree's lock was armed, or None when unlocked."""
-        lock = self.git_dirs()[0] / "locked"
-        if lock.is_symlink() or (lock.exists() and not lock.is_file()):
-            raise GitError(f"worktree lock metadata is unsafe for {self.root}")
-        return lock.stat().st_mtime if lock.exists() else None
 
 
 def require_confined(root: Path, path: str, *, allow_leaf_symlink: bool = False) -> None:

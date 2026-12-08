@@ -218,6 +218,16 @@ def _iter_python_files(root: Path, subdir: str) -> list[Path]:
     return sorted(base.rglob("*.py"))
 
 
+def _workspace_dirs(root: Path, kind: str) -> list[Path]:
+    """Core ``daydream/`` (or ``tests/``) plus every workspace package's ``src/`` (or ``tests/``)."""
+    core = root / ("daydream" if kind == "src" else "tests")
+    return [core, *sorted(path for path in root.glob(f"packages/*/{kind}") if path.is_dir())]
+
+
+def _iter_workspace_files(root: Path, kind: str) -> list[Path]:
+    return [path for base in _workspace_dirs(root, kind) for path in _iter_python_files(base, ".")]
+
+
 class _FuncLocVisitor(ast.NodeVisitor):
     """Collect function/method physical line spans ``(end_lineno - lineno + 1)`` above ``FUNCTION_LOC_LIMIT``."""
 
@@ -397,7 +407,7 @@ def _private_imports_in_node(rel: str, node: ast.AST) -> set[str]:
 
 def _scan_test_private_imports(root: Path) -> list[str]:
     found: set[str] = set()
-    for path in _iter_python_files(root, "tests"):
+    for path in _iter_workspace_files(root, "tests"):
         rel = path.relative_to(root).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
         for node in ast.walk(tree):
@@ -406,10 +416,11 @@ def _scan_test_private_imports(root: Path) -> list[str]:
 
 
 def _scan_prod_vulture(root: Path) -> list[str]:
-    prod_dir = root / "daydream"
+    # Workspace plugin packages are production code and callers of core, so they are scanned with it.
+    prod_dirs = _workspace_dirs(root, "src")
     resolved_root = root.resolve()
     scanner = Vulture(verbose=False)
-    scanner.scavenge([str(prod_dir)])
+    scanner.scavenge([str(path) for path in prod_dirs])
     if scanner.exit_code not in (ExitCode.NoDeadCode, ExitCode.DeadCode):
         raise ArchitectureCheckError(f"prod-only vulture scan failed with exit code {scanner.exit_code}")
     entries: set[str] = set()
@@ -422,12 +433,12 @@ def _scan_prod_vulture(root: Path) -> list[str]:
 
 
 def scan_repository(root: Path) -> ScanSnapshot:
-    """Scan ``daydream/`` and ``tests/`` under ``root`` for all eight baseline surfaces."""
+    """Scan ``daydream/``, ``tests/`` and each workspace package's ``src/`` and ``tests/`` for all eight surfaces."""
     if not (root / "daydream").is_dir():
         raise ArchitectureCheckError(f"repository root {root} has no daydream/ package directory")
     snapshot = ScanSnapshot()
     classes: list[_ClassSurface] = []
-    for path in _iter_python_files(root, "daydream"):
+    for path in _iter_workspace_files(root, "src"):
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
         loc = len(text.splitlines())

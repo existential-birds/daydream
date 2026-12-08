@@ -53,6 +53,7 @@ dev = [
     "types-psutil>=7.2.2.20261111,<8",
     "actionlint-py==1.7.12.25",
     "daydream-backend-antigravity",
+    "daydream-improve",
 ]
 
 [tool.uv.workspace]
@@ -60,6 +61,7 @@ members = ["packages/*"]
 
 [tool.uv.sources]
 daydream-backend-antigravity = { workspace = true }
+daydream-improve = { workspace = true }
 
 [project.scripts]
 daydream = "daydream.cli:main"
@@ -91,7 +93,12 @@ enable_error_code = [
 ]
 namespace_packages = true
 explicit_package_bases = true
-mypy_path = ["packages/daydream-backend-antigravity/src", "packages/daydream-backend-antigravity/tests"]
+mypy_path = [
+    "packages/daydream-backend-antigravity/src",
+    "packages/daydream-backend-antigravity/tests",
+    "packages/daydream-improve/src",
+    "packages/daydream-improve/tests",
+]
 
 
 [[tool.mypy.overrides]]
@@ -154,18 +161,14 @@ quiet = false
 failed = true
 
 [tool.importlinter]
-root_package = "daydream"
+root_packages = ["daydream", "daydream_improve"]
 
 [[tool.importlinter.contracts]]
-name = "improve is isolated from core runtime"
-type = "protected"
-protected_modules = ["daydream.improve"]
-allowed_importers = ["daydream.commands.improve"]
-ignore_imports = [
-    "daydream.review_profile -> daydream.improve.prompts",  # #2068
-    "daydream.runner -> daydream.improve.orchestrator",  # #2068
-]
-broken_contract_guidance = "Do not add new imports of daydream.improve from core runtime; Improve is being extracted to a sibling package (#2068)."
+name = "core never imports the Improve plugin"
+type = "forbidden"
+source_modules = ["daydream"]
+forbidden_modules = ["daydream_improve"]
+broken_contract_guidance = "Improve ships as the daydream-improve plugin; core reaches it only through the daydream.commands entry point and the FlowMode seam."
 
 [[tool.importlinter.contracts]]
 name = "training is isolated from core runtime"
@@ -201,7 +204,6 @@ forbidden_modules = [
     "daydream.commands",
     "daydream.deep",
     "daydream.fix",
-    "daydream.improve",
     "daydream.training",
     "daydream.eval",
     "daydream.observability",
@@ -234,8 +236,6 @@ ignore_imports = [
     # Wave 2: backends, host tools, agent (#2062)
     "daydream.hosted_review -> daydream.backends",  # #2062
     "daydream.review_budget -> daydream.backends.lifecycle",  # #2062/#2065
-    # Wave 3: improve extraction (#2068)
-    "daydream.review_profile -> daydream.improve.prompts",  # #2068
     # Wave 3: dataset & training extraction (#2069)
     "daydream.dataset -> daydream.training.adjudication.precedence",  # #2069
     "daydream.dataset -> daydream.training.labeler_versions",  # #2069
@@ -270,7 +270,7 @@ min_confidence = 80
 [tool.coverage.run]
 branch = true
 relative_files = true
-source = ["daydream", "daydream_backend_antigravity"]
+source = ["daydream", "daydream_backend_antigravity", "daydream_improve"]
 
 [tool.coverage.report]
 # measured 90.59% at 060e463f on 2026-10-12; ratchet via docs/coverage.md

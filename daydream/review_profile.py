@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Annotated
 from pydantic import Field, ValidationError
 
 from daydream.config import REVIEWER_TOOL_CALL_BUDGET
-from daydream.improve.prompts import AUDIT_PLAYBOOK_SECTIONS
 from daydream.repo_config import Count, StrictModel
 
 if TYPE_CHECKING:
@@ -107,37 +106,6 @@ _DEFAULT_STRATEGIES: dict[str, tuple[str, str]] = {
         "and decide whether its recommendation is consistent with trait/interface "
         "specs and sibling implementations.",
         "copied: daydream.fix.verify.verify_recommendations",
-    ),
-    # Improve audit playbooks: pure dict values, copied verbatim (R7).
-    **{
-        f"improve.audit.{category}": (
-            text, f"copied: daydream.improve.prompts.AUDIT_PLAYBOOK_SECTIONS[{category}]",
-        )
-        for category, text in AUDIT_PLAYBOOK_SECTIONS.items()
-    },
-    "improve.vetting": (
-        "Treat every audit candidate as an untrusted hypothesis, not as evidence.\n"
-        "\n"
-        "For each candidate:\n"
-        "1. Re-read every cited location and its full enclosing symbol in this turn.\n"
-        "2. Search the definitions, callers, configuration, tests, repository "
-        "decisions, and related implementations needed to prove or disprove the claim.\n"
-        "3. Identify a concrete triggering input, state, or maintenance operation and "
-        "its observable impact. A pattern that is merely unusual is not enough.\n"
-        "4. Check whether the behavior is intentional, already guarded, unreachable, "
-        "generated, externally constrained, or correctly handled at another layer.\n"
-        "5. Verify that the proposed remediation fits existing contracts and layer "
-        "boundaries. When reuse is proposed, read the claimed reuse target and confirm "
-        "behavioral compatibility.\n"
-        "6. Collapse duplicates that describe the same underlying problem, correcting "
-        "citations and metadata only when the repository supports the correction.\n"
-        "\n"
-        "Keep a candidate only when current repository evidence establishes the claim "
-        "and its impact. Reject candidates that are speculative, stylistic, by design, "
-        "unsupported by the cited location, duplicates, or dependent on an unverified "
-        "assumption. Never preserve a candidate merely because the audit stated it "
-        "confidently.",
-        "authored: #886 NATIVE_IMPROVE_VET_STRATEGY",
     ),
 }
 

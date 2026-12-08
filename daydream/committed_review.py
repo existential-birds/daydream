@@ -303,7 +303,7 @@ class _Run:
     async def _stage(self, lifetime: AsyncExitStack, repo: RepoConfig, spec: RunSpec, profile: ResolvedProfile,
                      settings: dict[str, Any]) -> _Staged:
         """Capture source, open the artifact session and recorder, and plan the review inside ``lifetime``."""
-        from daydream.run_artifacts import _open_recorder, _RunArtifacts, _RunWriteCapture  # noqa: PLC0415
+        from daydream.run_artifacts import _RunArtifacts, _RunWriteCapture, open_recorder  # noqa: PLC0415
         from daydream.run_session import BackendPool, RunSession  # noqa: PLC0415
 
         request, hosted = self.request, self.hosted
@@ -339,7 +339,7 @@ class _Run:
         run_session = RunSession(spec=spec, repo=repo, work=work, profile=profile,
                                  backends=BackendPool(self.models), target=target,
                                  artifacts=session, owner=owner)
-        recorder = _open_recorder(run_session, artifacts, DaydreamRunFlow.COMMITTED_REVIEW,
+        recorder = open_recorder(run_session, artifacts, DaydreamRunFlow.COMMITTED_REVIEW,
                                   immutable_input=program.immutable_input)
         outputs = _Outputs.register(session, hosted, immutable=request.immutable_input is not None)
         return _Staged(program, session, outputs, capture, run_session, recorder, diff)

@@ -24,14 +24,12 @@ from daydream.run_spec import (
     DiscoverRepo,
     FindingsExportMode,
     FixLoopMode,
-    ImproveAuditMode,
-    ImprovePlanMode,
+    FlowMode,
     LocalReviewMode,
     ModelPolicy,
     PinnedRepo,
     PRCommentMode,
     RunSpec,
-    is_improve,
 )
 
 if TYPE_CHECKING:
@@ -116,8 +114,8 @@ def posts_to_github(spec: RunSpec, repo: RepoConfig) -> bool:
             return True
         case LocalReviewMode() | FindingsExportMode():
             return False
-        case ImproveAuditMode() | ImprovePlanMode():
-            return repo.improve.github.publish_issues
+        case FlowMode() as flow:
+            return flow.posts_to_github(repo)
         case unreachable:
             assert_never(unreachable)
 
@@ -160,7 +158,7 @@ def resolve_github_target(target_dir: Path, spec: RunSpec, session: github_app.R
     discover = isinstance(spec.github, DiscoverRepo)
     slug = spec.github.slug if isinstance(spec.github, PinnedRepo) else _discovered_slug(target_dir)
     pr_number = spec.pinned_pr
-    if discover and pr_number is None and spec.branch is None and not is_improve(spec.mode):
+    if discover and pr_number is None and spec.branch is None and not isinstance(spec.mode, FlowMode):
         pr_number = _branch_pr_number(target_dir, slug, auth)
     return GitHubTarget(repo=slug, pr_number=pr_number, identity=session.identity.login)
 
@@ -196,12 +194,12 @@ class RunSession:
             backend.bind_review_context(self.work.source)
         return backend
 
-    def strategy(self, stage: str) -> str:
-        """The resolved profile's strategy text, falling back per stage to the packaged default."""
+    def strategy(self, stage: str, default: str | None = None) -> str:
+        """The resolved profile's strategy text, else ``default`` or the packaged core default."""
         strategies = self.profile.profile.strategies
         if stage in strategies:
             return strategies[stage].content
-        return build_default_profile().strategies[stage].content
+        return default if default is not None else build_default_profile().strategies[stage].content
 
     def pipeline(self) -> Pipeline:
         return self.profile.profile.pipeline

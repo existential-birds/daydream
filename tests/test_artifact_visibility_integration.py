@@ -11,15 +11,16 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 import pytest
+from daydream_improve import orchestrator as improve_orchestrator
+from daydream_improve.orchestrator import ImproveAuditMode
 
 from daydream import runner
 from daydream.agent import run_agent
 from daydream.artifacts.session import ArtifactSession
 from daydream.dataset import LocalRecordStore
 from daydream.evidence.models import RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, DaydreamPhase
-from daydream.improve import orchestrator as improve_orchestrator
 from daydream.prompt_budget import prepare_sanctioned_inputs
-from daydream.run_spec import EvidenceOptions, FixLoopMode, ImproveAuditMode, ModelChoice, RunMode, RunSpec
+from daydream.run_spec import EvidenceOptions, FixLoopMode, ModelChoice, RunMode, RunSpec
 from tests.harness.blocked_mode import wait_for_entered
 from tests.harness.claude_sdk import (
     MockResultMessage,
@@ -32,9 +33,10 @@ from tests.harness.specs import install_review_probe, make_spec
 from tests.harness.trajectory import read_trajectory
 
 if TYPE_CHECKING:
+    from daydream_improve.state import ImproveState
+
     from daydream.deep.review_state import DeepRun
     from daydream.evidence.documents import RunWriteSnapshot
-    from daydream.improve.state import ImproveRun
     from daydream.run_session import Stop
 
 SOURCE_CANARY = "SOURCE_CANARY"
@@ -216,9 +218,9 @@ def _install_improve_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     through the source-bound artifact session and hands its captured bytes
     inline to the strict audit-root backend.
     """
-    name, recon, phase = improve_orchestrator._RECON_STEP
+    (name, recon), *audit_steps = improve_orchestrator._AUDIT_STEPS
 
-    async def recon_then_probe(run: ImproveRun) -> Stop | None:
+    async def recon_then_probe(run: ImproveState) -> Stop | None:
         result = await recon(run)
         session = run.session
         assert session.artifacts is not None
@@ -233,7 +235,7 @@ def _install_improve_probe(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         return result
 
-    monkeypatch.setattr(improve_orchestrator, "_RECON_STEP", (name, recon_then_probe, phase))
+    monkeypatch.setattr(improve_orchestrator, "_AUDIT_STEPS", ((name, recon_then_probe), *audit_steps))
 
 
 def _install_improve_strict_boundary(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
@@ -344,7 +346,6 @@ async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctione
     for observation in observations:
         prompt = observation["prompt"]
         if "IMPROVE_RECON" in prompt:
-            assert "Combined repository discovery" in prompt
             classified["recon"] += 1
         elif "AUDIT VISIBILITY PROBE" in prompt:
             classified["probe"] += 1

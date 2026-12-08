@@ -2,7 +2,7 @@
 
 ``run`` loads repository policy once, binds the interaction policy and hooks, opens
 tracing, the private owner, the GitHub session, the workspace and the artifact
-session, then calls ``run_review`` or ``run_improve``. Finalization
+session, then calls ``run_review`` or a flow mode's own orchestrator. Finalization
 freezes and publishes the run's evidence whatever the orchestrator returned.
 """
 
@@ -39,7 +39,6 @@ from daydream.evidence.documents import RunWriteSnapshot
 from daydream.git.models import GitError, WrongBranchError
 from daydream.hooks import Hooks, RuleBasedToolSupervisor
 from daydream.hub import resolve_hub_repo
-from daydream.improve.orchestrator import run_improve
 from daydream.observability.config import ObservabilityError, resolve_observability_config
 from daydream.observability.spans import step_scope, trace_run
 from daydream.repo_config import RepoConfig, load_repo_config
@@ -60,8 +59,7 @@ from daydream.run_spec import (
     DumpBundle,
     FindingsExportMode,
     FixLoopMode,
-    ImproveAuditMode,
-    ImprovePlanMode,
+    FlowMode,
     Interactive,
     LocalCheckout,
     LocalReviewMode,
@@ -70,7 +68,6 @@ from daydream.run_spec import (
     PRCommentMode,
     RunSpec,
     flow_label,
-    is_improve,
 )
 from daydream.ui import (
     print_error,
@@ -190,7 +187,7 @@ async def run(
     except (ValueError, ProfileError) as exc:
         print_error(console, "Configuration Error", str(exc))
         return 1
-    models = ModelPolicy(spec.models, resolved.repo)
+    models = ModelPolicy.for_run(spec, resolved.repo)
     load_adapters(models.selectable_backends())
     # Codex shell output is the signal, so a run with any Codex phase is never quiet.
     if any(models.backend(phase) == "codex" for phase in ("review", "fix", "test")):
@@ -255,14 +252,15 @@ async def _workspace(
     resolved: _Resolved, owner: PrivateWorkspaceOwner, github: github_app.GitHubExecutionInput, target: GitHubTarget,
 ) -> int:
     spec, repo = resolved.spec, resolved.repo
-    git = spec.git
+    git, flow = spec.git, spec.mode if isinstance(spec.mode, FlowMode) else None
     async with (
         open_workspace(
             source=resolved.target_dir, branch=spec.branch, base=git.base,
             force_ephemeral=isinstance(git, LocalCheckout | PinnedPRTarget) and git.worktree,
             extra_copy=list(spec.mode.copy) if isinstance(spec.mode, FixLoopMode) else None,
             copy_paths=repo.workspace.copy_paths, skip_tests=not isinstance(spec.mode, FixLoopMode),
-            allow_unborn=is_improve(spec.mode), private_owner=owner, auth=github.auth, repository=target.repo,
+            allow_unborn=flow is not None and flow.allow_unborn, private_owner=owner, auth=github.auth,
+            repository=target.repo,
         ) as original,
         capture_review_workspace(original, spec, owner, github, target) as work,
     ):
@@ -273,12 +271,12 @@ async def _workspace(
         dump = _absolute(spec.archive.directory) if isinstance(spec.archive, DumpBundle) else None
         async with open_artifact_session(
             work.checkout, session_id=session_id, owner=owner, retained_runs=repo.retained_runs,
-            # Only a model working in the checkout itself must not see the public tree;
-            # Improve's model turns all run in its audit snapshot.
-            publication=PublicCheckoutTarget(hide_during_run=work.repo == work.source and not is_improve(spec.mode)),
+            # Only a model working in the checkout itself must not see the public tree.
+            publication=PublicCheckoutTarget(
+                hide_during_run=work.repo == work.source and not (flow is not None and flow.models_in_snapshot)),
             bundle=NoBundle() if dump is None else BundleTo(dump),
         ) as artifacts:
-            models = ModelPolicy(spec.models, repo)
+            models = ModelPolicy.for_run(spec, repo)
             inputs = None if resolved.execution is None else resolved.execution.backends
             review_input = None if inputs is None else inputs.for_backend(models.backend("review"))
             run_artifacts, spec = _route_outputs(spec, artifacts, owner, review_input)
@@ -311,7 +309,7 @@ def _route_outputs(
 async def _dispatch(session: RunSession, run_artifacts: _RunArtifacts) -> int:
     """Verify the approved head and call the run mode's orchestrator."""
     spec, work = session.spec, session.work
-    # Only Improve opens an unborn checkout; it has no commit to approve.
+    # Only a flow mode admits an unborn checkout; it has no commit to approve.
     if work.is_unborn and spec.review.approved_head_sha is not None:
         raise GitError("unborn checkout cannot satisfy a commit-anchored review")
     approved = spec.review.approved_head_sha
@@ -325,8 +323,8 @@ async def _dispatch(session: RunSession, run_artifacts: _RunArtifacts) -> int:
             return await run_review(session, run_artifacts)
         case LocalReviewMode() | PRCommentMode() | FindingsExportMode():
             return await run_review(session, run_artifacts)
-        case ImproveAuditMode() | ImprovePlanMode() as mode:
-            return await run_improve(session, mode, run_artifacts)
+        case FlowMode() as mode:
+            return await mode.run(session, run_artifacts)
         case unreachable:
             assert_never(unreachable)
 

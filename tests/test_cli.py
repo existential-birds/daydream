@@ -12,13 +12,11 @@ import anyio
 import pytest
 
 from daydream import cli
-from daydream.commands.improve import _parse_improve_args
 from daydream.commands.review import _parse_args
 from daydream.repo_config import RepoConfig
 from daydream.run_spec import (
     FindingsExportMode,
     FixLoopMode,
-    ImprovePlanMode,
     Interactive,
     PinnedPRTarget,
     Unattended,
@@ -98,8 +96,6 @@ def test_compatible_cli_vectors_resolve_coherent_configuration(
             assert actual is value, field
         else:
             assert actual == value, field
-    improve = _parse_improve_args(["improve", "plan", "add rate limiting", "/tmp/x"])
-    assert improve.mode == ImprovePlanMode(description="add rate limiting")
     # The two-tier help: --help-all shows --verbose but never the removed --log.
     with pytest.raises(SystemExit):
         _parse_args(["--help-all"])
@@ -133,9 +129,6 @@ def test_incompatible_cli_flags_are_rejected_with_the_offending_flag(
             _parse_args(argv)
         assert exc_info.value.code == 2, argv
         assert expected in capsys.readouterr().err, argv
-    for improve_flag in ("--verbose=true", "--log=true", "--latency-profile=fast"):
-        with pytest.raises(SystemExit):
-            _parse_improve_args(["improve", "/tmp/x", improve_flag])
 
 
 def test_cli_maps_only_a_purely_grouped_interrupt_to_shutdown_exit(

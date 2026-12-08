@@ -32,6 +32,8 @@ git clone https://github.com/existential-birds/daydream.git
 cd daydream
 uv tool install --editable .
 # If daydream is missing from PATH: uv tool update-shell, then restart your shell.
+# Optional: add the repository audit and handoff-plan command (`daydream improve`).
+uv tool install --editable . --with-editable packages/daydream-improve
 ```
 
 ## Review code

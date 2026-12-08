@@ -1,30 +1,31 @@
 """What one run was asked to do: a frozen ``RunSpec`` of tagged unions.
 
 Each ``RunMode`` names one CLI verb, so illegal flag combinations are
-unrepresentable instead of rejected case by case. ``ModelPolicy`` owns
-backend/model/effort precedence: CLI global > ``[phases.<name>]`` > file global
-> the backend's packaged table.
+unrepresentable instead of rejected case by case. A ``FlowMode`` is a mode whose
+orchestrator ships in another package. ``ModelPolicy`` owns backend/model/effort
+precedence: CLI global > ``[phases.<name>]`` > file global > the packaged table.
 """
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from daydream.config import PHASE_DEFAULT_EFFORT, PHASE_DEFAULT_MODELS
 from daydream.producer_provenance import RunTelemetryIdentity
 from daydream.repo_config import PhaseSettings, RepoConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
     from pathlib import Path
 
     from daydream.observability.config import ObservabilityConfig
     from daydream.review_profile import ResolvedProfile
 
 type Assume = Literal["yes", "no"]
-type ImproveEffort = Literal["quick", "standard", "deep"]
-type ImproveFocus = Literal["security", "performance", "tests", "branch"]
+# Backend name -> phase name -> packaged default model or reasoning effort.
+type PhaseTable = Mapping[str, Mapping[str, str]]
 
 
 @dataclass(frozen=True)
@@ -133,27 +134,35 @@ class FixLoopMode:
     copy: tuple[Path, ...] = ()
 
 
-@dataclass(frozen=True, kw_only=True)
-class ImproveAuditMode:
-    """Audit the repository and write improvement plans."""
+class FlowMode(ABC):
+    """A mode whose orchestrator ships in another package; the runner still owns its workspace and evidence.
 
-    effort: ImproveEffort = "standard"
-    focus: ImproveFocus | None = None
-    scope: str | None = None
+    ``flow`` is the recorded flow label. ``allow_unborn`` admits an unborn checkout, and
+    ``models_in_snapshot`` keeps the public checkout visible because every model turn runs
+    in the flow's own snapshot. The packaged tables stand in for the core phase defaults.
+    """
 
+    flow: ClassVar[str]
+    allow_unborn: ClassVar[bool] = False
+    models_in_snapshot: ClassVar[bool] = False
+    model_defaults: ClassVar[PhaseTable] = {}
+    effort_defaults: ClassVar[PhaseTable] = {}
 
-@dataclass(frozen=True, kw_only=True)
-class ImprovePlanMode:
-    """Write one plan for an operator-described improvement."""
+    def posts_to_github(self, repo: RepoConfig) -> bool:  # noqa: ARG002 - flows may consult repository policy
+        """Whether the run may write to GitHub, which decides whether an App session mints a token."""
+        return False
 
-    description: str
-    effort: ImproveEffort = "standard"
-    scope: str | None = None
+    @abstractmethod
+    async def run(self, session: Any, run_artifacts: Any) -> int:  # noqa: ANN401 - see below
+        """Run the flow inside the runner-owned session and return its exit code.
+
+        The runner passes its ``RunSession`` and run artifacts. Those modules import this one, so
+        the parameters stay unnamed here and each flow annotates its override with the real types.
+        """
 
 
 type ReviewMode = LocalReviewMode | PRCommentMode | FindingsExportMode | FixLoopMode
-type ImproveMode = ImproveAuditMode | ImprovePlanMode
-type RunMode = ReviewMode | ImproveMode
+type RunMode = ReviewMode | FlowMode
 
 
 @dataclass(frozen=True)
@@ -249,17 +258,21 @@ class RunSpec:
         return None if isinstance(self.git, LocalCheckout) else self.git.branch
 
 
-def is_improve(mode: RunMode) -> bool:
-    """Whether the mode runs the Improve audit or plan flow."""
-    return isinstance(mode, ImproveAuditMode | ImprovePlanMode)
-
-
 @dataclass(frozen=True)
 class ModelPolicy:
     """Resolve each phase's backend, model and effort from CLI globals and repository policy."""
 
     choice: ModelChoice
     repo: RepoConfig
+    model_table: PhaseTable = field(default_factory=lambda: PHASE_DEFAULT_MODELS)
+    effort_table: PhaseTable = field(default_factory=lambda: PHASE_DEFAULT_EFFORT)
+
+    @classmethod
+    def for_run(cls, spec: RunSpec, repo: RepoConfig) -> ModelPolicy:
+        """The run's policy; a flow mode's packaged tables replace the core defaults."""
+        if isinstance(spec.mode, FlowMode):
+            return cls(spec.models, repo, spec.mode.model_defaults, spec.mode.effort_defaults)
+        return cls(spec.models, repo)
 
     def _phase(self, phase: str) -> PhaseSettings:
         return self.repo.phases.get(phase, PhaseSettings())
@@ -275,12 +288,12 @@ class ModelPolicy:
     def model(self, phase: str) -> str | None:
         """CLI global > file phase > file global > the resolved backend's packaged table."""
         return (self.choice.model or self._phase(phase).model or self.repo.model
-                or PHASE_DEFAULT_MODELS.get(self.backend(phase), {}).get(phase))
+                or self.model_table.get(self.backend(phase), {}).get(phase))
 
     def reasoning_effort(self, phase: str) -> str | None:
         """As ``model``; ``None`` leaves the backend's ambient default (e.g. Codex config) intact."""
         return (self.choice.reasoning_effort or self._phase(phase).reasoning_effort or self.repo.reasoning_effort
-                or PHASE_DEFAULT_EFFORT.get(self.backend(phase), {}).get(phase))
+                or self.effort_table.get(self.backend(phase), {}).get(phase))
 
     def phase_settings(self, phases: Iterable[str]) -> dict[str, dict[str, str | None]]:
         """Each phase's resolved settings as handed to the backend, not what a provider served."""
@@ -294,5 +307,5 @@ class ModelPolicy:
 
 
 def flow_label(mode: RunMode) -> str:
-    """The recorded flow name for ``mode``: ``deep`` or ``improve``."""
-    return "improve" if is_improve(mode) else "deep"
+    """The recorded flow name for ``mode``: ``deep`` or the flow mode's own label."""
+    return mode.flow if isinstance(mode, FlowMode) else "deep"
