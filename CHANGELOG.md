@@ -105,6 +105,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and emit `llm_call_count: 0` on diagnostic-only terminal steps (such as `pi_host_tools_lifecycle`)
   so downstream training projections do not treat them as empty trainable assistant turns
   ([#2077](https://github.com/existential-birds/daydream/issues/2077)).
+- **redaction:** Preserve Daydream's ephemeral anti-prompt-injection host delimiter framing
+  (`This dispatch's host token: <nonce>`) and non-literal code expressions (function/method calls
+  such as `token = prompt.split(" ", 1)[0]`, subscripts, attribute access, template interpolations,
+  scalar type annotations, closing string quotes, and Python compound block headers) during
+  trajectory and request-context redaction while keeping fail-closed redaction intact for secret
+  literals, API keys, bearer tokens, env vars, and private keys
+  ([#2078](https://github.com/existential-birds/daydream/issues/2078)).
 
 ## [0.45.0] - 2026-12-07
 

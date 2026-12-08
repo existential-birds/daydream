@@ -695,6 +695,25 @@ async def test_request_context_deduplication_redaction_digests_and_forks(
     assert "system_prompt_sha256" not in empty_req
     assert "tools_sha256" not in empty_req
 
+    # Committed-review host-token framing + non-literal code expressions keep system/user parity unflagged (#2078).
+    nonce = "deadbeef0123456789abcdef01234567"
+    committed_sys = f"Committed review policy.\nThis dispatch's host token: {nonce}\n"
+    committed_user = f"{nonce} Begin the committed review discovery assignment.\n"
+    code_reply = 'Verified `token = prompt.split(" ", 1)[0]` and `f"\\nThis dispatch\'s host token: {token}\\n"`.'
+    clean_rec = make_recorder(tmp_path / "committed-clean")
+    async with clean_rec:
+        async with clean_rec.invocation(phase=DaydreamPhase.REVIEW) as clean_inv:
+            clean_inv.observe(RequestEvent(prompt=committed_user, system_prompt=committed_sys, tools=None,
+                                           config=PiRequestConfig(read_only=True)))
+            observe_text_and_result(clean_inv, code_reply)
+    clean_view = read_document_view(clean_rec.path.read_bytes())
+    (clean_ctx,) = clean_view["extra"]["request_contexts"].values()
+    clean_req = clean_view["extra"]["subtrajectories"][0]["requests"][0]
+    assert clean_ctx["system_prompt"] == committed_sys
+    assert "extra" not in clean_ctx and "redacted" not in clean_req and "redacted_surfaces" not in clean_req
+    assert all("redacted" not in (step.get("extra") or {}) for step in clean_view["steps"])
+    assert any(step["message"] == code_reply for step in clean_view["steps"])
+
     # Literal redacted text followed by a real secret producing the same context_sha256 preserves
     # per-request redaction provenance and merges redaction flags on the shared request_contexts entry.
     merge_rec = make_recorder(tmp_path / "merge")
