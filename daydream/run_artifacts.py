@@ -1,4 +1,4 @@
-"""Capture run identity, own recorder writes, and finalize immutable evidence."""
+"""Capture run identity, own recorder writes, and finalize immutable evidence and the ``--dump-artifacts`` bundle."""
 
 from __future__ import annotations
 
@@ -8,14 +8,13 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from daydream.agent import console
-from daydream.artifacts.models import ArtifactVisibilityError, DumpBundle
+from daydream.artifacts.models import ArtifactVisibilityError, DumpBundle, OutputLabel
 from daydream.backends import BackendExecutionInput, PiSettings
-from daydream.config import DEFAULT_PI_MODEL
-from daydream.evidence.models import DaydreamRunFlow, run_document_path
+from daydream.config import DEFAULT_PI_MODEL, REVIEW_OUTPUT_FILE
+from daydream.evidence.models import DOCUMENT_SUFFIX, DaydreamRunFlow, run_document_path, sibling_document_path
 from daydream.evidence.recorder import EvidenceRecorder
 from daydream.observability.spans import associate_run_trajectory
 from daydream.producer_provenance import open_telemetry_fields
-from daydream.run_bundle import write_run_bundle
 from daydream.run_record.capture import (
     ManifestRunIdentity,
     RunPhaseCapabilities,
@@ -27,6 +26,7 @@ from daydream.ui import print_error
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from pathlib import Path
 
     from daydream.artifacts.models import ArtifactTreeSnapshot, PrivateWorkspaceOwner, TrajectoryOutputRoute
     from daydream.artifacts.session import ArtifactSession
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 
 class RunSnapshotCaptureError(RuntimeError):
-    """A recorder callback supplied malformed run-wide immutable evidence."""
+    """Malformed run-wide immutable evidence."""
 
 
 @dataclass
@@ -110,11 +110,6 @@ class RunArtifacts:
             self.capture.validation_error = RunSnapshotCaptureError(
                 f"trajectory {status} output failed ({type(exc).__name__})")
             raise
-
-
-# Names other packages still import while they migrate to the public spelling.
-_RunArtifacts = RunArtifacts
-_RunWriteCapture = RunWriteCapture
 
 # Representative trajectory phase and statically owned phases per flow kind.
 _NO_EDITS = RunPhaseCapabilities(merge=False, fix=False, test=False, push=False, remote_ci=False)
@@ -206,13 +201,12 @@ def finalize_run_artifacts(
     run_artifacts: RunArtifacts, *, selected: RunWriteSnapshot | None, session: RunSession,
     successful: bool, interrupted: bool, progress: Callable[[str], None],
 ) -> FinalizationOutcomes:
-    """Freeze once, publish the joined runtime outputs, then collect optional data with the final outcome.
+    """Freeze once, publish the joined outputs, then capture the record with the final outcome.
 
     The record follows every step that can still fail the run, so its outcome is final. Without a
     selected snapshot the run produced nothing and its prior public outputs are restored.
     """
-    outcomes, artifacts = run_artifacts.outcomes, run_artifacts.session
-    capture = session.spec.evidence.capture
+    outcomes, artifacts, capture = run_artifacts.outcomes, run_artifacts.session, session.spec.evidence.capture
     dump = isinstance(artifacts.bundle, DumpBundle)
     outcomes.capture = "not attempted" if capture else outcomes.capture
     outcomes.bundle = "not attempted" if dump else outcomes.bundle
@@ -222,7 +216,7 @@ def finalize_run_artifacts(
     def collect(*, ok: bool) -> None:
         if capture:
             outcome: Outcome = "interrupted" if interrupted else "success" if ok else "failed"
-            _capture_dataset(run_artifacts, snapshot, session, (outcome, dropped), progress)
+            _capture_dataset(run_artifacts, snapshot, session, outcome, dropped=dropped, progress=progress)
 
     try:
         _publish(run_artifacts, snapshot, selected, progress, dump=dump)
@@ -233,24 +227,21 @@ def finalize_run_artifacts(
     return outcomes
 
 
-def _publish(
-    run_artifacts: RunArtifacts, snapshot: ArtifactTreeSnapshot, selected: RunWriteSnapshot | None,
-    progress: Callable[[str], None], *, dump: bool,
-) -> None:
+def _publish(run_artifacts: RunArtifacts, snapshot: ArtifactTreeSnapshot, selected: RunWriteSnapshot | None,
+             progress: Callable[[str], None], *, dump: bool) -> None:
     """Assemble any dump, then install the produced outputs or restore the prior ones."""
-    outcomes = run_artifacts.outcomes
+    produced = selected is not None
     if dump and selected is not None:
         _bundle_dump(run_artifacts, snapshot, selected, progress)
-    progress("Restoring run outputs" if selected is None else "Publishing run outputs")
-    outcomes.publication = "failed"
-    run_artifacts.session.finalize(snapshot, action="rollback" if selected is None else "publish")
-    outcomes.publication = "restored prior outputs" if selected is None else "installed"
+    progress("Publishing run outputs" if produced else "Restoring run outputs")
+    run_artifacts.outcomes.publication = "failed"
+    run_artifacts.session.finalize(snapshot, action="publish" if produced else "rollback")
+    run_artifacts.outcomes.publication = "installed" if produced else "restored prior outputs"
 
 
-def _freeze(
-    run_artifacts: RunArtifacts, selected: RunWriteSnapshot | None,
-) -> tuple[ArtifactTreeSnapshot, RunWriteSnapshot | None, bool]:
-    """Freeze the tree and the retained evidence; report whether the freeze dropped a completed child."""
+def _freeze(run_artifacts: RunArtifacts, selected: RunWriteSnapshot | None,
+            ) -> tuple[ArtifactTreeSnapshot, RunWriteSnapshot | None, bool]:
+    """Freeze the tree and retained evidence; report whether the freeze dropped a completed child."""
     if selected is None:
         return run_artifacts.session.freeze_unproduced(), None, False
     if run_artifacts.capture.manifest_identity is None:
@@ -261,14 +252,9 @@ def _freeze(
     return snapshot, snapshot.trajectories, len(snapshot.trajectories.documents) != len(selected.documents)
 
 
-def _bundle_dump(
-    run_artifacts: RunArtifacts, snapshot: ArtifactTreeSnapshot,
-    selected: RunWriteSnapshot, progress: Callable[[str], None],
-) -> None:
-    """Assemble the dump into its private stage, which publication merges into the destination.
-
-    Integrity failures stop publication; any other failure discards the stage, never publishing it partially.
-    """
+def _bundle_dump(run_artifacts: RunArtifacts, snapshot: ArtifactTreeSnapshot, selected: RunWriteSnapshot,
+                 progress: Callable[[str], None]) -> None:
+    """Assemble the dump into its private stage; integrity failures stop publication, others discard the stage."""
     stage = run_artifacts.session.bundle_stage(snapshot)
     run_artifacts.outcomes.bundle = "failed"
     progress("Assembling run bundle")
@@ -284,28 +270,60 @@ def _bundle_dump(
         run_artifacts.outcomes.bundle = "retained"
 
 
-def _capture_dataset(
-    run_artifacts: RunArtifacts, snapshot: ArtifactTreeSnapshot, session: RunSession,
-    result: tuple[Outcome, bool], progress: Callable[[str], None],
-) -> None:
-    """Keep dataset failures optional while retaining frozen integrity gates.
-
-    A run whose freeze dropped a completed child has incomplete trajectory evidence, so it is never captured.
-    """
-    outcome, dropped_children = result
-    outcomes = run_artifacts.outcomes
-    outcomes.capture = "failed"
+def _capture_dataset(run_artifacts: RunArtifacts, snapshot: ArtifactTreeSnapshot, session: RunSession,
+                     outcome: Outcome, *, dropped: bool, progress: Callable[[str], None]) -> None:
+    """Optional capture behind frozen integrity gates; a freeze that dropped a completed child is never captured."""
+    run_artifacts.outcomes.capture = "failed"
     progress("Capturing run data")
-    if dropped_children:
+    if dropped:
         print_error(console, "Data Collection", "Run evidence lost a completed child trajectory; nothing was captured.")
         return
     try:
-        capture_run_record(
-            artifacts=snapshot, artifact_session=run_artifacts.session,
-            original_task=run_artifacts.capture.original_task, identity=run_artifacts.capture.manifest_identity,
-            session=session, outcome=outcome,
-        )
+        capture_run_record(artifacts=snapshot, artifact_session=run_artifacts.session,
+                           original_task=run_artifacts.capture.original_task,
+                           identity=run_artifacts.capture.manifest_identity, session=session, outcome=outcome)
     except Exception as exc:  # noqa: BLE001 - capture is optional
         print_error(console, "Data Collection", f"Run evidence could not be persisted ({type(exc).__name__}).")
     else:
-        outcomes.capture = "retained"
+        run_artifacts.outcomes.capture = "retained"
+
+
+def write_run_bundle(run_dir: Path, *, artifacts: ArtifactTreeSnapshot, trajectories: RunWriteSnapshot) -> None:
+    """Copy checked evidence documents and frozen run outputs into ``run_dir``; missing optional outputs are skipped.
+
+    The registered findings destination is read from its private write path, never a reconstructed public path.
+    """
+    try:
+        project_documents(trajectories, run_dir, session_id=artifacts.session_id)
+    except (ValueError, UnicodeError) as exc:
+        raise ArtifactVisibilityError("frozen trajectory projection failed") from exc
+    root = artifacts.root
+    findings = [route.write_path for route in artifacts.destinations if route.label is OutputLabel.FINDINGS_OUTPUT]
+    if len(findings) > 1 or not all(path.is_relative_to(root) for path in findings):
+        raise ArtifactVisibilityError("frozen artifact destination is malformed")
+    if (root / ".daydream/deep").is_dir():
+        shutil.copytree(root / ".daydream/deep", run_dir / "deep", dirs_exist_ok=True)
+    # Corpus harvest needs the findings fingerprints to join per-finding supervision.
+    for source, name in ((root / ".daydream/diff.patch", "diff.patch"), (root / REVIEW_OUTPUT_FILE, "review-output.md"),
+                         (root / ".daydream/recommended.patch", "recommended.patch"),
+                         *((path, "findings.json") for path in findings)):
+        if source.is_file():
+            shutil.copy2(source, run_dir / name)
+
+
+def project_documents(write_snapshot: RunWriteSnapshot, run_dir: Path, *, session_id: str) -> None:
+    """Write each frozen document's checked bytes under the run layout; a changed file or shared destination fails."""
+    seen: set[Path] = set()
+    for document in write_snapshot.documents:
+        raw, _ = document.validated(session_id)
+        if document.trajectory_id == write_snapshot.root_trajectory_id:
+            destination = run_document_path(run_dir)
+        elif document.path.name.endswith(DOCUMENT_SUFFIX):
+            destination = sibling_document_path(run_dir, document.path.name)
+        else:
+            raise ValueError("invalid frozen trajectory document path")
+        if destination in seen:
+            raise ValueError("duplicate frozen trajectory destination")
+        seen.add(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(raw)

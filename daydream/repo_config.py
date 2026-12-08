@@ -34,8 +34,6 @@ type Positive = Annotated[int, Field(gt=0)]
 
 
 class StrictModel(BaseModel):
-    """Frozen, closed, non-coercing configuration model."""
-
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
@@ -74,8 +72,6 @@ class TestConfig(StrictModel):
 
 
 class ImproveGitHubConfig(StrictModel):
-    """Improve issue publication requires an explicit opt-in."""
-
     publish_issues: bool = False
 
 

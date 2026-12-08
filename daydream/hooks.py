@@ -1,8 +1,6 @@
-"""The one typed customization seam for forks, embedders and tests.
+"""The one typed customization seam: ``runner.run(spec, hooks=...)`` binds a frozen ``Hooks`` to the run context.
 
-``runner.run(spec, hooks=...)`` binds a frozen ``Hooks`` to the run context, so
-agent turns, comment rendering and tracing read it without a registry. The
-repository's ``[fix.supervisor] mode = "rules"`` supplies a built-in supervisor.
+The repository's ``[fix.supervisor] mode = "rules"`` supplies the built-in ``RuleBasedToolSupervisor``.
 """
 
 from __future__ import annotations
@@ -38,10 +36,9 @@ type FindingsFilter = Callable[[list[dict[str, object]]], list[dict[str, object]
 
 @dataclass(frozen=True, kw_only=True)
 class Hooks:
-    """Synchronous run customizations; every field defaults to Daydream's own behavior.
+    """Synchronous customizations defaulting to Daydream's own behavior.
 
-    ``filter_findings`` rewrites the canonical items after review and before
-    publication; ``trace_exporters`` adds named ``--trace-to`` destinations.
+    ``filter_findings`` rewrites the canonical items before publication; ``trace_exporters`` adds ``--trace-to`` names.
     """
 
     tool_supervisor: ToolSupervisor | None = None
@@ -63,10 +60,7 @@ def _written_paths(tool_name: str, tool_input: Mapping[str, object]) -> list[str
 
 
 class RuleBasedToolSupervisor:
-    """Veto writes/edits/patches to denied globs and shell commands matching a denied regex.
-
-    Claude's ``Write``/``Edit``/``Bash`` and Codex's ``patch``/``shell`` names are both covered.
-    """
+    """Veto writes to denied globs and shell commands matching a denied regex (Claude and Codex tool names)."""
 
     def __init__(self, *, deny_globs: list[str], bash_deny: list[str]) -> None:
         self._deny_globs = tuple(deny_globs)

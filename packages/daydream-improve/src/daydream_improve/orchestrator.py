@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from daydream.repo_config import RepoConfig
-    from daydream.run_artifacts import _RunArtifacts
+    from daydream.run_artifacts import RunArtifacts
     from daydream.run_session import RunSession
 
 MODEL_PHASES = ("recon", "audit", "vet", "plan_write")
@@ -60,7 +60,7 @@ class _ImproveMode(FlowMode):
     def posts_to_github(self, repo: RepoConfig) -> bool:
         return repo.improve.github.publish_issues
 
-    async def run(self, session: RunSession, run_artifacts: _RunArtifacts) -> int:
+    async def run(self, session: RunSession, run_artifacts: RunArtifacts) -> int:
         assert isinstance(self, ImproveAuditMode | ImprovePlanMode)
         return await run_improve(session, self, run_artifacts)
 
@@ -151,7 +151,7 @@ def _isolated(state: ImproveState) -> bool:
 
 
 async def run_improve(session: RunSession, mode: ImproveAuditMode | ImprovePlanMode,
-                      run_artifacts: _RunArtifacts) -> int:
+                      run_artifacts: RunArtifacts) -> int:
     """Audit the repository, or plan one described change, inside an independent snapshot."""
     auditing = isinstance(mode, ImproveAuditMode)
     focus, description = (mode.focus, None) if isinstance(mode, ImproveAuditMode) else (None, mode.description)

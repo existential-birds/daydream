@@ -15,14 +15,12 @@ from typing import cast
 
 from pydantic import JsonValue
 
-JsonSchema = dict[str, JsonValue]
-"""A strict structured-output schema, as ``output_schema.strict_model_schema`` renders it."""
+JsonSchema = dict[str, JsonValue]  # as ``output_schema.strict_model_schema`` renders it
 
 _UMASK_LOCK = threading.Lock()
 
 
 def _fsync_directory(path: Path) -> None:
-    """Fsync a directory to persist a published rename."""
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -42,7 +40,7 @@ def umask_derived_mode() -> int:
 
 
 def _publish_staged(path: Path, tmp: Path, *, dir_fsync: bool, mode: int | None) -> None:
-    """Rename a staged temp into ``path``; remove it if publication fails."""
+    """Rename a staged temp into ``path``; remove it if publication fails; dir_fsync persists the rename."""
     try:
         tmp.replace(path)
         if mode is not None:
@@ -55,7 +53,7 @@ def _publish_staged(path: Path, tmp: Path, *, dir_fsync: bool, mode: int | None)
 
 
 def _stage_bytes(path: Path, content: bytes, *, fsync: bool, mode: int | None) -> Path:
-    """Write ``content`` to a fresh sibling temp of ``path``, creating parents, and return the temp."""
+    """Write ``content`` to a fresh sibling temp of ``path``, creating parents; mode chmods the temp."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     tmp = Path(name)
@@ -76,9 +74,7 @@ def _stage_bytes(path: Path, content: bytes, *, fsync: bool, mode: int | None) -
 def atomic_write_bytes(
     path: Path, content: bytes, *, fsync: bool = True, dir_fsync: bool = False, mode: int | None = None
 ) -> None:
-    """Publish bytes through an exclusive sibling temp and atomic rename.
-
-    fsync flushes staged bytes; mode chmods both temp and final path; dir_fsync persists the rename."""
+    """Publish bytes through an exclusive sibling temp and atomic rename."""
     _publish_staged(path, _stage_bytes(path, content, fsync=fsync, mode=mode), dir_fsync=dir_fsync, mode=mode)
 
 
@@ -90,7 +86,6 @@ def atomic_write_json(
     default: Callable[[object], object] | None = None,
     trailing_newline: bool = False,
 ) -> None:
-    """Serialize indented JSON, optionally add a newline, and publish via atomic_write_bytes."""
     text = json.dumps(data, indent=2, sort_keys=sort_keys, default=default) + ("\n" if trailing_newline else "")
     atomic_write_bytes(path, text.encode("utf-8"))
 
@@ -100,7 +95,7 @@ def canonical_json(payload: object) -> str:
 
 
 def read_json_object(path: Path) -> dict[str, object]:
-    """Read an object; absent, unreadable, undecodable or non-object data yields {}."""
+    """Absent, unreadable, undecodable or non-object data yields {}."""
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
     except OSError, ValueError:
@@ -109,7 +104,7 @@ def read_json_object(path: Path) -> dict[str, object]:
 
 
 def string_list(value: object) -> list[str]:
-    """Return the non-empty strings in *value*, or ``[]`` when it is not a list."""
+    """The non-empty strings in *value*, or ``[]`` when it is not a list."""
     return [item for item in value if isinstance(item, str) and item] if isinstance(value, list) else []
 
 
@@ -174,9 +169,7 @@ def _valid_object(value: dict[str, object], schema: JsonSchema) -> bool:
 
 
 def validates_schema(value: object, schema: JsonSchema) -> bool:
-    """Return whether ``value`` validates against ``schema`` (the strict full gate).
-
-    An unsupported schema keyword fails closed with ``ValueError``."""
+    """The strict full gate; an unsupported schema keyword fails closed with ``ValueError``."""
     if unsupported := schema.keys() - _CHECKS.keys():
         raise ValueError(f"unsupported output schema keyword {sorted(unsupported)[0]!r}")
     if not all(_CHECKS[key](value, rule) for key, rule in schema.items()):
@@ -186,15 +179,13 @@ def validates_schema(value: object, schema: JsonSchema) -> bool:
 
 @dataclass(frozen=True)
 class SchemaAwareSelection:
-    """One schema-aware extraction decision: the selected candidate (None when nothing was accepted)
-    and the number of decoded spans considered."""
+    """The selected candidate (None when nothing was accepted) and the number of decoded spans considered."""
 
     value: object
     candidate_count: int
 
 
-Candidate = tuple[int, object, int]
-"""``(start, value, span length)`` of one decodable JSON span."""
+Candidate = tuple[int, object, int]  # (start, value, span length) of one decodable JSON span
 
 
 def _strip_json_fences(text: str) -> str:
@@ -235,17 +226,13 @@ def _json_candidates(text: str) -> list[Candidate]:
     return candidates
 
 
-def _largest_span(candidates: list[Candidate]) -> Candidate:
-    """The longest candidate; a tie goes to the earlier slot, so objects beat equal arrays."""
-    return max(candidates, key=lambda item: item[2])
-
-
 def extract_json(text: str) -> object:
     """Decode stripped/fence-unwrapped JSON, else return the largest valid object/array, else None.
 
-    The largest span favors structured output over incidental prose brackets such as metadata["sender"]."""
+    The largest span favors structured output over incidental prose brackets such as metadata["sender"];
+    a tie goes to the earlier candidate, so objects beat equal arrays."""
     candidates = _json_candidates(text)
-    return _largest_span(candidates)[1] if candidates else None
+    return max(candidates, key=lambda item: item[2])[1] if candidates else None
 
 
 Accept = Callable[[object, JsonSchema], bool]

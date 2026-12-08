@@ -1,8 +1,4 @@
-"""Shared process-local clocks: the monotonic deadline clock and UTC wall-clock stamps.
-
-Call clock.monotonic() through the module, never a from-import, so one test
-monkeypatch advances every consumer without sleeping.
-"""
+"""Process-local clocks; call ``clock.monotonic()`` through the module so one test patch advances every consumer."""
 
 from __future__ import annotations
 
@@ -15,15 +11,14 @@ def monotonic() -> float:
 
 
 def parse_iso_timestamp(value: str) -> datetime:
-    """Parse an ISO 8601 timestamp, normalizing a trailing ``Z`` to ``+00:00``."""
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 def now_iso_utc() -> str:
-    """The current UTC time as a second-precision ISO-8601 ``Z`` string."""
+    """Second precision, trailing Z."""
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def now_iso() -> str:
-    """The current UTC time with microsecond precision and a trailing Z."""
+    """Microsecond precision, trailing Z."""
     return datetime.now(UTC).isoformat(timespec="microseconds").removesuffix("+00:00") + "Z"

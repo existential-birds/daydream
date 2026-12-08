@@ -1,16 +1,13 @@
-"""The resolved run: spec, repository policy, workspace and run-owned capabilities.
+"""The resolved run handed to the orchestrator: spec, repository policy, workspace and run-owned capabilities.
 
-The runner builds one ``RunSession`` after it owns the workspace, artifact
-session and GitHub identity, then hands it to the selected orchestrator. GitHub
-execution input is a capability excluded from repr; never copy it into artifacts.
-A session without an artifact session is a standalone run that writes to the
-public checkout, which callers must construct deliberately.
+GitHub execution input is a capability excluded from repr; never copy it into artifacts. A session
+without an artifact session is a standalone run that writes the public checkout, built deliberately.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, assert_never
+from typing import TYPE_CHECKING
 
 from daydream import github_app
 from daydream.backends import Backend, BackendExecutionInput, create_backend
@@ -19,17 +16,7 @@ from daydream.git.models import GitError, RepoId
 from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubExecutionInput
 from daydream.review_profile import ResolvedProfile, build_default_profile
-from daydream.run_spec import (
-    DiscoverRepo,
-    FindingsExportMode,
-    FixLoopMode,
-    FlowMode,
-    LocalReviewMode,
-    ModelPolicy,
-    PinnedRepo,
-    PRCommentMode,
-    RunSpec,
-)
+from daydream.run_spec import DiscoverRepo, FixLoopMode, FlowMode, ModelPolicy, PinnedRepo, PRCommentMode, RunSpec
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -99,15 +86,9 @@ class GitHubTarget:
 
 def posts_to_github(spec: RunSpec, repo: RepoConfig) -> bool:
     """Whether the run may write to GitHub, which decides whether an App session mints a token."""
-    match spec.mode:
-        case PRCommentMode() | FixLoopMode():
-            return True
-        case LocalReviewMode() | FindingsExportMode():
-            return False
-        case FlowMode() as flow:
-            return flow.posts_to_github(repo)
-        case unreachable:
-            assert_never(unreachable)
+    if isinstance(spec.mode, FlowMode):
+        return spec.mode.posts_to_github(repo)
+    return isinstance(spec.mode, PRCommentMode | FixLoopMode)
 
 
 def resolve_github_session(
@@ -137,7 +118,7 @@ def resolve_github_target(target_dir: Path, spec: RunSpec, session: github_app.R
 
 
 def _discovered_slug(target_dir: Path) -> str | None:
-    """The base repository gh would select, resolved from local Git configuration."""
+    """The base repository gh would select, from local Git configuration."""
     try:
         repository = resolve_repository(target_dir)
     except GitError:
@@ -166,7 +147,6 @@ class RunSession:
 
     @property
     def allow_standalone_artifacts(self) -> bool:
-        """A session without a host artifact session may write the public checkout."""
         return self.artifacts is None
 
     def backend_for(self, phase: str) -> Backend:
@@ -178,20 +158,18 @@ class RunSession:
 
     def strategy(self, stage: str, default: str | None = None) -> str:
         """The resolved profile's strategy text, else ``default`` or the packaged core default."""
-        strategies = self.profile.profile.strategies
-        if stage in strategies:
-            return strategies[stage].content
+        if (strategy := self.profile.profile.strategies.get(stage)) is not None:
+            return strategy.content
         return default if default is not None else build_default_profile().strategies[stage].content
 
     @property
     def change_summary(self) -> bool:
-        """CLI ``--summary``/``--no-summary`` over the repository default."""
+        """CLI switch over the repository default, as for ``risk``."""
         cli = self.spec.review.change_summary
         return self.repo.change_summary if cli is None else cli
 
     @property
     def risk(self) -> bool:
-        """CLI ``--risk``/``--no-risk`` over the repository default."""
         cli = self.spec.review.risk
         return self.repo.risk if cli is None else cli
 

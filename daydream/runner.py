@@ -23,13 +23,7 @@ from rich.console import Console
 
 from daydream import github_app
 from daydream.agent import console
-from daydream.artifacts.models import (
-    ArtifactVisibilityError,
-    DumpBundle as BundleTo,
-    NoBundle,
-    PrivateWorkspaceOwner,
-    PublicCheckoutTarget,
-)
+from daydream.artifacts.models import ArtifactVisibilityError, DumpBundle as BundleTo, NoBundle, PublicCheckoutTarget
 from daydream.artifacts.session import open_artifact_session
 from daydream.artifacts.workspace_owner import resolve_private_workspace_owner
 from daydream.backends import load_adapters
@@ -45,14 +39,7 @@ from daydream.review_capture import capture_review_workspace
 from daydream.review_profile import ProfileError, ResolvedProfile, resolve_profile
 from daydream.run_artifacts import RunArtifacts, RunWriteCapture, finalize_run_artifacts
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_gate, resolve_run_context
-from daydream.run_session import (
-    BackendInputs,
-    BackendPool,
-    GitHubTarget,
-    RunSession,
-    resolve_github_session,
-    resolve_github_target,
-)
+from daydream.run_session import BackendInputs, BackendPool, RunSession, resolve_github_session, resolve_github_target
 from daydream.run_spec import (
     DumpBundle,
     FindingsExportMode,
@@ -64,7 +51,7 @@ from daydream.run_spec import (
     flow_label,
 )
 from daydream.ui import print_error, print_info, print_phase_hero, print_success
-from daydream.workspace import WorkContext, WorkspaceRequest, open_workspace
+from daydream.workspace import WorkspaceRequest, open_workspace
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -88,14 +75,15 @@ class _Resolved:
     repo: RepoConfig
     profile: ResolvedProfile
     target_dir: Path
+    models: ModelPolicy
     execution: RunnerExecutionInput | None
 
 
 # Operator-facing failures rendered as one panel and exit 1; a wrong branch is the CLI's to render.
-_REPORTED: tuple[tuple[type[Exception], str], ...] = (
-    (ObservabilityError, "Observability Error"), (ArtifactVisibilityError, "Artifact Storage"),
-    (github_app.GitHubAppError, "GitHub App"), (GitError, "Workspace Error"),
-)
+_REPORTED: dict[type[Exception], str] = {
+    ObservabilityError: "Observability Error", ArtifactVisibilityError: "Artifact Storage",
+    github_app.GitHubAppError: "GitHub App", GitError: "Workspace Error",
+}
 
 
 async def _reported(work: Awaitable[int]) -> int:
@@ -103,8 +91,8 @@ async def _reported(work: Awaitable[int]) -> int:
         return await work
     except WrongBranchError:
         raise
-    except (ObservabilityError, ArtifactVisibilityError, github_app.GitHubAppError, GitError) as exc:
-        print_error(console, next(title for kind, title in _REPORTED if isinstance(exc, kind)), str(exc))
+    except tuple(_REPORTED) as exc:
+        print_error(console, next(title for kind, title in _REPORTED.items() if isinstance(exc, kind)), str(exc))
         return 1
 
 
@@ -117,9 +105,9 @@ def _interactive(spec: RunSpec) -> bool:
     return tty and os.environ.get("CI", "").strip().lower() in ("", "0", "false")
 
 
-def _refusal(spec: RunSpec) -> tuple[str, str] | None:
+def _refusal(spec: RunSpec, *, interactive: bool) -> tuple[str, str] | None:
     """Explain why the request cannot run, before any workspace or GitHub call."""
-    gate = resolve_gate(assume=spec.interaction.assume, interactive=_interactive(spec), safe_default=False)
+    gate = resolve_gate(assume=spec.interaction.assume, interactive=interactive, safe_default=False)
     if isinstance(spec.mode, FixLoopMode) and gate is False:
         return "Fix Not Possible", ('The fix gate cannot be confirmed: the run is unattended or assumes "no". '
                                     "Pass --yes, or drop --fix to review only.")
@@ -133,21 +121,20 @@ def _refusal(spec: RunSpec) -> tuple[str, str] | None:
 
 
 def _resolve(spec: RunSpec, execution: RunnerExecutionInput | None, hooks: Hooks, context: RunContext) -> _Resolved:
-    """Load repository policy and the review profile once from the target directory; bind the rule supervisor."""
+    """Load repository policy and the review profile once from the target directory."""
     chosen = spec.target or Path(context.choice("Enter target directory", default=".", safe_default=".",
                                                 console=console))
     target_dir = chosen.resolve()
     if not target_dir.is_dir():
         raise ValueError(f"'{target_dir}' is not a valid directory")
     repo = load_repo_config(target_dir)
-    supervisor = repo.fix.supervisor
-    if supervisor.mode == "rules" and hooks.tool_supervisor is not None:
+    if repo.fix.supervisor.mode == "rules" and hooks.tool_supervisor is not None:
         raise ValueError('tool supervisor conflict: [fix.supervisor] mode = "rules" cannot coexist '
                          "with a Hooks.tool_supervisor")
     profile = spec.review.profile or resolve_profile(
         explicit_path=None if spec.review.profile_path is None else str(spec.review.profile_path),
         repo_path=repo.review_profile, repo_root=target_dir)
-    return _Resolved(spec, repo, profile, target_dir, execution)
+    return _Resolved(spec, repo, profile, target_dir, ModelPolicy.for_run(spec, repo), execution)
 
 
 async def run(
@@ -161,24 +148,23 @@ async def run(
     Missing delivery is unavailable analysis; callback errors fail the run. Return the exit code.
     """
     spec, hooks = spec or RunSpec(), hooks or Hooks()
-    if (refusal := _refusal(spec)) is not None:
+    interactive = _interactive(spec)
+    if (refusal := _refusal(spec, interactive=interactive)) is not None:
         print_error(console, *refusal)
         return 1
-    policy = InteractionPolicy(assume=spec.interaction.assume, interactive=_interactive(spec),
+    policy = InteractionPolicy(assume=spec.interaction.assume, interactive=interactive,
                                quiet=spec.presentation.quiet, log_mode=spec.presentation.log_mode)
     try:
         resolved = _resolve(spec, execution, hooks, RunContext(policy))
     except (ValueError, ProfileError) as exc:
         print_error(console, "Configuration Error", str(exc))
         return 1
-    supervisor = resolved.repo.fix.supervisor
-    if supervisor.mode == "rules":
+    if (supervisor := resolved.repo.fix.supervisor).mode == "rules":
         hooks = replace(hooks, tool_supervisor=RuleBasedToolSupervisor(
             deny_globs=supervisor.deny_globs, bash_deny=supervisor.bash_deny))
-    models = ModelPolicy.for_run(spec, resolved.repo)
-    load_adapters(models.selectable_backends())
+    load_adapters(resolved.models.selectable_backends())
     # Codex shell output is the signal, so a run with any Codex phase is never quiet.
-    if any(models.backend(phase) == "codex" for phase in ("review", "fix", "test")):
+    if any(resolved.models.backend(phase) == "codex" for phase in ("review", "fix", "test")):
         policy = replace(policy, quiet=False)
     context = RunContext(policy, review_result_handler=review_result_handler, hooks=hooks)
     with bind_run_context(context):
@@ -204,42 +190,40 @@ async def _traced(resolved: _Resolved, private_base: Path | None) -> int:
         return result
 
 
+def _absolute(path: Path | None) -> Path | None:
+    """Anchor a CLI-supplied relative output path on the invocation directory, without resolving symlinks."""
+    return None if path is None else Path(os.path.abspath(path))  # noqa: PTH100
+
+
 async def _owned(resolved: _Resolved, private_base: Path | None) -> int:
-    spec, target_dir = resolved.spec, resolved.target_dir
+    """Own the private workspace, GitHub identity, workspace and artifact session, then build the run session."""
+    spec, target_dir, repo = resolved.spec, resolved.target_dir, resolved.repo
     owner = resolve_private_workspace_owner(target_dir, base=private_base)
-    execution = None if resolved.execution is None else resolved.execution.github
-    session = resolve_github_session(target_dir, spec, resolved.repo, execution)
-    target = resolve_github_target(target_dir, spec, session)
-    resolve_run_context().github_identity = session.identity
+    execution = resolved.execution
+    github = resolve_github_session(target_dir, spec, repo, None if execution is None else execution.github)
+    target = resolve_github_target(target_dir, spec, github)
+    resolve_run_context().github_identity = github.identity
+    fixing, flow = isinstance(spec.mode, FixLoopMode), spec.mode if isinstance(spec.mode, FlowMode) else None
     request = WorkspaceRequest(
-        branch=spec.branch, base=spec.git.base, ephemeral=spec.worktree, copy=isinstance(spec.mode, FixLoopMode),
-        copy_paths=resolved.repo.workspace.copy_paths, allow_unborn=isinstance(spec.mode, FlowMode) and (
-            spec.mode.allow_unborn), extra_copy=spec.mode.copy if isinstance(spec.mode, FixLoopMode) else ())
+        branch=spec.branch, base=spec.git.base, ephemeral=spec.worktree, copy=fixing,
+        copy_paths=repo.workspace.copy_paths, allow_unborn=flow is not None and flow.allow_unborn,
+        extra_copy=spec.mode.copy if isinstance(spec.mode, FixLoopMode) else ())
+    dump = _absolute(spec.archive.directory) if isinstance(spec.archive, DumpBundle) else None
     async with (
-        open_workspace(target_dir, request, private_owner=owner, auth=session.execution.auth,
+        open_workspace(target_dir, request, private_owner=owner, auth=github.execution.auth,
                        repository=target.repo) as original,
-        capture_review_workspace(original, spec, owner, session.execution, target) as work,
+        capture_review_workspace(original, spec, owner, github.execution, target) as work,
+        open_artifact_session(
+            work.checkout, session_id=str(uuid.uuid4()), owner=owner, retained_runs=repo.retained_runs,
+            # Only a model working in the checkout itself must not see the public tree.
+            publication=PublicCheckoutTarget(hide_during_run=work.repo == work.source and not (
+                flow is not None and flow.models_in_snapshot)),
+            bundle=NoBundle() if dump is None else BundleTo(dump),
+        ) as artifacts,
     ):
         if (pr := work.review_pr) is not None:
             target = replace(target, pr_number=pr.number, repo=f"{pr.owner}/{pr.repo}")
-        return await _with_artifacts(resolved, owner, session.execution, target, work)
-
-
-async def _with_artifacts(
-    resolved: _Resolved, owner: PrivateWorkspaceOwner, github: github_app.GitHubExecutionInput,
-    target: GitHubTarget, work: WorkContext,
-) -> int:
-    spec, repo = resolved.spec, resolved.repo
-    in_snapshot = isinstance(spec.mode, FlowMode) and spec.mode.models_in_snapshot
-    dump = _absolute(spec.archive.directory) if isinstance(spec.archive, DumpBundle) else None
-    async with open_artifact_session(
-        work.checkout, session_id=str(uuid.uuid4()), owner=owner, retained_runs=repo.retained_runs,
-        # Only a model working in the checkout itself must not see the public tree.
-        publication=PublicCheckoutTarget(hide_during_run=work.repo == work.source and not in_snapshot),
-        bundle=NoBundle() if dump is None else BundleTo(dump),
-    ) as artifacts:
-        models = ModelPolicy.for_run(spec, repo)
-        inputs = None if resolved.execution is None else resolved.execution.backends
+        inputs = None if execution is None else execution.backends
         trajectory = artifacts.register_trajectory_output(_absolute(spec.evidence.trajectory_path))
         # The findings export is registered before model work and moves to its private write path.
         if isinstance(spec.mode, FindingsExportMode):
@@ -247,16 +231,11 @@ async def _with_artifacts(
             spec = replace(spec, mode=replace(spec.mode, path=findings.write_path))
         run_artifacts = RunArtifacts(
             artifacts, owner, trajectory, RunWriteCapture(session_id=artifacts.session_id),
-            execution_input=None if inputs is None else inputs.for_backend(models.backend("review")))
+            execution_input=None if inputs is None else inputs.for_backend(resolved.models.backend("review")))
         session = RunSession(spec=spec, repo=repo, work=work, profile=resolved.profile,
-                             backends=BackendPool(models, inputs), github=github, target=target,
+                             backends=BackendPool(resolved.models, inputs), github=github.execution, target=target,
                              artifacts=artifacts, owner=owner)
         return await _run_and_finalize(session, run_artifacts)
-
-
-def _absolute(path: Path | None) -> Path | None:
-    """Anchor a CLI-supplied relative output path on the invocation directory."""
-    return None if path is None else Path(os.path.abspath(path))  # noqa: PTH100 - no symlink resolution
 
 
 async def _dispatch(session: RunSession, run_artifacts: RunArtifacts) -> int:
@@ -271,8 +250,7 @@ async def _dispatch(session: RunSession, run_artifacts: RunArtifacts) -> int:
                                               f"{work.head_sha}. Re-approve the current head.")
         return 1
     if isinstance(spec.mode, FlowMode):
-        flow = cast("FlowMode[RunSession, RunArtifacts]", spec.mode)
-        return await flow.run(session, run_artifacts)
+        return await cast("FlowMode[RunSession, RunArtifacts]", spec.mode).run(session, run_artifacts)
     if (isinstance(spec.mode, FixLoopMode) and spec.branch is None and not spec.worktree
             and work.head_branch is not None and work.head_branch == work.base_branch):
         raise WrongBranchError(

@@ -76,7 +76,7 @@ if TYPE_CHECKING:
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.review_planning import ReviewProgram
     from daydream.review_result import AnalyzedSubject
-    from daydream.run_artifacts import _RunWriteCapture
+    from daydream.run_artifacts import RunWriteCapture
     from daydream.run_session import RunSession
 
 __all__ = ["CommittedReviewRequest", "CommittedReviewResult", "bounded_author_description", "fit_author_context",
@@ -173,7 +173,7 @@ class _Staged:
     program: ReviewProgram
     session: ArtifactSession
     outputs: _Outputs
-    capture: _RunWriteCapture
+    capture: RunWriteCapture
     run_session: RunSession
     recorder: EvidenceRecorder
     diff: str
@@ -289,7 +289,7 @@ class _Run:
     async def _stage(self, lifetime: AsyncExitStack, repo: RepoConfig, spec: RunSpec, profile: ResolvedProfile,
                      settings: Settings) -> _Staged:
         """Capture source, open the artifact session and recorder, and plan the review inside ``lifetime``."""
-        from daydream.run_artifacts import _RunArtifacts, _RunWriteCapture, open_recorder  # noqa: PLC0415
+        from daydream.run_artifacts import RunArtifacts, RunWriteCapture, open_recorder  # noqa: PLC0415
         from daydream.run_session import BackendPool, RunSession  # noqa: PLC0415
 
         request, hosted = self.request, self.hosted
@@ -308,8 +308,8 @@ class _Run:
             else HostedOutputDir(hosted.output_dir)))
         trajectory = session.register_trajectory_output(
             None if hosted is None else hosted.output_dir / RUN_DOCUMENT_NAME)
-        capture = _RunWriteCapture(session_id=run_id)
-        artifacts = _RunArtifacts(session, owner, trajectory, capture, execution_input=self.inputs["discovery"])
+        capture = RunWriteCapture(session_id=run_id)
+        artifacts = RunArtifacts(session, owner, trajectory, capture, execution_input=self.inputs["discovery"])
         subject, diff = self._subject(original, work)
         captured_files = work.captured_source.files if work.captured_source is not None else ()
         diff_path = session.write_review_input(work.repo, Path("committed/diff.patch"), diff)

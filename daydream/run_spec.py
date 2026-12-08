@@ -13,7 +13,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Literal, Never
 
 from daydream.config import PHASE_DEFAULT_EFFORT, PHASE_DEFAULT_MODELS
-from daydream.producer_provenance import RunTelemetryIdentity
 from daydream.repo_config import PhaseSettings, RepoConfig
 
 if TYPE_CHECKING:
@@ -21,6 +20,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.observability.config import ObservabilityConfig
+    from daydream.producer_provenance import RunTelemetryIdentity
     from daydream.review_profile import ResolvedProfile
 
 type Assume = Literal["yes", "no"]
@@ -128,11 +128,9 @@ class FixLoopMode:
 class FlowMode[SessionT = Never, ArtifactsT = Never](ABC):
     """A mode whose orchestrator ships in another package; the runner still owns its workspace and evidence.
 
-    The runner passes its ``RunSession`` and ``RunArtifacts``; those modules import this one, so
-    the parameters default to ``Never`` and each flow annotates its override with the real types.
-    ``flow`` is the recorded label; ``allow_unborn`` admits an unborn checkout; ``models_in_snapshot``
-    keeps the public checkout visible because every model turn runs in the flow's own snapshot.
-    The packaged tables replace the core phase defaults.
+    ``run`` receives the runner's ``RunSession`` and ``RunArtifacts`` (typed ``Never`` here to avoid an
+    import cycle). ``allow_unborn`` admits an unborn checkout; ``models_in_snapshot`` keeps the public
+    checkout visible because every model turn runs in the flow's own snapshot; the tables replace core defaults.
     """
 
     flow: ClassVar[str]
@@ -146,8 +144,7 @@ class FlowMode[SessionT = Never, ArtifactsT = Never](ABC):
         return False
 
     @abstractmethod
-    async def run(self, session: SessionT, run_artifacts: ArtifactsT) -> int:
-        """Run the flow inside the runner-owned session and return its exit code."""
+    async def run(self, session: SessionT, run_artifacts: ArtifactsT) -> int: ...
 
 
 type ReviewMode = LocalReviewMode | PRCommentMode | FindingsExportMode | FixLoopMode
@@ -201,10 +198,6 @@ class EvidenceOptions:
     store_path: Path | None = None
     telemetry: RunTelemetryIdentity | None = None
 
-    def __post_init__(self) -> None:
-        if self.telemetry is not None and not isinstance(self.telemetry, RunTelemetryIdentity):
-            raise TypeError("EvidenceOptions.telemetry must be a RunTelemetryIdentity or None")
-
 
 @dataclass(frozen=True, kw_only=True)
 class Presentation:
@@ -232,17 +225,15 @@ class RunSpec:
 
     @property
     def findings_out(self) -> Path | None:
-        """The commit-bound findings artifact this run writes, if any."""
         return self.mode.path if isinstance(self.mode, FindingsExportMode) else None
 
     @property
     def pinned_pr(self) -> int | None:
-        """The PR number the operator pinned, if any."""
         return self.git.number if isinstance(self.git, PinnedPRTarget) else None
 
     @property
     def branch(self) -> str | None:
-        """The remote branch selected for an ephemeral worktree, if any."""
+        """The remote branch selected for an ephemeral worktree."""
         return None if isinstance(self.git, LocalCheckout) else self.git.branch
 
     @property
