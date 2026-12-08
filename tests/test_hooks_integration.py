@@ -4,7 +4,7 @@ Only the backend seam is mocked; assert delivered findings, sealed evidence and 
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -26,7 +26,7 @@ KEEP_ME = "KEEP_ME"
 DROP_ME = "DROP_ME"
 
 
-def _keep(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _keep(items: list[dict[str, object]]) -> list[dict[str, object]]:
     return [dict(item, description=KEEP_ME) for item in items if item["description"] != DROP_ME]
 
 
@@ -74,7 +74,7 @@ async def test_configured_and_hook_tool_supervisors_conflict_before_any_work(
 ) -> None:
     """The ``[fix.supervisor]`` rule supervisor and a hook supervisor cannot silently compose."""
 
-    def allow(_name: str, _tool_input: Mapping[str, Any], _phase: DaydreamPhase) -> ToolDecision:
+    def allow(_name: str, _tool_input: Mapping[str, object], _phase: DaydreamPhase) -> ToolDecision:
         return ToolDecision(veto=False)
 
     (multi_stack_target / ".daydream.toml").write_text('[fix.supervisor]\nmode = "rules"\n')

@@ -1,8 +1,6 @@
 """Integration tests for the full review-fix-test flow."""
 import asyncio
 import json
-from collections.abc import Callable
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -21,6 +19,9 @@ from tests.harness.stub_backend import StubBackend, install_stub_backend, silenc
 from tests.harness.trajectory import read_trajectory
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
     from tests.harness.fake_gh import FakeGh
 
 
@@ -30,30 +31,21 @@ def _load_trajectory(project: Path, session_id: str) -> dict[str, Any]:
 
 def _remote_ci_phase_end(trajectory: dict[str, Any]) -> dict[str, Any]:
     """Return the single ``remote-ci`` ``phase_end`` event, asserting uniqueness."""
-    remote_ends: list[dict[str, Any]] = [
-        event
-        for event in trajectory["extra"]["phase_events"]
-        if event["phase"] == "remote-ci" and event["event"] == "phase_end"
-    ]
-    assert len(remote_ends) == 1
-    return remote_ends[0]
+    ends: list[dict[str, Any]] = [event for event in trajectory["extra"]["phase_events"]
+                                  if event["phase"] == "remote-ci" and event["event"] == "phase_end"]
+    (end,) = ends
+    return end
 
 
 async def _wait_for_blocked_remote_ci(fake_gh: FakeGh, *, runner_task: asyncio.Task[int]) -> None:
-    waiter = asyncio.create_task(asyncio.to_thread(fake_gh.blocked.wait, 30))
-    try:
-        done, _ = await asyncio.wait({waiter, runner_task}, return_when=asyncio.FIRST_COMPLETED)
-        if runner_task in done:
-            try:
-                result = runner_task.result()
-            except BaseException as exc:
-                raise AssertionError("runner ended before the blocking remote-CI request started") from exc
-            raise AssertionError(f"runner exited {result} before the blocking remote-CI request started")
-        assert await waiter
-    finally:
-        if not waiter.done():
-            fake_gh.blocked.set()
-            await asyncio.gather(waiter, return_exceptions=True)
+    """Return once the remote-CI request blocks; fail if the runner ends first."""
+    waiter = asyncio.ensure_future(asyncio.to_thread(fake_gh.blocked.wait, 30))
+    done, _ = await asyncio.wait({waiter, runner_task}, return_when=asyncio.FIRST_COMPLETED)
+    if runner_task in done:
+        fake_gh.blocked.set()
+        await waiter
+        raise AssertionError(f"runner ended before the blocking remote-CI request started: {runner_task!r}")
+    assert waiter.result()
 
 def _live_deep_dir(workspaces_root: Path) -> Path:
     """Locate the sole active session: remote CI evidence lives in its private tree."""
@@ -61,12 +53,8 @@ def _live_deep_dir(workspaces_root: Path) -> Path:
     assert len(matches) == 1, f"expected exactly one live deep dir, got {matches}"
     return matches[0]
 
-async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
-    tmp_path: Path, workspaces_root: Path, install_backend: Callable[[object], object],
-    make_spec: Callable[..., RunSpec], fake_gh: FakeGh,
-) -> None:
-    """Cancellation releases the in-flight GitHub request before durable operator state; a stale verdict never
-    survives."""
+def _seed_stale_verdict_project(tmp_path: Path, fake_gh: FakeGh) -> tuple[Path, Path]:
+    """Seed a fork-pushed feature branch, its PR identity and a stale remote-CI verdict."""
     project = tmp_path / "remote ci project"
     old_sha = seed_feature_branch(
         project,
@@ -77,14 +65,23 @@ async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
     raw_remote = "https://github.com/fork-user/project.git"
     _git(project, "config", f"url.{remote.resolve().as_uri()}.insteadOf", raw_remote)
     _git(project, "remote", "add", "origin", raw_remote)
-    hook_marker = tmp_path / "pre push hook ran"
     deep = project / ".daydream" / "deep"
     deep.mkdir(parents=True)
     verdict_path = deep / "remote-ci-verdict.json"
     verdict_path.write_text(json.dumps({"session_id": "old-session", "status": "failed"}))
     serve_no_ci_policy(fake_gh)
     seed_pr_identity(fake_gh, head_sha=old_sha)
-    seeder = start_remote_ci_fake(project, fake_gh, hook_marker)
+    return project, verdict_path
+
+
+async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
+    tmp_path: Path, workspaces_root: Path, install_backend: Callable[[object], object],
+    make_spec: Callable[..., RunSpec], fake_gh: FakeGh,
+) -> None:
+    """Cancellation releases the in-flight GitHub request before durable operator state; a stale verdict never
+    survives."""
+    project, verdict_path = _seed_stale_verdict_project(tmp_path, fake_gh)
+    seeder = start_remote_ci_fake(project, fake_gh, tmp_path / "pre push hook ran")
     backend = StubBackend(project)
     backend.review_claims = [{"title": "Add type hints to function", "file": "main.py", "line": 1}]
     backend.fix_edit_line = "# typed\n"
@@ -115,9 +112,7 @@ async def test_runner_remote_ci_cancellation_persists_the_cancelled_verdict(
     trajectory = _load_trajectory(project, verdict["session_id"])
     assert trajectory["session_id"] == verdict["session_id"]
     end = _remote_ci_phase_end(trajectory)
-    assert end["status"] == "cancelled"
-    assert end["reason_code"] == "cancelled"
-    assert end["metadata"]["stop_reason"] == "cancelled"
+    assert (end["status"], end["reason_code"], end["metadata"]["stop_reason"]) == ("cancelled",) * 3
 
 async def test_run_comment_pr_lookup_failure_and_absence_exit_nonzero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_spec: Callable[..., RunSpec], fake_gh: FakeGh,

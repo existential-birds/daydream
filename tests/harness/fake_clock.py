@@ -9,14 +9,18 @@ from __future__ import annotations
 
 import contextlib
 import itertools
-from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 import anyio
-import pytest
 
 from daydream import clock
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    import pytest
 
 
 @dataclass
@@ -47,13 +51,13 @@ class ControlledCancelScopes:
     scopes: list[anyio.CancelScope] = field(default_factory=list)
 
     @contextlib.contextmanager
-    def fail_after(self, delay: float | None, shield: bool = False) -> Iterator[anyio.CancelScope]:
+    def fail_after(self, delay: float | None, *, shield: bool = False) -> Iterator[anyio.CancelScope]:
         with self.move_on_after(delay, shield=shield) as scope:
             yield scope
         if scope.cancelled_caught:
             raise TimeoutError
 
-    def move_on_after(self, delay: float | None, shield: bool = False) -> anyio.CancelScope:
+    def move_on_after(self, delay: float | None, *, shield: bool = False) -> anyio.CancelScope:
         self.delays.append(delay)
         scope = anyio.CancelScope(shield=shield)
         self.scopes.append(scope)
@@ -62,7 +66,7 @@ class ControlledCancelScopes:
 
 def sequential_iso_clock() -> Callable[[], str]:
     """Return a deterministic strictly-increasing ISO-8601 UTC timestamp generator."""
-    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    base = datetime(2026, 1, 1, tzinfo=UTC)
     ticks = itertools.count(1)
     return lambda: (base + timedelta(seconds=next(ticks))).isoformat().replace("+00:00", "Z")
 

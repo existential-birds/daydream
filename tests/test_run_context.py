@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import signal
-from typing import Any
 
+import anyio
 import pytest
 
 from daydream import run_context
+from daydream.agent import console
 from daydream.run_context import (
     InteractionPolicy,
     RunContext,
     active_backends,
+    bind_run_context,
+    current_run_context,
     resolve_run_context,
 )
 from tests.harness.backend import ScriptedBackend
 
 
-class _EqualBackend(ScriptedBackend):
+class _EqualBackend(ScriptedBackend):  # noqa: PLW1641 - deliberately unhashable
     """Unhashable backend that compares equal to every sibling instance."""
 
     def __eq__(self, _other: object) -> bool:
@@ -34,15 +37,14 @@ def test_backend_registration_is_identity_aware_and_reference_counted(monkeypatc
     assert second.policy == InteractionPolicy()
     with first.backend_registration(backend):
         with first.backend_registration(backend):
-            with second.backend_registration(backend):
-                with second.backend_registration(sibling):
-                    assert first.active_backends() == (backend,)
-                    assert first.active_backends()[0] is backend
-                    local = second.active_backends()
-                    process = active_backends()
-                    assert len(local) == len(process) == 2
-                    assert local[0] is process[0] is backend
-                    assert local[1] is process[1] is sibling
+            with second.backend_registration(backend), second.backend_registration(sibling):
+                assert first.active_backends() == (backend,)
+                assert first.active_backends()[0] is backend
+                local = second.active_backends()
+                process = active_backends()
+                assert len(local) == len(process) == 2
+                assert local[0] is process[0] is backend
+                assert local[1] is process[1] is sibling
             assert first.active_backends() == (backend,)
             assert first.active_backends()[0] is backend
             assert active_backends() == (backend,)
@@ -58,8 +60,8 @@ def test_backend_registration_is_identity_aware_and_reference_counted(monkeypatc
         assert run_context.active_backends() == (interrupted,)
         raise KeyboardInterrupt
 
-    class InterruptingRegistry(dict[object, Any]):
-        def __setitem__(self, key: object, value: Any) -> None:
+    class InterruptingRegistry(dict[object, object]):
+        def __setitem__(self, key: object, value: object) -> None:
             super().__setitem__(key, value)
             signal.raise_signal(signal.SIGINT)
 
@@ -76,11 +78,6 @@ def test_backend_registration_is_identity_aware_and_reference_counted(monkeypatc
 
 async def test_overlapping_runs_keep_prompt_and_console_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     """An interactive sibling task cannot enable stdin or disable log redaction for a logged run."""
-    import anyio
-
-    from daydream.agent import console
-    from daydream.run_context import bind_run_context, current_run_context
-
     sentinel = "ghp_" + "x" * 16
     input_calls: list[str] = []
 
@@ -110,6 +107,7 @@ async def test_overlapping_runs_keep_prompt_and_console_policy(monkeypatch: pyte
     assert choices == {"logged": "safe-default", "plain": "interactive-answer"}
     assert input_calls == ["read"]
     output = captured.get()
-    assert f"logged-token={sentinel}" not in output and "logged-token=[REDACTED_API_KEY]" in output
+    assert f"logged-token={sentinel}" not in output
+    assert "logged-token=[REDACTED_API_KEY]" in output
     assert f"plain-token={sentinel}" in output
     assert current_run_context() is None

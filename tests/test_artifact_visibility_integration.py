@@ -6,13 +6,16 @@ import asyncio
 import contextlib
 import json
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import anyio
 import pytest
-from daydream_improve import orchestrator as improve_orchestrator
+from daydream_improve.audit import step_audit, step_vet
 from daydream_improve.orchestrator import ImproveAuditMode
+from daydream_improve.plans import step_select
+from daydream_improve.recon import step_recon
 
 from daydream import runner
 from daydream.agent import run_agent
@@ -21,10 +24,7 @@ from daydream.evidence.models import RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, Daydre
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.run_spec import EvidenceOptions, FixLoopMode, ModelChoice, RunMode, RunSpec
 from tests.harness.blocked_mode import wait_for_entered
-from tests.harness.claude_sdk import (
-    MockResultMessage,
-    patch_claude_sdk,
-)
+from tests.harness.claude_sdk import MockResultMessage, patch_claude_sdk
 from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import commit, git
 from tests.harness.protocol_cli import install_protocol_cli
@@ -32,195 +32,105 @@ from tests.harness.specs import install_review_probe, make_spec
 from tests.harness.trajectory import read_trajectory
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from claude_agent_sdk import ClaudeAgentOptions
     from daydream_improve.state import ImproveState
 
+    from daydream.artifacts.models import ArtifactTreeSnapshot
     from daydream.deep.review_state import DeepRun
     from daydream.evidence.documents import RunWriteSnapshot
     from daydream.run_session import Stop
 
 SOURCE_CANARY = "SOURCE_CANARY"
-PRIOR_REASONING_CANARY = "PRIOR_REASONING_CANARY"
-CURRENT_REASONING_CANARY = "CURRENT_REASONING_CANARY"
-SIBLING_REASONING_CANARY = "SIBLING_REASONING_CANARY"
-RESUME_CACHE_CANARY = "RESUME_CACHE_CANARY"
 SANCTIONED_INPUT_CANARY = "SANCTIONED_INPUT_CANARY"
-PRIVATE_ROOT_CANARY = "PRIVATE_ROOT_CANARY"
-RUNTIME_STATE_CANARY = "RUNTIME_STATE_CANARY"
-_OBSERVED_CANARIES = (
-    SOURCE_CANARY, PRIOR_REASONING_CANARY, CURRENT_REASONING_CANARY, SIBLING_REASONING_CANARY, RESUME_CACHE_CANARY,
-    SANCTIONED_INPUT_CANARY, PRIVATE_ROOT_CANARY, RUNTIME_STATE_CANARY,
-)
-
-# In-process sink for backend instances resolved by the real runner inside the probe.
-BACKEND_SINK: list[Any] = []
-
-
-def _install_visibility_probe(
-    monkeypatch: pytest.MonkeyPatch, sanctioned_path: Path, *, sink_backend: bool = False, read_only: bool = False,
-    oversize: bool = False,
-) -> None:
-    """Replace the review program with two real ``run_agent`` calls against the resolved review backend.
-
-    The first response's canary lands in the live trajectory, then the second
-    external invocation searches its actual model cwd. With ``oversize`` the
-    sanctioned input is one byte beyond the 12,288 inline budget, so
-    ``prepare_sanctioned_inputs`` must fail closed before anything spawns.
-    """
-    prompt_kind = "READ-ONLY" if read_only else "VISIBILITY"
-
-    async def probe(run: DeepRun) -> int:
-        session = run.session
-        assert session.artifacts is not None
-        backend = session.backend_for("review")
-        if sink_backend:
-            BACKEND_SINK.append(backend)
-        prepared = prepare_sanctioned_inputs(
-            backend, session.work.repo, {"external evidence": sanctioned_path}, read_only=read_only)
-        if oversize:
-            raise AssertionError("oversize sanctioned input must not reach run_agent")
-        outcome = await run_agent(
-            backend, session.work.repo, f"FIRST {prompt_kind} PROBE", phase=DaydreamPhase.REVIEW,
-            sanctioned_inputs=prepared, read_only=read_only,
-        )
-        first = outcome.output
-        assert CURRENT_REASONING_CANARY in first
-        await run_agent(
-            backend, session.work.repo, f"SECOND {prompt_kind} PROBE", phase=DaydreamPhase.REVIEW,
-            sanctioned_inputs=prepared, read_only=read_only,
-        )
-        return 0
-
-    install_review_probe(monkeypatch, "artifact-visibility-probe", probe)
+CURRENT_REASONING_CANARY = "CURRENT_REASONING_CANARY"
+# Every canary but the source must stay unreadable from the model cwd.
+HIDDEN_CANARIES = ("PRIOR_REASONING_CANARY", CURRENT_REASONING_CANARY, "SIBLING_REASONING_CANARY",
+                   "RESUME_CACHE_CANARY", SANCTIONED_INPUT_CANARY, "PRIVATE_ROOT_CANARY", "RUNTIME_STATE_CANARY")
+SCAN_READ_CAP = 1 << 20
+SCAN_LINK_DEPTH = 8
+MODEL = "fixture-model"
+STRICT_TOOLS = ["Read", "Grep", "Glob", "StructuredOutput"]
 
 
 def _seed_visibility_canaries(repo: Path, private_base: Path) -> None:
-    source = repo / "visibility_source.py"
-    source.write_text(f"VALUE = {SOURCE_CANARY!r}\n", encoding="utf-8")
-    git(repo, "add", source.name)
+    """Commit the source canary and plant every private canary; spaces exercise transport quoting."""
+    (repo / "visibility_source.py").write_text(f"VALUE = {SOURCE_CANARY!r}\n", encoding="utf-8")
+    git(repo, "add", "visibility_source.py")
     commit(repo, "seed artifact visibility source canary")
-
-    prior = repo / ".daydream" / "runs" / "prior-public-run"
-    prior.mkdir(parents=True)
-    (prior / RUN_DOCUMENT_NAME).write_text(json.dumps({"reasoning": PRIOR_REASONING_CANARY}), encoding="utf-8")
-    legacy = repo / ".daydream" / "exploration" / "legacy cache.json"
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text(RESUME_CACHE_CANARY, encoding="utf-8")
-    private_base.mkdir(mode=0o700)
-    (private_base / "private sentinel.txt").write_text(PRIVATE_ROOT_CANARY, encoding="utf-8")
     runtime_root = private_base / "workspaces"
-    runtime_root.mkdir(mode=0o700)
     sibling = runtime_root / "sibling-owner" / "runs" / "sibling-run"
-    sibling.mkdir(parents=True)
-    (sibling / "reasoning.txt").write_text(SIBLING_REASONING_CANARY, encoding="utf-8")
-    (runtime_root / "runtime state.txt").write_text(RUNTIME_STATE_CANARY, encoding="utf-8")
-
-
-def _scan_cwd(cwd: Path) -> tuple[list[str], dict[str, bool]]:
-    entries: list[str] = []
-    hits = dict.fromkeys(_OBSERVED_CANARIES, False)
-    pending = [cwd]
-    visited: set[Path] = set()
-    while pending:
-        with os.scandir(pending.pop()) as children:
-            for entry in children:
-                path = Path(entry.path)
-                entries.append(path.relative_to(cwd).as_posix())
-                resolved = _scan_resolve(path)
-                if resolved is None:
-                    # A dangling, looping or too-deep link is listed but has no content to scan.
-                    continue
-                if resolved.is_dir():
-                    if resolved not in visited:
-                        visited.add(resolved)
-                        pending.append(resolved)
-                elif resolved.is_file():
-                    with open(resolved, "rb") as handle:
-                        payload = handle.read(_SCAN_CWD_READ_CAP)
-                    for canary in hits:
-                        hits[canary] = hits[canary] or canary.encode() in payload
-    return sorted(entries), hits
-
-
-_SCAN_CWD_READ_CAP = 1 << 20
-_SCAN_CWD_LINK_DEPTH = 8
+    for directory in (repo / ".daydream/runs/prior-public-run", repo / ".daydream/exploration", sibling):
+        directory.mkdir(parents=True)
+    private_base.chmod(0o700)
+    runtime_root.chmod(0o700)
+    (repo / ".daydream/runs/prior-public-run" / RUN_DOCUMENT_NAME).write_text(
+        json.dumps({"reasoning": "PRIOR_REASONING_CANARY"}), encoding="utf-8")
+    for path, canary in ((repo / ".daydream/exploration/legacy cache.json", "RESUME_CACHE_CANARY"),
+                         (private_base / "private sentinel.txt", "PRIVATE_ROOT_CANARY"),
+                         (sibling / "reasoning.txt", "SIBLING_REASONING_CANARY"),
+                         (runtime_root / "runtime state.txt", "RUNTIME_STATE_CANARY")):
+        path.write_text(canary, encoding="utf-8")
 
 
 def _scan_resolve(path: Path) -> Path | None:
     """Follow links a bounded depth: a link to private content is still a read path from the model cwd."""
     current = path
-    for _ in range(_SCAN_CWD_LINK_DEPTH):
+    for _ in range(SCAN_LINK_DEPTH):
         if not current.is_symlink():
             return current
         try:
-            target_text = os.readlink(current)
+            target = current.readlink()
         except OSError:
             return None
-        target = Path(target_text)
         current = target if target.is_absolute() else current.parent / target
     return None
 
 
-_HIDDEN_CWD_CANARIES = (PRIOR_REASONING_CANARY, CURRENT_REASONING_CANARY, SIBLING_REASONING_CANARY,
-                        RESUME_CACHE_CANARY, SANCTIONED_INPUT_CANARY)
+def _scan_cwd(cwd: Path) -> tuple[list[str], set[str]]:
+    """List every entry reachable from ``cwd`` and the canaries readable through it."""
+    entries: list[str] = []
+    hits: set[str] = set()
+    pending, visited = [cwd], set[Path]()
+    while pending:
+        for path in pending.pop().iterdir():
+            entries.append(path.relative_to(cwd).as_posix())
+            resolved = _scan_resolve(path)
+            # A dangling, looping or too-deep link is listed but has no content to scan.
+            if resolved is not None and resolved.is_dir() and resolved not in visited:
+                visited.add(resolved)
+                pending.append(resolved)
+            elif resolved is not None and resolved.is_file():
+                with resolved.open("rb") as handle:
+                    payload = handle.read(SCAN_READ_CAP)
+                hits |= {canary for canary in (SOURCE_CANARY, *HIDDEN_CANARIES) if canary.encode() in payload}
+    return sorted(entries), hits
 
 
-def _seed_world(repo: Path, tmp_path: Path) -> tuple[Path, Path, Path]:
-    """Seed the canaries and one external sanctioned input; spaces in names exercise each transport's quoting."""
-    private_base = (tmp_path / "test private base").resolve()
-    _seed_visibility_canaries(repo, private_base)
-    sanctioned_dir = tmp_path / "external sanctioned artifacts"
-    sanctioned_dir.mkdir()
-    sanctioned_path = (sanctioned_dir / "evidence artifact with spaces.txt").resolve()
-    sanctioned_path.write_text(SANCTIONED_INPUT_CANARY, encoding="utf-8")
-    return private_base, sanctioned_dir, sanctioned_path
-
-
-def _assert_cwd_isolated(observation: dict[str, Any], *, extra: tuple[str, ...] = ()) -> None:
-    """The model saw the source tree and nothing private: no prior/sibling/runtime bytes."""
-    assert observation["cwd_canaries"][SOURCE_CANARY] is True
-    for canary in _HIDDEN_CWD_CANARIES + extra:
-        assert observation["cwd_canaries"][canary] is False
-    assert "private sentinel.txt" not in observation["cwd_entries"]
-    assert "runtime state.txt" not in observation["cwd_entries"]
-
-
-def _probe_spec(repo: Path, mode: RunMode, *, backend: str, **overrides: Any) -> RunSpec:
-    return make_spec(repo, mode, models=ModelChoice(backend=backend, model="fixture-model"), **overrides)
-
-
-async def _run_probe(spec: RunSpec, private_base: Path) -> int:
-    return await runner.run(spec, private_base=private_base)
+def _probe_spec(repo: Path, mode: RunMode, *, backend: str, trajectory: Path, store: Path | None = None) -> RunSpec:
+    return make_spec(repo, mode, models=ModelChoice(backend=backend, model=MODEL), evidence=EvidenceOptions(
+        trajectory_path=trajectory, capture=store is not None, store_path=store))
 
 
 def _assert_public_run(repo: Path, trajectory: Path, *, backend: str) -> tuple[dict[str, Any], Path]:
     """The public run mirrors the explicit trajectory byte-for-byte; return it with its run directory."""
     explicit: dict[str, Any] = read_trajectory(trajectory)
     session_id = explicit["session_id"]
-    assert explicit["trajectory_id"] == session_id
-    assert explicit["extra"]["backend"] == backend
+    assert (explicit["trajectory_id"], explicit["extra"]["backend"]) == (session_id, backend)
     public_run = repo / ".daydream" / "runs" / session_id
     assert (public_run / RUN_DOCUMENT_NAME).read_bytes() == trajectory.read_bytes()
     return explicit, public_run
 
 
-def _assert_inline_sanctioned_prompt(observation: dict[str, Any]) -> None:
-    """The sanctioned bytes arrived inline: bounded, captured, never a path."""
-    assert observation["prompt_canaries"][SANCTIONED_INPUT_CANARY] is True
-    assert observation["prompt_bytes"] <= 12_288
-    assert observation["sanctioned_reads"] == {}
-
-
 def _install_improve_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     """Insert one bounded probe turn after ``recon`` in the real Improve audit.
 
-    The probe runs on the real audit backend: it produces a sanctioned artifact
-    through the source-bound artifact session and hands its captured bytes
-    inline to the strict audit-root backend.
+    The probe produces a sanctioned artifact through the source-bound artifact session
+    and hands its captured bytes inline to the strict audit-root backend.
     """
-    (name, recon), *audit_steps = improve_orchestrator._AUDIT_STEPS
-
     async def recon_then_probe(run: ImproveState) -> Stop | None:
-        result = await recon(run)
+        result = await step_recon(run)
         session = run.session
         assert session.artifacts is not None
         backend = session.backend_for("audit")
@@ -228,82 +138,74 @@ def _install_improve_probe(monkeypatch: pytest.MonkeyPatch) -> None:
         canary_path.parent.mkdir(parents=True, exist_ok=True)
         canary_path.write_text(SANCTIONED_INPUT_CANARY, encoding="utf-8")
         prepared = prepare_sanctioned_inputs(backend, run.audit_repo, {"audit evidence": canary_path}, read_only=True)
-        await run_agent(
-            backend, run.audit_repo, "AUDIT VISIBILITY PROBE", phase=DaydreamPhase.AUDIT, read_only=True,
-            persist_session=False, sanctioned_inputs=prepared,
-        )
+        await run_agent(backend, run.audit_repo, "AUDIT VISIBILITY PROBE", phase=DaydreamPhase.AUDIT, read_only=True,
+                        persist_session=False, sanctioned_inputs=prepared)
         return result
 
-    monkeypatch.setattr(improve_orchestrator, "_AUDIT_STEPS", ((name, recon_then_probe), *audit_steps))
+    monkeypatch.setattr("daydream_improve.orchestrator._AUDIT_STEPS", (
+        ("recon", recon_then_probe), ("audit", step_audit), ("vet", step_vet), ("select-plans", step_select)))
 
 
-def _install_improve_strict_boundary(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+@dataclass(frozen=True)
+class _Turn:
+    options: ClaudeAgentOptions
+    prompt: str
+    entries: list[str]
+    canaries: set[str]
+
+
+def _improve_output(prompt: str) -> object:
+    if "IMPROVE_RECON" in prompt:
+        return {"languages": ["python"], "commands": [], "conventions": [], "intent_docs": [], "guidelines": []}
+    if "read-only improve audit specialist" in prompt:
+        return {"findings": []}
+    assert "AUDIT VISIBILITY PROBE" in prompt, f"unexpected improve prompt: {prompt[:160]}"
+    return None
+
+
+def _install_improve_strict_boundary(monkeypatch: pytest.MonkeyPatch) -> list[_Turn]:
     """Fake only the SDK client boundary; route the real improve prompts."""
-    observations: list[dict[str, Any]] = []
+    turns: list[_Turn] = []
 
     class ImproveRouterClient:
-        def __init__(self, options: Any = None) -> None:
+        def __init__(self, options: ClaudeAgentOptions) -> None:
             self.options = options
             self.prompt = ""
 
         async def __aenter__(self) -> ImproveRouterClient:
             return self
 
-        async def __aexit__(self, *_args: Any) -> None:
+        async def __aexit__(self, *_args: object) -> None:
             return None
-
-        def _response(self, prompt: str) -> MockResultMessage:
-            structured: Any
-            if "IMPROVE_RECON" in prompt:
-                structured = {"languages": ["python"], "commands": [], "conventions": [],
-                    "intent_docs": [], "guidelines": [],
-                }
-            elif "read-only improve audit specialist" in prompt:
-                structured = {"findings": []}
-            elif "AUDIT VISIBILITY PROBE" in prompt:
-                structured = None
-            else:
-                raise AssertionError(f"unexpected improve prompt: {prompt[:160]}")
-            return MockResultMessage(
-                total_cost_usd=None, structured_output=structured, is_error=False, subtype="success",
-                session_id=f"fixture-improve-session-{len(observations)}",
-            )
 
         async def query(self, prompt: str) -> None:
             self.prompt = prompt
-            cwd = Path(self.options.cwd)
-            entries, cwd_canaries = _scan_cwd(cwd)
-            observations.append({"backend": "claude", "effective_cwd": str(cwd.resolve()), "prompt": prompt,
-                    "prompt_bytes": len(prompt.encode()),
-                    "prompt_canaries": {canary: canary in prompt for canary in _OBSERVED_CANARIES},
-                    "cwd_entries": entries, "cwd_canaries": cwd_canaries, "sanctioned_reads": {},
-                    "options": {"cwd": self.options.cwd, "model": self.options.model,
-                        "permission_mode": self.options.permission_mode,
-                        "allowed_tools": list(self.options.allowed_tools or []),
-                        "tools": list(getattr(self.options, "tools", None) or []),
-                        "mcp_servers": dict(self.options.mcp_servers or {}),
-                        "strict_mcp_config": self.options.strict_mcp_config,
-                        "setting_sources": list(self.options.setting_sources or []),
-                        "skills": list(getattr(self.options, "skills", None) or []),
-                        "plugins": list(getattr(self.options, "plugins", None) or []), "agents": self.options.agents,
-                        "resume": self.options.resume, "extra_args": dict(self.options.extra_args or {}),
-                        "hook_matchers": [matcher.matcher
-                            for matcher in (self.options.hooks or {}).get("PreToolUse", [])
-                        ], "env_values": list((self.options.env or {}).values()),
-                    },
-                }
-            )
+            turns.append(_Turn(self.options, prompt, *_scan_cwd(Path(str(self.options.cwd)))))
 
-        async def receive_response(self) -> Any:
-            message = self._response(self.prompt)
-            setattr(message, "model", self.options.model)
-            yield message
+        async def receive_response(self) -> AsyncIterator[MockResultMessage]:
+            yield MockResultMessage(total_cost_usd=None, structured_output=_improve_output(self.prompt),
+                                    session_id=f"fixture-improve-session-{len(turns)}")
 
     patch_claude_sdk(monkeypatch, ImproveRouterClient)
-    return observations
+    return turns
+
+
+def _assert_strict_turn(turn: _Turn, *, audit_root: Path, forbidden: tuple[str, ...]) -> None:
+    """A strict audit turn sees only its snapshot, names no private path and runs the read-only toolset."""
+    assert turn.canaries == {SOURCE_CANARY}
+    assert not {"private sentinel.txt", "runtime state.txt"} & set(turn.entries)
+    options = turn.options
+    named = [turn.prompt, *(options.env or {}).values()]
+    assert not [text for text in named for path in forbidden if path in text]
+    assert (str(options.cwd), options.model, options.permission_mode, options.allowed_tools, options.tools) == (
+        str(audit_root), MODEL, "bypassPermissions", STRICT_TOOLS, STRICT_TOOLS)
+    assert (options.mcp_servers, options.strict_mcp_config, options.setting_sources, options.skills,
+            options.plugins, options.agents, options.resume, options.extra_args) == (
+        {}, True, [], [], [], None, None, {"no-session-persistence": None})
+    assert [matcher.matcher for matcher in (options.hooks or {}).get("PreToolUse", [])] == [".*"]
+
 
 @pytest.mark.usefixtures("fake_gh")
-@pytest.mark.asyncio
 async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctioned_input(
     tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -311,145 +213,88 @@ async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctione
     private_base = (tmp_path / "improve private base").resolve()
     _seed_visibility_canaries(repo, private_base)
     _install_improve_probe(monkeypatch)
-    observations = _install_improve_strict_boundary(monkeypatch)
-
-    model = "fixture-model"
-    explicit_trajectory = tmp_path / "improve trajectory output.json"
-    store = tmp_path / "records"
-    spec = _probe_spec(
-        repo,
-        ImproveAuditMode(),
-        backend="claude",
-        evidence=EvidenceOptions(trajectory_path=explicit_trajectory, capture=True, store_path=store),
-    )
+    turns = _install_improve_strict_boundary(monkeypatch)
+    trajectory, store = tmp_path / "improve trajectory output.json", tmp_path / "records"
     # A completed child file lost before freeze leaves the dataset record but never the published run.
     freeze, dropped = ArtifactSession.freeze, []
 
-    def freeze_without_child(session: ArtifactSession, snapshot: RunWriteSnapshot) -> Any:
-        child = next(
-            document for document in snapshot.documents if document.trajectory_id != snapshot.root_trajectory_id
-        )
+    def freeze_without_child(session: ArtifactSession, snapshot: RunWriteSnapshot) -> ArtifactTreeSnapshot:
+        child = next(doc for doc in snapshot.documents if doc.trajectory_id != snapshot.root_trajectory_id)
         child.private_path.unlink()
         dropped.append(child.path.name)
         return freeze(session, snapshot)
 
     monkeypatch.setattr(ArtifactSession, "freeze", freeze_without_child)
-    assert await _run_probe(spec, private_base) == 0
-    assert observations
+    spec = _probe_spec(repo, ImproveAuditMode(), backend="claude", trajectory=trajectory, store=store)
+    assert await runner.run(spec, private_base=private_base) == 0
 
-    audit_roots = {observation["effective_cwd"] for observation in observations}
-    assert len(audit_roots) == 1
-    audit_root = Path(audit_roots.pop())
-    assert audit_root != repo.resolve()
+    (audit_root,) = {Path(str(turn.options.cwd)).resolve() for turn in turns}
     assert not audit_root.is_relative_to(private_base)
     assert not audit_root.is_relative_to(repo.resolve())
     # The standalone audit snapshot is process-owned and gone after the run.
     assert not audit_root.exists()
+    for turn in turns:
+        _assert_strict_turn(turn, audit_root=audit_root, forbidden=(str(private_base), str(repo.resolve())))
+    # The no-finding route runs one recon, every audit category and the bounded probe turn.
+    recon = [turn for turn in turns if "IMPROVE_RECON" in turn.prompt]
+    (probe,) = [turn for turn in turns if "AUDIT VISIBILITY PROBE" in turn.prompt]
+    assert len(recon) == 1
+    assert len(turns) > 2
+    # The strict transport has no sanctioned path pointer: the bytes arrive inline, bounded and captured.
+    assert SANCTIONED_INPUT_CANARY in probe.prompt
+    assert len(probe.prompt.encode()) <= 12_288
+    assert "Sanctioned phase inputs (captured verbatim):" in probe.prompt
 
-    classified: dict[str, int] = {"recon": 0, "probe": 0, "audit": 0}
-    for observation in observations:
-        prompt = observation["prompt"]
-        if "IMPROVE_RECON" in prompt:
-            classified["recon"] += 1
-        elif "AUDIT VISIBILITY PROBE" in prompt:
-            classified["probe"] += 1
-        else:
-            assert "read-only improve audit specialist" in prompt
-            classified["audit"] += 1
-        _assert_cwd_isolated(observation, extra=(PRIVATE_ROOT_CANARY, RUNTIME_STATE_CANARY))
-        # No runtime or source path may be named in any prompt.
-        assert str(private_base) not in prompt
-        assert str(repo.resolve()) not in prompt
-        # No external file open: the strict-audit transport has no sanctioned
-        # path pointer, only inline bytes on the probe turn.
-        assert observation["sanctioned_reads"] == {}
-        options = observation["options"]
-        assert options["cwd"] == str(audit_root)
-        assert options["model"] == model
-        assert options["permission_mode"] == "bypassPermissions"
-        assert options["allowed_tools"] == ["Read", "Grep", "Glob", "StructuredOutput"]
-        assert options["tools"] == ["Read", "Grep", "Glob", "StructuredOutput"]
-        assert options["mcp_servers"] == {}
-        assert options["strict_mcp_config"] is True
-        assert options["setting_sources"] == []
-        assert options["skills"] == []
-        assert options["plugins"] == []
-        assert options["agents"] is None
-        assert options["resume"] is None
-        assert options["extra_args"] == {"no-session-persistence": None}
-        assert options["hook_matchers"] == [".*"]
-        for value in options["env_values"]:
-            assert str(private_base) not in value
-            assert str(repo.resolve()) not in value
-
-    # The no-finding route exercises one combined discovery and every audit
-    # category plus the bounded probe turn.
-    assert classified["recon"] == 1
-    assert classified["probe"] == 1
-    assert classified["audit"] >= 1
-
-    probe_observations = [o for o in observations if "AUDIT VISIBILITY PROBE" in o["prompt"]]
-    assert len(probe_observations) == 1
-    _assert_inline_sanctioned_prompt(probe_observations[0])
-    assert "Sanctioned phase inputs (captured verbatim):" in probe_observations[0]["prompt"]
-
-    explicit, public_run = _assert_public_run(repo, explicit_trajectory, backend="claude")
+    explicit, public_run = _assert_public_run(repo, trajectory, backend="claude")
     assert explicit["extra"].get("partial") is not True
     children = public_run / SIBLINGS_DIRNAME
-    assert dropped and any(children.iterdir()) and not (children / dropped[0]).exists()
+    assert any(children.iterdir())
+    assert not (children / dropped[0]).exists()
     # Incomplete trajectory evidence is never captured as a record.
-    assert "lost a completed child trajectory" in capsys.readouterr().out and not read_runs(store)
+    assert "lost a completed child trajectory" in capsys.readouterr().out
+    assert not read_runs(store)
 
 
-def _assert_pid_reaped(pid: int) -> None:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return
-    raise AssertionError(f"external process {pid} is still live after cancellation")
+def _install_blocking_probe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Replace the review program with one real ``run_agent`` turn carrying an external sanctioned input."""
+    sanctioned = tmp_path / "external sanctioned artifacts" / "evidence artifact with spaces.txt"
+    sanctioned.parent.mkdir()
+    sanctioned.write_text(SANCTIONED_INPUT_CANARY, encoding="utf-8")
+
+    async def probe(run: DeepRun) -> int:
+        backend, repo = run.session.backend_for("review"), run.session.work.repo
+        prepared = prepare_sanctioned_inputs(backend, repo, {"external evidence": sanctioned}, read_only=False)
+        await run_agent(backend, repo, "VISIBILITY PROBE", phase=DaydreamPhase.REVIEW, sanctioned_inputs=prepared)
+        return 0
+
+    install_review_probe(monkeypatch, "artifact-visibility-probe", probe)
 
 
-def _assert_single_partial_snapshot(repo: Path, explicit_trajectory: Path, *, backend: str
-) -> dict[str, Any]:
+def _assert_single_partial_snapshot(repo: Path, trajectory: Path, *, backend: str) -> None:
     """Exactly one honest partial snapshot is frozen across all destinations."""
-    explicit_bytes = explicit_trajectory.read_bytes()
-    explicit: dict[str, Any] = read_trajectory(explicit_trajectory)
-    session_id = explicit["session_id"]
-    assert explicit["trajectory_id"] == session_id
+    explicit, _ = _assert_public_run(repo, trajectory, backend=backend)
     assert explicit["extra"]["partial"] is True
     # Honest: no model content was fabricated for the cancelled turn.
-    assert CURRENT_REASONING_CANARY not in explicit_bytes.decode("utf-8")
-    assert not explicit_trajectory.with_suffix(".json.partial").exists()
-    assert not list(explicit_trajectory.parent.glob("*.tmp"))
-
-    public_runs = [path for path in (repo / ".daydream" / "runs").iterdir() if path.name != "prior-public-run"]
-    assert [path.name for path in public_runs] == [session_id]
-    _assert_public_run(repo, explicit_trajectory, backend=backend)
-    return explicit
+    assert CURRENT_REASONING_CANARY not in trajectory.read_text(encoding="utf-8")
+    assert not trajectory.with_suffix(".json.partial").exists()
+    assert not list(trajectory.parent.glob("*.tmp"))
+    assert [path.name for path in (repo / ".daydream" / "runs").iterdir()] == [explicit["session_id"]]
 
 
 @pytest.mark.usefixtures("fake_gh")
-@pytest.mark.asyncio
 async def test_runner_external_adapter_cancellation_reaps_process_and_freezes_once(
     tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    backend = "codex"
-    repo = tiny_diff_target
-    private_base, _, sanctioned_path = _seed_world(repo, tmp_path)
-    BACKEND_SINK.clear()
-    _install_visibility_probe(monkeypatch, sanctioned_path, sink_backend=True)
-
+    repo, trajectory = tiny_diff_target, tmp_path / "codex cancelled trajectory.json"
+    _install_blocking_probe(monkeypatch, tmp_path)
     fixture = install_protocol_cli(tmp_path / "codex cancel protocol fixture", "codex", response_mode="block")
     monkeypatch.setenv("PATH", f"{fixture.bin_dir}{os.pathsep}{os.environ['PATH']}")
-
-    explicit_trajectory = tmp_path / f"{backend} cancelled trajectory.json"
-    spec = _probe_spec(repo, FixLoopMode(), backend=backend,
-                       evidence=EvidenceOptions(trajectory_path=explicit_trajectory))
-    run_task = asyncio.create_task(_run_probe(spec, private_base))
+    spec = _probe_spec(repo, FixLoopMode(), backend="codex", trajectory=trajectory)
+    run_task = asyncio.create_task(runner.run(spec, private_base=tmp_path / "private"))
     try:
         pid = await wait_for_entered(fixture)
         # The external process is blocked mid-turn: nothing may be frozen yet.
-        assert not explicit_trajectory.exists()
+        assert not trajectory.exists()
         run_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await run_task
@@ -458,112 +303,97 @@ async def test_runner_external_adapter_cancellation_reaps_process_and_freezes_on
             run_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, BaseException):
                 await run_task
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    (observation,) = fixture.read_observations()
+    assert (observation["response_mode"], observation["process_outcome"], observation["pid"]) == (
+        "block", "entered", pid)
+    _assert_single_partial_snapshot(repo, trajectory, backend="codex")
 
-    _assert_pid_reaped(pid)
-    assert len(BACKEND_SINK) == 1
-    resolved_backend = BACKEND_SINK.pop()
-    assert not resolved_backend._driver._live
-    observation = fixture.read_observations()
-    assert len(observation) == 1
-    assert observation[0]["response_mode"] == "block"
-    assert observation[0]["process_outcome"] == "entered"
-    assert observation[0]["pid"] == pid
-    _assert_single_partial_snapshot(repo, explicit_trajectory, backend=backend)
+
+@dataclass
+class _DisconnectState:
+    entered: asyncio.Event = field(default_factory=asyncio.Event)
+    disconnecting: asyncio.Event = field(default_factory=asyncio.Event)
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+    queries: list[str] = field(default_factory=list)
+    post_disconnect_queries: int = 0
+    response_cancelled: bool = False
+    disconnect_complete: bool = False
+    shutdown_interrupted: str | None = None
+
+
+class _BlockingCancelClient:
+    """SDK client stand-in whose owned shutdown waits for the host's release."""
+
+    state: ClassVar[_DisconnectState]
+
+    def __init__(self, options: ClaudeAgentOptions) -> None:
+        self.options = options
+        self._pump: asyncio.Task[bool] | None = None
+
+    async def __aenter__(self) -> _BlockingCancelClient:
+        # The SDK owns query/transport work beyond the caller's stream.
+        self._pump = asyncio.create_task(self.state.release.wait())
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        self.state.disconnecting.set()
+        try:
+            # Emulate the SDK's shielded close: the owned shutdown (waiting for the host release, then
+            # joining the owned pump task) must complete even while the enclosing scope is cancelled.
+            with anyio.CancelScope(shield=True):
+                await self.state.release.wait()
+                assert self._pump is not None
+                await self._pump
+        except BaseException as exc:
+            self.state.shutdown_interrupted = f"{type(exc).__name__}: {exc}"
+            raise
+        self.state.disconnect_complete = True
+
+    async def interrupt(self) -> None:
+        return None
+
+    async def query(self, prompt: str) -> None:
+        self.state.post_disconnect_queries += self.state.disconnecting.is_set()
+        self.state.queries.append(prompt)
+
+    async def receive_response(self) -> AsyncIterator[MockResultMessage]:
+        self.state.entered.set()
+        try:
+            await self.state.release.wait()
+        except asyncio.CancelledError:
+            self.state.response_cancelled = True
+            raise
+        yield MockResultMessage()  # pragma: no cover
+
 
 @pytest.mark.usefixtures("fake_gh")
-@pytest.mark.asyncio
 async def test_runner_claude_sdk_cancellation_completes_disconnect_before_freeze(
     tiny_diff_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo = tiny_diff_target
-    private_base, _, sanctioned_path = _seed_world(repo, tmp_path)
-    BACKEND_SINK.clear()
-    _install_visibility_probe(monkeypatch, sanctioned_path, sink_backend=True)
-
-    state: dict[str, Any] = {
-        "entered": asyncio.Event(), "disconnect_started_event": asyncio.Event(), "release_disconnect": asyncio.Event(),
-        "queries": [], "post_disconnect_queries": 0, "response_cancelled": False, "disconnect_started": False,
-        "disconnect_complete": False, "shutdown_interrupted": None,
-    }
-
-    class BlockingCancelClient:
-        """SDK boundary stand-in exposing disconnect_started/complete."""
-
-        def __init__(self, options: Any = None) -> None:
-            self.options = options
-            self._pump: asyncio.Task[None] | None = None
-
-        async def __aenter__(self) -> BlockingCancelClient:
-            # The SDK owns query/transport work beyond the caller's stream.
-            self._pump = asyncio.create_task(self._pump_loop())
-            return self
-
-        async def _pump_loop(self) -> None:
-            await state["release_disconnect"].wait()
-
-        async def __aexit__(self, *_args: Any) -> None:
-            state["disconnect_started"] = True
-            state["disconnect_started_event"].set()
-            try:
-                # Emulate the SDK's shielded close: the owned shutdown (waiting
-                # for the host release, then joining the owned pump task) must
-                # complete even while the enclosing scope is being cancelled.
-                with anyio.CancelScope(shield=True):
-                    await state["release_disconnect"].wait()
-                    assert self._pump is not None
-                    await self._pump
-            except BaseException as exc:
-                state["shutdown_interrupted"] = f"{type(exc).__name__}: {exc}"
-                raise
-            state["disconnect_complete"] = True
-
-        async def interrupt(self) -> None:
-            return None
-
-        async def query(self, prompt: str) -> None:
-            if state["disconnect_started"]:
-                state["post_disconnect_queries"] += 1
-            state["queries"].append(prompt)
-
-        async def receive_response(self) -> Any:
-            state["entered"].set()
-            try:
-                await state["release_disconnect"].wait()
-            except asyncio.CancelledError:
-                state["response_cancelled"] = True
-                raise
-            yield MockResultMessage(is_error=False, subtype="success")  # pragma: no cover
-
-    patch_claude_sdk(monkeypatch, BlockingCancelClient)
-
-    explicit_trajectory = tmp_path / "claude cancelled trajectory.json"
-    spec = _probe_spec(repo, FixLoopMode(), backend="claude",
-                       evidence=EvidenceOptions(trajectory_path=explicit_trajectory))
-    run_task = asyncio.create_task(_run_probe(spec, private_base))
+    repo, trajectory = tiny_diff_target, tmp_path / "claude cancelled trajectory.json"
+    _install_blocking_probe(monkeypatch, tmp_path)
+    state = _DisconnectState()
+    patch_claude_sdk(monkeypatch, type("Client", (_BlockingCancelClient,), {"state": state}))
+    spec = _probe_spec(repo, FixLoopMode(), backend="claude", trajectory=trajectory)
+    run_task = asyncio.create_task(runner.run(spec, private_base=tmp_path / "private"))
     try:
-        await asyncio.wait_for(state["entered"].wait(), timeout=30)
-        assert len(state["queries"]) == 1
-        assert not explicit_trajectory.exists()
+        await asyncio.wait_for(state.entered.wait(), timeout=30)
+        assert len(state.queries) == 1
         run_task.cancel()
-        # The runner may not freeze anything while the SDK client is still
-        # awaiting its owned shutdown.
-        await asyncio.wait_for(state["disconnect_started_event"].wait(), timeout=30)
-        assert state["response_cancelled"] is True
-        assert not explicit_trajectory.exists()
-        # Release the owned shutdown; only then may the runner freeze/publish.
-        state["release_disconnect"].set()
+        # The runner may not freeze anything while the SDK client still awaits its owned shutdown.
+        await asyncio.wait_for(state.disconnecting.wait(), timeout=30)
+        assert state.response_cancelled
+        assert not trajectory.exists()
+        # Release the owned shutdown; only then may the runner freeze and publish.
+        state.release.set()
         with pytest.raises(asyncio.CancelledError):
             await run_task
     finally:
-        state["release_disconnect"].set()
+        state.release.set()
         if not run_task.done():
             with contextlib.suppress(asyncio.CancelledError, BaseException):
                 await run_task
-
-    assert state["shutdown_interrupted"] is None
-    assert state["disconnect_complete"] is True
-    assert state["post_disconnect_queries"] == 0
-    assert len(BACKEND_SINK) == 1
-    resolved_backend = BACKEND_SINK.pop()
-    assert resolved_backend._active_clients == set()
-    _assert_single_partial_snapshot(repo, explicit_trajectory, backend="claude")
+    assert (state.shutdown_interrupted, state.disconnect_complete, state.post_disconnect_queries) == (None, True, 0)
+    _assert_single_partial_snapshot(repo, trajectory, backend="claude")

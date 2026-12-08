@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal, Never
 
 from daydream.config import PHASE_DEFAULT_EFFORT, PHASE_DEFAULT_MODELS
 from daydream.producer_provenance import RunTelemetryIdentity
@@ -40,9 +40,6 @@ class Unattended:
     """Never prompt: each gate takes ``assume`` or its safe default."""
 
     assume: Assume | None = None
-
-
-type InteractionMode = Interactive | Unattended
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -86,9 +83,6 @@ class NoArchive:
     """Keep run evidence in private storage only."""
 
 
-type ArchiveMode = DumpBundle | NoArchive
-
-
 @dataclass(frozen=True)
 class PinnedRepo:
     """Record and publish against ``owner/repo``, never discovering another."""
@@ -98,15 +92,12 @@ class PinnedRepo:
 
 @dataclass(frozen=True)
 class DiscoverRepo:
-    """After session authentication, ask gh for the base repository and the branch's open PR (the CLI)."""
+    """After session authentication, ask GitHub for the base repository and the branch's open PR (the CLI)."""
 
 
 @dataclass(frozen=True)
 class LocalRepo:
     """Resolve provenance from the local checkout only, without remote discovery (embedders)."""
-
-
-type RepoProvenance = PinnedRepo | DiscoverRepo | LocalRepo
 
 
 @dataclass(frozen=True)
@@ -134,12 +125,14 @@ class FixLoopMode:
     copy: tuple[Path, ...] = ()
 
 
-class FlowMode(ABC):
+class FlowMode[SessionT = Never, ArtifactsT = Never](ABC):
     """A mode whose orchestrator ships in another package; the runner still owns its workspace and evidence.
 
-    ``flow`` is the recorded flow label. ``allow_unborn`` admits an unborn checkout, and
-    ``models_in_snapshot`` keeps the public checkout visible because every model turn runs
-    in the flow's own snapshot. The packaged tables stand in for the core phase defaults.
+    The runner passes its ``RunSession`` and ``RunArtifacts``; those modules import this one, so
+    the parameters default to ``Never`` and each flow annotates its override with the real types.
+    ``flow`` is the recorded label; ``allow_unborn`` admits an unborn checkout; ``models_in_snapshot``
+    keeps the public checkout visible because every model turn runs in the flow's own snapshot.
+    The packaged tables replace the core phase defaults.
     """
 
     flow: ClassVar[str]
@@ -153,12 +146,8 @@ class FlowMode(ABC):
         return False
 
     @abstractmethod
-    async def run(self, session: Any, run_artifacts: Any) -> int:  # noqa: ANN401 - see below
-        """Run the flow inside the runner-owned session and return its exit code.
-
-        The runner passes its ``RunSession`` and run artifacts. Those modules import this one, so
-        the parameters stay unnamed here and each flow annotates its override with the real types.
-        """
+    async def run(self, session: SessionT, run_artifacts: ArtifactsT) -> int:
+        """Run the flow inside the runner-owned session and return its exit code."""
 
 
 type ReviewMode = LocalReviewMode | PRCommentMode | FindingsExportMode | FixLoopMode
@@ -233,13 +222,13 @@ class RunSpec:
     mode: RunMode = field(default_factory=LocalReviewMode)
     target: Path | None = None
     git: GitTarget = field(default_factory=LocalCheckout)
-    interaction: InteractionMode = field(default_factory=Interactive)
+    interaction: Interactive | Unattended = field(default_factory=Interactive)
     models: ModelChoice = field(default_factory=ModelChoice)
     review: ReviewOptions = field(default_factory=ReviewOptions)
     evidence: EvidenceOptions = field(default_factory=EvidenceOptions)
-    archive: ArchiveMode = field(default_factory=NoArchive)
+    archive: DumpBundle | NoArchive = field(default_factory=NoArchive)
     presentation: Presentation = field(default_factory=Presentation)
-    github: RepoProvenance = field(default_factory=LocalRepo)
+    github: PinnedRepo | DiscoverRepo | LocalRepo = field(default_factory=LocalRepo)
 
     @property
     def findings_out(self) -> Path | None:
@@ -255,6 +244,11 @@ class RunSpec:
     def branch(self) -> str | None:
         """The remote branch selected for an ephemeral worktree, if any."""
         return None if isinstance(self.git, LocalCheckout) else self.git.branch
+
+    @property
+    def worktree(self) -> bool:
+        """Whether the operator forced an ephemeral worktree without naming a branch."""
+        return not isinstance(self.git, BranchTarget) and self.git.worktree
 
 
 @dataclass(frozen=True)

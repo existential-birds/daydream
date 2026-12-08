@@ -1,38 +1,37 @@
-"""Fix Gate Cleanup And Precision."""
+"""Gate prompts, report cleanup and distinct Git-timeout reporting."""
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+from dataclasses import replace
+from io import StringIO
+from typing import TYPE_CHECKING
 
 import pytest
+from rich.console import Console
 
 from daydream.config import REVIEW_OUTPUT_FILE
+from daydream.deep.orchestrator import perform_cleanup
 from daydream.git.models import GitTimeoutError
 from daydream.git.repo import GitRepo
-from tests.test_deep_orchestrator import (
-    _force_interactive,
-    _install_stub_backend,
-    _run_deep,
-    _silence,
-)
+from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
+from daydream.run_spec import FixLoopMode, Presentation
+from tests.harness.git_helpers import commit, git, init_repo, work_context
+from tests.harness.specs import make_deep_run, make_session, make_spec
+from tests.test_deep_orchestrator import _force_interactive, _install_stub_backend, _run_deep, _silence
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_closed_stdin_resolves_a_gate_prompt_to_its_safe_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """EOF at an interactive gate (closed stdin) is caught and resolves to the default, never a crash."""
-    from io import StringIO
+    answers: list[str | BaseException] = [EOFError("simulated closed stdin"), "", "y"]
 
-    from rich.console import Console
-
-    from daydream.run_context import resolve_run_context
-
-    answers: list[Any] = [EOFError("simulated closed stdin"), "", "y"]
-
-    def scripted_input(*_a: Any, **_kw: Any) -> str:
+    def scripted_input(*_a: object) -> str:
         answer = answers.pop(0)
         if isinstance(answer, BaseException):
             raise answer
-        return str(answer)
+        return answer
 
     monkeypatch.setattr("builtins.input", scripted_input)
     output = StringIO()
@@ -43,18 +42,8 @@ def test_closed_stdin_resolves_a_gate_prompt_to_its_safe_default(monkeypatch: py
     assert "stdin closed (EOF)" in output.getvalue()
 
 
-async def test_cleanup_removes_the_review_report_only_when_enabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_cleanup_removes_the_review_report_only_when_enabled(tmp_path: Path) -> None:
     """Explicit cleanup flags win; otherwise the run policy decides, and unattended runs keep the report."""
-    from dataclasses import replace
-
-    from daydream.deep.orchestrator import perform_cleanup
-    from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
-    from daydream.run_spec import FixLoopMode, Presentation
-    from tests.harness.git_helpers import commit, git, init_repo, work_context
-    from tests.harness.specs import make_deep_run, make_session, make_spec
-
     repo = tmp_path / "cleanup"
     init_repo(repo)
     (repo / "a.py").write_text("A = 1\n")
@@ -79,21 +68,13 @@ async def test_deep_run_reports_persistent_git_timeout_distinctly(
     _force_interactive(monkeypatch)
     _install_stub_backend(monkeypatch, multi_stack_target)
 
-
-    def always_timeout(*args: Any, **kwargs: Any) -> str:
+    def always_timeout(*_args: object, **_kwargs: object) -> str:
         raise GitTimeoutError("git diff main...HEAD timed out after 30s (3 attempts)")
 
     monkeypatch.setattr(GitRepo, "diff", always_timeout)
-
-    errors: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        "daydream.deep.orchestrator.print_error", lambda console, title, msg, *a, **_kw: errors.append((title, msg)),
-    )
-
-    exit_code = await _run_deep(multi_stack_target)
-
-    # Aborts with the timeout-specific title, NOT the misleading base-branch error.
-    assert exit_code == 1
-    titles = [t for t, _ in errors]
-    assert "Git Timeout" in titles, f"expected a distinct Git Timeout error, got {errors!r}"
-    assert "Git Error" not in titles, f"a timeout was misreported as the generic base-branch error: {errors!r}"
+    errors: list[str] = []
+    monkeypatch.setattr("daydream.deep.orchestrator.print_error", lambda _c, title, *_a: errors.append(title))
+    assert await _run_deep(multi_stack_target) == 1
+    # The timeout-specific title, never the misleading base-branch error.
+    assert "Git Timeout" in errors
+    assert "Git Error" not in errors

@@ -1,7 +1,7 @@
 """Shared model/effort defaults, budgets, artifact names, and rendering limits.
 
-PHASE_DEFAULT_MODELS and PHASE_DEFAULT_EFFORT map backend names to phase-keyed
-values. Flow modes supply their own phase tables, so this module holds only core defaults.
+PHASE_DEFAULT_MODELS and PHASE_DEFAULT_EFFORT map backend names to phase-keyed values.
+Flow modes supply their own phase tables, so this module holds only core defaults.
 """
 
 from __future__ import annotations
@@ -12,104 +12,61 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-# Default model ids — single source of truth. Resolved by ``create_backend`` only
-# when no explicit override is supplied. Every other layer takes ``model: str``
-# as required and does no fallback of its own.
+# Default model ids, resolved by ``create_backend`` only when no override is supplied.
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 DEFAULT_CODEX_MODEL = "gpt-6.1-sol"
 DEFAULT_PI_MODEL = "deepseek/deepseek-v4-flash-0731"
 DEFAULT_SYSTEM1_MODEL = "typesafe/jev-1.13"
 
-# Caps the 1.5–5h time tail from a single unbounded run_agent turn (issue #169).
+# Caps the 1.5-5h time tail from a single unbounded run_agent turn (issue #169).
 DEFAULT_WALL_BUDGET_S = 1800.0
-
-
 # Base cumulative tool calls for one review: discovery and its challenge share them (#1762).
 REVIEWER_TOOL_CALL_BUDGET = 120
-
-# Batches one base allowance covers: committed review scales its allowance by one per this
+# Batches one base allowance covers; committed review scales its allowance by one per this
 # many planned batches and holds at most this many in one conversation: docs/runtime.md.
 REVIEWER_BATCHES_PER_ALLOWANCE = 4
-
-# Allow target test suites more wall time than ordinary turns while bounding hangs.
+# Target test suites get more wall time than ordinary turns while hangs stay bounded.
 TEST_WALL_BUDGET_S = 3600.0
-
-# Fixed shielded cleanup grace after deadline expiry. Hanging backend teardown
-# must neither extend the budget indefinitely nor discard captured partial results.
+# Fixed shielded cleanup grace after deadline expiry: hanging teardown neither extends the
+# budget indefinitely nor discards captured partial results.
 BUDGET_CLEANUP_GRACE_S = 10.0
-
-# Open the run-scoped circuit after consecutive retryable failures; admit one
-# probe after the interval. Keep this fixed interval below maximum backoff
-# so coordinated recovery cannot lag a single retry ladder.
+# The run-scoped circuit opens after consecutive retryable failures and admits one probe per
+# interval, kept below maximum backoff so coordinated recovery cannot lag a single retry ladder.
 RETRY_CIRCUIT_FAILURE_THRESHOLD = 3
 RETRY_CIRCUIT_PROBE_INTERVAL_S = 30.0
-
-# Bound cumulative fix cost/time per file group across all turns and retries.
-# Thread the group deadline into each call for mid-call enforcement; configurable
-# through [tool.daydream].
-DEFAULT_GROUP_MAX_WALL_S = 600.0  # 10 min of wall-clock across one file group
-DEFAULT_GROUP_MAX_SERIAL_ITEMS = 6  # max per-finding fix calls in one group
-
-# Wall ceiling for one bounded repair turn after a failing test run; overridable
-# through [fix] repair_execution_wall_s.
+# Cumulative fix wall time and per-finding calls per file group across all turns and retries
+# ([fix] in repository policy); the group deadline is threaded into each call.
+DEFAULT_GROUP_MAX_WALL_S = 600.0
+DEFAULT_GROUP_MAX_SERIAL_ITEMS = 6
+# Wall ceiling for one bounded repair turn after a failing test run ([fix] repair_execution_wall_s).
 DEFAULT_REPAIR_EXECUTION_WALL_S = 1800.0
-
-# Finished runs kept per workspace, the closing run included, both under ~/.daydream/workspaces
-# and in the checkout's .daydream/runs/; retention is docs/runtime.md#artifacts-and-recovery.
-# Overridable through [tool.daydream] retained_runs (a positive count).
+# Finished runs kept per workspace, the closing run included, in private storage and the checkout's
+# .daydream/runs/ (retained_runs); retention is docs/runtime.md#artifacts-and-recovery.
 DEFAULT_RETAINED_RUNS = 10
 
-
-# Phase model fallback after explicit CLI/file resolution. Define shared phase
-# tiers once so backends cannot drift when a phase is added. Pi is absent because
-# PiBackend first honors Pi's own settings, then DEFAULT_PI_MODEL.
-_MODEL_PHASE_TIERS = (
-    ("fix", "test", "verify"),
-    ("review", "arbiter"),
-)
+# Phase model fallback after explicit CLI/file resolution. Pi is absent: PiBackend honors
+# Pi's own settings, then DEFAULT_PI_MODEL.
+_CLAUDE_EDIT_MODEL = "claude-sonnet-5-5"
 PHASE_DEFAULT_MODELS: dict[str, dict[str, str]] = {
-    backend: {phase: model for phases, model in zip(_MODEL_PHASE_TIERS, models, strict=True) for phase in phases}
-    for backend, models in {
-        "claude": ("claude-sonnet-5-5", DEFAULT_CLAUDE_MODEL),
-        "codex": (DEFAULT_CODEX_MODEL, DEFAULT_CODEX_MODEL),
-    }.items()
+    "claude": {"fix": _CLAUDE_EDIT_MODEL, "test": _CLAUDE_EDIT_MODEL, "verify": _CLAUDE_EDIT_MODEL,
+               "review": DEFAULT_CLAUDE_MODEL, "arbiter": DEFAULT_CLAUDE_MODEL},
+    "codex": dict.fromkeys(("fix", "test", "verify", "review", "arbiter"), DEFAULT_CODEX_MODEL),
 }
 
-
-# Lowest-precedence reasoning effort; missing backend/phase entries leave the
-# driver's ambient default. Each backend forwards through its native effort knob.
-
-# GPT-6.1 Sol defaults to medium: use it for bounded review and judgment work,
-# low for mechanical work, and high for arbitration. Explicit pins can raise effort;
-# xhigh needs measured benefit to justify its extra cost. Pi and Claude phases keep
-# the effort their own native settings give.
+# Lowest-precedence reasoning effort; a missing entry leaves the backend's native default.
+# GPT-6.1 Sol defaults to medium for bounded review and judgment work and high for arbitration;
+# xhigh needs measured benefit to justify its cost. Pi and Claude keep their native settings.
 PHASE_DEFAULT_EFFORT: dict[str, dict[str, str]] = {
-    "codex": {
-        "fix": "medium",
-        "test": "medium",
-        "verify": "medium",
-        "review": "medium",
-        "arbiter": "high",
-    },
+    "codex": {"fix": "medium", "test": "medium", "verify": "medium", "review": "medium", "arbiter": "high"},
 }
 
-# Output file for review results
 REVIEW_OUTPUT_FILE = ".review-output.md"
 
-
 # Bot setup names shared with workflow templates; packaging tests guard drift.
-SETUP_SECRET_NAMES: tuple[str, ...] = (
-    "DAYDREAM_APP_ID",
-    "DAYDREAM_APP_PRIVATE_KEY",
-    "ANTHROPIC_API_KEY",
-)
+SETUP_SECRET_NAMES: tuple[str, ...] = ("DAYDREAM_APP_ID", "DAYDREAM_APP_PRIVATE_KEY", "ANTHROPIC_API_KEY")
 BOT_HANDLE_VAR: str = "DAYDREAM_BOT_HANDLE"
 APP_PERMISSIONS: dict[str, str] = {
-    "pull_requests": "write",
-    "issues": "write",
-    "contents": "read",
-    "metadata": "read",
-    "actions": "write",
+    "pull_requests": "write", "issues": "write", "contents": "read", "metadata": "read", "actions": "write",
 }
 
 

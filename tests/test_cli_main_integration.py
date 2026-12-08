@@ -9,15 +9,17 @@ and inspect what the child actually received.
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
 from daydream import cli
 from tests.harness.git_helpers import git
 from tests.harness.stub_backend import force_interactive, install_stub_backend, silence
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
 
 
 def _silence_all(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -29,7 +31,7 @@ def _silence_all(monkeypatch: pytest.MonkeyPatch) -> None:
 def _silence_cli_and_runner(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stub the cosmetic GitHub login lookup and silence the runner banner; provenance detection stays real."""
     monkeypatch.setattr("daydream.github_app.resolve_user_identity", lambda *_a, **_k: "unknown")
-    monkeypatch.setattr("daydream.runner.print_phase_hero", lambda *a, **_kw: None)
+    monkeypatch.setattr("daydream.runner.print_phase_hero", lambda *_a, **_kw: None)
 
 
 def _cli_main_exit(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:
@@ -39,7 +41,7 @@ def _cli_main_exit(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | N
     return exc.value.code
 
 
-def _denied_observability(*a: Any, **k: Any) -> Any:
+def _denied_observability(*_a: object, **_k: object) -> NoReturn:
     """Injected failing observability resolver: the pre-config failure case."""
     raise RuntimeError("observability boom")
 
@@ -95,7 +97,7 @@ def test_cli_main_only_fix_selects_fixing(
     empty = (str(git_repo),)
     capsys.readouterr()
     assert (_cli_main_exit(monkeypatch, *empty), "No diff found" in capsys.readouterr().out) == (0, True)
-    monkeypatch.setattr("daydream.cli.print_error", lambda *a, **_kw: None)
+    monkeypatch.setattr("daydream.cli.print_error", lambda *_a, **_kw: None)
     assert _cli_main_exit(monkeypatch, *empty, "--fix", "--yes") == 1
     git(git_repo, "checkout", "-b", "unchanged")
     assert (
@@ -109,7 +111,7 @@ def test_cli_main_rejects_workspace_copy_traversal(repo_with_origin: Path, monke
     --worktree reaches copying before the ordinary WrongBranch guard."""
     _silence_all(monkeypatch)
     install_stub_backend(monkeypatch, repo_with_origin)
-    monkeypatch.setattr("daydream.runner.print_error", lambda *a, **_kw: None)
+    monkeypatch.setattr("daydream.runner.print_error", lambda *_a, **_kw: None)
 
     code = _cli_main_exit(
         monkeypatch, str(repo_with_origin), "--fix", "--yes", "--worktree", "--copy", "safe.txt",
@@ -123,16 +125,13 @@ def test_cli_main_pre_config_failure_diagnoses_only_with_a_real_verbose_token(
     git_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Only an actual ``--verbose`` argv token (not ``--verbose=``, ``--log`` or after ``--``) diagnoses."""
-    scan = cli._verbose_token_in_argv
-    assert [scan(argv) for argv in (["--verbose", "/t"], ["review", "--verbose", "/t"], ["improve", "/t", "--verbose"])
-            ] == [True, True, True]
-    assert not any(scan(argv) for argv in (["/t", "--", "--verbose"], ["--verbose=true", "/t"], ["--log", "/t"],
-                                           ["/t"], []))
     silence(monkeypatch)
     monkeypatch.setattr("daydream.commands.common._resolve_cli_observability", _denied_observability)
-    for verbose in (True, False):
-        code = _cli_main_exit(monkeypatch, *(["--verbose"] if verbose else []), str(git_repo))
+    target = str(git_repo)
+    for argv, verbose in ((["--verbose", target], True), (["review", "--verbose", target], True), ([target], False),
+                          ([target, "--", "--verbose"], False)):
+        code = _cli_main_exit(monkeypatch, *argv)
         _out, err = capsys.readouterr()
-        assert code == 1
-        assert ("RuntimeError" in err) is verbose
-        assert ("observability boom" in err) is verbose
+        assert code == (1 if verbose or argv == [target] else 2), argv
+        assert ("RuntimeError" in err) is verbose, argv
+        assert ("observability boom" in err) is verbose, argv

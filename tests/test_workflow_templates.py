@@ -64,10 +64,9 @@ def _assert_single_reject_funnel(run: str, *, label: str) -> None:
     write_idx = [i for i, ln in enumerate(lines) if "> findings/failure.json" in ln]
     exit_idx = [i for i, ln in enumerate(lines) if ln.strip() == "exit 1"]
     reject_calls = [i for i, ln in enumerate(lines) if re.match(r"reject \"", ln.strip())]
-    assert len(write_idx) == 1 and len(exit_idx) == 1, (
-        f"{label}: every drift rejection must funnel through the single "
-        "failure-context helper (one write, one exit) (issue #336)"
-    )
+    funnel = f"{label}: every drift rejection must funnel through the single failure-context helper (issue #336)"
+    assert len(write_idx) == 1, funnel
+    assert len(exit_idx) == 1, funnel
     assert write_idx[0] < exit_idx[0], f"{label}: the helper must record the failure context before exiting"
     assert '"message"' in lines[write_idx[0]], (
         f"{label}: the recorded failure context must carry the instructive message (issue #336)"
@@ -98,30 +97,13 @@ def _assert_execution_policy(*workflows: dict[str, Any]) -> None:
     assert pins == [_RELEASE_COMMIT] * 2
 
 
-def test_split_bundle_binds_approval_review_artifacts_and_posting() -> None:
-    """The packaged three-file bundle joins immutable approval to unprivileged review and App-only posting."""
-    texts = {
-        role: render_workflow(TEMPLATES_DIR / f"daydream-{role}.yml", _RELEASE_COMMIT)
-        for role in ("command", "review", "post")
-    }
-    command, review, post = (yaml.safe_load(texts[role]) for role in ("command", "review", "post"))
-    _assert_execution_policy(command, review, post)
-    assert {role: set(_SECRET_REF_RE.findall(text)) for role, text in texts.items()} == {
-        "command": {"DAYDREAM_APP_ID", "DAYDREAM_APP_PRIVATE_KEY"},
-        "review": {"ANTHROPIC_API_KEY"},
-        "post": {"DAYDREAM_APP_ID", "DAYDREAM_APP_PRIVATE_KEY"},
-    }
-    assert review["permissions"] == {"contents": "read"}
-    assert "actions/checkout" not in texts["command"]
-    assert not any(has_checkout(job) for job in post["jobs"].values())
-    assert "pull_request" not in workflow_triggers(review)
-    assert workflow_triggers(post)["workflow_run"]["workflows"] == [review["name"]] == ["Daydream Review"]
-
-    # The dispatched values must arrive at the same bundle's bounded review inputs.
+def _assert_dispatch(command: dict[str, Any], review: dict[str, Any]) -> None:
+    """The dispatched values must arrive at the same bundle's bounded review inputs."""
     dispatch_steps = job_steps(command, "dispatch")
     dispatch = _dispatch_step(command)
     assert "gh workflow run daydream-review.yml" in dispatch["run"]
-    assert "gh api" in dispatch["run"] and ".head.sha" in dispatch["run"]
+    assert "gh api" in dispatch["run"]
+    assert ".head.sha" in dispatch["run"]
     assert '-f approved_head_sha="$HEAD_SHA"' in dispatch["run"]
     assert '-f approved_at="$COMMENT_CREATED_AT"' in dispatch["run"]
     assert {"PR_NUMBER", "COMMENT_CREATED_AT"} <= dispatch["env"].keys()
@@ -132,11 +114,16 @@ def test_split_bundle_binds_approval_review_artifacts_and_posting() -> None:
     inputs = workflow_triggers(review)["workflow_dispatch"]["inputs"]
     assert {"approved_head_sha", "approved_at"} <= inputs.keys()
 
+
+
+def _assert_review_gate(review: dict[str, Any]) -> None:
+    """The review job verifies the approved head before checkout and runs the pinned review."""
     steps = job_steps(review, "analyze")
-    by_name = {step.get("name"): step for step in steps}
     verify = next(step for step in steps if "approved_head_sha" in step.get("run", "") and "exit 1" in step["run"])
-    assert ".head.ref" in verify["run"] and "activity" in verify["run"]
-    assert r'\< "$APPROVED_AT"' in verify["run"] and "APPROVED_AT" in verify["env"]
+    assert ".head.ref" in verify["run"]
+    assert "activity" in verify["run"]
+    assert r'\< "$APPROVED_AT"' in verify["run"]
+    assert "APPROVED_AT" in verify["env"]
     assert verify["env"]["APPROVED_HEAD_SHA"] == "${{ inputs.approved_head_sha }}"
     checkout = next(step for step in steps if "actions/checkout" in step.get("uses", ""))
     assert steps.index(verify) < steps.index(checkout)
@@ -157,12 +144,20 @@ def test_split_bundle_binds_approval_review_artifacts_and_posting() -> None:
     )
     assert not any("auth.json" in step.get("run", "") for step in steps)
 
-    # Success and failure artifacts join their actual downstream consumers, even after a late failure.
+
+
+def _assert_artifact_handoff(review: dict[str, Any], post: dict[str, Any]) -> None:
+    """Success and failure artifacts join their actual downstream consumers, even after a late failure."""
+    steps = job_steps(review, "analyze")
+    by_name = {step.get("name"): step for step in steps}
+    run_step = next(step for step in steps if "daydream --review" in step.get("run", ""))
     upload = by_name["Upload findings artifact"]
     failure_upload = by_name["Upload failure context"]
     record = by_name["Record failure context"]
-    assert record.get("if") == "failure()" and "failure.json" in record["run"]
-    assert upload.get("if") == "always()" and steps.index(run_step) < steps.index(upload)
+    assert record.get("if") == "failure()"
+    assert "failure.json" in record["run"]
+    assert upload.get("if") == "always()"
+    assert steps.index(run_step) < steps.index(upload)
     assert failure_upload.get("if") == "failure()"
     assert upload["uses"].startswith("actions/upload-artifact@")
     assert failure_upload["uses"].startswith("actions/upload-artifact@")
@@ -172,30 +167,68 @@ def test_split_bundle_binds_approval_review_artifacts_and_posting() -> None:
     download = next(step for step in post_steps if step.get("name") == "Download findings artifact")
     assert upload["with"]["name"] == download["with"]["name"] == "daydream-findings"
     assert download["with"]["run-id"] == "${{ github.event.workflow_run.id }}"
+
+
+def _assert_failure_surface(review: dict[str, Any], post: dict[str, Any]) -> None:
+    """A failed analyze run surfaces its recorded failure context on the PR, or skips when unresolvable."""
+    failure_upload = next(step for step in job_steps(review, "analyze") if step.get("name") == "Upload failure context")
     failure_job = post["jobs"]["surface-analyze-failure"]
     assert failure_job.get("permissions", post.get("permissions", {})) == {"actions": "read"}
     failure_download = next(step for step in failure_job["steps"] if step.get("name") == "Download failure context")
     assert failure_download["uses"].startswith("actions/download-artifact@")
     assert failure_upload["with"]["name"] == failure_download["with"]["name"] == "daydream-findings-failure"
     assert failure_download["with"]["run-id"] == "${{ github.event.workflow_run.id }}"
-    assert "github-token" in failure_download["with"] and failure_download.get("continue-on-error") is True
+    assert "github-token" in failure_download["with"]
+    assert failure_download.get("continue-on-error") is True
     comment = next(step for step in failure_job["steps"] if step.get("name") == "Comment on the PR")["run"]
     assert all(
         fragment in comment for fragment in ("findings/failure.json", ".pr_number // empty", ".message // empty")
     )
     guard = 'echo "no PR resolvable for the failed analyze run; skipping comment" >&2'
-    assert guard in comment and "exit 0" in comment and comment.index(guard) < comment.index("exit 0")
+    assert guard in comment
+    assert "exit 0" in comment
+    assert comment.index(guard) < comment.index("exit 0")
+
+
+def test_split_bundle_binds_approval_review_artifacts_and_posting() -> None:
+    """The packaged three-file bundle joins immutable approval to unprivileged review and App-only posting."""
+    texts = {
+        role: render_workflow(TEMPLATES_DIR / f"daydream-{role}.yml", _RELEASE_COMMIT)
+        for role in ("command", "review", "post")
+    }
+    command, review, post = (yaml.safe_load(texts[role]) for role in ("command", "review", "post"))
+    _assert_execution_policy(command, review, post)
+    assert {role: set(_SECRET_REF_RE.findall(text)) for role, text in texts.items()} == {
+        "command": {"DAYDREAM_APP_ID", "DAYDREAM_APP_PRIVATE_KEY"},
+        "review": {"ANTHROPIC_API_KEY"},
+        "post": {"DAYDREAM_APP_ID", "DAYDREAM_APP_PRIVATE_KEY"},
+    }
+    assert review["permissions"] == {"contents": "read"}
+    assert "actions/checkout" not in texts["command"]
+    assert not any(has_checkout(job) for job in post["jobs"].values())
+    assert "pull_request" not in workflow_triggers(review)
+    assert workflow_triggers(post)["workflow_run"]["workflows"] == [review["name"]] == ["Daydream Review"]
+
+    _assert_dispatch(command, review)
+    _assert_review_gate(review)
+    _assert_artifact_handoff(review, post)
+    _assert_failure_surface(review, post)
+    post_steps = job_steps(post, "post")
     posting_tokens = [
         step for step in post_steps if step.get("uses", "").startswith("actions/create-github-app-token@")
     ]
-    assert posting_tokens and all(step["with"]["permission-contents"] == "read" for step in posting_tokens)
+    assert posting_tokens
+    assert all(step["with"]["permission-contents"] == "read" for step in posting_tokens)
     assert "BOT_LOGIN: ${{ vars.DAYDREAM_BOT_HANDLE }}" in texts["post"]
     assert '--bot-login "$BOT_LOGIN"' in texts["post"]
     failure = next(step["run"] for step in post_steps if step.get("name") == "Surface failure on the PR")
-    assert failure.count("PR_NUMBER=") == 1 and 'PR_NUMBER="${DERIVED_PR_NUMBER:-$EVENT_PR_NUMBER}"' in failure
-    assert "findings/findings.json" not in failure and "jq" not in failure
+    assert failure.count("PR_NUMBER=") == 1
+    assert 'PR_NUMBER="${DERIVED_PR_NUMBER:-$EVENT_PR_NUMBER}"' in failure
+    assert "findings/findings.json" not in failure
+    assert "jq" not in failure
     guard = 'echo "no PR resolvable; cannot surface the failure" >&2'
-    assert guard in failure and "exit 0" in failure
+    assert guard in failure
+    assert "exit 0" in failure
     assert (
         failure.index(guard)
         < failure.index("exit 0")
@@ -224,23 +257,30 @@ def test_single_bundle_joins_gate_analyze_and_privileged_publication() -> None:
     assert analyze["env"]["APPROVED_AT"] == "${{ needs.gate.outputs.approved_at }}"
     steps = job_steps(wf, "analyze")
     verify = next(step for step in steps if "approved_head_sha" in step.get("run", "") and "exit 1" in step["run"])
-    assert ".head.ref" in verify["run"] and "activity" in verify["run"] and r'\< "$APPROVED_AT"' in verify["run"]
+    assert ".head.ref" in verify["run"]
+    assert "activity" in verify["run"]
+    assert r'\< "$APPROVED_AT"' in verify["run"]
     _assert_single_reject_funnel(verify["run"], label=path.as_posix())
     checkout = next(step for step in steps if "actions/checkout" in step.get("uses", ""))
-    assert steps.index(verify) < steps.index(checkout) and checkout["with"]["persist-credentials"] is False
+    assert steps.index(verify) < steps.index(checkout)
+    assert checkout["with"]["persist-credentials"] is False
     review = next(step for step in steps if "daydream --non-interactive" in step.get("run", ""))
     assert "APPROVED_HEAD_SHA" in review["env"]
     upload = next(step for step in steps if step.get("name") == "Upload findings artifact")
-    assert steps.index(review) < steps.index(upload) and upload.get("if") == "always()"
+    assert steps.index(review) < steps.index(upload)
+    assert upload.get("if") == "always()"
     assert upload["uses"].startswith("actions/upload-artifact@")
-    assert upload["with"]["name"] == "daydream-findings" and upload["with"]["path"] == "findings/"
+    assert upload["with"]["name"] == "daydream-findings"
+    assert upload["with"]["path"] == "findings/"
     for name in ("gate", "post", "surface-failure"):
         assert not has_checkout(wf["jobs"][name])
-    assert "permission-actions" not in text and "always()" in wf["jobs"]["surface-failure"]["if"]
+    assert "permission-actions" not in text
+    assert "always()" in wf["jobs"]["surface-failure"]["if"]
     tokens = [
         step for step in job_steps(wf, "post") if step.get("uses", "").startswith("actions/create-github-app-token@")
     ]
-    assert tokens and all(step["with"]["permission-contents"] == "read" for step in tokens)
+    assert tokens
+    assert all(step["with"]["permission-contents"] == "read" for step in tokens)
 
 
 _MATCH_STEP_SOURCES = [

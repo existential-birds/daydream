@@ -35,7 +35,7 @@ PASSING_TEST_COMMAND = f"{sys.executable} -c pass"
 
 def make_spec(
     target: Path | str | None = None, mode: RunMode | None = None,
-    **overrides: Any,  # noqa: ANN401 -- RunSpec field overrides
+    **overrides: Any,  # noqa: ANN401 - forwarded to dataclasses.replace, which types each field
 ) -> RunSpec:
     """An unattended request that assumes "yes" and keeps its output; ``overrides`` replace RunSpec fields."""
     selected = mode if mode is not None else LocalReviewMode()
