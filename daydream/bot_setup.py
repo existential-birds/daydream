@@ -11,15 +11,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, assert_never
 
+from pydantic import Field, ValidationError
+
 import daydream
 from daydream import config
 from daydream.agent import console
-from daydream.git.github import GHModel, GitHubClient, open_pull_requests, repository_from_git, set_secret
+from daydream.git.github import (
+    GHModel,
+    GitHubClient,
+    open_pull_requests,
+    repository_from_git,
+    set_secret,
+)
 from daydream.git.models import GitError, GitHubHTTPError, RepoId
 from daydream.git.repo import GitRepo
 from daydream.github_app import (
     APP_ID_ENV,
     APP_PRIVATE_KEY_ENV,
+    DAYDREAM_REPO,
     AppCredentials,
     GitHubAppError,
     get_app_metadata,
@@ -27,7 +36,6 @@ from daydream.github_app import (
     register_app_via_manifest,
     resolve_credentials,
 )
-from daydream.review_publish.models import DAYDREAM_REPO_URL
 from daydream.templates import render_workflow, workflow_template_files
 from daydream.ui import print_error, print_info, print_success, print_warning
 
@@ -83,6 +91,14 @@ class _Named(GHModel):
     name: str
 
 
+class _Commit(GHModel):
+    sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
+class _Created(GHModel):
+    html_url: str
+
+
 def _names(scope: Scope, kind: str) -> set[str]:
     """Actions secret or variable names at ``scope``; values never leave GitHub."""
     rows = GitHubClient().paginate(f"/{scope.path}/actions/{kind}", envelope=kind)
@@ -96,7 +112,7 @@ def _installed_on(owner: str, creds: AppCredentials) -> bool:
 
 def _release_commit() -> str:
     """Resolve this release's ``v<version>`` tag to the full commit SHA installed workflows pin."""
-    tag, slug = f"v{daydream.__version__}", DAYDREAM_REPO_URL.removeprefix("https://github.com/")
+    tag, slug = f"v{daydream.__version__}", DAYDREAM_REPO
     endpoint = f"repos/{slug}/commits/refs/tags/{tag}"
     try:
         commit = GitHubClient().get(endpoint)
@@ -107,10 +123,10 @@ def _release_commit() -> str:
             "cannot install them: run setup from a released Daydream (check out a release tag before "
             "`uv tool install`)."
         ) from exc
-    sha = commit.get("sha") if isinstance(commit, dict) else None
-    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-        raise GitError(f"GitHub {endpoint} returned no full commit SHA")
-    return sha
+    try:
+        return _Commit.model_validate(commit).sha
+    except ValidationError:
+        raise GitError(f"GitHub {endpoint} returned no full commit SHA") from None
 
 
 def land_workflows(repo_dir: Path, *, branch: str, commit: str, repository: str | None = None) -> str | None:
@@ -147,7 +163,7 @@ def land_workflows(repo_dir: Path, *, branch: str, commit: str, repository: str 
     if existing := open_pull_requests(client, repo_id, branch):
         return existing[0].html_url
     pull = {"head": branch, "base": base, "title": _PR_TITLE, "body": _PR_BODY}
-    return str(client.post(f"/repos/{repo_id.slug}/pulls", pull)["html_url"])
+    return _Created.model_validate(client.post(f"/repos/{repo_id.slug}/pulls", pull)).html_url
 
 
 @dataclass(frozen=True)

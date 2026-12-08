@@ -76,14 +76,17 @@ async def test_every_sink_redacts_whole_values_before_cutting(sink: str, capsys:
     policy = InteractionPolicy(log_mode=sink == "log", quiet=sink == "quiet")
     display = AgentDisplay(console, policy, lines.append if sink == "callback" else None, structured=False)
     events: list[AgentEvent] = [
-        TextEvent(f"narration token={_CANARY[:5]}"), TextEvent(_CANARY[5:]), ThinkingEvent("pondering"),
+        TextEvent(f"narration token={_CANARY[:5]}"),
+        TextEvent(_CANARY[5:]),
+        ThinkingEvent("pondering"),
         ToolStartEvent("cap", "Bash", {"command": "x" * 190 + f" token={_CANARY}"}),
         ToolResultEvent("cap", f"first line token={_CANARY}\nsecond", is_error=False),
         ToolStartEvent("auth", "Inspect", {"dry_run": True, "timeout": "5", "password": _CANARY}),
         ToolStartEvent("cd", "shell", {"command": "cd /srv/app && make test"}),
         ToolResultEvent("cd", "\n".join(f"row-{i}" for i in range(25)), is_error=True),
-        UsageEvent("turn", TokenUsage(12, 3), message_id="m"), UsageEvent("total", TokenUsage(1, 1), cost_usd=0.5),
-    ]  # fmt: skip
+        UsageEvent("turn", TokenUsage(12, 3), message_id="m"),
+        UsageEvent("total", TokenUsage(1, 1), cost_usd=0.5),
+    ]
     for event in events:
         await display.observe(event)
     await display.retry("retrying soon")

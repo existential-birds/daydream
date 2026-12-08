@@ -21,9 +21,8 @@ import jwt as pyjwt
 from pydantic import Field, ValidationError
 
 from daydream import config
-from daydream.git.github import GHModel, GitHubClient, bearer_token, mint_jwt, resolve_repository
+from daydream.git.github import GHModel, GHUser, GitHubClient, bearer_token, mint_jwt, resolve_repository
 from daydream.git.models import AppInstallationAuth, EnvTokenAuth, GhCliTokenAuth, GitError, GitHubAuth
-from daydream.review_publish.models import DAYDREAM_REPO_URL
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -31,6 +30,8 @@ if TYPE_CHECKING:
 
 APP_ID_ENV = "DAYDREAM_APP_ID"
 APP_PRIVATE_KEY_ENV = "DAYDREAM_APP_PRIVATE_KEY"
+#: Daydream's own repository, which the App manifest names and setup resolves release tags against.
+DAYDREAM_REPO = "existential-birds/daydream"
 
 
 class GitHubAppError(Exception):
@@ -152,10 +153,9 @@ def get_app_metadata(creds: AppCredentials) -> AppMetadata:
 def resolve_user_identity(auth: GitHubAuth | None = None) -> str:
     """The active user login; identity display is cosmetic, so any failure is ``unknown``."""
     try:
-        login = GitHubClient(auth).get("/user").get("login")
+        return GHUser.model_validate(GitHubClient(auth).get("/user")).login or "unknown"
     except Exception:  # noqa: BLE001 - identity display is cosmetic; never abort a run
         return "unknown"
-    return login if isinstance(login, str) and login else "unknown"
 
 
 def _inherited_auth(environment: Mapping[str, str] | None) -> GitHubAuth | None:
@@ -208,7 +208,7 @@ def _manifest_page(action: str, redirect_url: str) -> str:
     """A self-submitting form posting the private App manifest to GitHub's App-creation page."""
     manifest = {
         "name": "Daydream Review Bot",
-        "url": DAYDREAM_REPO_URL,
+        "url": f"https://github.com/{DAYDREAM_REPO}",
         "public": False,
         "redirect_url": redirect_url,
         "default_permissions": dict(config.APP_PERMISSIONS),
