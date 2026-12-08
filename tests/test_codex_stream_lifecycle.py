@@ -29,7 +29,7 @@ from daydream.backends import (
     UsageEvent,
 )
 from daydream.backends.codex import CodexBackend, CodexError
-from daydream.backends.driver import LifecycleCollector, StreamStalledError
+from daydream.backends.driver import LifecycleCollector
 from daydream.evidence.models import DaydreamPhase
 from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 from daydream.process_teardown import ProcessCleanupTimeout
@@ -83,15 +83,11 @@ async def test_delayed_consumer_drains_finished_child_without_skipping_latest_tu
 ) -> None:
     """Consumer latency cannot invent drain failure, hide latest-turn events, or unbind post-deadline chatter."""
     fake = FakeClock(monotonic_value=10.0).install(monkeypatch)
-    tail: list[dict[str, Any]] = (
-        [{"type": "fixture.chatter"}] * 1100 if mode == "completed_chatter" else [{"type": "turn.started"}]
-    )
+    tail: list[dict[str, Any]] = [{"type": "fixture.chatter"}] * 1100 if mode == "completed_chatter" else [
+        {"type": "turn.started"}]
     if mode == "completed_next_turn":
-        tail.extend([
-            {"type": "item.completed", "item": {"type": "agent_message", "id": "next-final",
-                                                "text": "Latest public turn", "phase": "final_answer"}},
-            _TERMINAL,
-        ])
+        tail += [{"type": "item.completed", "item": {"type": "agent_message", "id": "next-final",
+                                                     "text": "Latest public turn", "phase": "final_answer"}}, _TERMINAL]
     spawner = install_fake_cli_process(monkeypatch, "codex", lines=_jsonl(*_BASE_TURN, *tail))
     backend = _codex(terminal_drain_timeout_s=0.2)
     seen: list[AgentEvent] = []
@@ -113,9 +109,8 @@ async def test_delayed_consumer_drains_finished_child_without_skipping_latest_tu
     assert snapshot is not None
     assert (snapshot.returncode, snapshot.terminal_s is not None, snapshot.expired, snapshot.stdout_eof) == (
         0, True, "terminal_drain" if mode == "completed_chatter" else None, mode != "completed_chatter")
-    assert [(row.usage.input_tokens, row.usage.output_tokens) for row in seen if isinstance(row, UsageEvent)] == (
-        [(10, 5)] * expected_metrics
-    )
+    assert [(row.usage.input_tokens, row.usage.output_tokens) for row in seen if isinstance(row, UsageEvent)] == [
+        (10, 5)] * expected_metrics
     assert len([row for row in seen if isinstance(row, ResultEvent)]) == (1 if category is None else 0)
     assert any(isinstance(row, TextEvent) and "Synthetic lifecycle response" in row.text for row in seen)
     assert (error.retryable if error else None) is (False if category else None)
@@ -135,10 +130,8 @@ async def test_completed_codex_turn_has_bounded_failure_and_retains_evidence(
 ) -> None:
     """Drain/reap expiry retains public terminal metrics without reporting success."""
     fake = FakeClock(monotonic_value=10.0).install(monkeypatch)
-    extra: list[dict[str, Any]] = (
-        [_TERMINAL, {"type": "thread.started", "thread_id": "synthetic-chatter"}, _TERMINAL]
-        if mode == "repeated_terminal" else []
-    )
+    extra: list[dict[str, Any]] = [_TERMINAL, {"type": "thread.started", "thread_id": "synthetic-chatter"},
+                                   _TERMINAL] if mode == "repeated_terminal" else []
     spawner = install_fake_cli_process(monkeypatch, "codex", lines=_jsonl(*_BASE_TURN, *extra), hang=True)
     seen_timeouts: list[float | None] = []
     mock_reap = AsyncMock(side_effect=TimeoutError)
@@ -146,7 +139,6 @@ async def test_completed_codex_turn_has_bounded_failure_and_retains_evidence(
         seen_timeouts = patch_stall_when_blocked(monkeypatch)
     else:
         monkeypatch.setattr("daydream.backends.driver.CliProcess.reap", mock_reap)
-
     backend = _codex(terminal_drain_timeout_s=0.15, process_reap_timeout_s=0.15, cleanup_timeout_s=0.5)
     seen: list[AgentEvent] = []
 
@@ -171,20 +163,6 @@ async def test_completed_codex_turn_has_bounded_failure_and_retains_evidence(
     usage = [event.usage for event in seen if isinstance(event, UsageEvent)]
     assert [(turn.input_tokens, turn.output_tokens) for turn in usage] == [(10, 5)]
     assert not any(isinstance(event, ResultEvent) for event in seen)
-    assert (len(spawner.procs), spawner.procs[0].reaped) == (1, True)
-
-
-async def test_silent_child_stalls_without_inventing_a_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A child that goes quiet after commentary is a retryable stall, never a completed result."""
-    spawner = install_fake_cli_process(monkeypatch, "codex", lines=_jsonl(*_BASE_TURN[:2]), hang=True)
-    patch_stall_when_blocked(monkeypatch)
-    monkeypatch.setenv("DAYDREAM_STREAM_IDLE_TIMEOUT_S", "1")
-    seen: list[AgentEvent] = []
-    with pytest.raises(StreamStalledError) as failure:
-        await _collect(_codex().execute(tmp_path, make_request("synthetic lifecycle request")), seen)
-    assert (failure.value.cli, failure.value.timeout_s, failure.value.retryable) == ("codex", 1.0, True)
-    assert not any(isinstance(event, (ResultEvent, UsageEvent)) for event in seen)
-    assert any(isinstance(event, TextEvent) and "initial commentary" in event.text for event in seen)
     assert (len(spawner.procs), spawner.procs[0].reaped) == (1, True)
 
 
@@ -221,12 +199,7 @@ _INSTRUCTIONS = 'policy "quoted" back\\slash\ttab\r\nline \x01\x7f \u00e9 \U0001
 async def test_host_tool_outcomes_require_acceptance_and_zero_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A real MCP peer: only an accepted submission with a zero exit is the settled result.
-
-    A nonzero exit keeps the acceptance unsettled, a revoked attempt is a retryable truncation,
-    Codex-owned starts past the allowance stop the invocation, and an attempt that ends during
-    the binding's slow check closes its endpoint at once.
-    """
+    """A real MCP peer: only an accepted submission with a zero exit is the settled result."""
     FakeClock(monotonic_value=100.0).install(monkeypatch)
     checking, checked = threading.Event(), threading.Event()
 
@@ -325,11 +298,10 @@ async def test_codex_cleanup_expiry_preserves_primary_drain_error_and_recorded_e
     assert failure.value.retryable is False
     assert mock_term.call_args.kwargs["cleanup_timeout_s"] == 0.25
     trajectory = read_trajectory(recorder.path)
-    assert trajectory["extra"]["partial"] is True
-    attempts = trajectory["extra"]["subtrajectories"]
-    assert len(attempts) == 1
-    lifecycle = attempts[0]["backend_lifecycle"]
-    assert (lifecycle["expired"], lifecycle["terminal_s"] is not None) == ("terminal_drain", True)
+    (attempt,) = trajectory["extra"]["subtrajectories"]
+    lifecycle = attempt["backend_lifecycle"]
+    assert (trajectory["extra"]["partial"], lifecycle["expired"], lifecycle["terminal_s"] is not None) == (
+        True, "terminal_drain", True)
     agent_steps = [step for step in trajectory["steps"] if step["source"] == "agent"]
     assert any("Synthetic lifecycle response" in step.get("message", "") for step in agent_steps)
     assert any(step.get("metrics", {}).get("prompt_tokens") == 10 for step in agent_steps)

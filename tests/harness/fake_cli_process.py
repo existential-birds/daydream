@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import os
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -31,7 +30,7 @@ if TYPE_CHECKING:
 
 SIGTERM_RC, SIGKILL_RC = -15, -9
 _SPAWN = "daydream.backends.driver.asyncio.create_subprocess_exec"
-CODEX_FIXTURES = Path(__file__).parent.parent / "fixtures" / "codex_jsonl"
+CODEX_FIXTURES, PI_FIXTURES = (Path(__file__).parent.parent / "fixtures" / name for name in ("codex_jsonl", "pi_jsonl"))
 
 
 class _FakeStdin:
@@ -54,31 +53,15 @@ class ImmediateStdout:
         return b"" if line is None else (line + "\n").encode()
 
 
-def cli_process(stdout: object) -> MagicMock:
-    """A mocked subprocess with the full write/wait/terminate surface."""
-    process = MagicMock(stdout=stdout, stderr=ImmediateStdout([]), returncode=0)
+def make_mock_process(lines: list[str]) -> MagicMock:
+    """Replay JSONL lines then EOF through a mocked subprocess with the full write/wait/terminate surface."""
+    process = MagicMock(stdout=ImmediateStdout(lines), stderr=ImmediateStdout([]), returncode=0)
     process.wait = AsyncMock(return_value=0)
     return process
 
 
-def make_mock_process(lines: list[str], *, writable_stdin: bool = True) -> MagicMock:
-    """Replay JSONL lines then EOF; Pi passes its prompt as a file, so only Codex gets a stdin pipe."""
-    process = cli_process(ImmediateStdout(lines))
-    if not writable_stdin:
-        process.stdin = None
-    return process
-
-
-def make_mock_process_from_fixture(name: str, fixtures_dir: Path = CODEX_FIXTURES, *,
-                                   writable_stdin: bool = True) -> MagicMock:
-    return make_mock_process((fixtures_dir / name).read_text().strip().split("\n"), writable_stdin=writable_stdin)
-
-
-def bind_replay(fixtures_dir: Path, *, writable_stdin: bool,
-                ) -> tuple[Callable[[list[str]], MagicMock], Callable[[str], MagicMock]]:
-    """Bind one backend's fixture dir and stdin mode to the replay builders."""
-    return (partial(make_mock_process, writable_stdin=writable_stdin),
-            partial(make_mock_process_from_fixture, fixtures_dir=fixtures_dir, writable_stdin=writable_stdin))
+def make_mock_process_from_fixture(name: str, fixtures_dir: Path = CODEX_FIXTURES) -> MagicMock:
+    return make_mock_process((fixtures_dir / name).read_text().strip().split("\n"))
 
 
 def make_request(prompt: str, *, output_schema: dict[str, JsonValue] | None = None,
@@ -100,7 +83,6 @@ async def replay_process(backend: Backend, process: MagicMock, cwd: Path,
 
 
 class _FakePipeTransport:
-    """transport.close releases read descriptors even when a descendant keeps stderr open."""
 
     def __init__(self, proc: FakeCliProcess) -> None:
         self._proc, self.closed = proc, False
@@ -110,12 +92,10 @@ class _FakePipeTransport:
         self._proc.release_pipes()
 
     def get_pipe_transport(self, _fd: int) -> None:
-        """Pipes close only with the whole transport."""
+        pass
 
 
 class _ObservedStdout(asyncio.StreamReader):
-    """Expose when a real reader has consumed its script and waits for more bytes."""
-
     _buffer: bytearray
 
     def __init__(self) -> None:
@@ -181,7 +161,6 @@ class FakeCliProcess:
         return self.returncode
 
     def finish(self, lines: list[str], *, exit_code: int = 0) -> None:
-        """Release a scripted live peer with final stdout bytes and process exit."""
         for line in lines:
             self.stdout.feed_data((line + "\n").encode())
         self._exit(exit_code)
@@ -189,15 +168,12 @@ class FakeCliProcess:
 
 @dataclass
 class FakeCliSpawner:
-    """Records every launch the backend attempted."""
-
     procs: list[FakeCliProcess] = field(default_factory=list)
     argvs: list[tuple[str, ...]] = field(default_factory=list)
     kwargs: list[dict[str, Any]] = field(default_factory=list)
     entered: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def wait_for_read(self, index: int = 0) -> None:
-        """Wait until the selected child has consumed its initial stdout script."""
         await self.entered.wait()
         while len(self.procs) <= index:
             await asyncio.sleep(0)
@@ -278,11 +254,9 @@ async def wait_for_process_group_gone(pgid: int, *, timeout_s: float = 30.0) -> 
     await _until(lambda: _group_gone(pgid), f"process group {pgid} still alive after {timeout_s}s", timeout_s)
 
 
-def fd_count() -> int | None:
-    """The open-descriptor count from ``/dev/fd``, or None if absent."""
-    fd_dir = Path("/dev/fd")
-    return len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+def fd_count() -> int:
+    return len(list(Path("/dev/fd").iterdir()))
 
 
-async def wait_for_fd_baseline(baseline: int | None, *, timeout_s: float = 30.0) -> None:
+async def wait_for_fd_baseline(baseline: int, *, timeout_s: float = 30.0) -> None:
     await _until(lambda: fd_count() == baseline, f"fd count did not return to baseline {baseline}", timeout_s)

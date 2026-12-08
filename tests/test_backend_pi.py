@@ -39,10 +39,10 @@ from daydream.review_budget import BudgetExhausted
 from tests.harness.fake_cli_process import (
     FakeCliProcess,
     install_fake_cli_process,
+    make_mock_process,
     patch_stall_when_blocked,
     replay_process,
 )
-from tests.harness.pi_replay import make_mock_process, make_mock_process_from_fixture
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -155,8 +155,7 @@ async def test_bound_pi_context_preserves_native_configuration_and_auth_refresh(
     backend = PiBackend(cwd=pi_workspace)
     assert backend.model == "gpt-5.6-luna"
     for candidate in (backend, PiBackend()):  # settings found only at execution select the same argv
-        _, spawn = await replay_process(candidate, make_mock_process_from_fixture("simple_text.jsonl"), pi_workspace,
-                                        "p")
+        _, spawn = await _run(candidate, ["{}", *_turn()], cwd=pi_workspace)
         assert {"--model", "--provider"}.isdisjoint(spawn.call_args.args)
     agent_dir, snapshot = pi_workspace / "pi-agent", pi_workspace / "snapshot"
     agent_dir.mkdir()

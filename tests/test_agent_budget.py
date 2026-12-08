@@ -49,9 +49,14 @@ from daydream.review_budget import BudgetExhausted, BudgetLedger, ReasonCode, St
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from daydream.ui.stream import AgentDisplay
 from tests.harness.backend import ScriptedBackend
-from tests.harness.fake_cli_process import FakeCliScript, install_fake_cli_process
+from tests.harness.fake_cli_process import (
+    PI_FIXTURES,
+    FakeCliScript,
+    install_fake_cli_process,
+    make_mock_process,
+    make_mock_process_from_fixture,
+)
 from tests.harness.fake_clock import ControlledCancelScopes, FakeClock, patch_retry_sleep
-from tests.harness.pi_replay import make_mock_process, make_mock_process_from_fixture
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
@@ -642,7 +647,7 @@ async def test_pi_attempt_preamble_tracks_preparation_and_retry_spend(
             ]])
         # Healthy execution after a retry is bounded only by the deadline.
         fake_clock.advance(100)
-        return make_mock_process_from_fixture("simple_text.jsonl")
+        return make_mock_process_from_fixture("simple_text.jsonl", PI_FIXTURES)
 
     monkeypatch.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", spawn)
     outcome = await run_agent(
@@ -683,7 +688,7 @@ async def test_sanctioned_input_preparation_expiry_never_dispatches_pi(
 
     async def spawn(*args: str, **_kwargs: object) -> MagicMock:
         prompts.append(str(args))
-        return make_mock_process_from_fixture("simple_text.jsonl")
+        return make_mock_process_from_fixture("simple_text.jsonl", PI_FIXTURES)
 
     monkeypatch.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", spawn)
     recorder = make_recorder(tmp_path)

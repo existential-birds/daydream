@@ -20,8 +20,8 @@ from daydream.retry import RetryPolicy
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context
 from tests.harness.backend import ScriptedBackend
+from tests.harness.fake_cli_process import make_mock_process
 from tests.harness.fake_clock import FakeClock, patch_retry_sleep
-from tests.harness.pi_replay import make_mock_process
 from tests.harness.specs import capture_agent_console
 
 if TYPE_CHECKING:
