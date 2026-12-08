@@ -5,12 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from daydream_research.training.labeler_signals import (
-    CommentResolutionSignal,
+from daydream_research.training.applied_signals import (
     LocalCommitAppliedSignal,
-    comment_resolution_signal,
     fix_applied_signal,
     local_commit_applied_signal,
+)
+from daydream_research.training.labeler_signals import (
+    CommentResolutionSignal,
+    comment_resolution_signal,
     per_finding_resolution_signal,
     pr_link_signal,
     pr_merge_signal,

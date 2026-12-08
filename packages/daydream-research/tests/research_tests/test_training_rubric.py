@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 
+from daydream_research.training.applied_signals import FixAppliedSignal, LocalCommitAppliedSignal
 from daydream_research.training.labeler_signals import (
     CommentResolutionSignal,
-    FixAppliedSignal,
-    LocalCommitAppliedSignal,
     PerFindingDisposition,
     PerFindingResolution,
     PRMergeSignal,

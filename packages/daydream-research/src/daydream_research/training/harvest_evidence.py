@@ -14,16 +14,18 @@ from daydream.git.models import GitError, GitHubHTTPError, RateLimitError
 from daydream.git.repo import GitRepo
 from daydream_research.observation import reply_evidence_digest
 from daydream_research.training import models
-from daydream_research.training.labeler_signals import (
-    CommentResolutionSignal,
+from daydream_research.training.applied_signals import (
     FixAppliedSignal,
     LocalCommitAppliedSignal,
+    fix_applied_signal,
+    local_commit_applied_signal,
+)
+from daydream_research.training.labeler_signals import (
+    CommentResolutionSignal,
     PerFindingResolution,
     PRMergeSignal,
     comment_resolution_signal,
-    fix_applied_signal,
     index_pr_review_comments,
-    local_commit_applied_signal,
     per_finding_resolution_signal,
     pr_merge_signal,
     reviewer_logins_signal,

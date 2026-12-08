@@ -89,7 +89,7 @@ def _direction(body: str) -> str:
     return "ambiguous"
 
 
-def _user_str(reply: Mapping[str, Any], key: str) -> str:
+def user_str(reply: Mapping[str, Any], key: str) -> str:
     user = reply.get("user")
     if not isinstance(user, dict):
         return ""
@@ -101,9 +101,9 @@ def _identity_gates_pass(reply: dict[str, Any]) -> bool:
     """Bot / daydream-agent / empty-login gates, independent of association."""
     if reply.get("is_self_reply"):
         return False
-    if _user_str(reply, "type") == "Bot":
+    if user_str(reply, "type") == "Bot":
         return False
-    login = _user_str(reply, "login")
+    login = user_str(reply, "login")
     if not login or login.lower() in _DAYDREAM_AGENT_LOGINS:
         return False
     if login.lower().endswith("[bot]"):
@@ -129,7 +129,7 @@ def qualification_reason(
     assoc = reply.get("author_association")
     if isinstance(assoc, str) and assoc in _QUALIFYING_ASSOCIATIONS:
         return f"assoc:{assoc}"
-    login = _user_str(reply, "login")
+    login = user_str(reply, "login")
     if login in pr_author_logins:
         return "pr_author"
     if login in review_author_logins:
