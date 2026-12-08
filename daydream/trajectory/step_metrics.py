@@ -100,8 +100,33 @@ class CostDelta:
 
     @property
     def nonzero(self) -> bool:
-        """True when any residual dimension exists (delta-0 restatement folds nothing)."""
+        """True when any primary residual dimension exists (delta-0 restatement folds nothing)."""
         return self.prompt != 0 or self.completion != 0 or self.cached != 0 or self.cost != 0.0
+
+    @property
+    def subset_nonzero(self) -> bool:
+        """True when reasoning or cache-write tokens carry a positive residual."""
+        return (self.reasoning is not None and self.reasoning > 0) or (
+            self.cache_write is not None and self.cache_write > 0
+        )
+
+    def unplaced_subset_delta(self, *, placed: Mapping[str, Any] | None = None) -> CostDelta | None:
+        """Return positive reasoning/cache-write residuals excluded from *placed*."""
+        placed_extra = placed.get("extra") if isinstance(placed, Mapping) else None
+        placed_map = placed_extra if isinstance(placed_extra, Mapping) else {}
+        reasoning = (
+            self.reasoning
+            if self.reasoning is not None and self.reasoning > 0 and "reasoning_tokens" not in placed_map
+            else None
+        )
+        cache_write = (
+            self.cache_write
+            if self.cache_write is not None and self.cache_write > 0 and "cache_write_tokens" not in placed_map
+            else None
+        )
+        if reasoning is None and cache_write is None:
+            return None
+        return CostDelta(prompt=0, completion=0, cached=0, cost=0.0, reasoning=reasoning, cache_write=cache_write)
 
     def residual_metrics(
         self,
@@ -166,16 +191,25 @@ def fold_cost_into_existing(
     return merged
 
 
+def fold_subset_metrics(existing: Mapping[str, Any] | None, subset: CostDelta) -> dict[str, Any]:
+    """Merge subset-only residuals into *existing* metrics or build a subset-only metrics dict."""
+    if existing is not None:
+        return fold_cost_into_existing(existing, subset, cost_usd=None)
+    return build_metrics(
+        prompt_tokens=None, completion_tokens=None, cached_tokens=None, cost_usd=None,
+        extra=metrics_extra(reasoning_tokens=subset.reasoning, cache_write_tokens=subset.cache_write),
+    )
+
+
 def valid_duration_ms(value: object) -> float | None:
     """Return *value* as a finite non-negative millisecond float within int64 ns range, else None."""
-    if (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-        and 0 <= float(value) <= _MAX_DURATION_MS
-    ):
-        return float(value)
-    return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        ms = float(value)
+    except OverflowError:
+        return None
+    return ms if math.isfinite(ms) and 0 <= ms <= _MAX_DURATION_MS else None
 
 
 def tool_duration_ns(duration_ms: object, *, started_mono_ns: int, now_mono_ns: int) -> int:

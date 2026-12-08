@@ -515,17 +515,18 @@ class EvidenceRecorder:
             if isinstance(phase, str) and (self._first_phase is None or step["step_id"] < self._first_phase[0]):
                 self._first_phase = (step["step_id"], phase)
 
-    def _upgrade_model_name(self, candidate: str) -> None:
-        """Replace provisional or configured model labels with the first native model name.
-
-        Already appended agent steps upgrade too: a backend may report its model after TurnEnd."""
-        if not candidate:
-            return
-        if (self.agent_model_name or "") in GENERIC_MODEL_LABELS or self._allow_configured_model_upgrade:
-            self._allow_configured_model_upgrade = False
-            if candidate != self.agent_model_name:
-                self.agent_model_name = candidate
-                self._record(MODEL_EVENT, {"model_name": candidate}, {"gen_ai.response.model": candidate})
+    def _upgrade_model_name(self, candidate: str) -> str | None:
+        """Replace provisional or configured model labels with the first native model; return the replaced label."""
+        if not candidate or (
+            (self.agent_model_name or "") not in GENERIC_MODEL_LABELS and not self._allow_configured_model_upgrade
+        ):
+            return None
+        self._allow_configured_model_upgrade = False
+        if candidate == self.agent_model_name:
+            return None
+        previous, self.agent_model_name = self.agent_model_name, candidate
+        self._record(MODEL_EVENT, {"model_name": candidate}, {"gen_ai.response.model": candidate})
+        return previous
 
     def _sibling_path_for(self, descriptor: str, identity: ForkIdentity | None = None) -> Path:
         """Keep sibling documents in the parent run directory.

@@ -45,6 +45,7 @@ from daydream.trajectory.step_metrics import (
     build_metrics as _metrics,
     build_result as _result,
     fold_cost_into_existing as _fold_cost_into_existing,
+    fold_subset_metrics as _fold_subset_metrics,
     merge_metrics as _merge_metrics,
     metrics_extra as _metrics_extra,
     reconcile_subset_delta as _reconcile_subset_delta,
@@ -315,6 +316,16 @@ class Invocation:
             ),
         )
 
+    def _fold_subset_into_closed_last_step(self, subset: _CostDelta, *, mint_if_missing: bool) -> None:
+        """Fold positive subset residuals into the last closed agent step (or mint one if none exists)."""
+        for idx in range(len(self.steps) - 1, -1, -1):
+            step = self.steps[idx]
+            if step["source"] == "agent" and step.get("llm_call_count") != 0:
+                self.steps[idx] = {**step, "metrics": _fold_subset_metrics(step.get("metrics"), subset)}
+                return
+        if mint_if_missing:
+            self._ensure_open_step()["_metrics"] = _fold_subset_metrics(None, subset)
+
     def _fold_total(self, event: UsageEvent) -> None:
         """Add only positive total-usage residuals to step metrics and the document ledger."""
         delta, usage = self._reconcile_total(event), event.usage
@@ -323,13 +334,14 @@ class Invocation:
             assert self._open_step_dict is not None
             self._open_step_dict["_metrics"] = _fold_cost_into_existing(existing, delta, cost_usd=event.cost_usd)
         elif delta.nonzero:
-            # No metrics-bearing step is open: mint a residual step holding exactly
-            # the delta this total adds beyond the per-message sum (#747).
-            self._ensure_open_step()["_metrics"] = delta.residual_metrics(
-                cost_usd=event.cost_usd, include_reasoning=True, include_cache_write=True,
-            )
+            residual = delta.residual_metrics(cost_usd=event.cost_usd, include_reasoning=True, include_cache_write=True)
+            self._ensure_open_step()["_metrics"] = residual
+            if (unplaced := delta.unplaced_subset_delta(placed=residual)) is not None:
+                self._fold_subset_into_closed_last_step(unplaced, mint_if_missing=False)
+        elif delta.subset_nonzero:
+            self._fold_subset_into_closed_last_step(delta, mint_if_missing=True)
         # A delta-0 restatement with no metrics-bearing step mints no phantom step.
-        self._note_model(event.model_name)
+        self._upgrade_recorded_model(event.model_name)
         # Per-dimension take-max within the invocation, summed across invocations.
         self.recorder.usage.charge(
             phase=self.phase.value,
@@ -339,12 +351,19 @@ class Invocation:
             cost_usd=None if event.cost_usd is None else delta.cost,
         )
 
-    def _note_model(self, model_name: str | None) -> None:
-        """Label the open step and upgrade a generic recorder label with an observed native model."""
-        if model_name:
-            if self._open_step_dict is not None:
-                self._open_step_dict["_model_name"] = model_name
-            self.recorder._upgrade_model_name(model_name)
+    def _upgrade_recorded_model(self, model_name: str | None) -> None:
+        """Label the open step and rewrite generic or replaced labels on already-appended steps."""
+        if not model_name:
+            return
+        if self._open_step_dict is not None:
+            self._open_step_dict["_model_name"] = model_name
+        replaced = self.recorder._upgrade_model_name(model_name)
+        for index, step in enumerate(self.steps):
+            current = step.get("model_name") or ""
+            if step["source"] == "agent" and (
+                current in GENERIC_MODEL_LABELS or (replaced is not None and current == replaced)
+            ):
+                self.steps[index] = {**step, "model_name": model_name}
 
     def _repeated_message(self, event: UsageEvent) -> bool:
         """Claude repeats one provider message's usage on each of its content-block messages."""
@@ -514,26 +533,19 @@ class Invocation:
         else:
             # Codex usage may follow TurnEnd: amend that step, without inventing one.
             self._fold_metrics_into_closed_last_step(event, incoming)
-        self._note_model(event.model_name)
+        self._upgrade_recorded_model(event.model_name)
         self._charge_metered(event)
 
     @_dispatch.register
     def _observe_result(self, event: ResultEvent) -> None:
-        if event.model_name:
-            if self._open_step_dict is not None:
-                self._open_step_dict["_model_name"] = event.model_name
-            else:
-                for index, step in enumerate(self.steps):
-                    if step["source"] == "agent" and (step.get("model_name") or "") in GENERIC_MODEL_LABELS:
-                        self.steps[index] = {**step, "model_name": event.model_name}
-            self.recorder._upgrade_model_name(event.model_name)
+        self._upgrade_recorded_model(event.model_name)
         self._close_open_step("result")
 
     @_dispatch.register
     def _observe_turn_end(self, event: TurnEndEvent) -> None:
         if self._open_step_dict is not None:
-            if event.duration_ms is not None:
-                self._open_step_dict["_duration_ms"] = event.duration_ms
+            if (valid_ms := _valid_duration_ms(event.duration_ms)) is not None:
+                self._open_step_dict["_duration_ms"] = valid_ms
             generation = _assemble_step_generation(
                 event.generation,
                 message_id=event.message_id,

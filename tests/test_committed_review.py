@@ -2286,7 +2286,7 @@ async def test_hosted_decomposed_run_record_and_interrupted_partial(
     assert prov["immutable_input"]["envelope_sha256"] == hashlib.sha256(identity.json_text.encode()).hexdigest()
     assert prov["immutable_input"]["bundle_sha256"] == imm_dict["materialization"]["bundle_sha256"]
 
-    # Line 0 candidate_claims ledger + sealed confidence (with System 1 usage) & risk.
+    # Line-1 run-envelope candidate_claims ledger + sealed confidence (with System 1 usage) & risk.
     findings_val = envelope["findings"]["value"]
     candidates = {c["title"]: c for c in findings_val["candidate_claims"]}
     assert set(candidates) == {"Zero in m00", "Zero in m01", "Zero in m16", "Synthesized zero in m16"}

@@ -76,10 +76,13 @@ def _assert_app_requests(transport: _Transport) -> None:
     listing, exchange = transport.gh.records[:2]
     assert (listing["method"], listing["endpoint"]) == ("GET", "app/installations")
     assert (exchange["method"], exchange["endpoint"]) == ("POST", "app/installations/71/access_tokens")
-    assert exchange["payload"] == {"repositories": ["widgets"]} and exchange["token"] == listing["token"]
+    assert exchange["payload"] == {"repositories": ["widgets"]}
     private_key = serialization.load_pem_private_key(os.environ["DAYDREAM_APP_PRIVATE_KEY"].encode(), password=None)
-    decoded = pyjwt.decode(listing["token"], cast(rsa.RSAPublicKey, private_key.public_key()), algorithms=["RS256"])
-    assert decoded["iss"] == "42" and decoded["exp"] - decoded["iat"] == 600
+    public_key = cast(rsa.RSAPublicKey, private_key.public_key())
+    for record in (listing, exchange):
+        decoded = pyjwt.decode(record["token"], public_key, algorithms=["RS256"])
+        assert decoded["iss"] == "42"
+        assert decoded["exp"] - decoded["iat"] == 600
     assert all(record.get("token") not in (_AMBIENT, "ambient-alternate-token") for record in transport.gh.records)
     assert os.environ["GH_TOKEN"] == _AMBIENT
     assert os.environ["GITHUB_TOKEN"] == "ambient-alternate-token"

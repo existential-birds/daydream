@@ -33,7 +33,12 @@ _ROUTING_PROVIDER_HEADERS: tuple[str, ...] = (
 
 
 def _is_finite_number(value: object) -> TypeGuard[int | float]:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _admit_label(value: object, *, max_chars: int = 128) -> str | None:
@@ -124,6 +129,14 @@ def _admit_logprobs(value: object) -> list[dict[str, Any]] | None:
     return entries or None
 
 
+def _enforce_rollout_alignment(meta: dict[str, Any]) -> None:
+    token_ids = meta.get("token_ids")
+    logprobs = meta.get("logprobs")
+    if isinstance(token_ids, list) and isinstance(logprobs, list) and len(token_ids) != len(logprobs):
+        meta.pop("token_ids", None)
+        meta["truncated"] = True
+
+
 def _admit_stream_meta(source: Mapping[str, object]) -> dict[str, Any] | None:
     """Admit bounded upstream provider and optional RL rollout token_ids/logprobs metadata."""
     admitted: dict[str, Any] = {}
@@ -139,6 +152,7 @@ def _admit_stream_meta(source: Mapping[str, object]) -> dict[str, Any] | None:
     logprobs = _admit_logprobs(source.get("logprobs"))
     if logprobs is not None:
         admitted["logprobs"] = logprobs
+    _enforce_rollout_alignment(admitted)
     if source.get("truncated") is True:
         admitted["truncated"] = True
     return admitted or None
@@ -218,7 +232,11 @@ def _nonempty_str(value: object) -> str | None:
 
 
 def _duration_ns(duration_ms: float | None) -> int | None:
-    return round(duration_ms * 1_000_000) if _is_finite_number(duration_ms) and duration_ms >= 0 else None
+    return (
+        round(float(duration_ms) * 1_000_000)
+        if _is_finite_number(duration_ms) and 0 <= float(duration_ms) <= _MAX_DURATION_MS
+        else None
+    )
 
 
 def _response_status_and_headers(response: Mapping[str, Any] | None) -> tuple[int | None, dict[str, str] | None]:
@@ -297,6 +315,7 @@ class PiWireTracker:
         """Assemble per-turn generation metadata and unconditionally clear active/pending wire state."""
         ttft_ns, sampling, response, stream_meta = self._pop_state()
         merged_stream = {**(_admit_stream_meta(message) or {}), **(stream_meta or {})}
+        _enforce_rollout_alignment(merged_stream)
         status, headers = _response_status_and_headers(response)
         items: list[tuple[str, Any]] = [
             ("duration_ns", _duration_ns(duration_ms)),

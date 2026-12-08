@@ -436,10 +436,10 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction(tmp_
             upstream_provider="Fireworks",
             prompt_token_ids=[101, 202, 303],
             token_ids=[404, 505],
-            logprobs=[{
-                "token": "hi", "logprob": -0.1, "bytes": [104, 105],
-                "top_logprobs": [{"token": "hi", "logprob": -0.1}],
-            }],
+            logprobs=[
+                {"token": "h", "logprob": -0.1, "bytes": [104], "top_logprobs": [{"token": "h", "logprob": -0.1}]},
+                {"token": "i", "logprob": -0.2, "bytes": [105]},
+            ],
         ),
         _row("message_end", message={
             "role": "assistant", "model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter",
@@ -466,17 +466,23 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction(tmp_
             "summary": "TOKEN=secret-compaction-summary", "tokensBefore": 80000, "estimatedTokensAfter": 20000,
             "usage": {"input": 50, "output": 10, "reasoning": 4, "cacheWrite": 0, "cost": {"total": 0.001}},
         }),
-        # Turn 2: stale retry metadata cleared by empty retry daydream_provider_request (B4);
-        # NO message_update delta -> ttft_ns omitted; upstream_provider falls back to routing header.
+        # Turn 2: stale retry metadata cleared by retry daydream_provider_request (B4);
+        # huge JSON ints (10**400) in sampling/logprob/durationMs drop cleanly without OverflowError,
+        # misaligned token_ids/logprobs drop token_ids + mark truncated=True; header sets upstream_provider.
         _row("daydream_provider_request", sampling={"temperature": 0.9}),
         _row("daydream_provider_response", status=429, headers={"X-OpenRouter-Provider": "StaleProvider"}),
         _row("daydream_provider_stream_meta", upstream_provider="StaleStream", token_ids=[999]),
-        _row("daydream_provider_request", sampling={}),
+        _row("daydream_provider_request", sampling={"temperature": 10**400}),
         _row("daydream_provider_response", status=200, headers={
             "X-Upstream-Provider": "Together", "X-Envoy-Upstream-Service-Time": "88",
         }),
         _row("turn_start"),
         _row("message_start", message={"role": "assistant"}),
+        _row(
+            "daydream_provider_stream_meta",
+            token_ids=[901, 902],
+            logprobs=[{"token": "done", "logprob": -0.3}, {"token": "huge", "logprob": 10**400}],
+        ),
         _row("message_end", message={
             "role": "assistant", "model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter",
             "stopReason": "stop", "content": [{"type": "text", "text": "done"}],
@@ -486,6 +492,9 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction(tmp_
                 "cost": {"total": 0.003},
             },
         }),
+        _row("tool_execution_start", toolCallId="call-overflow", toolName="ls", args={}),
+        _row("tool_execution_end", toolCallId="call-overflow", toolName="ls", isError=False, durationMs=10**400,
+             result={"content": [{"type": "text", "text": "ok"}]}),
         _row("turn_end", message={
             "role": "assistant", "model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter",
             "stopReason": "stop",
@@ -521,12 +530,18 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction(tmp_
     assert type(gen1["ttft_ns"]) is int and gen1["ttft_ns"] >= 0
     assert gen1["prompt_token_ids"] == [101, 202, 303]
     assert gen1["token_ids"] == [404, 505]
-    assert gen1["logprobs"] == [{"token": "hi", "logprob": -0.1, "top_logprobs": [{"token": "hi", "logprob": -0.1}]}]
-    assert "bytes" not in gen1["logprobs"][0]
+    assert gen1["logprobs"] == [
+        {"token": "h", "logprob": -0.1, "top_logprobs": [{"token": "h", "logprob": -0.1}]},
+        {"token": "i", "logprob": -0.2},
+    ]
+    assert all("bytes" not in entry for entry in gen1["logprobs"]) and "truncated" not in gen1
 
     assert "ttft_ns" not in gen2 and "sampling" not in gen2 and "token_ids" not in gen2
+    assert gen2["logprobs"] == [{"token": "done", "logprob": -0.3}] and gen2["truncated"] is True
     assert gen2["upstream_provider"] == "Together"
     assert gen2["response_headers"] == {"x-upstream-provider": "Together", "x-envoy-upstream-service-time": "88"}
+    res_overflow = step2["observation"]["results"][0]
+    assert "duration_ms" not in res_overflow["extra"] and type(res_overflow["extra"]["duration_ns"]) is int
     assert step1["metrics"]["extra"] == {"reasoning_tokens": 0, "cache_write_tokens": 15}
     assert step2["metrics"]["extra"] == {"reasoning_tokens": 12}
 

@@ -773,12 +773,15 @@ async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Late ToolResultEvent on a closed step updates extra redaction flags only when modified or failed."""
+    warnings: list[str] = []
+    monkeypatch.setattr("daydream.trajectory.invocation.ui.print_warning", lambda _c, msg: warnings.append(msg))
     recorder = make_recorder(tmp_path)
     async with recorder:
         async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
             inv.observe(TextEvent("running tools"))
             inv.observe(ToolStartEvent(id="t-clean", name="read", input={"path": "a.py"}))
             inv.observe(ToolStartEvent(id="t-secret", name="read", input={"path": "b.py"}))
+            inv.observe(ToolStartEvent(id="t-overflow", name="read", input={"path": "d.py"}))
             inv.observe(ToolStartEvent(id="t-fail", name="read", input={"path": "c.py"}))
             # Compaction metadata cannot overwrite host-owned invocation_id (B6).
             inv.observe(DiagnosticEvent(
@@ -808,6 +811,10 @@ async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
             assert inv.steps[0]["extra"]["redacted_surfaces"] == ["observation"]
             assert "redaction_failed" not in inv.steps[0]["extra"]
 
+            # Huge int duration_ms (10**400) falls back to monotonic ns without OverflowError warning.
+            inv.observe(ToolResultEvent(
+                id="t-overflow", output="overflow-ok", is_error=False, duration_ms=10**400,
+            ))
             # Failure in late observation sets redaction_failed=True without wiping prior results.
             with monkeypatch.context() as patcher:
                 patcher.setattr("daydream.redaction._redact_plain", _boom)
@@ -815,19 +822,25 @@ async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
             assert inv.steps[0]["extra"]["redacted"] is True
             assert inv.steps[0]["extra"]["redacted_surfaces"] == ["observation"]
             assert inv.steps[0]["extra"]["redaction_failed"] is True
+            inv.observe(TextEvent("overflow-turn"))
+            inv.observe(TurnEndEvent(duration_ms=10**400))
 
+    assert warnings == []
     raw = recorder.path.read_bytes()
     assert b"sk-late-obs-canary" not in raw
     assert b"sk-late-fail-canary" not in raw
     assert b"sk-secret123456" not in raw
     view = read_document_view(raw)
-    step = view["steps"][0]
+    step, overflow_step = view["steps"]
     results = step["observation"]["results"]
-    assert [r["content"] for r in results] == ["clean output", "TOKEN=[REDACTED_ENV_VAR]", "[REDACTION_FAILED]"]
-    for res in results[:2]:
+    assert [r["content"] for r in results] == [
+        "clean output", "TOKEN=[REDACTED_ENV_VAR]", "overflow-ok", "[REDACTION_FAILED]",
+    ]
+    for res in results[:3]:
         assert "duration_ms" not in res["extra"]
         assert type(res["extra"]["duration_ns"]) is int
         assert res["extra"]["duration_ns"] >= 0
+    assert "generation" not in overflow_step["extra"] and "generation_duration_ms" not in overflow_step["extra"]
     assert step["extra"]["generation_duration_ms"] == 42.5
     gen = step["extra"]["generation"]
     assert gen["duration_ns"] == 42_500_000
@@ -836,3 +849,18 @@ async def test_late_tool_result_on_closed_step_redacts_and_merges_flags(
     assert "[REDACTED" in gen["response_id"]
     compaction_ev = next(ev for ev in view["extra"]["phase_events"] if ev["event"] == "compaction")
     assert compaction_ev["metadata"]["invocation_id"] == view["extra"]["subtrajectories"][0]["invocation_id"]
+
+    # Configured non-generic alias upgrade rewrites already-appended agent steps (via ResultEvent or UsageEvent),
+    # and later multi-model steps never clobber the upgraded first model.
+    up_rec = make_recorder(tmp_path / "upgrade", agent_model_name="configured-alias",
+                           _allow_configured_model_upgrade=True)
+    async with up_rec, up_rec.invocation(phase=DaydreamPhase.REVIEW) as up_inv:
+        up_inv.observe(TextEvent("step-before-native-model"))
+        up_inv.observe(TurnEndEvent())
+        up_inv.observe(ResultEvent(structured_output=None, continuation=None, model_name="native-model-v2"))
+        up_inv.observe(TextEvent("later-model-step"))
+        up_inv.observe(UsageEvent("turn", TokenUsage(10, 5), model_name="native-model-v3", message_id="m-v3"))
+        up_inv.observe(TurnEndEvent())
+    up_view = read_document_view(up_rec.path.read_bytes())
+    assert up_view["agent"]["model_name"] == "native-model-v2"
+    assert [s["model_name"] for s in up_view["steps"]] == ["native-model-v2", "native-model-v3"]

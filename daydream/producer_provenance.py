@@ -79,7 +79,7 @@ class ProducerProvenanceOverride:
 
 @dataclass(frozen=True)
 class RunTelemetryIdentity:
-    """Caller-supplied cloud/job telemetry identity correlated across evidence and Line 0."""
+    """Caller-supplied cloud/job telemetry identity correlated across evidence and the line-1 run envelope."""
 
     attempt_id: str | None = None
     job_id: str | None = None
@@ -135,14 +135,15 @@ def capture_producer_provenance(
     if overrides is not None and not isinstance(overrides, ProducerProvenanceOverride):
         raise TypeError("overrides must be a ProducerProvenanceOverride or None")
     package_dir = Path(daydream.__file__).parent
+    raw_install_source = (
+        overrides.install_source if overrides is not None and overrides.install_source is not None
+        else _install_source()
+    )
     raw_digest = os.environ.get("DAYDREAM_IMAGE_DIGEST")
     result: dict[str, str | bool] = {
         "version": daydream.__version__,
-        "install_source": (
-            overrides.install_source if overrides is not None and overrides.install_source is not None
-            else _install_source()
-        ),
-        "commit": _resolve_commit(package_dir, overrides),
+        "install_source": redact_structured_text(raw_install_source),
+        "commit": redact_structured_text(_resolve_commit(package_dir, overrides)),
         "dirty": _resolve_dirty(package_dir),
         "container_digest": redact_structured_text(raw_digest) if raw_digest else "unknown",
     }
@@ -159,14 +160,14 @@ def apply_telemetry_provenance(
     provenance: dict[str, object],
     telemetry: RunTelemetryIdentity | None,
 ) -> None:
-    """Stamp producer and optional attempt/job/trace identity into Line 0 provenance."""
+    """Stamp redacted producer and optional attempt/job/trace identity into the line-1 run-envelope provenance."""
     provenance["producer"] = capture_producer_provenance(None if telemetry is None else telemetry.producer)
     if telemetry is None:
         return
     if telemetry.attempt_id is not None:
-        provenance["attempt_id"] = telemetry.attempt_id
+        provenance["attempt_id"] = redact_structured_text(telemetry.attempt_id)
     if telemetry.job_id is not None:
-        provenance["job_id"] = telemetry.job_id
+        provenance["job_id"] = redact_structured_text(telemetry.job_id)
     if telemetry.trace_id is not None:
         provenance["external_trace_id"] = telemetry.trace_id
 

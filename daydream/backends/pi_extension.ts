@@ -220,6 +220,10 @@ export default async function (pi: ExtensionAPI) {
       && ["stop", "toolUse"].includes(event.message.stopReason);
     terminalCallId = settled && calls.length === 1 && calls[0].name === "structured_output"
       && typeof calls[0].id === "string" ? calls[0].id : undefined;
+    if (!tokenIdsDropped && tokenIds.length > 0 && logprobs.length > 0 && tokenIds.length !== logprobs.length) {
+      tokenIdsDropped = true;
+      truncated = true;
+    }
     const meta: Record<string, unknown> = { type: "daydream_provider_stream_meta" };
     if (upstreamProvider) meta.upstream_provider = upstreamProvider;
     if (promptTokenIds && promptTokenIds.length > 0) meta.prompt_token_ids = promptTokenIds;
@@ -279,26 +283,46 @@ export default async function (pi: ExtensionAPI) {
     const choice0 = Array.isArray(data.choices) && isRecord(data.choices[0]) ? data.choices[0] : undefined;
     if (!choice0) return;
     const rawLogprobs = isRecord(choice0.logprobs) ? choice0.logprobs : undefined;
-    const rawTokenIds = Array.isArray(choice0.token_ids)
-      ? choice0.token_ids
-      : Array.isArray(rawLogprobs?.token_ids) ? rawLogprobs.token_ids : undefined;
-    if (rawTokenIds && !tokenIdsDropped) {
-      if (tokenIds.length + rawTokenIds.length <= MAX_TOKEN_IDS && rawTokenIds.every(isNonNegativeInt)) {
-        tokenIds.push(...rawTokenIds);
-      } else {
-        tokenIds = [];
-        tokenIdsDropped = true;
-        truncated = true;
+    const choiceTokenIds = Array.isArray(choice0.token_ids) ? choice0.token_ids : undefined;
+    const logprobTokenIds = Array.isArray(rawLogprobs?.token_ids) ? rawLogprobs.token_ids : undefined;
+    const dropTokenIds = () => {
+      tokenIds = [];
+      tokenIdsDropped = true;
+      truncated = true;
+    };
+    let rawTokenIds: unknown[] | undefined;
+    if (choiceTokenIds && logprobTokenIds && !isDeepStrictEqual(choiceTokenIds, logprobTokenIds)) {
+      dropTokenIds();
+    } else {
+      rawTokenIds = choiceTokenIds ?? logprobTokenIds;
+    }
+    const rawContent = Array.isArray(rawLogprobs?.content) ? rawLogprobs.content : undefined;
+    let chunkLogprobs: Array<Record<string, unknown>> | undefined;
+    if (rawContent) {
+      chunkLogprobs = [];
+      for (const entry of rawContent) {
+        const compact = compactLogprobEntry(entry);
+        if (compact) chunkLogprobs.push(compact);
       }
     }
-    if (Array.isArray(rawLogprobs?.content)) {
-      for (const entry of rawLogprobs.content) {
+    if (rawTokenIds && !tokenIdsDropped) {
+      if (
+        (rawContent && (rawTokenIds.length !== rawContent.length || rawTokenIds.length !== (chunkLogprobs?.length ?? 0)))
+        || tokenIds.length + rawTokenIds.length > MAX_TOKEN_IDS
+        || !rawTokenIds.every(isNonNegativeInt)
+      ) {
+        dropTokenIds();
+      } else {
+        tokenIds.push(...rawTokenIds);
+      }
+    }
+    if (chunkLogprobs) {
+      for (const compact of chunkLogprobs) {
         if (logprobs.length >= MAX_LOGPROBS) {
           truncated = true;
           break;
         }
-        const compact = compactLogprobEntry(entry);
-        if (compact) logprobs.push(compact);
+        logprobs.push(compact);
       }
     }
   });

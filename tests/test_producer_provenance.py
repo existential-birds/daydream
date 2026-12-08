@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -10,7 +11,13 @@ from daydream import producer_provenance
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
 from daydream.hosted_review import HostedReviewPolicy, UnsupportedHostedPolicy
-from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity, open_telemetry_fields
+from daydream.producer_provenance import (
+    ProducerProvenanceOverride,
+    RunTelemetryIdentity,
+    apply_telemetry_provenance,
+    open_telemetry_fields,
+)
+from daydream.redaction import contains_blocking_secret
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.run_spec import EvidenceOptions
 
@@ -61,17 +68,33 @@ def test_commit_and_dirty_unknown_on_git_error(monkeypatch: pytest.MonkeyPatch) 
     }
 
 
-def test_telemetry_identity_validation_and_policy_wiring(tmp_path: Path) -> None:
+def test_telemetry_identity_validation_and_policy_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Producer overrides and run telemetry identity validate bounds, surrogates, hex digests, and redaction."""
+    monkeypatch.setenv("DAYDREAM_IMAGE_DIGEST", "https://user:s3cr3t@registry.example.com/img@sha256:abc")
     trace_upper = "0123456789ABCDEF0123456789ABCDEF"
-    override = ProducerProvenanceOverride(commit="abc123", wheel_sha256="f" * 64)
-    identity = RunTelemetryIdentity(attempt_id="att-sk-secret123456", job_id="job-9",
+    override = ProducerProvenanceOverride(
+        commit="commit-sk-commitsecret123",
+        install_source="https://ci:ghp_installsecret123456@github.com/org/repo.git",
+        wheel_sha256="f" * 64,
+    )
+    identity = RunTelemetryIdentity(attempt_id="att-sk-secret123456", job_id="job-ghp_jobsecret123456",
                                     trace_id=trace_upper, producer=override)
     assert identity.trace_id == trace_upper.lower()
     assert EvidenceOptions(telemetry=identity).telemetry == identity
     tel_res, tel_extra = open_telemetry_fields(identity, is_root=True)
-    assert "sk-secret123456" not in tel_res["daydream.attempt.id"]
-    assert "sk-secret123456" not in str(tel_extra["attempt_id"])
+    prov: dict[str, object] = {}
+    apply_telemetry_provenance(prov, identity)
+    serialized_prov = json.dumps(prov)
+    for secret in ("sk-secret123456", "ghp_jobsecret123456", "sk-commitsecret123", "ghp_installsecret123456", "s3cr3t"):
+        assert secret not in serialized_prov
+        assert secret not in json.dumps(tel_res)
+        assert secret not in json.dumps(tel_extra)
+    assert not contains_blocking_secret(serialized_prov)
+    assert prov["attempt_id"] == tel_extra["attempt_id"] == tel_res["daydream.attempt.id"]
+    assert prov["job_id"] == tel_extra["job_id"] == tel_res["daydream.job.id"]
+    assert prov["producer"] == tel_extra["producer"]
 
     with pytest.raises(TypeError, match="RunTelemetryIdentity"):
         EvidenceOptions(telemetry="bad")  # type: ignore[arg-type]

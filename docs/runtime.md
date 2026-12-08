@@ -288,8 +288,8 @@ result to `.daydream/deep/committed-review.json`, where the
 `.daydream/committed-review.json`. Hosted and embedded callers may attach a strictly validated
 `RunTelemetryIdentity` (with optional `ProducerProvenanceOverride` for `commit`, `wheel_sha256`,
 `runtime_sha256`, `install_source`) via `HostedReviewPolicy.telemetry` or
-`EvidenceOptions.telemetry` (conflicting non-equal values are refused before dispatch); Line 0 of
-hosted `run-record.jsonl` carries those provenance fields alongside the `candidate_claims` ledger
+`EvidenceOptions.telemetry` (conflicting non-equal values are refused before dispatch); line 1 (the
+run envelope) of hosted `run-record.jsonl` carries those provenance fields alongside the `candidate_claims` ledger
 (including originating `trajectory_id`/`invocation_id` and `challenge_verdicts`) and sealed
 `confidence`/`risk` enriched with System 1 metadata
 ([observability contract](observability.md#local-evidence)). Each sealed result has a

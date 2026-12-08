@@ -158,7 +158,7 @@ def _project_candidate_claims(
     *,
     claim_provenance: ClaimProvenanceTracker | None = None,
 ) -> list[dict[str, Any]]:
-    """Project every proposed claim in ``payload['claims']`` for Line 0 RL/calibration mining."""
+    """Project every proposed claim in ``payload['claims']`` for line-1 run-envelope RL/calibration mining."""
     claims = payload.get("claims")
     if not isinstance(claims, list) or not claims:
         return []
@@ -203,7 +203,7 @@ def build_hosted_findings_payload(
     *,
     claim_provenance: ClaimProvenanceTracker | None = None,
 ) -> dict[str, Any]:
-    """Assemble Line 0 ``findings.value`` with candidate claim ledger and sealed confidence/risk."""
+    """Assemble line-1 run-envelope ``findings.value`` with candidate claim ledger and sealed confidence/risk."""
     value: dict[str, Any] = {
         "items": canonical_items,
         "terminal_coverage": payload["terminal_result"],
