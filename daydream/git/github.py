@@ -121,10 +121,9 @@ class GHIssue(GHModel):
 # --- authentication ----------------------------------------------------------------------
 
 
-def default_auth(environment: Mapping[str, str] | None = None) -> GitHubAuth:
+def default_auth() -> GitHubAuth:
     """The session's ambient credential: an environment token, else the ``gh`` CLI login."""
-    env = os.environ if environment is None else environment
-    token = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN")
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     return EnvTokenAuth(token=token) if token else GhCliTokenAuth()
 
 
@@ -132,15 +131,6 @@ def mint_jwt(app_id: int, private_key: str) -> str:
     """An RS256 App JWT, backdated a minute and valid for ten."""
     issued = int(time.time()) - 60
     return pyjwt.encode({"iss": str(app_id), "iat": issued, "exp": issued + 600}, private_key, algorithm="RS256")
-
-
-def exchange_installation_token(app_id: int, private_key: str, installation_id: int,
-                                repository: RepoId) -> tuple[str, float]:
-    """Mint a token scoped to exactly one repository, with GitHub's expiry."""
-    client = GitHubClient(bearer=mint_jwt(app_id, private_key))
-    minted = _InstallationToken.model_validate(client.post(f"/app/installations/{installation_id}/access_tokens",
-                                                            {"repositories": [repository.name]}))
-    return minted.token, parse_iso_timestamp(minted.expires_at).timestamp()
 
 
 def _gh_cli_token() -> str:
@@ -159,9 +149,13 @@ def bearer_token(auth: GitHubAuth) -> str:
             return auth.token(_gh_cli_token)
         case AppInstallationAuth():
             def exchange() -> tuple[str, float]:
+                """Mint a token scoped to exactly one repository, with GitHub's expiry."""
                 try:
-                    return exchange_installation_token(auth.app_id, auth.private_key, auth.installation_id,
-                                                       auth.repository)
+                    minted = _InstallationToken.model_validate(GitHubClient(
+                        bearer=mint_jwt(auth.app_id, auth.private_key),
+                    ).post(f"/app/installations/{auth.installation_id}/access_tokens",
+                           {"repositories": [auth.repository.name]}))
+                    return minted.token, parse_iso_timestamp(minted.expires_at).timestamp()
                 except (GitError, ValueError, pyjwt.PyJWTError):
                     raise GitError("failed to refresh GitHub App installation token") from None
             return auth.token(exchange, now=time.time(), skew=_REFRESH_SKEW_SECONDS)
@@ -199,23 +193,15 @@ def _raise_for(response: httpx.Response, what: str) -> None:
     raise GitHubHTTPError(message, status=response.status_code)
 
 
-def _next_link(response: httpx.Response) -> str | None:
-    match = _LINK_NEXT_RE.search(response.headers.get("link", ""))
-    return match.group(1) if match else None
-
-
-def api_url(environment: Mapping[str, str] | None = None) -> str:
-    host = (os.environ if environment is None else environment).get("GH_HOST", "github.com").lower()
-    return API_URL if host == "github.com" else f"https://{host}/api/v3"
-
-
 class GitHubClient:
     """Authenticated GitHub requests; reads retry timeouts, writes are never replayed."""
 
     def __init__(self, auth: GitHubAuth | None = None, *, bearer: str | None = None,
                  base_url: str | None = None, timeout: float = 60) -> None:
         self.auth, self._bearer = auth, bearer
-        self.base_url, self.timeout = base_url or api_url(), timeout
+        host = os.environ.get("GH_HOST", "github.com").lower()
+        self.base_url = base_url or (API_URL if host == "github.com" else f"https://{host}/api/v3")
+        self.timeout = timeout
 
     def url(self, path: str, params: Mapping[str, str | int] | None = None) -> httpx.URL:
         """An absolute API URL; ``params`` merge into (never replace) a query already in ``path``."""
@@ -268,7 +254,7 @@ class GitHubClient:
             if not isinstance(page, list):
                 raise GitError(f"GitHub {path} returned a non-list page")
             rows.extend(page)
-            url, query = _next_link(response), None
+            url, query = (link[1] if (link := _LINK_NEXT_RE.search(response.headers.get("link", ""))) else None), None
         return rows
 
     def graphql(self, query: str, variables: Mapping[str, object]) -> dict[str, JsonValue]:
