@@ -198,12 +198,12 @@ class NoCIRemote:
         self._seeders: list[RemoteCISeeder] = []
         _virtual_remote_ci_clock(monkeypatch)
 
-    def connect(self, repo: Path, bare: Path, *, remote: str = "origin") -> None:
-        """Connect *remote* through a GitHub URL and seed exact-SHA no-CI state."""
+    def connect(self, repo: Path, bare: Path, *, remote: str = "origin", pr_branch: str | None = None) -> None:
+        """Connect *remote* through a GitHub URL and seed exact-SHA no-CI state for a PR naming *pr_branch*."""
         raw_remote = f"https://github.com/{self.head_repository}.git"
         git(repo, "config", f"url.{bare.resolve().as_uri()}.insteadOf", raw_remote)
         git(repo, "remote", "set-url" if remote in git(repo, "remote").splitlines() else "add", remote, raw_remote)
-        branch = git(repo, "branch", "--show-current")
+        branch = pr_branch or git(repo, "branch", "--show-current")
         seed_pr_identity(self._fake_gh, branch=branch, head_sha=git(repo, "rev-parse", "HEAD"))
 
         def seed_pushed(head_sha: str) -> None:

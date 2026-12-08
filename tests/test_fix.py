@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import shlex
 import stat
@@ -86,13 +85,13 @@ def test_command_resolution_names_each_miss_and_cli_outranks_config(tmp_path: Pa
     # Unreadable package configuration voids the digest, so no run under it is reusable.
     (tmp_path / "uv.lock").mkdir()
     assert resolve_recipe(None, config, repo=tmp_path).package.config_digest is None
-    assert redact_test_output("REDACTED", env={"STUCK": "REDACTED"}) == "[REDACTION_FAILED]"
 
 
 async def test_run_suite_binds_each_outcome_to_its_tree_and_reuse_needs_complete_unchanged_evidence(
     git_repo: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pass/fail carry the exact key; changed trees, truncation and spawn errors are never reusable passes."""
+    """Pass/fail carry the exact key and redacted output; changed trees, truncation and spawn errors never reuse."""
+    monkeypatch.setenv("DAYDREAM_TEST_API_TOKEN", "sk-live-suite-secret-9f8e7d")
     keys = iter(["before", "before", "before", "after"])
     passed = await run_suite(git_repo, _recipe(), session_id="s", tree_key=lambda: next(keys))
     assert isinstance(passed, TestPassed)
@@ -107,11 +106,14 @@ async def test_run_suite_binds_each_outcome_to_its_tree_and_reuse_needs_complete
     assert isinstance(truncated, TestPassed)
     assert truncated.truncated
     assert truncated.reusable_key is None
-    failed = await run_suite(git_repo, _recipe(sys.executable, "-c", "raise SystemExit(3)"), session_id="s",
-                             tree_key=lambda: "t")
+    leak = "import os; print(os.environ['DAYDREAM_TEST_API_TOKEN']); raise SystemExit(3)"
+    failed = await run_suite(git_repo, _recipe(sys.executable, "-c", leak), session_id="s", tree_key=lambda: "t")
     assert isinstance(failed, TestFailed)
     assert failed.outcome == "failed"
+    assert "sk-live-suite-secret-9f8e7d" not in failed.output
+    assert "[REDACTED" in failed.output
     assert "output" not in failed.model_dump()
+    assert redact_test_output("REDACTED", env={"STUCK": "REDACTED"}) == "[REDACTION_FAILED]"
 
     async def refuse(*_args: object, **_kwargs: object) -> None:
         raise OSError("exec format error")
@@ -152,12 +154,7 @@ def test_footprint_authorizes_reviewed_primary_and_related_paths_only(git_repo: 
 def test_footprint_keeps_git_observed_names_verbatim(git_repo: Path) -> None:
     """Control characters, globs and non-UTF-8 bytes in reviewed names are authorized as Git spells them."""
     for reviewed_path in ("odd\n$name[1].txt", "native-\udcff.py"):
-        try:
-            _seed(git_repo, {reviewed_path: b"before\n", "normal.py": b"before\n"})
-        except OSError as exc:
-            if exc.errno == errno.EILSEQ:
-                continue  # this host filesystem rejects non-UTF-8 names; Linux CI exercises them
-            raise
+        _seed(git_repo, {reviewed_path: b"before\n", "normal.py": b"before\n"})
         assert git_observed_path_is_confined(git_repo, reviewed_path)
         (git_repo / reviewed_path).write_bytes(b"reviewed\n")
         reviewed = set(GitRepo(git_repo).confined_changed_paths("HEAD"))
@@ -312,6 +309,7 @@ def _record() -> RepairRecord:
 
 
 _DONE, _CUT = RepairTurnDone(record=_record()), RepairBudgetCut(record=_record())
+_ABORTED = RepairAborted(record=_record(), reason="confinement failed: GitError")
 
 
 @pytest.mark.parametrize(("policy", "script", "outcome"), [
@@ -319,6 +317,7 @@ _DONE, _CUT = RepairTurnDone(record=_record()), RepairBudgetCut(record=_record()
     pytest.param(InteractionPolicy(), (["2", "2"], ["fail", "fail"], [_CUT, _CUT]), "failed",
                  id="second-budget-cut-aborts"),
     pytest.param(InteractionPolicy(), (["2"], ["fail", "pass"], [_CUT]), "passed", id="budget-cut-rerun"),
+    pytest.param(InteractionPolicy(), (["2"], ["fail"], [_ABORTED]), "failed", id="aborted-turn-never-reruns"),
     pytest.param(InteractionPolicy(), (["2", "3"], ["fail", "fail"], [_DONE]), "failed", id="no-ignore-after-repair"),
     pytest.param(InteractionPolicy(), (["3"], ["fail"], []), "ignored", id="unrepaired-ignore"),
     pytest.param(InteractionPolicy(assume="yes"), ([], ["env"], []), "failed", id="environmental-skips-repair"),
@@ -418,7 +417,12 @@ async def test_tree_guard_blocks_push_when_a_commit_hook_disturbs_the_validated_
     _seed(git_repo, {"app.py": b"before\n"})
     cycle = _cycle(git_repo, {"app.py"})
     (git_repo / "app.py").write_text("after\n")
-    guard = cp.TreeGuard.stage(cycle, cycle.capture())
+    tree = cycle.capture()
+    (git_repo / "app.py").write_text("drift\n")
+    with pytest.raises(GitError, match="Worktree changed after retained-tree verification"):
+        cp.TreeGuard.stage(cycle, tree)
+    (git_repo / "app.py").write_text("after\n")
+    guard = cp.TreeGuard.stage(cycle, tree)
     hook_path = git_repo / ".git" / "hooks" / "post-commit"
     hook_path.write_text(f"#!/bin/sh\nset -eu\n{hook}")
     hook_path.chmod(0o755)
@@ -462,3 +466,27 @@ async def test_commit_push_validates_then_rejects_a_remote_changed_by_the_pre_pu
     assert "Daydream-Version: " in message
     long_subject = cp.commit_message([{"file": "a", "description": "W" * 200}], "r").splitlines()[0]
     assert len(long_subject) < 72
+
+
+@pytest.mark.parametrize("gate", ["declined-commit", "pre-push"])
+async def test_commit_push_never_lands_or_pushes_on_a_red_validation_suite(
+    git_repo: Path, tmp_path: Path, gate: str,
+) -> None:
+    """Without matching green evidence the suite reruns; red stops a declined commit and blocks the push."""
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "--bare", "-q", str(remote))
+    git(git_repo, "checkout", "-q", "-b", "feature")
+    git(git_repo, "remote", "add", "origin", str(remote))
+    hook = git_repo / ".git" / "hooks" / "pre-push"
+    hook.write_text("#!/bin/sh\nexit 0\n")
+    hook.chmod(0o755)
+    head = git(git_repo, "rev-parse", "HEAD")
+    cycle = _cycle(git_repo, {"app.py"})
+    (git_repo / "app.py").write_text("x = 1\n")
+    red = _recipe(sys.executable, "-c", "raise SystemExit(1)")
+    assume = "no" if gate == "declined-commit" else "yes"
+    with (bind_run_context(RunContext(InteractionPolicy(assume=assume))),
+          pytest.raises(RuntimeError, match=f"{gate} validation failed")):
+        await cp.commit_push(cycle, cycle.capture(), red, [{"file": "app.py", "description": "Set x"}])
+    assert git(remote, "for-each-ref") == ""
+    assert (git(git_repo, "rev-parse", "HEAD") == head) == (gate == "declined-commit")
