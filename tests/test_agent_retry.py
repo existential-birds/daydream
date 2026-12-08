@@ -5,6 +5,7 @@ import json
 import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import patch
 
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -99,3 +100,7 @@ async def test_retry_settings_and_hints_refuse_invalid_evidence(tmp_path: Path) 
     assert retry.parse_message_retry_hint("slow down; Retry-After: 2.5") == 2.5
     # The real sampler is full jitter within the cap, and a nonpositive cap never sleeps.
     assert (retry.sample_retry_delay(0.0), 0.0 <= retry.sample_retry_delay(1.0) <= 1.0) == (0.0, True)
+    # A fitting hint (zero included) is waited in full instead of jitter; a hostile sample is clamped to the cap.
+    with patch.object(retry, "sample_retry_delay", return_value=1e9):
+        assert [retry.plan_retry_delay(RetryPolicy(3, 1.0, 4.0), attempt=5, deadline_remaining_s=left, hint=hint)
+                for left, hint in ((None, 30.0), (5.0, 0.0), (5.0, 6.0), (None, None))] == [30.0, 0.0, None, 4.0]
