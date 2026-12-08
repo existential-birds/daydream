@@ -66,7 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Run, observation, snapshot, Hub-manifest, harvest-row, rubric and calibration records validate as Pydantic
   `StrictModel` unions instead of JSON Schema while keeping byte-identical canonical JSON, and the corpus
   `schema.json` is generated from the record model. `daydream setup` is one module with `RepoScope | OrgScope`
-  targets and `CheckPassed | CheckFailed | CheckSkipped` results (the App-manifest handshake moves to
+  targets and one `Check(name, status, detail)` result (the App-manifest handshake moves to
   `github_app`), and `--verify` requires each installed workflow to match the packaged template at its pinned
   commit.
   ([#2069](https://github.com/existential-birds/daydream/issues/2069)).
