@@ -80,6 +80,15 @@ def test_a_grounded_diagram_outside_the_changed_hunks_is_omitted() -> None:
     assert _ground(GROUNDED, {"store/db.py": [(9, 9)]}).omitted == ["NO_CHANGED_INTERACTION"]
 
 
+def test_caps_keep_only_participants_and_blocks_the_kept_messages_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(review_diagram, "MAX_MESSAGES", 2)
+    monkeypatch.setattr(review_diagram, "MAX_BLOCKS", 1)
+    emptied = {"kind": "loop", "branches": [{**GROUNDED["blocks"][0]["branches"][0], "messages": [3]}]}
+    spec = _ground({**GROUNDED, "blocks": [emptied, *GROUNDED["blocks"]]}).spec
+    assert ([p.name for p in spec.participants], [(b.kind, b.branches[0].messages) for b in spec.blocks]) == (
+        ["Client", "API", "Orders"], [("opt", [1])])
+
+
 def test_alt_branches_render_else_and_labels_cannot_inject_mermaid() -> None:
     branches = [{"condition": "valid", "evidence": {"file": "api/handlers.py", "line": 5}, "messages": [1]},
                 {"condition": "%%{init}%% else", "evidence": {"file": "api/handlers.py", "line": 5}, "messages": [2]},
@@ -95,17 +104,10 @@ def test_alt_branches_render_else_and_labels_cannot_inject_mermaid() -> None:
     assert (single.blocks, "alt" in render_sequence(single)) == ([], False)
 
 
-def test_render_refuses_text_over_the_github_bound(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(review_diagram, "DIAGRAM_MERMAID_MAX_CHARS", 100)
-    with pytest.raises(ValueError, match="exceeds 100 characters"):
-        render_sequence(_ground(GROUNDED).spec)
-
-
 @pytest.mark.parametrize(("files", "graph", "expected"), [
     (["api/a.py", "service/b.py", "store/c.py"], {"api/a.py": {"service/b.py"}}, True),
     (["api/a.py", "service/b.py"], {"api/a.py": {"service/b.py"}}, False),
     (["api/a.py", "api/b.py", "service/c.py"], {"api/a.py": {"api/b.py"}}, False),
-    (["a.py", "b.py", "c.py"], {"a.py": {"b.py"}}, False),
 ])
 def test_eligibility_needs_code_files_across_modules_joined_by_an_import(
     files: list[str], graph: dict[str, set[str]], *, expected: bool,

@@ -399,7 +399,7 @@ files in an indexable language (Python, TS/JS, Go, Rust) across at least 2 top-l
 directories, with at least one changed file importing a changed file in another. After the
 challenge and the other enrichments, one fresh read-only call on the `discovery` backend
 authors a typed spec from a host-token-framed packet of the captured change (the change
-summary's diff packet, the changed code files by directory and their head-side line ranges,
+summary's diff packet, the changed code files and their head-side line ranges,
 never PR title, body or author context) and the captured head tree, which it reads with
 read-only tools; hosted Pi uses its [submission grant](#hosted-operator-policy). Each call is
 charged to the review's ledger on its own carved allowance of 24 tool calls and 180 s. No

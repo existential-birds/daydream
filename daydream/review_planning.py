@@ -61,12 +61,7 @@ if TYPE_CHECKING:
     from daydream import github_app
     from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.backends import Backend, BackendExecutionInput
-    from daydream.committed_review_model import (
-        ChangeSummaryResult,
-        ConfidenceResult,
-        RiskResult,
-        Settings,
-    )
+    from daydream.committed_review_model import ChangeSummaryResult, ConfidenceResult, RiskResult, Settings
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.git.snapshot import IsolatedRepo
     from daydream.review_diagram import DiagramResult

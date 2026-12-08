@@ -188,8 +188,7 @@ class Enrichments:
         if "change_summary" in self.requested and review.targets:
             review.change_summary = await self._judge(self._summary_judge())
         if "diagram" in self.requested:
-            review.diagram = UnavailableDiagram(reason="generation_failed")
-            try:
+            try:  # A stage that raises leaves no diagram, sealed as generation_failed.
                 review.diagram = await self._diagram()
             except Exception as exc:  # noqa: BLE001 -- a diagram never fails the review
                 logger.warning("Review diagram failed (%s): %s", type(exc).__name__, exc)
@@ -203,8 +202,7 @@ class Enrichments:
             return UnavailableDiagram(reason="not_eligible")
         stats = self._stats()
         change: JsonObject = {**_diff_packet(stats[:CHANGE_SUMMARY_MAX_FILES], stats, self.diff_by_file),
-                              "changed_code_files": {module: list[JsonValue](paths) for module, paths
-                                                     in review_diagram.by_module(files).items()},
+                              "changed_code_files": list[JsonValue](files),
                               "changed_line_ranges": {path: [list(r) for r in hunks[path]] for path in files}}
         grounder = review_diagram.Grounder(review_diagram.CapturedHead(inputs.captured), hunks)
         proposed = await self._judge(self._diagram_judge("diagram", DIAGRAM_SEQUENCE_RULES, change))

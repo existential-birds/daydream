@@ -159,13 +159,6 @@ def module_of(path: str) -> str:
     return parts[0] if len(parts) > 1 else "."
 
 
-def by_module(files: Iterable[str]) -> dict[str, list[str]]:
-    grouped: dict[str, list[str]] = {}
-    for path in files:
-        grouped.setdefault(module_of(path), []).append(path)
-    return grouped
-
-
 def eligible(files: list[str], graph: Mapping[str, set[str]]) -> bool:
     """Enough changed code across enough top-level modules, joined by at least one changed cross-module import."""
     modules = {path: module_of(path) for path in files}
@@ -279,15 +272,15 @@ class _Pass:
             return "PARTICIPANT_NO_FILES"
         return None if all(self.g.lines(path) is not None for path in files) else "PARTICIPANT_FILE_MISSING"
 
-    def _sources(self, index: int, message: Message) -> list[str]:
-        """The sender's files; an external entrypoint has none and cites its receiver's handler."""
+    def _sources(self, message: Message) -> list[str]:
+        """The sender's files; an external sender (only the entrypoint survives) cites its receiver's handler."""
         sender = self.accepted[message.sender]
-        owner = self.accepted[message.receiver] if index == 0 and sender.kind == "external" else sender
+        owner = self.accepted[message.receiver] if sender.kind == "external" else sender
         return [strip_dot_slash(path) for path in owner.files]
 
     def _message(self, index: int, message: Message) -> tuple[str | None, Message]:
         cited = message.evidence.model_copy(update={"file": strip_dot_slash(message.evidence.file)})
-        reason = self._endpoints(index, message, cited)
+        reason = self._endpoints(message, cited)
         if reason is None:
             reason, cited = self._reply(index, message, cited) if message.kind == "reply" else self._call(message,
                                                                                                        cited)
@@ -295,7 +288,7 @@ class _Pass:
             self.changed.add(index)
         return reason, message.model_copy(update={"evidence": cited})
 
-    def _endpoints(self, index: int, message: Message, cited: Citation) -> str | None:
+    def _endpoints(self, message: Message, cited: Citation) -> str | None:
         """An unknown endpoint fails where its evidence cannot live (sender) or its callee cannot (receiver)."""
         if message.sender not in self.accepted:
             return "EVIDENCE_NOT_IN_SOURCE_PARTICIPANT"
@@ -303,7 +296,7 @@ class _Pass:
             return "CALLEE_NOT_DEFINED_IN_TARGET"
         if (reason := self.g.locate(cited)) is not None:
             return reason
-        return None if cited.file in self._sources(index, message) else "EVIDENCE_NOT_IN_SOURCE_PARTICIPANT"
+        return None if cited.file in self._sources(message) else "EVIDENCE_NOT_IN_SOURCE_PARTICIPANT"
 
     def _call(self, message: Message, cited: Citation) -> tuple[str | None, Citation]:
         """The symbol on (or snapped to) the line; an internal receiver must define it, an external one is a token."""
@@ -340,17 +333,22 @@ class _Pass:
         return block.model_copy(update={"branches": branches}) if branches else None
 
     def _assemble(self, blocks: list[Block]) -> Grounding:
-        used = {name for message in self.kept.values() for name in (message.sender, message.receiver)}
-        participants = [p for name, p in self.accepted.items() if name in used][:MAX_PARTICIPANTS]
-        names = {p.name for p in participants}
-        indices = [i for i, m in self.kept.items() if {m.sender, m.receiver} <= names][:MAX_MESSAGES]
+        capped = [name for name in self.accepted if name in _ends(self.kept.values())][:MAX_PARTICIPANTS]
+        indices = [i for i, m in self.kept.items() if {m.sender, m.receiver} <= set(capped)][:MAX_MESSAGES]
+        # The message cap can leave a participant silent: only those the kept messages use are drawn.
+        drawn = _ends(self.kept[i] for i in indices)
+        participants = [self.accepted[name] for name in capped if name in drawn]
         position = {index: new for new, index in enumerate(indices)}
         spec = SequenceSpec(participants=participants, messages=[self.kept[i] for i in indices],
-                            blocks=_remap(blocks[:MAX_BLOCKS], position))
+                            blocks=_remap(blocks, position)[:MAX_BLOCKS])
         floor = (("TOO_FEW_MESSAGES", len(indices) < MIN_MESSAGES),
                  ("TOO_FEW_PARTICIPANTS", len(participants) < MIN_PARTICIPANTS),
                  ("NO_CHANGED_INTERACTION", not self.changed.intersection(indices)))
         return Grounding(spec, self.rejected, [reason for reason, failed in floor if failed])
+
+
+def _ends(messages: Iterable[Message]) -> set[str]:
+    return {name for message in messages for name in (message.sender, message.receiver)}
 
 
 def _remap(blocks: list[Block], position: Mapping[int, int]) -> list[Block]:
