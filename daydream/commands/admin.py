@@ -14,6 +14,7 @@ from daydream.git.models import GitError, GitHubAuth, RepoId
 from daydream.pricing import effective_prices
 from daydream.reconcile import fetch_prior_findings, partition, resolve_threads
 from daydream.review_publish.models import (
+    DEFAULT_RENDERERS,
     FALLBACK_RUN_INFO,
     PRInfo,
     PublishFailed,
@@ -22,7 +23,6 @@ from daydream.review_publish.models import (
     usage_from_documents,
 )
 from daydream.review_publish.publish import (
-    DEFAULT_RENDERERS,
     PublishPolicy,
     ReviewSubmission,
     bot_login,

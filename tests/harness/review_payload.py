@@ -4,8 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from daydream.review_publish.models import FindingPlacement, InlineComment, PostedReview, PRInfo, ReviewEvent
-from daydream.review_publish.publish import ReviewRenderers, ReviewSubmission, review_body
+from daydream.review_publish.models import (
+    FindingPlacement,
+    InlineComment,
+    PostedReview,
+    PRInfo,
+    ReviewEvent,
+    ReviewRenderers,
+)
+from daydream.review_publish.publish import ReviewSubmission, review_body
 
 
 def payload_for(

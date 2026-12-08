@@ -22,6 +22,7 @@ from daydream.review_publish import placement as _lookup
 from daydream.review_publish.models import (
     DAYDREAM_FOOTER,
     DAYDREAM_FOOTER_PREFIX,
+    DEFAULT_RENDERERS,
     FileComment,
     FindingPlacement,
     InlineComment,
@@ -33,13 +34,14 @@ from daydream.review_publish.models import (
     PublishResult,
     ReviewEvent,
     ReviewFinding,
+    ReviewRenderers,
+    SummaryContext,
+    SummaryFinding,
     SummaryOnly,
     finding_marker,
-    placed_body,
 )
 from daydream.review_publish.placement import place_findings, pr_diff
 from daydream.review_reporting import render_github_review_context
-from daydream.run_context import resolve_run_context
 from daydream.severity import Severity
 from daydream.ui import print_error, print_info, print_success, print_warning
 
@@ -53,102 +55,8 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 _REVIEWED_COMMIT = "- **Reviewed commit:**"
-_SEVERITY_EMOJI = {"high": "⚠️", "medium": "🔵", "low": "💡"}
 _UNFINISHED_NOTICE = re.compile(
     r"^⚠️ \*\*Review (?:incomplete|failed|completeness unavailable)\.\*\*", re.MULTILINE)
-
-
-# --- rendering ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class FindingRenderContext:
-    """Where the finding renders: ``inline``, ``file_level`` or ``summary``."""
-
-    placement: str
-
-
-@dataclass(frozen=True)
-class SummaryFinding:
-    """A body-only finding and its host-rendered block, which already carries its marker."""
-
-    finding: ReviewFinding
-    body_block: str
-
-
-@dataclass(frozen=True)
-class SummaryContext:
-    """Summary-renderer input with optional host-grounded diagram blocks."""
-
-    findings: tuple[SummaryFinding, ...]
-    review_info: str
-    diagrams: str | None = None
-
-
-def default_render_finding(finding: ReviewFinding, ctx: FindingRenderContext) -> str:
-    """The finding's human block; the host adds identity markers and the footer."""
-    emoji = _SEVERITY_EMOJI.get(finding.severity or "", "")
-    bold = ctx.placement != "inline" or bool(finding.title)
-    header = f"{emoji + ' ' if emoji else ''}**{finding.title}**" if bold else ""
-    tags = " · ".join(bit for bit in (finding.severity and f"severity: `{finding.severity}`",
-                                      finding.confidence and f"confidence: `{finding.confidence}`") if bit)
-    header = f"{header} | {tags}" if header and tags else header or tags
-    if ctx.placement == "summary":
-        return header + (f"\n\n{finding.body}\n" if finding.body else "")
-    return "\n\n".join(part for part in (header, finding.body) if part)
-
-
-def default_render_summary(ctx: SummaryContext) -> str:
-    """Body-only findings grouped by file, diagrams, then run details."""
-    grouped: dict[str, list[str]] = {}
-    for entry in ctx.findings:
-        grouped.setdefault(entry.finding.path, []).append(entry.body_block)
-    section = "\n".join(["<details>", f"<summary>Additional findings ({len(ctx.findings)})</summary>",
-                         *(f"\n#### `{path}` ({len(blocks)})\n\n" + "\n\n---\n\n".join(blocks)
-                           for path, blocks in grouped.items()), "\n</details>"]) if ctx.findings else ""
-    return "\n\n".join(part for part in (section, ctx.diagrams, ctx.review_info) if part)
-
-
-@dataclass(frozen=True)
-class ReviewRenderers:
-    """Comment renderers; a failing or empty custom renderer falls back to the built-in one."""
-
-    finding: Callable[[ReviewFinding, FindingRenderContext], str] = default_render_finding
-    summary: Callable[[SummaryContext], str] = default_render_summary
-
-    def _safe(self, render: Callable[[], object], fallback: Callable[[], str], label: str) -> str:
-        try:
-            result = render()
-        except Exception as exc:  # noqa: BLE001 - any custom renderer error degrades to the default
-            _logger.warning("%s renderer failed (%s); using default", label, exc)
-            return fallback()
-        if not isinstance(result, str) or not result:
-            _logger.warning("%s renderer failed (returned %r); using default", label, result)
-            return fallback()
-        return result
-
-    def render_finding(self, placement: FindingPlacement, kind: str) -> str:
-        finding = placement.finding.model_copy(update={"body": placed_body(placement)})
-        ctx = FindingRenderContext(kind)
-        label = "builtin 'finding'" if self.finding is default_render_finding else "custom 'finding'"
-        return self._safe(lambda: self.finding(finding, ctx), lambda: default_render_finding(finding, ctx), label)
-
-    def comment_body(self, placement: FindingPlacement) -> str:
-        """A thread body with the host-owned footer and finding marker."""
-        kind = "inline" if isinstance(placement, InlineComment) else "file_level"
-        rendered = self.render_finding(placement, kind)
-        return f"{rendered}\n\n{DAYDREAM_FOOTER}\n\n{finding_marker(placement.finding.fingerprint)}".strip()
-
-    def summary_body(self, ctx: SummaryContext) -> str:
-        return self._safe(lambda: self.summary(ctx), lambda: default_render_summary(ctx), "custom 'summary'")
-
-
-DEFAULT_RENDERERS = ReviewRenderers()
-
-
-def run_renderers() -> ReviewRenderers:
-    """The run's renderer selection (``Hooks.comment_renderer``), captured before payload assembly."""
-    return resolve_run_context().hooks.comment_renderer or DEFAULT_RENDERERS
 
 
 @dataclass(frozen=True)
@@ -352,7 +260,8 @@ class LiveTarget:
     pr_number: int | None = None
     pinned: PRInfo | None = None
     snapshot_diff: str | None = None
-    interactive: bool = True
+    author: str | None = None
+    confirm: Callable[[str], bool] | None = None
 
 
 def validate_pinned(target: LiveTarget, client: GitHubClient) -> None:
@@ -414,12 +323,9 @@ def publish_sealed_review(review: SealedReview, target: LiveTarget, *, auth: Git
         approve=review.approve_on_clean and review.complete and not review.review_warnings
         and not any(finding.blocks_approval for finding in findings))
     policy = PublishPolicy(
-        author=resolve_run_context().github_identity.login if target.pinned is not None else None,
+        author=target.author if target.pinned is not None else None,
         complete=review.complete, has_findings=bool(findings),
-        confirm=partial(_confirm, console) if target.interactive else None,
+        confirm=target.confirm,
         revalidate=partial(validate_pinned, target, client) if target.pinned is not None else None)
     return publish_review(client, submission, policy, console=console)
 
-
-def _confirm(console: Console, question: str) -> bool:
-    return resolve_run_context().confirm(question, safe_default=False, default="n", console=console)

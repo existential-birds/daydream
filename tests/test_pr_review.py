@@ -17,6 +17,7 @@ from daydream.git.repo import GitRepo
 from daydream.github_app import GitHubIdentity
 from daydream.review_publish import placement
 from daydream.review_publish.models import (
+    DEFAULT_RENDERERS,
     FileComment,
     InlineComment,
     NoPullRequest,
@@ -25,14 +26,13 @@ from daydream.review_publish.models import (
     PRInfo,
     PublishFailed,
     ReviewFinding,
+    ReviewRenderers,
     SummaryOnly,
     extract_anchors,
     parse_finding_markers,
 )
 from daydream.review_publish.publish import (
-    DEFAULT_RENDERERS,
     LiveTarget,
-    ReviewRenderers,
     ReviewSubmission,
     SealedReview,
     publish_sealed_review,
@@ -270,7 +270,7 @@ async def test_live_publication_follows_review_state(
     fake_gh.set_response("repo-view", value="o/r")
     captured: dict[str, ReviewSubmission] = {}
     monkeypatch.setattr("daydream.review_publish.publish.submit_review", recording_submit(captured))
-    target = LiveTarget(git=GitRepo(git_repo), publication_dir=git_repo, pr_number=7, interactive=False)
+    target = LiveTarget(git=GitRepo(git_repo), publication_dir=git_repo, pr_number=7)
     low = _finding("feature.py", 1, "t", "value = 1", severity=Severity.LOW)
     blocks = "<details><summary><h3>Flowchart</h3></summary>\nX\n</details>"
     console = Console(file=StringIO())
@@ -336,7 +336,7 @@ async def test_pinned_publication_revalidates_and_places_the_captured_comparison
                               base_sha=change.get("base_sha", base))
         result = publish_sealed_review(
             SealedReview(findings=findings, run_info=_RUN_INFO),
-            LiveTarget(git=git, publication_dir=git_repo, pinned=pinned, snapshot_diff=snapshot, interactive=False),
+            LiveTarget(git=git, publication_dir=git_repo, pinned=pinned, snapshot_diff=snapshot),
             auth=None, console=Console(file=printed, width=300, color_system=None))
         if movement:
             assert isinstance(result, PublishFailed) and not captured, movement
@@ -362,7 +362,7 @@ async def test_complete_pinned_comment_review_supersedes_its_unfinished_notice(
     fake_gh.set_response("GET", "repos/o/r/pulls/7/reviews",
                          [{"id": 1, "user": {"login": "Octocat"}, "commit_id": head, "body": notice}])
     target = LiveTarget(git=GitRepo(git_repo), publication_dir=git_repo, pinned=pinned,
-                        snapshot_diff=GitRepo(git_repo).diff(base, head))
+                        snapshot_diff=GitRepo(git_repo).diff(base, head), author="octocat")
     context = RunContext(InteractionPolicy(assume="yes"), github_identity=GitHubIdentity("octocat"))
     def publish(complete: bool) -> object:
         with bind_run_context(context):

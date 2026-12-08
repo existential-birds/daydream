@@ -7,6 +7,7 @@ moved records where it was posted (``InlineComment.posted_line``) beside the cit
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from dataclasses import dataclass
 from enum import StrEnum
@@ -23,7 +24,7 @@ from daydream.trajectory.billing import UsageLedger
 from daydream.trajectory.context import get_current_recorder
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
 DAYDREAM_REPO_URL = "https://github.com/existential-birds/daydream"
 # Version-stable prefix: matching it (not the pinned footer) recognises any release's comments.
@@ -316,3 +317,95 @@ def live_usage() -> RunUsageSummary:
     while recorder is not None and recorder.parent is not None:
         recorder = recorder.parent
     return RunUsageSummary() if recorder is None else RunUsageSummary.from_ledger(recorder.usage)
+
+
+_logger = logging.getLogger(__name__)
+_SEVERITY_EMOJI = {"high": "⚠️", "medium": "🔵", "low": "💡"}
+
+
+# --- rendering ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FindingRenderContext:
+    """Where the finding renders: ``inline``, ``file_level`` or ``summary``."""
+
+    placement: str
+
+
+@dataclass(frozen=True)
+class SummaryFinding:
+    """A body-only finding and its host-rendered block, which already carries its marker."""
+
+    finding: ReviewFinding
+    body_block: str
+
+
+@dataclass(frozen=True)
+class SummaryContext:
+    """Summary-renderer input with optional host-grounded diagram blocks."""
+
+    findings: tuple[SummaryFinding, ...]
+    review_info: str
+    diagrams: str | None = None
+
+
+def default_render_finding(finding: ReviewFinding, ctx: FindingRenderContext) -> str:
+    """The finding's human block; the host adds identity markers and the footer."""
+    emoji = _SEVERITY_EMOJI.get(finding.severity or "", "")
+    bold = ctx.placement != "inline" or bool(finding.title)
+    header = f"{emoji + ' ' if emoji else ''}**{finding.title}**" if bold else ""
+    tags = " · ".join(bit for bit in (finding.severity and f"severity: `{finding.severity}`",
+                                      finding.confidence and f"confidence: `{finding.confidence}`") if bit)
+    header = f"{header} | {tags}" if header and tags else header or tags
+    if ctx.placement == "summary":
+        return header + (f"\n\n{finding.body}\n" if finding.body else "")
+    return "\n\n".join(part for part in (header, finding.body) if part)
+
+
+def default_render_summary(ctx: SummaryContext) -> str:
+    """Body-only findings grouped by file, diagrams, then run details."""
+    grouped: dict[str, list[str]] = {}
+    for entry in ctx.findings:
+        grouped.setdefault(entry.finding.path, []).append(entry.body_block)
+    section = "\n".join(["<details>", f"<summary>Additional findings ({len(ctx.findings)})</summary>",
+                         *(f"\n#### `{path}` ({len(blocks)})\n\n" + "\n\n---\n\n".join(blocks)
+                           for path, blocks in grouped.items()), "\n</details>"]) if ctx.findings else ""
+    return "\n\n".join(part for part in (section, ctx.diagrams, ctx.review_info) if part)
+
+
+@dataclass(frozen=True)
+class ReviewRenderers:
+    """Comment renderers; a failing or empty custom renderer falls back to the built-in one."""
+
+    finding: Callable[[ReviewFinding, FindingRenderContext], str] = default_render_finding
+    summary: Callable[[SummaryContext], str] = default_render_summary
+
+    def _safe(self, render: Callable[[], object], fallback: Callable[[], str], label: str) -> str:
+        try:
+            result = render()
+        except Exception as exc:  # noqa: BLE001 - any custom renderer error degrades to the default
+            _logger.warning("%s renderer failed (%s); using default", label, exc)
+            return fallback()
+        if not isinstance(result, str) or not result:
+            _logger.warning("%s renderer failed (returned %r); using default", label, result)
+            return fallback()
+        return result
+
+    def render_finding(self, placement: FindingPlacement, kind: str) -> str:
+        finding = placement.finding.model_copy(update={"body": placed_body(placement)})
+        ctx = FindingRenderContext(kind)
+        label = "builtin 'finding'" if self.finding is default_render_finding else "custom 'finding'"
+        return self._safe(lambda: self.finding(finding, ctx), lambda: default_render_finding(finding, ctx), label)
+
+    def comment_body(self, placement: FindingPlacement) -> str:
+        """A thread body with the host-owned footer and finding marker."""
+        kind = "inline" if isinstance(placement, InlineComment) else "file_level"
+        rendered = self.render_finding(placement, kind)
+        return f"{rendered}\n\n{DAYDREAM_FOOTER}\n\n{finding_marker(placement.finding.fingerprint)}".strip()
+
+    def summary_body(self, ctx: SummaryContext) -> str:
+        return self._safe(lambda: self.summary(ctx), lambda: default_render_summary(ctx), "custom 'summary'")
+
+
+DEFAULT_RENDERERS = ReviewRenderers()
