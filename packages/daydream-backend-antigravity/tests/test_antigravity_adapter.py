@@ -38,8 +38,10 @@ from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from pydantic import JsonValue
+
 _FORMAT = ("--input-format", "stream-json", "--output-format", "stream-json")
-_SCHEMA = {
+_SCHEMA: dict[str, JsonValue] = {
     "type": "object",
     "properties": {"bug_found": {"type": "boolean"}, "line": {"type": "integer"}, "summary": {"type": "string"}},
     "required": ["bug_found", "line", "summary"], "additionalProperties": False,

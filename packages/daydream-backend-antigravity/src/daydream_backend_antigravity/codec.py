@@ -13,6 +13,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from pydantic import JsonValue
+
 from daydream.backends import (
     AgentEvent,
     ContinuationToken,
@@ -41,7 +43,7 @@ _REAP_TIMEOUT_S = 5.0
 _CLEANUP_TIMEOUT_S = 10.0
 _HOME_HINT = "the directory named by DAYDREAM_ANTIGRAVITY_HOME when it is set, otherwise your own home"
 _logger = logging.getLogger(__name__)
-type Json = dict[str, object]
+type Json = dict[str, JsonValue]
 
 
 class AntigravityError(Exception):
@@ -296,7 +298,8 @@ class AgyCodec:
             yield DiagnosticEvent(
                 code="antigravity_parser_coverage",
                 message="The agy stream contained shapes outside the recorded contract; they were not interpreted.",
-                metadata={"reasons": dict(self.seen.coverage), "unrecognized": sorted(self.seen.unrecognized)[:16]})
+                metadata={"reasons": dict(self.seen.coverage),
+                          "unrecognized": list[JsonValue](sorted(self.seen.unrecognized)[:16])})
 
     def _denied(self, terminal: Json) -> Iterator[AgentEvent]:
         denied = terminal.get("denied_actions")

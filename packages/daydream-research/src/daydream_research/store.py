@@ -20,7 +20,7 @@ from daydream.run_record.store import (
     record_name,
     store_lock,
 )
-from daydream.run_record.stream import parse_run
+from daydream.run_record.stream import RawRecord, parse_run
 from daydream_research.observation import (
     SNAPSHOT_SCHEMA_VERSION,
     SnapshotSource,
@@ -31,7 +31,7 @@ from daydream_research.observation import (
 from daydream_research.run_shards import RECORD_NAME, Record
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
 @dataclass(frozen=True)
 class SnapshotRecords:
@@ -59,7 +59,7 @@ class LocalRecordStore:
 
     def commit_run(
         self,
-        record: Mapping[str, object] | str | bytes | os.PathLike[str],
+        record: RawRecord,
         documents: Iterable[Mapping[str, object]] | None = None,
     ) -> CommitResult:
         """Commit one immutable run through the core shard protocol; an identical retry is a no-op."""
@@ -68,14 +68,14 @@ class LocalRecordStore:
 
     def append_observation(self, record: Mapping[str, object] | str | bytes) -> CommitResult:
         """Append history without overwriting prior decisions or source evidence."""
-        parsed = self._parse(record, run=False)
+        parsed = self._parse(record, parse_observation)
         identity = parsed["observation_id"]
         data = self._payload(parsed)
         with store_lock(self.root) as diagnostics:
             path = self.root / "observations" / record_name(identity)
             if path.exists():
                 previous = self._read_bytes(path)
-                self._parse(previous, run=False)
+                self._parse(previous, parse_observation)
                 if previous == data:
                     return CommitResult(identity, _sha(data[:-1]), committed=False, diagnostics=diagnostics)
                 raise StoreError("immutable_identity_conflict")
@@ -152,10 +152,10 @@ class LocalRecordStore:
         if isinstance(value, bytes) and len(value) > self.max_record_bytes:
             raise StoreError("record_too_large")
 
-    def _parse(self, value: Mapping[str, object] | str | bytes, *, run: bool) -> Record:
+    def _parse[V: Mapping[str, object] | str | bytes](self, value: V, parse: Callable[[V], Record]) -> Record:
         self._check_size(value)
         try:
-            return parse_run(value) if run else parse_observation(value)
+            return parse(value)
         except REJECTED:
             raise StoreError("invalid_or_unknown_record_schema") from None
 
@@ -203,7 +203,7 @@ class LocalRecordStore:
             _sha(data) != expected["shard_digest"] or _sha(data[:-1]) != expected["record_digest"]
         ):
             raise StoreError("snapshot_record_digest_mismatch")
-        record = self._parse(data, run=kind == "runs")
+        record = self._parse(data, parse_run if kind == "runs" else parse_observation)
         identity = record["run_id" if kind == "runs" else "observation_id"]
         if path.name != record_name(identity) or (expected is not None and identity != expected["identity"]):
             raise StoreError("conflicting_record_identity")

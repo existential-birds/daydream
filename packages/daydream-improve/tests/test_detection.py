@@ -267,27 +267,32 @@ def test_local_packages_route_their_own_configs(tmp_path: Path) -> None:
     assert Counter(f for paths in scopes.values() for f in paths) == Counter(files)
 
 
+def _budget_files(root: Path, limit: str) -> list[str]:
+    """Write one over-budget fixture for ``limit``: the last sorted path is the first one past it."""
+    if limit == "metadata-count":
+        for index in range(129):
+            directory = root / f"pkg{index:03}"
+            directory.mkdir()
+            (directory / "package.json").write_text('{"dependencies":{"react":"*"}}')
+            (directory / "App.tsx").write_text("const App = () => <div/>;")
+        return [f"pkg{index:03}/App.tsx" for index in range(129)]
+    files = []
+    for index in range(257 if limit == "source-count" else 2):
+        path = f"source{index:03}.ts"
+        text = 'import React from "react";\n'
+        if limit == "source-bytes":
+            text += "//" + " " * (256 * 1024 + index - len(text) - 2)
+        (root / path).write_text(text)
+        files.append(path)
+    return files
+
+
 def test_framework_inspection_budget_boundaries(tmp_path: Path) -> None:
     """Exact defaults admit complete evidence; the first over-budget file receives generic coverage."""
     for limit in ("source-count", "source-bytes", "metadata-count"):
         root = tmp_path / limit
         root.mkdir()
-        files = []
-        if limit == "metadata-count":
-            for index in range(129):
-                directory = root / f"pkg{index:03}"
-                directory.mkdir()
-                (directory / "package.json").write_text('{"dependencies":{"react":"*"}}')
-                (directory / "App.tsx").write_text("const App = () => <div/>;")
-                files.append(f"{directory.name}/App.tsx")
-        for index in range(0 if limit == "metadata-count" else 257 if limit == "source-count" else 2):
-            path = f"source{index:03}.ts"
-            text = 'import React from "react";\n'
-            if limit == "source-bytes":
-                size = 256 * 1024 + index
-                text += "//" + " " * (size - len(text) - 2)
-            (root / path).write_text(text)
-            files.append(path)
+        files = _budget_files(root, limit)
         # Reverse caller input: budgets and output must follow sorted paths.
         result = detect_stacks(list(reversed(files)), target_dir=root)
         scopes = {s.stack_name: s.files for s in result}

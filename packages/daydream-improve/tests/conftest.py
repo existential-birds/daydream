@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from daydream_improve.models import EFFORT_TIERS
@@ -31,6 +31,8 @@ from tests.harness.specs import make_session
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from pydantic import JsonValue
 
 type Responder = Callable[[str], object]
 
@@ -132,7 +134,7 @@ class ImproveBackend:
         output = self.responders[phase](prompt)
         if isinstance(output, BaseException):
             raise output
-        yield ResultEvent(structured_output=output, continuation=None)
+        yield ResultEvent(structured_output=cast("JsonValue", output), continuation=None)
 
     def execute(self, _cwd: Path, request: AgentRequest) -> AsyncIterator[AgentEvent]:
         return self._turn(request.prompt)
