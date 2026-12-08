@@ -62,7 +62,6 @@ Soft = Annotated[T | None, WrapValidator(_soft)]
 
 class Wire(BaseModel):
     """A frozen, non-coercing view of one native record; unknown native keys are ignored."""
-
     model_config = ConfigDict(strict=True, frozen=True)
 
 
@@ -150,9 +149,13 @@ def current_lifecycle() -> LifecycleCollector | None:
     return _CURRENT.get()
 
 
+def attempt_lifecycle() -> LifecycleCollector:
+    """The runner-owned collector, or an unbound one whose evidence nobody reads."""
+    return _CURRENT.get() or LifecycleCollector(attempt=0, started_at=0.0)
+
+
 class StreamStalledError(Exception):
     """The CLI produced no stdout for the idle window; one fresh subprocess may recover it."""
-
     retryable = True
     max_retries = 1
 
@@ -166,7 +169,6 @@ class StreamStalledError(Exception):
 @dataclass
 class SpawnSpec:
     """One child's argv, complete environment and input; ``merge_stderr`` reads stderr as stdout."""
-
     argv: list[str]
     env: dict[str, str]
     cwd: Path | None = None
@@ -179,7 +181,6 @@ class SpawnSpec:
 @dataclass
 class ExitStatus:
     """What the host observed when the stream ended: exit code, cleanup expiry and the stderr excerpt."""
-
     returncode: int | None
     cleanup_expired: bool
     excerpt: list[str] = field(default_factory=list)
@@ -187,7 +188,6 @@ class ExitStatus:
 
 class CliCodec(Protocol):
     """One invocation's protocol: prepared argv, line decoding and the outcome after teardown."""
-
     spec: SpawnSpec
     reap_timeout_s: float | None
     cleanup_timeout_s: float | None
@@ -219,9 +219,8 @@ def process_exit_message(display: str, returncode: int, lines: list[str]) -> str
 class CliProcess:
     """One spawned child: decoded stdout lines, a redacted stderr ring, reap and idempotent teardown."""
 
-    def __init__(self, cli: str, spec: SpawnSpec, lifecycle: LifecycleCollector | None) -> None:
-        self.cli, self._spec = cli, spec
-        self.lifecycle = lifecycle or LifecycleCollector(attempt=0, started_at=0.0)  # unbound: records nothing
+    def __init__(self, cli: str, spec: SpawnSpec, lifecycle: LifecycleCollector) -> None:
+        self.cli, self._spec, self.lifecycle = cli, spec, lifecycle
         self.excerpt: deque[str] = deque(maxlen=_EXCERPT_LINES)
         self.proc: asyncio.subprocess.Process | None = None
         self._drain: asyncio.Task[None] | None = None
@@ -342,7 +341,7 @@ class SubprocessJsonlDriver:
 
     async def run(self, codec: CliCodec) -> AsyncGenerator[AgentEvent]:
         """Spawn, decode, reap, tear down and finalize one invocation."""
-        process = CliProcess(self.cli, codec.spec, current_lifecycle())
+        process = CliProcess(self.cli, codec.spec, attempt_lifecycle())
         self._live.add(process)
         try:
             await process.start()
@@ -369,7 +368,7 @@ class SubprocessJsonlDriver:
     async def probe(self, argv: list[str], env: dict[str, str], *, cwd: Path | None,
                     timeout_s: float) -> tuple[int | None, list[str]]:
         """Run one short command such as ``--version``: its exit code (None on timeout) and nonempty lines."""
-        process = CliProcess(argv[0], SpawnSpec(argv, env, cwd), None)
+        process = CliProcess(argv[0], SpawnSpec(argv, env, cwd), LifecycleCollector(attempt=0, started_at=0.0))
         self._live.add(process)
         lines: list[str] = []
         try:

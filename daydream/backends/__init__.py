@@ -49,7 +49,6 @@ _PI_RESPONSE_IDLE_S = 600.0
 
 class InputTransport(StrEnum):
     """How sanctioned host-written phase inputs reach a backend's model (resolved in prompt_budget)."""
-
     EXACT_PATHS = "exact_paths"  # the model reads the named host files
     DIFF_REFERENCE = "diff_reference"  # exact paths; the durable diff stays a host path pointer
     INLINE_WHEN_READ_ONLY = "inline_when_read_only"  # read-only turns run in a disposable clone
@@ -101,7 +100,6 @@ class CodexSettings:
     Codex 0.162.1 can await two sequential 45s native shutdown fallbacks after public
     completion, so the drain keeps 5s of host headroom (docs/observability.md).
     """
-
     terminal_drain_timeout_s: float = 95.0
     process_reap_timeout_s: float = 5.0
     cleanup_timeout_s: float = 10.0
@@ -115,7 +113,6 @@ class CodexSettings:
 @dataclass(frozen=True)
 class PiSettings:
     """Pi's native provider selection, response idle window and hosted read-only policy."""
-
     provider: str | None = None
     thinking: str | None = None
     agent_dir: Path | None = None
@@ -141,7 +138,6 @@ class BackendExecutionInput:
     The environment is copied into an immutable private mapping; each native transport
     receives a fresh mutable copy.
     """
-
     _environment: Mapping[str, str] = field(repr=False, compare=False)
     retry_policy: RetryPolicy
     fanout_concurrency: int
@@ -179,7 +175,6 @@ class BackendCapabilities:
     ``captured_source_reads``: stock tools read a captured review's original source.
     ``audit_root``: tool-layer confinement to one exact Improve snapshot, not an OS sandbox.
     """
-
     host_tools: bool = False
     review_instructions: bool = False
     search_guidance: str | None = None
@@ -193,7 +188,6 @@ class BackendCapabilities:
 @dataclass(frozen=True)
 class ContinuationToken:
     """Opaque token for multi-turn interactions."""
-
     backend: str
     data: JsonObject
 
@@ -206,7 +200,6 @@ class TextOutput:
 @dataclass(frozen=True)
 class JsonOutput:
     """One JSON result from native structured output or final text; ``validate=False`` validates downstream."""
-
     schema: JsonObject
     validate: bool = True
 
@@ -214,7 +207,6 @@ class JsonOutput:
 @dataclass(frozen=True)
 class HostToolOutput:
     """The host-accepted ``structured_output`` submission is the only result; prose never becomes it."""
-
     schema: JsonObject
     binding: HostToolBinding
 
@@ -231,7 +223,6 @@ class AgentRequest:
     tools or by backends declaring ``review_instructions``. ``deadline`` (absolute
     monotonic) and ``tool_call_budget`` state allowances the host enforces anyway.
     """
-
     prompt: str
     output: OutputMode = TextOutput()
     continuation: ContinuationToken | None = None
@@ -253,7 +244,6 @@ class AgentRequest:
 @dataclass(frozen=True)
 class RequestControls:
     """Effective request controls recorded as evidence; None means absent, never inferred."""
-
     backend: str
     read_only: bool | None = None
     persist_session: bool | None = None
@@ -267,7 +257,6 @@ class RequestControls:
 @dataclass
 class RequestEvent:
     """Effective request after adapter transformations; observers may see a recorded system prompt."""
-
     prompt: str
     controls: RequestControls
     system_prompt: str | None = None
@@ -295,7 +284,6 @@ class ThinkingEvent:
 @dataclass
 class ToolStartEvent:
     """Tool call with native or synthesized id and non-null arguments."""
-
     id: str
     name: str
     input: JsonObject
@@ -305,7 +293,6 @@ class ToolStartEvent:
 @dataclass
 class ToolResultEvent:
     """Tool completion correlated with ToolStartEvent.id; absent metadata stays None."""
-
     id: str
     output: str
     is_error: bool
@@ -321,7 +308,6 @@ class ToolResultEvent:
 @dataclass
 class DiagnosticEvent:
     """Parser/transport evidence, normalized and redacted before persistence or trace export."""
-
     code: str
     message: str
     metadata: JsonObject = field(default_factory=dict)
@@ -331,7 +317,6 @@ class DiagnosticEvent:
 @dataclass(frozen=True)
 class TokenUsage:
     """Token counts: cache reads/writes are subsets of input, reasoning a subset of output."""
-
     input_tokens: int | None = None
     output_tokens: int | None = None
     cached_tokens: int | None = None
@@ -346,7 +331,6 @@ class UsageEvent:
     ``cost_source`` distinguishes provider totals from host price-table estimates.
     ``models`` attributes a total per native model; it is never extra billing.
     """
-
     scope: Literal["turn", "total"]
     usage: TokenUsage
     cost_usd: float | None = None
@@ -361,7 +345,6 @@ class UsageEvent:
 @dataclass
 class TurnEndEvent:
     """Close one assistant step; ``duration_ms`` is the host-observed generation interval when exposed."""
-
     message_id: str = ""
     timestamp: str = field(default_factory=now_iso)
     finish_reason: str | None = None
@@ -378,7 +361,6 @@ class ResultEvent:
     structured_output carries only transport/native payloads, never JSON selected from
     assistant prose; the host resolves final text and validates output.
     """
-
     structured_output: JsonValue
     continuation: ContinuationToken | None
     timestamp: str = field(default_factory=now_iso)
@@ -407,7 +389,6 @@ class Backend(Protocol):
     Instances are cached by kind, model, effort and audit root, so invocation state
     such as a host-tool binding never belongs to an instance.
     """
-
     model: str
     input_transport: InputTransport
     capabilities: BackendCapabilities
@@ -450,7 +431,6 @@ def load_adapters(names: Iterable[str]) -> None:
 
 class AdapterOptions(TypedDict, total=False):
     """Explicit construction settings; only Claude takes an audit root, only Pi a configuration cwd."""
-
     cwd: Path | None
     reasoning_effort: str | None
     audit_root: Path | None

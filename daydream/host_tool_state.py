@@ -63,7 +63,6 @@ class HostToolFatal(Exception):
 
 class HostToolCallBudgetExceeded(HostToolFatal):
     """The ledger's tool-call allocation cannot authorize further work."""
-
     reason_code = "host_tool_budget_exhaustion"
 
     def __init__(self, message: str, *, preacceptance: bool = True) -> None:
@@ -72,7 +71,6 @@ class HostToolCallBudgetExceeded(HostToolFatal):
 
 class UnsubmittedTurn(Exception):
     """A completed native turn with nothing accepted or failed: one fresh attempt, then ``missing_output``."""
-
     category = "STREAM_TRUNCATION"
     max_retries = 1
     reason_code = "missing_output"
@@ -87,7 +85,6 @@ class HostTool:
     state at the same closure-first boundary as terminal acceptance, so an unexpected
     failure is indeterminate; read-only callbacks never change domain state.
     """
-
     schema: JsonObject
     callback: Callable[[JsonObject], object]
     mutating: bool = False
@@ -96,7 +93,6 @@ class HostTool:
 @dataclass(frozen=True)
 class NativeCapacityRequirement:
     """Whole-invocation bytes that must fit the native model before provider work."""
-
     largest_tool_result_bytes: int
     submission_bytes: int
 
@@ -122,7 +118,6 @@ def rejection(name: str, error: HostToolRejected | ValidationError) -> HostToolR
 
 class BindingOptions(TypedDict, total=False):
     """What one binding grants beyond the terminal submission."""
-
     allowed_tools: Set[str] | None
     host_tools: Mapping[str, HostTool] | None
     reserves: Mapping[str, JsonValue] | None
@@ -185,21 +180,18 @@ class Open:
 @dataclass(frozen=True)
 class Closed:
     """No authority: between attempts, or permanently revoked when ``final``."""
-
     final: bool = False
 
 
 @dataclass(frozen=True)
 class Accepting:
     """The acceptance callback is running; an unexpected failure prohibits replay."""
-
     revoked: Closed | None = None
 
 
 @dataclass(frozen=True)
 class Accepted:
     """One terminal submission was accepted; authority is closed for good."""
-
     result: dict[str, JsonValue]
     identity: tuple[str, str]
 
@@ -207,7 +199,6 @@ class Accepted:
 @dataclass(frozen=True)
 class Failed[E: Exception]:
     """The first terminal host condition; ``accepted`` is kept when it followed acceptance."""
-
     error: E
     accepting: bool = False
     accepted: Accepted | None = None

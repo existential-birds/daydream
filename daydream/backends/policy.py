@@ -69,7 +69,6 @@ class Allow:
 @dataclass(frozen=True)
 class Deny:
     """The call is refused with a model-visible reason."""
-
     reason: str
 
 
@@ -86,7 +85,6 @@ class ToolPolicy:
     may name. ``audit_root`` confines Read/Grep/Glob to one snapshot, refusing Glob
     across ``audit_symlinks``. ``mcp_server`` is the only server ``mcp_tool`` may call.
     """
-
     allowed: frozenset[str] | None = None
     shell_tools: Mapping[str, str] | None = None
     read_only_shell: bool = False

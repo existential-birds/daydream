@@ -13,30 +13,8 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from daydream import clock
-from daydream.backends import (
-    AgentEvent,
-    CodexSettings,
-    ContinuationToken,
-    DiagnosticEvent,
-    ResultEvent,
-    TextEvent,
-    ThinkingEvent,
-    TokenUsage,
-    ToolResultEvent,
-    ToolStartEvent,
-    TurnEndEvent,
-    UsageEvent,
-)
-from daydream.backends.driver import (
-    ExitStatus,
-    Soft,
-    SpawnSpec,
-    StreamStalledError,
-    Wire,
-    current_lifecycle,
-    process_exit_message,
-)
+from daydream import backends as core, clock
+from daydream.backends.driver import Soft, StreamStalledError, Wire, attempt_lifecycle, process_exit_message
 from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint
 from daydream.backends.policy import unwrap_shell_command
 from daydream.host_tools import UnsubmittedTurn
@@ -46,6 +24,7 @@ from daydream.redaction import redact_structured_text
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
 
+    from daydream.backends.driver import ExitStatus, SpawnSpec
     from daydream.review_budget import LifecycleStage
 
 # External contract: this literal identifies the Codex CLI release and wire mode.
@@ -79,7 +58,6 @@ _TEXT_BLOCKS = TypeAdapter(list[_TextBlock])
 
 class _Item(Wire):
     """One public item; a None scalar means the native value had the wrong shape."""
-
     id: Soft[str] = None
     text: Soft[str] = None
     content: Soft[list[Soft[_Block]]] = None
@@ -155,25 +133,26 @@ class _Coverage:
         self.warnings[reason] += 1
         _logger.warning("codex parser warning: %s", reason.replace("_", " "))
 
-    def _diagnostics(self) -> Iterator[DiagnosticEvent]:
+    def _diagnostics(self) -> Iterator[core.DiagnosticEvent]:
         if self.error_items:
-            yield DiagnosticEvent("codex_transport_coverage", "The current Codex public stream contains "
-                                  "uncorrelated error items; tool coverage is incomplete.", {
-                                      "coverage": "incomplete", "reason": "uncorrelated_public_error_item",
-                                      "occurrences": self.error_items, "contract": _TRANSPORT_COVERAGE_CONTRACT})
+            yield core.DiagnosticEvent("codex_transport_coverage", "The current Codex public stream contains "
+                                       "uncorrelated error items; tool coverage is incomplete.", {
+                                           "coverage": "incomplete", "reason": "uncorrelated_public_error_item",
+                                           "occurrences": self.error_items, "contract": _TRANSPORT_COVERAGE_CONTRACT})
         if any(self.unknown.values()) or self.overflow or self.malformed or self.non_json or self.warnings:
-            yield DiagnosticEvent("codex_parser_coverage", "The Codex public stream contained parser coverage gaps.", {
+            yield core.DiagnosticEvent("codex_parser_coverage", "The Codex public stream contained parser coverage "
+                                       "gaps.", {
                 **{kind: {"total": sum(counter.values()) + self.overflow[kind], "labels": dict(counter),
                           "overflow": self.overflow[kind]} for kind, counter in self.unknown.items()},
                 "malformed_shapes": dict(self.malformed), "non_json_lines": self.non_json,
                 "warnings": {"total": sum(self.warnings.values()), "reasons": dict(self.warnings)}})
 
-    def take(self, *, final: bool) -> list[DiagnosticEvent]:
+    def take(self, *, final: bool) -> list[core.DiagnosticEvent]:
         """Early: codes not yet emitted. Final: codes whose aggregate changed since emission."""
         fresh = []
         for event in self._diagnostics():
             signature = json.dumps([event.message, event.metadata], sort_keys=True)
-            if (final and self._emitted.get(event.code) != signature) or event.code not in self._emitted:
+            if self._emitted.get(event.code) != signature if final else event.code not in self._emitted:
                 self._emitted[event.code] = signature
                 fresh.append(event)
         return fresh
@@ -181,9 +160,9 @@ class _Coverage:
 
 def _mcp_result_text(result: Mapping[str, JsonValue]) -> str:
     """Join text-only MCP content; other content becomes canonical JSON (structured content only without content)."""
-    content = result.get("content") or result.get("structured_content") or result.get("content")
-    if content is None or isinstance(content, str):
-        return content or ""
+    content = result.get("content") or result.get("structured_content") or ""
+    if isinstance(content, str):
+        return content
     try:
         return "\n".join(block.text for block in _TEXT_BLOCKS.validate_python(content))
     except ValidationError:
@@ -201,16 +180,16 @@ def _changes(item: dict[str, JsonValue]) -> dict[str, JsonValue] | None:
     return changes if isinstance(changes, dict) else None
 
 
-def _file_change_events(item: dict[str, JsonValue], root: Path) -> tuple[ToolStartEvent, ToolResultEvent]:
+def _file_change_events(item: dict[str, JsonValue], root: Path) -> tuple[core.ToolStartEvent, core.ToolResultEvent]:
     """A synthetic patch start/result pair; in-checkout absolute paths become relative, no status means success.
 
     Scalar ``file``/``action`` stay for supervisors; the legacy scalar shape is one change."""
     item_id, changes = str(item.get("id") or uuid.uuid4()), _changes(item)
     if changes is None:
         fields = {key: value for key, value in item.items() if key != "type" and value != "unknown"}
-        return (ToolStartEvent(item_id, "patch", {"file_change": fields}),
-                ToolResultEvent(item_id, f"unparseable file_change item: {json.dumps(fields)[:500]}", is_error=True,
-                                status=str(item.get("status") or "") or None))
+        return (core.ToolStartEvent(item_id, "patch", {"file_change": fields}),
+                core.ToolResultEvent(item_id, f"unparseable file_change item: {json.dumps(fields)[:500]}",
+                                     is_error=True, status=str(item.get("status") or "") or None))
     parsed: list[dict[str, JsonValue]] = [{
         "path": str(Path(path).relative_to(root)) if Path(path).is_absolute() and Path(path).is_relative_to(root)
         else path, "kind": entry.get("type", "unknown") if isinstance(entry, dict) else "unknown",
@@ -222,14 +201,15 @@ def _file_change_events(item: dict[str, JsonValue], root: Path) -> tuple[ToolSta
         output += "".join(f"\n{name}: {str(item[name])[:500]}" for name in ("stdout", "stderr") if item.get(name))
     single = {"file": parsed[0]["path"], "action": parsed[0]["kind"]} if len(parsed) == 1 else {}
     listed: list[JsonValue] = [*parsed]
-    start = ToolStartEvent(item_id, "patch", {"changes": listed, "file": "unknown", "action": "modified", **single})
-    return start, ToolResultEvent(item_id, output, is_error=status != "completed", status=status)
+    start = core.ToolStartEvent(item_id, "patch", {"changes": listed, "file": "unknown", "action": "modified",
+                                                   **single})
+    return start, core.ToolResultEvent(item_id, output, is_error=status != "completed", status=status)
 
 
 class CodexCodec:
     """One invocation's public-stream decoding, terminal accounting and outcome."""
 
-    def __init__(self, spec: SpawnSpec, settings: CodexSettings, *, idle_s: float | None,
+    def __init__(self, spec: SpawnSpec, settings: core.CodexSettings, *, idle_s: float | None,
                  host: McpHostEndpoint | None, resumable: bool) -> None:
         self.spec = spec
         self.reap_timeout_s: float | None = settings.process_reap_timeout_s
@@ -238,11 +218,11 @@ class CodexCodec:
             settings.terminal_drain_timeout_s, idle_s, host, resumable)
         argv = spec.argv
         self._root, self._model = Path(argv[argv.index("--cd") + 1]), argv[argv.index("--model") + 1]
-        self._lifecycle, self._coverage = current_lifecycle(), _Coverage()
+        self._lifecycle, self._coverage = attempt_lifecycle(), _Coverage()
         self._terminal: float | None = None
         self._completed = False
         self._thread_id: str | None = None
-        self._pending: ResultEvent | None = None
+        self._pending: core.ResultEvent | None = None
         self._fifo: dict[str, list[str]] = {}
         self._updated: dict[str, list[str]] = {}
         self._orphans = self._active = 0
@@ -250,79 +230,74 @@ class CodexCodec:
     def line_timeout(self) -> float | None:
         return self._idle_s if self._terminal is None else max(0.0, self._terminal - clock.monotonic())
 
-    def decode(self, line: str) -> Iterator[AgentEvent]:
+    def decode(self, line: str) -> Iterator[core.AgentEvent]:
         # A diagnostic precedes the event whose decoding revealed the gap.
-        for event in self._dispatch(line):
+        for event in self._dispatch(parsed) if (parsed := self._parse(line)) is not None else ():
             yield from self._coverage.take(final=False)
             yield event
         yield from self._coverage.take(final=False)
         if self._host is not None and self._host.binding.fatal_error is not None:
             raise self._host.binding.fatal_error  # a terminal host failure stops this conversation
 
-    def _dispatch(self, line: str) -> Iterator[AgentEvent]:
+    def _parse(self, line: str) -> dict[str, JsonValue] | None:
         try:
             event: JsonValue = json.loads(line)
         except json.JSONDecodeError:
             self._coverage.non_json += 1  # only the count of non-JSON stdout lines is retained
-            return
+            return None
         if not isinstance(event, dict):
             self._coverage.malformed["event_not_object"] += 1
-            return
+            return None
+        return event
+
+    def _dispatch(self, event: dict[str, JsonValue]) -> Iterator[core.AgentEvent]:
         match kind := event.get("type", ""):
             case dict() | list():
                 self._coverage.malformed["event_type_not_scalar"] += 1
             case "thread.started":
                 self._thread_id = str(event.get("thread_id") or "") or None
-            case "turn.started" | "turn.failed" | "turn.completed":
-                yield from self._turn(kind, event)
+            case "turn.started":
+                self._completed = False  # only an explicit public turn.started opens a new accounting boundary
+                if self._host is not None and not self._host.ready:
+                    raise self._host.fatal("Codex did not list the host tools before model work",
+                                           code="native_readiness")
+            case "turn.failed":
+                yield from self._coverage.take(final=True)
+                error = event.get("error")
+                metadata = error if isinstance(error, dict) else {}
+                raise CodexError(str(metadata.get("message", "Unknown Codex error")), error_metadata=metadata,
+                                 retryable=False if self._terminal is not None else None)
+            case "turn.completed":
+                yield from self._turn_completed(event.get("usage", {}))
             case "item.started" | "item.updated" | "item.completed":
                 yield from self._item(kind, event.get("item", {}))
             case _:
                 self._coverage.record_unknown("unknown_event_types", kind)
 
-    def _turn(self, kind: str, event: dict[str, JsonValue]) -> Iterator[AgentEvent]:
-        if kind == "turn.started":
-            self._turn_started()
-        elif kind == "turn.failed":
-            yield from self._coverage.take(final=True)
-            error = event.get("error")
-            metadata = error if isinstance(error, dict) else {}
-            raise CodexError(str(metadata.get("message", "Unknown Codex error")), error_metadata=metadata,
-                             retryable=False if self._terminal is not None else None)
-        else:
-            yield from self._turn_completed(event.get("usage", {}))
-
-    def _turn_started(self) -> None:
-        self._completed = False  # only an explicit public turn.started opens a new accounting boundary
-        if self._host is not None and not self._host.ready:
-            raise self._host.fatal("Codex did not list the host tools before model work", code="native_readiness")
-
-
-    def _turn_completed(self, usage: JsonValue) -> Iterator[AgentEvent]:
+    def _turn_completed(self, usage: JsonValue) -> Iterator[core.AgentEvent]:
         if self._completed:
             return  # a repeated completion never duplicates usage or replaces the captured result
         self._completed = True
         if self._terminal is None:  # fixed before yielding: downstream suspension cannot restart it
             self._terminal = clock.monotonic() + self._drain_s
-            if self._lifecycle is not None:
-                self._lifecycle.terminal()
+            self._lifecycle.terminal()
         if not isinstance(usage, dict):
             self._coverage.malformed["usage_not_object"] += 1
         yield self._usage(_Usage.model_validate(usage if isinstance(usage, dict) else {}))
-        resumable = self._resumable and self._thread_id
-        self._pending = ResultEvent(None, ContinuationToken("codex", {"thread_id": self._thread_id})
-                                    if resumable else None, model_name=self._model, session_id=self._thread_id)
+        token = core.ContinuationToken("codex", {"thread_id": self._thread_id})
+        self._pending = core.ResultEvent(None, token if self._resumable and self._thread_id else None,
+                                         model_name=self._model, session_id=self._thread_id)
 
-    def _usage(self, usage: _Usage) -> UsageEvent:
+    def _usage(self, usage: _Usage) -> core.UsageEvent:
         """Estimated cost (turn usage carries no cost); reasoning is an output subset, cache writes price as input."""
-        tokens = TokenUsage(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
-                            cached_tokens=usage.cached_input_tokens, reasoning_tokens=usage.reasoning_output_tokens)
+        tokens = core.TokenUsage(usage.input_tokens, usage.output_tokens, usage.cached_input_tokens,
+                                 reasoning_tokens=usage.reasoning_output_tokens)
         cost = compute_cost_from_totals(
             self._model, total_input_tokens=tokens.input_tokens or 0, cached_input_tokens=tokens.cached_tokens or 0,
             output_tokens=tokens.output_tokens or 0, prices=effective_prices(self.spec.env))
-        return UsageEvent("turn", tokens, cost_usd=cost, cost_source="estimated", model_name=self._model)
+        return core.UsageEvent("turn", tokens, cost_usd=cost, cost_source="estimated", model_name=self._model)
 
-    def _item(self, phase: str, raw: JsonValue) -> Iterator[AgentEvent]:
+    def _item(self, phase: str, raw: JsonValue) -> Iterator[core.AgentEvent]:
         if not isinstance(raw, dict):
             self._coverage.malformed["item_not_object"] += 1
             return
@@ -340,10 +315,9 @@ class CodexCodec:
 
     def _tools(self, delta: int) -> None:
         self._active = max(0, self._active + delta)
-        if self._lifecycle is not None:
-            self._lifecycle.active_tools(self._active)
+        self._lifecycle.active_tools(self._active)
 
-    def _tool_start(self, item: _Item, kind: str) -> ToolStartEvent:
+    def _tool_start(self, item: _Item, kind: str) -> core.ToolStartEvent:
         item_id = item.id
         if not item_id:  # idless starts and completions pair in FIFO order
             item_id = str(uuid.uuid4())
@@ -358,7 +332,7 @@ class CodexCodec:
         name, arguments = ("shell", command) if shell else (item.tool or "unknown", item.arguments or {})
         if self._host is not None and item.server != HOST_SERVER:
             self._host.observe_native_start(item_id, name)  # the endpoint charged its own host calls
-        return ToolStartEvent(item_id, name, arguments)
+        return core.ToolStartEvent(item_id, name, arguments)
 
     def _claim(self, kind: str) -> str:
         """The oldest unconsumed idless start, or a deterministic orphan id with a warning."""
@@ -368,7 +342,7 @@ class CodexCodec:
         self._orphans += 1
         return f"codex-unmatched-{self._orphans - 1}"
 
-    def _item_completed(self, raw: dict[str, JsonValue], item: _Item, kind: str) -> Iterator[AgentEvent]:
+    def _item_completed(self, raw: dict[str, JsonValue], item: _Item, kind: str) -> Iterator[core.AgentEvent]:
         match kind:
             case "agent_message" | "reasoning":
                 yield from self._text_completed(item, kind)
@@ -383,27 +357,26 @@ class CodexCodec:
                 self._tools(-1)
                 yield self._tool_result(item, item.id or self._claim(kind), kind, has_result="result" in raw)
 
-    def _text_completed(self, item: _Item, kind: str) -> Iterator[AgentEvent]:
-        text = item.message() or "".join(self._updated.pop(item.id or "", []))
-        if text:
-            yield ThinkingEvent(text) if kind == "reasoning" else TextEvent(text)
+    def _text_completed(self, item: _Item, kind: str) -> Iterator[core.AgentEvent]:
+        if text := item.message() or "".join(self._updated.pop(item.id or "", [])):
+            yield core.ThinkingEvent(text) if kind == "reasoning" else core.TextEvent(text)
         if kind == "agent_message":
-            yield TurnEndEvent()  # an empty completed message also delimits the final answer
+            yield core.TurnEndEvent()  # an empty completed message also delimits the final answer
 
-    def _tool_result(self, item: _Item, item_id: str, kind: str, *, has_result: bool) -> ToolResultEvent:
-        if kind == "command_execution" and item.status == "declined":
-            return ToolResultEvent(item_id, "Command declined by sandbox", is_error=True, status="declined")
+    def _tool_result(self, item: _Item, item_id: str, kind: str, *, has_result: bool) -> core.ToolResultEvent:
         if kind == "command_execution":
-            return ToolResultEvent(item_id, item.aggregated_output or "", is_error=item.exit_code != 0,
-                                   exit_code=item.exit_code, status=item.status or None)
+            if item.status == "declined":
+                return core.ToolResultEvent(item_id, "Command declined by sandbox", is_error=True, status="declined")
+            return core.ToolResultEvent(item_id, item.aggregated_output or "", is_error=item.exit_code != 0,
+                                        exit_code=item.exit_code, status=item.status or None)
         result = item.result if isinstance(item.result, dict) else None
         if has_result and result is None:
             self._coverage.warn("tool_result_not_object")
         self._refuse_native_failure(item)
         # A result its MCP server marked as an error arrives only as a failed status.
         failed = bool(item.error) or item.status == "failed" or (result or {}).get("isError") is True
-        return ToolResultEvent(item_id, "" if result is None else _mcp_result_text(result), is_error=failed,
-                               status=item.status)
+        return core.ToolResultEvent(item_id, "" if result is None else _mcp_result_text(result), is_error=failed,
+                                    status=item.status)
 
     def _refuse_native_failure(self, item: _Item) -> None:
         """The host never saw this failed call (often a refused approval); resubmission cannot fix it."""
@@ -420,12 +393,11 @@ class CodexCodec:
 
     def _expired(self, stage: LifecycleStage, allowance_s: float | None, status: ExitStatus, *,
                  stdout_eof: bool) -> CodexLifecycleError:
-        if self._lifecycle is not None:
-            self._lifecycle.expiry(stage)
+        self._lifecycle.expiry(stage)
         return CodexLifecycleError(stage, allowance_s or 0.0, terminal=self._terminal is not None,
                                    stdout_eof=stdout_eof, returncode=status.returncode)
 
-    def finalize(self, status: ExitStatus) -> Iterator[AgentEvent]:
+    def finalize(self, status: ExitStatus) -> Iterator[core.AgentEvent]:
         yield from self._coverage.take(final=True)
         if status.returncode:
             raise CodexError(process_exit_message("Codex", status.returncode, status.excerpt), category="PROCESS_EXIT")
@@ -442,11 +414,11 @@ class CodexCodec:
         if self._host is not None and not self._host.binding.closed:
             raise UnsubmittedTurn("Codex completed its turn without an accepted structured_output submission")
 
-    def failed(self, error: Exception, status: ExitStatus) -> Iterable[AgentEvent]:
+    def failed(self, error: Exception, status: ExitStatus) -> Iterable[core.AgentEvent]:
         stalled = isinstance(error, StreamStalledError)
         if stalled and self._terminal is not None:
             raise self._expired("terminal_drain", self._drain_s, status, stdout_eof=False) from error
-        if stalled and self._lifecycle is not None:
+        if stalled:
             self._lifecycle.expiry("preterminal_stream")
         if type(error) is TimeoutError:  # the reap outlived its allowance
             raise self._expired("process_reap", self.reap_timeout_s, status, stdout_eof=True) from error

@@ -138,7 +138,6 @@ class McpHostEndpoint(HostToolEndpoint):
         from mcp import types  # noqa: PLC0415
         from mcp.server.lowlevel import Server  # noqa: PLC0415
         from mcp.server.streamable_http_manager import StreamableHTTPSessionManager  # noqa: PLC0415
-
         tools = [types.Tool.model_validate({"name": name, "description": self.description(name), "inputSchema": schema,
                                             "_meta": self._tool_meta}) for name, schema in self.schemas().items()]
 
@@ -153,7 +152,6 @@ class McpHostEndpoint(HostToolEndpoint):
                 call_id, params.name, params.arguments or {}, terminal=params.name == NATIVE_SUBMIT))
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=text) for text in blocks], is_error=failed)
-
         server = Server(HOST_SERVER, on_list_tools=list_tools, on_call_tool=call_tool)
         # Opt out of MCP's default global-provider OTel middleware; Daydream owns per-run tracing.
         server.middleware.clear()
@@ -221,12 +219,10 @@ class McpHostEndpoint(HostToolEndpoint):
 
     async def start(self) -> None:
         import uvicorn  # noqa: PLC0415 - loaded only by an invocation that carries host tools
-
         manager = self._mcp_manager()
 
         async def app(scope: Message, receive: Receive, send: Send) -> None:
             await self._route(manager, scope, receive, send)
-
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         self.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
@@ -245,7 +241,6 @@ class McpHostEndpoint(HostToolEndpoint):
                 started.set_result(None)
                 await self._stop.wait()
             await http.shutdown(sockets=[listener])
-
         self._serving = asyncio.create_task(serve())
         await asyncio.wait({self._serving, started}, return_when=asyncio.FIRST_COMPLETED)
         if not started.done():

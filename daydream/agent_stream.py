@@ -45,7 +45,6 @@ _COMMITTED_TURN_BYTES = 128 * 1024
 @dataclass(frozen=True)
 class Completed:
     """The turn ended on its own with this resolved result (text when no schema applies)."""
-
     output: object
     continuation: ContinuationToken | None = None
 
@@ -53,7 +52,6 @@ class Completed:
 @dataclass(frozen=True)
 class InvalidStructuredOutput:
     """A required structured result the host could not accept; ``output`` is the final text."""
-
     output: str
     reason: Literal["malformed_output", "missing_output"]
     continuation: ContinuationToken | None = None
@@ -62,7 +60,6 @@ class InvalidStructuredOutput:
 @dataclass(frozen=True)
 class Stopped:
     """A host limit, veto or interruption ended the turn; ``output`` is the partial result."""
-
     stop: StopRecord
     output: object = ""
     continuation: ContinuationToken | None = None
@@ -78,7 +75,6 @@ def stop_of(outcome: AgentOutcome) -> StopRecord | None:
 
 class ToolSupervisorFailure(Exception):
     """A supervisor failure: never retried, and its message is scrubbed because outer handlers may print it."""
-
     failure_class = FailureClass.TOOL_POLICY
     retryable = False
 
@@ -195,7 +191,6 @@ class Observers:
 @dataclass
 class AttemptOutput:
     """One attempt's accumulated output; a failed attempt's partials never leak into the result."""
-
     committed: bool
     structured: bool
     parts: list[str] = field(default_factory=list)
@@ -252,7 +247,6 @@ def _array_slot(prop: object) -> bool:
 @dataclass(frozen=True)
 class OutputPolicy:
     """The caller's validation policy: a staged (committed) dispatch admits only a complete valid root."""
-
     schema: JsonSchema
     validate: bool
     require_full_schema: bool

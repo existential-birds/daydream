@@ -68,7 +68,6 @@ _WALL = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
 @dataclass(frozen=True)
 class Observation:
     """How one call is observed: its stage scope, progress callback and recorded system prompt."""
-
     stage_scope_id: str | None = None
     progress_callback: Callable[[Text], object] | None = None
     recorded_system_prompt: Callable[[str], str] | None = None
@@ -77,7 +76,6 @@ class Observation:
 @dataclass(frozen=True)
 class Call:
     """One logical invocation's fixed inputs; ``request`` is the template every attempt renews."""
-
     backend: Backend
     cwd: Path
     request: AgentRequest

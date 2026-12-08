@@ -57,7 +57,6 @@ _SEARCH_PHASES = frozenset({DaydreamPhase.REVIEW, DaydreamPhase.DEEP, DaydreamPh
 
 class _PrintOptions(TypedDict, total=False):
     """``Console.print`` keyword options, forwarded unchanged."""
-
     sep: str
     end: str
     style: str | Style | None

@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 
 class FailureClass(StrEnum):
     """The outcome classes a backend failure can fall into."""
-
     RATE_LIMIT = "RATE_LIMIT"
     SERVER_ERROR = "SERVER_ERROR"
     TIMEOUT = "TIMEOUT"
@@ -69,7 +68,6 @@ _MESSAGE_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 @dataclass(frozen=True)
 class RetryDecision:
     """The classifier's total verdict for one failure."""
-
     failure_class: FailureClass
     retries_allowed: bool
 
@@ -77,7 +75,6 @@ class RetryDecision:
 @dataclass(frozen=True)
 class RetryPolicy:
     """Complete retry settings owned by one constructed backend; invalid settings refuse dispatch."""
-
     attempts: int
     base_delay_s: float
     max_delay_s: float
@@ -178,21 +175,18 @@ def plan_retry_delay(policy: RetryPolicy, *, attempt: int, deadline_remaining_s:
 @dataclass(frozen=True)
 class Closed:
     """Retries are admitted; ``failures`` counts consecutive retryable failures."""
-
     failures: int = 0
 
 
 @dataclass(frozen=True)
 class Open:
     """Retries wait until the probe interval after ``opened_at`` has elapsed."""
-
     opened_at: float
 
 
 @dataclass(frozen=True)
 class HalfOpen:
     """One probe retry is in flight; others are refused until it resolves."""
-
 
 type CircuitState = Closed | Open | HalfOpen
 
