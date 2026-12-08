@@ -87,11 +87,17 @@ def _added_lines(repo: Path, ref: str, paths: list[str]) -> dict[str, set[int]]:
     return {path: info.added_lines for path, info in parse_diff(diff).items()}
 
 
+def _normalized(text: str, added: set[int] | None) -> str:
+    """Normalize the 1-based added lines (or the whole text); preserve CRLF endings."""
+    return "\n".join(part.translate(_SMART_QUOTES) if added is None or index in added else part
+                     for index, part in enumerate(text.split("\n"), start=1))
+
+
 def scrub_smart_quotes_changed_files(repo: Path, changed_files: Iterable[str], *, pre_fix_ref: str) -> list[str]:
     """Normalize four smart quotes on agent-added lines, returning rewritten paths in input order.
 
     Tracked additions come from the diff against pre_fix_ref; paths absent from it (untracked files)
-    are normalized whole, preserving CRLF endings. Generated/.daydream files and per-file I/O or UTF-8
+    are normalized whole. Generated/.daydream files and per-file I/O or UTF-8
     failures are skipped. Writes are atomic and follow symlinks.
     """
     changed = list(changed_files)
@@ -103,9 +109,7 @@ def scrub_smart_quotes_changed_files(repo: Path, changed_files: Iterable[str], *
             decoded = file_path.read_bytes().decode("utf-8")
             if path.startswith(".daydream/") or is_generated_file(path, decoded):
                 continue
-            added = attributed.get(path)
-            normalized = "\n".join(part.translate(_SMART_QUOTES) if added is None or index in added else part
-                                   for index, part in enumerate(decoded.split("\n"), start=1))
+            normalized = _normalized(decoded, attributed.get(path))
             if normalized != decoded:
                 atomic_write_bytes(file_path, normalized.encode("utf-8"), fsync=True, dir_fsync=True,
                                    mode=stat.S_IMODE(file_path.stat().st_mode))

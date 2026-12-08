@@ -119,7 +119,6 @@ def _side_paths(file: str, blocks: list[str]) -> tuple[str, str]:
 
 
 def _hunks(blocks: list[str]) -> Iterator[tuple[str, Hunk, str]]:
-    """Each hunk's block header, bounds and exact header-and-body text."""
     for block in blocks:
         header, *pieces = re.split(r"(?m)^(?=@@ )", block)
         for piece in pieces:

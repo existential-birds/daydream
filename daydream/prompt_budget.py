@@ -124,7 +124,6 @@ def _canonical_cwd(cwd: Path) -> Path:
 
 
 def _stream(fd: int, label: str, max_bytes: int, over_limit: str, *, keep_text: bool) -> tuple[str, str | None]:
-    """Hash and strictly decode at most *max_bytes*; return the digest and, if kept, the text."""
     digest = hashlib.sha256()
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     parts: list[str] = []

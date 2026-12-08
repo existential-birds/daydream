@@ -206,7 +206,6 @@ def _resolve_import(import_str: str, file: str) -> list[str]:
 
 
 def _file_imports(repo_root: Path, file: str) -> tuple[str, ...] | None:
-    """Imports of a supported, readable *file*; None when it cannot be indexed."""
     suffix = PurePosixPath(file).suffix.lower()
     try:
         source = (repo_root / file).read_bytes() if suffix in _CANDIDATES else None

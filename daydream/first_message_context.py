@@ -84,7 +84,6 @@ def historical_context_preview(historical_fields: Mapping[str, bytes]) -> JsonOb
 
 
 def _confined_file(repo: Path, rel_path: str) -> Path | None:
-    """The regular file at a confined captured path, never through a symlink."""
     full = repo / rel_path
     try:
         confined = git_observed_path_is_confined(repo, rel_path) and not full.is_symlink() and full.is_file()
