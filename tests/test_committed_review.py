@@ -44,7 +44,7 @@ from daydream.hosted_review import (
     HostedReviewPolicy,
     UnsupportedHostedPolicy,
 )
-from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput
+from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, Materialization
 from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_profile import ResolvedProfile, build_default_profile
@@ -897,7 +897,7 @@ async def test_immutable_invalid_evidence_fails_before_native_work(
         await _refuse_evidence(tmp_path / fault, operator_policy, fault, tmp_path / fault / "source")
 
 
-def _pack_extra_history(original: Path, bundle: Path, local: dict[str, Any]) -> None:
+def _pack_extra_history(original: Path, bundle: Path, local: Materialization) -> None:
     """Exactly two advertised synthetic commits, packed beside one unattested root commit."""
     extra = git(original, "commit-tree", local["comparison_tree_sha"], "-m", "unexpected original history")
     pack = GitRepo(original).run(
@@ -1177,7 +1177,7 @@ def _assert_run_record(lines: list[bytes], value: dict[str, Any], identity: Immu
 
 
 def _assert_root_evidence(line: bytes, reviewer: Reviewer, telemetry: RunTelemetryIdentity) -> None:
-    root_view = read_document_view(json.loads(line)["evidence_jsonl"].encode("ascii"))
+    root_view: dict[str, Any] = read_document_view(json.loads(line)["evidence_jsonl"].encode("ascii"))
     assert root_view["run_flow"] == "committed-review"
     assert (root_view["extra"]["attempt_id"], root_view["extra"]["trace_id"]) == ("hosted-att-42", telemetry.trace_id)
     events = {name: [e["metadata"] for e in root_view["extra"]["phase_events"] if e["event"] == name]

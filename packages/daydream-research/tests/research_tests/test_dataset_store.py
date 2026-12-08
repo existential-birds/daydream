@@ -6,7 +6,7 @@ import json
 import os
 import stat
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Unpack, cast
 
 import pytest
 from daydream_research.observation import reply_evidence_digest, semantic_evidence_digest
@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.evidence.accumulator import AttemptAccumulator
+    from tests.harness.trajectory import DocumentFields
 
 
 @pytest.fixture
@@ -272,10 +273,10 @@ def test_snapshot_reads_validate_only_pinned_shards(tmp_path: Path) -> None:
             store.read_snapshot(identity)
 
 
-def _document(session_id: str, trajectory_id: str, *, steps: tuple[dict[str, Any], ...] = (
-        {"step_id": 1, "source": "user", "message": "review"},), **fields: object) -> dict[str, Any]:
+def _document(session_id: str, trajectory_id: str, **fields: Unpack[DocumentFields]) -> dict[str, Any]:
     """One captured evidence document, with one step unless the caller supplies its own."""
-    return portable_document(trajectory_id, session_id=session_id, steps=steps, **fields)
+    fields.setdefault("steps", ({"step_id": 1, "source": "user", "message": "review"},))
+    return portable_document(trajectory_id, session_id=session_id, **fields)
 
 
 class _Captured(NamedTuple):

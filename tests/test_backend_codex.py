@@ -8,7 +8,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -112,7 +112,7 @@ async def test_malformed_mcp_tool_name_is_string_safe_and_diagnosed() -> None:
     assert [(event.id, event.name) for event in starts] == [("null-tool", "unknown"), ("mapping-tool", "unknown")]
     assert [(event.id, event.output) for event in _of(events, ToolResultEvent)] == [
         ("null-tool", ""), ("mapping-tool", "")]
-    assert [(event.code, event.metadata["warnings"]["reasons"]) for event in diagnostics] == [
+    assert [(event.code, cast("dict[str, Any]", event.metadata["warnings"])["reasons"]) for event in diagnostics] == [
         ("codex_parser_coverage", {"tool_not_string": 1}), ("codex_parser_coverage", {"tool_not_string": 2})]
     assert events.index(diagnostics[0]) < events.index(starts[0])
     assert "private-value" not in repr(diagnostics)
@@ -481,8 +481,9 @@ async def test_turn_failed_flushes_current_aggregate_without_waiting_for_stdout(
         await asyncio.wait_for(_collect("Fail now", observed), timeout=15)
     parser = [event for event in _of(observed, DiagnosticEvent) if event.code == "codex_parser_coverage"]
     assert (failure.value.category, observed[-1]) == (None, parser[-1])
-    assert [event.metadata["unknown_event_types"]["total"] for event in parser] == [1, 2]
-    label = list(parser[-1].metadata["unknown_event_types"]["labels"])[1]
+    unknown = [cast("dict[str, Any]", event.metadata["unknown_event_types"]) for event in parser]
+    assert [counts["total"] for counts in unknown] == [1, 2]
+    label = list(unknown[-1]["labels"])[1]
     assert (len(label) <= 64, "ghp_" in label, "[REDACTED" in label) == (True, False, True)
     assert isinstance(proc.stdout, _ObservedStdout)
     assert not proc.stdout.blocked.is_set()

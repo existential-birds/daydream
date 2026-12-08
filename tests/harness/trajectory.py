@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
-from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 from daydream.backends import (
     ResultEvent,
@@ -28,11 +27,34 @@ from daydream.evidence.recorder import EvidenceRecorder
 from daydream.run_record.model import portable_evidence_document
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from daydream.evidence.accumulator import AttemptAccumulator
+    from daydream.evidence.recorder import TrajectoryDocumentWriter, TrajectoryWriteCallback
+
+
+class RecorderOverrides(TypedDict, total=False):
+    """Optional ``EvidenceRecorder`` fields a test may set beyond ``make_recorder``'s defaults."""
+
+    artifact_run_dir: Path | None
+    document_writer: TrajectoryDocumentWriter | None
+    explicit_path: bool
+    identity: Mapping[str, object]
+
+
+class DocumentFields(TypedDict, total=False):
+    """Optional content of one ``evidence_document``."""
+
+    steps: tuple[dict[str, Any], ...]
+    extra: dict[str, Any] | None
+    subtrajectories: tuple[dict[str, Any], ...]
+    parent: str | None
+    sealed: bool
 
 
 def make_recorder(tmp_path: Path, *, run_flow: DaydreamRunFlow = DaydreamRunFlow.NORMAL, agent_model_name: str = "opus",
-    on_write: Any = None, path: Path | None = None, session_id: str = "test", **overrides: Any,
+    on_write: TrajectoryWriteCallback | None = None, path: Path | None = None, session_id: str = "test",
+    **overrides: Unpack[RecorderOverrides],
 ) -> EvidenceRecorder:
     """Build a tmp_path recorder with explicit identity/path and field overrides."""
     return EvidenceRecorder(
@@ -91,23 +113,22 @@ def written_reference(trajectory_id: str, path: Path, private_path: Path, conten
 
 
 def evidence_document(
-    trajectory_id: str, *, session_id: str = "11111111-2222-3333-4444-555555555555",
-    steps: tuple[dict[str, Any], ...] = (), extra: dict[str, Any] | None = None,
-    subtrajectories: tuple[dict[str, Any], ...] = (), parent: str | None = None, sealed: bool = True,
+    trajectory_id: str, *, session_id: str = "11111111-2222-3333-4444-555555555555", **fields: Unpack[DocumentFields],
 ) -> bytes:
     """The bytes of one evidence document written through the real journal writer."""
+    steps = fields.get("steps", ())
     with tempfile.TemporaryDirectory() as raw:
         path = Path(raw) / RUN_DOCUMENT_NAME
         write_evidence(path, {
             "session_id": session_id, "trajectory_id": trajectory_id, "agent": {"model_name": "opus"},
             "steps": list(steps), "final_metrics": {"total_steps": len(steps)},
             "extra": {"run_started_at": "2026-01-01T00:00:00Z", "run_ended_at": "2026-01-01T00:01:00Z",
-                      **(extra or {}), "subtrajectories": list(subtrajectories)},
-        }, parent=parent, sealed=sealed)
+                      **(fields.get("extra") or {}), "subtrajectories": list(fields.get("subtrajectories", ()))},
+        }, parent=fields.get("parent"), sealed=fields.get("sealed", True))
         return path.read_bytes()
 
 
-def portable_document(trajectory_id: str, *, session_id: str, **fields: Any) -> dict[str, Any]:
+def portable_document(trajectory_id: str, *, session_id: str, **fields: Unpack[DocumentFields]) -> dict[str, Any]:
     """One evidence document as a dataset run record embeds it."""
     return portable_evidence_document(evidence_document(trajectory_id, session_id=session_id, **fields),
                                       trajectory_id=trajectory_id, session_id=session_id)

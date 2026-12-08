@@ -46,7 +46,7 @@ def test_zip_review_treats_archive_paths_as_data(tmp_path: Path) -> None:
             (run_dir / RUN_DOCUMENT_NAME).write_bytes(
                 evidence_document("run-id", session_id="run-id", extra={"target_dir": str(target_repo)}))
 
-        result = subprocess.run(  # noqa: S603 - arguments are not user-controlled
+        result = subprocess.run(
             [str(SCRIPT), str(archive_root)], cwd=case_root, capture_output=True, text=True, check=False,
         )
         assert result.returncode == 0, (f"exit={result.returncode}\nstdout={result.stdout}\nstderr={result.stderr}")

@@ -15,8 +15,8 @@ import io
 import json
 from contextlib import redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, Mapping, cast
+from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 import pytest
@@ -24,6 +24,9 @@ import pytest
 from tests.harness.fake_clock import ControlledCancelScopes
 from tests.harness.git_helpers import commit, git, init_repo
 from tests.harness.otlp import cancel_httpx_after_first_chunk, hanging_otlp_stream
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -38,9 +41,10 @@ _BUDGET_S = 0.5
 # Loading the operator scripts (same pattern as conftest template assets)
 
 
-def _load_script(path: Path, name: str) -> Any:
+def _load_script(path: Path, name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -66,14 +70,13 @@ def _receipt(
     }
 
 
-def _write_receipt(tmp_path: Path, **overrides: Any) -> Path:
-    receipt = _receipt(**overrides)
+def _write_receipt(tmp_path: Path, receipt: dict[str, Any]) -> Path:
     path = tmp_path / "receipt.json"
     path.write_text(json.dumps(receipt), encoding="utf-8")
     return path
 
 
-def _hh_event(event_id: str, session_id: str, *, event_type: str = "chain", **metadata: Any) -> dict[str, Any]:
+def _hh_event(event_id: str, session_id: str, *, event_type: str = "chain", **metadata: object) -> dict[str, Any]:
     return {"id": event_id, "session_id": session_id, "event_name": "daydream.run", "event_type": event_type,
         "metadata": metadata, "inputs": {}, "outputs": {}, "config": {}, "metrics": {}, "feedback": [],
         "user_properties": {},
@@ -81,7 +84,7 @@ def _hh_event(event_id: str, session_id: str, *, event_type: str = "chain", **me
 
 
 def _ls_run(run_id: str, *, run_type: str = "chain", status: str = "success", trace_id: str = "trace-1",
-    parent_run_id: Any = None, metadata: Mapping[str, Any] | None = None,
+    parent_run_id: str | None = None, metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """A vendor-actual run record: association metadata lives at ``extra.metadata``."""
     run: dict[str, Any] = {
@@ -108,7 +111,7 @@ async def test_immutable_budget_truncates_slow_peers(monkeypatch: pytest.MonkeyP
     with hanging_otlp_stream(content_type="application/json", chunk=b'{"events":') as peer:
         monkeypatch.setenv("HH_API_URL", peer.base_url)
         monkeypatch.setenv("HH_API_KEY", _SECRET_KEY)
-        result = await _verifier._verify(receipt, matrix, _BUDGET_S)
+        result = await _verifier.verify_readback(receipt, matrix, _BUDGET_S)
         assert result["stored_contract_passed"] is False
         assert result["terminal"] == _verifier.DISPOSITION_TIMEOUT
         assert controlled.delays == [pytest.approx(_BUDGET_S)]
@@ -157,15 +160,14 @@ def _fake_pi_script(tmp_path: Path, *, marker: bool = True, fixture_path: Path |
 
 def _run_replay(repo: Path, fake_pi: Path, receipt_path: Path, *, fixture_path: Path = REPLAY_FIXTURE,) -> int:
     """Invoke the replay tool with the canonical fixture manifest."""
-    return cast(int, _replay.run_replay(
+    return cast("int", _replay.run_replay(
         manifest_path=FIXTURES / "replay-manifest.json", fixture_path=fixture_path, repo_path=repo, fake_pi=fake_pi,
         receipt_path=receipt_path,
     ))
 
 
-def test_replay_gate_fixture_hash_mismatch_fails_before_send(
-    tmp_path: Path, replay_env: None,  # noqa: V107 - pytest fixture arg (side-effect env setup)
-) -> None:
+@pytest.mark.usefixtures("replay_env")
+def test_replay_gate_fixture_hash_mismatch_fails_before_send(tmp_path: Path) -> None:
     receipt_path = tmp_path / "receipt.json"
     bad_fixture = tmp_path / "bad.jsonl"
     bad_fixture.write_bytes(REPLAY_FIXTURE.read_bytes() + b'{"type":"extra"}\n')
@@ -180,11 +182,11 @@ def test_replay_gate_fixture_hash_mismatch_fails_before_send(
 
 
 def test_replay_reconcile_accepts_second_generation_distinct_timing_and_missing_model(tmp_path: Path) -> None:
-    """Only the first replay generation is bound to the manifest’s historical timing.
+    """Only the first replay generation is bound to the manifest's historical timing.
 
     Later generations remain self-consistent. Missing stored model evidence is allowed;
     a present wrong model must fail."""
-    receipt = _write_receipt(tmp_path, destinations=[], kind="sanitized_protocol_replay")
+    receipt = _write_receipt(tmp_path, _receipt(destinations=[], kind="sanitized_protocol_replay"))
     run_id = json.loads(receipt.read_text())["run_id"]
     # HH stores identity/timing in metadata and omits gen_ai.response.model on billed attempts.
     first = _hh_event("first", "29cb884b-712b-4de4-b478-3652932ff5dc", event_type="model",

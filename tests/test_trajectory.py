@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import os
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 from unittest.mock import patch
 
 import anyio
@@ -45,6 +45,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+    from pydantic import JsonValue
+
     from daydream.evidence.accumulator import AttemptAccumulator
     from daydream.evidence.documents import RunWriteSnapshot, TrajectoryDocumentReference
 
@@ -73,11 +75,11 @@ def _agent_steps(traj: dict[str, Any]) -> list[dict[str, Any]]:
 async def test_diagnostic_is_json_safe_redacted_and_persisted_in_arrival_order(tmp_path: Path,) -> None:
     """Diagnostics cross one fail-closed recorder privacy/type boundary."""
     secret = "sk-diagnostic123456"
-    unsupported = object()
+    unsupported: Any = object()
     inv, steps = await _record_events(tmp_path,
         DiagnosticEvent(code=secret, message=f"API_KEY={secret}",
             metadata={"nested": {secret: f"TOKEN={secret}", "api_key": secret}, "unsupported": unsupported,
-                "unsupported_key": {42: "retained safely"}, "non_finite": float("nan"),
+                "unsupported_key": cast("JsonValue", {42: "retained safely"}), "non_finite": float("nan"),
             },
         ), DiagnosticEvent(code="second", message="safe", metadata={"count": 2}),
         UsageEvent("turn", TokenUsage(5, 3, 0), cost_usd=0.001, message_id="m1"),
@@ -634,7 +636,7 @@ async def test_signal_handler_flushes_siblings_despite_a_writer_failure(
 
 async def test_explicit_document_writer_failure_never_replaces_primary(tmp_path: Path) -> None:
     """A failing explicit-path document writer during finalization never replaces the body's primary error."""
-    def writer(_document: TrajectoryDocumentReference, _status: str) -> TrajectoryDocumentReference:
+    def writer(_document: TrajectoryDocumentReference, _status: str) -> NoReturn:
         raise OSError('secondary writer failure')
 
     primary = RuntimeError('authoritative body failure')

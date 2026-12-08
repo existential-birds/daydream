@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -21,6 +20,8 @@ from tests.harness.process_replay import make_request
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from daydream.evidence.recorder import EvidenceRecorder
 
 
@@ -39,16 +40,15 @@ async def _drive_codex_through_recorder(
     backend = CodexBackend("codex-test-model",
                            execution_input=BackendExecutionInput.from_environment(os.environ, backend="codex"))
     events: list[Any] = []
-    async with recorder:
-        async with recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
-            mock_proc = make_mock_process_from_fixture(fixture)
-            with patch(
-                "daydream.backends.driver.asyncio.create_subprocess_exec",
-                return_value=mock_proc,
-            ):
-                async for event in backend.execute(tmp_path, make_request("review")):
-                    inv.observe(event)
-                    events.append(event)
+    async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
+        mock_proc = make_mock_process_from_fixture(fixture)
+        with patch(
+            "daydream.backends.driver.asyncio.create_subprocess_exec",
+            return_value=mock_proc,
+        ):
+            async for event in backend.execute(tmp_path, make_request("review")):
+                inv.observe(event)
+                events.append(event)
     return events, recorder
 
 

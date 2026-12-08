@@ -177,7 +177,7 @@ def _consume(tmp: Path, frozen: Path, final: RunWriteSnapshot, result: dict[str,
     assert len(list((tmp / "store" / "runs").glob("*.jsonl"))) == 1
 
 
-def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> dict[str, float]:
+def scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> dict[str, float]:
     result: dict[str, float] = {}
     with tempfile.TemporaryDirectory() as raw:
         tmp = Path(raw).resolve()  # macOS temp dirs sit under the /var symlink
@@ -207,7 +207,7 @@ def main() -> None:
         assert store_defaults is not None
         store_defaults["max_record_bytes"] = 1 << 34  # admit every scenario
         forks, body_kb = args.scenario
-        print(json.dumps(_scenario(forks, body_kb, args.turns, args.root_invocations)))
+        print(json.dumps(scenario(forks, body_kb, args.turns, args.root_invocations)))
         return
     header = ["forks", "body KB", "docs", "run MiB", "largest MiB"]
     header += [f"{stage} {kind}" for stage in STAGES for kind in ("peak MiB", "RSS MiB", "s")]

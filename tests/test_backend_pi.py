@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -45,8 +45,10 @@ from tools.harbor_export.harbor import export_views
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from pydantic import JsonValue
+
 _SPAWN = "daydream.backends.driver.asyncio.create_subprocess_exec"
-_SCHEMA = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
+_SCHEMA: dict[str, JsonValue] = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
 
 
 def _row(kind: str, **fields: object) -> str:
@@ -334,7 +336,7 @@ raise SystemExit(7)
         await _collect(PiBackend(model="m").execute(tmp_path, AgentRequest("p")), events)
     assert (raised.value.category, raised.value.retryable) == ("PROCESS_EXIT", False)
     failure = next(e for e in events if isinstance(e, DiagnosticEvent) and e.code == "pi_process_failure")
-    tail = failure.metadata["diagnostic_tail"]
+    tail = cast("list[str]", failure.metadata["diagnostic_tail"])
     assert (failure.metadata["process_returncode"], len(tail)) == (7, 20)
     assert (max(map(len, tail)) <= 1024, "canary" in json.dumps(tail)) == (True, False)
 
@@ -513,7 +515,7 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction(tmp_
                                       b"secret-apikey-canary", b"secret-compaction-summary", b"sk-never")
                 if canary in raw_bytes]
 
-    view = read_document_view(raw_bytes)
+    view: dict[str, Any] = read_document_view(raw_bytes)
     export_views(view, ())
     assert view["agent"]["model_name"] == "deepseek/deepseek-v4.1-flash-1017"
 

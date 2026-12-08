@@ -3,10 +3,8 @@
 import json
 import logging
 import threading
-from collections.abc import Sequence
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 import pytest
@@ -29,6 +27,7 @@ from daydream.backends import (
     ToolStartEvent,
     UsageEvent,
 )
+from daydream.backends.lifecycle import AttemptLifecycle
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import accumulate
 from daydream.observability.config import (
@@ -41,6 +40,12 @@ from daydream.observability.runtime import current_run_trace_id, current_session
 from daydream.observability.spans import agent_scope, attempt_scope, step_scope, trace_run
 from tests.harness.backend import ScriptedBackend
 from tests.harness.fake_clock import ControlledCancelScopes
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from pydantic import JsonValue
 
 
 def _memory_tracing() -> tuple[InMemorySpanExporter, dict[str, TraceExporterFactory]]:
@@ -96,10 +101,8 @@ async def test_attempt_records_scrubbed_diagnostic_events_in_observed_order(monk
 def test_diagnostics_scrub_formatted_arguments_and_exception(caplog: pytest.LogCaptureFixture) -> None:
     policy = PrivacyPolicy(environ={"LANGSMITH_API_KEY": "opaque-value"})
     with caplog.at_level(logging.WARNING), diagnostic_scope(policy):
-        try:
-            raise RuntimeError("opaque-value")
-        except RuntimeError:
-            logging.getLogger("opentelemetry.exporter.test").warning("failed %s", "opaque-value", exc_info=True)
+        logging.getLogger("opentelemetry.exporter.test").warning(
+            "failed %s", "opaque-value", exc_info=RuntimeError("opaque-value"))
     assert "opaque-value" not in caplog.text
     assert "REDACTED" in caplog.text
 
@@ -112,7 +115,7 @@ async def test_shutdown_deadline_is_total_and_shutdown_once(
     cleanup_entered = anyio.Event()
     controlled = ControlledCancelScopes()
 
-    def move_on_after(delay: float | None, shield: bool = False) -> anyio.CancelScope:
+    def move_on_after(delay: float | None, *, shield: bool = False) -> anyio.CancelScope:
         scope = controlled.move_on_after(delay, shield=shield)
         cleanup_entered.set()
         return scope
@@ -156,7 +159,8 @@ async def test_shutdown_deadline_is_total_and_shutdown_once(
             try:
                 await cleanup_entered.wait()
                 assert await anyio.to_thread.run_sync(exporters[0].blocked.wait, 10, abandon_on_cancel=True)
-                assert controlled.delays == [5.0] and controlled.scopes[0].shield
+                assert controlled.delays == [5.0]
+                assert controlled.scopes[0].shield
                 controlled.scopes[0].cancel()
                 await returned.wait()
                 assert not release.is_set()
@@ -199,7 +203,7 @@ async def test_startup_failure_and_retry_keep_dispatch_facts_failed_billing_and_
     startup, first, second = [dict(span.attributes or {}) for span in attempts]
     for attrs in (startup, first, second):
         assert {key: value for key, value in attrs.items() if key.startswith("daydream.host_dispatch.")} == {
-            "daydream.host_dispatch.user_utf8_bytes": len("original".encode()),
+            "daydream.host_dispatch.user_utf8_bytes": len(b"original"),
             "daydream.host_dispatch.system_disposition": "unsupported",
         }
     assert not any(key.startswith("gen_ai.usage.") for key in startup)
@@ -228,7 +232,8 @@ async def test_metadata_policy_omits_all_content_and_exception_strings(tmp_path:
                 TextEvent("PRIVATE TEXT"),
                 DiagnosticEvent("parser_gap", "PRIVATE DIAGNOSTIC", {"raw": "PRIVATE METADATA"}),
                 ThinkingEvent("PRIVATE REASON"), ToolStartEvent("tool", "Read", {"arg": "PRIVATE INPUT"}),
-                ToolResultEvent("tool", "PRIVATE OUTPUT", True), UsageEvent("total", TokenUsage(2, 3), cost_usd=0.1),
+                ToolResultEvent("tool", "PRIVATE OUTPUT", is_error=True),
+                UsageEvent("total", TokenUsage(2, 3), cost_usd=0.1),
                 ResultEvent({"verdict": "PRIVATE STRUCTURED"}, None), RuntimeError("PRIVATE ERROR opaque-secret"),
             ]
         ]
@@ -242,7 +247,8 @@ async def test_metadata_policy_omits_all_content_and_exception_strings(tmp_path:
     for span in exporter.get_finished_spans():
         encoded = (str(span.attributes) + str([event.attributes for event in span.events])
                    + str(span.resource.attributes) + str(span.status.description))
-        assert "PRIVATE" not in encoded and "opaque-secret" not in encoded
+        assert "PRIVATE" not in encoded
+        assert "opaque-secret" not in encoded
         assert not any(key.startswith(("traceloop.entity.input", "traceloop.entity.output", "gen_ai.input.messages",
                     "gen_ai.output.messages", "daydream.error.message",
                 )
@@ -268,13 +274,13 @@ async def test_hydration_ignores_ambient_length_limit_and_serialization_is_fail_
     monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "2")
     exporter, registry = _memory_tracing()
     text = "long source and result " * 1000
-    async with trace_run(ObservabilityConfig(destinations=("memory",)), registry, flow="review"):
-        async with attempt_scope(1) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as observer:
-            observer.observe(RequestEvent(text, RequestControls(backend="scripted")))
-            # Streamed deltas join one assistant text part, so the whole output survives hydration.
-            observer.observe(TextEvent(text[:7]))
-            observer.observe(TextEvent(text[7:]))
-            observer.observe(ResultEvent(object(), None))
+    async with (trace_run(ObservabilityConfig(destinations=("memory",)), registry, flow="review"),
+                attempt_scope(1) as sink, accumulate(None, DaydreamPhase.REVIEW, sink) as observer):
+        observer.observe(RequestEvent(text, RequestControls(backend="scripted")))
+        # Streamed deltas join one assistant text part, so the whole output survives hydration.
+        observer.observe(TextEvent(text[:7]))
+        observer.observe(TextEvent(text[7:]))
+        observer.observe(ResultEvent(cast("JsonValue", object()), None))
     attempt = next(
         span for span in exporter.get_finished_spans() if (span.attributes or {}).get("daydream.span.kind") == "attempt"
     )
@@ -336,24 +342,26 @@ async def test_run_trace_identity_and_delivery_failures_never_block_the_run(
             raise RuntimeError("owned context unavailable")
 
     class RejectingExporter(InMemorySpanExporter):
-        def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        def export(self, _spans: Sequence[ReadableSpan]) -> SpanExportResult:
             return SpanExportResult.FAILURE
 
     registry: dict[str, TraceExporterFactory] = {"rejecting": lambda _: RejectingExporter()}
-    ambient = NonRecordingSpan(SpanContext(123, 456, False, TraceFlags(TraceFlags.SAMPLED)))
+    ambient = NonRecordingSpan(SpanContext(123, 456, is_remote=False, trace_flags=TraceFlags(TraceFlags.SAMPLED)))
     with trace.use_span(ambient):
         async with trace_run(ObservabilityConfig(destinations=("rejecting",)), registry, flow="review") as run:
             with step_scope("review"):
                 pass
             owned = current_run_trace_id()
-            assert owned is not None and int(owned, 16) not in (0, 123)
+            assert owned is not None
+            assert int(owned, 16) not in (0, 123)
             session = current_session()
             assert session is not None
-            for unavailable in (NonRecordingSpan(SpanContext(0, 0, False)), BrokenContext(SpanContext(0, 0, False))):
+            for unavailable in (NonRecordingSpan(SpanContext(0, 0, is_remote=False)),
+                                BrokenContext(SpanContext(0, 0, is_remote=False))):
                 with monkeypatch.context() as patch:
                     patch.setattr(session, "root_scope", SimpleNamespace(span=unavailable))
                     assert current_run_trace_id() is None
-            def fail_flush(_provider: TracerProvider, timeout_millis: int = 30000) -> bool:
+            def fail_flush(_provider: TracerProvider, **_kwargs: object) -> bool:
                 raise RuntimeError("processor unavailable")
             monkeypatch.setattr(TracerProvider, "force_flush", fail_flush)  # Cleanup flushes after the body.
             run.finish(0)
@@ -368,8 +376,6 @@ async def test_run_trace_identity_and_delivery_failures_never_block_the_run(
 
 async def test_codex_lifecycle_export_retains_exit_without_creating_usage() -> None:
     returncode = -9
-    from daydream.backends.lifecycle import AttemptLifecycle
-
     exporter, registry = _memory_tracing()
     snapshot = AttemptLifecycle(attempt=1, backend="codex", elapsed_s=0.3, lines=4, terminal_s=0.0,
                                 returncode=returncode, expired="terminal_drain")

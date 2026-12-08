@@ -37,6 +37,6 @@ def test_manifest_pins_expected_commit_and_files() -> None:
         raw = (SEMCONV_DIR / name).read_bytes()
         assert entry["bytes"] == len(raw), f"{name}: byte length drifted"
         assert hashlib.sha256(raw).hexdigest() == entry["sha256"], f"{name}: sha256 drifted"
-        assert (entry["url"].startswith("https://raw.githubusercontent.com/open-telemetry/semantic-conventions-genai/")
-            and SEMCONV_COMMIT in entry["url"]
-        ), f"{name}: url not pinned to {SEMCONV_COMMIT[:12]}"
+        assert entry["url"].startswith(
+            "https://raw.githubusercontent.com/open-telemetry/semantic-conventions-genai/"), f"{name}: url host drifted"
+        assert SEMCONV_COMMIT in entry["url"], f"{name}: url not pinned to {SEMCONV_COMMIT[:12]}"

@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from daydream.committed_review_model import BuiltChangeSummary, Scorer, SummaryFile
 from daydream.deep.render import (
     insert_change_summary_section,
@@ -7,12 +11,15 @@ from daydream.deep.render import (
 from daydream.review_output import ReviewContext, render_change_summary_section
 from tests.harness.review_result import terminal_result
 
+if TYPE_CHECKING:
+    from pydantic import JsonValue
 
-def _item(number: int, lens: str, file: str, line: int, sev: str, desc: str) -> dict[str, object]:
+
+def _item(number: int, lens: str, file: str, line: int, sev: str, desc: str) -> dict[str, JsonValue]:
     return {"id": number, "lens": lens, "file": file, "line": line, "severity": sev,
             "description": desc, "confidence": "HIGH", "rationale": "r"}
 
-def _items() -> list[dict[str, object]]:
+def _items() -> list[dict[str, JsonValue]]:
     return [_item(1, "per-stack", "a.py", 9, "medium", "bug"), _item(2, "wonder", "b.py", 2, "high", "drift")]
 
 def test_empty_report_retains_unproduced_checks_and_author_context_through_replacement() -> None:

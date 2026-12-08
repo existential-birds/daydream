@@ -1,8 +1,7 @@
 """Report context collection: author context and bounded verification evidence."""
 
 import json
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from daydream.deep.report_context import (
     AUTHOR_CONTEXT,
@@ -10,6 +9,10 @@ from daydream.deep.report_context import (
     collect_report_context,
     render_review_context,
 )
+from daydream.findings import MAX_ARTIFACT_BYTES
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_report_collection_admits_only_valid_author_context(tmp_path: Path) -> None:
@@ -33,8 +36,6 @@ def test_report_collection_bounds_existing_artifacts_and_prioritizes_test_identi
     tmp_path: Path,
 ) -> None:
     """Bound aggregate handoff size while explicitly accounting for omitted existing evidence."""
-    from daydream.findings import MAX_ARTIFACT_BYTES
-
     names = ('test-verdict.json', 'remote-ci-verdict.json', 'fix-outcomes.json', 'fix-footprint.json',
              'push-verdict.json')
     for name in names:
@@ -43,11 +44,15 @@ def test_report_collection_bounds_existing_artifacts_and_prioritizes_test_identi
     captured = collect_report_context(tmp_path)
     assert len(captured.model_dump_json().encode()) < MAX_ARTIFACT_BYTES // 2
     verification = captured.verification
-    assert verification.status == 'failed' and verification.omitted_artifacts and verification.value
+    assert verification.status == 'failed'
+    assert verification.omitted_artifacts
+    assert verification.value
     assert set(verification.omitted_artifacts) | set(verification.value) >= set(names)
     assert {'test-verdict.json', 'remote-ci-verdict.json'} <= verification.value.keys()
     report = render_review_context(captured)
     assert 'omitted due to the report evidence budget' in report
     # The over-budget excerpt escapes recorded text exactly once.
-    assert len(report) <= MAX_REVIEW_CONTEXT_CHARS and '&amp;' not in report and '&#10;' not in report
+    assert len(report) <= MAX_REVIEW_CONTEXT_CHARS
+    assert '&amp;' not in report
+    assert '&#10;' not in report
     assert '&quot;existing_evidence&quot;' in report

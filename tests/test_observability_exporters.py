@@ -52,22 +52,22 @@ def test_setup_errors_are_actionable_and_do_not_echo_credentials(monkeypatch: py
 def test_presets_do_not_forward_redirected_payloads_or_credentials(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    with otlp_collector() as second:
-        with otlp_collector(status=302, response_headers={"Location": second.base_url + "/stolen"}) as first:
-            monkeypatch.setenv("LANGSMITH_ENDPOINT", first.base_url)
-            monkeypatch.setenv("LANGSMITH_API_KEY", "opaque-key")
-            monkeypatch.setenv("LANGSMITH_WORKSPACE_ID", "workspace-7")
-            monkeypatch.setenv("HH_API_URL", first.base_url)
-            monkeypatch.setenv("HH_API_KEY", "opaque-key")
-            factory = langsmith_exporter
-            exporter = factory(ObservabilityConfig())
-            with diagnostic_scope(PrivacyPolicy()):
-                assert exporter.export(_emit_spans()) != SpanExportResult.SUCCESS
-                exporter.shutdown()
-            assert len(first.requests) == 1
-            assert second.requests == []
-            assert first.requests[0]["headers"]["x-tenant-id"] == "workspace-7"
-            assert "redirected" in caplog.text
+    with otlp_collector() as second, otlp_collector(
+            status=302, response_headers={"Location": second.base_url + "/stolen"}) as first:
+        monkeypatch.setenv("LANGSMITH_ENDPOINT", first.base_url)
+        monkeypatch.setenv("LANGSMITH_API_KEY", "opaque-key")
+        monkeypatch.setenv("LANGSMITH_WORKSPACE_ID", "workspace-7")
+        monkeypatch.setenv("HH_API_URL", first.base_url)
+        monkeypatch.setenv("HH_API_KEY", "opaque-key")
+        factory = langsmith_exporter
+        exporter = factory(ObservabilityConfig())
+        with diagnostic_scope(PrivacyPolicy()):
+            assert exporter.export(_emit_spans()) != SpanExportResult.SUCCESS
+            exporter.shutdown()
+        assert len(first.requests) == 1
+        assert second.requests == []
+        assert first.requests[0]["headers"]["x-tenant-id"] == "workspace-7"
+        assert "redirected" in caplog.text
 
 
 def test_malformed_otlp_headers_never_log_credential_fragments(

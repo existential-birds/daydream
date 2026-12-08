@@ -11,14 +11,17 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 from google.protobuf.json_format import MessageToDict
+from google.protobuf.message import DecodeError
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
 
-from tests.harness.fake_clock import ControlledCancelScopes
-
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping
+
+    import pytest
+
+    from tests.harness.fake_clock import ControlledCancelScopes
 
 
 class ScriptedResponse:
@@ -61,7 +64,7 @@ class TraceCollector:
             payload = ExportTraceServiceRequest()
             payload.ParseFromString(body)
             decoded = MessageToDict(payload)
-        except Exception:
+        except DecodeError:
             decoded = None
         with self._lock:
             self.requests.append({"path": path, "headers": headers, "body": decoded})
@@ -84,7 +87,7 @@ def _loopback_http_server(handler: type[BaseHTTPRequestHandler]) -> Iterator[str
 class _QuietHTTPHandler(BaseHTTPRequestHandler):
     """BaseHTTPRequestHandler that keeps test output free of request logs."""
 
-    def log_message(self, format: str, *args: Any) -> None:
+    def log_message(self, format: str, *args: object) -> None:
         pass
 
 
@@ -165,7 +168,7 @@ def hanging_otlp_stream(
         yield peer
 
 
-def cancel_httpx_after_first_chunk(monkeypatch: Any, controlled: ControlledCancelScopes) -> None:
+def cancel_httpx_after_first_chunk(monkeypatch: pytest.MonkeyPatch, controlled: ControlledCancelScopes) -> None:
     """Cancel the active controlled scope right after httpx yields its first response chunk."""
     real_aiter = httpx.Response.aiter_bytes
 
@@ -187,7 +190,7 @@ def kind_of(spans: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return [span for span in spans if attributes(span).get("daydream.span.kind") == kind]
 
 
-def _value(value: dict[str, Any]) -> Any:
+def _value(value: dict[str, Any]) -> object:
     if "intValue" in value:
         return int(value["intValue"])
     if "arrayValue" in value:

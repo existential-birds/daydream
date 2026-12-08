@@ -13,11 +13,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+    from pydantic import JsonValue
+
     from daydream.backends import ContinuationToken
     from daydream.host_tools import HostToolBinding
 
 
-def make_request(prompt: str, *, output_schema: dict[str, object] | None = None,
+def make_request(prompt: str, *, output_schema: dict[str, JsonValue] | None = None,
                  host_tools: HostToolBinding | None = None, review_instructions: str | None = None,
                  continuation: ContinuationToken | None = None, read_only: bool = False) -> AgentRequest:
     """Build an AgentRequest from the keyword spelling tests use."""
