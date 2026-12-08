@@ -398,7 +398,7 @@ selector still requires a UTF-8 file. Changed canonical bytes are refused, never
 
 The remaining targets pack, in canonical order, into batches of at most four files within
 64 KiB of diff, keeping directly importing changed files
-([`import_graph.py`](../daydream/import_graph.py)) adjacent. One conversation holds at
+([`tree_sitter_index.py`](../daydream/tree_sitter_index.py)) adjacent. One conversation holds at
 most four batches (`REVIEWER_BATCHES_PER_ALLOWANCE`), so the review splits into one local
 discovery attempt per batch when:
 
@@ -425,7 +425,7 @@ the host re-plans it once with nothing supplied and `review_admit` exposed, so i
 with `review_source`; both attempt records are kept. Each supplied target is followed by
 bounded context the host reads from the captured head tree alone, with no model or network
 call, when its file has a tree-sitter language (`LANGUAGE_BY_SUFFIX` in
-[`tree_sitter_index/languages.py`](../daydream/tree_sitter_index/languages.py)): the
+[`tree_sitter_index.py`](../daydream/tree_sitter_index.py)): the
 innermost definition enclosing each hunk's added lines, the file's top-level import block,
 and the path of the first conventionally named test file that exists and is not a changed
 file. Each block names `target_id`, `context` and, for source lines, the `path`,
