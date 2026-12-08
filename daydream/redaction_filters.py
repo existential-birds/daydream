@@ -43,13 +43,13 @@ _CLOSING_QUOTE_FOLLOW = re.compile(
     rf"|[,;:#](?=$|[\s)\]}}])|(?:\+|==|!=|<=?|>=?|\?\?|\|\||&&)(?={_SPACE}))"
     rf"|{_SPACE}+(?:in|not|and|or|if|else)(?={_SPACE})"
 )
-_CODE_HEADER = re.compile(r"[ \t]*(?:[+-][ \t]*)?(?:class|if|elif|while|for|with|except|match|case)\s")
+_HEADER_KEYWORDS = ("class", "if", "elif", "while", "for", "with", "except", "match", "case")
+_MAX_LOOKBACK = 256
 _TEMPLATE_SLOT = re.compile(r"\{\s*(?:[A-Za-z_][\w.]*(?:![rsa])?\s*)?\}|\[\s*\]")
 # Daydream's anti-injection framing line keeps an ephemeral hex nonce or a documented placeholder.
 _HOST_TOKEN_BEFORE = re.compile(r"(?:^|[^A-Za-z0-9_]|\\[ntr])This dispatch(?:'|\\')s host \Z", re.IGNORECASE)
 _HOST_TOKEN_VALUE = re.compile(r"`?(?:[0-9a-fA-F]{4,64}|<[A-Za-z0-9_.\- ]{1,40}>|\{[A-Za-z_][\w.]*(?:![rsa])?\})`?")
 _NEWLINE = re.compile(r"[\r\n]")
-_SPACED = re.compile(r"[ \t]+[:=][ \t]+")
 _AT_BOUNDARY = re.compile(r"[ \t\r\n,)\]};#]|\Z")
 _WORD = re.compile(r"\w")
 
@@ -83,6 +83,11 @@ def _call_close(tail: str) -> int | None:
     return -1
 
 
+def _spaced(sep: str) -> bool:
+    """``key = value`` / ``key : value`` spacing: blanks, one ``=`` or ``:``, blanks (no regex: linear)."""
+    return len(sep) >= 3 and sep[0] in " \t" and sep[-1] in " \t" and sep.strip(" \t") in (":", "=")
+
+
 def _is_call(sep: str, callee: str, tail: str) -> bool:
     """``key = callee(...)`` / ``callee[...]`` with code-shaped callee, spacing and arguments."""
     dotted = "." in callee
@@ -90,7 +95,7 @@ def _is_call(sep: str, callee: str, tail: str) -> bool:
         return False
     if (close := _call_close(tail)) is None or (close >= 0 and _WORD.match(tail, close + 1)):
         return False
-    return bool(_SPACED.fullmatch(sep)) or dotted or (tail.startswith("()") and not _WORD.match(tail, 2))
+    return _spaced(sep) or dotted or (tail.startswith("()") and not _WORD.match(tail, 2))
 
 
 def _is_code_expression(key: str, sep: str, value: str, tail: str) -> bool:
@@ -105,7 +110,7 @@ def _is_code_expression(key: str, sep: str, value: str, tail: str) -> bool:
         key == value and "." not in key and sep == "=" and tail[:1] in (",", ")")
     ):
         return True
-    return _segments(value, max_digits=1) and bool(_EXPR_TAIL[bool(_SPACED.fullmatch(sep))].match(tail))
+    return _segments(value, max_digits=1) and bool(_EXPR_TAIL[_spaced(sep)].match(tail))
 
 
 class QuoteScanner:
@@ -181,5 +186,12 @@ def is_exempt_block(text: str, pair: re.Match[str], start: int, end: int) -> boo
     """An empty literal or ``{ident}`` template slot, or the body of a compound header (``if token:``)."""
     if text[start] in "[{":
         return _TEMPLATE_SLOT.fullmatch(text, start, end) is not None
-    line_start = text.rfind("\n", 0, pair.start()) + 1
-    return not pair[1] and ":" in pair[3] and _CODE_HEADER.match(text, line_start, pair.start()) is not None
+    if pair[1] or ":" not in pair[3]:
+        return False
+    lookback = max(0, pair.start() - _MAX_LOOKBACK)
+    if (newline := text.rfind("\n", lookback, pair.start())) == -1 and lookback > 0:
+        return False
+    # Hand-scanned (optional diff marker, keyword, whitespace) so the bounded lookback stays linear.
+    line = text[newline + 1 : pair.start()].lstrip(" \t")
+    line = line[1:].lstrip(" \t") if line.startswith(("+", "-")) else line
+    return any(line.startswith(word) and line.removeprefix(word)[:1].isspace() for word in _HEADER_KEYWORDS)
