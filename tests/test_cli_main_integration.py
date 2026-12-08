@@ -105,7 +105,7 @@ def test_cli_main_only_fix_selects_fixing(
     # The repository's own .daydream.toml supplies the only test command, so the fix loop can pass only if
     # the CLI parser path attached the file config to the run.
     (tiny_diff_target / ".daydream.toml").write_text(f"test_command = '{sys.executable} -c pass'\n")
-    target = (str(tiny_diff_target), "--no-archive", "--no-cleanup")
+    target = (str(tiny_diff_target), "--no-cleanup")
 
     code = _cli_main_exit(monkeypatch, *target)
     assert (
@@ -122,7 +122,7 @@ def test_cli_main_only_fix_selects_fixing(
     assert all("# fixed by the selected loop" in (tiny_diff_target / path).read_text() for path in ("api.py", *routes))
 
     # With nothing to review, a review and a selected fix loop both say so; the base-branch guard binds fixing only.
-    empty = (str(git_repo), "--no-archive")
+    empty = (str(git_repo),)
     capsys.readouterr()
     assert (_cli_main_exit(monkeypatch, *empty), "No diff found" in capsys.readouterr().out) == (0, True)
     monkeypatch.setattr("daydream.cli.print_error", lambda *a, **kw: None)

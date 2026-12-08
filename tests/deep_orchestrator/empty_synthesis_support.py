@@ -44,8 +44,6 @@ def empty_review_config(target: Path, trajectory: Path, **overrides: Any) -> Run
         "assume": "yes",
         "non_interactive": True,
         "cleanup": False,
-        "archive": False,
-        "run_eval": False,
         "diagram": "off",
         "file_config": DaydreamFileConfig(),
         "trajectory_path": trajectory,

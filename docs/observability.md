@@ -67,7 +67,7 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
   user paths), not the remote export scrubbing, which stays for remote destinations and
   the opt-in `local` trace file below; [operator instructions](runtime.md#operator-instructions)
   are recorded only as their size-and-digest marker.
-- **Consumers.** Archive, evaluation, `daydream summarize`, PR run info and dataset
+- **Consumers.** The `--dump-artifacts` bundle, `daydream summarize`, PR run info and dataset
   capture read documents through one checked read that reduces them to a view.
   Dataset run records (`daydream.run.v5`) embed each document's exact lines with their
   source SHA-256. Hosted committed reviews also stream a multi-line `daydream.run.v5`
@@ -75,9 +75,9 @@ trace and span ids. [The journal](../daydream/trajectory/journal.py) owns encodi
   interrupted, cancelled, or partial) with the envelope on line 1 and the root plus
   every `forks/` document on subsequent lines; `daydream evidence unpack RUN_RECORD OUT_DIR`
   materializes and verifies that run directory, and
-  [`daydream.benchmarks.harbor`](../daydream/benchmarks/harbor.py) accepts either a
-  run directory or a `run-record.jsonl` / `.partial` file directly when exporting
-  Harbor-compatible ATIF for benchmarks (ordinary runs never import it).
+  [`tools/harbor_export/harbor.py`](../tools/harbor_export/harbor.py), outside the package,
+  accepts either a run directory or a `run-record.jsonl` / `.partial` file directly when
+  exporting Harbor-compatible ATIF for benchmarks.
 
 `local` writes `otel-trace.jsonl` (mode 0600) in the run's private directory,
 `~/.daydream/runtime/<workspace>/runs/<session_id>/`, once the artifact session opens.
@@ -85,7 +85,7 @@ Each line is one OTLP/JSON `ExportTraceServiceRequest` written as its span ends;
 span ends last, so a complete file ends with the root span. The first open, encoding or
 write failure logs one warning naming only the exception type and stops local recording,
 leaving the file without its root span while the review and remote export continue. The
-file is never frozen, published, archived or captured.
+file is never frozen, published, bundled or captured.
 
 Only the resolved billing owner emits usage/cost; parent aggregation must not
 charge it again. Cache tokens are within input; reasoning tokens within output.

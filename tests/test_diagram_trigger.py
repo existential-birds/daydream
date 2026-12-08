@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from daydream._tree_sitter_safety import TreeSitterBadVersionError
 from daydream.config_file import DaydreamFileConfig
 from daydream.deep import diagram_trigger
 from daydream.deep.dependency import build_import_graph
@@ -247,13 +246,6 @@ def test_forcing_and_tree_sitter_failures_fail_open(tmp_path: Path, monkeypatch:
     assert eligibility.code_files == ["api/sample.py"]
 
     assert _decide(repo, changed, ranges).candidate_roots
-    with monkeypatch.context() as patch:
-        def _bad_install(*_args: object, **_kwargs: object) -> list[dict[str, object]]:
-            raise TreeSitterBadVersionError("installed tree-sitter is known-bad")
-
-        patch.setattr(diagram_trigger, "definitions_in_file", _bad_install)
-        bad = _decide(repo, changed, ranges)
-        assert bad.candidate_roots == [] and not bad.flowchart.eligible
     with monkeypatch.context() as patch:
         def _query_error(*_args: object, **_kwargs: object) -> list[int]:
             raise ValueError("query blew up")

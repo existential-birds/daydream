@@ -71,7 +71,6 @@ from daydream.observability.config import (
 from daydream.observability.runtime import record_local_trace, trace_run
 from daydream.observability.spans import step_scope
 from daydream.phases.inputs import (
-    _detect_default_branch,
     _git_branch,
     _git_log,
 )
@@ -259,14 +258,6 @@ def _resolve_interactive(config: "RunConfig") -> bool:
     return _stdin_isatty() and not _truthy(os.environ.get("CI"))
 
 
-def _compute_diff_ref(cwd: Path) -> str:
-    """Use base_branch...HEAD when detected, otherwise HEAD for exploration diffs."""
-    base_branch = _detect_default_branch(cwd)
-    if base_branch:
-        return f"{base_branch}...HEAD"
-    return "HEAD"
-
-
 def _load_selected_adapters(config: RunConfig) -> None:
     """Import every adapter a phase of this run can select, so a broken SDK fails before any work.
 
@@ -303,12 +294,8 @@ def _review_refusal(config: RunConfig) -> str | None:
     """Explain why the reviewer cannot serve this request, before any workspace or GitHub call."""
     if not runs_review(config):
         return None
-    from daydream.committed_review import REVIEW_PHASES, bounded_author_description, host_tools_refusal
+    from daydream.committed_review import bounded_author_description
 
-    for kind, phase in REVIEW_PHASES:
-        name = resolved_backend_name(config, phase)
-        if name == "osprey":
-            return host_tools_refusal(kind, name)
     try:
         author = bounded_author_description(config)
         if author is not None and config.approved_head_sha is not None:
@@ -699,7 +686,6 @@ async def _capture_review_workspace(
     github_execution: github_app.GitHubExecutionInput,
 ) -> AsyncIterator[WorkContext]:
     """Hold accepted review bytes through execution and artifact finalization."""
-    from daydream.archive.git_context import capture_git_context
     from daydream.deep.orchestrator import _resolve_mode
     from daydream.git_ops.captured_source import capture_source
 
@@ -738,23 +724,13 @@ async def _capture_review_workspace(
         base = git_ops.resolve_diff_merge_base(work.repo, work.base_branch, head)
     if committed and git_ops.status_porcelain(work.source).strip():
         print_info(console, "Committed PR review excludes local tracked and untracked edits.")
-    capture_context = partial(capture_git_context, work.source)
-    git_context = (
-        work.ownership.source_code.run(capture_context) if work.ownership is not None else capture_context()
-    )
     destination = operational_worktree_root(owner) / f"review-capture-{uuid.uuid4().hex}"
     captured = capture_source(work.repo, destination, base_sha=base,
                               head_sha=head, local=not committed, exclude=config.ignore_paths)
     try:
         captured.validate()
-        review_git_context = replace(
-            git_context, head_sha=head, base_sha=base, changed_files=captured.files,
-            branch=pinned_pr.head_ref if pinned_pr is not None else config.branch or work.head_branch,
-            base_branch=config.base or (pinned_pr.base_ref if pinned_pr is not None else work.base_branch),
-        )
         yield replace(work, repo=captured.root, captured_source=captured, review_pr=pinned_pr,
-                      head_sha=head, base_sha=base, base_branch=base, is_ephemeral=True,
-                      review_git_context=review_git_context)
+                      head_sha=head, base_sha=base, base_branch=base, is_ephemeral=True)
     finally:
         try:
             captured.remove()

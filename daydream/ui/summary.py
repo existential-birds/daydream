@@ -1,22 +1,18 @@
 """Summary, table, and deep-review status components.
 
-Fix-progress indicators, the verdict-join table and the exploration-context
-summary.
+Fix-progress indicators and the verdict-join table.
 """
 
 from typing import TYPE_CHECKING, Any
 
 from rich import box
-from rich.console import Console, Group
 from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
 from daydream.ui.theme import (
-    NEON_COLORS,
     STYLE_BOLD_CYAN,
     STYLE_BOLD_GREEN,
-    STYLE_BOLD_PINK,
     STYLE_CYAN,
     STYLE_DIM,
     STYLE_FG,
@@ -24,11 +20,10 @@ from daydream.ui.theme import (
     STYLE_ORANGE,
     STYLE_PINK,
     STYLE_PURPLE,
-    pill,
 )
 
 if TYPE_CHECKING:
-    from daydream.exploration import ExplorationContext
+    from rich.console import Console
 
 
 def print_fix_progress(
@@ -95,70 +90,3 @@ def format_verdict_join(items: list[dict[str, Any]]) -> Table:
     table.add_row("Total", str(len(items)), "")
 
     return table
-
-
-_EXPLORATION_LIST_CAP = 8
-
-
-def render_exploration_summary(ctx: "ExplorationContext") -> "Group | Text":
-    """Show context counts and capped lists; render a quiet message when empty."""
-    if not (ctx.affected_files or ctx.conventions or ctx.dependencies or ctx.guidelines):
-        return Text("Exploration: no codebase context gathered", style=STYLE_DIM)
-
-    def _count(n: int, singular: str, plural: str) -> str:
-        return f"{n} {singular}" if n == 1 else f"{n} {plural}"
-
-    parts: list[str] = []
-    if ctx.affected_files:
-        parts.append(_count(len(ctx.affected_files), "file", "files"))
-    if ctx.conventions:
-        parts.append(_count(len(ctx.conventions), "convention", "conventions"))
-    if ctx.dependencies:
-        parts.append(_count(len(ctx.dependencies), "dependency", "dependencies"))
-    if ctx.guidelines:
-        parts.append(_count(len(ctx.guidelines), "guideline", "guidelines"))
-
-    table = Table(
-        title="🔍 Exploration",
-        title_style=STYLE_BOLD_CYAN,
-        box=box.ROUNDED,
-        border_style=STYLE_PURPLE,
-        show_header=False,
-        padding=(0, 1),
-    )
-    table.add_column("Section", style=STYLE_CYAN, no_wrap=True)
-    table.add_column("Detail", style=STYLE_FG)
-
-    table.add_row("", pill(f" {' · '.join(parts)} ", NEON_COLORS["purple"], NEON_COLORS["background"]))
-
-    def _add_items(label: str, items: list[str]) -> None:
-        shown = items[:_EXPLORATION_LIST_CAP]
-        body = Text()
-        for i, line in enumerate(shown):
-            if i:
-                body.append("\n")
-            body.append(line, style=STYLE_FG)
-        extra = len(items) - len(shown)
-        if extra > 0:
-            body.append(f"\n+{extra} more", style=STYLE_DIM)
-        table.add_row(Text(label, style=STYLE_BOLD_PINK), body)
-
-    if ctx.conventions:
-        _add_items(
-            "Conventions",
-            [f"{c.name} — {c.description}" + (f" ({c.source})" if c.source else "") for c in ctx.conventions],
-        )
-    if ctx.dependencies:
-        _add_items(
-            "Dependencies",
-            [f"{d.source} {d.relationship} {d.target}" for d in ctx.dependencies],
-        )
-    if ctx.affected_files:
-        _add_items(
-            "Affected Files",
-            [f"{f.path} ({f.role})" for f in ctx.affected_files],
-        )
-    if ctx.guidelines:
-        _add_items("Project Guidelines", list(ctx.guidelines))
-
-    return Group(Text(""), table)

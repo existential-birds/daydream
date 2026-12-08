@@ -10,7 +10,7 @@ import anyio
 
 from daydream.backends import _parsed_nonnegative_float
 
-# Reset idle detection on each complete line. Pi's active-tool/Osprey window
+# Reset idle detection on each complete line. Pi's active-tool window
 # remains 2700s; Codex silence is diagnosed before the default caller budget.
 DEFAULT_STREAM_IDLE_TIMEOUT_S = 2700.0
 DEFAULT_CODEX_STREAM_IDLE_TIMEOUT_S = 600.0

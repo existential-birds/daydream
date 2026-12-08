@@ -33,7 +33,6 @@ from daydream.ui.summary import (
     format_verdict_join,
     print_fix_complete,
     print_fix_progress,
-    render_exploration_summary,
 )
 from daydream.ui.theme import (
     NEON_THEME,
@@ -68,6 +67,5 @@ __all__ = [
     "print_success",
     "print_thinking",
     "print_warning",
-    "render_exploration_summary",
     "set_shutdown_panel",
 ]

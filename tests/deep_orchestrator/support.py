@@ -34,13 +34,6 @@ def _capture_warnings(monkeypatch: pytest.MonkeyPatch, module_attr: str) -> list
     return warnings
 
 
-def _only_archived_run(archive_dir: Path) -> Path:
-    """Return the single archived run directory, asserting there is exactly one."""
-    run_dirs = list((archive_dir / "runs").iterdir())
-    assert len(run_dirs) == 1, f"expected exactly one archived run, got {run_dirs}"
-    return run_dirs[0]
-
-
 def _iter_run_payloads(run_root: Path, traj: Path) -> Iterator[dict[str, Any]]:
     """Yield every parsed JSON object under *run_root* plus the *traj* file.
 

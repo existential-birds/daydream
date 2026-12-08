@@ -3,7 +3,7 @@
 ``register_builtins(registry)`` seeds the registry with Daydream's prompt names
 and three flow definitions (deep, improve, diagram). Review and comment are
 modes of the deep flow (#330); ``diagram`` (issue #1113) is the ``--diagram-only``
-flow: its own ``exploration`` pre-scan, then the deep flow's ``diagram`` step.
+flow: the deep flow's ``diagram`` step, then its post-diagram publication.
 
 Uses only function-local late imports (import-cycle guard): this module must
 not import from ``daydream.runner`` or ``daydream.phases`` at module level.
@@ -111,7 +111,7 @@ def _register_builtin_flows(registry: Registry) -> None:
     # ``deep.STEPS`` loop above (``register_phase`` raises on a duplicate name).
     for step in deep.DIAGRAM_STEPS:
         registry.register_phase(step)
-    registry.set_flow("diagram", ["exploration", "diagram", "post-diagram"])
+    registry.set_flow("diagram", ["diagram", "post-diagram"])
 
     for step in improve.STEPS:
         registry.register_phase(step)

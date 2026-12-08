@@ -485,7 +485,6 @@ async def test_codex_read_only_resume_is_refused(linked_worktree: tuple[Path, Pa
         unsupported: tuple[dict[str, Any], ...] = (
             {"host_tools": binding},
             {"host_tools": binding, "read_only": True, "continuation": token},
-            {"host_tools": binding, "read_only": True, "agents": {"explorer": {}}},
             {"host_tools": binding, "read_only": True, "output_schema": None}, {"review_instructions": "policy"})
         for arguments in unsupported:
             with pytest.raises(ValueError, match="fresh read-only invocation|only with host tools"):

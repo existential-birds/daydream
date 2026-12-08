@@ -7,7 +7,7 @@ import json
 from collections import Counter
 from typing import Any
 
-from daydream.deep.dedup import bigrams, jaccard, normalize_title
+from daydream.improve.title_similarity import bigrams, jaccard, normalize_title
 from daydream.json_utils import string_list
 from daydream.severity import normalize_severity
 

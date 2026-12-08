@@ -49,7 +49,7 @@ def _diagram_schema() -> dict[str, object]:
 def _sequence_prompt(tmp_path: Path, **overrides: object) -> str:
     kwargs: dict[str, object] = {"diff_path": tmp_path / ".daydream" / "diff.patch", "inline_diff": None,
         "files_by_module": {"api": ["api/handler.py"], "core": ["core/resolve.py", "core/db.py"]}, "cwd": tmp_path,
-        "exploration_dir": tmp_path / ".daydream" / "exploration", "schema": _diagram_schema(),
+        "schema": _diagram_schema(),
     }
     kwargs.update(overrides)
     return build_sequence_diagram_prompt(**kwargs)  # type: ignore[arg-type]
@@ -59,26 +59,17 @@ def _flowchart_prompt(tmp_path: Path, **overrides: object) -> str:
         "candidate_roots": [
             {"file": "core/resolve.py", "name": "resolve_identity", "line": 22, "end_line": 71, "branch_points": 4},
             {"file": "api/handler.py", "name": "handle", "line": 8, "end_line": 30, "branch_points": 3},
-        ], "forced": False, "cwd": tmp_path, "exploration_dir": tmp_path / ".daydream" / "exploration",
+        ], "forced": False, "cwd": tmp_path,
         "schema": _diagram_schema(),
     }
     kwargs.update(overrides)
     return build_flowchart_prompt(**kwargs)  # type: ignore[arg-type]
 
-def test_sequence_prompt_clone_mode_inlines_exploration_under_boundary(tmp_path: Path) -> None:
-    """Issue #1123: clone mode renders inline exploration + dependency content
-    inside the untrusted-content boundary and never a .daydream pointer."""
-    prompt = _sequence_prompt(tmp_path,
-        inline_exploration="## Summary\n| 3 files indexed |",
-        inline_dependencies="api/handler -> core/resolve",
-        exploration_dir=None,  # clone mode suppresses pointers
-        clone_mode=True,
-    )
-    assert "## Summary" in prompt
-    assert "api/handler -> core/resolve" in prompt
+def test_sequence_prompt_clone_mode_keeps_the_boundary_without_pointers(tmp_path: Path) -> None:
+    """Issue #1123: clone mode keeps the untrusted-content boundary and names no .daydream pointer."""
+    prompt = _sequence_prompt(tmp_path, clone_mode=True)
     assert UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY in prompt
-    assert ".daydream/exploration" not in prompt
-    assert "affected_files.md" not in prompt  # no pointer names
+    assert ".daydream" not in prompt
     assert "diff.patch" not in prompt  # inline_diff=None + clone_mode → no pointer degrade
 
 def test_diagram_prompts_clone_mode_truncation_is_byte_accurate(tmp_path: Path) -> None:

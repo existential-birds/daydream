@@ -9,9 +9,8 @@ from pathlib import Path
 
 from rich.console import Console
 
-from daydream.eval.analyzer import collect_trajectory_paths
 from daydream.pr_comment_renderer import FALLBACK_NOTE, render_run_info_block
-from daydream.trajectory import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME
+from daydream.trajectory import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, collect_trajectory_paths
 from daydream.ui import NEON_THEME, print_error
 
 

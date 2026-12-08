@@ -13,7 +13,6 @@ from daydream.backends import READ_ONLY_BASH_ALLOWLIST, Backend
 from daydream.git_ops import BranchNotFoundError, GitError
 from daydream.prompt_budget import (
     PreparedSanctionedInputs,
-    SanctionedInputTransport,
     prepare_sanctioned_inputs,
     uses_diff_reference,
 )
@@ -24,30 +23,20 @@ from daydream.test_execution import (
 )
 from daydream.workspace import WorkContext
 
-_EXPLORATION_PHASE_INPUTS = {
-    "exploration-summary": "summary.md",
-    "exploration-affected-files": "affected_files.md",
-}
-
 
 def _prepare_existing_phase_inputs(
     backend: Backend,
     work: WorkContext,
     inputs: Mapping[str, Path | None],
     *,
-    exploration_dir: Path | None = None,
     read_only: bool = False,
     capture_without_session: bool = False,
     required_inputs: Mapping[str, Path] | None = None,
 ) -> PreparedSanctionedInputs | None:
-    """Capture existing named inputs, shared exploration files, and required inputs."""
+    """Capture existing named inputs and required inputs."""
     if not artifact_session_active() and not capture_without_session:
         return None
     captured = dict(inputs)
-    if exploration_dir is not None:
-        captured.update(
-            (label, exploration_dir / name) for label, name in _EXPLORATION_PHASE_INPUTS.items()
-        )
     return prepare_sanctioned_inputs(
         backend,
         work.repo,
@@ -56,15 +45,6 @@ def _prepare_existing_phase_inputs(
         )}, **(required_inputs or {})},
         read_only=read_only,
     )
-
-
-def _pointer_dir(
-    prepared: PreparedSanctionedInputs | None, exploration_dir: Path | None
-) -> Path | None:
-    """Drop a prompt's exploration pointer when the inputs travel inline."""
-    if prepared is not None and prepared.transport is SanctionedInputTransport.INLINE:
-        return None
-    return exploration_dir
 
 
 TEST_OUTPUT_TAIL_LINES = 100

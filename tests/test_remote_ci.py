@@ -243,8 +243,8 @@ def test_pending_factory_preserves_target_without_claiming_observed_ci(target: R
 
 
 class _Clock:
-    def __init__(self) -> None:
-        self.value = 0.0
+    def __init__(self, start: float = 0.0) -> None:
+        self.value = start
         self.sleeps: list[float] = []
 
     def __call__(self) -> float:
@@ -278,9 +278,9 @@ class _ScriptedFetcher:
 
 async def _run_scripted_waiter(target: RemoteCITarget,
     actions: list[RemoteCISnapshot | BaseException | Callable[[GitHubRequestBudget], RemoteCISnapshot]], *,
-    limits: RemoteCILimits = RemoteCILimits(),
+    limits: RemoteCILimits = RemoteCILimits(), start: float = 0.0,
 ) -> tuple[RemoteCIVerdict, _Clock, _ScriptedFetcher, list[RemoteCIVerdict]]:
-    clock = _Clock()
+    clock = _Clock(start)
     fetcher = _ScriptedFetcher(actions)
     emitted: list[RemoteCIVerdict] = []
     verdict = await wait_for_remote_ci(
@@ -343,14 +343,18 @@ async def test_waiter_classifies_exact_deadlines_from_last_complete_snapshot(tar
             ), 1800.0, "timed_out",
         ),
     ]
+    limits = RemoteCILimits(poll_seconds=60, discovery_seconds=120, completion_seconds=1800)
     for snapshot, expected_deadline, expected_status in cases:
-        verdict, clock, fetcher, _ = await _run_scripted_waiter(target, [snapshot] * 100,
-            limits=RemoteCILimits(poll_seconds=60, discovery_seconds=120, completion_seconds=1800,),
-        )
+        verdict, clock, fetcher, _ = await _run_scripted_waiter(target, [snapshot] * 100, limits=limits)
         assert verdict.status == expected_status
         assert clock.value == expected_deadline
         assert fetcher.deadlines[-1] == expected_deadline
         assert all(deadline <= expected_deadline for deadline in fetcher.deadlines)
+    # At this monotonic start, (start + 60) + 60 reaches start + 120 while subtracting start leaves it under 120.
+    start = 8388507.736718
+    verdict, clock, _, _ = await _run_scripted_waiter(target, [_snapshot(target)] * 100, limits=limits, start=start)
+    assert clock.value >= start + 120 and clock.value - start < 120
+    assert verdict.status == "no_ci"
 
 
 async def test_waiter_incomplete_first_poll_is_unavailable_and_later_uses_last_complete(

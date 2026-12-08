@@ -1,6 +1,6 @@
-"""URL credential shapes shared by live redaction and archive publication.
+"""URL credential shapes shared by live redaction and dataset publication.
 
-Keep this module independent of trajectory and archive lifecycles: recorded
+Keep this module independent of trajectory and publication lifecycles: recorded
 text must be scrubbed with the same shapes the publication gate recognizes.
 """
 

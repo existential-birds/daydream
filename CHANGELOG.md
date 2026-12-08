@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **lint & architectural ratchets:** Add `complexipy` (`max-complexity-allowed = 15`, baseline in
-  `complexipy-snapshot.json`), `import-linter` (isolating `benchmarks`, `improve`, `training`, `eval`,
+  `complexipy-snapshot.json`), `import-linter` (isolating `improve`, `training`, `eval`,
   enforcing leaf-package boundaries, and banning new sibling cycles across `daydream`), and
   `scripts/check_architecture.py` + `scripts/architecture_baseline.json` (enforcing file/function LOC
   ceilings, banning new `jsonschema`/raw `*_SCHEMA` dicts in favor of Pydantic v2 `StrictModel`, flagging
@@ -27,6 +27,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scripts/ruff_legacy_baseline.toml`, and tighten `[tool.mypy]` with `warn_unreachable = true` plus
   `exhaustive-match`, `possibly-undefined`, `redundant-expr`, `truthy-bool`, and `ignore-without-code`
   ([#2057](https://github.com/existential-birds/daydream/issues/2057)).
+- **BREAKING — run bundle:** `--dump-artifacts DIR` now holds only the run's evidence documents, diff,
+  review output, deep artifacts, recommended patch and findings; it no longer contains `manifest.json`
+  or `evaluation.json`. Finalization reports `Run bundle` instead of `Run bundle/evaluation`, and
+  failure handoffs no longer link an archive manifest ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
+- **BREAKING — Harbor export:** The ATIF exporter moves out of the package from `daydream.benchmarks` to
+  `tools/harbor_export/` (with its vendored `atif/` models, LICENSE and NOTICE); ordinary installs no
+  longer ship it ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
+- **BREAKING — review artifacts:** Per-scope `review_context` in a findings artifact must be `null`;
+  reviewer source-rationale notes are no longer accepted or rendered ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
+- **BREAKING — diagram prompts:** `diagram_sequence` and `diagram_flowchart` prompt overrides no longer
+  receive `exploration_dir`, `inline_exploration` or `inline_dependencies`; the diagram-only flow is
+  `diagram → post-diagram` ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
 
 ### Removed
 
@@ -35,6 +47,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (plus dev stub `types-requests`), removing the dead `traceloop.sdk` presence probe in
   `daydream/observability/runtime.py` while retaining the `daydream.observability.otlp_compat`
   tracing-dependency probe ([#2057](https://github.com/existential-birds/daydream/issues/2057)).
+- **BREAKING — local archive and evaluation:** The write-only `~/.daydream/archive/` (run directories,
+  `manifest.json`, `evaluation.json`, `index.db`) and its evaluation are gone, with the `--no-archive`
+  and `--no-eval` flags and `DAYDREAM_ARCHIVE_DIR`. Use `--dump-artifacts` for a run bundle and dataset
+  capture for durable records; existing archives are left in place and never read ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
+- **BREAKING — Osprey backend:** `--backend osprey`, `OspreyBackend` and `OspreyRequestConfig` are
+  removed ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
+- **BREAKING — exploration:** The exploration pre-scan, its subagents and the four `exploration.*`
+  review-profile strategies are removed; profiles that still set them load but steer nothing, and the
+  default profile digest changes. Backends no longer accept `agents=` ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
+- **internals:** Delete dead modules and exports (`deep/review_steps.py`, `deep/dedup.py`,
+  `phases/findings.py`, `phases/review_prompts.py`, `review_rationale.py`, `_tree_sitter_safety.py`,
+  `tree_sitter_index/imports.py`, `trajectory/summary.py`, `trajectory/timing.py`, `eval/analyzer.py`,
+  `git_ops.daydream_commits`, `git_ops.worktree_move` and the `GH_PR_*_FIELDS` re-exports), shrinking
+  the Ruff, complexipy, architecture and import-linter baselines ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
+
+### Fixed
+
+- **remote CI:** A PR with no configured CI could be reported `missing` at the discovery deadline when
+  float rounding of the elapsed time fell one ulp short of the deadline; the deadline verdict now counts
+  the full span ([#2058](https://github.com/existential-birds/daydream/issues/2058)).
 
 ## [0.45.0] - 2026-12-07
 

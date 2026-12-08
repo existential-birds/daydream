@@ -29,10 +29,9 @@ from daydream.deep.diagram_grounding import RepoSymbols
 from daydream.deep.diagram_prompts import _candidate_roots_block, _files_by_module_block
 from daydream.deep.diagram_trigger import Eligibility, KindDecision
 from daydream.deep.diagram_types import CandidateRoot, DiagramThresholds
-from daydream.exploration import _BOUNDARY_BLOCKQUOTE
 from daydream.extensions import Registry
 from daydream.flows.engine import FlowContext
-from daydream.prompt_budget import INLINE_DIFF_BUDGET_BYTES, SanctionedInputTransport, SanctionedInputUnavailable
+from daydream.prompt_budget import INLINE_DIFF_BUDGET_BYTES
 from daydream.review_budget import ReasonCode, StopRecord
 from daydream.review_profile import build_default_profile
 from daydream.run_config import RunConfig
@@ -53,9 +52,9 @@ FLOWCHART_HEADING = "<details><summary><h3>Flowchart</h3></summary>"
 
 def _obsolete_sequence_builder(
     *, diff_path: Path, inline_diff: str | None, files_by_module: dict[str, list[str]], cwd: Path,
-    exploration_dir: Path | None, schema: dict[str, Any],
+    schema: dict[str, Any],
 ) -> str:
-    return f"legacy: diff={diff_path} cwd={cwd} exploration={exploration_dir}"
+    return f"legacy: diff={diff_path} cwd={cwd}"
 
 # --- Harness -----------------------------------------------------------------
 
@@ -93,7 +92,7 @@ def review_run(monkeypatch: pytest.MonkeyPatch, make_config: Callable[..., Any],
     Always install captured_post: an unrelated posting failure would otherwise
     change the exit code under assertion.
     """
-    for module in ("daydream.deep.orchestrator", "daydream.deep.review_steps", "daydream.deep.merge_steps",
+    for module in ("daydream.deep.orchestrator", "daydream.deep.merge_steps",
         "daydream.deep.diagram_steps", "daydream.phases", "daydream.runner", "daydream.pr_review",
     ):
         silence_console(module)
@@ -233,16 +232,10 @@ def _clone_test_eligibility() -> Any:
         flowchart=KindDecision(eligible=False, rule=None, reason="test"), thresholds=DiagramThresholds(), force="off",
     )
 
-def _clone_test_ctx(tmp_path: Path, exploration_summary: str | None, deps_text: str | None) -> Any:
+def _clone_test_ctx(tmp_path: Path) -> Any:
 
     diff_path = tmp_path / "diff.patch"
     diff_path.write_text("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n", encoding="utf-8")
-    exploration_dir = tmp_path / "exploration"
-    exploration_dir.mkdir()
-    if exploration_summary is not None:
-        (exploration_dir / "summary.md").write_text(exploration_summary, encoding="utf-8")
-    if deps_text is not None:
-        (exploration_dir / "dependencies.md").write_text(deps_text, encoding="utf-8")
 
     work = WorkContext(repo=tmp_path, source=tmp_path, base_branch="main", base_sha="", head_branch=None, head_sha="",
         is_ephemeral=False, run_id="test",
@@ -250,48 +243,8 @@ def _clone_test_ctx(tmp_path: Path, exploration_summary: str | None, deps_text: 
     ctx = FlowContext(config=RunConfig(target=str(tmp_path)), work=work, registry=Registry(), data={})
     ctx.data["diff_path"] = diff_path
     ctx.data["diff"] = diff_path.read_text(encoding="utf-8")
-    ctx.data["exploration_dir"] = exploration_dir
     return ctx
 
-
-def test_clone_mode_inlines_only_scrubbed_bounded_exploration(tmp_path: Path) -> None:
-    """Clone prompts never fake missing exploration, drop over-budget dependencies, and scrub artifact names."""
-    (tmp_path / "missing").mkdir()
-    ctx = _clone_test_ctx(tmp_path / "missing", exploration_summary=None, deps_text=None)
-    prompt = deep._diagram_author_prompt(ctx, "sequence", _clone_test_eligibility(), SanctionedInputTransport.INLINE)
-    assert ".daydream/exploration" not in prompt
-    assert "a -> b" not in prompt
-    assert "diff --git a/a.py b/a.py" in prompt
-
-    exploration_dir = tmp_path / "exploration"
-    exploration_dir.mkdir()
-    (exploration_dir / "summary.md").write_text("x" * (INLINE_DIFF_BUDGET_BYTES + 1), encoding="utf-8")
-    (exploration_dir / "dependencies.md").write_text("a -> b", encoding="utf-8")
-    summary, dependencies = deep._inline_exploration_text(exploration_dir)
-    assert summary is not None and "[exploration summary truncated]" in summary
-    assert dependencies is None
-
-    (exploration_dir / "summary.md").write_text(
-        "# Exploration Summary\n"
-        f"{_BOUNDARY_BLOCKQUOTE}\n"
-        "\n"
-        "Pre-scan exploration results for the current review.\n"
-        "| File | Contents |\n"
-        "|------|----------|\n"
-        "| `affected_files.md` | 3 files (static) |\n"
-        "| `conventions.md` | No data collected |\n"
-        "| `dependencies.md` | 2 dependency edges |\n"
-        "\n"
-        "## Additional Notes\nkeep me\n",
-        encoding="utf-8",
-    )
-    summary, _ = deep._inline_exploration_text(exploration_dir)
-    assert summary is not None
-    for scrubbed in ("affected_files.md", "conventions.md", "dependencies.md", "| File | Contents |",
-                     _BOUNDARY_BLOCKQUOTE):
-        assert scrubbed not in summary
-    assert "Pre-scan exploration results for the current review." in summary
-    assert "keep me" in summary
 
 async def test_disposable_clone_flowchart_repairs_a_stray_root_once_and_fails_a_truncated_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -317,7 +270,7 @@ async def test_disposable_clone_flowchart_repairs_a_stray_root_once_and_fails_a_
         return stray, object(), budget[0]
 
     monkeypatch.setattr(deep, "run_agent", _fake_run_agent)
-    ctx = _clone_test_ctx(tmp_path, exploration_summary="## Summary\n3 files", deps_text="a -> b")
+    ctx = _clone_test_ctx(tmp_path)
     eligibility = replace(_clone_test_eligibility(), candidate_roots=[candidate])
 
     async def author() -> dict[str, Any]:
@@ -326,7 +279,7 @@ async def test_disposable_clone_flowchart_repairs_a_stray_root_once_and_fails_a_
             symbols=RepoSymbols(tmp_path), recorder=None, backend=_Wall())
 
     result = await author()
-    assert len(prompts) == 2 and "## Summary" in prompts[0] and "a -> b" in prompts[0]
+    assert len(prompts) == 2 and "diff --git a/a.py b/a.py" in prompts[0]
     assert "A `ROOT_NOT_CANDIDATE` verdict" in prompts[1] and "- `run` in a.py, lines 1-5" in prompts[1]
     assert (result["status"], result["reason"]) == ("omitted", "ROOT_NOT_CANDIDATE")
     assert result["spec_final"]["root"] == stray["root"]
@@ -380,19 +333,13 @@ async def diagram_ctx(tmp_path: Path) -> AsyncIterator[FlowContext]:
     )
     async with open_artifact_session(work, session_id="diagram-advisory", owner=owner) as session:
         dd = artifact_dir_for(repo, session=session, allow_standalone=True)
-        exploration = dd / "exploration"
-        exploration.mkdir(parents=True)
-        (exploration / "summary.md").write_text("s" * 614, encoding="utf-8")
-        (exploration / "dependencies.md").write_text("d" * 4_306, encoding="utf-8")
-        (exploration / "affected_files.md").write_text("a" * 23_684, encoding="utf-8")
         deep_dir = dd / "deep"
         deep_dir.mkdir(parents=True, exist_ok=True)
         diff_path = deep_dir / "diff.patch"
         diff_path.write_text("diff --git a/a.py b/a.py\n+line\n", encoding="utf-8")
         (deep_dir / "hunk-index.json").write_text("{}", encoding="utf-8")
         ctx = FlowContext(config=RunConfig(target=str(repo)), work=work, registry=Registry(),
-            data={"diff_path": diff_path, "diff": diff_path.read_text(encoding="utf-8"),
-                  "exploration_dir": exploration, "dd": dd},
+            data={"diff_path": diff_path, "diff": diff_path.read_text(encoding="utf-8"), "dd": dd},
             artifacts=session,
         )
         yield ctx
@@ -408,16 +355,15 @@ async def test_author_inputs_stay_private_shared_and_fail_closed(
     diagram_ctx: FlowContext, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """INLINE prompts name no private path; obsolete builders fail the kind; author and repair share one
-    prepared set that revalidates fail-closed; an over-limit EXACT_PATHS diff is omitted, not aborted."""
+    prepared set; an over-limit EXACT_PATHS diff is omitted, not aborted."""
     prompts: list[str] = []
     monkeypatch.setattr(deep, "run_agent", _recording_agent(prompts))
     result = await _author_sequence(diagram_ctx, SimpleNamespace(sandbox=True, model="fake"))
     assert result["status"] != "failed", result.get("reason")
     deep_dir = diagram_ctx.data["diff_path"].parent
-    for private in (str(deep_dir / "diff.patch"), str(deep_dir / "hunk-index.json"),
-                    str(diagram_ctx.data["exploration_dir"])):
+    for private in (str(deep_dir / "diff.patch"), str(deep_dir / "hunk-index.json")):
         assert private not in prompts[0], f"INLINE prompt leaked {private}"
-    assert "inlined below" in prompts[0] and "Sanctioned phase inputs" in prompts[0]
+    assert "inlined below" in prompts[0]
 
     registry = Registry()
     registry.override_prompt("diagram_sequence", _obsolete_sequence_builder)
@@ -453,7 +399,3 @@ async def test_author_inputs_stay_private_shared_and_fail_closed(
     assert [item["label"] for item in result["advisory"]["omitted"]] == ["diff"]
     assert result["advisory"]["transport"] == "exact_paths"
 
-    # mutate-before-repair: the same object revalidates fail-closed, the authority for both turns.
-    diagram_ctx.data["exploration_dir"].joinpath("summary.md").write_text("changed after capture\n", encoding="utf-8")
-    with pytest.raises(SanctionedInputUnavailable):
-        seen[1].revalidate(clone, diagram_ctx.work.repo, True)

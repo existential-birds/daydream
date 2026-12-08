@@ -156,11 +156,11 @@ class StubBackend:
              "evidence_refs": []} for target in decided]}
 
     async def execute(
-        self, cwd: Path, prompt: str, output_schema: Any = None, continuation: Any = None, agents: Any = None,
+        self, cwd: Path, prompt: str, output_schema: Any = None, continuation: Any = None,
         read_only: bool = False, persist_session: bool = True, review_instructions: str | None = None,
         host_tools: Any = None,
     ) -> AsyncIterator[AgentEvent]:
-        call = {"cwd": cwd, "prompt": prompt, "output_schema": output_schema, "agents": agents, "model": self.model,
+        call = {"cwd": cwd, "prompt": prompt, "output_schema": output_schema, "model": self.model,
             "continuation": continuation, "read_only": read_only,
             "persist_session": persist_session, "review_instructions": review_instructions,
             "review_bound": getattr(self, "review_bound", False),
@@ -372,22 +372,8 @@ def force_interactive(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CI", raising=False)
 
 
-def install_stub_backend(monkeypatch: pytest.MonkeyPatch, target: Path, *, pin_skill_availability: bool = True,
-    enable_exploration: bool = False,
-) -> StubBackend:
-    """Install one backend instance and optionally pin exploration availability.
-
-    With pin_skill_availability=True, enable_exploration selects whether the
-    pre-scan runs (default False). Otherwise leave module availability intact.
-    The historical parameter name remains for call-site compatibility.
-    """
+def install_stub_backend(monkeypatch: pytest.MonkeyPatch, target: Path) -> StubBackend:
+    """Install one backend instance for every phase the runner creates."""
     stub = StubBackend(target)
     monkeypatch.setattr("daydream.runner.create_backend", lambda name, model=None, **kwargs: stub)
-    if pin_skill_availability:
-        if enable_exploration:
-            # Pin True so the pre_scan branch runs regardless of ambient module state.
-            monkeypatch.setattr("daydream.deep.review_steps.EXPLORATION_AVAILABLE", True)
-        else:
-            # Disable exploration pre-scan so it doesn't add extra backend calls.
-            monkeypatch.setattr("daydream.deep.review_steps.EXPLORATION_AVAILABLE", False)
     return stub

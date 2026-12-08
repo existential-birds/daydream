@@ -12,12 +12,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 from daydream import git_ops
-from daydream.archive.git_safe import normalize_remote_url
-from daydream.archive.provenance import capture_executable_provenance
 from daydream.deep.diff import _diff_changed_files
 from daydream.deep.records import item_source_uids
+from daydream.git_ops import normalize_remote_url
 from daydream.observability.runtime import current_run_trace_id
 from daydream.pr_review import parsed_issues_from_items
+from daydream.producer_provenance import capture_producer_provenance
 from daydream.timeutil import now_iso_utc
 
 if TYPE_CHECKING:
@@ -145,7 +145,7 @@ def capture_run_record(
                       code_workspace.run(partial(git_ops.head_sha, code_workspace.path)))
     except (ArtifactVisibilityError, git_ops.GitError):
         final_head = None
-    provenance = {"producer": capture_executable_provenance().to_dict(),
+    provenance = {"producer": capture_producer_provenance(),
                   "repository_context": {"branch": work.head_branch, "base_branch": work.base_branch,
                                          "source_path": str(work.source)},
                   "effective_configuration": None if identity is None else asdict(identity),
@@ -371,7 +371,7 @@ def build_hosted_run_record_envelope(
         }
 
     provenance: dict[str, Any] = {
-        "producer": capture_executable_provenance().to_dict(),
+        "producer": capture_producer_provenance(),
         "repository_context": {
             "branch": work.head_branch,
             "base_branch": work.base_branch,

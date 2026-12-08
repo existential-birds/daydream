@@ -112,7 +112,7 @@ class _SignalFlushRegistry:
             self._active.pop(id(recorder), None)
 
     def retain(self, reference: TrajectoryDocumentReference) -> None:
-        """Retain a completed child's sealed reference until root archival."""
+        """Retain a completed child's sealed reference until the root is frozen."""
         self._completed[reference.trajectory_id] = reference
 
     def _root(self) -> EvidenceRecorder | None:
@@ -138,7 +138,7 @@ class _SignalFlushRegistry:
         if root.on_write is not None:
             try:
                 root.on_write(root, snapshot)
-            except Exception:  # noqa: BLE001 - archive failure never affects recording
+            except Exception:  # noqa: BLE001 - a callback failure never affects recording
                 pass
         return snapshot
 

@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
-from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from daydream import git_ops
 from daydream.agent import console
@@ -51,10 +50,10 @@ from daydream.phases import (
     phase_test_once,
     phase_verify_recommendations,
     require_empty_staged_index,
-    severity_sorted,
 )
 from daydream.phases.test_evidence import test_command_fact
 from daydream.run_context import resolve_run_context
+from daydream.severity import severity_sorted
 from daydream.test_execution import TestCommandDiagnostic
 from daydream.trajectory import (
     DaydreamPhase,
@@ -71,6 +70,9 @@ from daydream.ui import (
     print_success,
     print_warning,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _attach_verdicts(items: list[dict[str, Any]], payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -375,9 +377,6 @@ async def _step_fix(ctx: FlowContext) -> Stop | None:
         )
     else:
         quality_before, quality_unavailable = None, None
-    exploration_dir = deep_state.exploration_dir_or_none
-    exploration_dir = exploration_dir if isinstance(exploration_dir, Path) else None
-    test_map_path = exploration_dir / "test-map.json" if exploration_dir else None
     async with phase_scope(DaydreamPhase.FIX):
         try:
             failures = await phase_fix_parallel(
@@ -390,8 +389,6 @@ async def _step_fix(ctx: FlowContext) -> Stop | None:
                 group_max_serial_items=_resolve_config_value(
                     config, "group_max_serial_items", DEFAULT_GROUP_MAX_SERIAL_ITEMS
                 ),
-                exploration_dir=exploration_dir,
-                test_map_path=test_map_path,
                 footprint=state.footprint,
                 round_snapshot=round_snapshot,
                 file_scope_issues=_resolve_opt_in(config, "scope_issue_filing"),

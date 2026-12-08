@@ -7,7 +7,8 @@ from typing import Any
 
 from daydream.json_utils import atomic_write_json, validates_schema
 from daydream.redaction import redact_structured_text, redact_value
-from daydream.review_rationale import REPORT_INPUT_MAX_BYTES
+
+REPORT_INPUT_MAX_BYTES = 64 * 1024
 
 AUTHOR_CONTEXT = "review-author-context.json"
 REPORT_CONTEXT = "review-report-context.json"

@@ -34,12 +34,12 @@ async def test_test_healing_guard_reverts_generated_migration_edit(
     pre_migration = migration.read_bytes()
     monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **kw: "y")
     mute_side_effects(heal=False)
-    stub = _install_stub_backend(monkeypatch, project, pin_skill_availability=False)
+    stub = _install_stub_backend(monkeypatch, project)
     stub.heal_fix_generated = "migrations/0001_init.sql"
     stub.heal_fix_new_generated = "migrations/0002_add_x.sql"
     suite_dir = tmp_path / "suite"
-    exit_code = await run(make_config(project, assume="yes", output_mode="loop", non_interactive=False, archive=False,
-                                     test_command=host_test_command(suite_dir, mode="first"))
+    exit_code = await run(make_config(project, assume="yes", output_mode="loop", non_interactive=False,
+                                      test_command=host_test_command(suite_dir, mode="first"))
     )
 
     assert exit_code == 0
@@ -79,7 +79,6 @@ async def test_fix_reverts_post_fix_edit_outside_reviewed_diff(
     stub = _ExtraEditBackend(target, target / "unrelated.py", "\n# scope creep\n")
     stub.fix_edit_line = "\n# daydream fix\n"
     monkeypatch.setattr("daydream.runner.create_backend", lambda name, model=None, **kwargs: stub)
-    monkeypatch.setattr("daydream.deep.review_steps.EXPLORATION_AVAILABLE", False)
 
     issues: list[tuple[Any, ...]] = []
 
@@ -89,8 +88,8 @@ async def test_fix_reverts_post_fix_edit_outside_reviewed_diff(
 
     monkeypatch.setattr("daydream.git_ops.gh_issue_create", _record_issue)
 
-    exit_code = await run(make_config(target, assume="yes", output_mode="loop", non_interactive=False, archive=False,
-            scope_issue_filing=scope_issue_filing, pr_number=no_ci_remote.pr_number,
+    exit_code = await run(make_config(target, assume="yes", output_mode="loop", non_interactive=False,
+                                      scope_issue_filing=scope_issue_filing, pr_number=no_ci_remote.pr_number,
             pr_repo=no_ci_remote.base_repository,
         )
     )

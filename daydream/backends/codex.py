@@ -544,8 +544,8 @@ class CodexBackend:
     supports_host_tools = True
 
     # Codex operates in a disposable read-only clone of the workspace, so it
-    # can safely have over-budget diffs inlined (truncated) and exploration
-    # summaries inlined rather than pointed at on-disk artifact files.
+    # can safely have over-budget diffs inlined (truncated) rather than
+    # pointed at on-disk artifact files.
     read_only_disposable_clone = True
 
     def __init__(
@@ -585,7 +585,7 @@ class CodexBackend:
 
     async def execute(
         self, cwd: Path, prompt: str, output_schema: dict[str, Any] | None = None,
-        continuation: ContinuationToken | None = None, agents: dict[str, Any] | None = None,
+        continuation: ContinuationToken | None = None,
         read_only: bool = False, persist_session: bool = True,
         review_instructions: str | None = None, host_tools: HostToolBinding | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
@@ -599,9 +599,9 @@ class CodexBackend:
         async with AsyncExitStack() as attempt:
             host: McpHostEndpoint | None = None
             if host_tools is not None:
-                if continuation is not None or agents or not read_only or output_schema is None:
+                if continuation is not None or not read_only or output_schema is None:
                     raise ValueError("Codex host tools require a fresh read-only invocation with a terminal "
-                                     "schema, without continuation or agents")
+                                     "schema, without continuation")
                 host_tools.configure_schema(output_schema)
                 if lifecycle is not None:
                     binding, collector = host_tools, lifecycle
@@ -615,7 +615,7 @@ class CodexBackend:
                 raise ValueError("Codex review instructions are served only with host tools")
             # The process is reaped before its endpoint's transport is released.
             stream = await attempt.enter_async_context(aclosing(self._execute(
-                cwd, prompt, output_schema, continuation, agents, read_only, persist_session,
+                cwd, prompt, output_schema, continuation, read_only, persist_session,
                 review_instructions, host)))
             async for event in stream:
                 if lifecycle is not None:
@@ -628,13 +628,12 @@ class CodexBackend:
         prompt: str,
         output_schema: dict[str, Any] | None = None,
         continuation: ContinuationToken | None = None,
-        agents: dict[str, Any] | None = None,
         read_only: bool = False,
         persist_session: bool = True,
         review_instructions: str | None = None,
         host: McpHostEndpoint | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
-        """Yield Codex events, rejecting unsupported agents with NotImplementedError.
+        """Yield Codex events.
 
         read_only adds a sandbox and, at Git worktree roots, a disposable standalone
         clone of HEAD, index, tracked/nonignored files, and refs without a source
@@ -656,11 +655,6 @@ class CodexBackend:
         schema is not used: the terminal result is the host-accepted submission, and
         it settles only after the completed turn, observed zero exit and cleanup.
         """
-        if agents:
-            raise NotImplementedError(
-                "Codex backend does not support exploration subagents; use --backend claude for exploration."
-            )
-
         sandbox_mode = "read-only" if read_only else "danger-full-access"
 
         schema_path: str | None = None

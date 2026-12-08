@@ -9,7 +9,6 @@ across UI clusters.
 import random
 
 from rich.style import Style
-from rich.text import Text
 from rich.theme import Theme
 
 NEON_COLORS = {
@@ -212,24 +211,3 @@ ASCII_GRADIENT_COLORS = [
 ]
 
 
-def pill(text: str, bg_color: str, fg_color: str) -> Text:
-    """Create a pill-shaped badge with the given colors.
-
-    Uses the pattern: [bg]foreground[/bg] to create a badge effect
-    with half-block characters on the edges.
-
-    Args:
-        text: The text to display inside the pill.
-        bg_color: Background color hex code.
-        fg_color: Foreground (text) color hex code.
-
-    Returns:
-        Rich Text object containing the styled pill.
-
-    """
-    result = Text()
-    bg_style = Style(color=bg_color)
-    result.append("▌", style=bg_style)
-    result.append(text, style=Style(color=fg_color, bgcolor=bg_color, bold=True))
-    result.append("▐", style=bg_style)
-    return result

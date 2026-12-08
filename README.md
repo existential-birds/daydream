@@ -21,7 +21,6 @@ Its review quality is measured in public on AACR-Bench and ReviewBench in
 
 Requires [uv](https://docs.astral.sh/uv/), Python 3.14+, and an authenticated
 [Claude Code](https://claude.ai/code) CLI (default backend), or Codex or Pi.
-Osprey cannot run a review.
 PR comments also require authenticated [gh](https://cli.github.com/).
 
 ```bash

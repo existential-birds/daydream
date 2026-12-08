@@ -15,10 +15,12 @@ from daydream.artifact_visibility import private_root_locations
 from daydream.backends import BackendExecutionInput, create_backend as real_create_backend
 from daydream.config import PHASE_DEFAULT_MODELS
 from daydream.config_file import DaydreamFileConfig
+from daydream.dataset import LocalRecordStore
 from daydream.github_app import GitHubExecutionInput
 from daydream.review_result import FinalizedReview
 from daydream.run_config import FrozenAuthorDescription, RunConfig
 from tests.harness import diagram_repos as dr
+from tests.harness.dataset import read_records
 from tests.harness.fake_clock import sequential_iso_clock
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import git, seed_feature_branch
@@ -34,13 +36,12 @@ def _no_open_pr(fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch) -> None:
 def config_for(target: Path, **overrides: Any) -> RunConfig:
     fields: dict[str, Any] = {
         "target": str(target), "base": "main", "output_mode": "review", "non_interactive": True,
-        "cleanup": False, "archive": False, "run_eval": False,
-    }
+        "cleanup": False, }
     fields.update(overrides)
     return RunConfig(**fields)
 
 
-@pytest.mark.parametrize("phase", ["diagram", "arbiter"])
+@pytest.mark.parametrize("phase", ["diagram", "arbiter"], ids=["unused-diagram-backend", "refused-author-text"])
 async def test_embedded_review_preserves_backend_dispatch_boundaries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], phase: str,
 ) -> None:
@@ -76,21 +77,18 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
         return real_create_backend(name, *args, **kwargs)
 
     monkeypatch.setattr(runner, "create_backend", create_backend)
+    # An unused diagram backend is never constructed.
+    phases = {"diagram": {"backend": "custom"}} if phase == "diagram" else {}
     config = config_for(target, diagram="auto", file_config=DaydreamFileConfig(
-        backend="codex", phases={phase: {"backend": "osprey"}},
+        backend="codex", phases=phases,
     ), frozen_author_description=FrozenAuthorDescription(git(target, "rev-parse", "HEAD"), "EMBEDDER_STATED_INTENT"))
     roots = private_root_locations(base=tmp_path / "private")
     delivered: list[FinalizedReview] = []
-    exit_code = await runner.run(config, execution=execution, private_roots=roots,
-                                 review_result_handler=delivered.append)
     if phase == "arbiter":
-        # The fresh challenge needs native host tools: the review is refused before any backend,
-        # workspace or artifact exists, and nothing is delivered.
-        assert exit_code == 1
-        assert "'osprey' does not serve them" in capsys.readouterr().out
-        # So is embedder-supplied author text over its bound, or frozen for another head than the approved one.
+        # Embedder-supplied author text over its bound, or frozen for another head than the approved one,
+        # is refused before any backend, workspace or artifact exists, and nothing is delivered.
         head = git(target, "rev-parse", "HEAD")
-        supported = replace(config, file_config=DaydreamFileConfig(backend="codex"), approved_head_sha=head)
+        supported = replace(config, approved_head_sha=head)
         for description, refusal in ((FrozenAuthorDescription(head, "!" * 65_537), "exceeds its encoded UTF-8 bound"),
                                      (FrozenAuthorDescription("0" * 40, "intent"), "does not match analyzed HEAD")):
             assert await runner.run(replace(supported, frozen_author_description=description), execution=execution,
@@ -99,7 +97,8 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
         assert created == [] and delivered == [] and backend.calls == []
         assert not (target / ".daydream").exists() and not (tmp_path / "private").exists()
     else:
-        assert exit_code == 0
+        assert await runner.run(config, execution=execution, private_roots=roots,
+                                review_result_handler=delivered.append) == 0
         assert set(created) == {"codex"}
         printed = " ".join(capsys.readouterr().out.replace("│", " ").split())
         # The run says what it is about to do, and a review announces no fix gate.
@@ -144,15 +143,15 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
         assert await runner.run(stale, execution=execution, private_roots=roots) == 1
         assert "does not match analyzed HEAD" in " ".join(capsys.readouterr().out.replace("│", " ").split())
         assert len(backend.calls) == calls
-        # The archived reviewer model is read with the execution input of the backend that reviews.
+        # The recorded reviewer model is read with the execution input of the backend that reviews.
         pi_home = tmp_path / "pi-home"
         (pi_home / ".pi/agent").mkdir(parents=True)
         (pi_home / ".pi/agent/settings.json").write_text('{"defaultModel": "embedded-pi-default"}')
         inputs["pi"] = BackendExecutionInput.from_environment({**environment, "HOME": str(pi_home)}, backend="pi")
-        monkeypatch.setenv("DAYDREAM_ARCHIVE_DIR", str(tmp_path / "archive"))
-        on_pi = replace(config, archive=True, file_config=DaydreamFileConfig(
+        store = LocalRecordStore(tmp_path / "records")
+        on_pi = replace(config, dataset_capture=True, dataset_store_path=store.root, file_config=DaydreamFileConfig(
             backend="codex", phases={"review": {"backend": "pi"}}))
         assert await runner.run(on_pi, execution=replace(execution, backends={"pi": inputs["pi"]}),
                                 private_roots=roots) == 0
-        (manifest,) = (tmp_path / "archive").glob("**/manifest.json")
-        assert json.loads(manifest.read_text())["run"]["review_model"] == "embedded-pi-default"
+        (record,) = read_records(store).runs
+        assert record["provenance"]["effective_configuration"]["review_model"] == "embedded-pi-default"

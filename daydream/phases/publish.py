@@ -7,7 +7,6 @@ from typing import Any
 
 import daydream
 from daydream import agent, git_ops, ui
-from daydream.archive.git_safe import normalize_remote_url
 from daydream.deep.artifacts import (
     DeepArtifact,
     deep_dir,
@@ -19,7 +18,7 @@ from daydream.deep.evidence_reuse import (
     audit_payload,
     decide_reuse,
 )
-from daydream.git_ops import GitError
+from daydream.git_ops import GitError, normalize_remote_url
 from daydream.json_utils import atomic_write_json, read_json_object
 from daydream.phases.test_evidence import (
     TestAttemptEvidence,

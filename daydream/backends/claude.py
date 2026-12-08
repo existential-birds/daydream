@@ -26,7 +26,6 @@ from claude_agent_sdk._internal.query import _RUN_END_CEILING_ENV, Query, run_en
 from claude_agent_sdk._internal.transport import subprocess_cli as _sdk_subprocess
 from claude_agent_sdk._version import __version__ as _sdk_version
 from claude_agent_sdk.types import (
-    AgentDefinition,
     AssistantMessage,
     EffortLevel,
     HookCallback,
@@ -998,7 +997,6 @@ class ClaudeBackend:
         prompt: str,
         output_schema: dict[str, Any] | None = None,
         continuation: ContinuationToken | None = None,
-        agents: dict[str, AgentDefinition] | None = None,
         read_only: bool = False,
         persist_session: bool = True,
         review_instructions: str | None = None,
@@ -1017,10 +1015,10 @@ class ClaudeBackend:
         its system prompt. Its result is the host-accepted submission, never prose.
         """
         if host_tools is not None:
-            if (self.audit_root is not None or continuation is not None or agents
+            if (self.audit_root is not None or continuation is not None
                     or not read_only or persist_session or output_schema is None):
                 raise ValueError("Claude host tools require a fresh, nonpersistent read-only invocation with a "
-                                 "terminal schema, without audit isolation, continuation or agents")
+                                 "terminal schema, without audit isolation or continuation")
             host_tools.configure_schema(output_schema)
         elif review_instructions is not None:
             raise ValueError("Claude review instructions are served only with host tools")
@@ -1039,8 +1037,6 @@ class ClaudeBackend:
                 raise ClaudeAgentError("audit isolation requires read_only=True")
             if continuation is not None:
                 raise ClaudeAgentError("audit isolation does not allow continuation")
-            if agents:
-                raise ClaudeAgentError("audit isolation does not allow agents")
             persist_session = False
 
         effort = self.reasoning_effort
@@ -1114,17 +1110,12 @@ class ClaudeBackend:
             if resume_id:
                 options.resume = resume_id
 
-        if agents:
-            options.agents = agents
-
-        # Record exact applied options, including resume only for an accepted
-        # Claude token and multi-model capability for any nonempty agent mapping.
+        # Record exact applied options, including resume only for an accepted Claude token.
         resume_applied = (
             continuation is not None
             and continuation.backend == "claude"
             and bool(continuation.data.get("session_id"))
         )
-        agents_nonempty = bool(agents)
         allowed_tools = options.allowed_tools
         audit_tools = options.allowed_tools if audit_guard is not None else None
         audit_tools_count = len(audit_tools) if audit_tools else None
@@ -1160,7 +1151,7 @@ class ClaudeBackend:
                 read_only=read_only,
                 persist_session=persist_session,
                 continuation_mode="resume" if resume_applied else "fresh",
-                model_mode="multi_or_dynamic" if agents_nonempty else "single",
+                model_mode="single",
                 permission_mode="bypassPermissions",
                 allowed_tools_count=len(allowed_tools) if allowed_tools else None,
                 allowed_tools_present=bool(allowed_tools),

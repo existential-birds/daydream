@@ -16,7 +16,6 @@ from typing import Any
 import yaml
 from tree_sitter import Node
 
-from daydream._tree_sitter_safety import TreeSitterBadVersionError
 from daydream.tree_sitter_index.runtime import get_parser
 
 _MAX_SOURCE_FILES = 256
@@ -310,10 +309,7 @@ class FrameworkInspection:
         return result
 
     def _source_evidence(self, path: Path, text: str) -> str:
-        try:
-            parser = get_parser("typescript" if path.suffix.lower() in {".ts", ".mjs", ".cjs"} else "tsx")
-        except TreeSitterBadVersionError:
-            return "generic"
+        parser = get_parser("typescript" if path.suffix.lower() in {".ts", ".mjs", ".cjs"} else "tsx")
         if parser is None:
             return "generic"
         tree = parser.parse(text.encode("utf-8"))

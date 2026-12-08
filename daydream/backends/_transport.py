@@ -1,4 +1,4 @@
-"""Shared subprocess lifecycle for Codex, Pi, and Osprey.
+"""Shared subprocess lifecycle for Codex, Pi, and Antigravity.
 
 Own spawning, stdin, idle reads, stderr drains, exit handling, and shielded
 teardown. Adapters own protocol interpretation and error wording; this layer
@@ -52,7 +52,6 @@ class CliTransport:
         *,
         stdin_data: bytes | None = None,
         stderr_sink: Callable[[str], None] | None = None,
-        decode_errors: str = "strict",
         limit: int,
         env: dict[str, str] | None = None,
         cwd: str | None = None,
@@ -72,10 +71,6 @@ class CliTransport:
         self._stdout_eof = stdout_eof
         self._process_exited = process_exited
         self._exit_task: asyncio.Task[None] | None = None
-        # Backend decode policy: codex/pi were strict pre-transport; osprey
-        # decoded with errors="replace" and must keep doing so (see the
-        # backend's ``decode_errors="replace"`` construction below).
-        self._decode_errors = decode_errors
         self._limit = limit
         self._drain_task: asyncio.Task[None] | None = None
         self.processes: list[asyncio.subprocess.Process] = []
@@ -162,8 +157,8 @@ class CliTransport:
         """Yield decoded, stripped lines under per-line idle windows.
 
         Re-evaluate the timeout for each line to support response/tool-active windows.
-        Propagate StreamStalledError and oversized-line ValueError; decoding is strict
-        unless the adapter requests replacement. An opted-in completed child may
+        Propagate StreamStalledError and oversized-line ValueError; decoding is strict.
+        An opted-in completed child may
         drain at most 1024 ready lines / one stream limit after expiry. Zero-time
         reads never wait for a descendant's pipe or extend the original deadline.
         """
@@ -198,7 +193,7 @@ class CliTransport:
                     raise StreamStalledError(self._cli, 0)
             if self._raw_line_received is not None:
                 self._raw_line_received()
-            yield raw.decode(errors=self._decode_errors).strip()
+            yield raw.decode().strip()
 
     async def wait(self, *, timeout_s: float | None = None) -> int:
         """Wait for exit; raise TransportExitError carrying any nonzero returncode."""
@@ -287,10 +282,7 @@ def raise_for_exit(
 async def teardown(
     transport: CliTransport, transports: list[CliTransport], *, cleanup_timeout_s: float | None = None,
 ) -> None:
-    """Shielded, idempotent terminate/drain/remove for a tracked transport.
-
-    Osprey invokes this before its finally block as well as during cleanup.
-    """
+    """Shielded, idempotent terminate/drain/remove for a tracked transport."""
     try:
         if cleanup_timeout_s is None:
             await transport.terminate()
@@ -308,7 +300,7 @@ async def teardown(
 def process_exit_message(*, display: str, returncode: int, lines: list[str]) -> str:
     """Render Codex/Pi exit diagnostics with the last ten lines or a no-output fallback.
 
-    The header counts printed lines; Osprey owns its different message shape.
+    The header counts printed lines.
     """
     if lines:
         shown = lines[-PROCESS_EXIT_EXCERPT_MAX_LINES:]

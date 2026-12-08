@@ -16,7 +16,6 @@ import anyio
 from rich.console import Console
 
 if TYPE_CHECKING:
-    from claude_agent_sdk.types import AgentDefinition
     from rich.text import Text
 
 from daydream import clock
@@ -257,7 +256,6 @@ async def run_agent(
     result_schema: dict[str, Any] | None = None,
     progress_callback: Callable[[Text], Any] | None = None,
     continuation: ContinuationToken | None = None,
-    agents: dict[str, AgentDefinition] | None = None,
     read_only: bool = False,
     persist_session: bool = True,
     budget: BudgetLedger | None = None,
@@ -316,7 +314,7 @@ async def run_agent(
         )
     search_turn = read_only or committed
     if search_turn and phase in {
-        DaydreamPhase.REVIEW, DaydreamPhase.DEEP, DaydreamPhase.EXPLORATION, DaydreamPhase.VERIFY,
+        DaydreamPhase.REVIEW, DaydreamPhase.DEEP, DaydreamPhase.VERIFY,
         DaydreamPhase.CHALLENGE,
     }:
         # The only insertion of the guidance: composed text can quote either variant as untrusted data.
@@ -338,7 +336,7 @@ async def run_agent(
             result = await _run_agent(
                 backend, cwd, prompt, phase=phase, budget=budget, output_schema=output_schema,
                 result_schema=result_schema, progress_callback=progress_callback,
-                continuation=continuation, agents=agents, read_only=read_only,
+                continuation=continuation, read_only=read_only,
                 persist_session=persist_session,
                 validate_structured_output=validate_structured_output,
                 require_full_schema=require_full_schema,
@@ -409,7 +407,6 @@ async def _run_agent(
     result_schema: dict[str, Any] | None = None,
     progress_callback: Callable[[Text], Any] | None = None,
     continuation: ContinuationToken | None = None,
-    agents: dict[str, AgentDefinition] | None = None,
     read_only: bool = False,
     persist_session: bool = True,
     validate_structured_output: bool = True,
@@ -527,10 +524,7 @@ async def _run_agent(
                     budget.refund(budget.charged - pending_refund)
                     pending_refund = 0
                     refund_point = budget.dispatch()
-                    execute_kwargs: dict[str, Any] = {
-                        "agents": agents,
-                        "read_only": read_only,
-                    }
+                    execute_kwargs: dict[str, Any] = {"read_only": read_only}
                     if host_tools is not None:
                         execute_kwargs["host_tools"] = host_tools
                     # Host-tool adapters serve committed-review instructions as the system prompt.

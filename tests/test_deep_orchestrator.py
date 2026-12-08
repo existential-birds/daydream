@@ -14,7 +14,6 @@ import pytest
 
 from daydream import git_ops
 from daydream.backends import AgentEvent
-from daydream.phases import TestAndHealResult, TestAttemptEvidence
 from daydream.pr_review import PRInfo
 from daydream.review_profile import ResolvedProfile, build_default_profile, parse_profile
 from daydream.run_config import RunConfig
@@ -89,21 +88,6 @@ def _migration_project(tmp_path: Path, name: str) -> tuple[Path, Path]:
     )
     return project, project / migration_rel
 
-
-async def _ok(*_a: Any, **kwargs: Any) -> Any:
-    """Always-passing async test phase shared with archive data-capture tests."""
-    key = kwargs["capture_tree_key"]()
-    return TestAndHealResult(passed=True, retries=0, proceed=True, ignored=False,
-        attempts=(TestAttemptEvidence(
-                session_id=kwargs["session_id"], kind="agent", command=None, passed=True, input_tree_key=key,
-                output_tree_key=key,
-            ),
-        ),
-    )
-
-async def _noop_commit(*_a: Any, **_k: Any) -> None:
-    """Async no-op stand-in for phase_commit_push (see ``_ok`` on why it stays)."""
-    return None
 
 def _pin_findings_pr(monkeypatch: pytest.MonkeyPatch, target: Path) -> "PRInfo":
     """Provide the PR metadata required by the findings-out artifact."""

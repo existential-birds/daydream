@@ -296,7 +296,7 @@ def make_config() -> Callable[..., "RunConfig"]:
     from daydream.run_config import RunConfig
 
     def _make(target: Path | str, **overrides: object) -> RunConfig:
-        fields: dict[str, object] = {"target": str(target), "non_interactive": True, "cleanup": False, "archive": False,
+        fields: dict[str, object] = {"target": str(target), "non_interactive": True, "cleanup": False,
             "test_command": f"{sys.executable} -c pass",
         }
         fields.update(overrides)
@@ -510,15 +510,6 @@ def artifact_runtime_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
     base = tmp_path.parent / f"{tmp_path.name}-artifact-private"
     monkeypatch.setattr(artifact_ownership, "_default_private_base", lambda: base)
     return base / "runtime"
-
-
-@pytest.fixture(autouse=True)
-def archive_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """Isolate DAYDREAM_ARCHIVE_DIR to a per-test tmpdir so tests never touch ~/.daydream/archive/."""
-    path = tmp_path / "archive"
-    path.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("DAYDREAM_ARCHIVE_DIR", str(path))
-    yield path
 
 
 class ExtDir:

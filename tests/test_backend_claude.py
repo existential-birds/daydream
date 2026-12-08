@@ -347,7 +347,6 @@ async def test_audit_execute_rejects_unsafe_invocation_before_client(patch_sdk: 
         (other, {"read_only": True}),
         (root, {"read_only": False}),
         (root, {"read_only": True, "continuation": ContinuationToken(backend="claude", data={"session_id": "old"})}),
-        (root, {"read_only": True, "agents": {"unsafe": object()}}),
     ]
     for cwd, kwargs in unsafe_calls:
         with pytest.raises(ClaudeAgentError, match="audit isolation"):
@@ -358,9 +357,8 @@ async def test_audit_execute_rejects_unsafe_invocation_before_client(patch_sdk: 
     ordinary = ClaudeBackend(model="opus")
     host_refusals: list[tuple[ClaudeBackend, dict[str, Any]]] = [
         (backend, {"read_only": True, "persist_session": False}),
-        *((ordinary, {"read_only": True, "persist_session": False, **unsafe}) for unsafe in (
-            {"agents": {"helper": object()}},
-            {"continuation": ContinuationToken(backend="claude", data={"session_id": "old"})})),
+        (ordinary, {"read_only": True, "persist_session": False,
+                    "continuation": ContinuationToken(backend="claude", data={"session_id": "old"})}),
         (ordinary, {"read_only": False, "persist_session": False}), (ordinary, {"read_only": True}),
     ]
     for refused_backend, kwargs in host_refusals:
@@ -374,7 +372,7 @@ async def test_audit_execute_rejects_unsafe_invocation_before_client(patch_sdk: 
         async for _ in ordinary.execute(root, "audit", review_instructions="Assignment"):
             pass
     # Only Claude has the snapshot-root tool boundary; the factory refuses every other audit backend.
-    for name in ("codex", "pi", "osprey", "antigravity"):
+    for name in ("codex", "pi", "antigravity"):
         with pytest.raises(AuditIsolationError) as refused:
             create_backend(name, audit_root=root)
         assert (refused.value.backend_name, refused.value.reason) == (name, "unsupported_backend")

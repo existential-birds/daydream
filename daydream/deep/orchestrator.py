@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 from daydream import clock, git_ops
 from daydream.agent import console
 from daydream.artifact_visibility import ArtifactVisibilityError, artifact_dir_for, artifact_session_active
-from daydream.deep import review_steps
 from daydream.deep.artifacts import DeepArtifact, deep_dir, diff_key
 from daydream.deep.dependency import build_import_graph_with_status
 from daydream.deep.diagram_steps import _resolved_diagram_mode, _step_diagram, _step_post_diagram
@@ -30,9 +29,6 @@ from daydream.deep.merge_steps import (
     _step_post_review,
 )
 from daydream.deep.remote_ci_steps import _step_remote_ci
-from daydream.deep.review_steps import (
-    _step_exploration,
-)
 from daydream.deep.review_terminal import _step_committed_review
 from daydream.deep.state import DeepState
 from daydream.extensions import get_registry
@@ -169,10 +165,9 @@ def _flow_kind_for_mode(mode: str) -> DaydreamRunFlow:
     """Recorder run-flow label per mode (preserves the pre-collapse mapping).
 
     ``diagram`` gets its own label rather than borrowing ``TTT`` (issue #1113):
-    ``archive._flow_runs_merge`` returns True for TTT, so a diagram run would
-    otherwise inherit a previous deep review's ``merged-items.json`` as its own
-    pipeline state -- and diagram runs deliberately leave those artifacts on
-    disk.
+    TTT runs merge, so a diagram run would otherwise inherit a previous deep
+    review's ``merged-items.json`` as its own pipeline state -- and diagram runs
+    deliberately leave those artifacts on disk.
     """
     if mode == "diagram":
         return DaydreamRunFlow.DIAGRAM
@@ -214,7 +209,6 @@ STEPS: tuple[FlowStep, ...] = (
 # Keep diagram-only publication outside STEPS: builtins derives the ordinary deep
 # flow from that tuple, where post-diagram would cause an unintended GitHub write.
 DIAGRAM_STEPS: tuple[FlowStep, ...] = (
-    FlowStep(name="exploration", run=_step_exploration),
     FlowStep(name="post-diagram", run=_step_post_diagram),
 )
 
@@ -359,8 +353,6 @@ async def run_deep(
     # authority (changed file/line ranges) is available to every later step
     # and never predates the patch.
     index_path = write_hunk_index(daydream_dir, diff)
-    # Diff is immutable from here on; the diagram-only pre-scan reads this tier.
-    tier = review_steps.select_tier(review_steps.count_changed_files(diff))
     dd = deep_dir(
         target_dir,
         session=artifact_session,
@@ -443,7 +435,6 @@ async def run_deep(
                 "diff_path": diff_path,
                 "diff_truncated": bound_info.truncated,
                 "diff_truncation": bound_info,
-                "tier": tier,
                 "dd": dd,
                 # Issue #1113: the changed-file import graph, published so the
                 # diagram step's cross-module rule can read it. ``{}`` simply
@@ -494,7 +485,7 @@ async def run_deep(
                 print_warning(console, f"Could not persist the resolved test recipe: {exc}")
             ctx.data["test_recipe"] = test_recipe
 
-        # Finalization stays inside the recorder so frozen public/archive evidence agrees.
+        # Finalization stays inside the recorder so frozen public and dumped evidence agrees.
         from daydream.deep.review_terminal import finalize_review, refresh_review_report
         from daydream.review_budget import ReasonCode, StopRecord
 

@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import asdict, dataclass, replace
-from pathlib import Path
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -43,7 +42,6 @@ from daydream.flows.engine import FlowContext
 from daydream.git_ops import ls_tree_files
 from daydream.json_utils import atomic_write_bytes, atomic_write_json
 from daydream.prompt_budget import (
-    INLINE_DIFF_BUDGET_BYTES,
     AdvisoryCandidate,
     PreparedSanctionedInputs,
     SanctionedInputTransport,
@@ -52,9 +50,7 @@ from daydream.prompt_budget import (
     prepare_sanctioned_inputs,
     sanctioned_transport_for,
     select_advisory_inputs,
-    truncate_utf8_to_budget,
 )
-from daydream.prompts.grounding import UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY
 from daydream.review_budget import BudgetLedger, StopRecord, review_deadline
 from daydream.trajectory import (
     DaydreamPhase,
@@ -69,6 +65,8 @@ from daydream.trajectory import (
 from daydream.ui import print_error, print_info, print_warning
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from daydream.run_config import RunConfig
     from daydream.trajectory import DispatchHandle, EvidenceRecorder, PhaseScopeHandle
 
@@ -165,93 +163,16 @@ def _files_by_module(eligibility: Eligibility) -> dict[str, list[str]]:
     return grouped
 
 
-def _inline_exploration_text(exploration_dir: Path | None) -> tuple[str | None, str | None]:
-    """Read available exploration text for disposable clones within one shared byte budget.
-
-    Scrub summary scaffolding first; dependencies consume the remainder. Unreadable
-    files yield None. Truncation markers count toward the budget.
-    """
-    if exploration_dir is None:
-        return None, None
-    budget = INLINE_DIFF_BUDGET_BYTES
-    marker = "\n[exploration summary truncated]\n"
-    try:
-        summary: str | None = (exploration_dir / "summary.md").read_text(encoding="utf-8")
-    except OSError:
-        summary = None
-    if summary is not None:
-        summary = _scrub_exploration_summary(summary)
-        summary = truncate_utf8_to_budget(summary, budget, marker)
-        budget = max(budget - len(summary.encode("utf-8")), 0)
-    try:
-        dependencies: str | None = (exploration_dir / "dependencies.md").read_text(
-            encoding="utf-8"
-        )
-    except OSError:
-        dependencies = None
-    if dependencies is not None:
-        if budget <= 0:
-            dependencies = None
-        else:
-            dependencies = truncate_utf8_to_budget(dependencies, budget, marker)
-    return summary, dependencies
-
-
-def _scrub_exploration_summary(summary: str) -> str:
-    """Remove the re-emitted boundary and table naming sibling artifacts absent from clones."""
-    kept: list[str] = []
-    in_artifact_table = False
-    for line in summary.splitlines():
-        if line == f"> {UNTRUSTED_REPOSITORY_CONTENT_BOUNDARY}":
-            continue  # re-emitted by the clone-mode block builder
-        if line == "| File | Contents |":
-            in_artifact_table = True
-            continue
-        if in_artifact_table and line.startswith("|"):
-            continue  # separator and every data row (each names a sibling)
-        in_artifact_table = False
-        kept.append(line)
-    return "\n".join(kept)
-
-
-def _scrub_inline_exploration_summary(
-    prepared: PreparedSanctionedInputs | None,
-) -> PreparedSanctionedInputs | None:
-    """Scrub captured INLINE summaries before rendering, including run_agent's re-render.
-
-    Keep device/inode/size/mtime unchanged so revalidation still attests the source
-    file; only its captured text changes.
-    """
-    if prepared is None or prepared.transport is not SanctionedInputTransport.INLINE:
-        return prepared
-    scrubbed = tuple(
-        replace(item, text=_scrub_exploration_summary(item.text))
-        if item.label == "exploration-summary" and item.text is not None
-        else item
-        for item in prepared.inputs
-    )
-    return replace(prepared, inputs=scrubbed)
-
-
 _PRIVATE_ARTIFACT_PLACEHOLDER = "sanctioned artifact storage"
 
 
-def _redact_private_artifacts(
-    prompt: str, diff_path: Path, exploration_dir: Path | None
-) -> str:
+def _redact_private_artifacts(prompt: str, diff_path: Path) -> str:
     """Remove known host-private paths emitted by INLINE extension builders.
 
     Replace full paths before their parent root. Repository paths are untouched.
     """
-    private_paths: tuple[Path | None, ...] = (
-        diff_path,
-        diff_path.parent / "hunk-index.json",
-        exploration_dir,
-        diff_path.parent,
-    )
-    for private in private_paths:
-        if private is not None:
-            prompt = prompt.replace(str(private), _PRIVATE_ARTIFACT_PLACEHOLDER)
+    for private in (diff_path, diff_path.parent / "hunk-index.json", diff_path.parent):
+        prompt = prompt.replace(str(private), _PRIVATE_ARTIFACT_PLACEHOLDER)
     return prompt
 
 
@@ -270,24 +191,10 @@ def _diagram_author_prompt(
     deep_state = DeepState(ctx.data)
     diff_path: Path = deep_state.diff_path
     inline_diff = _ttt_diff_text(ctx)
-    exploration_dir: Path | None = deep_state.exploration_dir_or_none
     inline = transport is SanctionedInputTransport.INLINE
     builder = get_registry().prompt(
         "diagram_sequence" if kind == "sequence" else "diagram_flowchart"
     )
-    inline_kwargs: dict[str, Any]
-    if inline:
-        # A live artifact session routes the pre-scan through sanctioned inputs
-        # instead of inlining it here.
-        exploration = _inline_exploration_text(exploration_dir) if ctx.artifacts is None else (None, None)
-        inline_kwargs = {
-            "exploration_dir": None,
-            "clone_mode": True,
-            "inline_exploration": exploration[0],
-            "inline_dependencies": exploration[1],
-        }
-    else:
-        inline_kwargs = {"exploration_dir": exploration_dir}
     kind_kwargs = (
         {"files_by_module": _files_by_module(eligibility), "schema": SEQUENCE_SPEC_SCHEMA}
         if kind == "sequence"
@@ -301,10 +208,10 @@ def _diagram_author_prompt(
         diff_path=diff_path,
         inline_diff=inline_diff,
         cwd=ctx.work.repo,
+        clone_mode=inline,
         **kind_kwargs,
-        **inline_kwargs,
     ))
-    return _redact_private_artifacts(prompt, diff_path, exploration_dir) if inline else prompt
+    return _redact_private_artifacts(prompt, diff_path) if inline else prompt
 
 
 async def _diagram_turn(
@@ -390,7 +297,6 @@ async def _run_diagram_kind(
     coerce = coerce_sequence_spec if kind == "sequence" else coerce_flowchart_spec
 
     diff_path: Path = deep_state.diff_path
-    exploration_dir = deep_state.exploration_dir_or_none
     diagram_diff = _ttt_diff_text(ctx)
     # Bound before the guard: the repair turn and every failure path read both.
     advisory: dict[str, Any] | None = None
@@ -400,15 +306,8 @@ async def _run_diagram_kind(
         # Resolve transport inside the guard: a strict audit-root mismatch must propagate
         # as SanctionedInputUnavailable, not an advisory authoring failure.
         transport = sanctioned_transport_for(backend, ctx.work.repo, read_only=True)
-        # Declared in semantic priority: exploration context degrades whole-artifact
-        # first, and only pointer transports can carry the host-private diff index.
+        # Only pointer transports can carry the host-private diff index.
         candidates: list[AdvisoryCandidate] = []
-        if isinstance(exploration_dir, Path):
-            candidates += [
-                AdvisoryCandidate("exploration-summary", exploration_dir / "summary.md"),
-                AdvisoryCandidate("exploration-dependencies", exploration_dir / "dependencies.md"),
-                AdvisoryCandidate("exploration-affected-files", exploration_dir / "affected_files.md"),
-            ]
         # A disposable clone can read neither host artifact; the prompt inlines the
         # diff itself when it fits the budget, so neither is a candidate on INLINE.
         if transport is SanctionedInputTransport.EXACT_PATHS:
@@ -434,7 +333,6 @@ async def _run_diagram_kind(
             if selection is not None
             else None
         )
-        sanctioned_inputs = _scrub_inline_exploration_summary(sanctioned_inputs)
         # The prompt is shaped and rendered to its final, private-path-free form
         # here, so the bytes this call site decides on are the bytes the backend
         # receives; run_agent re-applies the renderer idempotently for revalidation.

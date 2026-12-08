@@ -23,7 +23,7 @@ so the projection check confines it as a Git-observed path (no absolute path, em
 `[slug]` or `$userId`; the model-path grammar applies only to paths a model writes. One
 unconfined finding path makes the whole projection invalid, since only a step that
 rewrites the items can produce it; the sealed result keeps every confirmed finding.
-Finding count, CLI success, warning absence, and archive status cannot establish
+Finding count, CLI success, and warning absence cannot establish
 completeness. Review coverage is frozen
 independently of later fix/test/publication state. Reviewer source references
 prove correspondence, not understanding, reads, or executed checks.
@@ -1300,7 +1300,7 @@ without a protected start keeps the fatal outcome for a rejection on its last st
 `capacity()` reports both counts. Pi and Claude deny prospectively at admission,
 so a denied start never reduces later reserves. Codex and Antigravity deny their host calls the same way,
 but the tools they run themselves have already run when they are observed
-([Codex host tools](#codex-host-tools), [Antigravity host tools](#antigravity-host-tools)). Osprey serves no host tools and only observes starts.
+([Codex host tools](#codex-host-tools), [Antigravity host tools](#antigravity-host-tools)).
 
 A binding may also declare charged nonterminal host tools (`HostTool`). Pi registers
 them in the existing extension with `executionMode: "sequential"`, so the supported Pi
@@ -1554,7 +1554,7 @@ extension registers them.
   tables accept extension phases, so tables for retired phases are ignored.
   `[phases.review]` configures discovery and `[phases.arbiter]` configures the challenge.
 - **Refused:** a review or challenge backend without native host tools. Pi, Claude,
-  Codex and Antigravity serve them; Osprey does not and cannot run a review.
+  Codex and Antigravity serve them.
 - **Review profiles:** the former `[pipeline]` keys fail with the generic
   `pipeline: unknown key` error. Strategy names stay open to extension steps, so a former
   strategy such as `strategies.arbitration` loads, counts in the profile digest and steers
@@ -1565,8 +1565,9 @@ working directory, as every fresh run did, so the previous run's files there are
 replaced, including the staged reviewer's; an older build run after this one does the
 same to this build's `deep/` files. A run deletes an earlier build's
 `.daydream/review-cache/` directory, which this build never reads. Everything else an
-earlier build wrote is left as it is: exploration output and earlier runs' records stay.
-Archive indexes, dataset stores, findings artifacts and repair checkpoints keep their own
+earlier build wrote is left as it is: earlier runs' records stay, and so do an earlier
+build's `.daydream/exploration/` output and `~/.daydream/archive/` directory, which this
+build never reads. Dataset stores, findings artifacts and repair checkpoints keep their own
 [refuse-or-read rules](#artifacts-and-recovery).
 
 Findings carry head-side lines only. A finding whose location exists only on the old
@@ -1611,8 +1612,8 @@ runs in an operational worktree. The private run directory may also hold the
 ends after finalization. Join writers before freezing evidence. Tracked
 artifact paths cause refusal; competing bytes survive conflicts. When the source
 identity remains valid, output-publication failure restores prior checkout artifacts.
-Optional archive, evaluation, index,
-or upload failure preserves completed review outputs and emits safe diagnostics.
+Optional run bundle or upload failure preserves completed review outputs and emits
+safe diagnostics.
 An unavailable expected checkout is distinct from a foreign path, symlink,
 wrong filesystem type, or replacement directory. Publication and restoration
 require the original source directory identity, independently of any surviving
@@ -1669,14 +1670,14 @@ a positive count set in `[tool.daydream]` or `.daydream.toml`; hosted review use
 default), and deletes the rest. Private runs are ordered by freeze time or, for an unfrozen
 run, their directory's time; public runs by their directory's time. Each kept private run
 that has a frozen copy loses its `live/` tree, which no consumer reads after freeze;
-capture, archive and publication have already finished by then. A run named by a
+capture, bundling and publication have already finished by then. A run named by a
 transaction under `transactions/` or `unreconciled/` keeps every byte and does not count
 toward the bound. A session whose reconciliation failed applies no retention, and a
 checkout without public run evidence, such as a hosted review's, is left alone. Removal
 never follows links and refuses an unsafe tree whole, leaving it in place with a warning;
 retention never fails a run. A pruned public run has another copy only in its
 [run bundle](#run-bundle-destination), if one was retained. Retention touches nothing
-outside the two `runs/` directories: not the dataset store, archives or other workspaces.
+outside the two `runs/` directories: not the dataset store, run bundles or other workspaces.
 
 Evidence documents are written to disk as the run proceeds, never held whole in RAM.
 Every run snapshot names each document by reference: its document id, logical path,
@@ -1693,16 +1694,12 @@ info drops it from its view the same way. Realistic causes are an older retained
 partial snapshot whose child file a later fork with the same legacy descriptor
 replaced, or an edit in private state. A changed root, or intact bytes with the wrong
 identity, remain fatal freeze errors. A run that lost a child still installs its
-outputs and archive, but optional dataset capture skips it rather than record
+outputs and bundle, but optional dataset capture skips it rather than record
 incomplete evidence. Consumers after freeze read references from the frozen copy,
 where a mismatch is an integrity failure.
 
-Finalization holds one evidence document at a time. After freeze, one summary
-pass (`summarize_run`) reads each selected document once through its
-identity-checked read and keeps only its metadata without `steps` plus compact
-step facts; timing is reduced once from that summary, and evaluation and the
-archive manifest share it. Nothing is persisted or recorded live for it.
-Malformed step content fails only the evaluation that reads it. Dataset capture
+Finalization holds one evidence document at a time. The run bundle copies each
+selected document's checked bytes once through its identity-checked read. Dataset capture
 validates, encodes and stages each checked document outside the record store's
 lock, refusing an oversized record at the first document that crosses the size
 cap; the lock covers only creating and locking that stage, interrupted-write
@@ -1712,35 +1709,25 @@ The record bytes equal the in-memory canonical record. Live run info and
 `daydream summarize` fold documents into the run-info table one at a time. The
 recorder encodes each record once, straight to an ASCII-escaped OTLP/JSON line, and
 appends it; no document is rewritten. [The finalization measurement](../scripts/measure_finalization_memory.py)
-reports each stage's peak memory and runtime and the archive's bytes read.
+reports each stage's peak memory and runtime and the bundle's bytes read.
 
-Finalization reports local JSONL capture, configured upload, run bundle/evaluation,
+Finalization reports local JSONL capture, configured upload, run bundle,
 and public installation separately. Capture and upload run last, so a record's
 outcome is the run's final one: a run that bundle integrity or public installation
 fails is recorded as failed, and nothing is stored or uploaded before that failure.
-Valid frozen analysis can be archived with explicitly unavailable live-source
-quality (null metrics and an unavailable diagnostic); a valid operational workspace can still supply
-quality independently of public-source availability when its current Git routing
-matches the captured worktree and common directories. Genuine evaluation or
-integrity failures continue to abort the run bundle. Body failures
-and cancellation remain primary when finalization also fails.
+Body failures and cancellation remain primary when finalization also fails.
 
 Pass generated model inputs through exact sanctioned paths or bounded inline
 contents; private storage is discovery isolation, not an OS sandbox. Never broaden
 read roots or reconstruct public paths. Explicit `--trajectory` receives a copy of the
 root evidence document; an external path supports live atomic updates; other explicit exports wait for finalization.
-Archive indexes require the current complete schema or an empty index; preserve
-unsupported indexes and use a fresh directory.
 
 ### Run bundle destination
 
-A finalized run bundle (evidence, review output, artifacts, manifest and evaluation)
-has exactly one destination. With `--dump-artifacts DIR` it is assembled in the
-session's private stage and merged into DIR, preserving unrelated files, instead of
-the local archive: no `~/.daydream/archive/` entry or index row is created, the
-manifest's `archive_path` is empty, and `--no-archive` is redundant. Otherwise it is
-installed under `~/.daydream/archive/` unless `--no-archive`. A failed assembly leaves
-nothing partial in either destination; integrity failures and a dump stage that cannot
+A run bundle (evidence documents, diff, review output, deep artifacts, recommended
+patch and findings) is written only with `--dump-artifacts DIR`: it is assembled in the
+session's private stage and merged into DIR, preserving unrelated files. A failed
+assembly leaves nothing partial in DIR; integrity failures and a dump stage that cannot
 be emptied stop publication, and other failures are reported without stopping it.
 Dumps preserve assembled bytes, including sensitive/binary content; publication
 scanning is independent.

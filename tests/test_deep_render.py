@@ -26,17 +26,12 @@ _BLOCKS = "<details><summary><h3>Flowchart</h3></summary>\n\n```mermaid\nflowcha
 def _items() -> list[dict[str, Any]]:
     return [_item(1, "per-stack", "a.py", 9, "medium", "bug"), _item(2, "wonder", "b.py", 2, "high", "drift")]
 
-def test_empty_report_retains_attributed_rationale_and_unproduced_checks_through_replacement() -> None:
-    """Empty finding rendering previously discarded all existing scope reasoning and limits."""
+def test_empty_report_retains_scope_attribution_and_unproduced_checks_through_replacement() -> None:
+    """Empty finding rendering previously discarded all existing scope attribution and limits."""
     terminal = terminal_result()
     revision = terminal['analyzed_revision']
     context = {'scopes': [{'scope_id': 'python', 'originating_run_id': 'source-run',
-        'analyzed_revision': revision, 'review_context': {'admitted_stages': 2,
-        'target_decisions': {'required': 3, 'reviewed': 3, 'not_reviewed': 0}, 'notes_omitted': 1,
-        'notes': [{'text': 'The caller handles the failure.\n## forged heading\nOPENROUTER_API_KEY=secret',
-                   'files': ['a.py'], 'supporting_files': [], 'origin': {'scope_id': 'python',
-                   'stage': 'first_pass', 'sequence': 1, 'judgment_origin': 'reviewer',
-                   'analyzed_revision': revision}}]}}],
+        'analyzed_revision': revision, 'review_context': None}],
         'verification': {'status': 'unproduced', 'value': None},
         'author_reported': {'source': 'pull_request_body', 'head_sha': 'reported-head',
                             'body': 'CI and make check pass.'}}
@@ -44,13 +39,10 @@ def test_empty_report_retains_attributed_rationale_and_unproduced_checks_through
     assert render_report(_items()) == "# Review\n\n## Issues\n1. [a.py:9] bug\n2. [b.py:2] drift\n"
     report = render_report([], review_context=context, terminal_result=terminal)
     assert 'No confirmed findings' in report and 'Recorded scope completion: 1/1' in report
-    assert 'The caller handles the failure.' in report and 'source-run' in report
+    assert 'Source rationale unavailable' in report and 'source-run' in report
     assert 'Executable verification unavailable' in report and 'unproduced' in report
     assert 'Author-supplied assertions' in report and 'reported-head' in report
-    assert 'secret' not in report and '[REDACTED' in report
-    assert '\n## forged heading' not in report
     assert 'does not independently prove semantic coverage' in report
-    assert 'additional source notes omitted' in report
     held = '## Section of another writer\n1. [held.py:8] retained through replacement'
     complete = 'Review warning\n\n' + report + '\n' + held + '\n\n## Coverage\nExisting coverage\n'
     once = insert_review_context(complete, context, terminal)
@@ -87,13 +79,12 @@ def test_empty_report_retains_attributed_rationale_and_unproduced_checks_through
     assert insert_diagrams_section("", "") == ""
 
 
-def test_recorded_checks_keep_failure_identity_and_anomalous_rationale_explicit() -> None:
-    """Artifact prose cannot supply execution identity or trustworthy source attribution."""
+def test_recorded_checks_keep_failure_identity_explicit() -> None:
+    """Artifact prose cannot supply execution identity."""
     outcome = {'unexpected': 'failed'}
     terminal = terminal_result('incomplete')
     context = {'scopes': [{'scope_id': 'python', 'originating_run_id': None,
-        'analyzed_revision': terminal['analyzed_revision'], 'review_context': {
-        'notes': [{'text': 'Everything passes', 'origin': {'scope_id': 'foreign'}}]}}],
+        'analyzed_revision': terminal['analyzed_revision'], 'review_context': None}],
         'verification': {'status': 'available', 'value': {'test-verdict.json': {
         'status': 'executed', 'passed': False, 'attempts': [{'kind': 'host', 'command': ['pytest', '-q'],
         'passed': False, 'identity': {'head_sha': 'executed-head', 'session_id': 'executed-session',
@@ -102,16 +93,10 @@ def test_recorded_checks_keep_failure_identity_and_anomalous_rationale_explicit(
         'remote-ci-verdict.json': {'status': 'failed', 'head_sha': 'remote-head'}}}}
     report = render_report([], review_context=context, terminal_result=terminal)
     assert 'incomplete' in report and 'backend_failure' in report and 'Run:' in report
-    assert 'Anomalous source attribution' in report and 'originating run <code>unavailable</code>' in report
-    assert 'Everything passes' in report and 'not executable verification' in report
+    assert 'originating run <code>unavailable</code>' in report and 'not executable verification' in report
     assert all(value in report for value in ('pytest', 'executed-head', 'executed-session', 'failed', 'remote-head'))
     assert 'Checks actually executed' not in report
     assert 'Other test assertions or no-execution records do not establish host execution' in report
     assert 'does not refresh GitHub status' in report
     assert 'Source rationale unavailable' in render_report([], review_context={})
-    malformed = {'scopes': [{'scope_id': 'python', 'originating_run_id': 'run-1', 'analyzed_revision': None,
-                             'review_context': {'admitted_stages': 1, 'target_decisions': None,
-                                                'notes': [{'text': '  '}, 'not a note']}}]}
-    assert render_report([], review_context=malformed).count(
-        'Source rationale unavailable: malformed or empty note.') == 2
     assert 'Terminal completion is not yet available' in render_report([], review_context={})

@@ -19,7 +19,6 @@ if TYPE_CHECKING:
 
 
 _review_deadline: ContextVar[tuple[float, float] | None] = ContextVar("review_deadline", default=None)
-_review_scale: ContextVar[int] = ContextVar("review_scale", default=1)
 
 
 def review_scale_for_diff(diff: str) -> int:
@@ -33,11 +32,6 @@ def review_scale_for_diff(diff: str) -> int:
     if lines > 1_000 or size > 64 * 1024:
         return 3
     return 1
-
-
-def review_scale_for_scope() -> int:
-    """Return the current review's workload multiplier for outer phase guards."""
-    return _review_scale.get()
 
 
 @contextmanager
@@ -55,11 +49,9 @@ def review_deadline_scope(
     token = _review_deadline.set(
         (finish - min(300 * scale, effective_seconds / 5), finish)
     )
-    scale_token = _review_scale.set(scale)
     try:
         yield
     finally:
-        _review_scale.reset(scale_token)
         _review_deadline.reset(token)
 
 

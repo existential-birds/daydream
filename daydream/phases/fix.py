@@ -16,11 +16,7 @@ from daydream.fix_footprint import AuthorizedFixFootprint
 from daydream.generated_files import (
     GENERATED_FILES_PROMPT_RULE,
 )
-from daydream.phases.inputs import _pointer_dir, _prepare_existing_phase_inputs, _recipe_for_work, append_extended_facts
-from daydream.phases.review_prompts import _exploration_pointer
-from daydream.prompt_budget import (
-    PreparedSanctionedInputs,
-)
+from daydream.phases.inputs import _recipe_for_work, append_extended_facts
 from daydream.repository_paths import (
     git_observed_path_is_confined,
 )
@@ -207,70 +203,6 @@ def _item_evidence(item: dict[str, Any]) -> str:
     return str(item.get("evidence", "") or "")
 
 
-def _repo_relative_path(repo: Path, value: str) -> str:
-    """Normalize absolute and relative file references to a common repository-relative form.
-
-    Paths outside repo remain normpath-normalized without being treated as confined.
-    """
-    if not value:
-        return value
-    p = Path(value)
-    try:
-        anchored = p if p.is_absolute() else repo / p
-        return anchored.resolve().relative_to(repo.resolve()).as_posix()
-    except (ValueError, OSError):
-        return p.as_posix()
-
-
-def _parse_test_map(test_map_path: Path | None, repo: Path) -> dict[str, str]:
-    """Normalize test/source references once; missing or malformed hints become an empty map."""
-    if test_map_path is None:
-        return {}
-    try:
-        data = json.loads(test_map_path.read_text())
-        mappings = data["test_mapping"]
-        if not isinstance(mappings, list):
-            raise TypeError("test_mapping must be a list")
-        return {
-            _repo_relative_path(repo, str(row["test_file"])): _repo_relative_path(repo, str(row["source_file"]))
-            for row in mappings
-            if isinstance(row, dict) and row.get("test_file") and row.get("source_file")
-        }
-    except (OSError, ValueError, KeyError, TypeError):
-        return {}
-
-
-def _build_test_map_hints(
-    items: list[dict[str, Any]], test_map: dict[str, str] | None, repo: Path
-) -> str:
-    """Look up normalized finding paths in the fan-out's once-parsed test/source map."""
-    if not test_map:
-        return ""
-    hints = []
-    for item in items:
-        source_file = test_map.get(_repo_relative_path(repo, item["file"]))
-        if source_file is None:
-            continue
-        hints.append(
-            f"This test covers {source_file} — read it to understand the expected behavior."
-        )
-    return "\n" + "\n".join(hints) if hints else ""
-
-
-def _prepare_fix_inputs(
-    backend: Backend, work: WorkContext, exploration_dir: Path | None
-) -> tuple[PreparedSanctionedInputs | None, Path | None]:
-    """Prepare the exploration index input and the remaining prompt pointer."""
-    index = None if exploration_dir is None else exploration_dir / "affected_files.md"
-    if index is not None and not index.is_file():
-        index = None
-    pointer = None if index is None else exploration_dir
-    prepared = _prepare_existing_phase_inputs(backend, work, {"exploration-affected-files": index})
-    if prepared is None:
-        return None, pointer
-    return prepared, _pointer_dir(prepared, pointer)
-
-
 def _build_verifier_suffix(item: dict[str, Any]) -> str:
     """Render advisory recommendation verdicts and prior-round fix verdicts identically.
 
@@ -385,8 +317,6 @@ async def phase_fix(
     edit_scope: frozenset[str] | None = None,
     read_scope: frozenset[str] | None = None,
     console_lock: anyio.Lock | None = None,
-    exploration_dir: Path | None = None,
-    test_map: dict[str, str] | None = None,
     deadline: float | None = None,
 ) -> StopRecord | None:
     """Fix one finding or a footprint group in one turn whose wall allowance scales with its size."""
@@ -408,11 +338,8 @@ async def phase_fix(
             f"Fix these {count} issues in {file_ref}:\n{findings}\n"
             "Make the minimal changes needed to address ALL of the above findings in one coherent patch. "
         )
-    sanctioned_inputs, pointer_dir = _prepare_fix_inputs(backend, work, exploration_dir)
     prompt += _FIX_GUARDRAILS
     prompt += _build_fix_scope_clause(edit_scope, read_scope)
-    prompt += _exploration_pointer(pointer_dir, fixer=True)
-    prompt += _build_test_map_hints(items, test_map, work.repo)
     for number, item in enumerate(items, 1):
         guidance = _build_verifier_suffix(item)
         if guidance:
@@ -427,7 +354,6 @@ async def phase_fix(
         phase=DaydreamPhase.FIX,
         budget=BudgetLedger("fix", wall_s=phase_config.DEFAULT_WALL_BUDGET_S * count, deadline=deadline),
         progress_callback=_console_progress_callback(console_lock),
-        sanctioned_inputs=sanctioned_inputs,
     )
     if count > 1 and stop is not None:
         raise RuntimeError(

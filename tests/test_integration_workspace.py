@@ -48,7 +48,7 @@ async def test_local_review_pins_remote_preferred_base_without_upstream(
     backend = StubBackend(repo)
     monkeypatch.setattr("daydream.runner.create_backend", lambda *args, **kwargs: backend)
     before = tracked_source_state(repo)
-    config = RunConfig(target=str(repo), output_mode="review", non_interactive=True, archive=False, branch="feature")
+    config = RunConfig(target=str(repo), output_mode="review", non_interactive=True, branch="feature")
 
     assert await runner.run(config) == 0
 

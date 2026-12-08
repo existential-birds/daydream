@@ -1,24 +1,8 @@
-"""Public immutable identity and trajectory inputs for run archiving."""
+"""Immutable run identity frozen before model execution and recorded in dataset provenance."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
-
-from daydream.trajectory import DaydreamRunFlow
-
-if TYPE_CHECKING:
-    from daydream.trajectory import RunWriteSnapshot
-
-
-@dataclass(frozen=True)
-class ArchiveRecorderProvenance:
-    """Immutable recorder identity recovered from one frozen root document."""
-
-    session_id: str
-    run_flow: DaydreamRunFlow
-    pr_number: int | None
-    pr_repo: str | None
 
 
 @dataclass(frozen=True)
@@ -44,7 +28,7 @@ class RunProfileIdentity:
 
 @dataclass(frozen=True)
 class ManifestRunIdentity:
-    """Effective non-recorder identity serialized in a run manifest."""
+    """Effective non-recorder identity recorded as a run's effective configuration."""
 
     backend: str
     review_backend: str | None
@@ -56,18 +40,7 @@ class ManifestRunIdentity:
     phases: RunPhaseCapabilities
 
 
-@dataclass(frozen=True)
-class ArchiveRunSnapshot:
-    """Joined immutable inputs for one archive finalization."""
-
-    recorder_provenance: ArchiveRecorderProvenance
-    identity: ManifestRunIdentity
-    trajectories: RunWriteSnapshot
-
-
 __all__ = [
-    "ArchiveRecorderProvenance",
-    "ArchiveRunSnapshot",
     "ManifestRunIdentity",
     "RunPhaseCapabilities",
     "RunProfileIdentity",

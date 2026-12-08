@@ -10,7 +10,6 @@ from typing import Any
 import pytest
 
 from daydream import git_ops
-from daydream.archive.pipeline import derive_phase_states, derive_pipeline_status
 from daydream.deep.fix_state import EvidenceKey
 from daydream.deep.fix_steps import (
     _authorize_final_red_override,
@@ -209,11 +208,6 @@ async def test_post_heal_actionable_verifier_stops_without_test_or_stage(
     assert failure["session_id"] == state.session_id
     assert "actionable" in failure["reason"]
 
-    phase_states = derive_phase_states(ctx.work.repo, phase_events=[], session_id=state.session_id)
-    assert phase_states["fix"]["status"] == "failed"
-    assert phase_states["test"]["status"] == "failed"
-    assert derive_pipeline_status("complete", None, phase_states, runs_fix=True, runs_test=True) == "failed"
-
 @pytest.mark.parametrize("terminal_mode", ["exception"])
 async def test_terminal_red_after_heal_restores_unrelated_and_protected_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal_mode: str
@@ -293,11 +287,6 @@ async def test_stabilization_stops_after_two_passes_without_third_or_heal(
     assert test_calls == 1
     assert state.latest_retained is None
     assert (ctx.data["dd"] / "stabilization-failed.json").is_file()
-
-    phase_states = derive_phase_states(ctx.work.repo, phase_events=[], session_id=state.session_id)
-    assert phase_states["fix"]["status"] == "failed"
-    assert phase_states["test"]["status"] == "failed"
-    assert derive_pipeline_status("complete", None, phase_states, runs_fix=True, runs_test=True) == "failed"
 
     admitted = replace(stale, passed=True, input_tree_key=snapshot.tree_key, output_tree_key=snapshot.tree_key,
                        command_source="admitted")

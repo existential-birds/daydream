@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 from daydream.pr_review import PRInfo
-from daydream.review_profile import ResolvedProfile, build_default_profile
+from daydream.review_profile import build_default_profile
 
 
 def sample_pr() -> PRInfo:
@@ -17,22 +15,3 @@ def sample_pr() -> PRInfo:
 
 def default_strategy(stage: str) -> str:
     return build_default_profile().strategies[stage].content
-
-
-def exploration_strategies() -> dict[str, str]:
-    """Return the default profile's exploration.* strategy content by key."""
-    return {name: value.content
-        for name, value in build_default_profile().strategies.items()
-        if name.startswith("exploration.")
-    }
-
-
-def independent_exploration_profile(resolved: ResolvedProfile | None = None,) -> ResolvedProfile:
-    """Request model exploration when testing specialist dispatch and lifecycle."""
-    profile = resolved.profile if resolved is not None else build_default_profile()
-    strategies = dict(profile.strategies)
-    key = "exploration.dependency_trace"
-    strategies[key] = replace(
-        strategies[key], content=strategies[key].content + "\nCustom dependency exploration policy.",
-    )
-    return ResolvedProfile(profile=replace(profile, strategies=strategies), source_kind="test")

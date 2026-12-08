@@ -269,7 +269,7 @@ def branch_statement_lines(language_id: str, source: bytes) -> list[int]:
 
     Count condition-bearing heads, excluding else clauses. Switch-like containers
     count only when they own no cases; otherwise count their cases. Nested
-    containers apply this rule independently. Unsafe parser versions still raise."""
+    containers apply this rule independently."""
     branch_types = BRANCH_NODE_TYPES.get(language_id)
     if branch_types is None:
         return []
@@ -323,7 +323,7 @@ def is_executable_statement_line(
     """Whether a 1-based line starts a statement, including function heads.
 
     Bare strings cannot ground actions. Unknown languages, unavailable parsers,
-    and parse failures return False; unsafe parser versions still raise."""
+    and parse failures return False."""
     statement_types = EXECUTABLE_STATEMENT_NODE_TYPES.get(language_id or "")
     parser = get_parser(language_id) if language_id else None
     if statement_types is None or parser is None:
@@ -344,7 +344,7 @@ def is_branch_line(language_id: str | None, source: bytes, line: int) -> bool:
     """Whether a 1-based line opens a branch, including switch container heads.
 
     Unlike branch counts, membership includes both containers and cases. Unknown
-    or failed parsers use a keyword fallback; unsafe parser versions still raise."""
+    or failed parsers use a keyword fallback."""
     branch_types = BRANCH_NODE_TYPES.get(language_id or "")
     parser = get_parser(language_id) if language_id else None
     if branch_types is None or parser is None:
@@ -363,7 +363,7 @@ def is_terminal_line(language_id: str | None, source: bytes, line: int) -> bool:
     """Whether a 1-based line returns, raises, or calls an exit/panic function.
 
     Calls and Rust macros require exact terminal names. Unknown or failed parsers
-    use a keyword fallback; unsafe parser versions still raise."""
+    use a keyword fallback."""
     terminal_types = TERMINAL_NODE_TYPES.get(language_id or "")
     parser = get_parser(language_id) if language_id else None
     if terminal_types is None or parser is None:

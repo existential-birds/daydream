@@ -8,7 +8,7 @@ a model and never changes what it summarizes. A value that was not recorded is
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import jsonschema
@@ -21,10 +21,12 @@ from daydream.retry_policy import FailureClass
 from daydream.review_budget import BUDGET_REASON_CODES
 from daydream.review_result import TERMINAL_RESULT_SCHEMA
 from daydream.run_config import RunConfig, resolved_phase_settings
-from daydream.trajectory.timing import phase_wall_seconds
-from daydream.trajectory.types import DaydreamPhase
+from daydream.timeutil import parse_iso_timestamp
+from daydream.trajectory.types import DaydreamPhase, LifecycleStatus
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from daydream.trajectory.recorder import EvidenceRecorder
 
 SUMMARY_VERSION = 1
@@ -35,6 +37,43 @@ _COUNT = {"type": ["integer", "null"], "minimum": 0}
 _AMOUNT = {"type": ["number", "null"], "minimum": 0}
 # Recorded settings are copied as they are: a profile without a name records an empty one.
 _TEXT = {"type": ["string", "null"]}
+
+
+def _phase_intervals(events: Iterable[Any], phase: str) -> list[tuple[datetime, datetime]]:
+    """Pair each identified scope's single ``phase_start`` with its single well-formed ``phase_end``."""
+    statuses = {status.value for status in LifecycleStatus}
+    pairs: dict[tuple[str, str], dict[str, list[datetime]]] = {}
+    for event in events:
+        if not isinstance(event, dict) or event.get("phase") != phase:
+            continue
+        kind, session_id, scope_id = event.get("event"), event.get("session_id"), event.get("scope_id")
+        if (kind not in {"phase_start", "phase_end"} or not isinstance(session_id, str) or not session_id
+                or not isinstance(scope_id, str) or not scope_id
+                or (kind == "phase_end" and event.get("status") not in statuses)):
+            continue
+        bucket = pairs.setdefault((session_id, scope_id), {"phase_start": [], "phase_end": []})
+        try:
+            bucket[kind].append(parse_iso_timestamp(event["timestamp"]))
+        except (AttributeError, KeyError, ValueError):
+            continue  # A malformed timestamp leaves the scope unpaired.
+    return [(pair["phase_start"][0], pair["phase_end"][0]) for pair in pairs.values()
+            if len(pair["phase_start"]) == len(pair["phase_end"]) == 1
+            and pair["phase_start"][0] <= pair["phase_end"][0]]
+
+
+def phase_wall_seconds(events: Iterable[Any], phase: str) -> float | None:
+    """Seconds covered by the union of *phase*'s closed intervals in live phase events; ``None`` without one."""
+    total, current = 0.0, None
+    for start, end in sorted(_phase_intervals(events, phase)):
+        if current is not None and start <= current[1]:
+            current = (current[0], max(current[1], end))
+            continue
+        if current is not None:
+            total += (current[1] - current[0]).total_seconds()
+        current = (start, end)
+    if current is None:
+        return None
+    return round(total + (current[1] - current[0]).total_seconds(), 3)
 
 
 def _by_reason(reasons: list[str]) -> dict[str, Any]:

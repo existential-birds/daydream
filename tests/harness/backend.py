@@ -85,17 +85,17 @@ class ScriptedBackend:
 
     async def execute(
         self, cwd: Path, prompt: str, output_schema: dict[str, Any] | None = None, continuation: Any = None,
-        agents: Any = None, read_only: bool = False, persist_session: bool = True,
+        read_only: bool = False, persist_session: bool = True,
     ) -> AsyncGenerator[AgentEvent, None]:
         self.calls.append({"cwd": cwd, "prompt": prompt, "output_schema": output_schema, "continuation": continuation,
-                "agents": agents, "read_only": read_only, "persist_session": persist_session,
+                "read_only": read_only, "persist_session": persist_session,
             }
         )
         index = min(len(self.calls) - 1, len(self._script) - 1)
         responded: Any = None
         if self._responder is not None:
             responded = self._responder(
-                cwd, prompt, output_schema, continuation, agents, read_only, persist_session
+                cwd, prompt, output_schema, continuation, read_only, persist_session
             )
             if inspect.isawaitable(responded):
                 responded = await responded

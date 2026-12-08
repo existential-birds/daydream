@@ -5,14 +5,14 @@ A standalone ``EvidenceRecorder`` receives synthetic backend events, with no mod
 plus ``--root-invocations`` root invocations. Each scenario runs in a fresh subprocess.
 Per stage it reports the tracemalloc peak above the stage's starting allocation (Python
 heap), the kernel RSS high-water delta (``/proc/self/clear_refs``; includes native
-pydantic-core buffers), bytes read (``/proc/self/io`` rchar; the table prints the archive
+pydantic-core buffers), bytes read (``/proc/self/io`` rchar; the table prints the bundle
 stage's) and seconds:
 
 - ``record``: recording every event, appending evidence as each invocation finishes;
 - ``write``: the root's seal on recorder exit (and the snapshot callback);
 - ``runinfo``: ``render_live_run_info`` while the recorder is live;
 - ``summarize``: ``render_run_info_block`` over the written run directory (``daydream summarize``);
-- ``archive``: ``finalize_archive_run`` with archive and evaluation enabled;
+- ``bundle``: ``write_run_bundle``, the ``--dump-artifacts`` projection of the frozen run;
 - ``capture``: ``capture_run_record`` (trajectory evidence only; no review sidecars).
 
 RSS and bytes read need Linux ``/proc`` and read 0 elsewhere. After:
@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import resource
 import subprocess
 import sys
@@ -39,7 +38,7 @@ from typing import Any
 
 MIB = 1024 * 1024
 SESSION = "0d1714aa-0000-4000-8000-000000000000"
-STAGES = ("record", "write", "runinfo", "summarize", "archive", "capture")
+STAGES = ("record", "write", "runinfo", "summarize", "bundle", "capture")
 
 
 PROC = Path("/proc/self")
@@ -91,27 +90,24 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
     import anyio
 
     # Import lazily loaded consumers up front so stage figures exclude module loading.
-    import daydream.archive.provenance  # noqa: F401
     import daydream.dataset  # noqa: F401
-    import daydream.deep.dedup  # noqa: F401
-    import daydream.eval.analyzer  # noqa: F401
     import daydream.git_ops.immutable  # noqa: F401
     import daydream.immutable_review  # noqa: F401
+    import daydream.producer_provenance  # noqa: F401
     import daydream.retry_policy  # noqa: F401
-    from daydream.archive import finalize_archive_run, get_archive_dir
-    from daydream.archive.manifest import archive_recorder_provenance_from_snapshot
     from daydream.artifact_visibility import ArtifactEvidenceProvenance, ArtifactTreeSnapshot, manifest_tree
     from daydream.dataset_capture import capture_run_record
-    from daydream.eval.analyzer import collect_trajectory_paths
     from daydream.pr_comment_renderer import render_run_info_block
     from daydream.pr_run_info import LiveRunInfoSource, render_live_run_info
+    from daydream.run_bundle import write_run_bundle
     from daydream.run_config import RunConfig
-    from daydream.run_snapshot import ArchiveRunSnapshot, ManifestRunIdentity, RunPhaseCapabilities
     from daydream.trajectory import (
         DOCUMENT_SUFFIX,
+        RUN_DOCUMENT_NAME,
         DaydreamPhase,
         DaydreamRunFlow,
         EvidenceRecorder,
+        collect_trajectory_paths,
         default_trajectory_path,
     )
     from daydream.trajectory.scopes import fork_scope, invocation_scope
@@ -157,24 +153,18 @@ def _scenario(forks: int, body_kb: int, turns: int, root_invocations: int) -> di
         with Stage(result, "summarize"):
             render_run_info_block(collect_trajectory_paths(default_trajectory_path(frozen, SESSION).parent))
         (tmp / "source").mkdir()
-        identity = ManifestRunIdentity(
-            backend="claude", review_backend=None, review_model=None, fix_backend=None, test_backend=None,
-            review_only=True, profile=None,
-            phases=RunPhaseCapabilities(merge=True, fix=False, test=False, push=False, remote_ci=False),
-        )
-        provenance = archive_recorder_provenance_from_snapshot(write_snapshot=final, run_flow=DaydreamRunFlow.DEEP)
-        with Stage(result, "archive"):
-            finalize_archive_run(
-                run=ArchiveRunSnapshot(provenance, identity, final),
-                artifacts=ArtifactTreeSnapshot(SESSION, "workspace", frozen, manifest_tree(frozen), ()),
-                artifact_provenance=ArtifactEvidenceProvenance("workspace", SESSION, tmp / "source", tmp / "live"),
-                config=RunConfig(target=str(frozen), archive=True, run_eval=True), work=None,
+        artifacts = ArtifactTreeSnapshot(SESSION, "workspace", frozen, manifest_tree(frozen), ())
+        bundle = tmp / "bundle"
+        with Stage(result, "bundle"):
+            write_run_bundle(
+                bundle, artifacts=artifacts,
+                provenance=ArtifactEvidenceProvenance("workspace", SESSION, tmp / "source", tmp / "live"),
+                trajectories=final, run_flow=DaydreamRunFlow.DEEP,
             )
-        assert (get_archive_dir() / "runs" / SESSION / "manifest.json").is_file()
+        assert (bundle / RUN_DOCUMENT_NAME).is_file()
         # identity=None skips review sidecars; a captured source supplies the final head without Git.
         work = SimpleNamespace(source=tmp / "source", repo=tmp / "source", head_sha="0" * 40, head_branch="main",
                                base_branch="main", captured_source=SimpleNamespace(source_id=None))
-        artifacts = ArtifactTreeSnapshot(SESSION, "workspace", frozen, manifest_tree(frozen), ())
         with Stage(result, "capture"):
             capture_run_record(
                 artifacts=artifacts, artifact_session=SimpleNamespace(code_workspace=None),  # type: ignore[arg-type]
@@ -202,13 +192,11 @@ def main() -> None:
         assert store_defaults is not None
         store_defaults["max_record_bytes"] = 1 << 34  # admit every scenario
         forks, body_kb = args.scenario
-        with tempfile.TemporaryDirectory() as archive:
-            os.environ["DAYDREAM_ARCHIVE_DIR"] = archive
-            print(json.dumps(_scenario(forks, body_kb, args.turns, args.root_invocations)))
+        print(json.dumps(_scenario(forks, body_kb, args.turns, args.root_invocations)))
         return
     header = ["forks", "body KB", "docs", "run MiB", "largest MiB"]
     header += [f"{stage} {kind}" for stage in STAGES for kind in ("peak MiB", "RSS MiB", "s")]
-    header += ["record CPU s", "archive read MiB", "maxrss MiB"]
+    header += ["record CPU s", "bundle read MiB", "maxrss MiB"]
     print("| " + " | ".join(header) + " |")
     print("|" + "---|" * len(header))
     for body_kb in args.body_kb:
@@ -223,7 +211,7 @@ def main() -> None:
                      f"{row['largest_mib']:.2f}"]
             for stage in STAGES:
                 cells += [f"{row[stage + '_peak']:.2f}", f"{row[stage + '_rss']:.1f}", f"{row[stage + '_s']:.3f}"]
-            cells += [f"{row['record_cpu_s']:.3f}", f"{row['archive_read']:.2f}", f"{row['maxrss']:.1f}"]
+            cells += [f"{row['record_cpu_s']:.3f}", f"{row['bundle_read']:.2f}", f"{row['maxrss']:.1f}"]
             print("| " + " | ".join(cells) + " |")
 
 

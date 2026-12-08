@@ -56,8 +56,8 @@ sys.modules["claude_agent_sdk"] = None
 # Codex serves host tools over MCP only for an invocation that carries them.
 sys.modules["mcp"] = sys.modules["uvicorn"] = None
 # ATIF export is benchmark-only: recording and every evidence consumer must run without it.
-sys.modules["daydream.benchmarks"] = sys.modules["harbor"] = None
-ADAPTERS = {f"daydream.backends.{name}" for name in ("antigravity", "claude", "codex", "pi", "osprey")}
+sys.modules["tools.harbor_export"] = sys.modules["harbor"] = None
+ADAPTERS = {f"daydream.backends.{name}" for name in ("antigravity", "claude", "codex", "pi")}
 
 def loaded():
     return ADAPTERS & set(sys.modules)
@@ -82,7 +82,7 @@ from daydream.runner import _load_selected_adapters, _resolve_backend, run
 
 target = Path(sys.argv[1])
 backends = {}
-for name in ("codex", "antigravity", "osprey", "pi"):
+for name in ("codex", "antigravity", "pi"):
     before = loaded()
     # Run start loads what a Codex run with this review override can select, and nothing else.
     config = RunConfig(target=str(target), backend="codex", review_backend=name, review_model="fixture-model")
@@ -110,8 +110,8 @@ async def run_pi():
 asyncio.run(run_pi())
 assert sys.modules["daydream.host_tools_server"] is None
 
-import daydream.archive.finalize, daydream.committed_review, daydream.dataset_capture  # noqa: E401
-import daydream.eval.analyzer, daydream.pr_run_info, daydream.summarize  # noqa: E401
+import daydream.committed_review, daydream.dataset_capture, daydream.run_bundle  # noqa: E401
+import daydream.eval.quality, daydream.pr_run_info, daydream.summarize  # noqa: E401
 from daydream.trajectory import DaydreamPhase, DaydreamRunFlow, EvidenceRecorder, default_trajectory_path
 
 async def record():

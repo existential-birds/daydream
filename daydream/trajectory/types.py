@@ -135,8 +135,8 @@ class TrajectoryDocumentSnapshot(_TrajectoryDocument):
 class TrajectoryDocumentReference(_TrajectoryDocument):
     """A prefix of an append-only evidence file: identity, logical and private paths, size, digest.
 
-    ``path`` is the recorder's logical document path (its file name names archive
-    and analyzer entries); ``private_path`` is the private file actually written
+    ``path`` is the recorder's logical document path (its file name names bundle
+    entries); ``private_path`` is the private file actually written
     or its frozen copy. The reference covers the file's first ``size`` bytes, so a
     snapshot taken while a document is still being written stays valid as the
     file grows; a changed prefix is an integrity error."""

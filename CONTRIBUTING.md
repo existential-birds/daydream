@@ -19,7 +19,7 @@ Verify these prerequisites before running the local gate:
 - **Claude Code CLI** ([claude.ai/code](https://claude.ai/code)) — the default review backend for running Daydream; the gate does not need it
 
 `make install` only provisions Python dependencies. Backend CLIs (`gh`, Pi, Codex,
-Osprey, Antigravity's `agy`) are feature-specific; the gate needs none of them.
+Antigravity's `agy`) are feature-specific; the gate needs none of them.
 
 ## Setup
 
@@ -127,8 +127,8 @@ select the operator's dataset or credentials. Production defaults are unchanged.
 ## Conventions
 
 - **Ruff, complexity, boundaries & AST ratchets** — rules, complexity caps, and import contracts live in [pyproject.toml](pyproject.toml) and `scripts/check_architecture.py`; pre-existing debt is grandfathered in shrinking baselines (`scripts/ruff_legacy_baseline.toml`, `complexipy-snapshot.json`, `scripts/architecture_baseline.json`). After removing legacy debt, run `uv run python scripts/check_architecture.py --shrink-baseline`.
-  `daydream/benchmarks/atif/**` is lint-exempt as vendored Harbor code (see
-  [daydream/benchmarks/atif/NOTICE](daydream/benchmarks/atif/NOTICE)); make only mechanical edits
+  `tools/harbor_export/atif/**` is vendored Harbor code outside the lint and type-check paths (see
+  [tools/harbor_export/atif/NOTICE](tools/harbor_export/atif/NOTICE)); make only mechanical edits
   there.
 - **mypy** — configured in `[tool.mypy]` in [pyproject.toml](pyproject.toml), run over the `make typecheck` paths.
 - **Dependencies** — declared in `pyproject.toml`; keep `uv.lock` in sync (`uv
