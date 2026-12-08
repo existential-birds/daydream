@@ -1,12 +1,16 @@
-"""Lenient Pydantic primitives shared by the CLI adapters' native wire models."""
+"""Lenient Pydantic wire primitives and private files shared by the CLI adapters."""
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, TypeVar
 
 from pydantic import BaseModel, ConfigDict, ValidationError, WrapValidator
 
 if TYPE_CHECKING:
+    from contextlib import AsyncExitStack
+
     from pydantic import ValidatorFunctionWrapHandler
 
 T = TypeVar("T")
@@ -27,3 +31,12 @@ class Wire(BaseModel):
     """A frozen, non-coercing view of one native record; unknown native keys are ignored."""
 
     model_config = ConfigDict(strict=True, frozen=True)
+
+
+def private_file(stack: AsyncExitStack, text: str, *, prefix: str, suffix: str) -> Path:
+    """A closed private UTF-8 file removed when *stack* closes."""
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix=prefix, suffix=suffix, delete=False) as handle:
+        handle.write(text)
+    path = Path(handle.name).absolute()
+    stack.callback(path.unlink, missing_ok=True)
+    return path

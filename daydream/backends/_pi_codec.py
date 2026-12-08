@@ -13,19 +13,9 @@ import time
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, replace
-from typing import TYPE_CHECKING, Annotated, Literal, Self
+from typing import TYPE_CHECKING
 
-from pydantic import (
-    AfterValidator,
-    AliasChoices,
-    BeforeValidator,
-    Field,
-    JsonValue,
-    StringConstraints,
-    TypeAdapter,
-    ValidationError,
-    model_validator,
-)
+from pydantic import JsonValue, ValidationError
 
 from daydream import clock, host_tools as host_policy
 from daydream.backends import (
@@ -44,12 +34,31 @@ from daydream.backends import (
     TurnEndEvent,
     UsageEvent,
 )
+from daydream.backends._pi_wire import (
+    EVENT,
+    Bare,
+    Compaction,
+    CompactionResult,
+    HostEvent,
+    Message,
+    MessageEvent,
+    PiEvent,
+    ProviderRequest,
+    ProviderResponse,
+    Response,
+    StreamMetaEvent,
+    SystemPrompt,
+    ToolEvent,
+    Usage,
+    WireState,
+    tool_details,
+    tool_duration,
+    tool_output,
+)
 from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, process_exit_message
 from daydream.backends.lifecycle import current_lifecycle
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
-from daydream.backends.wire import Soft, Wire
 from daydream.clock import now_iso
-from daydream.diagnostics import has_unicode_controls
 from daydream.redaction import redact_structured_text, scrub_literals
 from daydream.retry import decode_retry_seconds, message_category
 from daydream.review_budget import BudgetExhausted
@@ -62,208 +71,6 @@ if TYPE_CHECKING:
 
 _MAX_PAYLOAD_BYTES = 128 * 1024
 _PEM = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
-_INT64_MAX = 2**63 - 1
-_HEADERS = frozenset({
-    "x-request-id", "request-id", "x-amzn-requestid", "x-amz-request-id", "cf-ray", "retry-after", "retry-after-ms",
-    "x-openrouter-provider", "x-provider", "x-upstream-provider", "x-served-by", "x-model",
-    "x-ratelimit-remaining-requests", "x-ratelimit-remaining-tokens", "openai-processing-ms",
-    "x-envoy-upstream-service-time",
-})
-_ROUTING_HEADERS = ("x-openrouter-provider", "x-upstream-provider", "x-provider", "x-served-by")
-_ROLLOUT = ("prompt_token_ids", "token_ids", "logprobs", "truncated")
-_STREAM_DELTAS = ("text_delta", "thinking_delta", "toolcall_delta")
-
-
-def _plain(value: str) -> str:
-    if has_unicode_controls(value):
-        raise ValueError("control characters")
-    return value
-
-
-def _present[T](items: list[T | None]) -> list[T] | None:
-    return [item for item in items if item is not None] or None
-
-
-def _logprob_list(value: object) -> object:
-    content = value.get("content") if isinstance(value, dict) else value
-    return content[:4096] if isinstance(content, list) else content
-
-
-U64 = Annotated[int, Field(ge=0, le=_INT64_MAX)]
-Finite = Annotated[float, Field(allow_inf_nan=False)]
-Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128), AfterValidator(_plain)]
-_LABEL = TypeAdapter(Soft[Label])
-_DURATION = TypeAdapter(Soft[Annotated[float, Field(ge=0, le=_INT64_MAX / 1_000_000, allow_inf_nan=False)]])
-
-
-class _Sampling(Wire):
-    """Scalar sampling parameters from ``before_provider_request``; never prompts or tools."""
-
-    temperature: Soft[Finite] = None
-    top_p: Soft[Finite] = None
-    max_tokens: Soft[U64] = None
-    top_logprobs: Soft[U64] = None
-    seed: Soft[Annotated[int, Field(ge=-_INT64_MAX, le=_INT64_MAX)]] = None
-    logprobs: Soft[bool | Annotated[int, Field(ge=0, le=100)]] = None
-
-
-class _TopLogprob(Wire):
-    token: Annotated[str, AfterValidator(lambda token: token[:256])]
-    logprob: Finite
-
-
-class _Logprob(_TopLogprob):
-    top_logprobs: Soft[Annotated[list[Soft[_TopLogprob]], BeforeValidator(lambda v: v[:10] if isinstance(
-        v, list) else v), AfterValidator(_present)]] = None
-
-
-class _StreamMeta(Wire):
-    """Bounded upstream provider and optional RL rollout token_ids/logprobs metadata."""
-
-    upstream_provider: Soft[Label] = Field(None, validation_alias=AliasChoices("upstream_provider", "upstreamProvider"))
-    prompt_token_ids: Soft[Annotated[list[U64], Field(min_length=1, max_length=131_072)]] = None
-    token_ids: Soft[Annotated[list[U64], Field(min_length=1, max_length=32_768)]] = None
-    logprobs: Soft[Annotated[list[Soft[_Logprob]], BeforeValidator(_logprob_list), AfterValidator(_present)]] = None
-    truncated: Soft[Literal[True]] = None
-
-    @model_validator(mode="after")
-    def _aligned(self) -> Self:
-        if self.token_ids and self.logprobs and len(self.token_ids) != len(self.logprobs):
-            return self.model_copy(update={"token_ids": None, "truncated": True})
-        return self
-
-
-class _Block(Wire):
-    type: Soft[str] = None
-    text: Soft[str] = None
-    thinking: Soft[str] = None
-
-
-class _Cost(Wire):
-    total: Soft[float] = None
-
-
-class _Details(Wire):
-    reasoning_tokens: Soft[U64] = None
-
-
-class _Usage(Wire):
-    input: Soft[int] = None
-    output: Soft[int] = None
-    cacheRead: Soft[int] = None
-    cacheWrite: Soft[int] = None
-    reasoning: Soft[U64] = None
-    reasoningTokens: Soft[U64] = None
-    reasoning_tokens: Soft[U64] = None
-    completion_tokens_details: Soft[_Details] = None
-    cost: Soft[_Cost] = None
-
-    def tokens(self) -> TokenUsage:
-        """Pi 1.6.0 ``usage.reasoning`` or a common provider spelling; input includes cache reads and writes."""
-        details = self.completion_tokens_details or _Details()
-        spellings = (self.reasoning, self.reasoningTokens, self.reasoning_tokens, details.reasoning_tokens)
-        total_input = None if self.input is None else self.input + (self.cacheRead or 0) + (self.cacheWrite or 0)
-        return TokenUsage(total_input, self.output, self.cacheRead, self.cacheWrite,
-                          next((count for count in spellings if count is not None), None))
-
-
-class _Message(_StreamMeta):
-    role: Soft[str] = None
-    content: Soft[list[Soft[_Block]]] = None
-    usage: Soft[_Usage] = None
-    model: Soft[str] = None
-    responseModel: Soft[str] = None
-    provider: Soft[str] = None
-    stopReason: Soft[str] = None
-    responseId: Soft[str] = None
-    errorMessage: Soft[str] = None
-
-
-class _Update(Wire):
-    type: Soft[str] = None
-    delta: Soft[str] = None
-
-
-class _Bare(Wire):
-    type: Literal["daydream_host_tools_ready", "turn_start", "agent_settled"]
-
-
-class _SystemPrompt(Wire):
-    type: Literal["daydream_system_prompt"]
-    system_prompt: Soft[str] = None
-
-
-class _ProviderRequest(Wire):
-    type: Literal["daydream_provider_request"]
-    sampling: Soft[_Sampling] = None
-
-
-class _ProviderResponse(Wire):
-    type: Literal["daydream_provider_response"]
-    status: Soft[Annotated[int, Field(ge=100, le=599)]] = None
-    headers: Soft[dict[str, JsonValue]] = None
-
-
-class _StreamMetaEvent(_StreamMeta):
-    type: Literal["daydream_provider_stream_meta"]
-
-
-class _HostEvent(Wire):
-    type: Literal["daydream_host_tools_failed", "daydream_host_tool_fatal"]
-    code: JsonValue = None
-    error: JsonValue = None
-    id: Soft[str] = None
-    outcome: JsonValue = None
-
-
-class _MessageEvent(Wire):
-    type: Literal["message_start", "message_update", "message_end", "turn_end"]
-    message: Soft[_Message] = None
-    assistantMessageEvent: Soft[_Update] = None
-
-
-class _ToolEvent(Wire):
-    type: Literal["tool_execution_start", "tool_execution_end"]
-    toolCallId: Soft[str] = None
-    toolName: JsonValue = None
-    parentToolCallId: JsonValue = None
-    args: Soft[dict[str, JsonValue]] = None
-    isError: JsonValue = None
-    cancelled: JsonValue = None
-    durationMs: JsonValue = None
-    result: JsonValue = None
-
-
-class _CompactionResult(Wire):
-    tokensBefore: Soft[int] = None
-    estimatedTokensAfter: Soft[int] = None
-    usage: Soft[_Usage] = None
-
-
-class _Compaction(Wire):
-    type: Literal["compaction_start", "compaction_end"]
-    reason: Soft[str | bool] = None
-    aborted: Soft[str | bool] = None
-    willRetry: Soft[str | bool] = None
-    result: Soft[_CompactionResult] = None
-
-    def metadata(self) -> dict[str, JsonValue]:
-        """Compact, summary-free metadata for diagnostics and phase events."""
-        counts = (self.result or _CompactionResult()).model_dump(exclude={"usage"}, exclude_none=True)
-        flags = self.model_dump(include={"reason", "aborted", "willRetry"}, exclude_none=True)
-        return {"phase": self.type.removeprefix("compaction_"), **counts, **flags}
-
-
-_PiEvent = Annotated[_Bare | _SystemPrompt | _ProviderRequest | _ProviderResponse | _StreamMetaEvent | _HostEvent
-                     | _MessageEvent | _ToolEvent | _Compaction, Field(discriminator="type")]
-_EVENT: TypeAdapter[_PiEvent] = TypeAdapter(_PiEvent)
-
-
-class _Text(Wire):
-    text: str
-
-
-_TEXT_BLOCKS = TypeAdapter(list[_Text])
 
 
 class PiError(Exception):
@@ -279,116 +86,6 @@ class PiError(Exception):
         if retryable is not None:
             self.retryable = retryable
         self.retry_after, self.status = retry_after, status
-
-
-def _tool_output(result: JsonValue) -> str:
-    """Pi's model-visible tool text: text blocks joined by newlines, never ``details``."""
-    content = result.get("content") if isinstance(result, dict) else result
-    try:
-        return "\n".join(block.text for block in _TEXT_BLOCKS.validate_python(content))
-    except ValidationError:
-        return content if isinstance(content, str) else "" if content is None else json.dumps(content,
-                                                                                               ensure_ascii=False)
-
-
-def _tool_details(result: JsonValue) -> dict[str, JsonValue]:
-    details = result.get("details") if isinstance(result, dict) else None
-    if not isinstance(details, dict):
-        return {}
-    truncation = details.get("truncation")
-    if isinstance(truncation, dict):
-        details = {**details, "truncation": {k: v for k, v in truncation.items() if k != "content"}}
-    return details
-
-
-def _tool_duration(event: _ToolEvent) -> float | None:
-    """A validated finite non-negative native ``durationMs`` from the event, result or its details."""
-    sources = [event.result, event.result.get("details")] if isinstance(event.result, dict) else []
-    candidates = [event.durationMs, *(source.get("durationMs") for source in sources if isinstance(source, dict))]
-    return next((value for raw in candidates if (value := _DURATION.validate_python(raw)) is not None), None)
-
-
-@dataclass(frozen=True)
-class _Response:
-    """Independently admitted HTTP status and case-insensitive allowlisted, redacted response headers."""
-
-    status: int
-    headers: dict[str, str]
-    truncated: bool
-
-    @classmethod
-    def admit(cls, event: _ProviderResponse) -> _Response | None:
-        if event.status is None:
-            return None
-        headers = {name.lower(): redact_structured_text(value) for name, value in (event.headers or {}).items()
-                   if isinstance(value, str) and name.lower() in _HEADERS}
-        return cls(event.status, {name: value[:512] for name, value in headers.items()},
-                   any(len(value) > 512 for value in headers.values()))
-
-    def metadata(self) -> dict[str, JsonValue]:
-        truncated: dict[str, JsonValue] = {"headers_truncated": True} if self.truncated else {}
-        return {"status": self.status, "headers": dict(self.headers), **truncated}
-
-    def upstream(self) -> str | None:
-        return next((label for name in _ROUTING_HEADERS if (label := _LABEL.validate_python(
-            self.headers.get(name))) is not None), None)
-
-
-class _WireState:
-    """Per-attempt sampling, response, TTFT and stream rollout state, safe across provider retries."""
-
-    def __init__(self) -> None:
-        self.started_ns: int | None = None
-        self.first_token_ns: int | None = None
-        self.sampling: tuple[_Sampling | None, _Sampling | None] = (None, None)  # (pending, active)
-        self.response: tuple[_Response | None, _Response | None] = (None, None)  # (pending, active)
-        self.last_response: _Response | None = None
-        self.stream: _StreamMeta | None = None
-        self.generation: dict[str, JsonValue] | None = None
-
-    def request(self, event: _ProviderRequest) -> None:
-        """A provider attempt resets pending response/stream state and admits sampling."""
-        self.sampling = (event.sampling, self.sampling[1])
-        self.response, self.stream, self.last_response = (None, self.response[1]), None, None
-
-    def assistant_started(self) -> None:
-        """Promote pending request/response state onto the active generation and clear stale stream meta."""
-        self.started_ns, self.first_token_ns = time.monotonic_ns(), None
-        self.sampling, self.response = (None, self.sampling[0]), (None, self.response[0])
-        self.stream = self.generation = None
-
-    def delta(self, update: _Update | None) -> None:
-        """Record the first non-empty streaming delta for TTFT."""
-        if self.started_ns is not None and self.first_token_ns is None and update and update.delta and (
-                update.type in _STREAM_DELTAS):
-            self.first_token_ns = time.monotonic_ns()
-
-    def finish(self, message: _Message, *, duration_ms: float | None, provider: str | None) -> None:
-        """Assemble per-turn generation metadata and unconditionally clear active/pending wire state."""
-        ttft = None if self.started_ns is None or self.first_token_ns is None else max(
-            0, self.first_token_ns - self.started_ns)
-        sampling = self.sampling[1] or self.sampling[0]
-        response = self.response[1] or self.response[0]
-        stream = self.stream.model_dump(exclude_none=True) if self.stream else {}
-        merged = _StreamMeta.model_validate({**message.model_dump(include={*_ROLLOUT, "upstream_provider"},
-                                                                  exclude_none=True), **stream})
-        values: dict[str, JsonValue] = {
-            "duration_ns": None if duration_ms is None else round(duration_ms * 1_000_000), "ttft_ns": ttft,
-            "finish_reason": message.stopReason or None, "response_id": message.responseId or None,
-            "provider_name": provider or None,
-            "upstream_provider": merged.upstream_provider or (response.upstream() if response else None),
-            "response_status": response.status if response else None,
-            "response_headers": dict(response.headers) or None if response else None,
-            "sampling": sampling.model_dump(exclude_none=True) or None if sampling else None,
-            **merged.model_dump(include=set(_ROLLOUT), exclude_none=True),
-        }
-        self.started_ns = self.first_token_ns = self.stream = None
-        self.sampling, self.response = (None, None), (None, None)
-        self.generation = {key: value for key, value in values.items() if value is not None} or None
-
-    def take_generation(self) -> dict[str, JsonValue] | None:
-        generation, self.generation = self.generation, None
-        return generation
 
 
 @dataclass
@@ -430,7 +127,7 @@ class PiStream:
         self._active = 0
         self._generation_started: float | None = None
         self._duration_ms: float | None = None
-        self._wire = _WireState()
+        self._wire = WireState()
         self._submission: dict[str, JsonValue] | None = None
         self.deadline_bound = self._totals_sent = False
 
@@ -476,42 +173,42 @@ class PiStream:
         if self.binding is not None and self.binding.fatal_error is not None:
             raise self.binding.fatal_error
         try:
-            event = _EVENT.validate_python(raw)
+            event = EVENT.validate_python(raw)
         except ValidationError:
             return  # an event type this adapter does not consume
         yield from self._route(event)
 
-    def _route(self, event: _PiEvent) -> Iterator[AgentEvent]:
+    def _route(self, event: PiEvent) -> Iterator[AgentEvent]:
         match event:
-            case _MessageEvent():
+            case MessageEvent():
                 yield from self._on_message(event)
-            case _ToolEvent():
+            case ToolEvent():
                 yield from self._on_tool(event)
-            case _Compaction():
+            case Compaction():
                 if event.type == "compaction_end":  # billed, but not a reviewer generation; no summary is kept
-                    self._count((event.result or _CompactionResult()).usage)
+                    self._count((event.result or CompactionResult()).usage)
                 yield DiagnosticEvent("pi_compaction", f"Pi native {event.type}", event.metadata())
-            case _Bare():
+            case Bare():
                 yield from self._on_bare(event)
-            case _HostEvent():
+            case HostEvent():
                 yield from self._on_host_failure(event)
             case _:
                 yield from self._on_provider(event)
 
-    def _on_provider(self, event: _SystemPrompt | _ProviderRequest | _ProviderResponse | _StreamMetaEvent,
+    def _on_provider(self, event: SystemPrompt | ProviderRequest | ProviderResponse | StreamMetaEvent,
                      ) -> Iterator[AgentEvent]:
         match event:
-            case _SystemPrompt():
+            case SystemPrompt():
                 if event.system_prompt:
                     yield replace(self.plan.request, system_prompt=event.system_prompt, timestamp=now_iso())
-            case _ProviderRequest():
+            case ProviderRequest():
                 self._wire.request(event)
-            case _ProviderResponse():
+            case ProviderResponse():
                 yield from self._on_response(event)
-            case _StreamMetaEvent():
+            case StreamMetaEvent():
                 self._wire.stream = event
 
-    def _on_bare(self, event: _Bare) -> Iterator[AgentEvent]:
+    def _on_bare(self, event: Bare) -> Iterator[AgentEvent]:
         match event.type:
             case "daydream_host_tools_ready":
                 yield self._on_ready()
@@ -520,11 +217,10 @@ class PiStream:
             case "agent_settled":
                 self._on_settled()
 
-    def _on_response(self, event: _ProviderResponse) -> Iterator[AgentEvent]:
-        response = _Response.admit(event)
+    def _on_response(self, event: ProviderResponse) -> Iterator[AgentEvent]:
+        response = Response.admit(event)
         if response is not None:
-            self._wire.response = (response, self._wire.response[1])
-            self._wire.last_response = response
+            self._wire.response = self._wire.last_response = response
             yield DiagnosticEvent(code="pi_provider_response", message="Provider HTTP response",
                                   metadata={**response.metadata(), "observed_at_unix_ns": time.time_ns()})
 
@@ -535,7 +231,7 @@ class PiStream:
         return DiagnosticEvent(code="pi_native_capacity", message="Native model limits",
                                metadata=dict(self.binding.native_limits or {}))
 
-    def _on_host_failure(self, event: _HostEvent) -> Iterator[AgentEvent]:
+    def _on_host_failure(self, event: HostEvent) -> Iterator[AgentEvent]:
         if event.type == "daydream_host_tool_fatal":
             # Native details only explain the stop; the binding remains the acceptance authority.
             self._native_fatal = True
@@ -557,8 +253,8 @@ class PiStream:
                 "official Pi 1.6.0 / Node 24.18.1")
         raise PiError("Required native binding is unavailable", category="HOST_TOOLS")
 
-    def _on_message(self, event: _MessageEvent) -> Iterator[AgentEvent]:
-        message = event.message or _Message()
+    def _on_message(self, event: MessageEvent) -> Iterator[AgentEvent]:
+        message = event.message or Message()
         if event.type == "message_update":
             self._wire.delta(event.assistantMessageEvent)
         elif event.type == "turn_end":
@@ -569,11 +265,11 @@ class PiStream:
         elif message.role == "assistant":
             yield from self._on_assistant_end(message)
 
-    def _observe(self, message: _Message) -> None:
+    def _observe(self, message: Message) -> None:
         self._model = message.responseModel or message.model or self._model
         self._provider = message.provider or self._provider
 
-    def _count(self, usage: _Usage | None) -> TokenUsage | None:
+    def _count(self, usage: Usage | None) -> TokenUsage | None:
         """Add one native usage record to the invocation total; a turn needs both input and output counts."""
         if usage is None:
             return None
@@ -585,7 +281,7 @@ class PiStream:
             self._cost = (self._cost or 0.0) + usage.cost.total
         return tokens if tokens.input_tokens is not None and tokens.output_tokens is not None else None
 
-    def _on_assistant_end(self, message: _Message) -> Iterator[AgentEvent]:
+    def _on_assistant_end(self, message: Message) -> Iterator[AgentEvent]:
         self._observe(message)
         if self._generation_started is not None:
             self._duration_ms = (clock.monotonic() - self._generation_started) * 1000
@@ -608,7 +304,7 @@ class PiStream:
         if lifecycle is not None:
             lifecycle.active_tools(self._active)
 
-    def _on_tool(self, event: _ToolEvent) -> Iterator[AgentEvent]:
+    def _on_tool(self, event: ToolEvent) -> Iterator[AgentEvent]:
         call_id = event.toolCallId or str(uuid.uuid4())
         submission = event.toolName == "structured_output"
         if event.type == "tool_execution_start":
@@ -624,10 +320,10 @@ class PiStream:
             self._submit(event.result)
         structured = event.result.get("structuredContent") if isinstance(event.result, dict) else None
         exit_code = structured.get("exit_code") if isinstance(structured, dict) else None
-        yield ToolResultEvent(id=call_id, output=_tool_output(event.result), is_error=is_error,
-                              details=_tool_details(event.result) if is_error or not native else {},
+        yield ToolResultEvent(id=call_id, output=tool_output(event.result), is_error=is_error,
+                              details=tool_details(event.result) if is_error or not native else {},
                               exit_code=exit_code if type(exit_code) is int else None,
-                              cancelled=event.cancelled is True, duration_ms=_tool_duration(event))
+                              cancelled=event.cancelled is True, duration_ms=tool_duration(event))
 
     def _submit(self, result: JsonValue) -> None:
         details = result.get("details") if isinstance(result, dict) else None
@@ -635,7 +331,7 @@ class PiStream:
             raise PiError("Invalid output details", category="STREAM_TRUNCATION", retryable=False)
         self._submission = details
 
-    def _on_turn_end(self, message: _Message) -> Iterator[AgentEvent]:
+    def _on_turn_end(self, message: Message) -> Iterator[AgentEvent]:
         self._observe(message)
         self.finish_reason = message.stopReason or self.finish_reason
         error = (message.errorMessage or "Unknown Pi error") if message.stopReason == "error" else None

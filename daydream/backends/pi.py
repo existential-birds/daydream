@@ -14,10 +14,10 @@ import hashlib
 import json
 import logging
 import os
-import tempfile
 import uuid
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from functools import partial
 from importlib.resources import as_file, files
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -47,7 +47,7 @@ from daydream.backends.pi_hosted import (
     check_hosted_resources,
     hosted_agent_dir,
 )
-from daydream.backends.wire import Soft, Wire
+from daydream.backends.wire import Soft, Wire, private_file
 from daydream.config import DEFAULT_PI_MODEL
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
 from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE
@@ -181,13 +181,6 @@ def _texts(request: AgentRequest, *, native: bool) -> tuple[str, str]:
     return system, prompt
 
 
-def _observed(code: int | None, lines: list[str]) -> str:
-    """A version probe's outcome: timeout, spawn failure (-1), nonzero exit, or its output."""
-    if code is None:
-        return "timed out"
-    return lines[0] if code == -1 else f"exit {code}" if code else repr(" ".join(lines)[:64])
-
-
 def _session(request: AgentRequest) -> tuple[str | None, str | None]:
     """The resumed native session, if any, and the session this invocation uses (None: no session)."""
     if not request.persist_session:
@@ -195,16 +188,6 @@ def _session(request: AgentRequest) -> tuple[str | None, str | None]:
     token = request.continuation
     resume = token.data.get("session_id") if token is not None and token.backend == "pi" else None
     return resume, resume or str(uuid.uuid4())
-
-
-def _write_private(stack: AsyncExitStack, text: str) -> Path:
-    """A closed private UTF-8 file removed with the invocation."""
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="daydream-pi-", suffix=".txt",
-                                     delete=False) as handle:
-        handle.write(text)
-    path = Path(handle.name).absolute()
-    stack.callback(path.unlink, missing_ok=True)
-    return path
 
 
 class PiBackend:
@@ -280,11 +263,12 @@ class PiBackend:
             timeout = max(0.0, min(host_policy.SETUP_TIMEOUT_S, deadline - clock.monotonic()))
             try:
                 code, lines = await self._driver.probe([command, "--version"], env, cwd=cwd, timeout_s=timeout)
+                observed = "timed out" if code is None else f"exit {code}" if code else repr(" ".join(lines)[:64])
             except (OSError, ValueError) as exc:
-                code, lines = -1, [f"failed to start ({type(exc).__name__})"]
+                code, lines, observed = -1, [], f"failed to start ({type(exc).__name__})"
             if code == 0 and lines == [expected]:
                 continue
-            message = f"`{command} --version` reported {_observed(code, lines)}; expected {expected}"
+            message = f"`{command} --version` reported {observed}; expected {expected}"
             if hosted:
                 raise UnsupportedHostedPolicy(
                     f"Hosted read-only policy requires official Pi 1.6.0 / Node 24.18.1; {message}")
@@ -352,16 +336,17 @@ class PiBackend:
         resume, session = _session(request)
         packet = self._packet(cwd, request, endpoint, provider)
         env = self._environment(provider)
-        env["DAYDREAM_PI_PACKET"] = str(_write_private(stack, json.dumps(packet, ensure_ascii=False)))
+        private = partial(private_file, stack, prefix="daydream-pi-", suffix=".txt")
+        env["DAYDREAM_PI_PACKET"] = str(private(json.dumps(packet, ensure_ascii=False)))
         extension = stack.enter_context(as_file(files("daydream.backends").joinpath("pi_extension.ts")))
         hosted = ["--no-approve", "--no-mcp", "--no-prompt-templates", "--no-themes"]
         argv = ["pi", "--mode", "json", *(hosted if self._settings.hosted_read_only else []), *selection,
                 *(["--no-context-files"] if self._context else []),
-                "--append-system-prompt", str(_write_private(stack, system)),
+                "--append-system-prompt", str(private(system)),
                 *(["--tools", ",".join(tools)] if request.read_only else []),
                 *(["--session-id", session] if session else ["--no-session"]), "--no-skills",
                 *(["--no-extensions"] if request.read_only and (native or self._context) else []),
-                "--extension", str(extension), f"@{_write_private(stack, prompt)}"]
+                "--extension", str(extension), f"@{private(prompt)}"]
         controls = RequestControls("pi", read_only=request.read_only, persist_session=request.persist_session,
                                    resumed=resume is not None, tool_count=len(tools) if request.read_only else None,
                                    native_schema=None if request.schema is None else native,
