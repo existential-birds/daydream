@@ -1,6 +1,5 @@
 """Real run -> raw record -> typed history, including producer failures."""
 
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -9,48 +8,20 @@ from typing import Any
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from daydream.dataset import LocalRecordStore, StoreError, evidence_document_view
 from daydream.deep import review_terminal
 from daydream.git.repo import GitRepo
 from daydream.hooks import Hooks
 from daydream.observability.config import ObservabilityConfig
 from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity
+from daydream.run_record.hosted import hosted_run_record_envelope
+from daydream.run_record.model import evidence_document_view
 from daydream.run_session import GitHubTarget
 from daydream.run_spec import EvidenceOptions, RunSpec
 from daydream.runner import run
-from daydream.training.labeler_versions import reply_evidence_digest
-from tests.harness.dataset import observation, read_records, run_record
+from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import git
 from tests.harness.specs import make_session, make_spec
 from tests.harness.stub_backend import install_stub_backend, silence
-
-
-def test_invalid_reply_captures_never_enter_the_store(tmp_path: Path) -> None:
-    store = LocalRecordStore(tmp_path / "records")
-    store.commit_run(run_record())
-    evidence = [{"reply_id": 123, "body_sha256": "a" * 64}]
-    for fault in ("captured_hash", "source_id", "duplicate", "absent_text", "wrong_scheme", "run_target"):
-        capture = {"status": "available", "source_reply_id": "123", "body_sha256": "a" * 64,
-                   "text": "Applied.", "captured_sha256": hashlib.sha256(b"Applied.").hexdigest()}
-        record = observation(semantic_evidence=evidence, evidence_digest=reply_evidence_digest(evidence),
-                             evidence_digest_scheme="reply-evidence-v1", reply_captures=[capture])
-        if fault == "captured_hash":
-            capture["captured_sha256"] = "c" * 64
-        elif fault == "source_id":
-            capture["source_reply_id"] = "124"
-        elif fault == "duplicate":
-            record["reply_captures"].append(dict(capture))
-        elif fault == "absent_text":
-            capture["status"] = "unavailable"
-        elif fault == "wrong_scheme":
-            del record["evidence_digest_scheme"]
-            from daydream.dataset import semantic_evidence_digest
-            record["evidence_digest"] = semantic_evidence_digest(evidence)
-        else:
-            record.update(item_uid=None, payload={"type": "run-label", "label": "accepted"})
-        with pytest.raises(StoreError, match="invalid_or_unknown_record_schema"):
-            store.append_observation(record)
-        assert store.read_records()["observations"] == (), fault
 
 
 @pytest.fixture
@@ -69,9 +40,8 @@ def spec(multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 def captured(spec: RunSpec) -> dict[str, Any]:
     assert spec.evidence.store_path is not None
-    records = read_records(LocalRecordStore(spec.evidence.store_path))
-    assert len(records.runs) == 1
-    return records.runs[0]
+    (record,) = read_runs(spec.evidence.store_path)
+    return record
 
 
 def memory_hooks() -> tuple[Hooks, list[InMemorySpanExporter]]:
@@ -160,11 +130,10 @@ async def test_terminal_failure_retains_owned_trace_and_partial_evidence(
     assert all(document["session_id"] == raw["run_id"] for document in documents)
 
     from daydream.committed_review_model import SealedReview
-    from daydream.dataset_capture import build_hosted_run_record_envelope
     from daydream.evidence.documents import RunWriteSnapshot
     from daydream.workspace import WorkContext
 
-    hosted_failed = build_hosted_run_record_envelope(
+    hosted_failed = hosted_run_record_envelope(
         run_id="run-failed-pipe",
         # A failed pipeline fails the record even when its analysis is only incomplete.
         sealed=SealedReview.model_validate({**sealed, "terminal_result": {

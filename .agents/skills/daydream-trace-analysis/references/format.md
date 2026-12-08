@@ -129,7 +129,7 @@ the helper is a navigation tool, not a replacement for runtime contracts.
 
 | Owner | Read for |
 | --- | --- |
-| `daydream/dataset.py`, `dataset_capture.py` | Envelope schema, status and captured artifacts |
+| `daydream/run_record/model.py` | Envelope schema, status and captured artifacts |
 | `daydream/evidence/models.py` | Physical layout, identity, typed record vocabulary |
 | `daydream/evidence/journal.py`, `documents.py` | Evidence encoding, seal verification, document view |
 | `daydream/evidence/accumulator.py`, `lifecycle.py`, `recorder.py` | Tool correlation, interrupted outcomes, forks, metric ownership |

@@ -8,10 +8,11 @@ from pathlib import Path
 import pytest
 
 from daydream.backends import RequestControls, RequestEvent, TokenUsage, UsageEvent
-from daydream.dataset import portable_evidence_document, write_run_record_stream
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.lifecycle import dispatch_scope, fork_scope
 from daydream.evidence.models import DaydreamPhase, run_document_path, siblings_directory
+from daydream.run_record.model import portable_evidence_document
+from daydream.run_record.stream import write_run_record_stream
 from tests.harness.dataset import run_record
 from tests.harness.trajectory import make_recorder, observe_text_and_result
 from tools.harbor_export.atif import TrajectoryValidator

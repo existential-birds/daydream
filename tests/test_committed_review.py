@@ -30,7 +30,6 @@ from daydream.backends.pi import PiBackend
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
 from daydream.committed_review_prompts import HISTORICAL_PREVIEW_LABEL
-from daydream.dataset import LocalRecordStore
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.git.models import GitError, SourceTooLargeError
@@ -48,6 +47,7 @@ from daydream.operator_instructions import OPERATOR_GUIDANCE_LINE
 from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_profile import ResolvedProfile, build_default_profile
+from daydream.run_record.store import commit_run
 from daydream.run_spec import EvidenceOptions, FrozenAuthorDescription, ModelChoice, ReviewOptions, RunSpec
 from tests.harness.claude_provider import LoopbackProvider, Turn, claude_cli_env, tool
 from tests.harness.codex_lifecycle_cli import install_codex_lifecycle_cli
@@ -358,8 +358,11 @@ async def test_requests_without_review_authority_are_refused_before_source_prepa
         with pytest.raises(ValueError, match=refusal):
             await run_committed_review(CommittedReviewRequest(repo, base, **fields))
     with pytest.raises(ValueError, match="owns its bundle"):
-        await run_committed_review(CommittedReviewRequest(repo, base, spec=RunSpec(
-            models=ModelChoice(backend="pi"), evidence=EvidenceOptions(hub_repo="org/records"))))
+        await run_committed_review(
+            CommittedReviewRequest(
+                repo, base, spec=RunSpec(models=ModelChoice(backend="pi"), evidence=EvidenceOptions(capture=True))
+            )
+        )
     with pytest.raises(ValueError, match="exceeds its encoded UTF-8 bound"):
         await run_committed_review(request_for(repo, author="é" * HISTORICAL_CONTEXT_MAX_BYTES))
     # Host-fetched author text is cut, never refused, and says what it kept.
@@ -1129,7 +1132,7 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
         def unreadable(*_args: object, **_kwargs: object) -> NoReturn:
             raise ValueError("evidence document unreadable")
 
-        monkeypatch.setattr("daydream.dataset.portable_evidence_document", unreadable)
+        monkeypatch.setattr("daydream.run_record.capture.portable_evidence_document", unreadable)
     if mode in {"cancelled", "partial-fallback"}:
         running.append(asyncio.ensure_future(run_committed_review(request)))
         with pytest.raises(asyncio.CancelledError, match="caller interrupted"):
@@ -1143,7 +1146,7 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
             assert envelope["trajectories"] == {"status": "failed", "value": None,
                                                 "reason": "partial_evidence_unavailable"}
             assert envelope["completeness"]["trajectory"] == "failed"
-        assert LocalRecordStore(tmp_path / "store").commit_run(partial).committed
+        assert commit_run(tmp_path / "store", partial).committed
         assert record() == before
         return
     if mode == "complete":
@@ -1200,10 +1203,11 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     assert [(plan["decomposed"], plan["total_targets"]) for plan in events["review_plan"]] == [(True, 17)]
     assert {"discovery", "challenge"} <= {round_["kind"] for round_ in events["work_round"]}
     assert len(events["work_dispatch"]) == len(reviewer.calls) - reviewer.kinds().count("summary")
-    assert all(type(d["queue_wait_ns"]) is int and d["queue_wait_ns"] >= 0 and d["trajectory_id"] and d["route"]
-               for d in events["work_dispatch"])
-    store = LocalRecordStore(tmp_path / "store")
-    assert store.commit_run(output / "run-record.jsonl").committed
-    assert not store.commit_run(output / "run-record.jsonl").committed
+    assert all(
+        type(d["queue_wait_ns"]) is int and d["queue_wait_ns"] >= 0 and d["trajectory_id"] and d["route"]
+        for d in events["work_dispatch"]
+    )
+    assert commit_run(tmp_path / "store", output / "run-record.jsonl").committed
+    assert not commit_run(tmp_path / "store", output / "run-record.jsonl").committed
     # Teardown removes only the private Git storage.
     assert list((operator_policy.private_base / "immutable-inputs").iterdir()) == []

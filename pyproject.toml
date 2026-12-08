@@ -33,9 +33,6 @@ dependencies = [
     "psutil>=7,<8",
 ]
 
-[project.optional-dependencies]
-hub = ["huggingface_hub>=2.5.0"]
-
 [dependency-groups]
 dev = [
     "mypy>=2.4.1",
@@ -54,6 +51,7 @@ dev = [
     "actionlint-py==1.7.12.25",
     "daydream-backend-antigravity",
     "daydream-improve",
+    "daydream-research[hub]",
 ]
 
 [tool.uv.workspace]
@@ -62,6 +60,7 @@ members = ["packages/*"]
 [tool.uv.sources]
 daydream-backend-antigravity = { workspace = true }
 daydream-improve = { workspace = true }
+daydream-research = { workspace = true }
 
 [project.scripts]
 daydream = "daydream.cli:main"
@@ -77,7 +76,6 @@ packages = ["daydream"]
 include = [
     "daydream/templates/**",
     "daydream/backends/pi_extension.ts",
-    "daydream/training/schema/**",
 ]
 
 [tool.mypy]
@@ -98,6 +96,8 @@ mypy_path = [
     "packages/daydream-backend-antigravity/tests",
     "packages/daydream-improve/src",
     "packages/daydream-improve/tests",
+    "packages/daydream-research/src",
+    "packages/daydream-research/tests",
 ]
 
 
@@ -161,7 +161,7 @@ quiet = false
 failed = true
 
 [tool.importlinter]
-root_packages = ["daydream", "daydream_improve"]
+root_packages = ["daydream", "daydream_improve", "daydream_research"]
 
 [[tool.importlinter.contracts]]
 name = "core never imports the Improve plugin"
@@ -171,22 +171,11 @@ forbidden_modules = ["daydream_improve"]
 broken_contract_guidance = "Improve ships as the daydream-improve plugin; core reaches it only through the daydream.commands entry point and the FlowMode seam."
 
 [[tool.importlinter.contracts]]
-name = "training is isolated from core runtime"
-type = "protected"
-protected_modules = ["daydream.training"]
-allowed_importers = ["daydream.commands.corpus"]
-ignore_imports = [
-    "daydream.dataset -> daydream.training.adjudication.precedence",  # #2069
-    "daydream.dataset -> daydream.training.labeler_versions",  # #2069
-]
-broken_contract_guidance = "Do not add new imports of daydream.training from core runtime; corpus/training is being extracted to a sibling package (#2069)."
-
-[[tool.importlinter.contracts]]
-name = "eval is isolated from core runtime"
-type = "protected"
-protected_modules = ["daydream.eval"]
-allowed_importers = ["daydream.commands.corpus"]
-broken_contract_guidance = "Do not add new imports of daydream.eval from core runtime; eval/calibration is being extracted (#2058/#2069)."
+name = "core never imports the research package"
+type = "forbidden"
+source_modules = ["daydream"]
+forbidden_modules = ["daydream_research"]
+broken_contract_guidance = "daydream_research depends on daydream one way; core owns only the run-record wire format (daydream.run_record)."
 
 [[tool.importlinter.contracts]]
 name = "leaf packages do not import orchestration layers"
@@ -204,8 +193,6 @@ forbidden_modules = [
     "daydream.commands",
     "daydream.deep",
     "daydream.fix",
-    "daydream.training",
-    "daydream.eval",
     "daydream.observability",
     "daydream.evidence",
     "daydream.runner",
@@ -236,11 +223,6 @@ ignore_imports = [
     # Wave 2: backends, host tools, agent (#2062)
     "daydream.hosted_review -> daydream.backends",  # #2062
     "daydream.review_budget -> daydream.backends.lifecycle",  # #2062/#2065
-    # Wave 3: dataset & training extraction (#2069)
-    "daydream.dataset -> daydream.training.adjudication.precedence",  # #2069
-    "daydream.dataset -> daydream.training.labeler_versions",  # #2069
-    "daydream.dataset_capture -> daydream.deep.records",  # #2069
-    "daydream.dataset_capture -> daydream.run_artifacts",  # #2069
 ]
 
 [tool.pytest.ini_options]
@@ -270,7 +252,7 @@ min_confidence = 80
 [tool.coverage.run]
 branch = true
 relative_files = true
-source = ["daydream", "daydream_backend_antigravity", "daydream_improve"]
+source = ["daydream", "daydream_backend_antigravity", "daydream_improve", "daydream_research"]
 
 [tool.coverage.report]
 # measured 90.59% at 060e463f on 2026-10-12; ratchet via docs/coverage.md

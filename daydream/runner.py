@@ -38,7 +38,6 @@ from daydream.deep.orchestrator import run_review
 from daydream.evidence.documents import RunWriteSnapshot
 from daydream.git.models import GitError, WrongBranchError
 from daydream.hooks import Hooks, RuleBasedToolSupervisor
-from daydream.hub import resolve_hub_repo
 from daydream.observability.config import ObservabilityError, resolve_observability_config
 from daydream.observability.spans import step_scope, trace_run
 from daydream.repo_config import RepoConfig, load_repo_config
@@ -124,17 +123,6 @@ def _refusal(spec: RunSpec) -> tuple[str, str] | None:
     return None
 
 
-def _resolve_evidence(spec: RunSpec) -> RunSpec:
-    """An explicit or environment Hub destination enables capture unless capture was disabled."""
-    evidence = spec.evidence
-    if evidence.capture is False:
-        return spec
-    hub = resolve_hub_repo(evidence.hub_repo)
-    if hub:
-        evidence = replace(evidence, capture=True, hub_repo=hub)
-    return replace(spec, evidence=evidence)
-
-
 def _bind_hooks(hooks: Hooks, repo: RepoConfig) -> Hooks:
     supervisor = repo.fix.supervisor
     if supervisor.mode == "off":
@@ -172,7 +160,7 @@ async def run(
 
     Missing delivery is unavailable analysis; callback errors fail the run. Return the exit code.
     """
-    spec = _resolve_evidence(spec or RunSpec())
+    spec = spec or RunSpec()
     refusal = _refusal(spec)
     if refusal is not None:
         print_error(console, *refusal)

@@ -77,9 +77,10 @@ def test_write_and_encoding_faults_stop_capture_before_the_seal(
 async def test_evidence_verify_reads_back_every_document(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """``daydream evidence verify`` and ``unpack`` round-trip every document and fail on damaged/invalid inputs."""
     from daydream.cli import _command_handlers
-    from daydream.dataset import portable_evidence_document, write_run_record_stream
     from daydream.evidence.journal import read_document_view
     from daydream.evidence.models import DaydreamPhase, run_document_path, siblings_directory
+    from daydream.run_record.model import portable_evidence_document
+    from daydream.run_record.stream import write_run_record_stream
     from tests.harness.dataset import run_record
     from tests.harness.trajectory import make_recorder, observe_text_and_result
 

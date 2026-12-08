@@ -39,6 +39,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `check_kind`/`check_only` fields, tree-sitter parsing is one `FileAstIndex` over data-driven `LANGUAGE_SPECS`,
   and `deep/dependency.py` becomes `daydream/import_graph.py`
   ([#2065](https://github.com/existential-birds/daydream/issues/2065)).
+- **BREAKING — research package:** The offline record store, Hub exchange, harvest, adjudication, corpus
+  projection and System 1 calibration move from core into the `daydream-research` workspace package
+  (`daydream_research`, which depends on core one way). `daydream corpus …` becomes `daydream-research …`,
+  `daydream.dataset`/`daydream.dataset_capture` become the `daydream.run_record` package (wire model, streaming
+  I/O, store protocol, local and hosted capture), and `daydream.deep.records` becomes `daydream.item_identity`.
+  Review runs no longer upload to the Hub: `--trajectory-hub-repo` and `EvidenceOptions.hub_repo` are removed
+  and `daydream-research dataset publish` publishes the store; the `hub` extra moves to the research package.
+  Run, observation, snapshot, Hub-manifest, harvest-row, rubric and calibration records validate as Pydantic
+  `StrictModel` unions instead of JSON Schema while keeping byte-identical canonical JSON, and the corpus
+  `schema.json` is generated from the record model. `daydream setup` is one module with `RepoScope | OrgScope`
+  targets and `CheckPassed | CheckFailed | CheckSkipped` results (the App-manifest handshake moves to
+  `github_app`), and `--verify` requires each installed workflow to match the packaged template at its pinned
+  commit.
+  ([#2069](https://github.com/existential-birds/daydream/issues/2069)).
 
 - **BREAKING — Improve:** Improve moves out of core into the `daydream-improve` workspace plugin, which
   registers `daydream improve` through the new `daydream.commands` entry-point group and runs through the core
@@ -50,6 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `README.md` generated from it. Assembly issues carry their `stage`, the plan dict-patcher is gone, and
   secret redaction reuses `daydream/redaction.py`
   ([#2068](https://github.com/existential-birds/daydream/issues/2068)).
+
+### Fixed
+
+- **Research performance:** Record evidence lookup, harvest row appends and labeler-signal comment fetches no
+  longer repeat work per finding ([#2069](https://github.com/existential-birds/daydream/issues/2069)).
 
 ### Removed
 

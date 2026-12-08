@@ -20,7 +20,6 @@ from tests.conftest import (  # noqa: F401 - the root suite's autouse isolation 
     _isolate_github_cli,
     _isolate_trace_environment,
     _reset_trajectory_recorder,
-    dataset_hub,
     dataset_store,
     fake_gh,
     make_spec,

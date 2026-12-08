@@ -75,6 +75,8 @@ concurrent worktree review to cover the same diff.
 ## Research
 
 Add `--capture-data` to retain immutable run records locally. Capture is opt-in;
-records contain raw evidence. Upload requires an explicitly selected private
-Hugging Face dataset and the `hub` extra.
+records contain raw evidence. Publication to an explicitly selected private Hugging Face
+dataset, harvest, adjudication, corpus projection and System 1 calibration run offline
+through the `daydream-research` command from the
+[daydream-research](packages/daydream-research) workspace package.
 For agents working on data or experiments: [dataset workflow](docs/runbooks/record-dataset.md).

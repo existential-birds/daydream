@@ -109,9 +109,10 @@ def _handle_evidence_command(argv: list[str]) -> int:
     """Handle ``daydream evidence verify`` and ``daydream evidence unpack``."""
     import json
 
-    from daydream.dataset import StoreError, materialize_run_directory
     from daydream.diagnostics import sanitize_verbose_message
     from daydream.evidence.documents import verify_run_evidence
+    from daydream.run_record.model import StoreError
+    from daydream.run_record.stream import materialize_run_directory
 
     parser = argparse.ArgumentParser(
         prog="daydream evidence",
@@ -334,15 +335,13 @@ def _handle_setup_command(argv: list[str]) -> int:
     if args.repo is not None and "/" not in args.repo:
         parser.error(f"--repo must be an OWNER/REPO slug, got {args.repo!r}")
 
-    scope = bot_setup.Scope(repo=args.repo, org=args.org)
+    scope: bot_setup.Scope = bot_setup.RepoScope(args.repo) if args.repo is not None else bot_setup.OrgScope(args.org)
     target = args.target
 
     try:
         if args.verify:
-            result = bot_setup.run_verify(target, scope=scope)
-            bot_setup.print_verify_result(result)
-            return 0 if result.ok else 1
-        return bot_setup.run_setup(target, scope=scope, force=args.force, anthropic_key=None)
+            return 0 if bot_setup.print_verify_result(bot_setup.run_verify(target, scope=scope)) else 1
+        return bot_setup.run_setup(target, scope=scope, force=args.force)
     except (GitHubAppError, GitError) as exc:
         print_error(console, "Setup failed", str(exc))
         return 1

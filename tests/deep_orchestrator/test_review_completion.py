@@ -20,7 +20,6 @@ from daydream import json_utils, review_output, runner
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.artifacts.session import ArtifactSession
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
-from daydream.dataset import LocalRecordStore
 from daydream.deep import review_terminal
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.findings import FindingsValidationError, load_findings_artifact
@@ -37,7 +36,7 @@ from daydream.run_spec import (
 )
 from tests.deep_orchestrator.empty_synthesis_support import EmptyReviewBackend, empty_review_spec
 from tests.harness.console import collapse_panel_text
-from tests.harness.dataset import read_records
+from tests.harness.dataset import read_runs
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import bare_remote, git, init_repo
 from tests.harness.stub_backend import judge_packet
@@ -536,25 +535,31 @@ async def test_finalization_boundary(
         assert 'No confirmed findings.' not in notice and 'could not be read' not in notice
         assert all('used up its allowance' not in text for text in (panel, notice, report))
         return
-    store = LocalRecordStore(review.tmp / 'records')
-    if fault == 'publication':
+    store = review.tmp / "records"
+    if fault == "publication":
         # Public installation of a sealed, complete review fails; no record may be stored or uploaded before it.
         def fail_publication(*_a: Any, **_k: Any) -> None:
-            state['records_before_publication'] = store.record_index()['runs']
-            raise ArtifactVisibilityError('public installation failed')
-        review.patch.setattr(ArtifactSession, 'finalize', fail_publication)
+            state["records_before_publication"] = sorted(path.name for path in (store / "runs").glob("*.jsonl"))
+            raise ArtifactVisibilityError("public installation failed")
+
+        review.patch.setattr(ArtifactSession, "finalize", fail_publication)
     # A retired lens is rewritten in comment mode, where the failed outcome is also posted.
     comment = fault == 'retired-lens'
     # The reviewer retains its own failures, so every row ends as an exit status, never as an exception.
-    review.spec = replace(review.spec, evidence=EvidenceOptions(
-        trajectory_path=review.spec.evidence.trajectory_path, capture=fault in ('source-loss', 'publication'),
-        store_path=store.root))
+    review.spec = replace(
+        review.spec,
+        evidence=EvidenceOptions(
+            trajectory_path=review.spec.evidence.trajectory_path,
+            capture=fault in ("source-loss", "publication"),
+            store_path=store,
+        ),
+    )
     assert await review.run(PRCommentMode() if comment else None, worktree=force_worktree) == 1
     panel = collapse_panel_text(capsys)
-    if fault == 'publication':
-        assert 'public installation failed' in panel and state['records_before_publication'] == []
-        raw = read_records(store).runs
-        assert len(raw) == 1 and raw[0]['outcome'] == 'failed'
+    if fault == "publication":
+        assert "public installation failed" in panel and state["records_before_publication"] == []
+        raw = read_runs(store)
+        assert len(raw) == 1 and raw[0]["outcome"] == "failed"
         return
     if fault == 'coverage':
         assert state['writes'] and state['export'] is None and not review.output.exists()
@@ -609,14 +614,15 @@ async def test_finalization_boundary(
     private_path, private_bytes = state['export']
     assert private_path.read_bytes() == private_bytes
     retained = json.loads(private_bytes)
-    result = retained['terminal_result']
-    assert (result['analysis_state'], result['projection_valid']) == ('complete', True)
-    assert [(finding['title'], finding['placement'], finding['line']) for finding in retained['findings']] == [
-        ('Grounded defect', 'inline', 2)]
-    assert 'Terminal review finalization failed' not in panel
-    if fault == 'source-loss':
-        assert not review.repo.exists() and 'is unavailable' in panel
-        raw = read_records(store).runs
+    result = retained["terminal_result"]
+    assert (result["analysis_state"], result["projection_valid"]) == ("complete", True)
+    assert [(finding["title"], finding["placement"], finding["line"]) for finding in retained["findings"]] == [
+        ("Grounded defect", "inline", 2)
+    ]
+    assert "Terminal review finalization failed" not in panel
+    if fault == "source-loss":
+        assert not review.repo.exists() and "is unavailable" in panel
+        raw = read_runs(store)
         # The run exits 1 because its source is gone, so its record cannot say it succeeded.
         assert len(raw) == 1 and raw[0]['outcome'] == 'failed'
         assert raw[0]['completeness']['terminal_review'] == 'available'

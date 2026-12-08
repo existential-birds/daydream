@@ -1,4 +1,4 @@
-"""Register, configure, and verify the self-hosted review bot."""
+"""Register, configure, and verify the self-hosted review bot behind ``daydream setup``."""
 
 from __future__ import annotations
 
@@ -9,16 +9,13 @@ import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-
-import yaml
+from typing import assert_never
 
 import daydream
 from daydream import config
 from daydream.agent import console
-from daydream.bot_manifest import register_app_via_manifest
 from daydream.git.github import GitHubClient, open_pull_requests, repository_from_git, set_secret
-from daydream.git.models import BranchNotFoundError, GitError, GitHubHTTPError, RepoId
+from daydream.git.models import GitError, GitHubHTTPError, RepoId
 from daydream.git.repo import GitRepo
 from daydream.github_app import (
     APP_ID_ENV,
@@ -27,88 +24,72 @@ from daydream.github_app import (
     GitHubAppError,
     get_app_metadata,
     installations,
+    register_app_via_manifest,
     resolve_credentials,
 )
 from daydream.review_publish.models import DAYDREAM_REPO_URL
 from daydream.templates import render_workflow, workflow_template_files
 from daydream.ui import print_error, print_info, print_success, print_warning
 
-_ANTHROPIC_KEY_ENV = "ANTHROPIC_API_KEY"
 _SETUP_BRANCH = "daydream/setup-bot"
+_WORKFLOWS_DIR = ".github/workflows"
+_PR_TITLE = "Add Daydream review-bot workflows"
+_PR_BODY = (
+    "Adds the Daydream self-hosted review-bot GitHub Actions workflows.\n\n"
+    "These workflows run code review in your own Actions runners under your GitHub App identity. "
+    "Review the setup guide (`docs/self-hosted-bot-setup.md`, including its *Security model*) before merging.\n\n"
+    "After merging, a trusted maintainer can request a head-bound review by commenting `@<bot> review`."
+)
+_NO_CREDS = f"Skipped: no local App credentials ({APP_ID_ENV}/{APP_PRIVATE_KEY_ENV})"
+_LEVELS = {"none": 0, "read": 1, "write": 2, "admin": 3}
 
 @dataclass(frozen=True)
-class Scope:
-    """Exactly one repository or organization target for Actions secrets and variables."""
+class RepoScope:
+    """Repository-level Actions secrets and variables; ``repo`` is an ``owner/repo`` slug."""
 
-    repo: str | None = None
-    org: str | None = None
-
-    def __post_init__(self) -> None:
-        if bool(self.repo) == bool(self.org):
-            raise ValueError("Scope requires exactly one of repo='owner/repo' or org='name'")
+    repo: str
 
     @property
     def path(self) -> str:
-        """The REST path prefix owning Actions secrets and variables at this scope."""
-        return f"repos/{self.repo}" if self.repo else f"orgs/{self.org}"
+        return f"repos/{self.repo}"
 
-    def names(self, kind: str) -> set[str]:
-        """Actions secret or variable names at this scope; values never leave GitHub."""
-        rows = GitHubClient().paginate(f"/{self.path}/actions/{kind}", envelope=kind)
-        return {row["name"] for row in rows if isinstance(row, dict) and isinstance(row.get("name"), str)}
-
-    def set_variable(self, name: str, value: str) -> None:
-        """Create, or on conflict update, a non-secret Actions variable."""
-        client = GitHubClient()
-        body = {"name": name, "value": value, **({"visibility": "all"} if self.org else {})}
-        try:
-            client.post(f"/{self.path}/actions/variables", body)
-        except GitHubHTTPError as exc:
-            if exc.status != 409:
-                raise
-            client.post(f"/{self.path}/actions/variables/{name}", body, method="PATCH")
+    @property
+    def owner(self) -> str:
+        return self.repo.partition("/")[0]
 
 
-def deposit_secrets(repo_dir: Path, creds: AppCredentials, *, anthropic_key: str, bot_handle: str,
-                    scope: Scope) -> None:
-    """Overwrite the three setup secrets and bot-handle variable at ``scope``.
+@dataclass(frozen=True)
+class OrgScope:
+    """Organization-level Actions secrets and variables."""
 
-    Secret values, including the PEM, travel on stdin and are never logged.
-    GitHubAppError names any failed list/set operation; partial deposits cannot
-    be reported as success.
-    """
-    secret_values = {"DAYDREAM_APP_ID": str(creds.app_id), "DAYDREAM_APP_PRIVATE_KEY": creds.private_key,
-                     "ANTHROPIC_API_KEY": anthropic_key}
+    org: str
 
-    try:
-        existing = scope.names("secrets")
-    except GitError as exc:
-        raise GitHubAppError(f"Could not list existing secrets: {exc}") from exc
+    @property
+    def path(self) -> str:
+        return f"orgs/{self.org}"
 
-    already = [name for name in config.SETUP_SECRET_NAMES if name in existing]
-    if already:
-        print_info(console, f"Overwriting existing secrets: {', '.join(already)}")
+    @property
+    def owner(self) -> str:
+        return self.org
 
-    for name in config.SETUP_SECRET_NAMES:
-        try:
-            set_secret(repo_dir, name, secret_values[name], scope=scope.path)
-        except GitError as exc:
-            raise GitHubAppError(f"Failed to set secret {name}: {exc}") from exc
 
-    try:
-        scope.set_variable(config.BOT_HANDLE_VAR, bot_handle)
-    except GitError as exc:
-        raise GitHubAppError(f"Failed to set variable {config.BOT_HANDLE_VAR}: {exc}") from exc
+Scope = RepoScope | OrgScope
+
+
+def _names(scope: Scope, kind: str) -> set[str]:
+    """Actions secret or variable names at ``scope``; values never leave GitHub."""
+    rows = GitHubClient().paginate(f"/{scope.path}/actions/{kind}", envelope=kind)
+    return {row["name"] for row in rows if isinstance(row, dict) and isinstance(row.get("name"), str)}
+
+
+def _installed_on(owner: str, creds: AppCredentials) -> bool:
+    """Read App installations under JWT authentication; GitError propagates."""
+    return owner in {(inst.get("account") or {}).get("login") for inst in installations(creds)}
 
 
 def _release_commit() -> str:
-    """Resolve this release's ``v<version>`` tag to the full commit SHA installed workflows pin.
-
-    GitHub peels an annotated tag to its commit. A build whose version has no
-    release tag (a development build), or a failed lookup, raises GitError with guidance.
-    """
-    tag = f"v{daydream.__version__}"
-    slug = DAYDREAM_REPO_URL.removeprefix("https://github.com/")
+    """Resolve this release's ``v<version>`` tag to the full commit SHA installed workflows pin."""
+    tag, slug = f"v{daydream.__version__}", DAYDREAM_REPO_URL.removeprefix("https://github.com/")
     endpoint = f"repos/{slug}/commits/refs/tags/{tag}"
     try:
         commit = GitHubClient().get(endpoint)
@@ -125,52 +106,24 @@ def _release_commit() -> str:
     return sha
 
 
-# Returned by :func:`land_workflows` when all three workflow files already exist
-# verbatim, so no branch/PR was opened. Deliberately not a URL (does not start
-# with ``http``) so the caller can distinguish a no-op from a freshly opened PR.
-WORKFLOWS_ALREADY_INSTALLED = "already-installed"
+def land_workflows(repo_dir: Path, *, branch: str, commit: str, repository: str | None = None) -> str | None:
+    """Commit changed packaged workflows pinned to ``commit`` on ``branch``; return the PR URL, or None if all match.
 
-_WORKFLOWS_DIR = ".github/workflows"
-
-_PR_TITLE = "Add Daydream review-bot workflows"
-_PR_BODY = (
-    "Adds the Daydream self-hosted review-bot GitHub Actions workflows.\n\n"
-    "These workflows run code review in your own Actions runners under your "
-    "GitHub App identity. Review the setup guide before merging:\n\n"
-    "- Setup guide: `docs/self-hosted-bot-setup.md`\n"
-    "- Security model: see the *Security model* section of that guide.\n\n"
-    "After merging, a trusted maintainer can request a head-bound review by "
-    "commenting `@<bot> review` on a pull request."
-)
-
-
-def land_workflows(repo_dir: Path, *, branch: str, commit: str, repository: str | None = None) -> str:
-    """Land packaged workflows, pinned to ``commit``, through a branch and reviewable PR.
-
-    Commit only changed workflow files. Customized files are replaced with a
-    warning. If every file already matches, return WORKFLOWS_ALREADY_INSTALLED
-    without creating a branch or PR. The PR opens on ``repository``, else the checkout's GitHub
-    repository. Git/GitHub failures propagate.
+    Customized files are replaced with a warning. The PR opens on ``repository``, else the checkout's repository.
     """
-    workflows_dir = repo_dir / _WORKFLOWS_DIR
-    workflows_dir.mkdir(parents=True, exist_ok=True)
-
     copied: list[Path] = []
     for template in workflow_template_files():
-        target = workflows_dir / template.name
-        content = render_workflow(template, commit)
+        target, content = repo_dir / _WORKFLOWS_DIR / template.name, render_workflow(template, commit)
         if target.exists() and target.read_text() == content:
             continue
         if target.exists():
             print_warning(console, f"{_WORKFLOWS_DIR}/{template.name} is a customized workflow — customization is "
                           "intentionally unsupported and it will be replaced by the packaged template.")
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content)
         copied.append(Path(_WORKFLOWS_DIR) / template.name)
-
     if not copied:
-        print_info(console, "Workflow files already present; skipping branch/PR.")
-        return WORKFLOWS_ALREADY_INSTALLED
-
+        return None
     git = GitRepo(repo_dir)
     repo_id = RepoId.parse(repository) if repository is not None else repository_from_git(repo_dir)
     if repo_id is None:
@@ -181,238 +134,98 @@ def land_workflows(repo_dir: Path, *, branch: str, commit: str, repository: str 
     git.commit_staged(_PR_TITLE)
     git.push_branch(branch)
     client = GitHubClient()
-    existing_prs = open_pull_requests(client, repo_id, branch)
-    if existing_prs:
-        return existing_prs[0].html_url
-    created = client.post(f"/repos/{repo_id.slug}/pulls",
-                          {"head": branch, "base": base, "title": _PR_TITLE, "body": _PR_BODY})
-    return str(created["html_url"])
+    if existing := open_pull_requests(client, repo_id, branch):
+        return existing[0].html_url
+    pull = {"head": branch, "base": base, "title": _PR_TITLE, "body": _PR_BODY}
+    return str(client.post(f"/repos/{repo_id.slug}/pulls", pull)["html_url"])
 
 
 @dataclass(frozen=True)
-class Check:
-    """One doctor result, with remediation in ``detail`` when it fails.
-
-    Non-required checks are informational and do not affect VerifyResult.ok.
-    """
-
+class _CheckResult:
     name: str
-    passed: bool
     detail: str
-    required: bool = True
 
 
-@dataclass(frozen=True)
-class VerifyResult:
-    """Ordered doctor results; success requires every required check to pass."""
-
-    checks: tuple[Check, ...]
-
-    @property
-    def ok(self) -> bool:
-        """True when every required check passed (skipped optionals ignored)."""
-        return all(c.passed for c in self.checks if c.required)
+class CheckPassed(_CheckResult):
+    """A required condition holds."""
 
 
-def _owner_of(scope: Scope) -> str:
-    """Resolve the target owner login from a repo/org scope."""
-    if scope.org:
-        return scope.org
-    # scope.repo is "owner/repo" (Scope validates exactly one is set).
-    parsed = RepoId.parse(scope.repo or "")
-    return parsed.owner if parsed is not None else ""
+class CheckFailed(_CheckResult):
+    """A required condition fails; ``detail`` names the remediation."""
 
 
-def _bot_handle_for(slug: str | None, scope: Scope) -> str:
-    """Return the bot handle to deposit: the App slug when known, else the scope owner."""
-    return slug if slug else _owner_of(scope)
+class CheckSkipped(_CheckResult):
+    """An optional check could not run; it never fails verification."""
 
 
-def _installed_owner_logins(creds: AppCredentials) -> set[str | None]:
-    """Read installed account logins under App JWT authentication; GitError propagates."""
-    return {(inst.get("account") or {}).get("login") for inst in installations(creds)}
+Check = CheckPassed | CheckFailed | CheckSkipped
 
 
-def _skipped_no_app_credentials(name: str, purpose: str) -> Check:
-    """Report an optional App-level check as skipped when no local credentials exist."""
-    return Check(
-        name=name,
-        passed=True,
-        detail=(
-            "Skipped: no local App credentials "
-            f"({APP_ID_ENV}/{APP_PRIVATE_KEY_ENV}) {purpose}"
-        ),
-        required=False,
-    )
-
-
-def _check_app_installed(scope: Scope, creds: AppCredentials | None) -> Check:
-    """Check the target owner installation, or skip without local App credentials."""
+def _check_app(scope: Scope, creds: AppCredentials | None) -> Check:
     if creds is None:
-        return _skipped_no_app_credentials(
-            "app_installed",
-            "to read installations. Export them to verify the App is installed on the target.",
-        )
-    owner = _owner_of(scope)
+        return CheckSkipped("app_installed", f"{_NO_CREDS} to read installations.")
     try:
-        logins = _installed_owner_logins(creds)
+        if _installed_on(scope.owner, creds):
+            return CheckPassed("app_installed", f"App is installed on '{scope.owner}'.")
     except GitError as exc:
-        return Check(
-            name="app_installed",
-            passed=False,
-            detail=f"Could not read App installations: {exc}. Confirm the App credentials are valid.",
-        )
-    if owner in logins:
-        return Check(name="app_installed", passed=True, detail=f"App is installed on '{owner}'.")
-    return Check(
-        name="app_installed",
-        passed=False,
-        detail=(
-            f"App is not installed on '{owner}'. Install it via "
-            f"https://github.com/settings/installations (or the org's settings)."
-        ),
+        return CheckFailed("app_installed", f"Could not read App installations: {exc}. Confirm the App credentials.")
+    return CheckFailed(
+        "app_installed",
+        f"App is not installed on '{scope.owner}'. Install it via "
+        "https://github.com/settings/installations (or the org's settings).",
     )
 
 
-def _check_secrets_and_var(scope: Scope) -> Check:
-    """Check (2): all required secrets + the bot-handle variable are present."""
+def _check_secrets(scope: Scope) -> Check:
     try:
-        secrets, variables = scope.names("secrets"), scope.names("variables")
+        secrets, variables = _names(scope, "secrets"), _names(scope, "variables")
     except GitError as exc:
-        return Check(
-            name="secrets",
-            passed=False,
-            detail=f"Could not list secrets/variables: {exc}. Confirm gh is authenticated for the target.",
+        return CheckFailed("secrets", f"Could not list secrets/variables: {exc}. Confirm gh is authenticated.")
+    flag = f"--repo {scope.repo}" if isinstance(scope, RepoScope) else f"--org {scope.org}"
+    problems: list[str] = []
+    if missing := [name for name in config.SETUP_SECRET_NAMES if name not in secrets]:
+        problems.append(f"Missing secret(s): {', '.join(missing)} — set via `gh secret set <NAME> {flag}`.")
+    if config.BOT_HANDLE_VAR not in variables:
+        problems.append(
+            f"Missing variable {config.BOT_HANDLE_VAR} — set via `gh variable set {config.BOT_HANDLE_VAR} {flag}`."
         )
-
-    missing_secrets = [name for name in config.SETUP_SECRET_NAMES if name not in secrets]
-    var_missing = config.BOT_HANDLE_VAR not in variables
-    if not missing_secrets and not var_missing:
-        return Check(
-            name="secrets",
-            passed=True,
-            detail=f"All {len(config.SETUP_SECRET_NAMES)} secrets and {config.BOT_HANDLE_VAR} are set.",
-        )
-
-    parts: list[str] = []
-    if missing_secrets:
-        parts.append(
-            "Missing secret(s): "
-            + ", ".join(missing_secrets)
-            + f" — set via `gh secret set <NAME> {_scope_flag(scope)}`."
-        )
-    if var_missing:
-        parts.append(
-            f"Missing variable {config.BOT_HANDLE_VAR} — "
-            f"set via `gh variable set {config.BOT_HANDLE_VAR} {_scope_flag(scope)}`."
-        )
-    return Check(name="secrets", passed=False, detail=" ".join(parts))
+    if problems:
+        return CheckFailed("secrets", " ".join(problems))
+    return CheckPassed("secrets", f"All {len(config.SETUP_SECRET_NAMES)} secrets and {config.BOT_HANDLE_VAR} are set.")
 
 
 def _check_permissions(creds: AppCredentials | None) -> Check:
-    """Check (3): App permissions are a superset of the required set."""
     if creds is None:
-        return _skipped_no_app_credentials("permissions", "to read App permissions.")
+        return CheckSkipped("permissions", f"{_NO_CREDS} to read App permissions.")
     try:
-        meta = get_app_metadata(creds)
+        granted = get_app_metadata(creds).get("permissions") or {}
     except GitHubAppError as exc:
-        return Check(
-            name="permissions",
-            passed=False,
-            detail=f"Could not read App permissions: {exc}. Confirm the App credentials are valid.",
-        )
-    granted = meta.get("permissions") or {}
-    _LEVELS = {"none": 0, "read": 1, "write": 2, "admin": 3}
+        return CheckFailed("permissions", f"Could not read App permissions: {exc}. Confirm the App credentials.")
     missing = [
-        name
-        for name in config.APP_PERMISSIONS
-        if _LEVELS.get(granted.get(name, "none"), 0)
-        < _LEVELS.get(config.APP_PERMISSIONS[name], 0)
+        f"{name}={level}"
+        for name, level in config.APP_PERMISSIONS.items()
+        if _LEVELS.get(granted.get(name, "none"), 0) < _LEVELS[level]
     ]
     if not missing:
-        return Check(name="permissions", passed=True, detail="App grants all required permissions.")
-    detail = ", ".join(f"{name}={config.APP_PERMISSIONS[name]}" for name in missing)
-    return Check(
-        name="permissions",
-        passed=False,
-        detail=(
-            f"App is missing required permission(s): {detail}. "
-            "Update the App's permissions in its GitHub settings and re-accept the install."
-        ),
+        return CheckPassed("permissions", "App grants all required permissions.")
+    return CheckFailed(
+        "permissions",
+        f"App is missing required permission(s): {', '.join(missing)}. Update the "
+        "App's permissions in its GitHub settings and re-accept the install.",
     )
 
 
-def _workflow_contract_intact(name: str, content: str) -> bool:
-    """Check the parsed workflow's approval boundary; invalid/unknown files fail.
-
-    Reviews require approved_head_sha and may not trigger on pull_request.
-    Every command dispatch must bind the live API-resolved HEAD_SHA; post runs
-    must follow workflow_run completion. Comments cannot satisfy these checks.
-    """
-    try:
-        wf = yaml.safe_load(content)
-    except yaml.YAMLError:
-        return False
-    if not isinstance(wf, dict):
-        return False
-    # PyYAML parses the bare ``on:`` key as boolean ``True``; normalize the
-    # trigger map the same way the test harness's ``_wf_triggers`` does.
-    on: Any = wf.get("on")
-    if on is None:
-        on = wf.get(True)
-    triggers = on if isinstance(on, dict) else {}
-
-    if name == "daydream-review.yml":
-        if "pull_request" in triggers:
-            return False
-        dispatch = triggers.get("workflow_dispatch")
-        inputs = dispatch.get("inputs") if isinstance(dispatch, dict) else None
-        return isinstance(inputs, dict) and "approved_head_sha" in inputs
-    if name == "daydream-command.yml":
-        # The single approval point: every review dispatch must bind the live
-        # PR head to the approved_head_sha input. Require the binding itself —
-        # the input set to the gh-api-resolved $HEAD_SHA variable (the test
-        # harness asserts the same) — so a drift that keeps the literal token
-        # in a hardcoded value, echo, or comment fails instead of passing as
-        # gate-intact.
-        dispatch_steps = [
-            step
-            for job in wf.get("jobs", {}).values()
-            if isinstance(job, dict)
-            for step in job.get("steps", [])
-            if isinstance(step, dict)
-            and "gh workflow run daydream-review.yml" in step.get("run", "")
-        ]
-        return bool(dispatch_steps) and all(
-            '-f approved_head_sha="$HEAD_SHA"' in step.get("run", "")
-            and "gh api" in step.get("run", "")
-            and ".head.sha" in step.get("run", "")
-            for step in dispatch_steps
-        )
-    if name == "daydream-post.yml":
-        return "workflow_run" in triggers
-    return False
-
-
 def _check_workflows(repo_dir: Path) -> Check:
-    """Check default-branch workflows against templates pinned to this release and the approval contract.
+    """Compare each default-branch workflow byte-for-byte with its template rendered at the file's own pin.
 
-    Missing or gate-breaking files fail. Intact customized variants, including
-    a pin from another release, pass with an unsupported-customization warning.
+    Any edit fails; a file another Daydream release installed passes while its template is unchanged.
     """
-    try:
-        commit = _release_commit()
-    except GitError as exc:
-        return Check(name="workflows", passed=False, detail=str(exc))
     git = GitRepo(repo_dir)
     try:
         base = git.default_branch()
-    except BranchNotFoundError as exc:
-        return Check(name="workflows", passed=False, detail=f"Could not resolve the default branch: {exc}.")
-
-    missing: list[str] = []
-    outdated: list[str] = []
-    customized: list[str] = []
+    except GitError as exc:
+        return CheckFailed("workflows", f"Could not resolve the default branch: {exc}.")
+    missing, outdated = [], []
     for template in workflow_template_files():
         path = f"{_WORKFLOWS_DIR}/{template.name}"
         try:
@@ -420,143 +233,128 @@ def _check_workflows(repo_dir: Path) -> Check:
         except GitError:
             missing.append(path)
             continue
-        if installed == render_workflow(template, commit).encode():
-            continue
-        if _workflow_contract_intact(template.name, installed.decode("utf-8", errors="replace")):
-            customized.append(path)
-        else:
+        pin = re.search(rb"/daydream@([0-9a-f]{40})", installed)
+        if installed != render_workflow(template, pin[1].decode() if pin else "").encode():
             outdated.append(path)
-
-    if not missing and not outdated:
-        if customized:
-            return Check(
-                name="workflows",
-                passed=True,
-                detail=(
-                    f"Workflow file(s) on '{base}' are customized variants: "
-                    + ", ".join(customized)
-                    + ". Customization is intentionally unsupported — `daydream setup` "
-                    "replaces them with the packaged templates."
-                ),
-            )
-        return Check(name="workflows", passed=True, detail=f"All workflow files match on '{base}'.")
-
-    problems: list[str] = []
-    if missing:
-        problems.append("Missing workflow file(s): " + ", ".join(missing))
-    if outdated:
-        problems.append("Out of date workflow file(s): " + ", ".join(outdated))
-    return Check(
-        name="workflows",
-        passed=False,
-        detail=(
-            f"Workflow check failed on '{base}': "
-            + "; ".join(problems)
-            + " — run `daydream setup` (or merge the setup PR) to install the packaged versions."
-        ),
-    )
+    problems = [
+        f"{label}: {', '.join(paths)}"
+        for label, paths in (("Missing workflow file(s)", missing), ("Out of date workflow file(s)", outdated))
+        if paths
+    ]
+    if problems:
+        return CheckFailed(
+            "workflows",
+            f"Workflow check failed on '{base}': {'; '.join(problems)} — run "
+            "`daydream setup` (or merge the setup PR) to install the packaged versions.",
+        )
+    return CheckPassed("workflows", f"All workflow files match the packaged templates on '{base}'.")
 
 
-def _scope_flag(scope: Scope) -> str:
-    """Render the ``gh`` scope flag for a remediation hint."""
-    if scope.org:
-        return f"--org {scope.org}"
-    return f"--repo {scope.repo}"
-
-
-def run_verify(repo_dir: Path, *, scope: Scope) -> VerifyResult:
-    """Read installation, secret/variable, permission and workflow state.
-
-    App-level checks are optional without local credentials. Required failures
-    name the missing element and remediation; this doctor never mutates state.
-    """
+def run_verify(repo_dir: Path, *, scope: Scope) -> tuple[Check, ...]:
+    """Read installation, secret/variable, permission and workflow state; never mutates."""
     creds = resolve_credentials()
-    checks = (
-        _check_app_installed(scope, creds),
-        _check_secrets_and_var(scope),
-        _check_permissions(creds),
-        _check_workflows(repo_dir),
-    )
-    return VerifyResult(checks=checks)
+    return _check_app(scope, creds), _check_secrets(scope), _check_permissions(creds), _check_workflows(repo_dir)
 
 
-def print_verify_result(result: VerifyResult) -> None:
-    """Render successes, required failures and informational skips; the CLI sets the exit code."""
-    for check in result.checks:
-        if check.passed and check.required:
-            print_success(console, f"[{check.name}] {check.detail}")
-        elif check.passed:
-            print_info(console, f"[{check.name}] {check.detail}")
-        else:
-            print_error(console, f"[{check.name}] check failed", check.detail)
-    if result.ok:
+def print_verify_result(checks: tuple[Check, ...]) -> bool:
+    """Render each check and return whether none failed."""
+    ok = True
+    for check in checks:
+        match check:
+            case CheckPassed(name=name, detail=detail):
+                print_success(console, f"[{name}] {detail}")
+            case CheckSkipped(name=name, detail=detail):
+                print_info(console, f"[{name}] {detail}")
+            case CheckFailed(name=name, detail=detail):
+                ok = False
+                print_error(console, f"[{name}] check failed", detail)
+            case _:
+                assert_never(check)
+    if ok:
         print_success(console, "All required checks passed; the bot is configured.")
     else:
         print_warning(console, "Setup is incomplete; address the failed checks above.")
-
-
-def _confirm_installation(scope: Scope, creds: AppCredentials) -> bool:
-    """Check installation, prompt for the manual Install click if needed, then re-check once."""
-    owner = _owner_of(scope)
-    if _owner_installed(owner, creds):
-        return True
-
-    install_url = (
-        f"https://github.com/organizations/{scope.org}/settings/installations"
-        if scope.org
-        else "https://github.com/settings/installations"
-    )
-    print_info(
-        console,
-        f"Install the new App on '{owner}' to finish: {install_url}",
-    )
-    _wait_for_install_click()
-    return _owner_installed(owner, creds)
-
-
-def _owner_installed(owner: str, creds: AppCredentials) -> bool:
-    """Read installation state; transport errors raise GitHubAppError instead of returning False."""
-    try:
-        logins = _installed_owner_logins(creds)
-    except GitError as exc:
-        raise GitHubAppError(f"Could not read App installations: {exc}") from exc
-    return owner in logins
-
-
-def _wait_for_install_click() -> None:
-    """Wait for the operator to confirm installation."""
-    input("Press Enter once you have installed the App on the target...")
+    return ok
 
 
 def _prompt_for_anthropic_key() -> str | None:
     """Read a hidden, stripped key on a TTY; return None for cancellation or non-TTY input."""
     if not sys.stdin.isatty():
         return None
-    print_info(
-        console,
-        f"{_ANTHROPIC_KEY_ENV} is not set. Enter it now — it will be stored as an Actions secret.",
-    )
+    print_info(console, "ANTHROPIC_API_KEY is not set. Enter it now — it will be stored as an Actions secret.")
     try:
-        entered = getpass.getpass(f"{_ANTHROPIC_KEY_ENV} (input hidden): ")
+        return getpass.getpass("ANTHROPIC_API_KEY (input hidden): ").strip() or None
     except (EOFError, KeyboardInterrupt):
         return None
-    return entered.strip() or None
 
 
-def run_setup(
-    target_dir: Path,
-    *,
-    scope: Scope,
-    force: bool,
-    anthropic_key: str | None,
-) -> int:
-    """Resolve the API key, register/reuse the App, confirm installation and deposit secrets.
+def _app_credentials(scope: Scope, *, force: bool) -> tuple[AppCredentials, str | None] | None:
+    """Reuse local credentials when the target already holds them, else register a new App."""
+    if force or not set(config.SETUP_SECRET_NAMES) <= _names(scope, "secrets"):
+        registered = register_app_via_manifest(org=scope.org if isinstance(scope, OrgScope) else None)
+        print_success(console, f"Registered GitHub App '{registered[1]}'.")
+        return registered
+    print_info(console, "App credentials already deposited; skipping registration (use --force to re-register).")
+    if (creds := resolve_credentials()) is None:
+        print_error(
+            console,
+            "Cannot reuse credentials",
+            f"Secrets exist at the target but {APP_ID_ENV}/"
+            f"{APP_PRIVATE_KEY_ENV} are not set locally to confirm the install. Re-run with --force, or "
+            "export them.",
+        )
+        return None
+    try:
+        return creds, get_app_metadata(creds).get("slug") or None
+    except GitHubAppError:
+        return creds, None
 
-    Workflow files, pinned to this release's commit, land through a reviewable PR; the
-    commit is resolved before registration, so a build without a release tag changes
-    nothing. ``force`` re-registers even when secrets exist. Return 0 for success/no-op
-    and 1 for recoverable preflight or installation failures; registration, deposit and
-    Git errors propagate.
+
+def _confirm_installation(scope: Scope, creds: AppCredentials) -> bool:
+    """Check installation, wait once for the manual Install click if needed, then re-check."""
+    if _installed_on(scope.owner, creds):
+        return True
+    url = (
+        f"https://github.com/organizations/{scope.org}/settings/installations"
+        if isinstance(scope, OrgScope)
+        else "https://github.com/settings/installations"
+    )
+    print_info(console, f"Install the new App on '{scope.owner}' to finish: {url}")
+    input("Press Enter once you have installed the App on the target...")
+    return _installed_on(scope.owner, creds)
+
+
+def _deposit(repo_dir: Path, scope: Scope, creds: AppCredentials, *, anthropic_key: str, bot_handle: str) -> None:
+    """Overwrite the setup secrets (values on ``gh`` stdin, never logged) and upsert the bot handle."""
+    values = {
+        "DAYDREAM_APP_ID": str(creds.app_id),
+        "DAYDREAM_APP_PRIVATE_KEY": creds.private_key,
+        "ANTHROPIC_API_KEY": anthropic_key,
+    }
+    variable = {
+        "name": config.BOT_HANDLE_VAR,
+        "value": bot_handle,
+        **({"visibility": "all"} if isinstance(scope, OrgScope) else {}),
+    }
+    existing = _names(scope, "secrets")
+    if already := [name for name in config.SETUP_SECRET_NAMES if name in existing]:
+        print_info(console, f"Overwriting existing secrets: {', '.join(already)}")
+    for name in config.SETUP_SECRET_NAMES:
+        set_secret(repo_dir, name, values[name], scope=scope.path)
+    client = GitHubClient()
+    try:
+        client.post(f"/{scope.path}/actions/variables", variable)
+    except GitHubHTTPError as exc:
+        if exc.status != 409:
+            raise
+        client.post(f"/{scope.path}/actions/variables/{config.BOT_HANDLE_VAR}", variable, method="PATCH")
+
+
+def run_setup(target_dir: Path, *, scope: Scope, force: bool) -> int:
+    """Resolve the API key, register/reuse the App, confirm installation, deposit secrets and open the PR.
+
+    The release commit resolves before registration, so a build without a release tag changes nothing.
+    Return 1 for recoverable preflight/installation failures; registration, deposit and Git errors propagate.
     """
     if shutil.which("gh") is None:
         print_error(
@@ -565,72 +363,31 @@ def run_setup(
             "The GitHub CLI (`gh`) must be installed and authenticated. See https://cli.github.com/.",
         )
         return 1
-
-    resolved_key = anthropic_key or os.environ.get(_ANTHROPIC_KEY_ENV)
-    if not resolved_key:
-        resolved_key = _prompt_for_anthropic_key()
-    if not resolved_key:
+    if not (key := os.environ.get("ANTHROPIC_API_KEY") or _prompt_for_anthropic_key()):
         print_error(
             console,
             "ANTHROPIC_API_KEY missing",
-            f"Set {_ANTHROPIC_KEY_ENV} in the environment (or pass it) before running setup, "
-            "or run interactively to be prompted for it.",
+            "Set ANTHROPIC_API_KEY in the environment before running "
+            "setup, or run interactively to be prompted for it.",
         )
         return 1
-
     commit = _release_commit()
-    already = scope.names("secrets")
-    creds_present = all(name in already for name in config.SETUP_SECRET_NAMES)
-
-    if creds_present and not force:
-        print_info(
-            console,
-            "App credentials already deposited; skipping registration (use --force to re-register).",
-        )
-        creds = resolve_credentials()
-        if creds is None:
-            print_error(
-                console,
-                "Cannot reuse credentials",
-                (
-                    f"Secrets exist at the target but {APP_ID_ENV}/{APP_PRIVATE_KEY_ENV} are not "
-                    "set locally to confirm the install. Re-run with --force, or export them."
-                ),
-            )
-            return 1
-        try:
-            slug = get_app_metadata(creds).get("slug") or None
-        except GitHubAppError:
-            slug = None
-    else:
-        creds, slug = register_app_via_manifest(org=scope.org)
-        print_success(console, f"Registered GitHub App '{slug}'.")
-
+    if (app := _app_credentials(scope, force=force)) is None:
+        return 1
+    creds, slug = app
     if not _confirm_installation(scope, creds):
         print_error(
             console,
             "App not installed",
-            f"The App is still not installed on '{_owner_of(scope)}'. Install it, then re-run setup.",
+            f"The App is still not installed on '{scope.owner}'. Install it, then re-run setup.",
         )
         return 1
-
-    bot_handle = _bot_handle_for(slug, scope)
-    deposit_secrets(
-        target_dir,
-        creds,
-        anthropic_key=resolved_key,
-        bot_handle=bot_handle,
-        scope=scope,
-    )
+    _deposit(target_dir, scope, creds, anthropic_key=key, bot_handle=slug or scope.owner)
     print_success(console, "Deposited App credentials and bot handle as Actions secrets/variables.")
-
-    pr_url = land_workflows(target_dir, branch=_SETUP_BRANCH, commit=commit, repository=scope.repo)
-    if pr_url == WORKFLOWS_ALREADY_INSTALLED:
+    repository = scope.repo if isinstance(scope, RepoScope) else None
+    if (pr_url := land_workflows(target_dir, branch=_SETUP_BRANCH, commit=commit, repository=repository)) is None:
         print_info(console, "Workflow files already present on this repository; nothing to land.")
     else:
         print_success(console, f"Opened workflow PR: {pr_url}")
-        print_info(
-            console,
-            "Merge the PR, then request reviews with a trusted `@<bot> review` comment.",
-        )
+        print_info(console, "Merge the PR, then request reviews with a trusted `@<bot> review` comment.")
     return 0

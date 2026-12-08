@@ -18,12 +18,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from daydream import cli
 from daydream.committed_review import CommittedReviewRequest, run_committed_review
-from daydream.dataset import LocalRecordStore
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.review_profile import build_default_profile
 from daydream.review_publish.models import finding_marker
 from daydream.run_spec import RunSpec
-from tests.harness.dataset import read_records
+from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import bare_remote, git
 from tests.harness.rsa import generate_rsa_pem
 from tests.harness.stub_backend import StubBackend
@@ -164,19 +163,36 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     git(repo, "remote", "add", "origin", str(remote))
     git(repo, "push", "origin", "main", "feature", "requested")
     monkeypatch.setenv("GH_REPO", "acme/widgets")
-    pulls = [transport.gh.serve_pull("acme/widgets", number, head=(ref, head), base=("main", base),
-                                     head_repo="acme/widgets")
-             for number, ref, head in ((73, "requested", requested_head), (7, "feature", current_head))]
+    pulls = [
+        transport.gh.serve_pull("acme/widgets", number, head=(ref, head), base=("main", base), head_repo="acme/widgets")
+        for number, ref, head in ((73, "requested", requested_head), (7, "feature", current_head))
+    ]
     transport.gh.set_response("GET", "repos/acme/widgets/pulls", pulls)
     stub = StubBackend(repo)
     # The second claim sits on a line that only the base side has.
-    stub.review_claims = [{"title": "Sample issue", "file": "main.py", "line": 1, "severity": "high"},
-                          {"title": "Removed return", "file": "main.py", "line": 2, "side": "old", "severity": "low"}]
+    stub.review_claims = [
+        {"title": "Sample issue", "file": "main.py", "line": 1, "severity": "high"},
+        {"title": "Removed return", "file": "main.py", "line": 2, "side": "old", "severity": "low"},
+    ]
     monkeypatch.setattr("daydream.run_session.create_backend", lambda *a, **_kw: stub)
     output = tmp_path / RUN_DOCUMENT_NAME
-    store = LocalRecordStore(tmp_path / "records")
-    assert _run(repo, output, "--comment", "--branch", "requested", "--base", "main", "--approve-on-clean",
-                "--capture-data", "--dataset-store", str(store.root)) == 0
+    store = tmp_path / "records"
+    assert (
+        _run(
+            repo,
+            output,
+            "--comment",
+            "--branch",
+            "requested",
+            "--base",
+            "main",
+            "--approve-on-clean",
+            "--capture-data",
+            "--dataset-store",
+            str(store),
+        )
+        == 0
+    )
 
     assert read_trajectory(output)["extra"]["pr_number"] == 73
     # The sealed review, not the fake, attests which commit discovery and its fresh challenge analyzed.
@@ -210,7 +226,7 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     assert (on_file["path"], on_file["subject_type"]) == ("main.py", "file")
     assert "**Removed return**" in on_file["body"] and "**Severity:** low" in on_file["body"]
     # Capture and publication read the same canonical items, so they agree on each identity and line.
-    (captured,) = read_records(store).runs
+    (captured,) = read_runs(store)
     items = captured["findings"]["value"]["items"]
     assert [(item["description"], item["line"], item["severity"]) for item in items] == [
         ("Sample issue", 1, "high"), ("Removed return", None, "low")]

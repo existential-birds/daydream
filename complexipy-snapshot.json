@@ -1,15 +1,5 @@
 [
   {
-    "path": "daydream/bot_setup.py",
-    "file_name": "bot_setup.py",
-    "functions": [
-      {
-        "name": "_check_workflows",
-        "complexity": 16
-      }
-    ]
-  },
-  {
     "path": "daydream/cli.py",
     "file_name": "cli.py",
     "functions": [
@@ -26,80 +16,6 @@
       {
         "name": "search_repository",
         "complexity": 33
-      }
-    ]
-  },
-  {
-    "path": "daydream/dataset.py",
-    "file_name": "dataset.py",
-    "functions": [
-      {
-        "name": "_TrajectoryChecks::finish",
-        "complexity": 18
-      },
-      {
-        "name": "LocalRecordStore::read_snapshot",
-        "complexity": 19
-      },
-      {
-        "name": "_iter_path_documents",
-        "complexity": 20
-      },
-      {
-        "name": "_parse",
-        "complexity": 21
-      },
-      {
-        "name": "_validate_run_evidence",
-        "complexity": 22
-      },
-      {
-        "name": "_validate_observation",
-        "complexity": 34
-      },
-      {
-        "name": "materialize_run_directory",
-        "complexity": 40
-      },
-      {
-        "name": "_run_envelope",
-        "complexity": 84
-      }
-    ]
-  },
-  {
-    "path": "daydream/dataset_capture.py",
-    "file_name": "dataset_capture.py",
-    "functions": [
-      {
-        "name": "build_hosted_run_record_envelope",
-        "complexity": 26
-      },
-      {
-        "name": "capture_run_record",
-        "complexity": 48
-      }
-    ]
-  },
-  {
-    "path": "daydream/dataset_hub.py",
-    "file_name": "dataset_hub.py",
-    "functions": [
-      {
-        "name": "download_snapshot",
-        "complexity": 18
-      },
-      {
-        "name": "_manifest",
-        "complexity": 25
-      },
-      {
-        "name": "DatasetUploader::_seal",
-        "complexity": 26
-      },
-      {
-        "name": "DatasetUploader::upload",
-        "complexity": 28
       }
     ]
   },
@@ -156,24 +72,6 @@
       {
         "name": "_author_description",
         "complexity": 26
-      }
-    ]
-  },
-  {
-    "path": "daydream/eval/system1_calibration.py",
-    "file_name": "system1_calibration.py",
-    "functions": [
-      {
-        "name": "discover_run_dirs",
-        "complexity": 16
-      },
-      {
-        "name": "_calibrate_gate",
-        "complexity": 36
-      },
-      {
-        "name": "load_shadow_cases_from_runs",
-        "complexity": 48
       }
     ]
   },
@@ -254,154 +152,6 @@
     ]
   },
   {
-    "path": "daydream/run_artifacts.py",
-    "file_name": "run_artifacts.py",
-    "functions": [
-      {
-        "name": "_capture_dataset",
-        "complexity": 18
-      }
-    ]
-  },
-  {
-    "path": "daydream/training/adjudication/cli.py",
-    "file_name": "cli.py",
-    "functions": [
-      {
-        "name": "handle_adjudicate",
-        "complexity": 38
-      }
-    ]
-  },
-  {
-    "path": "daydream/training/adjudication/harvest.py",
-    "file_name": "harvest.py",
-    "functions": [
-      {
-        "name": "build_export_entries",
-        "complexity": 21
-      }
-    ]
-  },
-  {
-    "path": "daydream/training/adjudication/observations.py",
-    "file_name": "observations.py",
-    "functions": [
-      {
-        "name": "validate_observation",
-        "complexity": 16
-      }
-    ]
-  },
-  {
-    "path": "daydream/training/adjudication/queue.py",
-    "file_name": "queue.py",
-    "functions": [
-      {
-        "name": "build_queue",
-        "complexity": 44
-      }
-    ]
-  },
-  {
-    "path": "daydream/training/adjudication/report.py",
-    "file_name": "report.py",
-    "functions": [
-      {
-        "name": "enrich_report_items",
-        "complexity": 16
-      },
-      {
-        "name": "build_report",
-        "complexity": 29
-      }
-    ]
-  },
-  {
-    "path": "daydream/training/corpus_projection/projector.py",
-    "file_name": "projector.py",
-    "functions": [
-      {
-        "name": "project_findings",
-        "complexity": 20
-      },
-      {
-        "name": "build_frozen_corpus",
-        "complexity": 53
-      }
-    ]
-  },
-  {
-    "path": "daydream/training/corpus_projection/selection.py",
-    "file_name": "selection.py",
-    "functions": [
-      {
-        "name": "_apply_share_caps",
-        "complexity": 47
-      }
-    ]
-  },
-  {
-    "path": "daydream/training/harvest.py",
-    "file_name": "harvest.py",
-    "functions": [
-      {
-        "name": "_decisive_evidence_valid_at",
-        "complexity": 18
-      },
-      {
-        "name": "_resolve_repo_for_row",
-        "complexity": 21
-      },
-      {
-        "name": "run_harvest",
-        "complexity": 23
-      },
-      {
-        "name": "_ProductionHarvestServices::query_rows",
-        "complexity": 28
-      }
-    ]
-  },
-  {
-    "path": "daydream/training/harvest_types.py",
-    "file_name": "harvest_types.py",
-    "functions": [
-      {
-        "name": "HarvestRow::from_mapping",
-        "complexity": 26
-      }
-    ]
-  },
-  {
-    "path": "daydream/training/labeler_signals.py",
-    "file_name": "labeler_signals.py",
-    "functions": [
-      {
-        "name": "index_pr_review_comments",
-        "complexity": 18
-      },
-      {
-        "name": "reviewer_logins_signal",
-        "complexity": 23
-      },
-      {
-        "name": "_reply_captures",
-        "complexity": 25
-      }
-    ]
-  },
-  {
-    "path": "daydream/training/record_evidence.py",
-    "file_name": "record_evidence.py",
-    "functions": [
-      {
-        "name": "sessions_from_snapshot",
-        "complexity": 69
-      }
-    ]
-  },
-  {
     "path": "daydream/workspace.py",
     "file_name": "workspace.py",
     "functions": [
@@ -426,6 +176,106 @@
       {
         "name": "_resolve_import",
         "complexity": 20
+      }
+    ]
+  },
+  {
+    "path": "daydream/run_record/model.py",
+    "file_name": "model.py",
+    "functions": [
+      {
+        "name": "TrajectoryChecks::finish",
+        "complexity": 16
+      }
+    ]
+  },
+  {
+    "path": "packages/daydream-research/src/daydream_research/dataset_hub.py",
+    "file_name": "dataset_hub.py",
+    "functions": [
+      {
+        "name": "download_snapshot",
+        "complexity": 18
+      },
+      {
+        "name": "DatasetUploader::_seal",
+        "complexity": 26
+      },
+      {
+        "name": "DatasetUploader::upload",
+        "complexity": 28
+      }
+    ]
+  },
+  {
+    "path": "packages/daydream-research/src/daydream_research/store.py",
+    "file_name": "store.py",
+    "functions": [
+      {
+        "name": "LocalRecordStore::read_snapshot",
+        "complexity": 19
+      },
+      {
+        "name": "Observation::_bound",
+        "complexity": 25
+      }
+    ]
+  },
+  {
+    "path": "packages/daydream-research/src/daydream_research/training/adjudication/queue.py",
+    "file_name": "queue.py",
+    "functions": [
+      {
+        "name": "build_queue",
+        "complexity": 16
+      }
+    ]
+  },
+  {
+    "path": "packages/daydream-research/src/daydream_research/training/harvest_types.py",
+    "file_name": "harvest_types.py",
+    "functions": [
+      {
+        "name": "HarvestRow::from_mapping",
+        "complexity": 26
+      }
+    ]
+  },
+  {
+    "path": "packages/daydream-research/src/daydream_research/training/labeler_signals.py",
+    "file_name": "labeler_signals.py",
+    "functions": [
+      {
+        "name": "index_pr_review_comments",
+        "complexity": 18
+      },
+      {
+        "name": "_reply_captures",
+        "complexity": 25
+      }
+    ]
+  },
+  {
+    "path": "packages/daydream-research/src/daydream_research/training/record_evidence.py",
+    "file_name": "record_evidence.py",
+    "functions": [
+      {
+        "name": "sessions_from_snapshot",
+        "complexity": 67
+      }
+    ]
+  },
+  {
+    "path": "packages/daydream-research/tests/research_tests/test_dataset_hub.py",
+    "file_name": "test_dataset_hub.py",
+    "functions": [
+      {
+        "name": "test_corrupt_pinned_snapshots_never_expose_records",
+        "complexity": 19
+      },
+      {
+        "name": "test_rejected_records_are_skipped_with_safe_errors",
+        "complexity": 21
       }
     ]
   }

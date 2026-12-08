@@ -27,7 +27,7 @@ def test_missing_tracing_dependency() -> None:
 
                 # A frozen-evidence consumer imported first must still let the CLI load (no import cycle),
                 # and neither may need tracing packages.
-                from daydream.training.record_evidence import sessions_from_snapshot
+                from daydream.run_record.stream import parse_run
                 from daydream.cli import main
 
                 import anyio

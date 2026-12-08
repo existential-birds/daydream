@@ -45,7 +45,7 @@ def retain_author_context(deep: Path, body: str | None, head_sha: str | None) ->
 
 def collect_report_context(deep: Path, *, author_unavailable: bool = False) -> ReviewContext:
     """Read the existing verification acquisition and the retained author context."""
-    from daydream.dataset_capture import collect_verification
+    from daydream.run_record.capture import collect_verification
 
     failures: list[str] = []
 

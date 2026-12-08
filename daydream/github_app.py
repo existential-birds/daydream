@@ -7,14 +7,22 @@ separate from the credential, which never mutates process-global state.
 
 from __future__ import annotations
 
+import html
+import json
 import os
+import threading
+import webbrowser
 from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlparse
 
 import jwt as pyjwt
 
+from daydream import config
 from daydream.git.github import GitHubClient, bearer_token, mint_jwt, resolve_repository
 from daydream.git.models import AppInstallationAuth, EnvTokenAuth, GhCliTokenAuth, GitError, GitHubAuth
+from daydream.review_publish.models import DAYDREAM_REPO_URL
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -167,3 +175,75 @@ def resolve_run_identity(
     except Exception:
         raise GitHubAppError("App token resolution failed") from None
     return ResolvedGitHubSession(GitHubIdentity(identity), GitHubExecutionInput(auth))
+
+
+def _manifest_form(action: str, redirect_url: str) -> str:
+    """A self-submitting form posting the private App manifest to GitHub's App-creation page."""
+    manifest = {
+        "name": "Daydream Review Bot",
+        "url": DAYDREAM_REPO_URL,
+        "public": False,
+        "redirect_url": redirect_url,
+        "default_permissions": dict(config.APP_PERMISSIONS),
+        "default_events": ["issue_comment", "workflow_run"],
+    }
+    return (
+        "<body onload='document.forms[0].submit()'><p>Redirecting to GitHub&hellip;</p>"
+        f"<form action='{html.escape(action, quote=True)}' method='post'><input "
+        f"type='hidden' name='manifest' value='{html.escape(json.dumps(manifest))}'>"
+        "<noscript><button type='submit'>Continue</button></noscript></form></body>"
+    )
+
+
+def register_app_via_manifest(*, org: str | None) -> tuple[AppCredentials, str]:
+    """Register a private App through a one-shot localhost manifest handshake bounded at five minutes.
+
+    A callback without a code (the user declined) raises GitHubAppError without an exchange.
+    """
+    action = (
+        f"https://github.com/organizations/{org}/settings/apps/new" if org else "https://github.com/settings/apps/new"
+    )
+    outcome: list[tuple[AppCredentials, str] | GitHubAppError] = []
+    done = threading.Event()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:  # silence the stdlib access log
+            return
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path != "/callback":
+                return self._html(_manifest_form(action, f"http://localhost:{port}/callback"))
+            code = parse_qs(parsed.query).get("code", [""])[0]
+            try:
+                outcome.append(exchange_manifest_code(code) if code else GitHubAppError("Registration was cancelled"))
+            except GitHubAppError as exc:
+                outcome.append(exc)
+            self._html(
+                "<p>Daydream: App registration was cancelled. Return to the terminal.</p>"
+                if isinstance(outcome[0], GitHubAppError)
+                else "<p>Daydream: App created. You can close this tab and return to the terminal.</p>"
+            )
+            done.set()
+            return None
+
+        def _html(self, body: str) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(f"<!DOCTYPE html><html>{body}</html>".encode())
+
+    server = HTTPServer(("localhost", 0), _Handler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        webbrowser.open(f"http://localhost:{port}/")
+        done.wait(timeout=300)
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+    result = outcome[0] if outcome else GitHubAppError("Registration was cancelled")
+    if isinstance(result, GitHubAppError):
+        raise result
+    return result

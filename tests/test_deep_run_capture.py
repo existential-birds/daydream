@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-from daydream.dataset import LocalRecordStore
 from daydream.evidence.models import DOCUMENT_SUFFIX, RUN_DOCUMENT_NAME, siblings_directory
 from daydream.git.repo import GitRepo
 from daydream.repo_config import load_repo_config
@@ -26,8 +25,7 @@ from daydream.run_spec import (
     PinnedRepo,
 )
 from daydream.runner import run
-from daydream.training.labeler_signals import local_commit_applied_signal
-from tests.harness.dataset import read_records
+from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import bare_remote, git
 from tests.harness.remote_ci import NoCIRemote
 from tests.harness.specs import make_spec
@@ -36,7 +34,7 @@ from tests.harness.stub_backend import (
     force_interactive,
     silence,
 )
-from tests.harness.trajectory import diff_adding, read_trajectory
+from tests.harness.trajectory import read_trajectory
 
 
 async def _run_real_phases_deep(
@@ -74,9 +72,8 @@ async def test_deep_run_bundles_records_and_separates_recommended_from_reviewed_
     head_before = GitRepo(multi_stack_target).head_sha()
     base_before = GitRepo(multi_stack_target).resolve_diff_merge_base("main", head_before)
     original_diff = GitRepo(multi_stack_target).branch_diff("main")
-    store = LocalRecordStore(tmp_path / "records")
-    remote, exit_code = await _run_real_phases_deep(
-        multi_stack_target, monkeypatch, tmp_path, no_ci_remote, store.root)
+    store = tmp_path / "records"
+    remote, exit_code = await _run_real_phases_deep(multi_stack_target, monkeypatch, tmp_path, no_ci_remote, store)
     assert exit_code == 0
     join = capsys.readouterr().out.split("Verdict Join", 1)[1].split("Total", 1)[0]
     assert "Matched" in join
@@ -122,7 +119,7 @@ async def test_deep_run_bundles_records_and_separates_recommended_from_reviewed_
     # The sealed result and its summary live beside the other deep artifacts, so the run bundle retains them.
     assert (run_dir / "deep/review-summary.json").is_file()
     assert json.loads((run_dir / "deep/committed-review.json").read_text())["run_id"] == trajectory["session_id"]
-    captured = read_records(store).runs[0]
+    captured = read_runs(store)[0]
     # The record lists each phase a review and fix can run, with what it resolved to; no retired phase is listed.
     resolved = captured["provenance"]["resolved_phases"]
     assert sorted(resolved) == ["arbiter", "fix", "review", "test", "verify"]
@@ -141,18 +138,3 @@ async def test_deep_run_bundles_records_and_separates_recommended_from_reviewed_
     assert outcomes["recommendations"][0]["issue_id"] == item["id"]
     assert outcomes["outcomes"][item["item_uid"]]["verdict"] == "resolved"
     assert captured["recommended_patch"]["value"]["capture"]["capture_point"] == "post_test"
-
-
-def test_local_commit_applied_signal_uses_recommended_patch(tmp_path: Path,
-) -> None:
-    file_contents = "existing\nreviewed = 2\n"
-    expected_verdict = "rejected"
-    (tmp_path / "diff.patch").write_text(diff_adding("reviewed = 2"))
-    (tmp_path / "recommended.patch").write_text(diff_adding("recommended = 1"))
-    row = {"repo_slug": "org/repo", "head_sha": "abc", "branch": "feature",
-           "recommended_patch": (tmp_path / "recommended.patch").read_text()}
-    sig = local_commit_applied_signal(
-        row, repo_clone=tmp_path, commits_since_fetcher=lambda repo, branch, since: ["c1"],
-        file_at_fetcher=lambda repo, path, sha: file_contents,
-    )
-    assert sig.verdict == expected_verdict

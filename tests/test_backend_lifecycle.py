@@ -75,7 +75,6 @@ with contextlib.redirect_stdout(io.StringIO()):
 assert loaded() == set(), loaded()
 assert "daydream.system1" not in sys.modules
 assert "daydream.review_system1" not in sys.modules
-assert "daydream.eval.system1_calibration" not in sys.modules
 
 from daydream.backends import AgentRequest, ResultEvent, TextEvent
 from daydream.backends import load_adapters
@@ -118,7 +117,7 @@ async def run_pi():
 asyncio.run(run_pi())
 assert sys.modules["uvicorn"] is None
 
-import daydream.committed_review, daydream.dataset_capture, daydream.run_bundle  # noqa: E401
+import daydream.committed_review, daydream.run_record.hosted, daydream.run_bundle  # noqa: E401
 import daydream.review_publish.publish, daydream.commands.admin  # noqa: E401
 from daydream.evidence.models import DAYDREAM_DIRNAME, DaydreamPhase, DaydreamRunFlow, run_directory, run_document_path
 from daydream.evidence.recorder import EvidenceRecorder

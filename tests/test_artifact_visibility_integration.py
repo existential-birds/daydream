@@ -17,7 +17,6 @@ from daydream_improve.orchestrator import ImproveAuditMode
 from daydream import runner
 from daydream.agent import run_agent
 from daydream.artifacts.session import ArtifactSession
-from daydream.dataset import LocalRecordStore
 from daydream.evidence.models import RUN_DOCUMENT_NAME, SIBLINGS_DIRNAME, DaydreamPhase
 from daydream.prompt_budget import prepare_sanctioned_inputs
 from daydream.run_spec import EvidenceOptions, FixLoopMode, ModelChoice, RunMode, RunSpec
@@ -26,7 +25,7 @@ from tests.harness.claude_sdk import (
     MockResultMessage,
     patch_claude_sdk,
 )
-from tests.harness.dataset import read_records
+from tests.harness.dataset import read_runs
 from tests.harness.git_helpers import commit, git
 from tests.harness.protocol_cli import install_protocol_cli
 from tests.harness.specs import install_review_probe, make_spec
@@ -316,15 +315,20 @@ async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctione
 
     model = "fixture-model"
     explicit_trajectory = tmp_path / "improve trajectory output.json"
-    store = LocalRecordStore(tmp_path / "records")
-    spec = _probe_spec(repo, ImproveAuditMode(), backend="claude", evidence=EvidenceOptions(
-        trajectory_path=explicit_trajectory, capture=True, store_path=store.root))
+    store = tmp_path / "records"
+    spec = _probe_spec(
+        repo,
+        ImproveAuditMode(),
+        backend="claude",
+        evidence=EvidenceOptions(trajectory_path=explicit_trajectory, capture=True, store_path=store),
+    )
     # A completed child file lost before freeze leaves the dataset record but never the published run.
     freeze, dropped = ArtifactSession.freeze, []
 
     def freeze_without_child(session: ArtifactSession, snapshot: RunWriteSnapshot) -> Any:
-        child = next(document for document in snapshot.documents
-                     if document.trajectory_id != snapshot.root_trajectory_id)
+        child = next(
+            document for document in snapshot.documents if document.trajectory_id != snapshot.root_trajectory_id
+        )
         child.private_path.unlink()
         dropped.append(child.path.name)
         return freeze(session, snapshot)
@@ -394,7 +398,7 @@ async def test_runner_improve_claude_strict_uses_audit_root_and_inline_sanctione
     children = public_run / SIBLINGS_DIRNAME
     assert dropped and any(children.iterdir()) and not (children / dropped[0]).exists()
     # Incomplete trajectory evidence is never captured as a record.
-    assert "lost a completed child trajectory" in capsys.readouterr().out and not read_records(store).runs
+    assert "lost a completed child trajectory" in capsys.readouterr().out and not read_runs(store)
 
 
 def _assert_pid_reaped(pid: int) -> None:

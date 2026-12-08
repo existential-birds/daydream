@@ -9,10 +9,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from daydream import runner
-from daydream.dataset import LocalRecordStore
 from daydream.hooks import Hooks, ToolDecision
 from daydream.run_spec import EvidenceOptions
-from tests.harness.dataset import read_records
+from tests.harness.dataset import read_runs
 from tests.harness.stub_backend import StubBackend
 
 if TYPE_CHECKING:
@@ -44,8 +43,8 @@ async def test_filter_findings_rewrites_items_before_the_review_is_sealed(
     install_backend(backend)
     delivered: list[FinalizedReview] = []
 
-    store = LocalRecordStore(multi_stack_target.parent / "records")
-    spec = make_spec(multi_stack_target, evidence=EvidenceOptions(capture=True, store_path=store.root))
+    store = multi_stack_target.parent / "records"
+    spec = make_spec(multi_stack_target, evidence=EvidenceOptions(capture=True, store_path=store))
     assert await runner.run(spec, review_result_handler=delivered.append, hooks=Hooks(filter_findings=_keep)) == 0
 
     (review,) = delivered
@@ -56,7 +55,7 @@ async def test_filter_findings_rewrites_items_before_the_review_is_sealed(
     # Identity survives the rewrite; the embedded callback and the captured record agree on what was kept.
     assert [(item["description"], item["item_uid"]) for item in review.items] == [
         (KEEP_ME, sealed["findings"][0]["item_uid"])]
-    (captured,) = read_records(store).runs
+    (captured,) = read_runs(store)
     assert [(item["description"], item["item_uid"]) for item in captured["findings"]["value"]["items"]] == [
         (KEEP_ME, sealed["findings"][0]["item_uid"])]
     # The summary counts what the sealed review cannot: the challenge's rejection and the hook's delivery.

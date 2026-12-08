@@ -38,7 +38,8 @@ def _rules_in(stderr: str) -> set[str]:
 def test_clean_pydantic_strict_model_tagged_dataclass_and_multi_impl_protocol_pass(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Clean Pydantic v2 StrictModel, tagged dataclass, TypedDict, and multi-impl Protocol pass with empty stderr."""
+    """Clean Pydantic v2 StrictModel (with a validator), tagged dataclass, TypedDict, multi-impl Protocol and
+    core code called only by a workspace package pass with empty stderr; package-only dead code is not core's."""
     baseline = _seed_repo(
         tmp_path,
         {
@@ -46,11 +47,16 @@ def test_clean_pydantic_strict_model_tagged_dataclass_and_multi_impl_protocol_pa
             "daydream/clean.py": (
                 "from dataclasses import dataclass\n"
                 "from typing import ClassVar, Literal, Protocol, TypedDict\n"
-                "from pydantic import BaseModel, ConfigDict\n\n"
+                "from pydantic import BaseModel, ConfigDict, model_validator\n\n"
                 "class StrictPayload(BaseModel):\n"
                 "    model_config = ConfigDict(strict=True, extra='forbid')\n"
                 "    name: str\n"
                 "    count: int = 0\n\n"
+                "    @model_validator(mode='after')\n"
+                "    def _named(self) -> 'StrictPayload':\n"
+                "        return self\n\n"
+                "def called_by_workspace_package() -> int:\n"
+                "    return 3\n\n"
                 "PAYLOAD_SCHEMA = StrictPayload.model_json_schema()\n\n"
                 "@dataclass(frozen=True)\n"
                 "class CleanResult:\n"
@@ -78,6 +84,11 @@ def test_clean_pydantic_strict_model_tagged_dataclass_and_multi_impl_protocol_pa
                 "if __name__ == '__main__':\n"
                 "    use_all(AlphaRunner(), {'key': 'a', 'value': 1})\n"
                 "    use_all(BetaRunner(), {'key': 'b', 'value': 2})\n"
+            ),
+            "packages/pkg/src/pkg/__init__.py": (
+                "from daydream.clean import called_by_workspace_package\n\n"
+                "def never_called() -> int:\n"
+                "    return called_by_workspace_package()\n"
             ),
             "tests/test_clean.py": (
                 "from daydream import __version__\n"
@@ -336,8 +347,8 @@ def test_fails_closed_on_missing_root_missing_baseline_conflicting_flags_and_vul
 
     # 4. Vulture scanner InvalidInput fails closed.
     class _FailingVulture:
-        def __init__(self, *, verbose: bool = False) -> None:
-            _ = verbose
+        def __init__(self, *, verbose: bool = False, ignore_decorators: list[str] | None = None) -> None:
+            _ = verbose, ignore_decorators
             self.exit_code = ExitCode.InvalidInput
 
         def scavenge(self, _paths: list[str], exclude: list[str] | None = None) -> None:
