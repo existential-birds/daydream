@@ -156,7 +156,7 @@ class Observers:
         if isinstance(event, RequestEvent) and event.system_prompt is not None:
             if self._dispatch is not None and self._dispatch["system_disposition"] != "unsupported":
                 self.record_dispatch({**self._dispatch, "system_disposition": "supplied",
-                                      "system_utf8_bytes": len(event.system_prompt.encode("utf-8"))})
+                                      "system_utf8_bytes": len(event.system_prompt.encode("utf-8", "surrogatepass"))})
             if self._recorded_system_prompt is not None:
                 event = replace(event, system_prompt=self._recorded_system_prompt(event.system_prompt))
         # The sole telemetry observers run before UI callbacks, supervision and budgets.

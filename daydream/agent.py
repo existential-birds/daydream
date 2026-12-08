@@ -227,7 +227,7 @@ async def _shutdown(backend: Backend) -> None:
             await backend.cancel()
         if scope.cancel_called:
             _logger.warning("backend shutdown exceeded its %ss grace", BUDGET_CLEANUP_GRACE_S)
-    except Exception:  # cancel() must not mask the original signal
+    except BaseException:  # noqa: BLE001 -- even a CancelledError from cancel() must not mask the original signal
         _logger.exception("backend.cancel() failed during shutdown")
 
 

@@ -326,6 +326,7 @@ async def test_execute_registers_background_bash_guard(patch_sdk: Any, monkeypat
             ("daydream search symbol src", False), ("/opt/py env/bin/python -m daydream search symbol src", False),
             (f"{search} symbol src > evidence.json", False), ("git status && rm x", False),
             ("cat f | tee g", False), ("git log; rm x", False), ("echo $(rm x)", False),
+            ('git log "$(rm x)"', False), ('git log "`rm x`"', False), ("git log '$(literal)'", True),
             ("git log foo# > status.txt", False), ("cat < README.md", False),
             ("git diff --output=diff.patch", False), ("git log --output log.txt", False), ("(rm x)", False),
             ("git log\nrm x", False), ("git log 'unclosed", False), ("git logfoo", False), ("", False),

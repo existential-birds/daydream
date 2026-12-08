@@ -138,8 +138,9 @@ def _text(item: dict[str, Any]) -> str:
     top = item.get("text")
     if isinstance(top, str) and top:
         return top
-    return "".join(block.get("text", "") for block in item.get("content", [])
-                   if isinstance(block, dict) and block.get("type") in ("text", "output_text"))
+    content = item.get("content")  # a native null or non-list content carries no text
+    return "".join(block["text"] for block in content if isinstance(block, dict) and block.get("type") in (
+        "text", "output_text") and isinstance(block.get("text"), str)) if isinstance(content, list) else ""
 
 
 def _mcp_result_text(result: dict[str, Any]) -> str:

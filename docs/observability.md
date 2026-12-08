@@ -162,9 +162,10 @@ An exit or EOF after that boundary cannot establish an independent native crash.
 Underlying exception causes discarded inside Pi remain unavailable.
 
 Host requests/rejections retain native IDs and roles; admission creates no synthetic
-tool events or billing. Authority closure, native settlement and cleanup are host-tool
-binding state, recorded on committed-review execution entries (`accepted`, `settled`,
-`cleanup_complete`), not attempt lifecycle evidence. Domain
+tool events or billing. Domain acceptance, native settlement and cleanup completion are
+host-tool binding state, recorded on committed-review execution entries (`accepted`,
+`settled`, `cleanup_complete`), not attempt lifecycle evidence; authority closure is the
+binding's own transition and is not one of these fields. Domain
 acceptance retains canonical findings independently of later native failure;
 rejected selector payloads remain raw evidence without entering semantic handoffs.
 A terminal host-admission diagnostic retains the typed failure code, mutation

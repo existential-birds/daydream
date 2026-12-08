@@ -451,7 +451,7 @@ files by descending `added_lines + removed_lines` (then path), selects the top 2
 invocation on the `discovery` (`[phases.review]`) backend keeps native read-only tools plus
 terminal `structured_output` (without host lookup or admission tools: `HostToolBinding` with no
 `host_tools`, carved ledger `limit=4`, 120 s wall cap, `DaydreamPhase.REVIEW`,
-`stage="committed-summary"`, and receipt validation via `CHANGE_SUMMARY_RECEIPT_SCHEMA`). Under
+`stage="committed-summary"`, and an `accept_summary` callback that returns the `accepted` receipt). Under
 `HostedReviewPolicy`, hosted Pi uses its narrower submission grant under the
 [hosted operator policy](#hosted-operator-policy). The prompt supplies a dispatch-token-framed
 bounded diff packet (24 KiB water-filled excerpts across the top 25 files, never PR
@@ -1314,7 +1314,7 @@ but the tools they run themselves have already run when they are observed
 
 A binding may also declare charged nonterminal host tools (`HostTool`). Every adapter
 serves them from one shared loopback endpoint (`backends/host_endpoint.py`): MCP over
-streamable HTTP at `/mcp` for Claude and Codex, and three JSON routes for Pi's single
+streamable HTTP at `/mcp` for Claude, Codex and Antigravity, and three JSON routes for Pi's single
 extension (`pi_extension.ts`). Pi registers
 them with `executionMode: "sequential"`, so the supported Pi
 version runs every tool call of a generation that calls one in order, stock reads

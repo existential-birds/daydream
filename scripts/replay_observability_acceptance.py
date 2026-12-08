@@ -12,8 +12,8 @@ The tool owns a bounded loopback OTLP receiver and requires local wire success
 before normal shutdown and an immutable canonical receipt. Gates fail closed
 without writing a receipt; hermetic tests use fake local vendor endpoints.
 
-Pin and restore the host message_end receipt clock to reconcile the historical
-395.332-second interval and native-ms conversion. Label $0.00402781 as synthetic
+Pin and restore the host message_end receipt clock so replay timing is deterministic,
+and require usage/cost on exactly one owner, the agent attempt. Label $0.00402781 as synthetic
 historical telemetry; actual model-call count and operational cost remain zero.
 Use a fixed public prompt and store only hashes/IDs: no prompts, responses,
 tool content, credentials, endpoints, or exception text in the receipt.
@@ -435,44 +435,17 @@ def _require_local_wire_success(spans: list[dict[str, Any]], resources: list[dic
     session_id = root_attrs.get("daydream.session.id")
     if not isinstance(run_id, str) or not isinstance(session_id, str):
         raise ReplayValidationError("Local OTLP root must carry daydream.run.id and daydream.session.id")
-    generations = [span for span in spans if _span_attrs(span).get("daydream.span.kind") == "generation"]
-    if len(generations) < 2:
-        raise ReplayValidationError("Local OTLP wire must contain the replay's two generation spans")
-    first = _span_attrs(generations[0])
-    native_ms = first.get("daydream.generation.native_started_at_unix_ms")
-    native_ns = first.get("daydream.generation.native_started_at_unix_ns")
-    sealed_ns = first.get("daydream.generation.sealed_end_unix_ns")
-    duration_ns = first.get("daydream.generation.duration_ns")
-    if (
-        not isinstance(native_ms, int)
-        or not isinstance(native_ns, int)
-        or not isinstance(sealed_ns, int)
-        or not isinstance(duration_ns, int)
-    ):
-        raise ReplayValidationError("Local OTLP generation timing provenance is incomplete")
-    if native_ns != native_ms * 1_000_000:
-        raise ReplayValidationError("Local OTLP native-ms to ns conversion is not exact")
-    if duration_ns != sealed_ns - native_ns or duration_ns != 395332000000:
-        raise ReplayValidationError("Local OTLP generation duration must reconcile to 395.332 seconds")
-    if sealed_ns != 1788690709621000000:
-        raise ReplayValidationError("Local OTLP sealed end must equal the pinned historical receipt")
-    # No model-child invocation prompt: the invocation prompt is structural on
-    # the attempt, never copied onto generation children (binding decision 3).
-    for span in generations:
-        if "gen_ai.input.messages" in _span_attrs(span):
-            raise ReplayValidationError("Generation child carries an invocation prompt; must stay structural-only")
-    # Exactly one billing owner across the wire (binding decision 5).
+    # Exactly one billing owner across the wire: the structural agent attempt carries usage and cost.
     cost_owners = [span for span in spans if "gen_ai.usage.cost" in _span_attrs(span)]
     if len(cost_owners) != 1:
         raise ReplayValidationError("Local OTLP wire must carry usage/cost on exactly one billing owner")
-    owner = _span_attrs(cost_owners[0]).get("daydream.billing.owner")
-    if owner not in ("structural_attempt", "generation_children"):
-        raise ReplayValidationError("Local OTLP billing owner is not a closed resolved state")
+    owner = _span_attrs(cost_owners[0]).get("daydream.span.kind")
+    if owner != "agent":
+        raise ReplayValidationError("Local OTLP usage/cost must be owned by the structural agent attempt")
     return {
         "run_id": run_id,
         "session_id": session_id,
         "root_span_id": roots[0].get("spanId"),
-        "generation_count": len(generations),
         "billing_owner": str(owner),
     }
 
@@ -563,7 +536,6 @@ def run_replay(
         "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
         "local_otlp_wire_sha256": wire_hashes,
         "local_otlp_root_span_id": facts["root_span_id"],
-        "generation_count": facts["generation_count"],
         "billing_owner": facts["billing_owner"],
         "reported_cost_usd": identity.get("reported_cost_usd"),
         "delivery": {

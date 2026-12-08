@@ -49,6 +49,7 @@ _DANGEROUS = re.compile(rf"(?s){_PREFIX}(?:find\s+/(\s|$)|grep\b.*\s/\s*$"
 # A lone unquoted & that is not part of &&, &>, >&, <& or |&.
 _BACKGROUND = re.compile(r"""^(?:[^&'"\\|<>]|\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|&&|&>|[|<>]&?+)*+&""")
 _CONTROL_TOKENS = frozenset({"|", ";", "&", "`", "$", "<", ">"})
+_SINGLE_QUOTED = re.compile(r"'[^']*'")
 _AUDIT_FIELDS: Mapping[str, frozenset[str]] = {
     "Read": frozenset({"file_path", "offset", "limit"}),
     "Grep": frozenset({"pattern", "path", "output_mode", "-n", "-i", "multiline", "head_limit", "offset"}),
@@ -118,12 +119,19 @@ def _tokens(command: str, *, posix: bool) -> list[str] | None:
         return None
 
 
+def _expands(tokens: list[str]) -> bool:
+    """Double-quoted (or concatenated) substitutions still expand in Bash; only a whole '...' is literal."""
+    return any(("$" in token or "`" in token) and not _SINGLE_QUOTED.fullmatch(token) for token in tokens)
+
+
 def is_read_only_command(command: str) -> bool:
     """One allowlisted command without shell controls, leading subshells or Git output writes."""
     stripped = command.strip()
     controls = _tokens(stripped, posix=False) if stripped and not {"\n", "\r"} & set(command) else None
     argv = _tokens(stripped, posix=True) if controls else None
     if not controls or not argv or controls[0] in {"(", ")"} or _CONTROL_TOKENS & set(controls):
+        return False
+    if _expands(controls):
         return False
     for family in READ_ONLY_BASH_ALLOWLIST:
         words = shlex.split(family)

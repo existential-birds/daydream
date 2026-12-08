@@ -370,9 +370,9 @@ def create_backend(
     ``audit_root`` with lexical outward-symlink restrictions; Pi resolves its configured
     model from ``cwd``. Unknown names raise ValueError.
     """
+    module, _, attribute = _adapter_target(name).partition(":")
     if audit_root is not None and name != "claude":
         raise AuditIsolationError(name, "unsupported_backend")
-    module, _, attribute = _adapter_target(name).partition(":")
     adapter = getattr(importlib.import_module(module), attribute)
     execution = execution_input or BackendExecutionInput.from_environment(os.environ, backend=name)
     options: dict[str, Any] = {"reasoning_effort": reasoning_effort, "execution_input": execution}

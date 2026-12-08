@@ -206,7 +206,7 @@ class CliProcess:
             drained += expired
             if self.lifecycle is not None:
                 self.lifecycle.line()
-            yield raw.decode().strip()
+            yield raw.decode(errors="replace").strip()  # invalid UTF-8 becomes a malformed line, not a crash
 
     async def reap(self, timeout_s: float | None) -> int:
         """The actual exit code; a TimeoutError means the child outlived the allowance."""

@@ -70,7 +70,7 @@ def sequential_iso_clock() -> Callable[[], str]:
 def patch_retry_sleep(monkeypatch: pytest.MonkeyPatch, clock: FakeClock) -> list[float]:
     """Replace the retry backoff sleep with a recording, clock-advancing stub.
 
-    Patches ``daydream.agent.anyio.sleep`` so a retry ladder consumes injected
+    Patches ``daydream.agent_attempt.anyio.sleep`` so a retry ladder consumes injected
     time instead of wall time: each call appends the delay to the returned list
     and advances *clock* by the same amount. The list is the assertion seam for
     deterministic backoff tests.

@@ -19,6 +19,7 @@ from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -39,6 +40,7 @@ from daydream.artifacts.session import ArtifactSession, artifact_session_active,
 from daydream.backends import (
     AgentEvent,
     AgentRequest,
+    BackendCapabilities,
     HostToolOutput,
     TextEvent,
     TokenUsage,
@@ -1042,8 +1044,10 @@ async def test_backends_without_host_tools_are_refused_before_source_preparation
     """Discovery and challenge need native host tools; others fail before any checkout or dispatch."""
     repo = review_inputs.work.source
     monkeypatch.setattr(committed_review, "open_workspace", lambda *_args, **_kwargs: pytest.fail("source prepared"))
+    without_host_tools = SimpleNamespace(capabilities=BackendCapabilities())
+    monkeypatch.setattr(committed_review, "resolve_backend", lambda *_args, **_kwargs: without_host_tools)
     before = git(repo, "worktree", "list", "--porcelain")
-    with pytest.raises(ValueError, match=r"Unknown backend: 'custom'"):
+    with pytest.raises(ValueError, match=r"requires a backend with native host tools .* 'custom' does not serve them"):
         await run_committed_review(CommittedReviewRequest(
             repo, review_inputs.revision["merge_base_sha"], spec=_review_spec("custom"),
         ))

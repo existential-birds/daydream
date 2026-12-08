@@ -182,6 +182,13 @@ def _texts(request: AgentRequest, *, native: bool) -> tuple[str, str]:
     return system, prompt
 
 
+def _observed(code: int | None, lines: list[str]) -> str:
+    """A version probe's outcome: timeout, spawn failure (-1), nonzero exit, or its output."""
+    if code is None:
+        return "timed out"
+    return lines[0] if code == -1 else f"exit {code}" if code else repr(" ".join(lines)[:64])
+
+
 def _session(request: AgentRequest) -> tuple[str | None, str | None]:
     """The resumed native session, if any, and the session this invocation uses (None: no session)."""
     if not request.persist_session:
@@ -275,11 +282,10 @@ class PiBackend:
             try:
                 code, lines = await self._driver.probe([command, "--version"], env, cwd=cwd, timeout_s=timeout)
             except (OSError, ValueError) as exc:
-                code, lines = -1, [f"failed ({type(exc).__name__})"]
+                code, lines = -1, [f"failed to start ({type(exc).__name__})"]
             if code == 0 and lines == [expected]:
                 continue
-            observed = "timed out" if code is None else f"exit {code}" if code else repr(" ".join(lines)[:64])
-            message = f"`{command} --version` reported {observed}; expected {expected}"
+            message = f"`{command} --version` reported {_observed(code, lines)}; expected {expected}"
             if hosted:
                 raise UnsupportedHostedPolicy(
                     f"Hosted read-only policy requires official Pi 1.6.0 / Node 24.18.1; {message}")
@@ -291,11 +297,11 @@ class PiBackend:
         if context is not None:
             provider, thinking = context.provider, context.thinking
         else:
-            provider = settings.provider or (None if self._configured else _DEFAULT_PROVIDER)
-            thinking = self.reasoning_effort or settings.thinking
             if self._model_override is None:
                 self._configured = configured_pi_model(cwd, settings.agent_dir)
                 self.model = self._configured or DEFAULT_PI_MODEL
+            provider = settings.provider or (None if self._configured else _DEFAULT_PROVIDER)
+            thinking = self.reasoning_effort or settings.thinking
         argv = ["--model", self.model] if self._model_override or (context is None and not self._configured) else []
         argv += [*(["--provider", provider] if provider else []), *(["--thinking", thinking] if thinking else [])]
         return argv, provider, thinking

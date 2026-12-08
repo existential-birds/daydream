@@ -18,11 +18,13 @@ from daydream.backends import (
     AgentEvent,
     AgentRequest,
     BackendExecutionInput,
+    ContinuationToken,
     DiagnosticEvent,
     HostToolOutput,
     JsonOutput,
     RequestEvent,
     ResultEvent,
+    ToolResultEvent,
     TurnEndEvent,
     UsageEvent,
 )
@@ -116,8 +118,10 @@ async def test_prose_schema_and_text_requests_never_claim_native_output(pi_works
 async def test_default_model_does_not_override_pi_settings(pi_workspace: Path) -> None:
     backend = PiBackend(cwd=pi_workspace)
     assert backend.model == "gpt-5.6-luna"
-    _, spawn = await replay_process(backend, make_mock_process_from_fixture("simple_text.jsonl"), pi_workspace, "p")
-    assert "--model" not in spawn.call_args.args and "--provider" not in spawn.call_args.args
+    for candidate in (backend, PiBackend()):  # settings found only at execution select the same argv
+        _, spawn = await replay_process(candidate, make_mock_process_from_fixture("simple_text.jsonl"), pi_workspace,
+                                        "p")
+        assert "--model" not in spawn.call_args.args and "--provider" not in spawn.call_args.args
 
 
 async def test_pi_api_key_maps_to_provider_credentials_and_never_enters_argv(
@@ -215,6 +219,25 @@ async def test_native_output_requires_settled_successful_submission(fault: str) 
     with pytest.raises(PiError) as raised:
         await _run(PiBackend(model="m"), lines, request, returncode=7 if fault == "late-exit" else 0)
     assert raised.value.category == ("PROCESS_EXIT" if fault == "late-exit" else "STREAM_TRUNCATION")
+    assert (str(raised.value) == "Nested output call") is (fault == "nested")
+
+
+async def test_tool_results_record_literal_observations_and_a_resumed_session() -> None:
+    """Tool text joins blocks, truncation drops its copied content, and a pi token resumes its session."""
+    truncation = {"truncated": True, "content": "copied"}
+    lines = ["{}", _row("tool_execution_start", toolCallId="r", toolName="read", args={"path": "a"}),
+             _row("tool_execution_end", toolCallId="r", toolName="read", isError=True,
+                  result={"content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
+                          "details": {"truncation": truncation}}), *_turn()]
+    token = ContinuationToken("pi", {"session_id": "pi_ses_old"})
+    request = AgentRequest("p", continuation=token, persist_session=True)
+    events, spawn = await _run(PiBackend(model="m"), lines, request)
+    result = next(e for e in events if isinstance(e, ToolResultEvent))
+    assert (result.id, result.output, result.is_error) == ("r", "a\nb", True)
+    assert result.details == {"truncation": {"truncated": True}}
+    argv = list(spawn.call_args.args)
+    assert argv[argv.index("--session-id") + 1] == "pi_ses_old"
+    assert next(e for e in events if isinstance(e, ResultEvent)).continuation == token
 
 
 async def test_compaction_is_billed_and_retained_without_a_generation() -> None:

@@ -455,15 +455,20 @@ async def test_oversized_canonical_result_cannot_be_truncated_into_native_succes
 async def test_retired_endpoint_cannot_serve_or_revoke_a_retry() -> None:
     """A retired attempt's endpoint stops serving, and a retry's fresh endpoint accepts normally."""
     binding, installed = _binding()
-    async with _endpoint(binding) as client:
-        assert (await _ready(client))["ready"]
-        binding.close_attempt()
-        stale = await client.post("/call", json={"id": "stale", "name": NATIVE_SUBMIT, "arguments": _RESULT,
-                                                 "terminal": True})
-        assert stale.status_code == 404 and binding.calls == 0
+    binding.configure_schema(_SCHEMA)
+    async with binding.attempt(lambda b: McpHostEndpoint(b, native_owner="Pi")) as retired:
+        async with httpx.AsyncClient(base_url=retired.url, trust_env=False, timeout=30,
+                                     headers={"Authorization": "Bearer " + retired.token}) as client:
+            assert (await _ready(client))["ready"]
+            binding.close_attempt()
+            stale = await client.post("/call", json={"id": "stale", "name": NATIVE_SUBMIT, "arguments": _RESULT,
+                                                     "terminal": True})
+            assert stale.status_code == 404 and binding.calls == 0
     assert not binding.closed and binding.fatal_error is None
     async with _endpoint(binding) as client:
         assert (await _ready(client))["ready"]
+        retired.fatal("late fault on the retired endpoint", code="invalid_frame")
+        assert binding.authority_open  # no late fault revoked the retry
         _accepted(await _submit(client, "retry", _RESULT))
     assert installed == [_RESULT] and binding.calls == 1 and binding.cleanup_complete
 
@@ -476,12 +481,12 @@ async def test_correctable_callback_keeps_its_code_and_accepts_only_the_correcti
     rejection with a generic code or forbidding an ordinary semantic correction.
     """
     installed: list[Any] = []
-    rejected = False
+    rejected = 0
 
     def accept(value: dict[str, Any]) -> dict[str, Any]:
         nonlocal rejected
-        if not rejected:
-            rejected = True
+        if rejected < 2:
+            rejected += 1
             raise HostToolRejected("target.py judgment: add the required explanation; "
                                    "Authorization: Bearer callback-secret-123", code="missing_judgment")
         installed.append(value)
@@ -490,12 +495,16 @@ async def test_correctable_callback_keeps_its_code_and_accepts_only_the_correcti
     binding = HostToolBinding(deadline=110.0, accept=accept)
     async with _endpoint(binding) as client:
         assert (await _ready(client))["ready"]
+        binding.admit("direct", NATIVE_SUBMIT, _RESULT, terminal=True)
+        with pytest.raises(HostToolRejected) as direct:
+            binding.submit("direct", _RESULT)
+        assert direct.value.code == "missing_judgment"
         response = await _submit(client, "invalid", _RESULT)
         assert response["is_error"] is True and "target.py judgment" in response["content"][0]
         assert "callback-secret" not in response["content"][0] and "REDACTED" in response["content"][0]
         assert binding.authority_open and not binding.possibly_accepted and installed == []
         assert _accepted(await _submit(client, "corrected", _RESULT)) == _RESULT
-    assert installed == [_RESULT] and binding.calls == 2 and binding.rejections == 1 and binding.cleanup_complete
+    assert installed == [_RESULT] and binding.calls == 3 and binding.rejections == 2 and binding.cleanup_complete
 
 
 _LOOKUP_SCHEMA = {"type": "object", "additionalProperties": False,

@@ -293,7 +293,7 @@ class AgyCodec:
         if self.host is not None and self.host.binding.fatal_error is not None:
             raise self.host.binding.fatal_error
         if status.cleanup_expired:
-            raise AntigravityError(f"agy process cleanup did not complete within {_CLEANUP_TIMEOUT_S:g}s",
+            raise AntigravityError(f"agy process cleanup did not complete within {self.cleanup_timeout_s or 0:g}s",
                                    category="TIMEOUT", retryable=False)
         yield from self._coverage()
         terminal = self.terminal
@@ -337,7 +337,7 @@ class AgyCodec:
             if lifecycle is not None:
                 lifecycle.expiry("process_reap")
             raise AntigravityError(
-                f"agy closed its output but its exit was not observed within {_REAP_TIMEOUT_S:g}s",
+                f"agy closed its output but its exit was not observed within {self.reap_timeout_s or 0:g}s",
                 category="TIMEOUT", retryable=False if self.terminal is not None else None) from error
         return iter(())
 

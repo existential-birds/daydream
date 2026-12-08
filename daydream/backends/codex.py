@@ -122,7 +122,8 @@ class CodexBackend:
             # No spelling of the caller's source path reaches the isolated child's stdin.
             prompt = rebind_source_paths(prompt, cwd, checkout)
             instructions = instructions and rebind_source_paths(instructions, cwd, checkout)
-            environment = isolated_child_environment(environment)
+            # The bounded macOS xcrun probe must never stall concurrent fan-out on the event loop.
+            environment = await asyncio.to_thread(isolated_child_environment, environment)
         resumed = _resumed(request)
         argv = ["codex", "exec", "--experimental-json", "--model", self.model, "--sandbox",
                 "read-only" if request.read_only else "danger-full-access", "--cd", str(checkout or cwd),

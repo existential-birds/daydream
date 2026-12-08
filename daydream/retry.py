@@ -50,8 +50,8 @@ _MESSAGE_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (category, re.compile(pattern, re.DOTALL)) for category, pattern in (
         ("AUTH_CONFIG", r"auth|credential|api[ _]key|configuration|not configured|model not found"),
         ("SCHEMA", r"schema validation|additionalproperties|structured output"),
-        ("RATE_LIMIT", r"429|rate[ _]limit|too many requests"),
-        ("SERVER_ERROR", r"50[23]|bad gateway|service unavailable|server error"),
+        ("RATE_LIMIT", r"\b429\b|rate[ _]limit|too many requests"),
+        ("SERVER_ERROR", r"\b50[23]\b|bad gateway|service unavailable|server error"),
         # Affirmative overload/capacity/throttle wording; "not overloaded" and "capacity planning" are healthy.
         ("SERVER_ERROR", r"^(?!.*(?:\bnot\s+overloaded\b|\bcapacity\s+planning\b)).*(?:\boverload(?:ed|ing)?\b"
                          r"|\bcapacity\s+(?:unavailable|exceeded|limit|limited|full|reached)\b"
@@ -150,7 +150,7 @@ def decode_retry_seconds(raw: object) -> float | None:
         return None
     try:
         value = float(raw)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     return value if math.isfinite(value) and value >= 0 else None
 

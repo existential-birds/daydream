@@ -41,7 +41,7 @@ def _parsed_float(environment: Mapping[str, str], name: str, default: float) -> 
 def fanout_concurrency_from_environment(environment: Mapping[str, str], default: int) -> int:
     """Read the positive endpoint concurrency hint; warn and use *default* if malformed."""
     raw = environment.get("DAYDREAM_FANOUT_CONCURRENCY")
-    if raw is None:
+    if raw is None or not raw.strip():  # blank means absent, as for the float settings
         return default
     if not raw.strip().isdigit() or int(raw) == 0:
         logger.warning("DAYDREAM_FANOUT_CONCURRENCY must be positive; using default %d", default)

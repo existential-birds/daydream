@@ -32,7 +32,10 @@ _CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 
 
 def has_unicode_controls(value: str) -> bool:
-    """Reject C0/C1 controls and bidi/line-separator format characters."""
+    """Reject C0/C1 controls, line/paragraph separators and every Unicode format (Cf) character.
+
+    Cf covers bidi controls and zero-width, soft-hyphen and BOM marks; all are refused deliberately.
+    """
     return any(unicodedata.category(ch) in _CONTROL_CATEGORIES for ch in value)
 
 
