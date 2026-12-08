@@ -18,7 +18,6 @@ from pydantic import BeforeValidator, Field, JsonValue, TypeAdapter, ValidationE
 
 from daydream.committed_review_model import head_line
 from daydream.git.models import RepoId
-from daydream.immutable_review import validate_immutable_input
 from daydream.json_utils import atomic_write_bytes
 from daydream.repo_config import StrictModel
 from daydream.review_output import ReviewContext
@@ -30,7 +29,7 @@ from daydream.review_publish.models import (
     placement_from_entry,
 )
 from daydream.review_publish.placement import place_findings
-from daydream.review_result import TerminalResult, validate_terminal_result
+from daydream.review_result import TerminalResult, validate_immutable_input, validate_terminal_result
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence

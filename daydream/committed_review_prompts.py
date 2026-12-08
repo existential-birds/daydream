@@ -7,10 +7,10 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES
 from daydream.json_utils import canonical_json
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
+from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES
 
 if TYPE_CHECKING:
     from daydream.run_spec import FrozenAuthorDescription

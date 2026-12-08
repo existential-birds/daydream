@@ -11,7 +11,7 @@ from daydream.git.snapshot import inert_env
 from tests.harness.git_helpers import git
 
 if TYPE_CHECKING:
-    from daydream.immutable_review import ImmutableReviewInput
+    from daydream.review_result import ImmutableReviewInput
 
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 

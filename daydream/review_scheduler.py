@@ -49,9 +49,8 @@ if TYPE_CHECKING:
     from daydream.committed_review_model import Settings
     from daydream.committed_review_prompts import OperatorInstructions
     from daydream.evidence.recorder import EvidenceRecorder
-    from daydream.immutable_review import ImmutableReviewInput
     from daydream.review_admission import Attempt
-    from daydream.review_result import AnalyzedSubject
+    from daydream.review_result import AnalyzedSubject, ImmutableReviewInput
     from daydream.review_system1_hooks import System1Hooks
 
 FANOUT_CEILING = 10

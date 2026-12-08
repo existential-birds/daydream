@@ -44,10 +44,10 @@ from daydream.hosted_review import (
     HostedReviewPolicy,
     UnsupportedHostedPolicy,
 )
-from daydream.immutable_review import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, Materialization
 from daydream.producer_provenance import ProducerProvenanceOverride, RunTelemetryIdentity
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_profile import ResolvedProfile, build_default_profile
+from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, Materialization
 from daydream.run_record.store import commit_run
 from daydream.run_spec import EvidenceOptions, FrozenAuthorDescription, ModelChoice, ReviewOptions, RunSpec
 from tests.harness.claude_provider import LoopbackProvider, Turn, claude_cli_env, tool

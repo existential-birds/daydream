@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from daydream.committed_review_model import SealedReview
     from daydream.committed_review_telemetry import ClaimProvenance
     from daydream.evidence.documents import RunWriteSnapshot
-    from daydream.immutable_review import ImmutableReviewInput
+    from daydream.review_result import ImmutableReviewInput
     from daydream.run_record.capture import ManifestRunIdentity
     from daydream.run_record.model import JsonObject, Outcome
     from daydream.run_session import RunSession

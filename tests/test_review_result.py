@@ -1,4 +1,4 @@
-"""Strict terminal-result parsing, unfinished-phase warnings and exception classification."""
+"""Strict terminal-result parsing, unfinished-phase warnings, item identities and exception classification."""
 import copy
 from typing import TYPE_CHECKING, Any
 
@@ -6,7 +6,13 @@ import pytest
 from pydantic import ValidationError
 
 from daydream.review_budget import ReasonCode, StopRecord, reason_for_exception
-from daydream.review_result import render_review_warnings, review_warnings, validate_terminal_result
+from daydream.review_result import (
+    item_source_uids,
+    render_review_warnings,
+    review_warnings,
+    stamp_item_uids,
+    validate_terminal_result,
+)
 from tests.harness.review_result import terminal_result
 
 if TYPE_CHECKING:
@@ -63,3 +69,13 @@ def test_exception_classification_uses_host_attributes() -> None:
     facts = StopRecord.of(error, "pipeline").error
     assert facts is not None
     assert (facts["category"], facts["status"]) == (None, None)
+
+
+def test_item_identities_survive_renumbering_and_name_their_sources() -> None:
+    # A minted item identity never repeats one that an item already carries out of position.
+    items: list[dict[str, Any]] = [{"id": 1}, {"id": 2, "item_uid": "item:1"}, {"id": 3}]
+    stamp_item_uids(items)
+    assert [item["item_uid"] for item in items] == ["item:2", "item:1", "item:3"]
+    assert item_source_uids({"uid": "own", "source_uids": ["python:1", "", None, "python:1"]}) == ["python:1"]
+    assert item_source_uids({"uid": "own", "source_uids": []}) == ["own"]
+    assert item_source_uids({}) == []

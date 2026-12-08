@@ -175,8 +175,8 @@ class _ArtifactReader:
 
     def findings(self) -> list[JsonValue] | None:
         """Canonical merged findings, or ``None`` when absent or malformed (recorded as a failure)."""
-        from daydream.item_identity import item_source_uids  # noqa: PLC0415
         from daydream.review_publish.models import ReviewFinding  # noqa: PLC0415
+        from daydream.review_result import item_source_uids  # noqa: PLC0415
 
         merged = self.optional(self.deep / "merged-items.json")
         if merged is None:

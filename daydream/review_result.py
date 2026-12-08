@@ -1,33 +1,40 @@
-"""The reviewed subject and the terminal coverage result of one review.
+"""Review inputs and results: the analyzed subject, trusted immutable envelopes, item identities and coverage.
 
-Findings count and pipeline exit status never establish analysis completeness: only the
-typed phase outcomes a review seals do.
+Findings count and pipeline exit status never establish analysis completeness: only the typed phase
+outcomes a review seals do.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field as dataclass_field
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal, TypedDict, cast
 
-from pydantic import Field, JsonValue, TypeAdapter
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, with_config
 
+from daydream.json_utils import canonical_json
 from daydream.repo_config import StrictModel
 from daydream.review_budget import ReasonCode, StopRecord
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, MutableMapping, Sequence
 
 type Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 type Identity = Annotated[str, Field(min_length=1, max_length=512)]
 type JsonObject = dict[str, JsonValue]
+# Captured author text is bounded before any of it reaches a model assignment: a pull request's title and
+# body by GitHub's own limits in characters, so every pull request GitHub accepts parses, and other captured
+# context by UTF-8 bytes.
+HISTORICAL_CONTEXT_MAX_BYTES = 65536
+_STRICT = ConfigDict(extra="forbid", strict=True)
+_Sha = Annotated[str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
 
 
 @dataclass(frozen=True)
 class FinalizedReview:
     """Callback-owned copies of terminal evidence, findings, usage and the review summary.
 
-    Missing delivery is unavailable analysis. ``summary`` is the validated committed-review
-    summary written beside the sealed review (``deep/review-summary.json``) when Daydream
-    delivers it, and ``{}`` when a direct caller supplies none.
+    Missing delivery is unavailable analysis. ``summary`` is the validated committed-review summary written
+    beside the sealed review (``deep/review-summary.json``), and ``{}`` when a direct caller supplies none.
     """
 
     terminal_result: JsonObject
@@ -44,14 +51,10 @@ class _Subject(StrictModel):
 
 
 class CommittedSubject(_Subject):
-    """Commits only: exactly ``merge_base_sha...head_sha``."""
-
     kind: Literal["committed"] = "committed"
 
 
 class ImmutableSubject(_Subject):
-    """A trusted immutable envelope's materialized commits."""
-
     kind: Literal["immutable"] = "immutable"
 
 
@@ -70,8 +73,6 @@ class WorktreeSubject(_Subject):
 
 type AnalyzedSubject = Annotated[CommittedSubject | ImmutableSubject | LocalSubject | WorktreeSubject,
                                  Field(discriminator="kind")]
-
-
 _SUBJECT: TypeAdapter[AnalyzedSubject] = TypeAdapter(AnalyzedSubject)
 
 
@@ -95,6 +96,108 @@ def source_revision(subject: _Subject, side: str) -> str:
     return subject.source_id if isinstance(subject, LocalSubject) else subject.head_sha
 
 
+@with_config(_STRICT)
+class Provenance(TypedDict):
+    repository: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", max_length=256)]
+    pr_number: Annotated[int, Field(ge=1)]
+    head_sha: _Sha
+    requested_base_sha: _Sha
+    comparison_base_sha: _Sha
+    title: Annotated[str, Field(max_length=256)]
+    body: Annotated[str, Field(max_length=65536)]
+    context: Annotated[str, Field(max_length=HISTORICAL_CONTEXT_MAX_BYTES)]
+
+
+@with_config(_STRICT)
+class Materialization(TypedDict):
+    kind: Literal["exact", "synthetic"]
+    head_sha: _Sha
+    requested_base_sha: _Sha
+    comparison_base_sha: _Sha
+    head_tree_sha: _Sha
+    comparison_tree_sha: _Sha
+    review_diff_key: Sha256
+    bundle_sha256: Sha256 | None
+
+
+@with_config(_STRICT)
+class ImmutableInput(TypedDict):
+    schema_version: Annotated[int, Field(ge=1, le=1)]
+    provenance: Provenance
+    materialization: Materialization
+
+
+_IMMUTABLE = TypeAdapter(ImmutableInput)
+_IDENTITY = ("head_sha", "requested_base_sha", "comparison_base_sha")
+
+
+def validate_immutable_input(value: object) -> ImmutableInput:
+    """Reject unknown fields/versions and contradictory original/local identities of a trusted envelope."""
+    try:
+        valid = _IMMUTABLE.validate_python(value)
+    except ValidationError as exc:
+        location = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in exc.errors()[0]["loc"])
+        raise ValueError(f"invalid immutable review input at ${location}") from None
+    original, local = valid["provenance"], valid["materialization"]
+    if any(part in {".", ".."} for part in original["repository"].split("/")):
+        raise ValueError("immutable repository identity is malformed")
+    # Strict strings already refuse text that is not well-formed Unicode; only context has a byte bound.
+    if len(original["context"].encode()) > HISTORICAL_CONTEXT_MAX_BYTES:
+        raise ValueError("immutable historical context exceeds its UTF-8 bound")
+    if local["kind"] == "exact" and any(original[key] != local[key] for key in _IDENTITY):
+        raise ValueError("exact immutable objects differ from captured original identity")
+    if local["kind"] == "synthetic" and (
+            local["requested_base_sha"] != local["comparison_base_sha"] or local["bundle_sha256"] is None):
+        raise ValueError("synthetic immutable input requires a two-commit base and frozen bundle evidence")
+    return valid
+
+
+@dataclass(frozen=True, init=False)
+class ImmutableReviewInput:
+    """A validated offline envelope frozen as canonical bytes: evidence, never publication authority."""
+
+    json_text: str
+
+    def __init__(self, value: object) -> None:
+        object.__setattr__(self, "json_text", canonical_json(validate_immutable_input(value)))
+
+    def to_dict(self) -> ImmutableInput:
+        return cast("ImmutableInput", json.loads(self.json_text))
+
+
+def _uid(item: Mapping[str, object], key: str) -> str:
+    value = item.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def stamp_item_uids(items: Sequence[MutableMapping[str, JsonValue]]) -> None:
+    """Stamp missing ``item:<n>`` identities in place, preserving existing ones and skipping collisions.
+
+    Item UIDs survive display renumbering; content fingerprints identify similar defects, not items.
+    """
+    taken = {_uid(item, "item_uid") for item in items}
+    ordinal = 0
+    for item in items:
+        if _uid(item, "item_uid"):
+            continue
+        ordinal += 1
+        while f"item:{ordinal}" in taken:
+            ordinal += 1
+        taken.add(uid := f"item:{ordinal}")
+        item["item_uid"] = uid
+
+
+def item_source_uids(item: Mapping[str, object]) -> list[str]:
+    """Nonempty ``source_uids`` in first-seen order, else the item's own pre-merge ``uid``.
+
+    Several items may derive from one record, so source UIDs never identify an item.
+    """
+    raw = item.get("source_uids")
+    merged = dict.fromkeys(uid for uid in raw if isinstance(uid, str) and uid) if isinstance(raw, list) else {}
+    own = _uid(item, "uid")
+    return list(merged) or ([own] if own else [])
+
+
 class PhaseOutcome(StrictModel):
     status: Literal["complete", "incomplete"]
     reason_codes: list[ReasonCode] = Field(default_factory=list)
@@ -102,7 +205,7 @@ class PhaseOutcome(StrictModel):
 
 
 class TerminalResult(StrictModel):
-    """Aggregate coverage derived once from typed phase outcomes; see ``terminal_result``."""
+    """Aggregate coverage derived once from typed phase outcomes."""
 
     schema_version: Literal[1] = 1
     run_id: Identity

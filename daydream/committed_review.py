@@ -36,7 +36,6 @@ from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamRunFlow, partial
 from daydream.git.models import GitError
 from daydream.git.snapshot import IsolatedRepo, capture_source, prepare_immutable_source
 from daydream.hosted_review import HOSTED_PI_TOOLS, HostedReviewPolicy, UnsupportedHostedPolicy, hosted_thinking
-from daydream.immutable_review import ImmutableReviewInput
 from daydream.json_utils import canonical_json
 from daydream.observability.config import resolve_observability_config
 from daydream.observability.spans import trace_run
@@ -52,7 +51,7 @@ from daydream.review_planning import (
     validate_hosted,
 )
 from daydream.review_profile import ResolvedProfile, resolve_profile
-from daydream.review_result import analyzed_subject
+from daydream.review_result import ImmutableReviewInput, analyzed_subject
 from daydream.review_scheduler import ReviewChange, ReviewPlan
 from daydream.run_context import InteractionPolicy, RunContext, bind_run_context, resolve_run_context
 from daydream.run_session import GitHubTarget, resolve_backend
