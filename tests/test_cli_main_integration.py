@@ -31,7 +31,7 @@ def _silence_all(monkeypatch: pytest.MonkeyPatch) -> None:
 def _silence_cli_and_runner(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stub the cosmetic GitHub login lookup and silence the runner banner; provenance detection stays real."""
     monkeypatch.setattr("daydream.github_app.resolve_user_identity", lambda *_a, **_k: "unknown")
-    monkeypatch.setattr("daydream.runner.print_phase_hero", lambda *a, **kw: None)
+    monkeypatch.setattr("daydream.runner.print_phase_hero", lambda *a, **_kw: None)
 
 
 def _cli_main_exit(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:
@@ -97,7 +97,7 @@ def test_cli_main_only_fix_selects_fixing(
     empty = (str(git_repo),)
     capsys.readouterr()
     assert (_cli_main_exit(monkeypatch, *empty), "No diff found" in capsys.readouterr().out) == (0, True)
-    monkeypatch.setattr("daydream.cli.print_error", lambda *a, **kw: None)
+    monkeypatch.setattr("daydream.cli.print_error", lambda *a, **_kw: None)
     assert _cli_main_exit(monkeypatch, *empty, "--fix", "--yes") == 1
     git(git_repo, "checkout", "-b", "unchanged")
     assert (
@@ -130,7 +130,7 @@ def test_cli_main_rejects_workspace_copy_traversal(repo_with_origin: Path, monke
     --worktree reaches copying before the ordinary WrongBranch guard."""
     _silence_all(monkeypatch)
     install_stub_backend(monkeypatch, repo_with_origin)
-    monkeypatch.setattr("daydream.runner.print_error", lambda *a, **kw: None)
+    monkeypatch.setattr("daydream.runner.print_error", lambda *a, **_kw: None)
 
     code = _cli_main_exit(
         monkeypatch, str(repo_with_origin), "--fix", "--yes", "--worktree", "--copy", "safe.txt",

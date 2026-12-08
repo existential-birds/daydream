@@ -78,11 +78,11 @@ def _assert_app_requests(transport: _Transport) -> None:
     assert (exchange["method"], exchange["endpoint"]) == ("POST", "app/installations/71/access_tokens")
     assert exchange["payload"] == {"repositories": ["widgets"]}
     private_key = serialization.load_pem_private_key(os.environ["DAYDREAM_APP_PRIVATE_KEY"].encode(), password=None)
-    public_key = cast(rsa.RSAPublicKey, private_key.public_key())
+    # Each request mints its own JWT, so two straddling a second boundary differ only in their times.
     for record in (listing, exchange):
-        decoded = pyjwt.decode(record["token"], public_key, algorithms=["RS256"])
-        assert decoded["iss"] == "42"
-        assert decoded["exp"] - decoded["iat"] == 600
+        decoded = pyjwt.decode(record["token"], cast(rsa.RSAPublicKey, private_key.public_key()),
+                               algorithms=["RS256"])
+        assert decoded["iss"] == "42" and decoded["exp"] - decoded["iat"] == 600
     assert all(record.get("token") not in (_AMBIENT, "ambient-alternate-token") for record in transport.gh.records)
     assert os.environ["GH_TOKEN"] == _AMBIENT
     assert os.environ["GITHUB_TOKEN"] == "ambient-alternate-token"
@@ -172,7 +172,7 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     # The second claim sits on a line that only the base side has.
     stub.review_claims = [{"title": "Sample issue", "file": "main.py", "line": 1, "severity": "high"},
                           {"title": "Removed return", "file": "main.py", "line": 2, "side": "old", "severity": "low"}]
-    monkeypatch.setattr("daydream.run_session.create_backend", lambda *a, **kw: stub)
+    monkeypatch.setattr("daydream.run_session.create_backend", lambda *a, **_kw: stub)
     output = tmp_path / RUN_DOCUMENT_NAME
     store = LocalRecordStore(tmp_path / "records")
     assert _run(repo, output, "--comment", "--branch", "requested", "--base", "main", "--approve-on-clean",
@@ -181,8 +181,8 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     assert read_trajectory(output)["extra"]["pr_number"] == 73
     # The sealed review, not the fake, attests which commit discovery and its fresh challenge analyzed.
     sealed = json.loads((repo / ".daydream/deep/committed-review.json").read_text())
-    assert sealed["analyzed_revision"]["head_sha"] == requested_head
-    assert [entry["assignment"] for entry in sealed["execution"]] == ["discovery", "challenge"]
+    assert sealed["subject"]["head_sha"] == requested_head
+    assert [attempt["kind"] for attempt in sealed["attempts"]] == ["discovery", "challenge"]
     assert sealed["terminal_result"]["analysis_state"] == "complete"
     # The tier triples the default profile's allowances and its wall; review work stops before the
     # reserved finalization time.
@@ -217,7 +217,7 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     assert finding_marker(items[0]["fingerprint"]) in inline["body"]
     assert finding_marker(items[1]["fingerprint"]) in on_file["body"]
     assert [item["item_uid"] for item in items] == [finding["item_uid"] for finding in sealed["findings"]]
-    assert captured["findings"]["value"]["terminal_coverage"]["planned_scopes"][0]["scope_id"] == "committed:00000"
+    assert captured["findings"]["value"]["terminal_coverage"] == sealed["terminal_result"]
     assert not transport.gh.calls("POST", "repos/acme/widgets/pulls/7/reviews")
     _assert_app_requests(transport)
     # Branch PR discovery uses the session's minted authentication.
@@ -234,5 +234,5 @@ def test_cli_requested_branch_ignores_current_checkout_pr(
     unbound = {"historical_context", "limits"}
     assert {key: value for key, value in standalone["settings"].items() if key not in unbound} == {
         key: value for key, value in sealed["settings"].items() if key not in unbound}
-    assert [(entry["assignment"], entry["allocation"]) for entry in standalone["execution"]] == [
-        (entry["assignment"], entry["allocation"]) for entry in sealed["execution"]]
+    assert [(attempt["kind"], attempt["allocation"]) for attempt in standalone["attempts"]] == [
+        (attempt["kind"], attempt["allocation"]) for attempt in sealed["attempts"]]

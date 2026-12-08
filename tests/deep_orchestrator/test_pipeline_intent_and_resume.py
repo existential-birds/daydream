@@ -50,7 +50,7 @@ async def test_pr_body_reaches_the_reviewer_as_bounded_untrusted_context(
         stub.calls.clear()
         assert await run(make_spec(multi_stack_target, git=PinnedPRTarget(number=7))) == 0
         sealed = json.loads((multi_stack_target / ".daydream/deep/committed-review.json").read_text())
-        dispatches = [call for call in stub.calls if call.get("review_instructions")]
+        dispatches = [call for call in stub.calls if " Committed review assignment: " in call["prompt"]]
         # The sealed settings record exactly what each assignment received.
         assert all(json.loads(call["prompt"].split("\n")[1].split(" Committed review assignment: ", 1)[1])[
             "profile"].get("historical_context") == sealed["settings"].get("historical_context") for call in dispatches)

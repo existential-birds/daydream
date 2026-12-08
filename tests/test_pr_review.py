@@ -14,6 +14,7 @@ from daydream.diff_parser import parse_diff
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
+from daydream.review_output import UNREADABLE_FINDINGS_LINE, render_github_review_context
 from daydream.review_publish import placement
 from daydream.review_publish.models import (
     DEFAULT_RENDERERS,
@@ -37,12 +38,11 @@ from daydream.review_publish.publish import (
     publish_sealed_review,
     review_body,
 )
-from daydream.review_reporting import UNREADABLE_FINDINGS_LINE, render_github_review_context
 from daydream.severity import Severity
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import git as _git
 from tests.harness.review_profile import sample_pr
-from tests.harness.review_result import review_coverage
+from tests.harness.review_result import terminal_result
 
 SNAP = Path(__file__).parent / "fixtures" / "comment_snapshots"
 _RUN_INFO = "- **Cost:** $0.10\n- **Reviewed commit:** [`forged`](https://example.invalid)"
@@ -122,14 +122,13 @@ def test_review_body_keeps_warning_display_bounded(pr: PRInfo) -> None:
         warnings = tuple(f"stack-{index:02}: <unsafe> & reviewer timed out" for index in range(12))
         summary = None
         if with_terminal_result:
-            coverage = review_coverage(scope_ids=("structural",), phases=("structural", "merge"))
-            coverage.record_scope("structural", "failed", reasons=("backend_failure",))
-            coverage.record_phase("structural", "failed", reasons=("synthesis_failure",))
-            coverage.record_phase("merge", "failed", reasons=("synthesis_failure",))
-            warnings = ("structural: synthesis transport failed", "structural: reviewer backend failed",
-                        "structural: additional evidence unavailable", "structural: synthesis transport failed",
+            terminal = terminal_result("failed")
+            terminal["phases"]["challenge"] = {"status": "incomplete", "reason_codes": ["synthesis_failure"],
+                                               "noop": False}
+            warnings = ("discovery: synthesis transport failed", "discovery: reviewer backend failed",
+                        "discovery: additional evidence unavailable", "discovery: synthesis transport failed",
                         *warnings, "Transport evidence unavailable.")
-            summary = render_github_review_context(coverage.finalize("failed"), review_warnings=warnings)
+            summary = render_github_review_context(terminal, review_warnings=warnings)
         body = review_body(ReviewSubmission(pr=pr, placements=(), run_info="Fixture run info",
                                             review_warnings=warnings, review_summary=summary), ())
         if with_terminal_result:
@@ -138,7 +137,7 @@ def test_review_body_keeps_warning_display_bounded(pr: PRInfo) -> None:
         assert body.count("reviewer timed out") == (4 if with_terminal_result else 8)
         assert f"{9 if with_terminal_result else 4} additional" in body
         assert "&lt;unsafe&gt; &amp;" in body
-        assert ("merge: synthesis failure" in body) is with_terminal_result
+        assert ("challenge: synthesis failure" in body) is with_terminal_result
         assert "stack-11:" not in body
         assert "Transport evidence unavailable." not in body
 

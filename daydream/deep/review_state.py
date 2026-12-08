@@ -10,11 +10,12 @@ from daydream.deep.artifacts import DeepArtifact
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from daydream.committed_review import ReviewProgram
+    from daydream.committed_review_model import ChangeSummaryResult, ConfidenceResult, RiskResult
     from daydream.deep.fix_state import FixCycleState, RetainedTreeSnapshot
     from daydream.phases import PushReceipt
+    from daydream.review_output import ReviewContext
+    from daydream.review_planning import ReviewProgram
     from daydream.review_publish.models import PRInfo
-    from daydream.review_result import ReviewCoverage
     from daydream.run_session import RunSession
     from daydream.test_execution import TestRecipe
 
@@ -58,9 +59,9 @@ class TerminalReview:
 
     result: dict[str, Any]
     items: list[dict[str, Any]]
-    confidence: dict[str, Any] | None = None
-    risk: dict[str, Any] | None = None
-    change_summary: dict[str, Any] | None = None
+    confidence: ConfidenceResult | None = None
+    risk: RiskResult | None = None
+    change_summary: ChangeSummaryResult | None = None
 
 
 @dataclass
@@ -69,14 +70,18 @@ class ReviewState:
 
     program: ReviewProgram | None = None
     terminal: TerminalReview | None = None
-    report_context: dict[str, Any] | None = None
+    report_context: ReviewContext | None = None
     author_context_unavailable: bool = False
     report_diagnostic: str | None = None
     diagrams: dict[str, Any] | None = None
 
     @property
-    def coverage(self) -> ReviewCoverage | None:
-        return None if self.program is None else self.program.review.coverage
+    def planned(self) -> bool:
+        return self.program is not None
+
+    @property
+    def sealed(self) -> bool:
+        return self.program is not None and self.program.review.sealed
 
     @property
     def analysis_failed(self) -> bool:
@@ -111,3 +116,5 @@ class DeepRun:
     input: ReviewInput
     review: ReviewState = field(default_factory=ReviewState)
     fix: FixLoopState = field(default_factory=FixLoopState)
+    #: The review's absolute host deadline, set when review-limited steps start; fixing never reads it.
+    deadline: float | None = None

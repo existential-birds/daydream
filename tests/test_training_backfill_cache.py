@@ -58,7 +58,7 @@ def test_completed_sessions_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         + json.dumps({"session_id": "s-legacy", "completed_at": now}) + "\n"
         + json.dumps({"session_id": "s-old", "labeler_policy_version": "980-policy-r0", "completed_at": now}) + "\n"
         + json.dumps({"session_id": "s-stale", "labeler_policy_version": current, "completed_at": stale}) + "\n")
-    cache = BackfillCache(cache_dir=tmp_path, inner=lambda r, e, **kw: {})
+    cache = BackfillCache(cache_dir=tmp_path, inner=lambda r, e, **_kw: {})
     assert cache.completed_sessions() == {"s1"}
     cache.mark_session_done("session-abc")
     cache.mark_session_done("session-xyz")

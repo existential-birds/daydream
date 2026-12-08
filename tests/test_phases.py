@@ -438,7 +438,7 @@ async def test_confinement_runs_for_every_repair_outcome(
     _quiet_phase_ui: None,
 ) -> None:
     """Requirement 12: timeout and exception are covered, not just completion."""
-    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **kw: "2")
+    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **_kw: "2")
     fake_clock = FakeClock(monotonic_value=100.0).install(monkeypatch)
 
     async def stall() -> AsyncIterator[TextEvent]:
@@ -482,7 +482,7 @@ async def test_failing_confinement_blocks_the_repair_and_records_the_failure(
 ) -> None:
     """A confinement that cannot converge stops the loop and names the failure by type."""
 
-    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **kw: "2")
+    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **_kw: "2")
     def responder(_cwd: Path, prompt: str, *_rest: Any) -> tuple[AgentEvent, ...]:
         if prompt.lower().startswith("the tests failed"):
             return _FIX_TURN
@@ -510,7 +510,7 @@ async def test_failing_confinement_blocks_the_repair_and_records_the_failure(
 
 def test_host_interruption_outranks_model_claim_of_success() -> None:
     """A nonbudget stop maps to execution error even when the phase caller raises."""
-    stop = StopRecord(ReasonCode.BACKEND_FAILURE, "test-repair")
+    stop = StopRecord(code=ReasonCode.BACKEND_FAILURE, owner="test-repair")
     assert classify_repair_outcome(stop) is RepairOutcome.EXECUTION_ERROR
 
 
@@ -690,7 +690,7 @@ async def test_fix_entrypoints_reject_invalid_finding_file_refs(
     from daydream.phases import fix as fixing
 
     async def wall_cut(*_a: Any, **_k: Any) -> StopRecord:
-        return StopRecord(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "fix")
+        return StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="fix")
 
     monkeypatch.setattr(fixing, "phase_fix", wall_cut)
     confined = [valid[0]]
@@ -735,14 +735,14 @@ async def test_fix_verify_keeps_one_cleaned_outcome_per_finding_and_carries_chec
              {"id": 3, "item_uid": "item:3", "file": "src/c.py", "description": "c"}]
     backend = ScriptedBackend(script=[_structured_turn({"verdicts": [
         {"issue_id": 1, "verdict": "regressed", "reason": "returns the wrong value", "check_command": None,
-         "check_only": False, "path": None},
+         "check_kind": None, "check_only": False, "path": None},
         {"issue_id": 2, "verdict": "wrong_target", "reason": "edit belongs elsewhere", "path": " src/other.py "},
         {"issue_id": "x", "verdict": "resolved", "reason": "ignored"}, {"issue_id": 3, "verdict": "bogus"},
     ]})])
     verdicts = await phase_fix_verify(backend, make_work(git_repo), items, "", round_number=2)
     assert verdicts == [
         {"issue_id": 1, "verdict": "regressed", "reason": "returns the wrong value", "check_command": None,
-         "check_only": False},
+         "check_kind": None, "check_only": False},
         {"issue_id": 2, "verdict": "wrong_target", "reason": "edit belongs elsewhere", "path": "src/other.py"},
         {"issue_id": 3, "verdict": "unresolved", "reason": "no verifier verdict"},
     ]
@@ -807,7 +807,7 @@ async def test_approved_investigator_command_stays_host_side(
     command = shlex.join(argv)
     reason = "The documented command runs a Python check"
     backend = ScriptedBackend(script=[_structured_turn(_verdict("replace", command, reason))])
-    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **kw: "1" if "Choice" in a[1] else "y")
+    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **_kw: "1" if "Choice" in a[1] else "y")
     config = _host_suite_config(tmp_path, mode="all")
 
     result = await phases.phase_test_and_heal(
@@ -839,7 +839,7 @@ async def test_approved_investigator_backtick_only_command_is_skipped_not_crash(
 
     backend = ScriptedBackend(script=[_structured_turn(_verdict("replace", "```", "verdict reason"))])
 
-    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **kw: "1" if "Choice" in a[1] else "y")
+    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **_kw: "1" if "Choice" in a[1] else "y")
     config = _host_suite_config(tmp_path)
 
     result = await phases.phase_test_and_heal(
@@ -960,7 +960,7 @@ async def test_phase_test_and_heal_option4_clipboard_offer_and_summarizer_fallba
     # Abort at the menu, then approve copying the handoff.
     backend, success, _ = await _run_option4_handoff(
         monkeypatch, tmp_path, make_work, _handoff_turn("BODY"), clipboard=True,
-        prompt_fn=lambda *a, **kw: "4" if "Choice" in a[1] else "y",
+        prompt_fn=lambda *a, **_kw: "4" if "Choice" in a[1] else "y",
     )
 
     assert success is False
@@ -970,7 +970,7 @@ async def test_phase_test_and_heal_option4_clipboard_offer_and_summarizer_fallba
     monkeypatch.setattr("daydream.ui.print_warning", lambda _console, message: warnings.append(message))
     monkeypatch.setattr("daydream.phases.handoff.copy_to_clipboard", lambda _text: False)
     await _run_option4_handoff(monkeypatch, tmp_path, make_work, _handoff_turn("BODY"), clipboard=True,
-                               prompt_fn=lambda *a, **kw: "4" if "Choice" in a[1] else "y")
+                               prompt_fn=lambda *a, **_kw: "4" if "Choice" in a[1] else "y")
     assert any("Clipboard copy failed; copy manually from path above" in message for message in warnings)
 
     # A failed summarizer still writes a minimal handoff quoting the ground truth.

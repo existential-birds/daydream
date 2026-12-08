@@ -6,7 +6,6 @@ This module stays import-light: the client loads only when a flag enables it.
 from __future__ import annotations
 
 import os
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from daydream.config import system1_flag_enabled
@@ -28,7 +27,7 @@ def resolve_system1_client(
     from daydream.system1 import System1Client, System1Config  # noqa: PLC0415 -- load only when enabled
 
     config = System1Config.from_environment(source)
-    return System1Client(config) if config.enabled and config.api_key else None
+    return System1Client(config) if config.enabled and config.client.api_key else None
 
 
 def resolve_system1_standalone_client(env: Mapping[str, str] | None = None, *, flag: str) -> System1Client | None:
@@ -39,4 +38,5 @@ def resolve_system1_standalone_client(env: Mapping[str, str] | None = None, *, f
     from daydream.system1 import System1Client, System1Config  # noqa: PLC0415 -- load only when enabled
 
     config = System1Config.from_environment(source)
-    return System1Client(replace(config, enabled=True)) if config.api_key else None
+    enabled = config.model_copy(update={"client": config.client.model_copy(update={"enabled": True})})
+    return System1Client(enabled) if config.client.api_key else None

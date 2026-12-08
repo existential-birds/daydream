@@ -525,7 +525,7 @@ async def _step_vet(run: ImproveRun) -> Stop | None:
     from daydream.system1_clients import resolve_system1_client
 
     if candidates and (s1_client := resolve_system1_client()) is not None:
-        from daydream.review_system1 import triage_improve_vet_candidates
+        from daydream.improve.vet_triage import triage_improve_vet_candidates
 
         async with phase_scope(DaydreamPhase.VET, stage="system1-vet-triage"):
             candidates, prefiltered_records = await triage_improve_vet_candidates(

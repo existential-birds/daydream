@@ -105,7 +105,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `hooks.py` | The one customization seam: frozen `Hooks` passed to `runner.run` |
 | `deep/`, `improve/` | Orchestrators calling their steps in order; typed run state in `deep/review_state.py` and the Improve orchestrator |
 | `agent.py`, `agent_attempt.py`, `agent_output.py`, `retry.py` | `run_agent` and its attempt ladder, the `AgentOutcome` union and result selection, the one retry policy |
-| `committed_review*` | Explicit committed-review request/result, semantic claim revisions, mandatory fresh challenge and sealed output |
+| `committed_review*`, `review_*.py`, `system1*.py` | Explicit committed-review request/result and its typed records; `review_engine` state with `review_admission` (semantic claim revisions, mandatory fresh challenge), `review_scheduler` flat attempts, `review_enrichments` judges, `review_seal` and `review_output`; optional advisory System 1 behind `review_system1_hooks` |
 | `backends/`, `packages/daydream-backend-*` | The common `Backend` / `AgentRequest` / `AgentEvent` contract, the one `SubprocessJsonlDriver`, the shared loopback host endpoint and `ToolPolicy`; out-of-tree adapters register under the `daydream.backends` entry-point group |
 | `evidence/`, `observability/` | Typed local evidence records, the attempt accumulator and usage billing; per-run tracing as a one-way `TraceSink` projection |
 | `artifacts/`, `workspace.py` | Private workspace root and lock, run sessions, parking/publication/retention, and operational worktrees |
@@ -159,9 +159,8 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 - Compute diff keys, coverage and diagram inputs from the full captured patch
   (`ReviewInput.snapshot_diff`).
 - Preserve admitted findings and truthful incomplete coverage on review failure.
-  Validate submitted source references atomically against frozen side/range/fragment identities.
-  Correspondence is not proof of understanding, reads or checks;
-  optional supporting-file relevance metadata cannot veto valid primary decisions.
+  Validate submitted source references atomically against frozen side/range identities.
+  Correspondence is not proof of understanding, reads or checks.
   Canonical test readiness gates accepted fixes before verify/FIX work; model
   prose or unresolved command candidates cannot authorize tests or publication.
 - Annotation history belongs in LocalRecordStore observations.

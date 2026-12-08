@@ -117,7 +117,7 @@ Read [coordinator](../daydream/deep/repair_coordinator.py),
 The [committed-review API](runtime.md#committed-review-requestresult) owns review.
 Captured local and committed subjects follow the
 [captured-source contract](runtime.md#captured-local-source). Its
-[assignments](runtime.md#assignment-policy-and-work) and work records are host-owned; profile
+[assignments](runtime.md#assignment-policy-and-work) and attempt records are host-owned; profile
 strategy text cannot change work authority or drop host-appended assignment context. The same
 section defines how the profile's `[pipeline]` time and tool-call keys grow with the change.
 It is the only reviewer and has no prompt seam: the `review` step runs it for the CLI,
@@ -138,7 +138,7 @@ submission is the `Completed` output. The callback, counters and
 deadline belong to the live assignment, including preacceptance retries. Each
 attempt owns its endpoint and credentials. `close_attempt()` revokes that endpoint;
 `close_authority()` permanently prevents another session. Consumers must close
-assignment authority when cancelling, finishing or superseding its work. Neither
+assignment authority when cancelling or finishing its work. Neither
 method discards an accepted result. The binding charges the invocation's
 [budget ledger](runtime.md#budget-ledger) at admission.
 `protected_submission=True` reserves the last start for the terminal submission
@@ -165,18 +165,14 @@ Stock Pi reads/searches retain their native behavior and read-only restrictions.
 Ordinary unbound calls retain their supported version/configuration behavior.
 Improve still requires Claude's independent snapshot-root guard.
 
-Assigned `source_options` accompany all supplied parts for every backend. Models copy compact `source:N` handles in
-`{source_id, basis, source_range}`, with null retaining the exact host identity,
-or select supporting `{path, side, source_range, basis}`. One deterministic map
-per captured review scope binds identical source identities to the same handle
-across that inventory's targets. Admission accepts only exact handles
-belonging to the target's frozen inventory; existing exact `source:<SHA-256>`
-selectors remain compatible.
-The full frozen assignment inventory resolves IDs, including later parts;
-abbreviated prompt examples do not narrow authority. The host supplies revisions,
-hashes, rename paths, roles and fragment metadata, validating original canonical
-inputs again before acceptance. Optional `supporting_files` associates relevance
-and remains forgiving. See [source/admission lifetime and limits](runtime.md#pi-host-tool-lifetime-and-limits).
+Assigned `source_options` accompany all supplied targets for every backend. Models copy compact `source:N` handles in
+`{source_id, basis, source_range}`, with null retaining the offered range,
+or select supporting `{path, side, source_range, basis}`. Handles are numbered once
+per review across its planned targets, and admission accepts only handles of that
+frozen inventory (a reviewed target's decision only its own).
+Abbreviated prompt examples do not narrow authority. The host supplies paths, sides,
+rename paths and roles, validating original canonical inputs again before acceptance.
+See [source/admission lifetime and limits](runtime.md#pi-host-tool-lifetime-and-limits).
 
 Successful host acceptance returns the canonical result and terminates normally.
 Correctable errors identify the rejected field/selector and a concrete correction

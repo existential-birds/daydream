@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from rich.console import Console
 
-from daydream import json_utils, review_reporting, runner
+from daydream import json_utils, review_output, runner
 from daydream.artifacts.models import ArtifactVisibilityError
 from daydream.artifacts.session import ArtifactSession
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
@@ -26,7 +26,7 @@ from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.findings import FindingsValidationError, load_findings_artifact
 from daydream.git.repo import GitRepo
 from daydream.host_tools import HostToolRejected
-from daydream.review_budget import review_warnings
+from daydream.review_result import review_warnings
 from daydream.run_spec import (
     EvidenceOptions,
     FindingsExportMode,
@@ -40,6 +40,7 @@ from tests.harness.console import collapse_panel_text
 from tests.harness.dataset import read_records
 from tests.harness.fake_gh import FakeGh
 from tests.harness.git_helpers import bare_remote, git, init_repo
+from tests.harness.stub_backend import judge_packet
 from tests.harness.trajectory import read_trajectory
 from tests.harness.tree_manifest import tree_entries
 from tests.test_deep_orchestrator import _pin_findings_pr
@@ -77,10 +78,6 @@ class ReviewRun:
 def review(multi_stack_target: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh) -> ReviewRun:
     """Every run answers ``gh`` through FakeGh, never the host binary or its credentials."""
     return ReviewRun(multi_stack_target, tmp_path, monkeypatch)
-
-
-def scopes(data: dict[str, Any]) -> dict[str, Any]:
-    return {s['scope_id']: s for s in data['terminal_result']['stack_outcomes']}
 
 
 async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
@@ -128,7 +125,7 @@ async def test_comment_pins_pr_head_independently_and_excludes_local_edits(
     terminal = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())['terminal_result']
     assert terminal['analysis_state'] == 'incomplete'
     (posted,) = fake_gh.calls('POST', 'repos/o/r/pulls/7/reviews')
-    assert review_reporting.render_github_review_context(
+    assert review_output.render_github_review_context(
         terminal, review_warnings=review_warnings(terminal)) in posted.payload['body']
     assert posted.payload['commit_id'] == review.pr.head_sha != local_head
     assert posted.payload['event'] == 'COMMENT'
@@ -180,8 +177,8 @@ async def test_snapshot_boundaries(
         synthesized = False
 
         def synthesize(prompt: str, binding: Any) -> dict[str, Any]:
-            # Discovery submits its claims; challenge round 1 confirms them and synthesizes the api.py
-            # claim with source_uids naming its predecessor; challenge round 2 confirms the synthesis alone.
+            # Discovery submits its claims; challenge round 1 confirms them and revises the api.py
+            # claim; challenge round 2 confirms the new revision alone.
             nonlocal synthesized
             value = scripted(prompt, binding)
             if 'verdicts' not in value or synthesized:
@@ -201,7 +198,7 @@ async def test_snapshot_boundaries(
             return {
                 **value,
                 'claims': [{
-                    'uid': '', 'revision': 0, 'source_uids': [predecessor['uid']],
+                    'uid': predecessor['uid'], 'revision': predecessor['revision'],
                     'title': 'Grounded defect, restated',
                     'payload': {
                         **predecessor['payload'],
@@ -213,15 +210,8 @@ async def test_snapshot_boundaries(
 
         review.patch.setattr(review.backend, '_scripted_review', synthesize)
         assert await review.run(change_summary=True, risk=True) == 0
-        post_review_stages = [
-            stage for call in review.backend.calls
-            for marker, stage in (
-                ('review confidence findings packet', 'confidence'),
-                ('review risk diff packet', 'risk'),
-                ('change summary diff packet', 'summary'),
-            )
-            if marker in call['prompt'].lower()
-        ]
+        post_review_stages = [judged[0] for call in review.backend.calls
+                              if (judged := judge_packet(call['prompt'])) is not None]
         assert post_review_stages == ['confidence', 'risk', 'summary']
         assert collapse_panel_text(capsys).count(
             'Review complete: 3 confirmed findings. Confidence: 3/5. Risk: low.'
@@ -263,29 +253,18 @@ async def test_snapshot_boundaries(
         assert (posted.payload['event'], posted.payload['commit_id']) == ('APPROVE', review.pr.head_sha)
         assert sorted((comment['path'], comment['line']) for comment in posted.payload['comments']) == sorted([
             ('api.py', 2), *((route, 2) for route in routes)])
-        # An incomplete review still exports its admitted finding with truthful coverage, and never approves.
-        # Discovery admits its claim and all but one decision, then calls tools until its allowance is spent.
-        review.backend.review_undecided = 1
-        del review.backend.review_claims[1:]
+        # An incomplete review still exports its confirmed finding with truthful coverage, and never approves.
+        # Challenge round 1 confirms the route claim and revises the api.py claim again; the challenge of that
+        # revision then calls tools until its allowance is spent, leaving it unresolved.
+        del review.backend.review_claims[2:]
+        synthesized, challenges = False, []
 
         def exhaust(prompt: str, binding: Any) -> dict[str, Any]:
-            value = scripted(prompt, binding)
-            if 'verdicts' in value:
-                return value
             token = prompt.split(' ', 1)[0]
             assignment = json.loads(prompt.split('\n')[1].removeprefix(f'{token} Committed review assignment: '))
-            undecided_id = next(tid for tid in assignment['work']['targets']['ids']
-                                if tid not in {t['target_id'] for t in value['targets']})
-            # A rejected final batch keeps its valid decisions and claim on close, leaving the rejected target
-            # undecided so the incomplete review still exports its admitted finding with truthful coverage.
-            rejected_final = {
-                'targets': [*value['targets'], {'target_id': undecided_id, 'status': 'not_reviewed',
-                                                'reason': '', 'evidence_refs': []}],
-                'claims': value['claims'],
-            }
-            binding.admit('final-partial', 'structured_output', rejected_final, terminal=True)
-            with contextlib.suppress(HostToolRejected):
-                binding.submit('final-partial', rejected_final)
+            challenges.extend([assignment['kind']] if assignment['kind'] == 'challenge' else [])
+            if challenges.count('challenge') < 2:
+                return synthesize(prompt, binding)
             while True:
                 with contextlib.suppress(HostToolRejected):
                     binding.admit(f'read-{binding.calls}', 'read', {})
@@ -301,29 +280,28 @@ async def test_snapshot_boundaries(
                      '{0}reviewer_tool_call_budget{1} and {0}reviewer_investigation_budget_s{1} by the '
                      '{0}scale{1} its {0}settings.limits{1} record.')
         assert collapse_panel_text(capsys).count(
-            'Review incomplete: 1 confirmed finding. Not finished: challenge: host_tool_budget_exhaustion; '
-            'committed:00000: host_tool_budget_exhaustion. '
+            'Review incomplete: 1 confirmed finding. Not finished: challenge: host_tool_budget_exhaustion. '
             + allowance.format('', '') + ' Confidence: unscored (incomplete_coverage).') == 1
         incomplete_report = (review.repo / '.review-output.md').read_text()
         assert incomplete_report.count(allowance.format('<code>', '</code>')) == 1
         assert '## Change summary' in incomplete_report and 'Risk:' not in incomplete_report
         exported = json.loads(partial.read_text())
         assert exported['terminal_result']['analysis_state'] == 'incomplete'
-        # The cause is the discovery dispatch's own stop, not the unfinished work it left behind.
+        # The cause is the exhausted challenge dispatch's own stop, not the claim it left unresolved.
         cause = exported['terminal_result']['cause']
         assert (cause['code'], cause['owner'], cause['attempts']) == (
-            'host_tool_budget_exhaustion', 'committed:discovery', 1)
-        # The summary beside the sealed review counts the undecided target and the dispatch's budget stop.
+            'host_tool_budget_exhaustion', 'committed:challenge', 1)
+        # The summary beside the sealed review counts the unresolved claim and the budget stops of that
+        # challenge and of its one retry.
         summary = json.loads((review.repo / '.daydream/deep/review-summary.json').read_text())
-        assert summary['counts']['targets'] == {'planned': 5, 'reviewed': 4, 'not_reviewed': 1}
-        assert summary['budget_stops'] == {'host_tool_budget_exhaustion': 1}
-        assert [finding['title'] for finding in exported['findings']] == ['Grounded defect']
+        assert summary['counts']['claims'] == {'proposed': 2, 'confirmed': 1, 'rejected': 0, 'unresolved': 1}
+        assert summary['budget_stops'] == {'host_tool_budget_exhaustion': 2}
+        assert [finding['title'] for finding in exported['findings']] == [f'Route defect in {routes[0]}']
         assert post(partial) == 0
         notice = fake_gh.calls('POST', 'repos/o/r/pulls/7/reviews')[-1].payload
         assert notice['event'] == 'COMMENT' and len(notice['comments']) == 1
         body = notice['body']
-        assert '**Review incomplete.**\n\n- committed:00000: host_tool_budget_exhaustion' in body
-        assert '- challenge: host_tool_budget_exhaustion' in body
+        assert '**Review incomplete.**\n\n- challenge: host_tool_budget_exhaustion\n\n' in body
         assert body.count(allowance.format('<code>', '</code>')) == 1
         # A delivery GitHub does not confirm is reported as unconfirmed, never as posted.
         fake_gh.set_response('POST', 'repos/o/r/pulls/7/reviews', {'__error__': 'HTTP 422: unprocessable'})
@@ -350,7 +328,7 @@ async def test_snapshot_boundaries(
     report = (review.repo / '.review-output.md').read_text()
     assert all(marker not in report for marker in ('PRIOR_FINDING', 'PRIOR_HELD', 'PRIOR_DIAGRAM', '## Change summary'))
     sealed_empty = json.loads((review.repo / '.daydream/deep/committed-review.json').read_text())
-    assert sealed_empty['change_summary']['unavailable'] == 'no_changes'
+    assert sealed_empty['change_summary'] == {'kind': 'unavailable', 'reason': 'no_changes'}
     assert 'Risk: unrated (nothing_reviewed).' in report
     assert 'No confirmed findings.' in report and result['run_id'] in report
     assert (review.repo / '.daydream/deep/review-output.md').read_text() == report
@@ -486,7 +464,8 @@ async def test_finalization_boundary(
             return [error]
         return None
     def after_acceptance(kind: str) -> None:
-        # The challenge's verdict is admitted; the native conversation then fails and the checkout is lost.
+        # The challenge's verdict is admitted, so it stands; the native conversation then fails and the
+        # checkout is lost.
         if kind == 'challenge' and fault in ('source-loss', 'placement-replacement-worktree'):
             state['failed'] = True
             if fault == 'source-loss':
@@ -518,7 +497,7 @@ async def test_finalization_boundary(
         assert state['failed'] and state['writes'] and all(not after for after, _ in state['writes'])
         assert saved_path.read_bytes() == state['writes'][-1][1]
         saved = json.loads(saved_path.read_text())
-        assert all(s['status'] == 'complete' for s in saved['stack_outcomes'] + saved['phase_outcomes'])
+        assert all(outcome['status'] == 'complete' for outcome in saved['phases'].values())
         return
     if fault == 'report':
         # A report that cannot be refreshed is a diagnostic: the sealed review and its export still stand.
@@ -543,12 +522,12 @@ async def test_finalization_boundary(
         assert (result['analysis_state'], result['reason_codes']) == ('incomplete', ['backend_failure'])
         # The failed step is the cause: its run-wide entry's stop, with its exception type and no message.
         assert (result['cause']['owner'], result['cause']['error']['type']) == ('pipeline', 'RuntimeError')
-        assert sealed['execution'][-1]['stop'] == result['cause']
+        assert sealed['host_stops'][-1]['stop'] == result['cause']
         assert [finding['title'] for finding in sealed['findings']] == ['Grounded defect']
         # No allowance was spent, so neither the console, the report nor the notice names a key to raise.
         panel = collapse_panel_text(capsys)
         assert 'Review incomplete: 1 confirmed finding. Not finished: ' in panel
-        notice = review_reporting.render_github_review_context(result)
+        notice = review_output.render_github_review_context(result)
         report = (review.repo / '.review-output.md').read_text()
         assert '**Review incomplete.**' in notice and '## Review outcome' in report
         assert 'No confirmed findings.' not in notice and 'could not be read' not in notice
@@ -595,7 +574,7 @@ async def test_finalization_boundary(
             data = review.load()
             result = data['terminal_result']
             assert data['findings'] == []
-            summary = review_reporting.render_github_review_context(result)
+            summary = review_output.render_github_review_context(result)
         assert result['reason_codes'] == ['malformed_artifact']
         assert (result['analysis_state'], result['projection_valid']) == ('failed', False)
         assert 'Review failed: no confirmed findings delivered (the reviewer confirmed 1).' in panel
@@ -613,13 +592,13 @@ async def test_finalization_boundary(
         # findings make it failed.
         assert (result['pipeline_state'], result['analysis_state'], result['projection_valid']) == (
             'failed', 'failed', False)
-        assert all(s['status'] == 'complete' for s in scopes(data).values())
+        assert result['phases']['discovery']['status'] == 'complete'
         # The report states the failure; it never calls a review with a sealed finding clean.
         report = (review.repo / '.review-output.md').read_text()
         assert 'No confirmed findings.' not in report
         # The posted summary says why it carries no findings, as the local report does.
         unreadable = 'The findings could not be read after the review; the sealed result keeps them.'
-        assert unreadable in report and unreadable in review_reporting.render_github_review_context(result)
+        assert unreadable in report and unreadable in review_output.render_github_review_context(result)
         assert report.count('The review used up its allowance before it finished; raise '
                             '<code>reviewer_tool_call_budget</code>') == 1
         return
@@ -628,7 +607,7 @@ async def test_finalization_boundary(
     assert private_path.read_bytes() == private_bytes
     retained = json.loads(private_bytes)
     result = retained['terminal_result']
-    assert (result['analysis_state'], result['projection_valid']) == ('incomplete', True)
+    assert (result['analysis_state'], result['projection_valid']) == ('complete', True)
     assert [(finding['title'], finding['placement'], finding['line']) for finding in retained['findings']] == [
         ('Grounded defect', 'inline', 2)]
     assert 'Terminal review finalization failed' not in panel
@@ -642,11 +621,7 @@ async def test_finalization_boundary(
         assert [item['description'] for item in findings['items']] == ['Grounded defect']
         coverage = findings['terminal_coverage']
         assert coverage['run_id'] == raw[0]['run_id'] == result['run_id']
-        assert [(p['phase'], p['status'], p['reason_codes']) for p in coverage['phase_outcomes']] == [
-            ('challenge', 'incomplete', ['backend_failure']), ('cross_assignment', 'complete', [])]
-        assert coverage['analyzed_revision'] == result['analyzed_revision']
-        assert coverage['analyzed_revision']['head_sha'] == review.pr.head_sha
-        assert coverage['stack_outcomes'] == result['stack_outcomes']
+        assert coverage == result and coverage['analyzed_revision']['head_sha'] == review.pr.head_sha
         return
     assert 'was replaced' in panel
     assert tree_entries(review.repo, review.repo / '.git') == state['replacement_git']

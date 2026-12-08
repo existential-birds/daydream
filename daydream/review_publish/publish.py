@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from daydream.bot_identity import bot_login_matches
 from daydream.git.github import GHReviewResponse, GitHubClient
 from daydream.git.models import GitError, GitHubAuth
+from daydream.review_output import render_github_review_context
 from daydream.review_publish import placement as _lookup
 from daydream.review_publish.models import (
     DAYDREAM_FOOTER,
@@ -41,7 +42,6 @@ from daydream.review_publish.models import (
     finding_marker,
 )
 from daydream.review_publish.placement import place_findings, pr_diff
-from daydream.review_reporting import render_github_review_context
 from daydream.severity import Severity
 from daydream.ui import print_error, print_info, print_success, print_warning
 

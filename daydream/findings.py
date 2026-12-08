@@ -11,7 +11,7 @@ import copy
 import hashlib
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -22,33 +22,26 @@ from daydream.git.models import RepoId
 from daydream.immutable_review import IMMUTABLE_REVIEW_INPUT_SCHEMA, validate_immutable_input
 from daydream.json_utils import atomic_write_bytes, validate_json_schema
 from daydream.output_schema import strict_object
-from daydream.review_budget import ReasonCode
 from daydream.review_publish.models import (
     FindingPlacement,
-    InlineComment,
     PRInfo,
     ReviewFinding,
     placement_entry,
     placement_from_entry,
 )
 from daydream.review_publish.placement import place_findings
-from daydream.review_reporting import REVIEW_CONTEXT_SCHEMA
-from daydream.review_result import (
-    RUN_TARGET_DECISIONS_MAX_BYTES,
-    TERMINAL_RESULT_SCHEMA,
-    published_attribution_bytes,
-    validate_terminal_result,
-)
+from daydream.review_result import validate_terminal_result
 
 if TYPE_CHECKING:
-
+    from daydream.committed_review_model import Claim, SealedReview
     from daydream.git.repo import GitRepo
+    from daydream.review_result import AnalyzedSubject
 
 FINDINGS_SCHEMA_VERSION = 6
 IMMUTABLE_FINDINGS_SCHEMA_VERSION = 7
 
 MAX_ARTIFACT_BYTES = 1_048_576
-MAX_RAW_ARTIFACT_BYTES = MAX_ARTIFACT_BYTES + RUN_TARGET_DECISIONS_MAX_BYTES
+MAX_RAW_ARTIFACT_BYTES = MAX_ARTIFACT_BYTES
 
 
 def _enforce_max_artifact_bytes(size: int, limit: int = MAX_ARTIFACT_BYTES) -> None:
@@ -70,8 +63,9 @@ FINDINGS_SCHEMA: dict[str, Any] = strict_object({
     'review_warnings': {'type': 'array', 'items': {'type': 'string'}},
     'diagrams': {'type': ['object', 'null']},
     'findings': {'type': 'array', 'items': strict_object(_FINDING_PROPERTIES)},
-    'terminal_result': TERMINAL_RESULT_SCHEMA,
-    'review_context': REVIEW_CONTEXT_SCHEMA,
+    # Typed by validate_terminal_result and ReviewContext in _validate_artifact.
+    'terminal_result': {'type': 'object'},
+    'review_context': {'type': 'object'},
 })
 FINDINGS_SCHEMA['required'].remove('terminal_result')
 FINDINGS_SCHEMA['required'].remove('review_context')
@@ -89,7 +83,7 @@ IMMUTABLE_FINDINGS_SCHEMA['properties'].update({
 IMMUTABLE_FINDINGS_SCHEMA['required'].append('immutable_input')
 
 
-def _validate_immutable_binding(data: dict[str, Any]) -> None:
+def _validate_immutable_binding(data: dict[str, Any], revision: AnalyzedSubject) -> None:
     """Keep captured PR provenance distinct from the locally analyzed revision."""
     immutable = data['immutable_input']
     validate_immutable_input(immutable)
@@ -97,10 +91,9 @@ def _validate_immutable_binding(data: dict[str, Any]) -> None:
     for outer, captured in (('repo', 'repository'), ('pr_number', 'pr_number'), ('head_sha', 'head_sha')):
         if data[outer] != provenance[captured]:
             raise ValueError(f'findings {outer} differs from captured provenance')
-    revision = data['terminal_result']['analyzed_revision']
     for analyzed, local in (('head_sha', 'head_sha'), ('merge_base_sha', 'comparison_base_sha'),
                             ('diff_key', 'review_diff_key')):
-        if revision[analyzed] != materialization[local]:
+        if getattr(revision, analyzed) != materialization[local]:
             raise ValueError(f'findings analyzed {analyzed} differs from immutable materialization')
 
 
@@ -113,30 +106,22 @@ def _validate_artifact(data: Any) -> None:
         validate_json_schema(data, IMMUTABLE_FINDINGS_SCHEMA if version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
                             else FINDINGS_SCHEMA)
         if data["kind"] == "review":
-            if {'source_id', 'tracked_worktree_edits'} & data['terminal_result']['analyzed_revision'].keys():
-                raise ValueError('working-tree findings cannot be relabeled as a committed PR artifact')
             immutable = version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
+            terminal = validate_terminal_result(data["terminal_result"],
+                                                expected_head_sha=None if immutable else data["head_sha"])
+            if terminal.analyzed_revision.kind in {'local', 'worktree'}:
+                raise ValueError('working-tree findings cannot be relabeled as a committed PR artifact')
             if immutable:
-                _validate_immutable_binding(data)
-            validate_terminal_result(data["terminal_result"],
-                                     expected_head_sha=None if immutable else data["head_sha"])
-            if not data["terminal_result"]["projection_valid"] and data["findings"]:
+                _validate_immutable_binding(data, terminal.analyzed_revision)
+            if not terminal.projection_valid and data["findings"]:
                 raise ValueError("untrustworthy projection must not contain findings")
             if 'review_context' in data:
-                terminal = data['terminal_result']
-                planned = {scope['scope_id'] for scope in terminal['planned_scopes']}
-                entries = data['review_context']['scopes']
-                if len({entry['scope_id'] for entry in entries}) != len(entries):
-                    raise ValueError('duplicate report scope identities')
-                for entry in entries:
-                    missing_source = entry['analyzed_revision'] is None and entry['originating_run_id'] is None
-                    if entry['scope_id'] not in planned or (
-                        not missing_source and entry['analyzed_revision'] != terminal['analyzed_revision']
-                    ):
-                        raise ValueError('report context differs from terminal snapshot inventory')
+                from daydream.review_output import ReviewContext
+
+                ReviewContext.model_validate(data['review_context'], strict=False)
 
     except (jsonschema.ValidationError, ValueError) as exc:
-        message = exc.message if isinstance(exc, jsonschema.ValidationError) else str(exc)
+        message = exc.message if isinstance(exc, jsonschema.ValidationError) else str(exc).splitlines()[0]
         raise FindingsValidationError(f"artifact failed schema validation: {message}") from exc
 
 
@@ -231,100 +216,54 @@ def _ordered(placements: Sequence[FindingPlacement]) -> list[FindingPlacement]:
     return sorted(placements, key=lambda placement: ("inline", "file", "body").index(placement.kind))
 
 
-def committed_finding_item(finding: dict[str, Any]) -> dict[str, Any]:
+def committed_finding_item(claim: Claim) -> dict[str, Any]:
     """Project one confirmed committed claim onto a canonical item, inventing no confidence or lens."""
-    semantic = finding['payload']
-    rationale = '\n\n'.join([semantic['claim'], *(
-        f'**{label}:** {semantic[key]}'
-        for key, label in (('trigger', 'Trigger'), ('consequence', 'Consequence'),
-                           ('grounds', 'Supporting grounds'))
-    )])
-    return {
-        'id': finding['id'], 'uid': finding['uid'], 'item_uid': finding['item_uid'],
-        'source_uids': list(finding['source_uids']), 'file': semantic['file'], 'line': semantic['line'],
-        'description': finding['title'], 'rationale': rationale, 'severity': semantic['severity'],
-    }
+    payload = claim.payload
+    rationale = "\n\n".join([payload.claim, f"**Trigger:** {payload.trigger}",
+                             f"**Consequence:** {payload.consequence}", f"**Supporting grounds:** {payload.grounds}"])
+    return {"id": claim.id, "uid": claim.uid, "item_uid": claim.item_uid, "source_uids": [claim.uid],
+            "file": payload.file, "line": payload.line, "description": claim.title, "rationale": rationale,
+            "severity": payload.severity}
 
 
-def build_committed_findings_artifact(
-    git: GitRepo, payload: dict[str, Any], *, snapshot_diff: str,
-) -> dict[str, Any]:
+def build_committed_findings_artifact(git: GitRepo, sealed: SealedReview, *, snapshot_diff: str) -> dict[str, Any]:
     """Project a sealed immutable review through placement in the prepared source ``git``.
 
     Unresolved concerns and native diagnostics remain in the paired committed result;
     this handoff retains confirmed findings and typed coverage.
     """
-    from daydream.committed_review_model import RESULT_VERSIONS, validate_committed_result
-
-    validate_committed_result(payload)
-    if payload['schema_version'] != RESULT_VERSIONS['immutable']:
-        raise FindingsValidationError('committed findings require an immutable result')
-    if hashlib.sha256(snapshot_diff.encode()).hexdigest() != payload['analyzed_revision']['diff_key']:
-        raise FindingsValidationError('committed findings differ from the captured review diff')
-    immutable = payload['immutable_input']
-    original = immutable['provenance']
-    repo = RepoId.require(original['repository'])
-    pr = PRInfo(original['pr_number'], original['head_sha'], original['comparison_base_sha'],
-                '', '', repo.owner, repo.name, '')
+    immutable = sealed.immutable_input
+    if sealed.subject.kind != "immutable" or immutable is None:
+        raise FindingsValidationError("committed findings require an immutable result")
+    if hashlib.sha256(snapshot_diff.encode()).hexdigest() != sealed.subject.diff_key:
+        raise FindingsValidationError("committed findings differ from the captured review diff")
+    original = immutable["provenance"]
+    repo = RepoId.require(original["repository"])
+    pr = PRInfo(original["pr_number"], original["head_sha"], original["comparison_base_sha"],
+                "", "", repo.owner, repo.name, "")
     return build_findings_artifact(
-        git, pr, _committed_findings(payload), run_info=f"Committed review {payload['run_id']}",
-        terminal_result=payload['terminal_result'], snapshot_diff=snapshot_diff, immutable_input=immutable,
-    )
+        git, pr, _committed_findings(sealed), run_info=f"Committed review {sealed.run_id}",
+        terminal_result=sealed.terminal_result.model_dump(mode="json"), snapshot_diff=snapshot_diff,
+        immutable_input=immutable)
 
 
-def _committed_findings(payload: Mapping[str, Any]) -> list[ReviewFinding]:
+def _committed_findings(sealed: SealedReview) -> list[ReviewFinding]:
     """Confirmed claims as findings; placement reads head lines, so an old-side-only location carries none."""
-    from daydream.committed_review_model import fragment_spans, head_line
+    from daydream.committed_review_model import head_line
 
-    spans = fragment_spans(payload['assignments'])
     findings = []
-    for claim in payload['findings']:
-        finding = ReviewFinding.from_item({**committed_finding_item(claim), 'line': head_line(claim, spans)})
-        assert finding is not None, 'committed claims always cite a file'
-        findings.append(finding.model_copy(update={'source_uids': tuple(claim['source_uids']) or (claim['uid'],)}))
+    for claim in sealed.findings:
+        finding = ReviewFinding.from_item({**committed_finding_item(claim), "line": head_line(claim)})
+        assert finding is not None, "committed claims always cite a file"
+        findings.append(finding)
     return findings
 
 
-def classify_committed_findings(
-    git: GitRepo, payload: Mapping[str, Any], *, snapshot_diff: str,
-) -> list[dict[str, Any]]:
+def classify_committed_findings(git: GitRepo, sealed: SealedReview, *, snapshot_diff: str) -> list[dict[str, Any]]:
     """Project confirmed committed findings onto placed canonical items in ``git``'s analyzed head."""
-    placements = place_findings(git, payload["analyzed_revision"]["head_sha"], _committed_findings(payload),
-                                diff=snapshot_diff)
+    placements = place_findings(git, sealed.subject.head_sha, _committed_findings(sealed), diff=snapshot_diff)
     return [{"item_uid": placement.finding.item_uid, "source_uids": list(placement.finding.source_uids),
              **placement_entry(placement)} for placement in _ordered(placements)]
-
-
-def committed_export_bytes(coverage: dict[str, Any], immutable_input: dict[str, Any] | None,
-                           claims: list[dict[str, Any]]) -> int:
-    """Counted bytes of a committed review's findings export if every claim became a finding.
-
-    An upper bound: each claim is an inline finding relocated to a ten-digit line, and every scope and phase of
-    ``coverage`` (unsealed, without target decisions, which the bound does not count) ends incomplete
-    with every reason code.
-    """
-    reasons = sorted(ReasonCode)
-    scopes = [outcome['scope_id'] for outcome in coverage['stack_outcomes']]
-    terminal = {
-        **{key: value for key, value in coverage.items() if key != 'diagnostics'},
-        **{key: [{**outcome, 'status': 'incomplete', 'reason_codes': reasons} for outcome in coverage[key]]
-           for key in ('stack_outcomes', 'phase_outcomes')},
-        'pipeline_state': 'cancelled', 'projection_valid': False, 'completed_stacks': [], 'failed_stacks': scopes,
-        'uncovered_stacks': scopes, 'analysis_state': 'incomplete', 'reason_codes': reasons,
-    }
-    provenance = (immutable_input or {}).get('provenance', {})
-    findings = [ReviewFinding.from_item({**committed_finding_item(claim), 'line': claim['payload']['line']})
-                for claim in claims]
-    artifact = {
-        'schema_version': IMMUTABLE_FINDINGS_SCHEMA_VERSION, 'repo': provenance.get('repository', 'r' * 256),
-        'pr_number': provenance.get('pr_number', 2**63), 'head_sha': '0' * 64,
-        'run_info': f"Committed review {coverage['run_id']}", 'kind': 'review', 'diagrams': None,
-        'findings': [placement_entry(InlineComment(finding=finding, posted_line=10**10 - 1))
-                     for finding in findings if finding is not None],
-        'review_warnings': [], 'terminal_result': terminal,
-        **({'immutable_input': immutable_input} if immutable_input is not None else {}),
-    }
-    return len(_artifact_payload(artifact))
 
 
 def write_findings_artifact(path: Path, artifact: dict[str, Any]) -> None:
@@ -336,28 +275,24 @@ def write_findings_artifact(path: Path, artifact: dict[str, Any]) -> None:
     try:
         _validate_artifact(artifact)
         payload = _artifact_payload(artifact)
-        attribution = published_attribution_bytes(artifact.get('terminal_result', {}))
-        if len(payload) - attribution > MAX_ARTIFACT_BYTES:
+        if len(payload) > MAX_ARTIFACT_BYTES:
             core = {key: value for key, value in artifact.items() if key != 'review_context'}
             dropped = ['review context'] if 'review_context' in artifact else []
             for key, empty in (('diagrams', None), ('review_warnings', [])) if artifact['kind'] == 'review' else ():
-                if core[key] and len(_artifact_payload(core)) - attribution > MAX_ARTIFACT_BYTES:
+                if core[key] and len(_artifact_payload(core)) > MAX_ARTIFACT_BYTES:
                     core[key] = empty
                     dropped.append(key.replace('_', ' '))
             core_payload = _artifact_payload(core)
-            _enforce_max_artifact_bytes(len(core_payload) - attribution)
+            _enforce_max_artifact_bytes(len(core_payload))
             if dropped != ['review context']:
                 payload = core_payload
             else:
                 fitted = {**core, 'review_context': copy.deepcopy(artifact['review_context'])}
                 context = fitted['review_context']
-                while len(payload) - attribution > MAX_ARTIFACT_BYTES:
+                while len(payload) > MAX_ARTIFACT_BYTES:
                     verification = context['verification']
                     if context['author_reported'] is not None:
                         context['author_reported'] = None
-                    elif context['scopes']:
-                        context['scopes'].pop()
-                        context['scopes_omitted'] += 1
                     elif verification['value']:
                         priority = {'test-verdict.json': 2, 'remote-ci-verdict.json': 1}
                         name = min(verification['value'], key=lambda key: (priority.get(key, 0), key))
@@ -376,7 +311,7 @@ def write_findings_artifact(path: Path, artifact: dict[str, Any]) -> None:
                     payload = _artifact_payload(fitted)
             logging.getLogger(__name__).warning('Optional %s omitted to fit the findings artifact budget',
                                                 ', '.join(dropped))
-        _enforce_max_artifact_bytes(len(payload) - attribution)
+        _enforce_max_artifact_bytes(len(payload))
         atomic_write_bytes(path, payload)
     except (OSError, ValueError, TypeError, RecursionError) as exc:
         raise FindingsValidationError(f"artifact write failed: {path}: {exc}") from exc
@@ -420,8 +355,7 @@ def load_findings_artifact(
 
     _validate_artifact(data)
     try:
-        _enforce_max_artifact_bytes(
-            len(_artifact_payload(data)) - published_attribution_bytes(data.get('terminal_result', {})))
+        _enforce_max_artifact_bytes(len(_artifact_payload(data)))
     except (ValueError, TypeError, RecursionError) as exc:
         raise FindingsValidationError(f'artifact size encoding failed: {exc}') from exc
 

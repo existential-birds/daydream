@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from daydream.deep.dependency import build_import_graph, build_import_graph_with_status
 from daydream.deep.detection import detect_stacks
+from daydream.import_graph import build_import_graph, build_import_graph_with_status
 
 
 def test_mixed_repository_routes_source_metadata_and_extension_evidence(tmp_path: Path) -> None:

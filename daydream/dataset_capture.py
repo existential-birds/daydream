@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from daydream.artifacts.models import ArtifactTreeSnapshot, ArtifactVisibilityError
 from daydream.clock import now_iso_utc
-from daydream.committed_review_telemetry import ClaimProvenanceTracker, build_hosted_findings_payload
+from daydream.committed_review_telemetry import ClaimProvenance, hosted_findings_value
 from daydream.deep.records import item_source_uids
 from daydream.diff_parser import changed_files
 from daydream.git.models import GitError, RepoProvenance
@@ -24,6 +24,7 @@ from daydream.run_spec import flow_label
 
 if TYPE_CHECKING:
     from daydream.artifacts.session import ArtifactSession
+    from daydream.committed_review_model import SealedReview
     from daydream.evidence.documents import RunWriteSnapshot
     from daydream.immutable_review import ImmutableReviewInput
     from daydream.run_artifacts import ManifestRunIdentity, _RunArtifacts
@@ -201,7 +202,7 @@ def _profile_metadata(session: RunSession) -> dict[str, Any]:
 def build_hosted_run_record_envelope(
     *,
     run_id: str,
-    payload: Mapping[str, Any],
+    sealed: SealedReview,
     diff: str,
     target_dir: Path,
     session: RunSession,
@@ -212,7 +213,7 @@ def build_hosted_run_record_envelope(
     cancellation: BaseException | None = None,
     unsupported: BaseException | None = None,
     is_partial: bool,
-    claim_provenance: ClaimProvenanceTracker | None = None,
+    claim_provenance: ClaimProvenance | None = None,
 ) -> dict[str, Any]:
     """Build line 1 of a hosted committed-review ``daydream.run.v6`` record."""
     work = session.work
@@ -220,7 +221,7 @@ def build_hosted_run_record_envelope(
     from daydream.findings import classify_committed_findings
     from daydream.git.repo import GitRepo
 
-    terminal = payload["terminal_result"]
+    terminal = sealed.terminal_result.model_dump(mode="json")
     if cancellation is not None or terminal["pipeline_state"] == "cancelled":
         outcome: Literal["success", "failed", "interrupted"] = "interrupted"
     elif (
@@ -234,7 +235,7 @@ def build_hosted_run_record_envelope(
     else:
         outcome = "success"
 
-    revision = payload["analyzed_revision"]
+    revision = sealed.subject.model_dump(mode="json")
     analyzed_revision: dict[str, Any] = {
         "head_sha": revision["head_sha"],
         "merge_base_sha": revision["merge_base_sha"],
@@ -301,7 +302,7 @@ def build_hosted_run_record_envelope(
         }
 
     git = work.captured_source.git if work.captured_source is not None else GitRepo(target_dir)
-    canonical_items = classify_committed_findings(git, payload, snapshot_diff=diff)
+    canonical_items = classify_committed_findings(git, sealed, snapshot_diff=diff)
 
     profile_meta = _profile_metadata(session)
 
@@ -326,7 +327,7 @@ def build_hosted_run_record_envelope(
             "original_head_sha": imm_prov["head_sha"],
             "original_requested_base_sha": imm_prov["requested_base_sha"],
             "original_comparison_base_sha": imm_prov["comparison_base_sha"],
-            "historical_context": payload["settings"].get("historical_context"),
+            "historical_context": sealed.settings.get("historical_context"),
         }
 
     telemetry = session.spec.evidence.telemetry
@@ -337,12 +338,12 @@ def build_hosted_run_record_envelope(
         "flow": "committed-review",
         "profile": profile_meta,
         "resolved_phases": session.models.phase_settings(("review", "arbiter")),
-        "hosted_policy": payload["settings"].get("hosted_policy"),
+        "hosted_policy": sealed.settings.get("hosted_policy"),
         "immutable_input": imm_provenance,
         "collection_diagnostics": {},
     }
     apply_telemetry_provenance(provenance, telemetry)
-    findings_value = build_hosted_findings_payload(canonical_items, payload, claim_provenance=claim_provenance)
+    findings_value = hosted_findings_value(canonical_items, sealed, claim_provenance)
 
     return {
         "schema_version": RUN_SCHEMA_VERSION,
@@ -369,7 +370,7 @@ def stage_hosted_run_record(
     dst: Path,
     *,
     run_id: str,
-    payload: Mapping[str, Any],
+    sealed: SealedReview,
     diff: str,
     target_dir: Path,
     session: RunSession,
@@ -380,7 +381,7 @@ def stage_hosted_run_record(
     cancellation: BaseException | None = None,
     unsupported: BaseException | None = None,
     is_partial: bool,
-    claim_provenance: ClaimProvenanceTracker | None = None,
+    claim_provenance: ClaimProvenance | None = None,
 ) -> bool:
     """Stream a hosted ``daydream.run.v6`` JSONL record to ``dst`` without LocalRecordStore or Hub.
 
@@ -390,7 +391,7 @@ def stage_hosted_run_record(
     from daydream.dataset import portable_evidence_document, write_run_record_stream
 
     envelope = build_hosted_run_record_envelope(
-        run_id=run_id, payload=payload, diff=diff, target_dir=target_dir, session=session, identity=identity,
+        run_id=run_id, sealed=sealed, diff=diff, target_dir=target_dir, session=session, identity=identity,
         selected=selected, capture_validation_error=capture_validation_error, immutable_input=immutable_input,
         cancellation=cancellation, unsupported=unsupported, is_partial=is_partial, claim_provenance=claim_provenance,
     )

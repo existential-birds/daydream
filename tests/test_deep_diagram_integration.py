@@ -270,7 +270,7 @@ async def test_disposable_clone_flowchart_repairs_a_stray_root_once_and_fails_a_
     assert "A `ROOT_NOT_CANDIDATE` verdict" in prompts[1] and "- `run` in a.py, lines 1-5" in prompts[1]
     assert (result["status"], result["reason"]) == ("omitted", "ROOT_NOT_CANDIDATE")
     assert result["spec_final"]["root"] == stray["root"]
-    budget[0] = StopRecord(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "diagram")
+    budget[0] = StopRecord(code=ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, owner="diagram")
     truncated = await author()
     assert (truncated["status"], truncated["reason"]) == ("failed", "budget exhausted: host_wall_budget_exhaustion")
     assert len(prompts) == 3, "a truncated author turn gets no repair turn"

@@ -1,7 +1,6 @@
 """Ordinary file inputs keep useful before-side context for file-only backends."""
 from __future__ import annotations
 
-import copy
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -9,16 +8,17 @@ from typing import Any
 import pytest
 
 from daydream import runner
+from daydream.committed_review_model import AssignedRef, AssignedSelector, SupportingRef, SupportingSelector
 from daydream.deep import orchestrator
+from daydream.diff_parser import write_hunk_index
 from daydream.git.models import CapturedFile, GitError
 from daydream.git.repo import GitRepo
-from daydream.git.snapshot import read_blob
+from daydream.git.snapshot import capture_source, read_blob
 from daydream.host_tools import HostToolFatal, HostToolRejected
-from daydream.review_source_refs import (
-    canonicalize_source_selectors,
-    source_id,
-    validate_source_refs,
-)
+from daydream.prompt_budget import SanctionedInputUnavailable
+from daydream.review_result import analyzed_subject
+from daydream.review_source_refs import SourceResolver
+from daydream.review_stage_inputs import StageInputs
 from daydream.run_spec import LocalReviewMode
 from tests.deep_orchestrator.test_review_completion import ReviewRun
 from tests.harness.git_helpers import git, seed_feature_branch, tracked_source_state
@@ -58,165 +58,122 @@ async def test_local_capture_failures_refuse_dispatch_without_changing_the_sourc
     assert not (repo / '.daydream/deep/review-coverage.json').exists()
 
 
-def test_source_selectors_construct_supporting_evidence_from_the_pinned_git_blob(
+def _inputs(repo: Path, root: Path, base: str, head: str) -> tuple[StageInputs, Path]:
+    patch = GitRepo(repo).branch_diff(base, head)
+    root.mkdir()
+    diff_path = root / 'diff.patch'
+    diff_path.write_text(patch)
+    write_hunk_index(root, patch)
+    files = [line.split(' b/', 1)[1] for line in patch.splitlines() if line.startswith('diff --git ')]
+    return StageInputs.capture(diff_path, files, None), diff_path
+
+
+def test_supporting_selectors_resolve_against_the_pinned_git_blob(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Canonical references miss selector feedback; vague errors cannot guide a valid bounded correction."""
+    """Supporting ranges are bounded by the pinned blob, never the worktree; unusable blobs are correctable."""
     repo = tmp_path / 'pinned_selectors'
     supported = 'FIRST = "界"\u2028STILL_FIRST = True\nSECOND = True\n'
     before = 'UNCHANGED = True\nVALUE = 0\nTRAILING = True\n'
     seed_feature_branch(repo, base={'api.py': before, 'support.py': supported},
                         feature={'api.py': before.replace('VALUE = 0', 'VALUE = 1'), 'support.py': supported})
-    # Frozen regular-blob validation must own binary and large supporting inputs;
-    # the model can choose a path/range, never supply replacement metadata.
-    # NUL makes Git retain a binary diff header while the invalid UTF-8 byte
-    # still reaches the supporting-source decoder at selector resolution.
+    # NUL makes Git keep a binary blob; the symlink is not a regular blob.
     (repo / 'binary.dat').write_bytes(b'\xff\0\n')
     (repo / 'oversized.py').write_text('#' * (64 * 1024 + 1))
     (repo / 'symlink.py').symlink_to('support.py')
     git(repo, 'add', 'binary.dat', 'oversized.py', 'symlink.py')
     git(repo, 'commit', '-m', 'add bounded source boundary cases')
+    # Without the worktree link, only the pinned tree can refuse the symlink blob.
     (repo / 'symlink.py').unlink()
-    revision = {'head_sha': git(repo, 'rev-parse', 'HEAD'), 'merge_base_sha': git(repo, 'rev-parse', 'main')}
-    part = git(repo, 'diff', 'main', '--', 'api.py') + '\n'
-    assigned = {'artifact_sha256': hashlib.sha256(GitRepo(repo).branch_diff('main').encode()).hexdigest(),
-                'part_sha256': hashlib.sha256(part.encode()).hexdigest(), 'revision': revision['head_sha'],
-                'path': 'api.py', 'side': 'new', 'source_range': {'start': 1, 'end': 3}, 'fragment': None,
-                'basis': 'supplied_diff', 'role': 'assigned'}
-    # The worktree disagrees after capture. Its bytes must never become the
-    # canonical supporting digest or LF range authority.
+    base, head = git(repo, 'rev-parse', 'main'), git(repo, 'rev-parse', 'HEAD')
+    inputs, diff_path = _inputs(repo, tmp_path / 'inputs', base, head)
+    subject = analyzed_subject('committed', head, base, hashlib.sha256(inputs.text.encode()).hexdigest())
+    # The worktree disagrees after capture: its bytes never bound a supporting range.
     (repo / 'support.py').write_text('MUTABLE_WORKTREE_CONTENT\n')
+    resolver = SourceResolver(subject, repo, inputs.options(), captured=None)
+    (assigned,) = [ref for ref in inputs.options().values() if ref.path == 'api.py' and ref.side == 'new']
 
-    def selectors() -> list[dict[str, Any]]:
-        return [{'source_id': source_id(assigned), 'basis': 'supplied_diff', 'source_range': None},
-                {'path': 'support.py', 'side': 'new', 'source_range': {'start': 1, 'end': 2},
-                 'basis': 'source_inspection'}]
+    def supporting(path: str = 'support.py', start: int = 1, end: int = 2) -> SupportingSelector:
+        return SupportingSelector(path=path, side='new', source_range={'start': start, 'end': end},  # type: ignore[arg-type]
+                                  basis='source_inspection')
 
-    contained = selectors()
-    contained[0]['source_range'] = {'start': 2, 'end': 2}
-    canonical = canonicalize_source_selectors(contained, [assigned], revision=revision, source_root=repo)
-    assert canonical == [{**assigned, 'source_range': {'start': 2, 'end': 2}}, {
-        'artifact_sha256': hashlib.sha256(supported.encode()).hexdigest(), 'part_sha256': None,
-        'revision': revision['head_sha'], 'path': 'support.py', 'side': 'new',
-        'source_range': {'start': 1, 'end': 2}, 'fragment': None,
-        'basis': 'source_inspection', 'role': 'supporting',
-    }]
+    contained = AssignedSelector(source_id=assigned.source_id, basis='supplied_diff',
+                                 source_range={'start': 2, 'end': 2})  # type: ignore[arg-type]
+    assert resolver.resolve([contained, supporting(), supporting('oversized.py', 1, 1)]) == [
+        AssignedRef(**{**assigned.model_dump(), 'source_range': {'start': 2, 'end': 2}}),
+        SupportingRef(path='support.py', side='new', source_range={'start': 1, 'end': 2},  # type: ignore[arg-type]
+                      basis='source_inspection'),
+        SupportingRef(path='oversized.py', side='new', source_range={'start': 1, 'end': 1},  # type: ignore[arg-type]
+                      basis='source_inspection')]
     assert (repo / 'support.py').read_text() == 'MUTABLE_WORKTREE_CONTENT\n'
-    # A submission-scoped resolver reuses one pinned read and is revoked before installation.
-    from daydream.review_source_refs import _SubmissionSources
-    sources = _SubmissionSources(revision, repo, {}, None)
-    twice = [*contained, {**contained[1], 'source_range': {'start': 2, 'end': 2}}]
-    assert sources.canonicalize(twice, [assigned])[:2] == canonical
-    sources.close()
-    for revoked in (lambda: sources.canonicalize(contained, [assigned]), lambda: sources._supporting('new', 'x')):
-        with pytest.raises(RuntimeError, match='resolver has closed'):
-            revoked()
-    # Non-native admission revalidates the same pinned blob and rejects unavailable or out-of-range support.
-    supporting = canonical[1]
-    # A supporting file over 64 KiB was refused whole; only captured source's retrieval limit bounds it.
-    large = {**supporting, 'path': 'oversized.py', 'source_range': {'start': 1, 'end': 1},
-             'artifact_sha256': hashlib.sha256(b'#' * (64 * 1024 + 1)).hexdigest()}
-    for reference, admitted in ((supporting, True), ({**supporting, 'source_range': {'start': 1, 'end': 99}}, False),
-                                (large, True),
-                                ({**supporting, 'path': 'missing.py'}, False),
-                                ({**canonical[0], 'path': 'foreign.py'}, False)):
-        assert validate_source_refs([canonical[0], reference], [assigned], revision=revision,
-                                    source_root=repo) is admitted, reference
-    assert canonicalize_source_selectors(
-        [contained[0], {**contained[1], 'path': 'oversized.py', 'source_range': {'start': 1, 'end': 1}}],
-        [assigned], revision=revision, source_root=repo) == [canonical[0], large]
-    for fault, expected in (('assigned-range', ('1..3', 'null')), ('supporting-range', ('1..2', 'start <= end')),
-                            ('supporting-only', ('assigned source_id', 'is required')), ('forged-hash', ()),
-                            ('traversal', ()), ('binary', ()), ('symlink', ('retrieval limit',))):
-        choices = selectors()
-        if fault == 'assigned-range':
-            choices[0]['source_range'] = {'start': 1, 'end': 4}
-        elif fault == 'supporting-range':
-            choices[1]['source_range'] = {'start': 2, 'end': 1}
-        elif fault == 'supporting-only':
-            choices.pop(0)
-        elif fault == 'forged-hash':
-            choices[1]['artifact_sha256'] = '0' * 64
-        else:
-            choices[1]['path'] = {'traversal': '../support.py', 'binary': 'binary.dat',
-                                  'symlink': 'symlink.py'}[fault]
-            # Keep the range valid for each blob so a missing UTF-8/regular-file
-            # guard cannot pass this regression at an unrelated range check.
-            choices[1]['source_range'] = {'start': 1, 'end': 1}
-        with pytest.raises(HostToolRejected) as rejected:
-            canonicalize_source_selectors(choices, [assigned], revision=revision, source_root=repo)
-        message = str(rejected.value)
-        assert 'evidence_refs' in message, fault
-        assert any(word in message.lower() for word in ('choose', 'use', 'remove', 'supply')), fault
-        assert all(part in message for part in expected), (fault, message)
-    # A later assigned selector makes the last processed field differ from
-    # the supporting reference whose real Git reread loses storage. Other
-    # selector cases cover admission, but miss this diagnostic attribution.
-    choices = [*selectors(), {'source_id': source_id(assigned), 'basis': 'supplied_diff', 'source_range': None}]
+    for selector, expected in ((supporting(end=3), 'allowed 1..2'), (supporting('missing.py'), 'no UTF-8'),
+                               (supporting('../support.py', 1, 1), 'inside the repository'),
+                               (supporting('binary.dat', 1, 1), 'no UTF-8'),
+                               (supporting('symlink.py', 1, 1), 'no UTF-8')):
+        with pytest.raises(HostToolRejected, match=expected) as rejected:
+            resolver.resolve([contained, selector])
+        assert 'evidence_refs' in str(rejected.value) and 'choose a confined UTF-8 regular file' in str(rejected.value)
+    with pytest.raises(HostToolRejected, match='include at least one assigned source_id'):
+        resolver.resolve([supporting()])
+    with pytest.raises(HostToolRejected, match='bytes exceeds 8192'):
+        resolver.resolve([contained, *(supporting('x' * 3000 + str(index)) for index in range(3))])
+    # Lost storage on a real Git reread is not a model error: it ends the invocation, naming only the selector.
     real_read = read_blob
     unavailable = repo / '.git-unavailable'
 
     def lose_storage(source_repo: GitRepo, ref: str, path: str) -> CapturedFile:
-        contents = real_read(source_repo, ref, path)
-        if source_repo.root == repo and path == 'support.py':
-            (repo / '.git').rename(unavailable)
-        return contents
+        (repo / '.git').rename(unavailable)
+        return real_read(source_repo, ref, path)
 
     monkeypatch.setattr('daydream.review_source_refs.read_blob', lose_storage)
     try:
         with pytest.raises(HostToolFatal) as fatal:
-            canonicalize_source_selectors(choices, [assigned], revision=revision, source_root=repo)
+            SourceResolver(subject, repo, inputs.options(), captured=None).resolve([contained, supporting()])
     finally:
-        if unavailable.exists():
-            unavailable.rename(repo / '.git')
-    assert fatal.value.code == 'input_unavailable' and fatal.value.preacceptance
-    assert isinstance(fatal.value.__cause__, GitError)
-    diagnostic = str(fatal.value)
-    assert 'evidence_refs[1]' in diagnostic and 'support.py' in diagnostic and '(new)' in diagnostic
-    assert 'evidence_refs[2]' not in diagnostic
-    assert 'Changing the submission cannot resolve' in diagnostic and str(repo) not in diagnostic
-
-
-def test_stage_inputs_isolate_scopes_and_refuse_changed_canonical_bytes(tmp_path: Path) -> None:
-    """Scopes share one immutable change without sharing mutable inputs; changed canonical bytes stop dispatch.
-
-    The reviewer revalidates the canonical change before every dispatch, so the late-change refusal is
-    proved directly at the stage-input owner.
-    """
-    from daydream.backends.pi import PiBackend
-    from daydream.deep.detection import StackAssignment
-    from daydream.diff_parser import write_hunk_index
-    from daydream.prompt_budget import SanctionedInputUnavailable
-    from daydream.review_stage_inputs import CanonicalChange, StageInputFactory
-    from tests.harness.git_helpers import work_context
-
-    repo = tmp_path / 'repo'
-    seed_feature_branch(repo, base={'api.py': 'VALUE = 0\n'}, feature={'api.py': 'VALUE = 1\n'})
-    root = tmp_path / 'inputs'
-    root.mkdir()
-    base, head = git(repo, 'rev-parse', 'main'), git(repo, 'rev-parse', 'HEAD')
-    patch = GitRepo(repo).branch_diff(base, head)
-    diff_path = root / 'diff.patch'
-    diff_path.write_text(patch)
-    revision = {'head_sha': head, 'merge_base_sha': base, 'diff_key': hashlib.sha256(patch.encode()).hexdigest()}
-    change = CanonicalChange.capture(diff_path, write_hunk_index(root, patch))
-
-    def scope_inputs() -> StageInputFactory:
-        return StageInputFactory(PiBackend(model='unexecuted'), work_context(repo, run_id='inputs'),
-            StackAssignment('python', ['api.py']), change=change,
-            revision=revision, read_only=True)
-
-    factory, sibling = scope_inputs(), scope_inputs()
-    pristine = copy.deepcopy((factory.parts[0].assignment, factory.index, factory._source_aliases))
-    sibling.parts[0].assignment['source_refs'].clear()
-    sibling.index['api.py']['hunks'].clear()
-    sibling._source_aliases.clear()
-    assert (factory.parts[0].assignment, factory.index, factory._source_aliases) == pristine
-    with pytest.raises(TypeError):
-        change.index_entries['api.py'] = '{}'  # type: ignore[index]
-    diff_path.write_text(patch + '# changed after capture\n')
+        unavailable.rename(repo / '.git')
+    assert fatal.value.code == 'input_unavailable' and isinstance(fatal.value.__cause__, GitError)
+    assert "'support.py' (new)" in str(fatal.value) and str(repo) not in str(fatal.value)
+    # The reviewer revalidates the canonical change before every admission; changed bytes stop it.
+    inputs.revalidate()
+    diff_path.write_text(inputs.text + '# changed after capture\n')
     with pytest.raises(SanctionedInputUnavailable, match='changed after capture'):
-        factory._revalidate_canonical()
+        inputs.revalidate()
+
+
+def test_captured_and_working_subjects_read_only_their_own_source(tmp_path: Path) -> None:
+    """A capture answers from its own storage; working edits are read only as a fixing run froze them.
+
+    A local subject whose capture storage is gone ends the invocation instead of reading the repository.
+    """
+    repo = tmp_path / 'subjects'
+    base_files: dict[str, str | bytes] = {'api.py': 'VALUE = 1\nOTHER = 1\n', 'logo.bin': b'\x00\xff\x02'}
+    seed_feature_branch(repo, base=base_files,
+                        feature={**base_files, 'api.py': 'VALUE = 0\nOTHER = 1\n', 'logo.bin': b'\x00\xfe\x02'})
+    base, head = git(repo, 'rev-parse', 'main'), git(repo, 'rev-parse', 'HEAD')
+    inputs, _ = _inputs(repo, tmp_path / 'inputs', base, head)
+    subject = analyzed_subject('committed', head, base, hashlib.sha256(inputs.text.encode()).hexdigest())
+
+    def supporting(path: str = 'api.py', side: str = 'old') -> SupportingSelector:
+        return SupportingSelector(path=path, side=side, source_range={'start': 1, 'end': 2},  # type: ignore[arg-type]
+                                  basis='source_inspection')
+
+    captured = capture_source(repo, tmp_path / 'captured', base_sha=base, head_sha=head, local=False, exclude=[])
+    from_capture = SourceResolver(subject, captured.root, inputs.options(), captured=captured)
+    assert [ref.path for ref in from_capture.resolve([supporting()], require_assigned=False)] == ['api.py']
+    with pytest.raises(HostToolRejected, match='no UTF-8'):
+        from_capture.resolve([supporting('logo.bin')], require_assigned=False)
+    fields = subject.model_dump(exclude={'kind'})
+    working = analyzed_subject('worktree', **fields)
+    with pytest.raises(HostToolRejected, match='not frozen; choose side old'):
+        SourceResolver(working, repo, {}, captured=None).resolve([supporting(side='new')], require_assigned=False)
+    (repo / 'api.py').write_text('A\nB\nC\nD\n')
+    frozen = SourceResolver(working, repo, {}, captured=None, worktree_snapshot=GitRepo(repo).stash_create())
+    (repo / 'api.py').write_text('')
+    assert frozen.line_count('new', 'api.py', 'label') == 4
+    local = SourceResolver(analyzed_subject('local', **fields, source_id='0' * 64), repo, {}, captured=None)
+    with pytest.raises(HostToolFatal, match='storage is unavailable') as unavailable:
+        local.resolve([supporting()], require_assigned=False)
+    assert unavailable.value.code == 'input_unavailable'
 
 
 @pytest.mark.parametrize(('lines', 'to_symlink'), [(3, True), (3000, True), (3000, False)],
@@ -226,14 +183,10 @@ def test_type_changed_path_keeps_old_side_refs_under_each_block_header(
 ) -> None:
     """A type change is a deletion block then an addition block for one path.
 
-    Removed lines stay citable on the old side, and a split part carries only its own block's header,
+    Removed lines stay citable on the old side, and a hunk target carries only its own block's header,
     whether the oversized block comes first (regular file to symlink) or last (symlink to regular file).
     """
-    from daydream.backends.pi import PiBackend
-    from daydream.deep.detection import StackAssignment
-    from daydream.diff_parser import write_hunk_index
-    from daydream.review_stage_inputs import CanonicalChange, StageInputFactory
-    from tests.harness.git_helpers import commit, init_repo, work_context
+    from tests.harness.git_helpers import commit, init_repo
 
     repo = tmp_path / 'repo'
     init_repo(repo)
@@ -248,30 +201,18 @@ def test_type_changed_path_keeps_old_side_refs_under_each_block_header(
             (repo / 'x').write_text(regular)
         git(repo, 'add', '.')
         head = commit(repo, side)
-    base = git(repo, 'rev-parse', 'HEAD~1')
-    patch = GitRepo(repo).branch_diff(base, head)
-    root = tmp_path / 'inputs'
-    root.mkdir()
-    diff_path = root / 'diff.patch'
-    diff_path.write_text(patch)
-    revision = {'head_sha': head, 'merge_base_sha': base, 'diff_key': hashlib.sha256(patch.encode()).hexdigest()}
-    factory = StageInputFactory(PiBackend(model='unexecuted'), work_context(repo, run_id='type-change'),
-        StackAssignment('python', ['x']), change=CanonicalChange.capture(diff_path, write_hunk_index(root, patch)),
-        revision=revision, read_only=True)
+    inputs, _ = _inputs(repo, tmp_path / 'inputs', git(repo, 'rev-parse', 'HEAD~1'), head)
+    targets = inputs.targets
     if lines == 3:
         # Each joined block's hunk stops at the next block's header: no range past EOF, no empty new side.
-        assert [(ref['side'], ref['path'], ref['source_range']) for part in factory.parts
-                for ref in part.assignment['source_refs']] == [
+        assert [(ref.side, ref.path, ref.source_range.model_dump() if ref.source_range else None)
+                for target in targets for ref in target.source_options] == [
             ('old', 'x', {'start': 1, 'end': 3}), ('new', 'x', {'start': 1, 'end': 1})]
         return
-    refs = [{(ref['side'], ref['path']) for ref in part.assignment['source_refs']} for part in factory.parts]
-    headers = [[line for line in part.diff.splitlines() if line.startswith(('diff --git', 'new file', 'deleted file'))]
-               for part in factory.parts]
-    deleted = [['diff --git a/x b/x', 'deleted file mode ' + ('100644' if to_symlink else '120000')]]
-    added = [['diff --git a/x b/x', 'new file mode ' + ('120000' if to_symlink else '100644')]]
-    split = len(factory.parts) - 1
-    assert split > 1
-    if to_symlink:
-        assert (headers, refs) == (deleted * split + added, [{('old', 'x')}] * split + [{('new', 'x')}])
-    else:
-        assert (headers, refs) == (deleted + added * split, [{('old', 'x')}] + [{('new', 'x')}] * split)
+    # An oversized file is reviewed hunk by hunk: each block's hunk is its own target under its own header.
+    refs = [{(ref.side, ref.path) for ref in target.source_options} for target in targets]
+    headers = [[line for line in inputs.diffs[target.target_id].splitlines()
+                if line.startswith(('diff --git', 'new file', 'deleted file'))] for target in targets]
+    assert headers == [['diff --git a/x b/x', 'deleted file mode ' + ('100644' if to_symlink else '120000')],
+                       ['diff --git a/x b/x', 'new file mode ' + ('120000' if to_symlink else '100644')]]
+    assert refs == [{('old', 'x')}, {('new', 'x')}]

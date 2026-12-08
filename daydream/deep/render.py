@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from daydream.committed_review_model import ConfidenceResult, RiskResult
+    from daydream.review_output import ReviewContext
 
 # Merge, summary and diagram steps share these headings for idempotent replacement.
 _CHANGE_SUMMARY_HEADING = "## Change summary"
@@ -78,11 +81,11 @@ def insert_change_summary_section(report_text: str, section_text: str) -> str:
 
 
 def insert_review_context(
-    report_text: str, context: dict[str, Any], terminal_result: dict[str, Any] | None = None, *,
-    findings_count: int = 0, confidence: Mapping[str, Any] | None = None, risk: Mapping[str, Any] | None = None,
+    report_text: str, context: ReviewContext, terminal_result: dict[str, Any] | None = None, *,
+    findings_count: int = 0, confidence: ConfidenceResult | None = None, risk: RiskResult | None = None,
 ) -> str:
     """Replace the host summary while retaining warnings, diagrams and finding sections."""
-    from daydream.review_reporting import render_review_context
+    from daydream.deep.report_context import render_review_context
 
     section = render_review_context(
         context, terminal_result, findings_count=findings_count, confidence=confidence, risk=risk,
@@ -91,13 +94,13 @@ def insert_review_context(
 
 
 def render_report(
-    items: list[dict[str, Any]], *, review_context: dict[str, Any] | None = None,
+    items: list[dict[str, Any]], *, review_context: ReviewContext | None = None,
     terminal_result: dict[str, Any] | None = None,
 ) -> str:
     """Render the findings as one Issues group of canonical ids and plain numbered location lines."""
     sections: list[str] = ["# Review"]
     if review_context is not None:
-        from daydream.review_reporting import render_review_context
+        from daydream.deep.report_context import render_review_context
 
         sections.append(render_review_context(review_context, terminal_result, findings_count=len(items)))
 

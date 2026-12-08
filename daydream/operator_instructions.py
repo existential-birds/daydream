@@ -72,16 +72,3 @@ def validate_operator_instructions(value: object) -> OperatorInstructions | None
     if not value.strip():
         return None
     return OperatorInstructions(value)
-
-
-def is_valid_operator_instructions_descriptor(value: object) -> bool:
-    """Return True iff *value* is a strict ``{characters, sha256}`` descriptor."""
-    if not isinstance(value, dict) or set(value) != {"characters", "sha256"}:
-        return False
-    characters, digest = value["characters"], value["sha256"]
-    return (
-        type(characters) is int
-        and 1 <= characters <= OPERATOR_INSTRUCTIONS_MAX_CHARS
-        and type(digest) is str
-        and bool(re.fullmatch(r"[0-9a-f]{64}", digest))
-    )

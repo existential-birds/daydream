@@ -26,17 +26,18 @@ def test_invalid_profiles_fail_closed_naming_field_and_source() -> None:
     invalid += [("bogus = 1", "bogus"),
                 ("[pipeline]\nreviewer_investigation_budget_seconds = 480", "reviewer_investigation_budget_seconds")]
     # A key of the replaced staged reviewer is an unknown key like any other.
-    invalid += [("[pipeline]\nstructural_enabled = false", "pipeline: unknown key `structural_enabled`")]
+    invalid += [("[pipeline]\nstructural_enabled = false", "unknown key `pipeline.structural_enabled`")]
     for body, named in invalid:
         with pytest.raises(rp.ProfileError) as error:
             _profile(body, source=source)
         assert error.value.source == source
         assert source in str(error.value) and named in str(error.value)
-    # Host invariants are unoverridable.
+    # Host invariants are unoverridable at the top level or inside a profile table.
     for field in ("backend", "model", "effort", "trust_mode", "egress",
                   "harbor_judge_model", "skill_name", "findings_schema",
                   "verifier", "judge", "scoring", "gold",
                   "system1", "decision_model", "jev"):
-        with pytest.raises(rp.ProfileError) as e:
-            _profile(f'{field} = "x"', source="y")
-        assert "host-owned" in str(e.value).lower() or field in str(e.value)
+        for body, where in ((f'{field} = "x"', field), (f'[strategies.challenge]\n{field} = "x"',
+                                                        f"strategies.challenge.{field}")):
+            with pytest.raises(rp.ProfileError, match=f"host-owned key `{where}` cannot be set by a profile"):
+                _profile(body, source="y")

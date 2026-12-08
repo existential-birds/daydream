@@ -105,7 +105,7 @@ def test_verify_healthy_install_passes_all_checks(
     Workflows pinned to the running release's tag commit match; another release reads them as customized.
     """
     pem = generate_rsa_pem()
-    monkeypatch.setattr(bot_setup, "run_setup", lambda *a, **kw: pytest.fail("--verify must remain read-only"))
+    monkeypatch.setattr(bot_setup, "run_setup", lambda *a, **_kw: pytest.fail("--verify must remain read-only"))
 
     fake_gh.set_response("GET", _RELEASE_TAG, value={"sha": _RELEASE_COMMIT})
     fake_gh.serve_secret_list(["DAYDREAM_APP_ID", "ANTHROPIC_API_KEY"])

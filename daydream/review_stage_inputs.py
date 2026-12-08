@@ -1,413 +1,170 @@
-"""Frozen canonical changes projected into bounded, complete stage assignments."""
+"""The frozen canonical change, its complete review targets and their bounded dispatch batches."""
 
 from __future__ import annotations
 
 import hashlib
-import json
-from collections.abc import Callable, Iterable, Mapping
+import re
 from dataclasses import dataclass
-from pathlib import Path
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from itertools import count
+from typing import TYPE_CHECKING, Literal
 
 from daydream import prompt_budget as inputs
-from daydream.backends import Backend
-from daydream.deep.detection import StackAssignment
+from daydream.committed_review_model import AssignedRef, FileTarget, HunkTarget, LineRange, ReviewTarget
 from daydream.diff_parser import HUNK_HEADER, MINUS_HEADER, PLUS_HEADER, iter_diff_blocks, unquote_git_path
 from daydream.git.models import GitError
-from daydream.json_utils import canonical_json as _json
-from daydream.review_source_refs import (
-    _SubmissionSources,
-    lf_lines,
-    part_source_mapping,
-    source_id,
-    source_options,
-)
-from daydream.workspace import WorkContext
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+    from pathlib import Path
+
     from daydream.git.snapshot import IsolatedRepo
 
-_EXACT_PATH_ASSIGNMENT_MAX_BYTES = 24 * 1024
+# A file whose diff exceeds this is reviewed hunk by hunk; a larger hunk is paged by review_source.
+TARGET_MAX_BYTES = 24 * 1024
+BATCH_MAX_BYTES = inputs.STAGED_REVIEW_INLINE_MAX_BYTES
+BATCH_MAX_FILES = 4
+_RENAME_FROM = re.compile(r"^rename from (.+)$", re.MULTILINE)
+type Hunk = tuple[int, int, int, int]
 
 
-@dataclass
-class _Part:
-    assignment: dict[str, Any]
-    diff: str
-
-
-def _revalidate(canonical: tuple[inputs.DiffPointerInput, ...], captured_source: IsolatedRepo | None) -> None:
-    if captured_source is not None:
-        try:
-            captured_source.validate()
-        except (GitError, OSError) as exc:
-            raise inputs.SanctionedInputUnavailable(f'captured source changed or is unavailable: {exc}') from exc
-    for expected in canonical:
-        if inputs.capture_diff_reference(expected.label, expected.path) != expected:
-            raise inputs.SanctionedInputUnavailable(f"sanctioned input {expected.label!r} changed after capture")
-
-
-def _block_paths(file: str, first: str, last: str) -> tuple[str, str]:
-    """Resolve the old side from a path's first block and the new side from its last block."""
+def _side_paths(file: str, blocks: list[str]) -> tuple[str, str]:
+    """The old side from a path's first block, the new side from its last."""
     paths = []
-    for pattern, prefix, block in ((MINUS_HEADER, "a/", first), (PLUS_HEADER, "b/", last)):
+    for pattern, prefix, block in ((MINUS_HEADER, "a/", blocks[0]), (PLUS_HEADER, "b/", blocks[-1])):
         header = pattern.search(block)
         paths.append(unquote_git_path(header[1].rstrip("\t")).removeprefix(prefix) if header else file)
-    rename_from = next((line.removeprefix("rename from ") for line in first.split('\n')
-                        if line.startswith("rename from ")), None)
-    return (unquote_git_path(rename_from) if rename_from is not None else paths[0]), paths[1]
+    renamed = _RENAME_FROM.search(blocks[0])
+    return (unquote_git_path(renamed[1]) if renamed else paths[0]), paths[1]
+
+
+def _hunks(block: str) -> tuple[str, list[tuple[Hunk, str]]]:
+    """A block's header and each hunk's bounds with its exact header-and-body text."""
+    pieces = re.split(r"(?m)^(?=@@ )", block)
+    found = []
+    for piece in pieces[1:]:
+        match = HUNK_HEADER.match(piece)
+        if match is not None:
+            found.append(((int(match[1]), int(match[2] or 1), int(match[3]), int(match[4] or 1)), piece))
+    return pieces[0], found
 
 
 @dataclass(frozen=True)
-class CanonicalChange:
-    """One validated canonical patch and hunk index, shared read-only by every scope of a review phase.
+class StageInputs:
+    """One validated canonical patch, its complete target population and each target's exact diff."""
 
-    Fields are immutable; index entries stay canonical JSON text so each scope
-    parses private copies of only the files it is assigned.
-    """
-
-    canonical: tuple[inputs.DiffPointerInput, ...]
+    canonical: inputs.DiffPointerInput
     text: str
-    diff_paths: Mapping[str, tuple[str, str]]
-    index_entries: Mapping[str, str]
+    targets: tuple[ReviewTarget, ...]
+    diffs: Mapping[str, str]
+    captured: IsolatedRepo | None
 
     @classmethod
-    def capture(cls, diff_path: Path, hunk_index_path: Path,
-                captured_source: IsolatedRepo | None = None) -> CanonicalChange:
-        """Capture identities with bounded no-follow streaming, then bind the bytes read to them once."""
-        canonical = tuple(inputs.capture_diff_reference(label, path) for label, path in (
-            ("canonical-diff", diff_path), ("canonical-index", hunk_index_path)))
-        text = captured_source.diff if captured_source is not None else None
-        if text is None or hashlib.sha256(text.encode()).hexdigest() != canonical[0].sha256:
+    def capture(cls, diff_path: Path, files: Iterable[str], captured: IsolatedRepo | None) -> StageInputs:
+        """Bind the bytes read to their captured identity once, then plan every changed file's targets."""
+        canonical = inputs.capture_diff_reference("canonical-diff", diff_path)
+        text = captured.diff if captured is not None else None
+        if text is None or hashlib.sha256(text.encode()).hexdigest() != canonical.sha256:
             text = diff_path.read_text(encoding="utf-8")
-        index_text = hunk_index_path.read_text(encoding="utf-8")
-        index = json.loads(index_text)
-        # Each factory also validates the captured source before using this change.
-        _revalidate(canonical, None)
-        if hashlib.sha256(text.encode()).hexdigest() != canonical[0].sha256:
+        if hashlib.sha256(text.encode()).hexdigest() != canonical.sha256:
             raise inputs.SanctionedInputUnavailable("canonical change bytes changed during preparation")
-        if hashlib.sha256(index_text.encode()).hexdigest() != canonical[1].sha256:
-            raise inputs.SanctionedInputUnavailable("canonical index bytes changed during preparation")
-        if not isinstance(index, dict) or not all(isinstance(entry, dict) for entry in index.values()):
-            raise inputs.SanctionedInputUnavailable("canonical hunk index is malformed")
-        firsts: dict[str, str] = {}
-        lasts: dict[str, str] = {}
+        wanted = set(files)
+        blocks: dict[str, list[str]] = {}
         for path, block in iter_diff_blocks(text):
-            firsts.setdefault(path, block)
-            lasts[path] = block
-        diff_paths = {path: _block_paths(path, firsts[path], lasts[path]) for path in firsts}
-        return cls(
-            canonical=canonical, text=text, diff_paths=MappingProxyType(diff_paths),
-            index_entries=MappingProxyType({path: _json(entry) for path, entry in index.items()}))
+            if path in wanted:
+                blocks.setdefault(path, []).append(block)
+        planned: list[ReviewTarget] = []
+        diffs: dict[str, str] = {}
+        ids, parts = count(1), count(1)
+        for path in sorted(blocks):
+            for target, diff in _plan_file(path, blocks[path], ids, parts, wanted):
+                planned.append(target)
+                diffs[target.target_id] = diff
+        return cls(canonical, text, tuple(planned), diffs, captured)
 
-    def paths(self, file: str) -> tuple[str, str]:
-        return self.diff_paths.get(file, (file, file))
+    def revalidate(self) -> None:
+        """Refuse a captured source or canonical input that changed after capture."""
+        if self.captured is not None:
+            try:
+                self.captured.validate()
+            except (GitError, OSError) as exc:
+                raise inputs.SanctionedInputUnavailable(f"captured source changed or is unavailable: {exc}") from exc
+        if inputs.capture_diff_reference(self.canonical.label, self.canonical.path) != self.canonical:
+            raise inputs.SanctionedInputUnavailable("sanctioned canonical diff changed after capture")
 
-    def index_slice(self, files: Iterable[str]) -> dict[str, Any]:
-        """Parse private copies of the requested index entries."""
-        return {path: json.loads(self.index_entries[path]) for path in files if path in self.index_entries}
+    def options(self) -> dict[str, AssignedRef]:
+        return {ref.source_id: ref for target in self.targets for ref in target.source_options}
+
+    def batches(self, target_ids: Iterable[str], graph: Mapping[str, set[str]]) -> list[tuple[str, ...]]:
+        """Pack targets in order into import-coupled batches of at most four files and the inline byte budget."""
+        by_id = {target.target_id: target for target in self.targets}
+        batches: list[list[str]] = []
+        for unit in _components([by_id[target_id] for target_id in target_ids], graph):
+            for target_id in unit:
+                current = batches[-1] if batches else None
+                if current is None or not self._fits([*current, target_id], by_id):
+                    batches.append([])
+                batches[-1].append(target_id)
+        return [tuple(batch) for batch in batches]
+
+    def _fits(self, target_ids: list[str], by_id: Mapping[str, ReviewTarget]) -> bool:
+        files = {by_id[target_id].file for target_id in target_ids}
+        size = sum(len(self.diffs[target_id].encode()) for target_id in target_ids)
+        return len(target_ids) == 1 or (len(files) <= BATCH_MAX_FILES and size <= BATCH_MAX_BYTES)
 
 
-class StageInputFactory:
-    """Project scoped first-pass assignments with required-work priority; see the assignment limits in this module."""
+def _sides(old: str, new: str, hunk: Hunk) -> tuple[tuple[Literal["old", "new"], str, int, int], ...]:
+    return (("old", old, hunk[0], hunk[1]), ("new", new, hunk[2], hunk[3]))
 
-    def __init__(self, backend: Backend, work: WorkContext, stack: StackAssignment, *,
-        change: CanonicalChange, revision: dict[str, Any], read_only: bool,
-        import_graph: Mapping[str, set[str]] | None = None,
-        import_graph_complete: bool = False) -> None:
-        self.backend, self.work, self.stack = backend, work, stack
-        self.captured_source = work.captured_source
-        self.revision = revision
-        self.import_graph: dict[str, set[str]] = (
-            {src: set(dsts) for src, dsts in import_graph.items()} if import_graph else {}
-        )
-        self.import_graph_complete: bool = import_graph_complete
-        self.transport = inputs.sanctioned_transport_for(backend, read_only=read_only)
-        self.change = change
-        # Identities stay host-only on both transports.
-        self.canonical = change.canonical
-        self._revalidate_canonical()
-        self.index = change.index_slice(stack.files)
-        self.binding = {"analyzed_revision": revision,
-                        "canonical_inputs": {item.label: item.sha256 for item in self.canonical}}
-        self.parts = self._parts()
-        # Scope-local handles stay fixed when later projections select only some parts.
-        self._source_aliases: dict[str, str] = {}
-        for part in self.parts:
-            for reference in part.assignment['source_refs']:
-                identifier = source_id(reference)
-                self._source_aliases.setdefault(identifier, f'source:{len(self._source_aliases) + 1}')
-        for part in self.parts:
-            part.assignment['source_options'] = source_options(
-                part.assignment['source_refs'], source_aliases=self._source_aliases)
-        self.by_id = {part.assignment["target_id"]: part for part in self.parts}
-        self.assignment_batches = self._batches()
 
-    def _mapped(self, part: _Part, *, body: str | bytes | None = None) -> _Part:
-        old_path, new_path = self.change.paths(part.assignment['file'])
-        part.assignment.update(part_source_mapping(part.diff, part.assignment,
-            artifact_sha256=self.canonical[0].sha256, revision=self.revision,
-            old_path=old_path, new_path=new_path, body=body))
-        return part
+def _plan_file(path: str, blocks: list[str], ids: Iterable[int], parts: Iterable[int],
+               reserved: set[str]) -> list[tuple[ReviewTarget, str]]:
+    """A whole-file target when its diff fits one target, else one target per hunk."""
+    old_path, new_path = _side_paths(path, blocks)
+    whole = "".join(blocks)
+    split = [(header, hunk, body) for header, hunks in map(_hunks, blocks) for hunk, body in hunks]
+    binary = not split and any(line.startswith("Binary files ") for line in whole.split("\n"))
+    source_ids = iter(f"source:{n}" for n in ids)
 
-    def _revalidate_canonical(self) -> None:
-        _revalidate(self.canonical, self.captured_source)
+    def refs(target_id: str, hunks: list[Hunk]) -> list[AssignedRef]:
+        found = [AssignedRef(source_id=next(source_ids), target_id=target_id, path=side_path, side=side,
+                             source_range=LineRange(start=start, end=start + length - 1))
+                 for hunk in hunks
+                 for side, side_path, start, length in _sides(old_path, new_path, hunk)
+                 if length and side_path != "/dev/null"]
+        return found or [AssignedRef(source_id=next(source_ids), target_id=target_id, path=path, side="diff",
+                                     source_range=None)]
 
-    def admit_submission[T](self, prepare: Callable[[_SubmissionSources], Callable[[], T]], *,
-                            validated: bool = False) -> T:
-        """Resolve a prospective payload, then synchronously install it after one complete input check.
+    if len(whole.encode()) <= TARGET_MAX_BYTES or not split:
+        return [(FileTarget(target_id=path, file=path, binary=binary,
+                            source_options=refs(path, [hunk for _, hunk, _ in split])), whole)]
+    planned: list[tuple[ReviewTarget, str]] = []
+    for index, (header, hunk, body) in enumerate(split):
+        target_id = next(name for n in parts if (name := f"part:{n:06d}") not in reserved)
+        planned.append((HunkTarget(target_id=target_id, file=path, hunk_index=index, old_start=hunk[0],
+                                   old_count=hunk[1], new_start=hunk[2], new_count=hunk[3],
+                                   source_options=refs(target_id, [hunk])), header + body))
+    return planned
 
-        The resolver retains bounded host facts, never bodies or success across
-        callbacks. The Review owner's closure rechecks current authority after
-        all I/O and owns the only domain state transition. The check runs here,
-        after resolving, unless ``validated`` says the caller's endpoint ran it
-        for this submission just before this call.
-        """
-        sources = _SubmissionSources(self.revision, self.work.repo, self._source_aliases, self.captured_source,
-                                     worktree_snapshot=self.work.reviewed_worktree)
-        try:
-            install = prepare(sources)
-        finally:
-            sources.close()
-        if not validated:
-            self._revalidate_canonical()
-        return install()
 
-    def _render(self, parts: list[_Part]) -> dict[str, str]:
-        files = {part.assignment["file"] for part in parts}
-        # Part ranges own the assignment; the rest of a large file's index is not required first-pass work.
-        index: dict[str, Any] = {}
-        for path in sorted(files):
-            assignments = [part.assignment for part in parts if part.assignment["file"] == path]
-            canonical = self.index.get(path, {})
-            hunks = canonical.get('hunks', [])
-            if any(part['kind'] == 'file' for part in assignments):
-                selected = hunks
-            else:
-                selected = []
-                seen_ranges: set[tuple[int, int, int, int]] = set()
-                for part in assignments:
-                    bounds = (part['old_start'], part['old_start'] + part['old_count'] - 1,
-                              part['new_start'], part['new_start'] + part['new_count'] - 1)
-                    if bounds in seen_ranges:
-                        continue
-                    seen_ranges.add(bounds)
-                    keys = ('old_start', 'old_end', 'new_start', 'new_end')
-                    matching = next((hunk for hunk in hunks if tuple(hunk[key] for key in keys) == bounds), None)
-                    if matching is not None:
-                        selected.append(matching)
-                    elif part['new_count'] == 0:
-                        # Canonical posting omits empty new-side ranges; assignments retain the frozen diff's
-                        # exact old-side deletion authority.
-                        selected.append({**dict(zip(keys, bounds, strict=True)),
-                                         'added': 0, 'removed': part['old_count'], 'old_only': True})
-                    else:
-                        raise inputs.SanctionedInputUnavailable("canonical hunk ranges do not match assigned work")
-            index[path] = {"hunks": selected, "assignments": assignments,
-                           "status": "partial" if any(part['part_count'] > 1 for part in assignments) else "complete"}
-        return {"diff": "".join(part.diff for part in parts), "hunk-index": _json(index),
-                "input-binding": _json(self.binding)}
-
-    def _remaining_bytes(self, contents: dict[str, str], *, dispatch: bool = False) -> int:
-        cap = (_EXACT_PATH_ASSIGNMENT_MAX_BYTES if self.transport is inputs.SanctionedInputTransport.EXACT_PATHS
-               else inputs.STAGED_REVIEW_INLINE_MAX_BYTES if dispatch
-               else inputs.SANCTIONED_INLINE_INPUT_AGGREGATE_MAX_BYTES)
-        return cap - inputs.inline_section_emitted_bytes(
-            [(label, len(text.encode())) for label, text in contents.items()])
-
-    def _parts(self) -> list[_Part]:
-        result: list[_Part] = []
-        reserved_targets = set(self.stack.files)
-        next_part = 0
-        # Keep only this scope's blocks; a path may have several (a type change is a deletion then an addition).
-        blocks: dict[str, list[str]] = {path: [] for path in self.stack.files}
-        for path, block in iter_diff_blocks(self.change.text):
-            if path in blocks:
-                blocks[path].append(block)
-        for path in sorted(self.stack.files):
-            whole = self._mapped(_Part({"target_id": path, "file": path, "part_index": 1, "part_count": 1,
-                           "kind": "file", "hunk_index": None}, "".join(blocks[path])))
-            if self._remaining_bytes(self._render([whole])) >= 0:
-                result.append(whole)
-                continue
-            pieces = self._split_file(path, blocks[path])
-            for index, part in enumerate(pieces, 1):
-                while True:
-                    next_part += 1
-                    target_id = f"part:{next_part:06d}"
-                    if target_id not in reserved_targets:
-                        break
-                reserved_targets.add(target_id)
-                part.assignment.update(target_id=target_id, part_index=index, part_count=len(pieces))
-            result.extend(pieces)
-        # Git reports a binary change in place of any text hunk: the host decides it, no model owes it.
-        binary = {path for path, found in blocks.items() if (lines := lf_lines("".join(found)))
-                  and any(line.startswith("Binary files ") for line in lines)
-                  and not any(map(HUNK_HEADER.match, lines))}
-        for part in result:
-            if part.assignment["file"] in binary:
-                part.assignment["binary"] = True
-        return result
-
-    def _split_file(self, path: str, blocks: list[str]) -> list[_Part]:
-        """Split each block under its own header; hunk ordinals continue across a path's blocks."""
-        parts: list[_Part] = []
-        ordinal = 0
-        for block in blocks:
-            lines = lf_lines(block)
-            starts = [index for index, line in enumerate(lines) if HUNK_HEADER.match(line)]
-            # Binary/rename metadata is also required work, split explicitly if huge.
-            if not starts:
-                parts.extend(self._segments(path, "", block, ordinal, (0, 0, 0, 0)))
-                continue
-            prefix = "".join(lines[:starts[0]])
-            for index, start in enumerate(starts):
-                end = starts[index + 1] if index + 1 < len(starts) else len(lines)
-                match = HUNK_HEADER.match(lines[start])
-                assert match is not None
-                bounds = (int(match[1]), int(match[2] or 1), int(match[3]), int(match[4] or 1))
-                body = "".join(lines[start + 1:end])
-                parts.extend(self._segments(path, prefix + lines[start], body, ordinal, bounds))
-                ordinal += 1
-        return parts
-
-    def _segments(self, path: str, header: str, body: str, hunk_index: int, bounds: tuple[int, int, int, int],
-    ) -> list[_Part]:
-        old_start, old_count, new_start, new_count = bounds
-        base = {"target_id": "part:000000", "file": path, "part_index": 999999, "part_count": 999999,
-                "kind": "hunk", "hunk_index": hunk_index,
-                "old_start": old_start, "old_count": old_count, "new_start": new_start, "new_count": new_count}
-        whole = self._mapped(_Part(base, header + body))
-        if self._remaining_bytes(self._render([whole])) >= 0:
-            return [whole]
-        # Prefer whole diff lines; oversized lines use ordered UTF-8 fragments at exact byte offsets, never whole hunks.
-        chunks: list[_Part] = []
-        source_body = body.encode('utf-8')
-        rest = body
-        byte_offset = 0
-        old_line, new_line = old_start, new_start
-        line_offset = 0
-        line_kind = body[:1]
-        notice = "[Ordered continuation: this is a partial hunk; see assignment mapping.]\n"
-        while rest:
-            meta = {**base, "kind": "continuation", "segment_index": 999999, "segment_count": 999999,
-                    "fragment_offset": byte_offset, "fragment_bytes": 999999999,
-                    "old_line": old_line, "new_line": new_line, "fragment_line_offset": line_offset}
-            # Reserve the descriptor/summary wrappers before choosing bytes. This
-            # avoids adding unbudgeted attribution after splitting a full input.
-            probe_bytes = len(inputs.truncate_utf8_to_budget(rest[:256], 256).encode('utf-8'))
-            probe = self._mapped(_Part({**meta, 'fragment_bytes': probe_bytes}, notice + header), body=source_body)
-            allowance = self._remaining_bytes(self._render([probe])) - 1536
-            # A budget of N bytes never needs more than N characters: bound the
-            # encoded prefix so multi-MB hunks are not re-encoded per fragment.
-            low = len(inputs.truncate_utf8_to_budget(rest[:max(0, allowance)], max(0, allowance)))
-            if low == 0:
-                raise inputs.SanctionedInputUnavailable(
-                    f"required change header of {path[:160]!r} exceeds the assignment allowance")
-            boundary = rest.rfind("\n", 0, low)
-            take = boundary + 1 if boundary >= 0 else low
-            chunk = rest[:take]
-            part = self._mapped(_Part({**meta, "segment_index": len(chunks) + 1,
-                                      "fragment_bytes": len(chunk.encode())}, notice + header + chunk),
-                                body=source_body)
-            if self._remaining_bytes(self._render([part])) < 0:
-                raise inputs.SanctionedInputUnavailable('required source attribution exceeds the assignment allowance')
-            chunks.append(part)
-            # Count completed lines only; fragment offsets map split lines exactly, while ranges retain the full hunk.
-            for line in lf_lines(chunk):
-                if line_offset == 0:
-                    line_kind = line[:1]
-                if line.endswith("\n"):
-                    old_line += int(line_kind not in {"+", "\\"})
-                    new_line += int(line_kind not in {"-", "\\"})
-                    line_offset = 0
-                else:
-                    line_offset += len(line.encode())
-            byte_offset += len(chunk.encode())
-            rest = rest[take:]
-        for part in chunks:
-            part.assignment['segment_count'] = len(chunks)
-        return chunks
-
-    def _coupling_components(self, eligible: list[_Part]) -> list[list[_Part]]:
-        """Group eligible parts into deterministic import-coupled file components."""
-        if not self.import_graph:
-            return [[part] for part in eligible]
-        by_file: dict[str, list[_Part]] = {}
-        for part in eligible:
-            by_file.setdefault(part.assignment["file"], []).append(part)
-        adjacency: dict[str, set[str]] = {}
-        for src, dsts in self.import_graph.items():
-            if src not in by_file:
-                continue
-            for dst in dsts:
-                if dst in by_file and dst != src:
-                    adjacency.setdefault(src, set()).add(dst)
-                    adjacency.setdefault(dst, set()).add(src)
-        if not adjacency:
-            return [[part] for part in eligible]
-        index_of = {path: idx for idx, path in enumerate(by_file)}
-        visited: set[str] = set()
-        units: list[list[_Part]] = []
-        for root in by_file:
-            if root in visited:
-                continue
-            if root not in adjacency:
-                visited.add(root)
-                units.extend([part] for part in by_file[root])
-                continue
-            # Deterministic BFS over connected component so direct neighbors stay adjacent.
-            component_files = [root]
-            visited.add(root)
-            for current in component_files:
-                for neighbor in sorted(adjacency[current], key=index_of.__getitem__):
-                    if neighbor not in visited:
-                        visited.add(neighbor)
-                        component_files.append(neighbor)
-            units.append([part for path in component_files for part in by_file[path]])
-        return units
-
-    def _batches(self) -> list[list[dict[str, Any]]]:
-        def _is_host_excluded(part: _Part) -> bool:
-            if part.assignment.get("binary"):
-                return True
-            meta = part.assignment.get("system1_triaged")
-            if meta is None:
-                return False
-            from daydream.committed_review_model import is_valid_system1_triaged
-
-            return is_valid_system1_triaged(meta, file_path=part.assignment["file"])
-
-        eligible = [part for part in self.parts if not _is_host_excluded(part)]
-
-        def fits(parts: list[_Part]) -> bool:
-            return (
-                len({p.assignment["file"] for p in parts}) <= 4
-                and self._remaining_bytes(self._render(parts), dispatch=True) >= 0
-            )
-
-        batches: list[list[_Part]] = []
-        current: list[_Part] = []
-        for unit in self._coupling_components(eligible):
-            if len(unit) > 1 and not fits(unit):
-                # Oversized coupled component: fall back to part-by-part packing in BFS neighbor order.
-                chunks: list[list[_Part]] = [[part] for part in unit]
-                unit_verified = False
-            else:
-                chunks = [unit]
-                unit_verified = len(unit) > 1
-            for chunk in chunks:
-                if not unit_verified and not fits(chunk):
-                    raise inputs.SanctionedInputUnavailable("required assignment exceeds the assignment allowance")
-                if current and not fits([*current, *chunk]):
-                    batches.append(current)
-                    current = []
-                current.extend(chunk)
-        if current:
-            batches.append(current)
-        part_index = {id(part): idx for idx, part in enumerate(self.parts)}
-        return [
-            [part.assignment for part in sorted(batch, key=lambda p: part_index[id(p)])]
-            for batch in batches
-        ]
+def _components(targets: list[ReviewTarget], graph: Mapping[str, set[str]]) -> list[list[str]]:
+    """Group targets into import-coupled file components, neighbours adjacent, in first-seen file order."""
+    by_file: dict[str, list[str]] = {}
+    for target in targets:
+        by_file.setdefault(target.file, []).append(target.target_id)
+    neighbours: dict[str, set[str]] = {path: set() for path in by_file}
+    for source, destination in ((s, d) for s, ds in graph.items() if s in by_file for d in ds & by_file.keys()):
+        if destination != source:
+            neighbours[source].add(destination)
+            neighbours[destination].add(source)
+    order = {path: index for index, path in enumerate(by_file)}
+    seen: set[str] = set()
+    units: list[list[str]] = []
+    for root in (path for path in by_file if path not in seen):
+        seen.add(root)
+        component = [root]
+        for current in component:
+            fresh = sorted(neighbours[current] - seen, key=order.__getitem__)
+            seen.update(fresh)
+            component.extend(fresh)
+        units.append([target_id for path in component for target_id in by_file[path]])
+    return units

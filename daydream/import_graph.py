@@ -9,20 +9,14 @@ from __future__ import annotations
 import time
 from pathlib import Path, PurePosixPath
 
-from daydream.tree_sitter_index import (
-    LANGUAGES,
-    extract_imports,
-    get_parser,
-)
-from daydream.tree_sitter_index.runtime import _query_for_language
+from daydream.repository_paths import git_observed_path_is_confined
+from daydream.tree_sitter_index import LANGUAGE_BY_SUFFIX, file_index
 
 # Extension -> tree-sitter language id for the import graph, derived from the
 # canonical registry so the two can never drift. ``.js`` is excluded because
 # ``_resolve_import`` does not resolve JavaScript specifiers; a file with an
 # unknown extension contributes no edges.
-_LANG_BY_EXT: dict[str, str] = {
-    ext: lang for ext, (lang, _) in LANGUAGES.items() if ext != ".js"
-}
+_LANG_BY_EXT: dict[str, str] = {ext: lang for ext, lang in LANGUAGE_BY_SUFFIX.items() if ext != ".js"}
 
 _GRAPH_BUILD_WALL_BUDGET_S = 5.0
 
@@ -79,6 +73,27 @@ def _resolve_import(import_str: str, file: str) -> list[str]:
     return [(base_rel + "/" + c) if base_rel else c for c in candidates]
 
 
+def _file_imports(repo_root: Path, file: str) -> tuple[str, ...] | None:
+    """Imports of a supported, readable *file*; None when it cannot be indexed."""
+    lang_id = _LANG_BY_EXT.get(PurePosixPath(file).suffix.lower())
+    if lang_id is None:
+        return None
+    try:
+        source = (repo_root / file).read_bytes()
+    except OSError:
+        return None
+    index = file_index(lang_id, source)
+    return None if index is None else index.imports
+
+
+def direct_import_paths(repo: Path, changed_file: str) -> list[str]:
+    """Candidate repository paths for every direct import of a confined *changed_file*."""
+    if not git_observed_path_is_confined(repo, changed_file):
+        return []
+    imports = _file_imports(repo, changed_file) or ()
+    return [candidate for imp in imports for candidate in _resolve_import(imp, changed_file)]
+
+
 def build_import_graph_with_status(
     changed_files: list[str], repo_root: Path
 ) -> tuple[dict[str, set[str]], bool]:
@@ -97,24 +112,10 @@ def build_import_graph_with_status(
         if time.monotonic() > deadline:
             complete = False
             break
-        lang_id = _LANG_BY_EXT.get(PurePosixPath(file).suffix.lower())
-        if lang_id is None:
+        imports = _file_imports(repo_root, file)
+        if imports is None:
             complete = False
             continue
-        parser = get_parser(lang_id)
-        if parser is None:
-            complete = False
-            continue
-        query = _query_for_language(lang_id)
-        if query is None:
-            complete = False
-            continue
-        try:
-            source = (repo_root / file).read_bytes()
-        except Exception:
-            complete = False
-            continue
-        imports = extract_imports(parser, source, query)
         for imp in imports:
             for candidate in _resolve_import(imp, file):
                 if candidate in changed:

@@ -48,7 +48,7 @@ from daydream.prompt_budget import (
     prepare_sanctioned_inputs,
     sanctioned_transport_for,
 )
-from daydream.review_budget import BudgetLedger, StopRecord, review_deadline
+from daydream.review_budget import BudgetLedger, StopRecord
 from daydream.run_session import Stop
 from daydream.run_spec import DiagramOnlyMode
 from daydream.ui import print_error, print_info, print_warning
@@ -430,7 +430,7 @@ async def _run_diagram_step(ctx: DeepRun, *, phase: "PhaseScopeHandle") -> Stop 
     from daydream.system1_clients import resolve_system1_client
 
     if eligibility.force == "auto" and eligibility.eligible_kinds() and (s1_client := resolve_system1_client()):
-        from daydream.review_system1 import apply_system1_diagram_gate
+        from daydream.deep.diagram_system1 import apply_system1_diagram_gate
 
         eligibility = await apply_system1_diagram_gate(
             eligibility,
@@ -459,10 +459,10 @@ async def _run_diagram_step(ctx: DeepRun, *, phase: "PhaseScopeHandle") -> Stop 
         # tasks cannot interleave inside one lookup.
         symbols = RepoSymbols(target_dir)
         limiter = anyio.CapacityLimiter(effective_fanout_concurrency(2, backend))
-        deadline = review_deadline(discovery=False)
+        deadline = ctx.deadline
         profile = ctx.session.profile
         if deadline is not None and profile.source_kind == "default":
-            from daydream.committed_review import _FINALIZATION_S
+            from daydream.review_scheduler import FINALIZATION_S as _FINALIZATION_S
 
             pipeline = profile.profile.pipeline
             # A scaled review's window can reach this deadline; diagrams keep what an unscaled review leaves them.

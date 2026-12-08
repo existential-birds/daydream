@@ -330,9 +330,9 @@ def silence_module_console(monkeypatch: pytest.MonkeyPatch, module: str, *, keep
         if not name.startswith("print_") or name in keep:
             continue
         if callable(getattr(mod, name, None)):
-            monkeypatch.setattr(f"{module}.{name}", lambda *a, **kw: None)
+            monkeypatch.setattr(f"{module}.{name}", lambda *a, **_kw: None)
     if "console" not in keep and hasattr(getattr(mod, "console", None), "print"):
-        monkeypatch.setattr(f"{module}.console", type("C", (), {"print": lambda *a, **kw: None})())
+        monkeypatch.setattr(f"{module}.console", type("C", (), {"print": lambda *a, **_kw: None})())
 
 
 @pytest.fixture

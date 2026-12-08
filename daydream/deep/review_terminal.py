@@ -12,6 +12,7 @@ import jsonschema
 
 from daydream.agent import console
 from daydream.artifacts.models import ArtifactSourceUnavailableError
+from daydream.committed_review_model import SealedReview, head_line
 from daydream.deep.artifacts import DeepArtifact
 from daydream.deep.review_state import DeepRun, TerminalReview
 from daydream.evidence.lifecycle import phase_scope
@@ -29,13 +30,15 @@ from daydream.git.repo import GitRepo
 from daydream.json_utils import atomic_write_bytes, atomic_write_json, validate_json_schema
 from daydream.phases.schemas import MERGED_ITEMS_SCHEMA
 from daydream.repository_paths import git_observed_path_is_confined
-from daydream.review_budget import ReasonCode, StopRecord, render_review_warnings, review_warnings
+from daydream.review_budget import ReasonCode, StopRecord
 from daydream.review_publish.models import PRInfo, ReviewFinding, live_usage, render_run_info
-from daydream.review_result import FinalizedReview, validate_terminal_result
+from daydream.review_result import FinalizedReview, render_review_warnings, review_warnings, validate_terminal_result
 from daydream.run_context import current_run_context, resolve_run_context
 from daydream.ui import print_error, print_info, print_success, print_warning
 
 if TYPE_CHECKING:
+    from daydream.review_output import ReviewContext
+    from daydream.review_result import AnalyzedSubject
     from daydream.workspace import WorkContext
 
 # MERGED_ITEMS_SCHEMA relaxed for canonical records that a filter_findings hook may rewrite.
@@ -62,10 +65,9 @@ def _load_canonical_items(repo: Path, path: Path) -> list[dict[str, Any]]:
     return items
 
 
-def refresh_review_report(ctx: DeepRun, *, no_diff: bool = False) -> dict[str, Any]:
+def refresh_review_report(ctx: DeepRun, *, no_diff: bool = False) -> ReviewContext:
     """Refresh presentation after authorized work without refreezing or republishing review authority."""
     from daydream.artifacts.session import review_output_path_for
-    from daydream.committed_review_output import render_change_summary_section
     from daydream.deep.render import (
         insert_change_summary_section,
         insert_diagrams_section,
@@ -73,12 +75,13 @@ def refresh_review_report(ctx: DeepRun, *, no_diff: bool = False) -> dict[str, A
         render_report,
     )
     from daydream.deep.report_context import REPORT_CONTEXT, collect_report_context
+    from daydream.review_output import render_change_summary_section
 
     terminal, dd = ctx.review.terminal, ctx.input.dd
     assert terminal is not None
     result, items = terminal.result, terminal.items
-    context = collect_report_context(dd, result, author_unavailable=ctx.review.author_context_unavailable)
-    atomic_write_json(dd / REPORT_CONTEXT, context)
+    context = collect_report_context(dd, author_unavailable=ctx.review.author_context_unavailable)
+    atomic_write_json(dd / REPORT_CONTEXT, context.model_dump(mode="json"))
     deep_report = DeepArtifact.MERGED_REPORT.at(dd)
     # The current deep report is the only source of report sections. The routed
     # canonical path can still contain a previous run's detached public report.
@@ -153,31 +156,31 @@ def _author_description(ctx: DeepRun) -> str | None:
     return description if description and description.strip() else None
 
 
-async def plan_committed_review(
-    ctx: DeepRun, *, run_id: str, revision: dict[str, Any], index_path: Path, files: list[str], started: float,
-) -> None:
+async def plan_committed_review(ctx: DeepRun, *, run_id: str, subject: AnalyzedSubject, started: float) -> None:
     """Plan the run's only reviewer on the flow's own workspace, session and backends, before any model work."""
-    from daydream import committed_review
+    from daydream import review_planning
+    from daydream.review_scheduler import ReviewChange, ReviewPlan
 
     session = ctx.session
-    settings = committed_review.review_settings(session.profile)
+    settings = review_planning.review_settings(session.profile)
     description = _author_description(ctx)
     backends = {}
     # A bound review context stays on its adapter instance, so the reviewer never shares one with a later phase.
     reviewers = replace(session, backends=session.backends.fresh())
-    for kind, phase in committed_review.REVIEW_PHASES:
+    for kind, phase in review_planning.REVIEW_PHASES:
         backends[kind] = reviewers.backend_for(phase)
-        committed_review.bind_native_context(
+        review_planning.bind_native_context(
             settings, kind, phase, session.models.backend(phase), backends[kind], session.work.source)
-    await committed_review.bind_optional_fast_backends(session.models, settings, backends, session.work.source)
-    ctx.review.program = await committed_review.plan_review(
-        session.profile, session.work, backends, settings, run_id=run_id, revision=revision,
-        diff_path=ctx.input.diff_path, index_path=index_path, files=files, started=started,
+    await review_planning.bind_optional_fast_backends(session.models, settings, backends, session.work.source)
+    requested = frozenset(name for name, on in (("change_summary", session.change_summary), ("risk", session.risk))
+                          if on)
+    ctx.review.program = await review_planning.plan_review(session.profile, session.work, backends, settings,
+                                                           ReviewPlan(
+        run_id=run_id, subject=subject, started=started, requested=requested, change=ReviewChange(
+            ctx.input.diff_path, list(ctx.input.changed_files), (ctx.input.graph.edges, ctx.input.graph.complete),
+            session.work.reviewed_worktree),
         # Captured untrusted author context: never authoritative over a claim.
-        historical_context=None if description is None else {"context": description},
-        import_graph=ctx.input.graph.edges, import_graph_complete=ctx.input.graph.complete,
-        change_summary=session.change_summary, risk=session.risk,
-    )
+        historical_context=None if description is None else {"context": description}))
 
 
 async def _step_committed_review(ctx: DeepRun) -> None:
@@ -188,7 +191,7 @@ async def _step_committed_review(ctx: DeepRun) -> None:
 
     def publish_items() -> None:
         # Every consumer reads the line as a head line, so a location only the old side has carries none.
-        items = [{**committed_finding_item(finding), "line": program.review.head_line(finding)}
+        items = [{**committed_finding_item(finding), "line": head_line(finding)}
                  for finding in program.review.findings()]
         atomic_write_json(ctx.input.items_file, {"items": items if filter_findings is None else filter_findings(items)})
 
@@ -215,26 +218,39 @@ def _deliver_finalized_review(result: dict[str, Any], items: list[dict[str, Any]
         handler(FinalizedReview(copy.deepcopy(result), copy.deepcopy(items), usage, copy.deepcopy(summary or {})))
 
 
+def _print_outcome(sealed: SealedReview, delivered: int) -> None:
+    from daydream.review_output import allowance_sentence, confidence_sentence, risk_sentence
+
+    result, confirmed = sealed.terminal_result, len(sealed.findings)
+    outcome = (f"Review {result.analysis_state}: {delivered or 'no'} confirmed "
+               f"finding{'' if delivered == 1 else 's'}"
+               + ("." if delivered == confirmed else f" delivered (the reviewer confirmed {confirmed})."))
+    confidence_note = confidence_sentence(sealed.confidence, detail=False)
+    risk_note = risk_sentence(sealed.risk, detail=False)
+    notes = f"{confidence_note} {risk_note}" if risk_note else confidence_note
+    if result.analysis_state == "complete":
+        print_info(console, f"{outcome} {notes}")
+        return
+    reasons = [str(code) for code in result.reason_codes]
+    unfinished = "; ".join(review_warnings(result.model_dump(mode="json"))) or ", ".join(reasons)
+    allowance = allowance_sentence(reasons, str)
+    print_warning(console, f"{outcome} Not finished: {unfinished}." + (f" {allowance}" if allowance else "")
+                  + f" {notes}")
+
+
 def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | None = None) -> int:
     """Seal validated coverage and findings once, without dispatching a model.
 
     A failed pipeline is retained as run-wide unfinished evidence. A filter_findings hook
     may have rewritten the canonical items; an unusable projection fails the analysis.
     """
-    from daydream.committed_review_output import (
-        allowance_sentence,
-        confidence_sentence,
-        risk_sentence,
-        write_committed_review_output,
-    )
-    from daydream.committed_review_summary import build_review_summary
+    from daydream.review_output import build_review_summary, write_committed_review_output
 
     program, dd = ctx.review.program, ctx.input.dd
     assert program is not None
-    coverage = program.review.coverage
-    no_diff = not program.review.assignments
+    no_diff = not program.review.targets
     if pipeline_state == "failed":
-        program.fail(stop or StopRecord(ReasonCode.UNEXPECTED_ANALYSIS_FAILURE, "pipeline"))
+        program.fail(stop or StopRecord(code=ReasonCode.UNEXPECTED_ANALYSIS_FAILURE, owner="pipeline"))
     items: list[dict[str, Any]] = []
     projection_valid = no_diff
     path = ctx.input.items_file
@@ -246,24 +262,12 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
         except (OSError, ValueError, RecursionError, jsonschema.ValidationError) as exc:
             print_warning(console, f"Cannot validate terminal findings: {type(exc).__name__}")
     sealed = program.seal(projection_valid=projection_valid)
-    result = sealed["terminal_result"]
-    if "source_integrity" in {entry["assignment"] for entry in sealed["execution"]}:
+    result = sealed.terminal_result.model_dump(mode="json")
+    if program.integrity_failed:
         print_warning(console, 'Captured source integrity failed; rerun the review.')
-    atomic_write_json(DeepArtifact.REVIEW_COVERAGE.at(dd), coverage.to_dict())
-    delivered, confirmed = len(items), len(sealed["findings"])
-    outcome = (f"Review {result['analysis_state']}: {delivered or 'no'} confirmed "
-               f"finding{'' if delivered == 1 else 's'}"
-               + ("." if delivered == confirmed else f" delivered (the reviewer confirmed {confirmed})."))
-    confidence_note = confidence_sentence(sealed["confidence"], detail=False)
-    risk_note = risk_sentence(sealed["risk"], detail=False)
-    notes = f"{confidence_note} {risk_note}" if risk_note else confidence_note
-    if result["analysis_state"] == "complete":
-        print_info(console, f"{outcome} {notes}")
-    else:
-        unfinished = "; ".join(review_warnings(result)) or ", ".join(result["reason_codes"])
-        allowance = allowance_sentence(result["reason_codes"], str)
-        print_warning(console, f"{outcome} Not finished: {unfinished}."
-                      + (f" {allowance}" if allowance else "") + f" {notes}")
+    atomic_write_json(DeepArtifact.REVIEW_COVERAGE.at(dd), result)
+    delivered = len(items)
+    _print_outcome(sealed, delivered)
     # A cancelled run hands nothing over, to its embedder or to a poster: the published files hold the sealed result.
     handed_over = pipeline_state != "cancelled"
     summary = build_review_summary(sealed, models=ctx.session.models, recorder=get_current_recorder(),
@@ -273,12 +277,12 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
     write_committed_review_output(ctx.session.artifacts, sealed, report_path=DeepArtifact.MERGED_REPORT.at(dd),
                                   result_path=dd / "committed-review.json",
                                   summary=summary, summary_path=dd / "review-summary.json")
-    ctx.review.terminal = TerminalReview(result=result, items=items, confidence=sealed["confidence"],
-                                         risk=sealed["risk"], change_summary=sealed["change_summary"])
+    ctx.review.terminal = TerminalReview(result=result, items=items, confidence=sealed.confidence,
+                                         risk=sealed.risk, change_summary=sealed.change_summary)
     # Embedded evaluation consumes the same validated result as publication,
     # before optional rendering, without inventing a live GitHub PR target.
     if handed_over:
-        _deliver_finalized_review(result, items, summary=summary)
+        _deliver_finalized_review(result, items, summary=summary.model_dump(mode="json"))
     try:
         context = refresh_review_report(ctx, no_diff=no_diff)
     except (OSError, ValueError, TypeError, RecursionError, ArtifactSourceUnavailableError) as exc:
@@ -297,7 +301,8 @@ def finalize_review(ctx: DeepRun, pipeline_state: str, *, stop: StopRecord | Non
         write_findings_for, review_git(ctx.session.work), out, findings_from_items(items),
         run_info=render_run_info(live_usage()),
         review_warnings=review_warnings(result), diagrams=(ctx.review.diagrams or {}).get("payload"),
-        captured_pr=pr, terminal_result=result, snapshot_diff=ctx.input.snapshot_diff, review_context=context,
+        captured_pr=pr, terminal_result=result, snapshot_diff=ctx.input.snapshot_diff,
+        review_context=None if context is None else context.model_dump(mode="json"),
     )
     if ctx.session.artifacts is None:
         return write_findings(frozen_only=False) or failed

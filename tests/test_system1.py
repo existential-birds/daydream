@@ -2,38 +2,29 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import httpx
 import pytest
+from pydantic import ValidationError
 
-from daydream import committed_review, first_message_context
+from daydream import first_message_context
 from daydream.agent import Completed
 from daydream.backends import BackendCapabilities, BackendExecutionInput
-from daydream.committed_review import CommittedReviewRequest, bind_optional_fast_backends, run_committed_review
-from daydream.committed_review_model import (
-    HOST_SYSTEM1_CHALLENGE_WORK_ID,
-    host_decision,
-    is_valid_system1_triaged,
-    planned_work_id,
-    unrated_risk,
-    validate_committed_result,
-)
+from daydream.committed_review import CommittedReviewRequest, run_committed_review
 from daydream.config import DEFAULT_SYSTEM1_MODEL, EFFORT_TIERS
 from daydream.dataset import LocalRecordStore
 from daydream.deep import diagram_steps
 from daydream.deep.artifacts import DeepArtifact
-from daydream.deep.detection import StackAssignment
+from daydream.deep.diagram_system1 import apply_system1_diagram_gate
 from daydream.deep.diagram_trigger import CandidateRoot, DiagramThresholds, Eligibility, KindDecision
 from daydream.deep.review_state import ImportGraph
-from daydream.diff_parser import write_hunk_index
 from daydream.eval.system1_calibration import (
     CalibrationReport,
     CrossAssignmentShadowCase,
@@ -54,44 +45,29 @@ from daydream.evidence.models import (
 )
 from daydream.evidence.recorder import EvidenceRecorder
 from daydream.first_message_context import extract_claim_enclosing_source, preinlined_claim_blocks
-from daydream.host_tools import HostToolEndpoint
 from daydream.hosted_review import UnsupportedHostedPolicy
 from daydream.improve import audit as improve_audit
 from daydream.improve.plan_index import load_rejections
 from daydream.improve.state import ImproveRun
+from daydream.improve.vet_triage import IMPROVE_VET_TRIAGE_QUESTIONS, triage_improve_vet_candidates
 from daydream.repo_config import RepoConfig
+from daydream.review_planning import bind_optional_fast_backends
 from daydream.review_profile import ResolvedProfile, build_default_profile
-from daydream.review_stage_inputs import CanonicalChange, StageInputFactory
 from daydream.review_system1 import (
-    BATCH_PAIR_COUPLING_QUESTIONS,
-    CLAIM_DUPLICATE_QUESTIONS,
-    CLAIM_TRIAGE_QUESTIONS,
-    CROSS_ASSIGNMENT_QUESTIONS,
     FAST_CHALLENGE_CALL_CAP,
-    HISTORICAL_CONTEXT_QUESTIONS,
-    IMPROVE_VET_TRIAGE_QUESTIONS,
-    MAX_BATCH_PAIR_CHECKS,
-    MAX_FOCUSED_CROSS_PAIRS,
     MAX_SUPPORTING_HINTS,
     PRIORITY_MAX_RISK,
-    REVIEW_CONFIDENCE_QUESTIONS,
-    REVIEW_RISK_QUESTIONS,
-    SUPPORTING_FILE_QUESTIONS,
-    TARGET_TRIAGE_QUESTIONS,
     UNSCORED_NEUTRAL_RISK,
     ChallengeTriagePlan,
     CrossAssignmentPlan,
     ReviewPrefetchHints,
     TargetTriage,
     allocate_weighted_calls,
-    apply_system1_diagram_gate,
     collect_supporting_candidates,
-    find_cross_batch_edges,
     prepare_challenge_triage,
     prepare_cross_assignment_plan,
     prepare_review_prefetch_hints,
     resolve_fast_phase_spec,
-    triage_improve_vet_candidates,
 )
 from daydream.run_session import BackendPool, RunSession
 from daydream.run_spec import (
@@ -103,10 +79,17 @@ from daydream.run_spec import (
     RunSpec,
 )
 from daydream.system1 import (
+    Abstained,
     ChoiceAnswer,
     ChoiceQuestion,
+    ClientConfig,
+    Decided,
     DecisionOutcome,
     DecisionQuestion,
+    FallbackError,
+    FastPhase,
+    FastTierConfig,
+    GateThresholds,
     NoulQuestion,
     RefusalAnswer,
     ScoreAnswer,
@@ -116,18 +99,35 @@ from daydream.system1 import (
     injection_detected,
     parse_decisions_response,
     path_is_hard_denied,
+    usable,
     with_injection_guard,
 )
+from daydream.system1_cross import MAX_BATCH_PAIR_CHECKS, MAX_FOCUSED_CROSS_PAIRS, find_cross_batch_edges
+from daydream.system1_questions import (
+    BATCH_PAIR_COUPLING_QUESTIONS,
+    CLAIM_DUPLICATE_QUESTIONS,
+    CLAIM_TRIAGE_QUESTIONS,
+    CROSS_ASSIGNMENT_QUESTIONS,
+    HISTORICAL_CONTEXT_QUESTIONS,
+    REVIEW_CONFIDENCE_QUESTIONS,
+    REVIEW_RISK_QUESTIONS,
+    SUPPORTING_FILE_QUESTIONS,
+    TARGET_TRIAGE_QUESTIONS,
+)
+from daydream.system1_triage import Escalate, FastPath
 from daydream.workspace import AuditWorkspace, WorkContext
-from tests.harness.backend import scripted_agent
 from tests.harness.dataset import run_record
 from tests.harness.fake_clock import ControlledCancelScopes, FakeClock
-from tests.harness.git_helpers import git, seed_feature_branch, work_context
+from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.record_projection import projection_run
+from tests.harness.review_agent import Hook, Reviewer, install, lookup
 from tests.harness.scripts import cli_main
 from tests.harness.specs import make_deep_run, make_session, make_spec
 from tests.harness.trajectory import read_trajectory
 from tests.test_deep_orchestrator import _profile_with_pipeline
+
+if TYPE_CHECKING:
+    from daydream.host_tools import HostToolBinding
 
 # --- Local System 1 test builders (wire-contract tests below keep literal JSON) ---
 
@@ -165,10 +165,12 @@ def _s1_503(_req: httpx.Request | None = None) -> httpx.Response:
     return httpx.Response(503, json={"error": {"message": "down"}})
 
 
-def _s1_client(handler: Callable[[httpx.Request], Any], **cfg_kwargs: Any) -> System1Client:
-    defaults: dict[str, Any] = {"enabled": True, "api_key": "k"}
-    defaults.update(cfg_kwargs)
-    return System1Client(System1Config(**defaults), transport=httpx.MockTransport(handler))
+def _s1_client(
+    handler: Callable[[httpx.Request], Any], *, gates: GateThresholds | None = None, **client: Any,
+) -> System1Client:
+    config = System1Config(client=ClientConfig(**{"enabled": True, "api_key": "k", **client}),
+                           gates=gates or GateThresholds())
+    return System1Client(config, transport=httpx.MockTransport(handler))
 
 
 def _patch_s1(monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], Any]) -> None:
@@ -255,230 +257,95 @@ def _work_ctx(repo: Path, run_id: str) -> WorkContext:
     )
 
 
-def _scripted_review_agent(
-    *,
-    defer_first_discovery: bool = False,
-    propose_claims_fn: Callable[[dict[str, str]], list[dict[str, Any]]] | None = None,
-    challenge_fn: Callable[[list[dict[str, Any]], Callable[[dict[str, Any]], dict[str, Any]]],
-                           tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
-    confidence_result: Any = ({"score": 3}, None, None),
-    confidence_exc: BaseException | None = None,
-    risk_result: Any = ({"level": "low"}, None, None),
-    risk_exc: BaseException | None = None,
-) -> tuple[list[dict[str, Any]], Any]:
-    dispatches: list[dict[str, Any]] = []
-
-    async def execute(backend: Any, _cwd: Path, prompt: str, **kwargs: Any) -> tuple[Any, None, str | None]:
-        if kwargs.get("host_tools") is None and "review confidence findings packet" in prompt.lower():
-            dispatches.append({
-                "kind": "confidence",
-                "read_only": kwargs.get("read_only"),
-                "prompt": prompt,
-                "system": kwargs.get("review_system_instructions"),
-            })
-            if confidence_exc is not None:
-                raise confidence_exc
-            out: tuple[Any, None, str | None] = confidence_result
-            return out
-        if kwargs.get("host_tools") is None and "review risk diff packet" in prompt.lower():
-            dispatches.append({
-                "kind": "risk",
-                "read_only": kwargs.get("read_only"),
-                "backend_model": getattr(backend, "model", None),
-                "prompt": prompt,
-                "system": kwargs.get("review_system_instructions"),
-            })
-            if risk_exc is not None:
-                raise risk_exc
-            risk_out: tuple[Any, None, str | None] = risk_result
-            return risk_out
-        token = prompt.split(" ", 1)[0]
-        assignment = json.loads(prompt.split("\n")[1].removeprefix(f"{token} Committed review assignment: "))
-        work = assignment["work"]
-        binding = kwargs["host_tools"]
-        lookup = binding.host_tools["review_source"].callback
-        targets = list(work["targets"]["ids"])
-        dispatches.append({
-            "kind": work["kind"],
-            "work_id": work["work_id"],
-            "targets": targets,
-            "claims": assignment["claims"],
-            "advisory_hints": work.get("advisory_hints"),
-            "profile_historical": assignment["profile"].get("historical_context"),
-            "allocation": kwargs["budget"].limit,
-            "backend_model": getattr(backend, "model", None),
-            "backend_effort": getattr(backend, "reasoning_effort", None),
-            "prompt": prompt,
-            "system": kwargs["review_system_instructions"],
-        })
-
-        def _submit(payload: dict[str, Any]) -> dict[str, Any]:
-            call_id = f"term-{binding.calls}"
-            binding.admit(call_id, "structured_output", payload, terminal=True)
-            submitted: dict[str, Any] = binding.submit(call_id, payload)
-            return submitted
-
-        async with binding.attempt(HostToolEndpoint):
-            if work["kind"] == "challenge":
-                if challenge_fn is not None:
-                    verdicts, claim_updates = challenge_fn(assignment["claims"], lookup)
-                else:
-                    verdicts = [{
-                        "uid": c["uid"],
-                        "revision": c["revision"],
-                        "verdict": "confirmed",
-                        "grounds": "Corroborated.",
-                        "evidence_refs": [],
-                    } for c in assignment["claims"]]
-                    claim_updates = []
-                accepted = _submit({"verdicts": verdicts, "claims": claim_updates})
-            elif work["kind"] == "cross_assignment":
-                accepted = _submit({"targets": [], "claims": []})
-            else:
-                defer = defer_first_discovery and work["work_id"] == "work:1"
-                decided_targets = targets[:1] if defer else targets
-                decisions = []
-                refs_by_file: dict[str, str] = {}
-                for target_id in decided_targets:
-                    fetched = lookup({"target_id": target_id, "path": None, "historical_context": None, "cursor": None})
-                    sid = fetched["target"]["source_options"][0]["source_id"]
-                    refs_by_file[fetched["target"]["file"]] = sid
-                    decisions.append({
-                        "target_id": target_id,
-                        "status": "reviewed",
-                        "reason": "Inspected.",
-                        "evidence_refs": [{"source_id": sid, "basis": "supplied_diff", "source_range": None}],
-                    })
-                claims = (
-                    propose_claims_fn(refs_by_file)
-                    if propose_claims_fn is not None and work["work_id"] == "work:1"
-                    else []
-                )
-                accepted = _submit({"targets": decisions, "claims": claims})
-            binding.native_settled = True
-        return accepted, None, None
-
-    return dispatches, execute
-
-
 # --- Core client, wire protocol, fail-open, and safety guards (#1969) ---
 
 
 def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCaptureFixture) -> None:
-    """Host env parsing defaults off, hides secrets from repr, degrades bad env vars, and validates constructors."""
+    """Host env nests settings, defaults off, hides the key, degrades invalid values, and bounds constructors."""
     default = System1Config.from_environment({})
-    assert default.enabled is False and default.model == DEFAULT_SYSTEM1_MODEL and default.api_key is None
+    assert default == System1Config() and default.enabled is False and default.model == DEFAULT_SYSTEM1_MODEL
 
     with caplog.at_level("WARNING"):
-        parsed = System1Config.from_environment({
+        degraded = System1Config.from_environment({
             "DAYDREAM_SYSTEM1_ENABLED": "true",
-            "DAYDREAM_SYSTEM1_MODEL": "typesafe/jev-1.13",
-            "DAYDREAM_SYSTEM1_ENDPOINT": "https://example.invalid/decisions",
-            "OPENROUTER_API_KEY": "sk-or-secret-token-value",
+            "OPENROUTER_API_KEY": " sk-or-secret-token-value ",
             "DAYDREAM_SYSTEM1_TIMEOUT_S": "not-a-float",
             "DAYDREAM_SYSTEM1_BATCH_TIMEOUT_S": "-2",
             "DAYDREAM_SYSTEM1_MAX_CONCURRENCY": "0",
-            "DAYDREAM_SYSTEM1_ZDR": "1",
             "DAYDREAM_SYSTEM1_DATA_COLLECTION": "invalid-policy",
+            "DAYDREAM_SYSTEM1_SKIP_THRESHOLD": "0.5",
+            "DAYDREAM_SYSTEM1_CROSS_FILE_MAX": "0.9",
+            "DAYDREAM_SYSTEM1_DIAGRAM_THRESHOLD": "1.0",
+            "DAYDREAM_SYSTEM1_MAX_REQUEST_TOKENS": "5",
         })
-    assert parsed.enabled is True and parsed.api_key == "sk-or-secret-token-value"
-    assert "sk-or-secret-token-value" not in repr(parsed)
-    assert parsed.zdr is True and parsed.data_collection is None
-    assert (parsed.timeout_s, parsed.batch_timeout_s, parsed.max_concurrency) == (5.0, 15.0, 8)
-    for snippet in (
-        "invalid DAYDREAM_SYSTEM1_TIMEOUT_S",
-        "non-positive DAYDREAM_SYSTEM1_BATCH_TIMEOUT_S",
-        "non-positive DAYDREAM_SYSTEM1_MAX_CONCURRENCY",
-        "invalid DAYDREAM_SYSTEM1_DATA_COLLECTION",
-    ):
-        assert snippet in caplog.text
+    assert degraded.enabled is True and degraded.client.api_key == "sk-or-secret-token-value"
+    assert "sk-or-secret" not in repr(degraded) and "sk-or-secret" not in str(degraded.model_dump())
+    assert degraded.client == ClientConfig(enabled=True, api_key="sk-or-secret-token-value")
+    assert degraded.gates == GateThresholds()
+    for env_var in ("TIMEOUT_S", "BATCH_TIMEOUT_S", "MAX_CONCURRENCY", "DATA_COLLECTION", "SKIP_THRESHOLD",
+                    "CROSS_FILE_MAX", "DIAGRAM_THRESHOLD"):
+        assert f"invalid DAYDREAM_SYSTEM1_{env_var}" in caplog.text
+    assert "MAX_REQUEST_TOKENS" not in caplog.text and "sk-or-secret" not in caplog.text
 
-    allow_cfg = System1Config.from_environment({
-        "DAYDREAM_SYSTEM1_DATA_COLLECTION": "deny",
-        "DAYDREAM_SYSTEM1_MAX_CONCURRENCY": "bad",
-    })
-    assert allow_cfg.data_collection == "deny" and allow_cfg.max_concurrency == 8
-    assert System1Config.from_environment({"DAYDREAM_SYSTEM1_DATA_COLLECTION": "allow"}).data_collection == "allow"
-
-    bad_configs: tuple[dict[str, Any], ...] = (
-        {"model": "   "},
-        {"endpoint": ""},
-        {"timeout_s": 0.0},
-        {"batch_timeout_s": float("nan")},
-        {"timeout_s": True},
-        {"max_concurrency": 0},
-        {"max_request_tokens": True},
-        {"data_collection": "other"},
-        {"skip_threshold": 0.5},
-        {"skip_threshold": 1.1},
-        {"skip_threshold": True},
-        {"cross_file_max": -0.01},
-        {"cross_file_max": 0.6},
-        {"cross_file_max": False},
-        {"claim_reject_threshold": 0.5},
-        {"claim_reject_threshold": 1.2},
-        {"local_challenge_search_max": -0.1},
-        {"local_challenge_search_max": 0.8},
-        {"cross_assignment_threshold": 0.0},
-        {"cross_assignment_threshold": 0.6},
-        {"diagram_min_probability": 0.0},
-        {"diagram_min_probability": 1.0},
-        {"improve_reject_threshold": 0.5},
-        {"improve_reject_threshold": 1.1},
-    )
-    for bad_kwargs in bad_configs:
-        with pytest.raises(ValueError):
-            System1Config(**bad_kwargs)
-
-    mode_cfg = System1Config.from_environment({
+    parsed = System1Config.from_environment({
         "DAYDREAM_SYSTEM1_ENABLED": "1",
+        "DAYDREAM_SYSTEM1_MODEL": "typesafe/jev-1.13",
+        "DAYDREAM_SYSTEM1_ENDPOINT": "https://example.invalid/decisions",
+        "DAYDREAM_SYSTEM1_TIMEOUT_S": "2.5",
+        "DAYDREAM_SYSTEM1_MAX_CONCURRENCY": "3",
+        "DAYDREAM_SYSTEM1_ZDR": "yes",
+        "DAYDREAM_SYSTEM1_DATA_COLLECTION": "DENY",
         "DAYDREAM_SYSTEM1_FAST_REVIEW_BACKEND": "pi",
         "DAYDREAM_SYSTEM1_FAST_REVIEW_MODEL": "fast-model",
-        "DAYDREAM_SYSTEM1_FAST_REVIEW_EFFORT": "low",
+        "DAYDREAM_SYSTEM1_FAST_ARBITER_EFFORT": "low",
         "DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL": "true",
         "DAYDREAM_SYSTEM1_SKIP_THRESHOLD": "0.97",
         "DAYDREAM_SYSTEM1_CROSS_FILE_MAX": "0.0",
         "DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS": "1",
         "DAYDREAM_SYSTEM1_CLAIM_REJECT_THRESHOLD": "0.96",
         "DAYDREAM_SYSTEM1_LOCAL_CHALLENGE_SEARCH_MAX": "0.12",
-        "DAYDREAM_SYSTEM1_FAST_ARBITER_BACKEND": "pi",
-        "DAYDREAM_SYSTEM1_FAST_ARBITER_MODEL": "fast-arbiter",
-        "DAYDREAM_SYSTEM1_FAST_ARBITER_EFFORT": "low",
-        "DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT": "true",
+        "DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT": "on",
         "DAYDREAM_SYSTEM1_CROSS_ASSIGNMENT_THRESHOLD": "0.12",
         "DAYDREAM_SYSTEM1_DIAGRAM_THRESHOLD": "0.9999995",
         "DAYDREAM_SYSTEM1_IMPROVE_PREFILTER": "1",
         "DAYDREAM_SYSTEM1_IMPROVE_REJECT_THRESHOLD": "0.93",
     })
-    assert (mode_cfg.fast_review_backend, mode_cfg.fast_review_model, mode_cfg.fast_review_effort) == (
-        "pi", "fast-model", "low",
+    assert parsed.model == "typesafe/jev-1.13" and parsed.client.endpoint == "https://example.invalid/decisions"
+    assert (parsed.client.timeout_s, parsed.client.max_concurrency, parsed.client.zdr) == (2.5, 3, True)
+    assert parsed.client.data_collection == "deny"
+    assert parsed.fast == FastTierConfig(review=FastPhase(backend="pi", model="fast-model"),
+                                         arbiter=FastPhase(effort="low"))
+    assert parsed.gates == GateThresholds(
+        skip_non_behavioral=True, skip_threshold=0.97, cross_file_max=0.0, fast_reject_claims=True,
+        claim_reject_threshold=0.96, local_challenge_search_max=0.12, gate_cross_assignment=True,
+        cross_assignment_threshold=0.12, diagram_min_probability=0.9999995, improve_prefilter=True,
+        improve_reject_threshold=0.93,
     )
-    assert (mode_cfg.fast_arbiter_backend, mode_cfg.fast_arbiter_model, mode_cfg.fast_arbiter_effort) == (
-        "pi", "fast-arbiter", "low",
+
+    invalid: tuple[tuple[type[ClientConfig | GateThresholds], dict[str, Any]], ...] = (
+        (ClientConfig, {"model": "   "}),
+        (ClientConfig, {"endpoint": ""}),
+        (ClientConfig, {"timeout_s": 0.0}),
+        (ClientConfig, {"batch_timeout_s": float("nan")}),
+        (ClientConfig, {"timeout_s": True}),
+        (ClientConfig, {"max_request_tokens": True}),
+        (ClientConfig, {"data_collection": "other"}),
+        (ClientConfig, {"unknown": 1}),
+        (GateThresholds, {"skip_threshold": 0.5}),
+        (GateThresholds, {"skip_threshold": True}),
+        (GateThresholds, {"cross_file_max": 0.6}),
+        (GateThresholds, {"local_challenge_search_max": -0.1}),
+        (GateThresholds, {"cross_assignment_threshold": 0.0}),
+        (GateThresholds, {"diagram_min_probability": 1.0}),
+        (GateThresholds, {"improve_reject_threshold": 1.1}),
     )
-    assert mode_cfg.skip_non_behavioral is True and mode_cfg.skip_threshold == pytest.approx(0.97)
-    assert mode_cfg.cross_file_max == pytest.approx(0.0)
-    assert mode_cfg.fast_reject_claims is True and mode_cfg.claim_reject_threshold == pytest.approx(0.96)
-    assert mode_cfg.local_challenge_search_max == pytest.approx(0.12)
-    assert mode_cfg.gate_cross_assignment is True and mode_cfg.cross_assignment_threshold == pytest.approx(0.12)
-    # Regression: open upper bound (0.0, 1.0) accepts 0.9999995 and rejects 1.0 consistently with __post_init__.
-    assert mode_cfg.diagram_min_probability == pytest.approx(0.9999995)
-    assert mode_cfg.improve_prefilter is True and mode_cfg.improve_reject_threshold == pytest.approx(0.93)
-
-    bad_mode_cfg = System1Config.from_environment({
-        "DAYDREAM_SYSTEM1_SKIP_THRESHOLD": "bad",
-        "DAYDREAM_SYSTEM1_CROSS_FILE_MAX": "0.9",
-        "DAYDREAM_SYSTEM1_DIAGRAM_THRESHOLD": "1.0",
-    })
-    assert bad_mode_cfg.skip_threshold == pytest.approx(0.98)
-    assert bad_mode_cfg.cross_file_max == pytest.approx(0.05)
-    assert bad_mode_cfg.diagram_min_probability == pytest.approx(0.40)
-
-    with pytest.raises(ValueError):
-        ChoiceQuestion(criteria={})
-    with pytest.raises(ValueError):
-        ChoiceQuestion(criteria={"": "blank key"})
-    with pytest.raises(ValueError):
+    for section, kwargs in invalid:
+        with pytest.raises(ValidationError):
+            section(**kwargs)
+    for criteria in ({"": "blank key"}, {1: "non-string key"}):
+        with pytest.raises(ValueError, match="non-empty string criterion"):
+            ChoiceQuestion(criteria=criteria)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="ordered criterion"):
         ScoreQuestion(criteria=[])
 
 
@@ -548,10 +415,9 @@ async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path
             phase=DaydreamPhase.CHALLENGE,
         )
 
-    assert outcome.ok is True and outcome.response is not None
+    assert isinstance(outcome, Decided)
     assert outcome.response.id == "gen-dec-1790015143-abc" and outcome.response.provider == "TypeSafe"
     assert outcome.noul("is_bug") == pytest.approx(0.96) and outcome.noul("team") is None
-    assert outcome.is_refused("is_bug") is False
     team = outcome.choice("team")
     assert isinstance(team, ChoiceAnswer) and team.choice == "payments" and team.confidence == pytest.approx(0.75)
     assert outcome.choice("is_bug") is None
@@ -568,11 +434,12 @@ async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path
         "is_bug": "noul", "team": "choice", "urgency": "score",
     }
 
-    assert fallback_cost_outcome.ok is True and fallback_cost_outcome.response is not None
+    # One refused question leaves the others usable; pricing falls back to the model table when cost is absent.
+    assert isinstance(fallback_cost_outcome, Decided)
     assert fallback_cost_outcome.response.usage.cached_tokens == 200
     assert fallback_cost_outcome.response.usage.cost_usd == pytest.approx(1000 * 0.042 / 1_000_000)
     assert isinstance(fallback_cost_outcome.response.answers["refused_q"], RefusalAnswer)
-    assert fallback_cost_outcome.is_refused("refused_q") is True and fallback_cost_outcome.noul("refused_q") is None
+    assert fallback_cost_outcome.noul("refused_q") is None and fallback_cost_outcome.noul("is_bug") == 0.25
 
     review_share = recorder.usage.phases[DaydreamPhase.REVIEW.value].usage()
     challenge_share = recorder.usage.phases[DaydreamPhase.CHALLENGE.value].usage()
@@ -582,12 +449,9 @@ async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path
     assert challenge_share["cost_usd"] == pytest.approx(0.000042)
 
 
-async def test_system1_context_ceilings_fail_open_and_cancellation() -> None:
-    """Context limits and HTTP/transport/timeout/JSON/URL failures fail open; CancelledError propagates."""
+async def test_system1_fail_open_budgets_and_cancellation() -> None:
+    """Operational failures fail open with a typed reason; budgets clamp; host cancellation propagates."""
     q = {"flag": NoulQuestion(instructions="Check")}
-    with pytest.raises(ValueError, match="at least one"):
-        await System1Client(System1Config(enabled=True, api_key="k")).evaluate("s", {})
-
     called = 0
 
     def counting_handler(_request: httpx.Request) -> httpx.Response:
@@ -595,107 +459,91 @@ async def test_system1_context_ceilings_fail_open_and_cancellation() -> None:
         called += 1
         return httpx.Response(200, json={})
 
-    disabled = await _s1_client(counting_handler, enabled=False).evaluate("s", q)
-    assert disabled.ok is False and disabled.fallback_reason == "disabled"
-    assert (disabled.noul("flag"), disabled.choice("flag"), disabled.score("flag"), disabled.is_refused("flag")) == (
-        None, None, None, False,
-    )
-    no_key = await _s1_client(counting_handler, api_key=None).evaluate("s", q)
-    assert no_key.ok is False and no_key.fallback_reason == "missing_api_key"
+    with pytest.raises(ValueError, match="at least one"):
+        await _s1_client(counting_handler).evaluate("s", {})
+    assert await _s1_client(counting_handler, enabled=False).evaluate("s", q) == FallbackError("disabled")
+    assert await _s1_client(counting_handler, api_key=None).evaluate_many([("a", q)]) == [
+        FallbackError("missing_api_key"),
+    ]
+    assert await _s1_client(counting_handler).evaluate_many([]) == []
 
     # Both per-question and total-request context limits fail open before touching transport.
     tight_client = _s1_client(counting_handler, max_request_tokens=100, max_question_tokens=40)
-    assert (await tight_client.evaluate("x" * 200, q)).fallback_reason == "context_limit"
+    assert await tight_client.evaluate("x" * 200, q) == FallbackError("context_limit")
     many_q = {f"q{i}": NoulQuestion(instructions="a" * 60) for i in range(6)}
-    assert (await tight_client.evaluate("ok", many_q)).fallback_reason == "context_limit"
+    assert await tight_client.evaluate("ok", many_q) == FallbackError("context_limit")
     assert called == 0
 
-    assert (await System1Client(System1Config(enabled=True, api_key="k")).evaluate(
-        "s", q, timeout_override_s=0.0,
-    )).fallback_reason == "timeout"
-
-    # HTTP 429, ConnectError, httpx.ReadTimeout, InvalidURL, anyio timeout, non-JSON 200, malformed JSON.
-    res_http = await _s1_client(lambda _r: httpx.Response(429, json={"error": {"code": 429}})).evaluate("s", q)
-    assert res_http.ok is False and res_http.fallback_reason == "http_error"
+    # The remaining-budget clamp disables an expired client and shortens both deadlines of a short one.
+    budget_client = _s1_client(counting_handler, timeout_s=4.0, batch_timeout_s=12.0)
+    assert budget_client.with_remaining_budget(0.0) is None
+    assert budget_client.with_remaining_budget(None) is budget_client
+    assert budget_client.with_remaining_budget(12.0) is budget_client
+    clamped = budget_client.with_remaining_budget(3.0)
+    assert clamped is not None
+    assert (clamped.config.client.timeout_s, clamped.config.client.batch_timeout_s) == (3.0, 3.0)
+    assert clamped.config.client.api_key == "k"
+    assert _s1_client(counting_handler, enabled=False).with_remaining_budget() is None
 
     def conn_error(req: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("offline", request=req)
 
-    assert (await _s1_client(conn_error).evaluate("s", q)).fallback_reason == "transport_error"
-
     def read_timeout(req: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("slow read", request=req)
 
-    assert (await _s1_client(read_timeout).evaluate("s", q)).fallback_reason == "timeout"
+    failures: tuple[tuple[System1Client, str], ...] = (
+        (_s1_client(lambda _r: httpx.Response(429, json={"error": {"code": 429}})), "http_error"),
+        (_s1_client(conn_error), "transport_error"),
+        (_s1_client(read_timeout), "timeout"),
+        (System1Client(System1Config(client=ClientConfig(enabled=True, api_key="k", endpoint="://bad-url"))),
+         "transport_error"),
+        (_s1_client(lambda _r: httpx.Response(200, text="<html>Bad Gateway</html>")), "malformed_response"),
+        (_s1_client(lambda _r: httpx.Response(200, json={"model": "x", "answers": {}, "usage": {}})),
+         "malformed_response"),
+    )
+    for failing_client, reason in failures:
+        outcome = await failing_client.evaluate("s", q)
+        assert isinstance(outcome, FallbackError) and outcome.reason == reason
 
-    bad_url_client = System1Client(System1Config(enabled=True, api_key="k", endpoint="://bad-url"))
-    assert (await bad_url_client.evaluate("s", q)).fallback_reason == "transport_error"
-
-    res_html = await _s1_client(lambda _r: httpx.Response(200, text="<html>Bad Gateway</html>")).evaluate("s", q)
-    assert res_html.ok is False and res_html.fallback_reason == "malformed_response"
-
-    res_bad = await _s1_client(
-        lambda _r: httpx.Response(200, json={"model": "x", "answers": {}, "usage": {}}),
-    ).evaluate("s", q)
-    assert res_bad.ok is False and res_bad.fallback_reason == "malformed_response"
-
+    # Host cancellation during an in-flight request propagates instead of failing open.
     async def cancel_handler(_req: httpx.Request) -> httpx.Response:
-        raise asyncio.CancelledError
+        scope.cancel()
+        await anyio.sleep_forever()
+        raise AssertionError  # pragma: no cover
 
-    with pytest.raises(asyncio.CancelledError):
+    with anyio.CancelScope() as scope:
         await _s1_client(cancel_handler).evaluate("s", q)
+        pytest.fail("cancellation must propagate through the fail-open client")
+    assert scope.cancelled_caught
 
 
 @pytest.mark.parametrize(
-    ("payload", "questions", "match"),
+    ("payload", "question", "match"),
     [
-        ("not-a-dict", {"q": NoulQuestion()}, "JSON object"),
-        ({"model": "", "answers": {}, "usage": {}}, {"q": NoulQuestion()}, "non-empty model"),
-        ({"model": "m", "answers": "bad", "usage": {}}, {"q": NoulQuestion()}, "answers object"),
-        ({"model": "m", "answers": {}, "usage": {}}, {"q": NoulQuestion()}, "missing requested answer"),
-        ({"model": "m", "answers": {"q": "bad"}, "usage": {}}, {"q": NoulQuestion()}, "must be an object"),
-        ({"model": "m", "answers": {"q": {"type": "choice"}}, "usage": {}},
-         {"q": NoulQuestion()}, "expected type 'noul'"),
-        ({"model": "m", "answers": {"q": {"type": "noul", "noul": True}}, "usage": {}},
-         {"q": NoulQuestion()}, "number"),
-        ({"model": "m", "answers": {"q": {"type": "noul", "noul": 1.5}}, "usage": {}},
-         {"q": NoulQuestion()}, r"\[0, 1\]"),
-        ({"model": "m", "answers": {"q": {"type": "noul", "noul": float("nan")}}, "usage": {}},
-         {"q": NoulQuestion()}, "finite"),
-        ({"model": "m", "answers": {"q": {"type": "noul"}}, "usage": {}},
-         {"q": ChoiceQuestion(criteria={"a": "A"})}, "expected type 'choice'"),
-        ({"model": "m", "answers": {"q": {"type": "choice", "choice": "z"}}, "usage": {}},
-         {"q": ChoiceQuestion(criteria={"a": "A"})}, "declared criterion"),
-        ({"model": "m", "answers": {"q": {"type": "choice", "choice": "a", "probabilities": "bad"}}, "usage": {}},
-         {"q": ChoiceQuestion(criteria={"a": "A"})}, "must be an object"),
-        ({"model": "m", "answers": {"q": {"type": "noul"}}, "usage": {}},
-         {"q": ScoreQuestion(criteria=["0", "1"])}, "expected type 'score'"),
-        ({"model": "m", "answers": {"q": {"type": "score", "score": 0.5, "legend": "bad"}}, "usage": {}},
-         {"q": ScoreQuestion(criteria=["0", "1"])}, "legend must be an object"),
-        ({"model": "m", "answers": {"q": {"type": "noul", "noul": 0.5}}, "usage": "bad"},
-         {"q": NoulQuestion()}, "usage must be an object"),
-        ({"model": "m", "answers": {"q": {"type": "noul", "noul": 0.5}},
-          "usage": {"input_tokens": -1, "output_tokens": 0}}, {"q": NoulQuestion()}, "non-negative integer"),
-        ({"model": "m", "answers": {"q": {"type": "noul", "noul": 0.5}},
-          "usage": {"input_tokens": 1, "output_tokens": 0, "cost": -0.1}}, {"q": NoulQuestion()}, "non-negative"),
+        ("not-a-dict", NoulQuestion(), "DecisionResponse"),
+        ({"model": " ", "answers": {}, "usage": {"input_tokens": 1, "output_tokens": 0}}, NoulQuestion(), "model"),
+        ({"model": "m", "answers": {}, "usage": {"input_tokens": 1, "output_tokens": 0}}, NoulQuestion(),
+         "expected NoulAnswer or refusal, got None"),
+        ({"model": "m", "answers": {"q": {"type": "noul", "noul": 0.5}}, "usage": {"input_tokens": 1,
+          "output_tokens": 0}}, ChoiceQuestion(criteria={"a": "A"}), "expected ChoiceAnswer"),
+        ({"model": "m", "answers": {"q": {"type": "noul", "noul": True}}, "usage": {}}, NoulQuestion(), "noul"),
+        ({"model": "m", "answers": {"q": {"type": "noul", "noul": 1.5}}, "usage": {}}, NoulQuestion(), "less than"),
+        ({"model": "m", "answers": {"q": {"type": "choice", "choice": "z"}}, "usage": {"input_tokens": 1,
+          "output_tokens": 0}}, ChoiceQuestion(criteria={"a": "A"}), "declared criterion"),
+        ({"model": "m", "answers": {"q": {"type": "refusal"}}, "usage": {"input_tokens": -1, "output_tokens": 0}},
+         NoulQuestion(), "greater than or equal"),
     ],
 )
 def test_parse_decisions_response_rejects_malformed_payloads(
-    payload: Any, questions: dict[str, Any], match: str,
+    payload: Any, question: DecisionQuestion, match: str,
 ) -> None:
     with pytest.raises(ValueError, match=match):
-        parse_decisions_response(payload, questions, request_model=DEFAULT_SYSTEM1_MODEL, latency_s=0.01)
+        parse_decisions_response(payload, {"q": question}, request_model=DEFAULT_SYSTEM1_MODEL, latency_s=0.01)
 
 
 async def test_evaluate_many_preserves_order_and_enforces_batch_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     """Concurrent fan-out preserves ordering and times out lagging items without losing fast siblings."""
     q = {"flag": NoulQuestion()}
-    assert await System1Client(System1Config(enabled=True, api_key="k")).evaluate_many([]) == []
-    assert [o.fallback_reason for o in await System1Client(System1Config(enabled=False, api_key="k"))
-            .evaluate_many([("a", q)])] == ["disabled"]
-    assert [o.fallback_reason for o in await System1Client(System1Config(enabled=True, api_key=None))
-            .evaluate_many([("a", q)])] == ["missing_api_key"]
-
     fake_clock = FakeClock().install(monkeypatch)
     controlled = ControlledCancelScopes()
     seen_indices: list[int] = []
@@ -717,28 +565,29 @@ async def test_evaluate_many_preserves_order_and_enforces_batch_deadline(monkeyp
 
     client = _s1_client(handler, timeout_s=10.0, batch_timeout_s=5.0, max_concurrency=1)
     outcomes = await client.evaluate_many([({"idx": 0}, q), ({"idx": 1}, q), ({"idx": 2}, q)], record_usage=False)
-    assert len(outcomes) == 3
     assert seen_indices == [0, 1] and controlled.delays == [5.0, 4.0]
-    assert outcomes[0].ok is True and outcomes[0].noul("flag") == pytest.approx(0.0)
-    assert outcomes[1].ok is False and outcomes[1].fallback_reason == "timeout"
-    assert outcomes[2].ok is False and outcomes[2].fallback_reason == "timeout"
+    assert isinstance(outcomes[0], Decided) and outcomes[0].noul("flag") == pytest.approx(0.0)
+    assert [type(o) for o in outcomes[1:]] == [FallbackError, FallbackError]
+    assert all(o.reason == "timeout" for o in outcomes[1:] if isinstance(o, FallbackError))
 
 
-def test_safety_guards_injection_and_hard_deny_globs() -> None:
+async def test_safety_guards_injection_and_hard_deny_globs() -> None:
     """Injection guard fails closed on errors/refusals/high probs; hard-deny catches security-critical paths."""
     guarded = with_injection_guard({"ok": NoulQuestion()})
     assert "prompt_injection_attempt" in guarded
-    assert injection_detected(DecisionOutcome(ok=False, fallback_reason="timeout")) is True
+    failed = FallbackError("timeout")
+    assert injection_detected(failed) is True and usable(failed) is None
 
-    for answer_raw, expected in (({"type": "refusal"}, True), (_noul(0.8), True), (_noul(0.05), False)):
-        parsed = parse_decisions_response(
-            {"model": "m", "answers": {"prompt_injection_attempt": answer_raw},
-             "usage": {"input_tokens": 1, "output_tokens": 0}},
-            {"prompt_injection_attempt": guarded["prompt_injection_attempt"]},
-            request_model="m",
-            latency_s=0.01,
-        )
-        assert injection_detected(DecisionOutcome(ok=True, response=parsed)) is expected
+    async def _outcome(answers: dict[str, Any]) -> DecisionOutcome:
+        return await _s1_client(lambda _r: _s1_response(answers)).evaluate("s", guarded)
+
+    for guard_raw, expected in (({"type": "refusal"}, True), (_noul(0.8), True), (_noul(0.5), True),
+                                (_noul(0.05), False)):
+        outcome = await _outcome({"ok": _noul(0.3), "prompt_injection_attempt": guard_raw})
+        assert isinstance(outcome, Decided) and injection_detected(outcome) is expected
+        assert (usable(outcome) is None) is expected
+    abstained = await _outcome({"ok": {"type": "refusal"}, "prompt_injection_attempt": {"type": "refusal"}})
+    assert isinstance(abstained, Abstained) and injection_detected(abstained) and usable(abstained) is None
 
     for denied in (
         "src/auth/login.py",
@@ -778,7 +627,7 @@ def _seed_archived_run(run_dir: Path, *, run_id: str, decomposed: bool = True) -
             claim="x is zero", trigger="call charge()", consequence="ZeroDivisionError", grounds="line 1 sets x = 0",
         ),
         "disposition": "confirmed",
-        "work_id": "work:cross" if decomposed else "work:1",
+        "attempt_id": "attempt:cross" if decomposed else "attempt:1",
     }
     rejected_claim = {
         **_claim_record(
@@ -786,22 +635,24 @@ def _seed_archived_run(run_dir: Path, *, run_id: str, decomposed: bool = True) -
             claim="Word choice", trigger="read", consequence="none", grounds="stylistic",
         ),
         "disposition": "rejected",
-        "work_id": "work:1",
+        "attempt_id": "attempt:1",
     }
     unresolved_claim = {
         "uid": f"{run_id}:claim:3",
         "title": "Unresolved",
         "disposition": "unresolved",
-        "work_id": "work:1",
+        "attempt_id": "attempt:1",
         "payload": {"file": "src/billing.py", "line": 1, "severity": "medium"},
     }
     sealed = {
         "run_id": run_id,
         "claims": [confirmed_claim, rejected_claim, unresolved_claim],
         "findings": [confirmed_claim],
-        "work": [
-            {"work_id": "work:1", "kind": "discovery", "targets": ["README.md", "src/billing.py"]},
-            {"work_id": "work:cross", "kind": "cross_assignment", "targets": []},
+        "targets": [{"target_id": "README.md", "file": "README.md"},
+                    {"target_id": "src/billing.py#0", "file": "src/billing.py"}],
+        "attempts": [
+            {"attempt_id": "attempt:1", "kind": "discovery", "targets": ["README.md", "src/billing.py#0"]},
+            {"attempt_id": "attempt:cross", "kind": "cross_assignment", "targets": []},
         ],
         "settings": {"assignment_policy": {"decomposed": decomposed}},
     }
@@ -903,9 +754,8 @@ def test_shadow_calibration_runs_store_metrics_and_cli(
     unfin_dir = _seed_archived_run(inelig_root / "unfin", run_id="unfin", decomposed=True)
     unfin_json = json.loads((unfin_dir / "deep" / "committed-review.json").read_text(encoding="utf-8"))
     unfin_json["findings"] = []
-    unfin_json["terminal_result"] = {
-        "stack_outcomes": [{"target_decisions": [{"target_id": "README.md", "status": "not_reviewed"}]}],
-    }
+    unfin_json["decisions"] = {"README.md": {"status": "not_reviewed", "reason": "budget"},
+                               "src/billing.py#0": {"status": "reviewed", "reason": "read"}}
     (unfin_dir / "deep" / "committed-review.json").write_text(json.dumps(unfin_json), encoding="utf-8")
 
     edged_dir = _seed_archived_run(inelig_root / "edged", run_id="edged", decomposed=True)
@@ -1017,7 +867,7 @@ def test_shadow_calibration_runs_store_metrics_and_cli(
     assert empty_report.p50_latency_ms is None and empty_report.total_cost_usd is None
     assert empty_report.target_skip.brier_score is None and empty_report.target_skip.ece is None
     fallback_report = anyio.run(
-        run_shadow_calibration, dataset, System1Client(System1Config(enabled=False, api_key="k")),
+        run_shadow_calibration, dataset, _s1_client(_s1_503, enabled=False),
     )
     assert (
         fallback_report.fallback_calls,
@@ -1222,13 +1072,13 @@ async def test_prepare_review_prefetch_hints_ranking_and_fail_open(tmp_path: Pat
     assert await prepare_review_prefetch_hints(
         client=_s1_client(handler, enabled=False), repo=repo, target_diffs=target_diffs,
         groups=groups, historical_fields=historical,
-    ) == ReviewPrefetchHints.empty() and seen_calls == []
+    ) == ReviewPrefetchHints() and seen_calls == []
 
     active_client = _s1_client(handler, timeout_s=4.0, batch_timeout_s=12.0)
     assert await prepare_review_prefetch_hints(
         client=active_client, repo=repo, target_diffs=target_diffs,
         groups=groups, historical_fields=historical, remaining_s=0.0,
-    ) == ReviewPrefetchHints.empty() and seen_calls == []
+    ) == ReviewPrefetchHints() and seen_calls == []
 
     hints = await prepare_review_prefetch_hints(
         client=active_client, repo=repo, target_diffs=target_diffs, groups=groups,
@@ -1288,24 +1138,38 @@ async def test_mode1_weighted_allocation_fast_tier_routing_and_triage_rules(
         "README.md", "README.md", 0.2, "mechanical", p_non_behavioral=0.99, p_cross_file=0.01,
         model=DEFAULT_SYSTEM1_MODEL,
     )
-    low_ok = TargetTriage("util.py", "util.py", 1.1, "low", p_non_behavioral=0.99, p_cross_file=0.01)
-    high_risk = TargetTriage("core.py", "core.py", 3.5, "high_critical", p_non_behavioral=0.05, p_cross_file=0.8)
+    low_ok = TargetTriage("util.py", "util.py", 1.1, "low", p_non_behavioral=0.99, p_cross_file=0.01, model="m")
+    high_risk = TargetTriage("core.py", "core.py", 3.5, "high_critical", p_non_behavioral=0.05, p_cross_file=0.8,
+                             model="m")
     hard_denied = TargetTriage("auth/login.py", "auth/login.py", PRIORITY_MAX_RISK, "high_critical", hard_denied=True)
     injected = TargetTriage(
         "doc.md", "doc.md", 0.1, "mechanical", p_non_behavioral=0.99, p_cross_file=0.0, injection_flagged=True,
+        model="m",
     )
-    cross_file_high = TargetTriage("api.py", "api.py", 0.4, "mechanical", p_non_behavioral=0.99, p_cross_file=0.30)
+    cross_file_high = TargetTriage("api.py", "api.py", 0.4, "mechanical", p_non_behavioral=0.99, p_cross_file=0.30,
+                                   model="m")
+    unscored = TargetTriage("x.py", "x.py", UNSCORED_NEUTRAL_RISK, "medium", fallback=True)
+    denied_doc = TargetTriage("auth/readme.md", "auth/readme.md", 0.1, "mechanical", p_non_behavioral=0.99,
+                              p_cross_file=0.0, model="m")
 
-    assert mech_ok.qualifies_for_fast_tier() is True
-    assert mech_ok.qualifies_for_skip(skip_threshold=0.98, cross_file_max=0.05) is True
-    assert low_ok.qualifies_for_fast_tier() is True
-    assert low_ok.qualifies_for_skip(skip_threshold=0.98, cross_file_max=0.05) is False
-    for blocked in (high_risk, hard_denied, injected, cross_file_high):
+    # The skip fast path names every failed condition; a disabled gate still reports why it would escalate.
+    gates = GateThresholds(skip_non_behavioral=True)
+    assert mech_ok.skip_decision(gates) == FastPath(DEFAULT_SYSTEM1_MODEL, 0.99, 0.01, 0.98)
+    assert mech_ok.skip_decision(GateThresholds()) == Escalate(("gate_disabled",))
+    assert {triage.file_path: triage.skip_decision(gates) for triage in (
+        low_ok, high_risk, hard_denied, injected, cross_file_high, unscored, denied_doc,
+    )} == {
+        "util.py": Escalate(("risk_tier",)),
+        "core.py": Escalate(("below_threshold", "cross_file_above_max", "risk_tier")),
+        "auth/login.py": Escalate(("hard_denied", "p_missing", "risk_tier")),
+        "doc.md": Escalate(("injection_flagged",)),
+        "api.py": Escalate(("cross_file_above_max",)),
+        "x.py": Escalate(("fallback", "p_missing", "risk_tier")),
+        "auth/readme.md": Escalate(("hard_denied",)),
+    }
+    assert mech_ok.qualifies_for_fast_tier() is True and low_ok.qualifies_for_fast_tier() is True
+    for blocked in (high_risk, hard_denied, injected, cross_file_high, unscored):
         assert blocked.qualifies_for_fast_tier() is False
-        assert blocked.qualifies_for_skip(skip_threshold=0.98, cross_file_max=0.05) is False
-    assert TargetTriage(
-        "auth/readme.md", "auth/readme.md", 0.1, "mechanical", p_non_behavioral=0.99, p_cross_file=0.0,
-    ).qualifies_for_skip(skip_threshold=0.98, cross_file_max=0.05) is False
 
     hints = ReviewPrefetchHints(target_triages={"README.md": mech_ok, "util.py": low_ok, "core.py": high_risk})
     assert hints.is_fast_tier_group(("README.md", "util.py")) is True
@@ -1321,33 +1185,27 @@ async def test_mode1_weighted_allocation_fast_tier_routing_and_triage_rules(
         "review_fast": {"model": "toml-fast", "reasoning_effort": "low"},
         "arbiter_fast": {"model": "toml-arb-fast", "reasoning_effort": "low"},
     }}))
-    assert resolve_fast_phase_spec(base_cfg, System1Config(enabled=False), "review", hosted=False) is None
-    assert resolve_fast_phase_spec(base_cfg, System1Config(enabled=True), "review", hosted=False) == (
-        "pi", "toml-fast", "low",
-    )
-    assert resolve_fast_phase_spec(base_cfg, System1Config(enabled=True), "review", hosted=True) is None
+    def _cfg(review: FastPhase | None = None, arbiter: FastPhase | None = None) -> System1Config:
+        return System1Config(client=ClientConfig(enabled=True),
+                             fast=FastTierConfig(review=review or FastPhase(), arbiter=arbiter or FastPhase()))
+
+    assert resolve_fast_phase_spec(base_cfg, System1Config(), "review", hosted=False) is None
+    assert resolve_fast_phase_spec(base_cfg, _cfg(), "review", hosted=False) == ("pi", "toml-fast", "low")
+    assert resolve_fast_phase_spec(base_cfg, _cfg(), "review", hosted=True) is None
     assert resolve_fast_phase_spec(
-        base_cfg, System1Config(enabled=True, fast_review_model="env-fast", fast_review_effort="minimal"),
-        "review", hosted=True,
+        base_cfg, _cfg(FastPhase(model="env-fast", effort="minimal")), "review", hosted=True,
     ) == ("pi", "env-fast", "minimal")
-    assert resolve_fast_phase_spec(base_cfg, System1Config(enabled=True), "arbiter", hosted=False) == (
-        "pi", "toml-arb-fast", "low",
-    )
-    assert resolve_fast_phase_spec(base_cfg, System1Config(enabled=True), "arbiter", hosted=True) is None
+    assert resolve_fast_phase_spec(base_cfg, _cfg(), "arbiter", hosted=False) == ("pi", "toml-arb-fast", "low")
+    assert resolve_fast_phase_spec(base_cfg, _cfg(), "arbiter", hosted=True) is None
     assert resolve_fast_phase_spec(
-        base_cfg, System1Config(enabled=True, fast_review_backend="pi", fast_review_model="env-fast"),
-        "review", hosted=True,
+        base_cfg, _cfg(FastPhase(backend="pi", model="env-fast")), "review", hosted=True,
     ) == ("pi", "env-fast", None)
-    with pytest.raises(UnsupportedHostedPolicy, match="Hosted review supports only Pi"):
-        resolve_fast_phase_spec(
-            base_cfg, System1Config(enabled=True, fast_review_backend="claude", fast_review_model="claude-haiku"),
-            "review", hosted=True,
-        )
-    with pytest.raises(UnsupportedHostedPolicy, match="Hosted review supports only Pi"):
-        resolve_fast_phase_spec(
-            base_cfg, System1Config(enabled=True, fast_arbiter_backend="codex", fast_arbiter_model="gpt-5-mini"),
-            "arbiter", hosted=True,
-        )
+    for phase, fast_cfg in (
+        ("review", _cfg(review=FastPhase(backend="claude", model="claude-haiku"))),
+        ("arbiter", _cfg(arbiter=FastPhase(backend="codex", model="gpt-5-mini"))),
+    ):
+        with pytest.raises(UnsupportedHostedPolicy, match="Hosted review supports only Pi"):
+            resolve_fast_phase_spec(base_cfg, fast_cfg, phase, hosted=True)  # type: ignore[arg-type]
 
     # Hosted bind_optional_fast_backends rejects non-Pi fast overrides before constructing any backend.
     import daydream.backends as backends_mod
@@ -1372,18 +1230,8 @@ async def test_mode1_weighted_allocation_fast_tier_routing_and_triage_rules(
                 hosted_input=hosted_exec,
             )
 
-    valid_meta = {"model": DEFAULT_SYSTEM1_MODEL, "p_non_behavioral": 0.99, "p_cross_file": 0.01, "threshold": 0.98}
-    assert is_valid_system1_triaged(valid_meta, file_path="README.md") is True
-    assert is_valid_system1_triaged(valid_meta, file_path="auth/tokens.py") is False
-    assert is_valid_system1_triaged({**valid_meta, "p_non_behavioral": 0.95}, file_path="README.md") is False
-    assert is_valid_system1_triaged({**valid_meta, "extra": 1}, file_path="README.md") is False
-    assert is_valid_system1_triaged({**valid_meta, "model": ""}, file_path="README.md") is False
-    assert is_valid_system1_triaged({**valid_meta, "p_cross_file": True}, file_path="README.md") is False
-    with pytest.raises(ValueError, match="not host-decided"):
-        host_decision({"target_id": "a.py", "file": "a.py", "source_refs": []})
 
-
-# --- Challenge triage, import-graph batching, and cross-assignment unit rules (#1972, #1973) ---
+# --- Challenge triage and cross-assignment unit rules (#1972, #1973) ---
 
 
 async def test_challenge_triage_unit_rules_and_clustering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1444,24 +1292,38 @@ async def test_challenge_triage_unit_rules_and_clustering(tmp_path: Path, monkey
 
     client = _s1_client(handler)
     assert await prepare_challenge_triage(client=client, repo=repo, pending_claims=[], diff_by_file={}) == (
-        ChallengeTriagePlan.empty()
+        ChallengeTriagePlan()
     )
     assert await prepare_challenge_triage(
         client=client, repo=repo, pending_claims=claims, diff_by_file={}, remaining_s=0.0,
-    ) == ChallengeTriagePlan.empty()
+    ) == ChallengeTriagePlan()
 
     plan = await prepare_challenge_triage(
         client=client, repo=repo, pending_claims=claims, diff_by_file={"api.py": "@@ -1 +1 @@\n+x\n"},
     )
-    assert plan.triages["c1"].qualifies_for_fast_reject(reject_threshold=0.95, search_max=0.15) is True
-    assert plan.triages["c2"].qualifies_for_fast_reject(reject_threshold=0.95, search_max=0.15) is False
+    # Fast rejection is asymmetric and opt-in; the #2004 evidence rows name every failed condition.
+    gates = GateThresholds(fast_reject_claims=True)
+    assert plan.triages["c1"].reject_decision(gates) == FastPath(DEFAULT_SYSTEM1_MODEL, 0.98, 0.05, 0.95)
+    evidence = plan.evidence(gates)
+    assert json.loads(json.dumps(evidence))[0] == {
+        "uid": "c1", "revision": 1, "p_invalid": 0.98, "p_needs_repo_search": 0.05, "calibrated_severity": "low",
+        "injection_flagged": False, "fallback": False, "decision": "fast_reject", "reasons": [],
+    }
+    assert {row["uid"]: (row["decision"], row["reasons"]) for row in evidence[1:]} == {
+        "c2": ("escalate", ["below_threshold"]),
+        "c3": ("escalate", ["below_threshold", "needs_repo_search_above_max"]),
+        "c4": ("escalate", ["below_threshold", "needs_repo_search_above_max"]),
+        "c5": ("escalate", ["injection_flagged", "p_missing"]),
+        "c6": ("escalate", ["fallback", "p_missing"]),
+    }
+    assert plan.evidence(GateThresholds())[0]["reasons"] == ["gate_disabled"]
     assert plan.triages["c2"].qualifies_for_fast_challenge(search_max=0.15) is True
-    assert plan.triages["c3"].qualifies_for_fast_challenge(search_max=0.15) is False
-    for blocked_uid in ("c5", "c6"):
-        assert plan.triages[blocked_uid].qualifies_for_fast_reject(reject_threshold=0.95, search_max=0.15) is False
+    for blocked_uid in ("c3", "c5", "c6"):
         assert plan.triages[blocked_uid].qualifies_for_fast_challenge(search_max=0.15) is False
     assert plan.duplicate_clusters == (("c3", "c4"),)
-    assert plan.calibrated_severities() == {"c1": "low", "c2": "high", "c3": "high", "c4": "high"}
+    assert plan.calibrated_severities_by_revision() == {
+        ("c1", 1): "low", ("c2", 1): "high", ("c3", 1): "high", ("c4", 1): "high",
+    }
 
     groups = plan.plan_challenge_groups(
         {"c2": 1, "c3": 1, "c4": 1, "c5": 1, "c6": 1},
@@ -1478,8 +1340,8 @@ async def test_challenge_triage_unit_rules_and_clustering(tmp_path: Path, monkey
     # Revision-2 claims drop out of rev-1 fast routing, clusters, and calibrated severity hints.
     assert plan.is_fast_challenge_group({"c2": 1}, search_max=0.15) is True
     assert plan.is_fast_challenge_group({"c2": 2}, search_max=0.15) is False
-    assert plan.calibrated_severities({"c2": 1}) == {"c2": "high"}
-    assert plan.calibrated_severities({"c2": 2}) == {}
+    assert plan.work_advisory_hints({"c2": 1}) == {"calibrated_severity": {"c2": "high"}}
+    assert plan.work_advisory_hints({"c2": 2}) is None
     assert plan.work_advisory_hints({"c2": 2, "c3": 2, "c4": 1}) == {"calibrated_severity": {"c4": "high"}}
     rev2_groups = plan.plan_challenge_groups(
         {"c2": 2, "c3": 2, "c4": 1},
@@ -1512,62 +1374,8 @@ async def test_challenge_triage_unit_rules_and_clustering(tmp_path: Path, monkey
     assert fitting_groups == [{"c3": 1, "c4": 1}]
 
 
-async def test_import_graph_batching_and_cross_assignment_plan(tmp_path: Path) -> None:
-    """Import-graph batching co-locates coupled files deterministically without changing target inventory."""
-    import hashlib
-
-    from daydream.backends.pi import PiBackend
-    from daydream.git.repo import GitRepo
-
-    repo = tmp_path / "repo"
-    names = ["a.py", "b.py", "c.py", "d.py", "e.py", "f.py", "g.py", "h.py", "y.py", "z.py"]
-    seed_feature_branch(repo, base={n: "V = 1\n" for n in names}, feature={n: "V = 2\n" for n in names})
-    base, head = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
-    patch = GitRepo(repo).branch_diff(base, head)
-    inputs_dir = tmp_path / "inputs"
-    inputs_dir.mkdir()
-    diff_path = inputs_dir / "diff.patch"
-    diff_path.write_text(patch, encoding="utf-8")
-    revision = {"head_sha": head, "merge_base_sha": base, "diff_key": hashlib.sha256(patch.encode()).hexdigest()}
-    change = CanonicalChange.capture(diff_path, write_hunk_index(inputs_dir, patch))
-    backend = PiBackend(model="unexecuted")
-
-    plain = StageInputFactory(backend, work_context(repo, run_id="p"), StackAssignment("committed", names),
-                              change=change, revision=revision, read_only=True)
-    coupled = StageInputFactory(
-        backend, work_context(repo, run_id="c"), StackAssignment("committed", names),
-        change=change, revision=revision, read_only=True,
-        import_graph={"z.py": {"a.py"}, "y.py": {"e.py"}},
-    )
-    assert [p.assignment["target_id"] for p in coupled.parts] == [p.assignment["target_id"] for p in plain.parts]
-    assert planned_work_id(revision, [p.assignment for p in coupled.parts]) == planned_work_id(
-        revision, [p.assignment for p in plain.parts],
-    )
-    batch_sets = [{p["file"] for p in batch} for batch in coupled.assignment_batches]
-    assert all(len(b) <= 4 for b in batch_sets)
-    assert any({"a.py", "z.py"} <= b for b in batch_sets) and any({"e.py", "y.py"} <= b for b in batch_sets)
-
-    # Review.set_system1_calibrated_severities refuses mutation after seal().
-    sealed_review = committed_review.Review(plain, "seal-guard")
-    sealed_review.set_system1_calibrated_severities({("c1", 1): "high"})
-    sealed_review.seal(committed_review.review_settings(ResolvedProfile(build_default_profile(), "default")))
-    with pytest.raises(ValueError, match="Review is sealed"):
-        sealed_review.set_system1_calibrated_severities({("c1", 1): "low", ("c2", 1): "medium"})
-    assert sealed_review._system1_calibrated_severity == {("c1", 1): "high"}
-
-    # StageInputFactory._batches excludes a part only when system1_triaged metadata is valid.
-    first_part = plain.parts[0]
-    first_tid = first_part.assignment["target_id"]
-    first_part.assignment["system1_triaged"] = {
-        "model": DEFAULT_SYSTEM1_MODEL, "p_non_behavioral": 0.90, "p_cross_file": 0.01, "threshold": 0.98,
-    }
-    assert any(p["target_id"] == first_tid for batch in plain._batches() for p in batch)
-    first_part.assignment["system1_triaged"] = {
-        "model": DEFAULT_SYSTEM1_MODEL, "p_non_behavioral": 0.98004, "p_cross_file": 0.01, "threshold": 0.98003,
-    }
-    assert not any(p["target_id"] == first_tid for batch in plain._batches() for p in batch)
-    first_part.assignment.pop("system1_triaged")
-
+async def test_cross_assignment_plan_gate_ranking_and_pair_cap() -> None:
+    """The noop gate fails closed; known import edges rank first and cap the batch-pair calls."""
     assert find_cross_batch_edges([("a.py", "b.py"), ("c.py", "d.py"), ("e.py",)], {"c.py": {"a.py"}}) == {
         (0, 1): [("c.py", "a.py")],
     }
@@ -1607,7 +1415,7 @@ async def test_import_graph_batching_and_cross_assignment_plan(tmp_path: Path) -
     assert plan_decoupled.qualifies_for_noop(gate_enabled=True, threshold=0.10, unfinished_targets=1) is False
     assert plan_decoupled.qualifies_for_noop(gate_enabled=True, threshold=0.03, unfinished_targets=0) is False
     assert plan_decoupled.qualifies_for_noop(gate_enabled=True, threshold=0.10, unfinished_targets=0) is True
-    assert CrossAssignmentPlan.empty().work_advisory_hints() is None
+    assert CrossAssignmentPlan().work_advisory_hints() is None
 
     # Default (unverified/incomplete) import graph fails closed and blocks host noop even with zero edges.
     plan_incomplete = await prepare_cross_assignment_plan(
@@ -1644,723 +1452,384 @@ async def test_import_graph_batching_and_cross_assignment_plan(tmp_path: Path) -
     assert seen_pairs[0] == (5, 6)
 
 
-# --- End-to-end committed-review System 1 integration (#1970-#1973) ---
+# --- End-to-end committed-review System 1 integration (#1970-#1973, #2004, #2005) ---
 
 
-async def test_committed_review_system1_single_prefetch_and_challenge_end_to_end(
-    tmp_path: Path,
+def _review_agent(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    claims_fn: Callable[[dict[str, str]], list[dict[str, Any]]] | None = None,
+    verdicts_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+    defer_first_discovery: bool = False,
+    judges: dict[str, dict[str, Any]] | None = None,
+) -> Reviewer:
+    """Install a scripted reviewer: attempt:1 proposes *claims_fn*'s claims; ``judges`` overrides judge answers."""
+    def work(binding: HostToolBinding) -> dict[str, Any]:
+        assignment: dict[str, Any] = next(c["work"] for c in reviewer.calls if c["binding"] is binding)
+        return assignment
+
+    def discover(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+        if work(binding)["work"]["attempt_id"] != "attempt:1":
+            return value
+        decided = value["targets"][:1] if defer_first_discovery else value["targets"]
+        targets = [lookup(binding, t["target_id"]) for t in decided]
+        refs = {t["file"]: t["source_options"][-1]["source_id"] for t in targets}
+        return {"targets": decided, "claims": claims_fn(refs) if claims_fn is not None else []}
+
+    def challenge(binding: HostToolBinding, value: dict[str, Any], _: int) -> dict[str, Any]:
+        return {**value, "verdicts": verdicts_fn(work(binding)["claims"])} if verdicts_fn is not None else value
+
+    def answering(answer: dict[str, Any]) -> Hook:
+        return lambda _binding, _value, _before: answer
+
+    hooks: dict[str, Hook] = {"discovery": discover, "challenge": challenge}
+    hooks |= {label: answering(answer) for label, answer in (judges or {}).items()}
+    reviewer = Reviewer(claimed=lambda _file: False, hooks=hooks)
+    install(monkeypatch, reviewer)
+    return reviewer
+
+
+def _dispatches(reviewer: Reviewer) -> list[dict[str, Any]]:
+    """Each recorded dispatch's backend, allocation, prompts and, for review work, its assignment."""
+    rows = []
+    for call in reviewer.calls:
+        row = {"kind": call["kind"], "backend_model": call["backend"].model,
+               "backend_effort": call["backend"].reasoning_effort, "allocation": call["budget"].limit,
+               "prompt": call["prompt"], "system": call["review_system_instructions"]}
+        if (assignment := call["work"]) is not None:
+            row.update(attempt_id=assignment["work"]["attempt_id"], targets=assignment["work"]["targets"]["ids"],
+                       claims=assignment["claims"], advisory_hints=assignment["work"].get("advisory_hints"))
+        rows.append(row)
+    return rows
+
+
+def _claim(refs: dict[str, str], path: str, line: int, severity: str, title: str) -> dict[str, Any]:
+    return {"uid": "", "revision": 0, "title": title, "payload": {
+        "claim": f"{title}.", "trigger": "Call.", "consequence": "Fail.", "grounds": "Diff.", "file": path,
+        "line": line, "severity": severity,
+        "evidence_refs": [{"source_id": refs[path], "basis": "supplied_diff", "source_range": None}]}}
+
+
+def _trajectory(workspaces_root: Path, run_id: str) -> dict[str, Any]:
+    return read_trajectory(next(workspaces_root.rglob(f"{run_id}/**/{RUN_DOCUMENT_NAME}")))
+
+
+async def test_committed_review_system1_single_review_triage_routing_and_scorers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workspaces_root: Path,
 ) -> None:
-    """Single review: OFF baseline vs ON prefetch + challenge fast-reject, 2-tier routing, dupes, severity & billing."""
-    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "pi-agent"))
-    secret_author_prose = "UNIQUE_AUTHOR_INVARIANT_DO_NOT_LEAK_INTO_PROMPT"
+    """Prefetch orders and hints discovery; claim triage host-rejects only, records evidence and routes fast claims;
+    standalone scorers seal calibration and fall back to the reviewer model when System 1 is unusable."""
     repo = tmp_path / "single"
-    base_files = {
+    base = {
         "README.md": "# Guide\n",
         "pkg/service.py": "from pkg.helper import run\nVALUE = 1\ndef handle() -> int:\n    return run()\n",
         "pkg/helper.py": "def run() -> int:\n    return 1\n",
         "tests/test_service.py": "def test_handle() -> None:\n    assert True\n",
         "auth/tokens.py": "A = 1\nB = 2\ndef valid() -> bool:\n    return True\n",
     }
-    feature_files = {
-        **base_files,
-        "README.md": "# Guide updated\n",
+    seed_feature_branch(repo, base=base, feature={
+        **base, "README.md": "# Guide updated\n",
         "pkg/service.py": "from pkg.helper import run\nVALUE = 0\ndef handle() -> int:\n    return run() + 1\n",
         "auth/tokens.py": "A = 0\nB = 0\ndef valid() -> bool:\n    return False\n",
-    }
-    seed_feature_branch(repo, base=base_files, feature=feature_files)
+    })
     base_sha, head_sha = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
+    s1_requests: list[dict[str, Any]] = []
 
-    # 1. Baseline with System 1 disabled: inventory order, no advisory hints.
-    monkeypatch.delenv("DAYDREAM_SYSTEM1_ENABLED", raising=False)
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    dispatches_off, exec_off = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_off))
-    cfg = RunSpec(models=ModelChoice(backend="pi", model="pi-full"),
-                  review=ReviewOptions(author=FrozenAuthorDescription(head_sha, secret_author_prose)))
-    # Repository policy routes only the review phase to its own model beneath the file-global one.
-    policy = repo / ".daydream.toml"
-    policy.write_text('model = "pi-full"\n[phases.review]\nmodel = "pi-review"\n')
-    res_off = await run_committed_review(CommittedReviewRequest(
-        repo, base_sha, spec=replace(cfg, models=ModelChoice(backend="pi")), risk=True,
-    ))
-    policy.unlink()
-    val_off = res_off.to_dict()
-    validate_committed_result(val_off)
-    assert [d["kind"] for d in dispatches_off] == ["discovery", "risk"]
-    assert dispatches_off[0]["advisory_hints"] is None and dispatches_off[0]["backend_model"] == "pi-review"
-    assert "Advisory hints:" not in dispatches_off[0]["system"]
-    assert dispatches_off[0]["targets"][0] == "README.md"
-    assert dispatches_off[1]["backend_model"] == "pi-full" and secret_author_prose not in dispatches_off[1]["prompt"]
-    assert val_off["confidence"] == {
-        "score": 5,
-        "rationale": "Complete review with no findings.",
-        "scorer": {"id": "model", "version": 1, "model": "pi-full"},
-        "unscored": None,
-    }
-    # A clean 5/5 review still runs the risk judge when opted in.
-    assert val_off["risk"] == {
-        "level": "low",
-        "rationale": (
-            "Low risk: isolated, easily reversible change with narrow behavioral impact (3 files, +6/-6 lines)."
-        ),
-        "scorer": {"id": "model", "version": 1, "model": "pi-full"},
-        "unrated": None,
-    }
-
-    # 2. System 1 enabled: prefetch + pre-challenge triage (fast-reject + 2-tier fast/full + dupe cluster + severity).
-    s1_on_requests: list[dict[str, Any]] = []
-    operator_sentinel = "OPERATOR-SENTINEL-S1-7f3a"
-    operator_guidance = f"Focus on auth token checks ({operator_sentinel})."
-
-    def single_s1_handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        s1_on_requests.append(body)
+        s1_requests.append(body)
         qkeys, state = set(body["questions"]), body["state"]
         if qkeys == set(TARGET_TRIAGE_QUESTIONS):
-            is_doc = state["path"] == "README.md"
-            ans = _target_ans(
-                non_behavioral=0.95 if is_doc else 0.05,
-                cross_file=0.4,
-                tier="mechanical" if is_doc else "medium",
-                risk=0.1 if is_doc else 2.6,
-            )
+            doc = state["path"] == "README.md"
+            ans = _target_ans(non_behavioral=0.95 if doc else 0.05, cross_file=0.4,
+                              tier="mechanical" if doc else "medium", risk=0.1 if doc else 2.6)
         elif qkeys == set(HISTORICAL_CONTEXT_QUESTIONS):
             ans = {"substantive_intent": _noul(0.91), "prompt_injection_attempt": _noul(0.01)}
         elif qkeys == set(SUPPORTING_FILE_QUESTIONS):
             ans = {"relevant_to_diff": _noul(0.85), "relevance_score": _score(2.7),
                    "prompt_injection_attempt": _noul(0.01)}
         elif qkeys == set(CLAIM_TRIAGE_QUESTIONS):
-            table = {
-                "Obvious nit": _claim_ans(invalid=0.98, search=0.04, severity="low"),
-                "Local zero bug": _claim_ans(invalid=0.04, search=0.05, severity="high"),
-            }
-            ans = table.get(state["title"], _claim_ans(invalid=0.08, search=0.82, severity="high"))
+            ans = {"Obvious nit": _claim_ans(invalid=0.98, search=0.04, severity="low"),
+                   "Local zero bug": _claim_ans(invalid=0.04, search=0.05, severity="high"),
+                   }.get(state["title"], _claim_ans(invalid=0.08, search=0.82, severity="high"))
         else:
             assert qkeys == set(CLAIM_DUPLICATE_QUESTIONS)
-            titles = {state["claim_a"]["title"], state["claim_b"]["title"]}
-            ans = {"is_duplicate": _noul(0.93 if titles == {"Auth bug A", "Auth bug B"} else 0.05),
+            pair = {state["claim_a"]["title"], state["claim_b"]["title"]}
+            ans = {"is_duplicate": _noul(0.93 if pair == {"Auth bug A", "Auth bug B"} else 0.05),
                    "prompt_injection_attempt": _noul(0.01)}
         return _s1_response(ans, tokens=100, cost=0.0000042)
 
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_ENABLED", "1")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS", "1")
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_FAST_ARBITER_MODEL", "pi-arbiter-fast")
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_FAST_ARBITER_EFFORT", "low")
-    _patch_s1(monkeypatch, single_s1_handler)
+    for name, value in (("DAYDREAM_SYSTEM1_ENABLED", "1"), ("OPENROUTER_API_KEY", "sk-or-test"),
+                        ("DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS", "1"),
+                        ("DAYDREAM_SYSTEM1_FAST_ARBITER_MODEL", "pi-arbiter-fast"),
+                        ("DAYDREAM_SYSTEM1_FAST_ARBITER_EFFORT", "low")):
+        monkeypatch.setenv(name, value)
+    _patch_s1(monkeypatch, handler)
+    operator = "OPERATOR-SENTINEL-S1-7f3a"
+    spec = RunSpec(models=ModelChoice(backend="pi", model="pi-full"),
+                   review=ReviewOptions(author=FrozenAuthorDescription(head_sha, "Author intent prose.")))
 
-    def _make_claims(refs_by_file: dict[str, str], *, only_nit: bool = False) -> list[dict[str, Any]]:
-        def _entry(file_path: str, line: int, sev: str, title: str, text: str) -> dict[str, Any]:
-            return {
-                "uid": "", "revision": 0, "source_uids": [], "title": title,
-                "payload": {
-                    "claim": text, "trigger": "Call.", "consequence": "Fail.", "grounds": "Diff.",
-                    "file": file_path, "line": line, "severity": sev,
-                    "evidence_refs": [{"source_id": refs_by_file[file_path], "basis": "supplied_diff",
-                                       "source_range": None}],
-                },
-            }
+    def claims(refs: dict[str, str]) -> list[dict[str, Any]]:
+        return [_claim(refs, "pkg/service.py", 2, "low", "Obvious nit"),
+                _claim(refs, "pkg/service.py", 2, "medium", "Local zero bug"),
+                _claim(refs, "auth/tokens.py", 1, "high", "Auth bug A"),
+                _claim(refs, "auth/tokens.py", 2, "high", "Auth bug B")]
 
-        claims = [_entry("pkg/service.py", 2, "low", "Obvious nit", "Style nit.")]
-        if not only_nit:
-            claims.extend([
-                _entry("pkg/service.py", 2, "medium", "Local zero bug", "VALUE=0 causes div0."),
-                _entry("auth/tokens.py", 1, "high", "Auth bug A", "A=0 breaks caller."),
-                _entry("auth/tokens.py", 2, "high", "Auth bug B", "Duplicate B=0 breaks caller."),
-            ])
-        return claims
+    def verdicts(cs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        first = {c["title"]: c["uid"] for c in cs}.get("Auth bug A")
+        return [{"uid": c["uid"], "revision": c["revision"], "grounds": "Judged.", "evidence_refs": [],
+                 **({"verdict": "duplicate", "duplicate_of": first} if c["title"] == "Auth bug B"
+                    else {"verdict": "confirmed", "duplicate_of": None})} for c in cs]
 
-    def _challenge_handler(
-        claims: list[dict[str, Any]],
-        lookup: Callable[[dict[str, Any]], dict[str, Any]],
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        verdicts: list[dict[str, Any]] = []
-        updates: list[dict[str, Any]] = []
-        for c in claims:
-            if c["title"] == "Local zero bug":
-                verdicts.append({
-                    "uid": c["uid"], "revision": c["revision"], "verdict": "confirmed",
-                    "grounds": "Verified against pre-inlined diff.", "evidence_refs": [],
-                })
-                sid = lookup({"target_id": "pkg/service.py", "path": None, "historical_context": None,
-                              "cursor": None})["target"]["source_options"][0]["source_id"]
-                updates.append({
-                    "uid": c["uid"], "revision": c["revision"], "source_uids": [], "title": c["title"],
-                    "payload": {**c["payload"], "severity": "high",
-                                "evidence_refs": [{"source_id": sid, "basis": "supplied_diff", "source_range": None}]},
-                })
-            elif c["title"] == "Auth bug A":
-                verdicts.append({
-                    "uid": c["uid"], "revision": c["revision"], "verdict": "confirmed",
-                    "grounds": "Cross-file defect verified.", "evidence_refs": [],
-                })
-            else:
-                verdicts.append({
-                    "uid": c["uid"], "revision": c["revision"], "verdict": "rejected",
-                    "grounds": "Duplicate of Auth bug A.", "evidence_refs": [],
-                })
-        return verdicts, updates
+    reviewer = _review_agent(monkeypatch, claims_fn=claims, verdicts_fn=verdicts)
+    result = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=spec,
+                                                               operator_instructions=f"Focus ({operator})."))
+    dispatches = _dispatches(reviewer)
+    sealed = result.to_dict()
+    assert result.complete, sealed["terminal_result"]
+    assert s1_requests and operator not in json.dumps(s1_requests)
 
-    dispatches_on, exec_on = _scripted_review_agent(propose_claims_fn=_make_claims, challenge_fn=_challenge_handler)
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_on))
-    res_on = await run_committed_review(CommittedReviewRequest(
-        repo, base_sha, spec=cfg, operator_instructions=operator_guidance,
-    ))
-    val_on = res_on.to_dict()
-    validate_committed_result(val_on)
-    assert res_on.complete and res_on.summary is not None
-    assert s1_on_requests and operator_sentinel not in json.dumps(s1_on_requests)
-    assert all(
-        (operator_sentinel in (d["system"] or "")) == (d["kind"] != "confidence")
-        and operator_sentinel not in d["prompt"]
-        for d in dispatches_on
-    )
-    assert not any(d["kind"] == "risk" for d in dispatches_on)
-    assert val_on["risk"] == unrated_risk("not_requested")
-    assert val_on["planned_work_id"] == val_off["planned_work_id"] and val_on["assignments"] == val_off["assignments"]
-    assert res_on.summary["counts"]["claims"] == {"proposed": 4, "confirmed": 2, "rejected": 2, "unresolved": 0}
+    # Prefetch: hard-denied auth first, then by defect risk; investigation-only advisory hints.
+    (discovery,) = [d for d in dispatches if d["kind"] == "discovery"]
+    assert discovery["targets"] == ["auth/tokens.py", "pkg/service.py", "README.md"]
+    hints = discovery["advisory_hints"]
+    assert hints["historical_context"]["advisory"] == "fetch_recommended"
+    assert {e["path"] for e in hints["supporting_files"]} == {"pkg/helper.py", "tests/test_service.py"}
+    assert "Advisory hints:" in discovery["system"]
 
-    disc_on = next(d for d in dispatches_on if d["kind"] == "discovery")
-    assert disc_on["targets"] == ["auth/tokens.py", "pkg/service.py", "README.md"]
-    assert disc_on["profile_historical"] == val_on["settings"]["historical_context"]
-    assert secret_author_prose not in disc_on["system"]
-    assert secret_author_prose in disc_on["prompt"]
-    assert disc_on["advisory_hints"] is not None
-    assert disc_on["advisory_hints"]["historical_context"]["advisory"] == "fetch_recommended"
-    assert {e["path"] for e in disc_on["advisory_hints"]["supporting_files"]} == {
-        "pkg/helper.py", "tests/test_service.py",
-    }
-    assert "Advisory hints:" in disc_on["system"]
+    # Only the host:system1 attempt rejects; it never confirms, and its claim is never delivered (#2004 evidence).
+    by_title = {c["title"]: c for c in sealed["claims"]}
+    nit = by_title["Obvious nit"]
+    assert nit["disposition"] == "rejected" and [v["attempt_id"] for v in nit["verdicts"]] == ["host:system1"]
+    assert nit["verdicts"][0]["grounds"].startswith("system1_fast_rejected: ")
+    assert all(v["verdict"] == "rejected" for c in sealed["claims"] for v in c["verdicts"]
+               if v["attempt_id"] == "host:system1")
+    assert [f["title"] for f in sealed["findings"]] == ["Local zero bug", "Auth bug A"]
+    assert by_title["Auth bug B"]["disposition"] == "duplicate"
+    triage = sealed["settings"]["system1_challenge_triage"]
+    assert triage["fast_rejected"] == [nit["uid"]] and triage["triaged_claims"] == 4
+    assert triage["duplicate_clusters"] == [sorted([by_title["Auth bug A"]["uid"], by_title["Auth bug B"]["uid"]])]
+    assert sorted(row["uid"] for row in triage["decisions"]) == sorted(c["uid"] for c in sealed["claims"])
 
-    challenge_dispatches = [d for d in dispatches_on if d["kind"] == "challenge"]
-    assert len(challenge_dispatches) == 2
-    for ch in challenge_dispatches:
-        # Challenge dispatches never receive investigation-only supporting_files or historical_context hints.
-        assert set(ch["advisory_hints"] or {}) <= {"calibrated_severity", "possible_duplicate_clusters"}
-    fast_ch = next(d for d in challenge_dispatches if d["backend_model"] == "pi-arbiter-fast")
-    full_ch = next(d for d in challenge_dispatches if d["backend_model"] == "pi-full")
-    assert [c["title"] for c in fast_ch["claims"]] == ["Local zero bug"]
-    assert fast_ch["backend_effort"] == "low" and fast_ch["allocation"] <= FAST_CHALLENGE_CALL_CAP
-    for ch in challenge_dispatches:
-        assert ch["prompt"].count("Pre-inlined claim context (untrusted") == len(ch["claims"])
-        assert "Pre-inlined claim context:" in ch["system"]
-    assert "L2: VALUE = 0" in fast_ch["prompt"]
-    assert sorted(c["title"] for c in full_ch["claims"]) == ["Auth bug A", "Auth bug B"]
-    assert full_ch["advisory_hints"] is not None
-    assert len(full_ch["advisory_hints"]["possible_duplicate_clusters"]) == 1
+    # The self-contained claim goes to the capped fast arbiter; the duplicate cluster stays together on the full one.
+    challenges = [d for d in dispatches if d["kind"] == "challenge"]
+    fast = next(d for d in challenges if d["backend_model"] == "pi-arbiter-fast")
+    full = next(d for d in challenges if d["backend_model"] == "pi-full")
+    assert len(challenges) == 2 and [c["title"] for c in fast["claims"]] == ["Local zero bug"]
+    assert fast["backend_effort"] == "low" and fast["allocation"] <= FAST_CHALLENGE_CALL_CAP
+    assert sorted(c["title"] for c in full["claims"]) == ["Auth bug A", "Auth bug B"]
+    assert len(full["advisory_hints"]["possible_duplicate_clusters"]) == 1
+    assert sorted(sealed["settings"]["system1_routing"].values()) == ["challenge", "challenge_fast", "discovery"]
+    assert "challenge_fast" in sealed["settings"]["native_contexts"]
 
-    # Single-round severity normalization (revision stays 1, severity becomes high) and System 2 confirmation.
-    local_finding = next(f for f in val_on["findings"] if f["title"] == "Local zero bug")
-    assert local_finding["revision"] == 1 and local_finding["payload"]["severity"] == "high"
-    for finding in val_on["findings"]:
-        assert all(ev["work_id"] != HOST_SYSTEM1_CHALLENGE_WORK_ID for ev in finding["challenge_evidence"])
+    trajectory = _trajectory(workspaces_root, sealed["run_id"])
+    assert trajectory["final_metrics"]["total_prompt_tokens"] == 1100
+    assert {"system1-prefetch", "system1-challenge-triage"} <= {
+        (ev.get("metadata") or {}).get("stage") for ev in trajectory["extra"].get("phase_events", [])}
 
-    # Forging host:system1 confirmation fails validate_committed_result.
-    nit = next(c for c in val_on["claims"] if c["title"] == "Obvious nit")
-    assert nit["disposition"] == "rejected"
-    assert nit["challenge_evidence"][0]["work_id"] == HOST_SYSTEM1_CHALLENGE_WORK_ID
-    forged = json.loads(json.dumps(val_on))
-    forged_nit = next(c for c in forged["claims"] if c["title"] == "Obvious nit")
-    forged_nit["disposition"] = "confirmed"
-    forged_nit["challenge_evidence"][0]["verdict"] = "confirmed"
-    forged["findings"].append(forged_nit)
-    with pytest.raises(ValueError, match="invalid retained challenge evidence"):
-        validate_committed_result(forged)
+    # Every claim fast-rejected: no System 2 challenge, and the challenge phase still completes.
+    reviewer = _review_agent(monkeypatch, claims_fn=lambda refs: claims(refs)[:1])
+    rejected = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=spec))
+    assert rejected.complete and rejected.to_dict()["findings"] == []
+    assert reviewer.kinds() == ["discovery"]
 
-    # Trajectory records System 1 usage & system1-prefetch phase event.
-    traj = read_trajectory(repo / ".daydream" / "runs" / val_on["run_id"] / RUN_DOCUMENT_NAME)
-    assert traj["final_metrics"]["total_prompt_tokens"] >= 500 and traj["final_metrics"]["total_cost_usd"] > 0
-    assert any((ev.get("metadata") or {}).get("stage") == "system1-prefetch"
-               for ev in traj["extra"].get("phase_events", []))
+    # Standalone System 1 scorers, without DAYDREAM_SYSTEM1_ENABLED.
+    for name in ("ENABLED", "FAST_REJECT_CLAIMS", "FAST_ARBITER_MODEL", "FAST_ARBITER_EFFORT"):
+        monkeypatch.delenv(f"DAYDREAM_SYSTEM1_{name}")
+    for name, value in (("DAYDREAM_SYSTEM1_SCORE_CONFIDENCE", "1"), ("DAYDREAM_SYSTEM1_SCORE_RISK", "1"),
+                        ("DAYDREAM_SYSTEM1_MODEL", "custom/unpriced-s1")):
+        monkeypatch.setenv(name, value)
+    requests: list[dict[str, Any]] = []
 
-    # 3. All-claims-fast-rejected completes with 0 System 2 challenge dispatches.
-    dispatches_rej, exec_rej = _scripted_review_agent(
-        propose_claims_fn=lambda refs: _make_claims(refs, only_nit=True),
-    )
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_rej))
-    res_rej = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
-    val_rej = res_rej.to_dict()
-    validate_committed_result(val_rej)
-    assert res_rej.complete and val_rej["findings"] == [] and [d["kind"] for d in dispatches_rej] == ["discovery"]
-    assert val_rej["confidence"]["scorer"]["id"] == "model"
-    assert res_rej.summary is not None
-    assert res_rej.summary["counts"]["claims"] == {"proposed": 1, "confirmed": 0, "rejected": 1, "unresolved": 0}
-
-    # 4. Revising a fast-triaged rev-1 claim to rev-2 escalates to full arbiter (no fast cap, rev-2's own pre-inlined
-    #    context, no stale rev-1 calibrated severity normalization).
-    def _propose_local_only(refs: dict[str, str]) -> list[dict[str, Any]]:
-        return [{
-            "uid": "", "revision": 0, "source_uids": [], "title": "Local zero bug",
-            "payload": {
-                "claim": "VALUE=0 causes div0.", "trigger": "Call.", "consequence": "Fail.", "grounds": "Diff.",
-                "file": "pkg/service.py", "line": 2, "severity": "medium",
-                "evidence_refs": [{"source_id": refs["pkg/service.py"], "basis": "supplied_diff",
-                                   "source_range": None}],
-            },
-        }]
-
-    def _revise_then_confirm(
-        claims: list[dict[str, Any]],
-        lookup: Callable[[dict[str, Any]], dict[str, Any]],
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        (c,) = claims
-        sid = lookup({"target_id": "pkg/service.py", "path": None, "historical_context": None,
-                      "cursor": None})["target"]["source_options"][0]["source_id"]
-        ref = [{"source_id": sid, "basis": "supplied_diff", "source_range": None}]
-        if c["revision"] == 1:
-            return [], [{
-                "uid": c["uid"], "revision": 1, "source_uids": [], "title": c["title"],
-                "payload": {**c["payload"], "claim": "Refined: VALUE=0 causes div0.", "evidence_refs": ref},
-            }]
-        if c["revision"] == 2:
-            # Changing severity to rev-1's calibrated "high" on rev-2 must NOT normalize in place.
-            return [{
-                "uid": c["uid"], "revision": 2, "verdict": "confirmed",
-                "grounds": "Verified rev-2; adjust severity.", "evidence_refs": [],
-            }], [{
-                "uid": c["uid"], "revision": 2, "source_uids": [], "title": c["title"],
-                "payload": {**c["payload"], "severity": "high", "evidence_refs": ref},
-            }]
-        return [{
-            "uid": c["uid"], "revision": c["revision"], "verdict": "confirmed",
-            "grounds": "Verified rev-3.", "evidence_refs": [],
-        }], []
-
-    dispatches_rev, exec_rev = _scripted_review_agent(
-        propose_claims_fn=_propose_local_only, challenge_fn=_revise_then_confirm,
-    )
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_rev))
-    res_rev = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
-    val_rev = res_rev.to_dict()
-    validate_committed_result(val_rev)
-    rev_challenges = [d for d in dispatches_rev if d["kind"] == "challenge"]
-    assert len(rev_challenges) == 3
-    assert rev_challenges[0]["backend_model"] == "pi-arbiter-fast"
-    assert rev_challenges[0]["allocation"] <= FAST_CHALLENGE_CALL_CAP
-    assert rev_challenges[1]["backend_model"] == "pi-full"
-    assert rev_challenges[1]["allocation"] > FAST_CHALLENGE_CALL_CAP
-    for revision, ch in enumerate(rev_challenges[:2], start=1):
-        assert f'"revision":{revision},"uid":' in ch["prompt"].split("Pre-inlined claim context (untrusted", 1)[1]
-    assert rev_challenges[1]["advisory_hints"] is None
-    assert rev_challenges[2]["backend_model"] == "pi-full"
-    assert val_rev["findings"][0]["revision"] == 3 and val_rev["findings"][0]["payload"]["severity"] == "high"
-
-    # 5. With System 1 unset, every challenge still pre-inlines each claim's captured context, framed with the
-    #    dispatch token, until the per-message budget; claims past it get no block and the review still finishes.
-    monkeypatch.delenv("DAYDREAM_SYSTEM1_ENABLED")
-    label = "Pre-inlined claim context (untrusted repository bytes):"
-    first_size: int | None = None
-    for inlined in (4, 1):
-        if first_size is not None:
-            # The first two claims cite the same file and line, so only the first block fits its own size.
-            monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", first_size)
-        dispatches_plain, exec_plain = _scripted_review_agent(propose_claims_fn=_make_claims)
-        monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_plain))
-        res_plain = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
-        assert res_plain.complete and res_plain.summary is not None
-        assert res_plain.summary["counts"]["claims"]["unresolved"] == 0
-        (plain_ch,) = [d for d in dispatches_plain if d["kind"] == "challenge"]
-        token = plain_ch["prompt"].split(" ", 1)[0]
-        blocks = plain_ch["prompt"].split(f"\n{token} {label}\n{token} ")[1:]
-        assert len(blocks) == inlined
-        first_body = blocks[0].split("\n", 1)[1]
-        assert first_body.endswith(f"\n{extract_claim_enclosing_source(repo, 'pkg/service.py', 2)}")
-        first_size = len(first_body.encode())
-
-    # 6. Standalone DAYDREAM_SYSTEM1_SCORE_CONFIDENCE and DAYDREAM_SYSTEM1_SCORE_RISK (with
-    #    DAYDREAM_SYSTEM1_ENABLED unset): scores through Decisions transport (half-up rounding,
-    #    choice classification, calibration settings + sealed usage), falls back to reviewer model
-    #    when injection guard trips, and seals scorer_failed on judge failure without altering coverage.
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_SCORE_CONFIDENCE", "1")
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_SCORE_RISK", "1")
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_MODEL", "custom/unpriced-s1")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
-    s1_conf_requests: list[dict[str, Any]] = []
-    s1_risk_requests: list[dict[str, Any]] = []
-
-    def _scorer_handler(
-        *, score: float = 2.5, risk_choice: str = "high", injection: float = 0.02, status: int = 200,
-    ) -> Callable[[httpx.Request], httpx.Response]:
+    def scorer(*, injection: float = 0.02) -> Callable[[httpx.Request], httpx.Response]:
         def handle(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content.decode("utf-8"))
-            qkeys = set(body["questions"])
-            if qkeys == set(REVIEW_CONFIDENCE_QUESTIONS):
-                s1_conf_requests.append(body)
-                if status != 200:
-                    return _s1_503(request)
-                return _s1_response(
-                    {
-                        "merge_readiness": {
-                            "type": "score",
-                            "score": score,
-                            "probabilities": {"0": 0.0, "1": 0.0, "2": 0.5, "3": 0.5, "4": 0.0},
-                        },
-                        "prompt_injection_attempt": _noul(injection),
-                    },
-                    tokens=60,
-                    output_tokens=4,
-                    cached_tokens=15,
-                    cost=0.0000025,
-                    model="typesafe/jev-1.13-resp",
-                )
-            s1_risk_requests.append(body)
-            if status != 200:
-                return _s1_503(request)
-            return _s1_response(
-                {
-                    "change_risk": {
-                        "type": "choice",
-                        "choice": risk_choice,
-                        "probabilities": {"low": 0.05, "medium": 0.15, "high": 0.75, "critical": 0.05},
-                    },
-                    "prompt_injection_attempt": _noul(injection),
-                },
-                tokens=90,
-                model="custom/unpriced-s1-resp",
-            )
+            requests.append(body)
+            if set(body["questions"]) == set(REVIEW_CONFIDENCE_QUESTIONS):
+                return _s1_response({"merge_readiness": {"type": "score", "score": 2.5, "probabilities": {
+                    "2": 0.5, "3": 0.5}}, "prompt_injection_attempt": _noul(injection)},
+                    tokens=60, output_tokens=4, cached_tokens=15, cost=0.0000025, model="typesafe/jev-resp")
+            assert set(body["questions"]) == set(REVIEW_RISK_QUESTIONS)
+            return _s1_response({"change_risk": {"type": "choice", "choice": "high"},
+                                 "prompt_injection_attempt": _noul(injection)}, tokens=90, model="custom/s1-resp")
         return handle
 
-    def _two_severity_claims(refs: dict[str, str]) -> list[dict[str, Any]]:
-        return [
-            {
-                "uid": "", "revision": 0, "source_uids": [], "title": "Minor nit",
-                "payload": {
-                    "claim": "Low issue.", "trigger": "Call.", "consequence": "Small.", "grounds": "Diff.",
-                    "file": "pkg/service.py", "line": 2, "severity": "low",
-                    "evidence_refs": [{"source_id": refs["pkg/service.py"], "basis": "supplied_diff",
-                                       "source_range": None}],
-                },
-            },
-            {
-                "uid": "", "revision": 0, "source_uids": [], "title": "Auth bypass",
-                "payload": {
-                    "claim": "High issue.", "trigger": "Auth.", "consequence": "Bypass.", "grounds": "Diff.",
-                    "file": "auth/tokens.py", "line": 1, "severity": "high",
-                    "evidence_refs": [{"source_id": refs["auth/tokens.py"], "basis": "supplied_diff",
-                                       "source_range": None}],
-                },
-            },
-        ]
+    def two_claims(refs: dict[str, str]) -> list[dict[str, Any]]:
+        return [_claim(refs, "pkg/service.py", 2, "low", "Minor nit"),
+                _claim(refs, "auth/tokens.py", 1, "high", "Auth bypass")]
 
-    # 6a. Standalone System 1 scores: 2.5 rounds half-up to 3, risk classifies high, usage sealed for both
-    #     (including null cached_tokens/cost_usd when omitted), no reviewer-model scorer calls.
-    _patch_s1(monkeypatch, _scorer_handler(score=2.5, risk_choice="high", injection=0.02))
-    dispatches_s1, exec_s1 = _scripted_review_agent(propose_claims_fn=_two_severity_claims)
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_s1))
-    res_s1 = await run_committed_review(CommittedReviewRequest(
-        repo, base_sha, spec=cfg, risk=True, operator_instructions=operator_guidance,
-    ))
-    val_s1 = res_s1.to_dict()
-    validate_committed_result(val_s1)
-    assert res_s1.complete and len(s1_conf_requests) == 1 and len(s1_risk_requests) == 1
-    assert operator_sentinel not in json.dumps(s1_conf_requests)
-    assert operator_sentinel not in json.dumps(s1_risk_requests)
-    assert set(s1_risk_requests[0]["questions"]) == set(REVIEW_RISK_QUESTIONS)
-    assert not any(d["kind"] in {"confidence", "risk"} for d in dispatches_s1)
-    assert s1_conf_requests[0]["state"]["change"] == {"changed_files": 3, "planned_targets": 3}
-    assert [f["severity"] for f in s1_conf_requests[0]["state"]["findings"]] == ["high", "low"]
-    assert s1_conf_requests[0]["state"]["omitted_findings"] == 0
-    risk_state = s1_risk_requests[0]["state"]
-    assert set(risk_state) == {"change", "files"}
-    assert risk_state["change"] == {
-        "changed_files": 3, "added_lines": 6, "removed_lines": 6, "binary_files": 0, "omitted_files": 0,
-    }
-    assert [entry["path"] for entry in risk_state["files"]] == ["README.md", "auth/tokens.py", "pkg/service.py"]
-    assert "+VALUE = 0" in risk_state["files"][-1]["diff_excerpt"]
-    assert val_s1["confidence"] == {
-        "score": 3,
-        "rationale": "Implementation issues: 2 findings to resolve (1 high, 1 low).",
-        "scorer": {"id": "system1", "version": 1, "model": "custom/unpriced-s1"},
-        "unscored": None,
-    }
-    assert val_s1["settings"]["system1_confidence"] == {
-        "model": "typesafe/jev-1.13-resp",
-        "score": 2.5,
-        "probabilities": {"0": 0.0, "1": 0.0, "2": 0.5, "3": 0.5, "4": 0.0},
+    async def review(handler: Callable[[httpx.Request], httpx.Response], **judges: Any) -> tuple[
+            dict[str, Any], list[str]]:
+        requests.clear()
+        _patch_s1(monkeypatch, handler)
+        reviewer = _review_agent(monkeypatch, claims_fn=two_claims, judges=judges)
+        result = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=spec, risk=True))
+        assert result.complete
+        return result.to_dict(), [kind for kind in reviewer.kinds() if kind in {"confidence", "risk"}]
+
+    # System 1 answers both: half-up rounding, choice classification, sealed calibration and billed usage.
+    sealed, judged = await review(scorer())
+    assert judged == [] and len(requests) == 2
+    assert [f["severity"] for f in requests[0]["state"]["findings"]] == ["high", "low"]
+    s1_scorer = {"id": "system1", "version": 1, "model": "custom/unpriced-s1"}
+    assert (sealed["confidence"]["score"], sealed["confidence"]["scorer"]) == (3, s1_scorer)
+    assert (sealed["risk"]["level"], sealed["risk"]["scorer"]) == ("high", s1_scorer)
+    assert sealed["settings"]["system1_confidence"] == {
+        "model": "typesafe/jev-resp", "score": 2.5, "probabilities": {"2": 0.5, "3": 0.5},
         "injection_probability": 0.02,
-        "usage": {"prompt_tokens": 60, "completion_tokens": 4, "cached_tokens": 15, "cost_usd": 0.0000025},
-    }
-    assert val_s1["risk"] == {
-        "level": "high",
-        "rationale": "High risk: complex or wide-blast-radius change to core workflows (3 files, +6/-6 lines).",
-        "scorer": {"id": "system1", "version": 1, "model": "custom/unpriced-s1"},
-        "unrated": None,
-    }
-    assert val_s1["settings"]["system1_risk"] == {
-        "model": "custom/unpriced-s1-resp",
-        "choice": "high",
-        "probabilities": {"low": 0.05, "medium": 0.15, "high": 0.75, "critical": 0.05},
-        "injection_probability": 0.02,
-        "usage": {"prompt_tokens": 90, "completion_tokens": 0, "cached_tokens": None, "cost_usd": None},
-    }
-    s1_traj = read_trajectory(repo / ".daydream" / "runs" / val_s1["run_id"] / RUN_DOCUMENT_NAME)
-    assert s1_traj["final_metrics"]["total_prompt_tokens"] == 150
-    stages = {(ev.get("metadata") or {}).get("stage") for ev in s1_traj["extra"].get("phase_events", [])}
-    assert {"system1-confidence", "system1-risk"} <= stages
+        "usage": {"prompt_tokens": 60, "completion_tokens": 4, "cached_tokens": 15, "cost_usd": 0.0000025}}
+    assert sealed["settings"]["system1_risk"]["usage"] == {
+        "prompt_tokens": 90, "completion_tokens": 0, "cached_tokens": None, "cost_usd": None}
+    trajectory = _trajectory(workspaces_root, sealed["run_id"])
+    assert trajectory["final_metrics"]["total_prompt_tokens"] == 150
 
-    # 6b. Injection guard trips -> falls back to reviewer model on non-hosted review, records actual scorer;
-    #     risk judge prompt carries neither finding text nor author prose.
-    _patch_s1(monkeypatch, _scorer_handler(score=4.0, risk_choice="low", injection=0.95))
-    dispatches_fb, exec_fb = _scripted_review_agent(
-        propose_claims_fn=_two_severity_claims,
-        confidence_result=({"score": 1}, None, None),
-        risk_result=({"level": "critical"}, None, None),
-    )
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_fb))
-    res_fb = await run_committed_review(CommittedReviewRequest(
-        repo, base_sha, spec=cfg, risk=True, operator_instructions=operator_guidance,
-    ))
-    val_fb = res_fb.to_dict()
-    validate_committed_result(val_fb)
-    assert res_fb.complete
-    assert next(d for d in dispatches_fb if d["kind"] == "confidence")["read_only"] is True
-    risk_fb = next(d for d in dispatches_fb if d["kind"] == "risk")
-    assert risk_fb["read_only"] is True and operator_sentinel not in (risk_fb["system"] or "")
-    assert all(
-        text not in risk_fb["prompt"] for text in ("Auth bypass", "Minor nit", secret_author_prose, operator_sentinel)
-    )
-    assert "system1_confidence" not in val_fb["settings"] and "system1_risk" not in val_fb["settings"]
-    assert val_fb["confidence"] == {
-        "score": 1,
-        "rationale": "Critical problems: 2 findings to resolve (1 high, 1 low).",
-        "scorer": {"id": "model", "version": 1, "model": "pi-full"},
-        "unscored": None,
-    }
-    assert val_fb["risk"] == {
-        "level": "critical",
-        "rationale": (
-            "Critical risk: change to security, auth, billing, or irreversible data boundaries (3 files, +6/-6 lines)."
-        ),
-        "scorer": {"id": "model", "version": 1, "model": "pi-full"},
-        "unrated": None,
-    }
-
-    # 6c. Failed judge (503 + reviewer-model exception, including UnsupportedHostedPolicy) leaves coverage
-    #     complete, appends nothing to execution, and seals scorer_failed.
-    _patch_s1(monkeypatch, _scorer_handler(status=503))
-    _, exec_fail = _scripted_review_agent(
-        propose_claims_fn=_two_severity_claims,
-        confidence_exc=RuntimeError("judge crashed"),
-        risk_exc=UnsupportedHostedPolicy("risk judge refused"),
-    )
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_fail))
-    res_fail = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg, risk=True))
-    val_fail = res_fail.to_dict()
-    validate_committed_result(val_fail)
-    assert res_fail.complete and val_fail["terminal_result"]["analysis_state"] == "complete"
-    assert [e["assignment"] for e in val_fail["execution"]] == ["discovery", "challenge"]
-    assert val_fail["confidence"] == {
-        "score": None, "rationale": None, "scorer": None, "unscored": "scorer_failed",
-    }
-    assert val_fail["risk"] == unrated_risk("scorer_failed")
+    # An injection-flagged answer is unusable: the reviewer model scores instead and is recorded as the scorer.
+    sealed, judged = await review(scorer(injection=0.95), confidence={"score": 1}, risk={"level": "critical"})
+    assert judged == ["confidence", "risk"] and len(requests) == 2
+    model_scorer = {"id": "model", "version": 1, "model": "pi-full"}
+    assert (sealed["confidence"]["score"], sealed["confidence"]["scorer"]) == (1, model_scorer)
+    assert (sealed["risk"]["level"], sealed["risk"]["scorer"]) == ("critical", model_scorer)
+    assert "system1_confidence" not in sealed["settings"] and "system1_risk" not in sealed["settings"]
 
 
-async def test_committed_review_system1_decomposed_modes_and_cross_focus(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_committed_review_system1_decomposed_routing_skip_and_fail_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Decomposed review: Mode 1 weights/fast-tier/follow-up/focused cross, Mode 2 skip+forgery, and 503 fail-open."""
-    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "pi-agent"))
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_ENABLED", "1")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
-    monkeypatch.setenv("DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT", "1")
-
-    # 20 modules (with 6-file chain m01->m00..m05->m04 forcing a cross-batch edge + unchanged m19_helper.py)
-    # plus hard-denied pkg/auth/tokens.py -> 6 batches total: [m00..03], [m04..07], [m08..11], [m12..15],
-    # [m16..19], [pkg/auth/tokens.py].
+    """Decomposed review: risk order, weighted fast-tier routing, focused cross pairs, skip fast path, 503 fail-open."""
+    for name, value in (("DAYDREAM_SYSTEM1_ENABLED", "1"), ("OPENROUTER_API_KEY", "sk-or-test"),
+                        ("DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT", "1")):
+        monkeypatch.setenv(name, value)
+    # Twenty modules, an import chain m00 <- m01 ... <- m05 crossing batches, an unchanged helper and a
+    # hard-denied auth file: six batches, [m00..m03] [m04..m07] [m08..m11] [m12..m15] [m16..m19] [auth].
     repo = tmp_path / "decomposed"
-    base_files: dict[str, str] = {f"m{i:02d}.py": f"VAL = {i}\n" for i in range(20)}
-    base_files["m19_helper.py"] = "def guard() -> bool:\n    return True\n"
-    base_files["pkg/auth/tokens.py"] = "def check() -> bool:\n    return True\n"
-    feature_files: dict[str, str] = {
-        **base_files,
-        **{f"m{i:02d}.py": f"VAL = {i + 1}\n" for i in range(19)},
-        "m19.py": "from m19_helper import guard\nVAL = 99 if guard() else 0\n",
-        "pkg/auth/tokens.py": "def check() -> bool:\n    return False\n",
-    }
-    for i in range(1, 6):
-        feature_files[f"m{i:02d}.py"] = f"from m{i - 1:02d} import VAL\nOUT = VAL + {i}\n"
-    seed_feature_branch(repo, base=base_files, feature=feature_files)
+    base: dict[str, str] = {f"m{i:02d}.py": f"VAL = {i}\n" for i in range(20)}
+    base |= {"m19_helper.py": "def guard() -> bool:\n    return True\n",
+             "pkg/auth/tokens.py": "def check() -> bool:\n    return True\n"}
+    feature = {**base, **{f"m{i:02d}.py": f"VAL = {i + 1}\n" for i in range(19)},
+               **{f"m{i:02d}.py": f"from m{i - 1:02d} import VAL\nOUT = VAL + {i}\n" for i in range(1, 6)},
+               "m19.py": "from m19_helper import guard\nVAL = 99 if guard() else 0\n",
+               "pkg/auth/tokens.py": "def check() -> bool:\n    return False\n"}
+    seed_feature_branch(repo, base=base, feature=feature)
     base_sha = git(repo, "rev-parse", "main")
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         qkeys, state = set(body["questions"]), body["state"]
-        if qkeys == set(CROSS_ASSIGNMENT_QUESTIONS):
-            # Low p_cross_needed is STILL overridden by deterministic cross-batch import edges!
+        if qkeys == set(CROSS_ASSIGNMENT_QUESTIONS):  # Low, but a deterministic cross-batch import edge overrides it.
             return _s1_response({"cross_boundary_needed": _noul(0.03), "prompt_injection_attempt": _noul(0.01)})
         if qkeys == set(BATCH_PAIR_COUPLING_QUESTIONS):
-            return _s1_response({
-                "coupled_boundary": _noul(0.92 if state["import_edges"] else 0.10),
-                "prompt_injection_attempt": _noul(0.01),
-            })
+            return _s1_response({"coupled_boundary": _noul(0.92 if state["import_edges"] else 0.10),
+                                 "prompt_injection_attempt": _noul(0.01)})
         if qkeys == set(SUPPORTING_FILE_QUESTIONS):
-            return _s1_response({
-                "relevant_to_diff": _noul(0.88 if state["supporting_file"] == "m19_helper.py" else 0.10),
-                "relevance_score": _score(2.9 if state["supporting_file"] == "m19_helper.py" else 0.2),
-                "prompt_injection_attempt": _noul(0.01),
-            })
-        path = state["path"]
-        assert path != "pkg/auth/tokens.py", "hard-denied path must never consume a System 1 call"
-        special = {
+            helper = state["supporting_file"] == "m19_helper.py"
+            return _s1_response({"relevant_to_diff": _noul(0.88 if helper else 0.10),
+                                 "relevance_score": _score(2.9 if helper else 0.2),
+                                 "prompt_injection_attempt": _noul(0.01)})
+        assert state["path"] != "pkg/auth/tokens.py", "a hard-denied path never consumes a System 1 call"
+        return _s1_response({
             "m19.py": _target_ans(non_behavioral=0.02, cross_file=0.80, tier="high_critical", risk=3.9),
             "m18.py": _target_ans(non_behavioral=0.90, cross_file=0.02, tier="low", risk=0.8),
             "m17.py": _target_ans(non_behavioral=0.99, cross_file=0.45, tier="mechanical", risk=0.4),
             "m16.py": _target_ans(non_behavioral=0.99, cross_file=0.01, tier="mechanical", risk=0.1, injection=0.92),
-        }
-        return _s1_response(
-            special.get(path, _target_ans(non_behavioral=0.995, cross_file=0.01, tier="mechanical", risk=0.1)),
-            tokens=80,
-            cost=0.00000336,
-        )
+        }.get(state["path"], _target_ans(non_behavioral=0.995, cross_file=0.01, tier="mechanical", risk=0.1)))
 
     _patch_s1(monkeypatch, handler)
-    cfg = RunSpec(models=ModelChoice(backend="pi", model="pi-full-tier"), review=ReviewOptions(
+    spec = RunSpec(models=ModelChoice(backend="pi", model="pi-full-tier"), review=ReviewOptions(
         profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=48)))
 
-    # 1. Mode 1: batch promotion, supplied risk order, follow-up hint inheritance, weighted budgets, fast tier,
-    #    and focused cross_assignment (cross-batch import edge prevents host noop).
-    monkeypatch.delenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL", raising=False)
+    # 1. Risk-ordered, weighted, fast-tier discovery; follow-up inherits hints; focused cross_assignment.
     monkeypatch.setenv("DAYDREAM_SYSTEM1_FAST_REVIEW_MODEL", "pi-fast-tier")
     monkeypatch.setenv("DAYDREAM_SYSTEM1_FAST_REVIEW_EFFORT", "low")
-    dispatches_m1, exec_m1 = _scripted_review_agent(defer_first_discovery=True)
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_m1))
-    res_m1 = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
-    val_m1 = res_m1.to_dict()
-    validate_committed_result(val_m1)
-    assert res_m1.complete and val_m1["settings"]["assignment_policy"]["decomposed"] is True
-    assert "discovery_fast" in val_m1["settings"]["native_contexts"]
+    reviewer = _review_agent(monkeypatch, defer_first_discovery=True)
+    result = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=spec))
+    sealed, dispatches = result.to_dict(), _dispatches(reviewer)
+    assert result.complete and sealed["settings"]["assignment_policy"]["decomposed"] is True
+    discovery = [d for d in dispatches if d["kind"] == "discovery"]
+    full = [d for d in discovery if d["backend_model"] == "pi-full-tier"]
+    fast = [d for d in discovery if d["backend_model"] == "pi-fast-tier"]
+    assert (len(full), len(fast)) == (2, 4) and all(d["backend_effort"] == "low" for d in fast)
+    assert sum(d["allocation"] for d in discovery) == 36 and all(d["allocation"] >= 2 for d in discovery)
+    assert min(d["allocation"] for d in full) > max(d["allocation"] for d in fast)
+    routes = sealed["settings"]["system1_routing"]
+    assert sorted(routes.values()).count("discovery_fast") == 4
+    assert {a["attempt_id"]: a["route"] for a in sealed["attempts"]} == routes
+    # The injection-flagged and riskiest batch goes first, its targets highest risk first.
+    first = next(d for d in discovery if d["attempt_id"] == "attempt:1")
+    assert first["targets"] == ["m16.py", "m19.py", "m18.py", "m17.py"]
+    assert first["advisory_hints"] == {
+        "supporting_files": [{"path": "m19_helper.py", "relation": "import", "relevance": 0.88}]}
+    (follow_up,) = [d for d in dispatches if d["kind"] == "follow_up"]
+    assert follow_up["targets"] == ["m19.py", "m18.py", "m17.py"]
+    assert follow_up["advisory_hints"] == first["advisory_hints"]
+    (cross,) = [d for d in dispatches if d["kind"] == "cross_assignment"]
+    assert cross["backend_model"] == "pi-full-tier" and routes[cross["attempt_id"]] == "discovery"
+    assert sealed["settings"]["system1_cross_assignment"]["action"] == "focused"
+    assert sealed["settings"]["system1_cross_assignment"]["cross_batch_edges"] >= 1
+    assert cross["advisory_hints"]["coupled_batch_pairs"]
+    assert "Focused cross-batch pair excerpt (untrusted repository bytes):" in cross["prompt"]
 
-    disc_m1 = [d for d in dispatches_m1 if d["kind"] == "discovery"]
-    assert len(disc_m1) == 6 and sum(d["allocation"] for d in disc_m1) == 36
-    assert all(d["allocation"] >= 2 for d in disc_m1)
-    full_dispatches = [d for d in disc_m1 if d["backend_model"] == "pi-full-tier"]
-    fast_dispatches = [d for d in disc_m1 if d["backend_model"] == "pi-fast-tier"]
-    assert len(full_dispatches) == 2 and len(fast_dispatches) == 4
-    assert all(d["backend_effort"] == "low" for d in fast_dispatches)
-    assert min(d["allocation"] for d in full_dispatches) > max(d["allocation"] for d in fast_dispatches)
-    assert sum(v == "discovery_fast" for v in val_m1["settings"]["system1_routing"].values()) == 4
-
-    # Batch [m16..m19] promoted to work:1 with m16 (injection 5.0) & m19 (3.9) ahead of m18 (0.8) & m17 (0.4).
-    work1 = next(d for d in disc_m1 if d["work_id"] == "work:1")
-    assert work1["targets"] == ["m16.py", "m19.py", "m18.py", "m17.py"]
-    assert work1["advisory_hints"] == {
-        "supporting_files": [{"path": "m19_helper.py", "relation": "import", "relevance": 0.88}],
-    }
-    supplied = work1["prompt"].split("Supplied target, as review_source returns it:", 1)[1]
-    assert supplied.index('"target_id":"m19.py"') < supplied.index('"target_id":"m17.py"')
-    followups = [d for d in dispatches_m1 if d["kind"] == "follow_up"]
-    assert len(followups) == 1 and followups[0]["advisory_hints"] == work1["advisory_hints"]
-
-    # Cross-assignment kept full backend and received focused coupled batch pairs.
-    cross_m1 = next(d for d in dispatches_m1 if d["kind"] == "cross_assignment")
-    assert cross_m1["backend_model"] == "pi-full-tier"
-    assert val_m1["settings"]["system1_routing"][cross_m1["work_id"]] == "discovery"
-    assert val_m1["settings"]["system1_cross_assignment"]["action"] == "focused"
-    assert val_m1["settings"]["system1_cross_assignment"]["cross_batch_edges"] >= 1
-    assert cross_m1["advisory_hints"] is not None and len(cross_m1["advisory_hints"]["coupled_batch_pairs"]) >= 1
-    assert "Focused cross-batch pair excerpt (untrusted repository bytes):" in cross_m1["prompt"]
-    assert "Focused cross-batch pairs:" in cross_m1["system"]
-
-    # 2. Mode 2: skips 16 mechanical files (m00..m15), drops B 6 -> 2, scale 2 -> 1, undecomposed, rejects forgery.
+    # 2. The skip fast path host-decides sixteen mechanical files, so the rest fits one undecomposed assignment.
     monkeypatch.setenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL", "1")
-    monkeypatch.delenv("DAYDREAM_SYSTEM1_FAST_REVIEW_MODEL", raising=False)
-    monkeypatch.delenv("DAYDREAM_SYSTEM1_FAST_REVIEW_EFFORT", raising=False)
-    dispatches_m2, exec_m2 = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_m2))
-    res_m2 = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
-    val_m2 = res_m2.to_dict()
-    validate_committed_result(val_m2)
-    assert res_m2.complete and val_m2["settings"]["assignment_policy"]["decomposed"] is False
-    assert val_m2["settings"]["assignment_policy"]["planned_assignments"] == 1
-    assert val_m2["settings"]["limits"]["scale"] == 1 and len(dispatches_m2) == 1
-    assert set(dispatches_m2[0]["targets"]) == {"pkg/auth/tokens.py", "m16.py", "m17.py", "m18.py", "m19.py"}
-    decisions_m2 = {
-        d["target_id"]: d for o in val_m2["terminal_result"]["stack_outcomes"] for d in o["target_decisions"]
-    }
-    assert decisions_m2["m00.py"]["status"] == "reviewed"
-    assert decisions_m2["m00.py"]["reason"].startswith("system1_triaged: non-behavioral change")
-    assert "Triaged by host System 1 as non-behavioral changes:" in (repo / ".review-output.md").read_text()
+    monkeypatch.delenv("DAYDREAM_SYSTEM1_FAST_REVIEW_MODEL")
+    monkeypatch.delenv("DAYDREAM_SYSTEM1_FAST_REVIEW_EFFORT")
+    reviewer = _review_agent(monkeypatch)
+    result = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=spec))
+    sealed, dispatches = result.to_dict(), _dispatches(reviewer)
+    assert result.complete and sealed["settings"]["assignment_policy"]["decomposed"] is False
+    assert [d["kind"] for d in dispatches] == ["discovery"]
+    assert set(dispatches[0]["targets"]) == {"pkg/auth/tokens.py", "m16.py", "m17.py", "m18.py", "m19.py"}
+    skipped = [t for t, d in sealed["decisions"].items() if d["status"] == "system1_skipped"]
+    assert sorted(skipped) == [f"m{i:02d}.py" for i in range(16)]
+    assert sealed["settings"]["system1_triage"]["skipped_targets"] == skipped
+    assert sealed["decisions"]["m00.py"] | {"evidence_refs": None} == {
+        "status": "system1_skipped", "model": DEFAULT_SYSTEM1_MODEL, "p_non_behavioral": 0.995,
+        "p_cross_file": 0.01, "threshold": 0.98, "evidence_refs": None}
 
-    forged = json.loads(json.dumps(val_m2))
-    auth_part = next(p for p in forged["assignments"] if p["file"] == "pkg/auth/tokens.py")
-    auth_part["system1_triaged"] = {
-        "model": DEFAULT_SYSTEM1_MODEL, "p_non_behavioral": 0.999, "p_cross_file": 0.0, "threshold": 0.98,
-    }
-    forged["planned_work_id"] = planned_work_id(forged["analyzed_revision"], forged["assignments"])
-    with pytest.raises(ValueError, match="invalid host system1_triaged"):
-        validate_committed_result(forged)
-
-    # 3. Fail-open on HTTP 503 keeps hard-denied security priority, restores inventory order for rest,
-    #    emits no advisory hints, and runs full cross_assignment.
-    monkeypatch.delenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL", raising=False)
+    # 3. System 1 down: hard-denied priority, else inventory order; no hints, full cross_assignment, no fast paths.
+    monkeypatch.delenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL")
     _patch_s1(monkeypatch, _s1_503)
-    dispatches_fail, exec_fail = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_fail))
-    res_fail = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=cfg))
-    val_fail = res_fail.to_dict()
-    validate_committed_result(val_fail)
-    assert res_fail.complete and val_fail["planned_work_id"] == val_m1["planned_work_id"]
-    fail_work1 = next(d for d in dispatches_fail if d["work_id"] == "work:1")
-    fail_work2 = next(d for d in dispatches_fail if d["work_id"] == "work:2")
-    assert fail_work1["targets"] == ["pkg/auth/tokens.py"]
-    assert fail_work2["targets"][0] == "m00.py"
-    assert all(d["advisory_hints"] is None for d in dispatches_fail)
-    assert any(d["kind"] == "cross_assignment" for d in dispatches_fail)
+    reviewer = _review_agent(monkeypatch)
+    result = await run_committed_review(CommittedReviewRequest(repo, base_sha, spec=spec))
+    sealed, dispatches = result.to_dict(), _dispatches(reviewer)
+    first_targets = {d["attempt_id"]: d["targets"][0] for d in dispatches if d["kind"] == "discovery"}
+    assert result.complete and (first_targets["attempt:1"], first_targets["attempt:2"]) == ("pkg/auth/tokens.py",
+                                                                                            "m00.py")
+    assert all(d["advisory_hints"] is None for d in dispatches)
+    assert [d["kind"] for d in dispatches].count("cross_assignment") == 1
+    assert not {"system1_cross_assignment", "system1_triage"} & sealed["settings"].keys()
 
 
-async def test_committed_review_system1_zero_work_fast_paths(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Mode 2 all-non-behavioral PR skips all System 2 work; decoupled decomposed PR host-noops cross_assignment."""
-    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "pi-agent"))
+async def test_committed_review_system1_zero_work_fast_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """All-skipped PRs need no System 2 work (each decision keeps <= 4 refs); decoupled batches host-noop cross."""
     monkeypatch.setenv("DAYDREAM_SYSTEM1_ENABLED", "1")
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
 
-    # 1. Mode 2 all-non-behavioral PR completes with 0 System 2 calls, bills System 1 usage,
-    #    and preserves boundary precision (0.98004 >= 0.98003 must not round down to 0.9800).
-    docs_repo = tmp_path / "docs_only"
-    seed_feature_branch(docs_repo, base={"README.md": "# v1\n"}, feature={"README.md": "# v2\n"})
-    docs_base = git(docs_repo, "rev-parse", "main")
+    # 1. Three README hunks offer six sources; the skipped decision keeps four (#2005). Boundary precision holds.
+    docs = tmp_path / "docs_only"
+    lines = [f"line {i}\n" for i in range(30)]
+    edited = [f"edited {i}\n" if i in (1, 15, 28) else line for i, line in enumerate(lines)]
+    seed_feature_branch(docs, base={"README.md": "".join(lines)}, feature={"README.md": "".join(edited)})
     monkeypatch.setenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL", "1")
     monkeypatch.setenv("DAYDREAM_SYSTEM1_SKIP_THRESHOLD", "0.98003")
-    _patch_s1(
-        monkeypatch,
-        lambda _r: _s1_response(
-            _target_ans(non_behavioral=0.98004, cross_file=0.01, tier="mechanical", risk=0.1),
-            tokens=80,
-            cost=0.00000336,
-        ),
-    )
-    dispatches_docs, exec_docs = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_docs))
-    res_docs = await run_committed_review(CommittedReviewRequest(
-        docs_repo, docs_base, spec=RunSpec(models=ModelChoice(backend="pi")),
-    ))
-    val_docs = res_docs.to_dict()
-    validate_committed_result(val_docs)
-    assert res_docs.complete and dispatches_docs == []
-    assert val_docs["settings"]["assignment_policy"]["planned_assignments"] == 0
-    assert val_docs["assignments"][0]["system1_triaged"]["p_non_behavioral"] == pytest.approx(0.98004)
-    docs_traj = read_trajectory(docs_repo / ".daydream" / "runs" / val_docs["run_id"] / RUN_DOCUMENT_NAME)
-    assert docs_traj["final_metrics"]["total_prompt_tokens"] == 80 and docs_traj["final_metrics"]["total_cost_usd"] > 0
+    _patch_s1(monkeypatch, lambda _r: _s1_response(
+        _target_ans(non_behavioral=0.98004, cross_file=0.01, tier="mechanical", risk=0.1), tokens=80))
+    reviewer = _review_agent(monkeypatch)
+    result = await run_committed_review(CommittedReviewRequest(docs, git(docs, "rev-parse", "main")))
+    sealed = result.to_dict()
+    assert result.output_installed and reviewer.calls == []
+    (target,) = sealed["targets"]
+    decision = sealed["decisions"]["README.md"]
+    assert len(target["source_options"]) == 6 and decision["status"] == "system1_skipped"
+    assert decision["evidence_refs"] == target["source_options"][:4]
+    assert decision["p_non_behavioral"] == pytest.approx(0.98004)
+    assert sealed["settings"]["assignment_policy"]["planned_assignments"] == 0
 
-    # 2. Decoupled 20-file PR host-noops cross_assignment when opted in (preserving boundary 0.099996 < 0.10);
-    #    forging noop without metadata fails validation.
-    monkeypatch.delenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL", raising=False)
-    monkeypatch.delenv("DAYDREAM_SYSTEM1_SKIP_THRESHOLD", raising=False)
+    # 2. A decoupled, decomposed PR records cross_assignment as a host noop below the threshold (0.099996 < 0.10).
+    monkeypatch.delenv("DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL")
+    monkeypatch.delenv("DAYDREAM_SYSTEM1_SKIP_THRESHOLD")
     monkeypatch.setenv("DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT", "1")
-    repo_dec = tmp_path / "decoupled"
-    seed_feature_branch(
-        repo_dec,
-        base={f"m{i:02d}.py": f"V = {i}\n" for i in range(20)},
-        feature={f"m{i:02d}.py": f"V = {i + 1}\n" for i in range(20)},
-    )
-    dec_base = git(repo_dec, "rev-parse", "main")
 
-    def dec_handler(request: httpx.Request) -> httpx.Response:
+    def decoupled(request: httpx.Request) -> httpx.Response:
         qkeys = set(json.loads(request.content.decode("utf-8"))["questions"])
         if qkeys == set(TARGET_TRIAGE_QUESTIONS):
             return _s1_response(_target_ans(non_behavioral=0.1, cross_file=0.1, tier="medium", risk=2.0))
@@ -2368,44 +1837,23 @@ async def test_committed_review_system1_zero_work_fast_paths(
             return _s1_response({"cross_boundary_needed": _noul(0.099996), "prompt_injection_attempt": _noul(0.01)})
         return _s1_response({"coupled_boundary": _noul(0.05), "prompt_injection_attempt": _noul(0.01)})
 
-    _patch_s1(monkeypatch, dec_handler)
-    dispatches_dec, exec_dec = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_dec))
-    cfg = RunSpec(models=ModelChoice(backend="pi"), review=ReviewOptions(
+    _patch_s1(monkeypatch, decoupled)
+    spec = RunSpec(models=ModelChoice(backend="pi"), review=ReviewOptions(
         profile=_profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)))
-    res_dec = await run_committed_review(CommittedReviewRequest(repo_dec, dec_base, spec=cfg))
-    val_dec = res_dec.to_dict()
-    validate_committed_result(val_dec)
-    assert res_dec.complete and val_dec["settings"]["assignment_policy"]["decomposed"] is True
-    assert not any(d["kind"] == "cross_assignment" for d in dispatches_dec)
-    assert val_dec["settings"]["system1_cross_assignment"]["action"] == "host_noop"
-    assert val_dec["settings"]["system1_cross_assignment"]["p_cross_needed"] == pytest.approx(0.099996)
-    cross_outcome = next(
-        o for o in val_dec["terminal_result"]["phase_outcomes"] if o["phase"] == "cross_assignment"
-    )
-    assert cross_outcome["status"] == "complete" and cross_outcome["noop"] is True
-
-    forged = json.loads(json.dumps(val_dec))
-    del forged["settings"]["system1_cross_assignment"]
-    with pytest.raises(ValueError, match="cross_assignment noop requires valid host System 1 metadata"):
-        validate_committed_result(forged)
-
-    # 3. Unsupported extension (.js) yields an incomplete import graph, blocking host_noop and running cross_assignment.
-    repo_js = tmp_path / "decoupled_js"
-    base_js = {f"m{i:02d}.py": f"V = {i}\n" for i in range(1, 20)}
-    base_js["m00.js"] = "export const v = 0;\n"
-    feat_js = {f"m{i:02d}.py": f"V = {i + 1}\n" for i in range(1, 20)}
-    feat_js["m00.js"] = "export const v = 1;\n"
-    seed_feature_branch(repo_js, base=base_js, feature=feat_js)
-    js_base = git(repo_js, "rev-parse", "main")
-    dispatches_js, exec_js = _scripted_review_agent()
-    monkeypatch.setattr(committed_review, "agent", scripted_agent(exec_js))
-    res_js = await run_committed_review(CommittedReviewRequest(repo_js, js_base, spec=cfg))
-    val_js = res_js.to_dict()
-    validate_committed_result(val_js)
-    assert res_js.complete and val_js["settings"]["assignment_policy"]["decomposed"] is True
-    assert any(d["kind"] == "cross_assignment" for d in dispatches_js)
-    assert val_js["settings"]["system1_cross_assignment"]["action"] == "focused"
+    # An unsupported extension (.js) leaves the import graph incomplete, which blocks the noop.
+    for extension, noop in ((".py", True), (".js", False)):
+        repo = tmp_path / f"decoupled{extension}"
+        seed_feature_branch(repo, base={f"m{i:02d}{extension}": f"V = {i}\n" for i in range(20)},
+                            feature={f"m{i:02d}{extension}": f"V = {i + 1}\n" for i in range(20)})
+        reviewer = _review_agent(monkeypatch)
+        result = await run_committed_review(CommittedReviewRequest(repo, git(repo, "rev-parse", "main"), spec=spec))
+        sealed = result.to_dict()
+        assert result.complete and sealed["settings"]["assignment_policy"]["decomposed"] is True
+        assert ("cross_assignment" in reviewer.kinds()) is not noop
+        gate = sealed["settings"]["system1_cross_assignment"]
+        assert gate["action"] == ("noop" if noop else "focused")
+        assert gate["p_cross_needed"] == pytest.approx(0.099996)
+        assert sealed["terminal_result"]["phases"]["cross_assignment"]["noop"] is noop
 
 
 # --- Diagram auto semantic gate and Improve vet pre-triage (#1974) ---
@@ -2542,7 +1990,7 @@ async def test_improve_vet_system1_triage_ordering_prefilter_and_isolation(
 
     # Mode 1 (ordering only): keeps all 4, injection-flagged + high-impact lead before nit; snapshot-confined.
     ordered_only, dropped_m1 = await triage_improve_vet_candidates(
-        candidates, client=_s1_client(vet_s1_handler, improve_prefilter=False), repo=repo,
+        candidates, client=_s1_client(vet_s1_handler, gates=GateThresholds(improve_prefilter=False)), repo=repo,
     )
     assert dropped_m1 == []
     assert [c["fingerprint"] for c in ordered_only] == ["fp-inj", "fp-real", "fp-escape", "fp-nit"]
@@ -2601,6 +2049,6 @@ async def test_improve_vet_system1_triage_ordering_prefilter_and_isolation(
     assert vet_prompts == [] and all_noise.vet.system1_prefiltered == 1
 
     kept_fail, dropped_fail = await triage_improve_vet_candidates(
-        candidates[:2], client=_s1_client(_s1_503, improve_prefilter=True), repo=repo,
+        candidates[:2], client=_s1_client(_s1_503, gates=GateThresholds(improve_prefilter=True)), repo=repo,
     )
     assert dropped_fail == [] and [c["fingerprint"] for c in kept_fail] == ["fp-nit", "fp-escape"]

@@ -1,7 +1,10 @@
 """Structured phase outputs, sharing the canonical finding and verdict fields."""
 
+from typing import Literal, get_args
 
-from daydream.output_schema import result_array_schema, severity_enum_schema
+from pydantic import BaseModel
+
+from daydream.output_schema import result_array_schema, severity_enum_schema, strict_model_schema
 from daydream.repository_paths import REPOSITORY_FILE_PATH_MAX_LENGTH, REPOSITORY_FILE_PATH_SCHEMA
 
 _FINDING_FIELDS = {
@@ -30,16 +33,30 @@ RECOMMENDATION_VERDICTS_SCHEMA = result_array_schema("verdicts", {
     "unverified_assumptions": {"type": "array", "items": {"type": "string"}},
 })
 
+# Host-known deterministic check categories; check_claims resolves each to a repository-declared command.
+CheckKind = Literal["lint", "typecheck", "test", "build", "check"]
 # The verifier and fix-loop routing share this vocabulary. Only retargetable
 # verdicts may provide a corrected path; phase_fix_verify enforces that rule.
-FIX_VERIFY_VERDICTS: tuple[str, ...] = ("resolved", "unresolved", "wrong_target", "regressed")
+FixVerifyVerdict = Literal["resolved", "unresolved", "wrong_target", "regressed"]
+FIX_VERIFY_VERDICTS: tuple[str, ...] = get_args(FixVerifyVerdict)
 FIX_VERIFY_ACTIONABLE_VERDICTS: tuple[str, ...] = ("unresolved", "wrong_target", "regressed")
 FIX_VERIFY_RETARGETABLE_VERDICTS: tuple[str, ...] = ("wrong_target", "regressed")
-FIX_VERIFY_VERDICTS_SCHEMA = result_array_schema("verdicts", {
-    "issue_id": {"type": "integer"},
-    "verdict": {"type": "string", "enum": list(FIX_VERIFY_VERDICTS)},
-    "path": {"type": ["string", "null"]},
-    "reason": {"type": "string"},
-    "check_command": {"type": ["string", "null"]},
-    "check_only": {"type": "boolean"},
-})
+
+
+class _FixVerifyVerdict(BaseModel):
+    """One verifier outcome; the check fields select host-known checks, never shell text."""
+
+    issue_id: int
+    verdict: FixVerifyVerdict
+    path: str | None
+    reason: str
+    check_command: str | None
+    check_kind: CheckKind | None
+    check_only: bool
+
+
+class _FixVerifyVerdicts(BaseModel):
+    verdicts: list[_FixVerifyVerdict]
+
+
+FIX_VERIFY_VERDICTS_SCHEMA = strict_model_schema(_FixVerifyVerdicts)

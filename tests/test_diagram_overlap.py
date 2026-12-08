@@ -128,7 +128,7 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
         (review,) = delivered
         assert review.terminal_result["analysis_state"] == "complete"
         assert review.terminal_result["analyzed_revision"]["head_sha"] == git(target, "rev-parse", "HEAD")
-        assert [scope["scope_id"] for scope in review.terminal_result["planned_scopes"]] == ["committed:00000"]
+        assert review.terminal_result["phases"]["discovery"]["status"] == "complete"
         # Its summary names each phase's config-resolved settings; the stub reports no usage, so usage is
         # unrecorded (null), never zero, while each phase's own intervals give it a wall time.
         phases = review.summary["phases"]
@@ -142,7 +142,7 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
         (item,) = review.items
         assert {key: item[key] for key in ("id", "file", "line", "description", "severity")} == {
             "id": 1, "file": "README.md", "line": 1, "description": "Sample issue", "severity": "medium"}
-        assert item["item_uid"] and item["rationale"].startswith("The changed behavior is incorrect.")
+        assert item["item_uid"] and item["rationale"].startswith("The changed behavior is incorrect")
         assert not {"confidence", "lens"} & item.keys()
         assert json.loads((target / ".daydream/deep/merged-items.json").read_text())["items"] == review.items
         # The embedder's description for this head reached both assignments as a bounded preview and via review_source,
@@ -150,7 +150,7 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
         assert [(call["review_instructions"].count("EMBEDDER_STATED_INTENT"),
                  call["prompt"].count("EMBEDDER_STATED_INTENT"),
                  call["historical_context"])
-                for call in backend.calls if call.get("review_instructions")] == [
+                for call in backend.calls if "Committed review assignment: " in call["prompt"]] == [
             (0, 1, {"context": "EMBEDDER_STATED_INTENT"})] * 2
         # A description frozen for another head, with no approved head to check it against earlier, is
         # refused when the review is planned: the run fails and no model is asked.

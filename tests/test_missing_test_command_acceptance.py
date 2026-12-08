@@ -6,7 +6,6 @@ Only the external backend is replaced in the runner regressions.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from collections.abc import Callable
@@ -108,8 +107,7 @@ async def test_runner_rejects_missing_canonical_before_fix_or_test(
         assert rc != 0, "unconfigured validation cannot authorize a successful fix flow"
         assert (notice in collapse_panel_text(capsys)) is dirty
         coverage = json.loads((deep / "review-coverage.json").read_text())
-        assert (coverage["schema_version"], coverage["analyzed_revision"].get("tracked_worktree_edits")) == (
-            (3, True) if dirty else (1, None))
+        assert coverage["analyzed_revision"]["kind"] == ("worktree" if dirty else "committed")
     assert _state(target) == before, "configuration rejection changed owner source/index/HEAD"
     assert not counter.exists(), "the manifest candidate was executed without admission"
     assert backend.test_suite_calls == 0
@@ -118,10 +116,10 @@ async def test_runner_rejects_missing_canonical_before_fix_or_test(
     committed = json.loads((deep / "committed-review.json").read_text())
     assert [(finding["payload"]["file"], finding["payload"]["line"]) for finding in committed["findings"]] == [
         ("api.py", 3)], "a claim citing only its assigned ref is admitted at the committed line's working-tree line"
-    reviewed = hashlib.sha256((target / "base.txt").read_bytes()).hexdigest()
-    assert [(ref["path"], ref["side"], ref["source_range"], ref["artifact_sha256"])
+    # HEAD's base.txt has one line, so only the reviewed bytes admit a range at line 2.
+    assert [(ref["path"], ref["side"], ref["source_range"])
             for finding in committed["findings"] for ref in finding["payload"]["evidence_refs"]
-            if ref["role"] == "supporting"] == [("base.txt", "new", {"start": 2, "end": 2}, reviewed)], (
+            if ref["role"] == "supporting"] == [("base.txt", "new", {"start": 2, "end": 2})], (
         "a supporting reference into an uncommitted line resolves against the reviewed bytes")
     phases = _scan_trajectory_extra(target / ".daydream", trajectory, "daydream_phase")
     assert not {"test", "fix"}.intersection(phases)

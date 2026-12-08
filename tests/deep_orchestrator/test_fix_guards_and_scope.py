@@ -33,7 +33,7 @@ async def test_test_healing_guard_reverts_generated_migration_edit(
 
     project, migration = _migration_project(tmp_path, "heal_migration_repo")
     pre_migration = migration.read_bytes()
-    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **kw: "y")
+    monkeypatch.setattr("daydream.run_context._prompt_user", lambda *a, **_kw: "y")
     mute_side_effects(heal=False)
     stub = _install_stub_backend(monkeypatch, project)
     stub.heal_fix_generated = "migrations/0001_init.sql"
