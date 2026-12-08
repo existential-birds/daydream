@@ -1,4 +1,4 @@
-"""One subprocess JSONL driver for the CLI adapters (Codex, Pi and plugin adapters).
+"""The subprocess JSONL driver, wire primitives and attempt lifecycle evidence shared by the CLI adapters.
 
 The driver owns spawning, stdin, idle and terminal-drain reads, a 20-line redacted
 stderr ring, the exit reap, shielded teardown, version probes and lifecycle
@@ -6,6 +6,10 @@ observation. Adapters supply a per-invocation ``CliCodec`` that decodes lines in
 events and decides the outcome; the driver never interprets the protocol. Teardown
 always precedes ``finalize``, so a result is delivered only after the child's
 observed exit and bounded cleanup.
+
+The runner owns each attempt's ``LifecycleCollector`` and freezes it synchronously
+before recorder/span finalization. Times are seconds since dispatch on Daydream's
+monotonic clock; observing activity never changes timeout or retry decisions.
 """
 
 from __future__ import annotations
@@ -15,32 +19,143 @@ import contextlib
 import hashlib
 import json
 import re
+import tempfile
 from collections import deque
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Protocol, TypeVar
 
 import anyio
+from pydantic import BaseModel, ConfigDict, ValidationError, WrapValidator
 
+from daydream import clock
 from daydream.backends import STREAM_IDLE_TIMEOUT_ENV, AgentEvent
-from daydream.backends.lifecycle import LifecycleCollector, current_lifecycle
 from daydream.process_teardown import cancel_processes, observe_process_exit, terminate_process
 from daydream.redaction import redact_structured_text
+from daydream.review_budget import AttemptLifecycle, LifecycleStage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
-    from pathlib import Path
+    from contextlib import AsyncExitStack
 
+    from pydantic import ValidatorFunctionWrapHandler
+
+T = TypeVar("T")
 STDOUT_LIMIT_BYTES = 10 * 1024 * 1024
-_EXCERPT_LINES = 20
-_EXCERPT_CHARS = 256
+_EXCERPT_LINES, _EXCERPT_CHARS = 20, 256
 # A stripped Rust backtrace frame (`N: symbol`) or its location (`at path:line`).
 _BACKTRACE_FRAME = re.compile(r"\d+: |at ")
 _PEM = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
 
 
+def _soft(value: object, handler: ValidatorFunctionWrapHandler) -> object:
+    try:
+        return handler(value)
+    except ValidationError:
+        return None
+
+
+# A field that is None when its native value has the wrong shape, so one bad field never drops an event.
+Soft = Annotated[T | None, WrapValidator(_soft)]
+
+
+class Wire(BaseModel):
+    """A frozen, non-coercing view of one native record; unknown native keys are ignored."""
+    model_config = ConfigDict(strict=True, frozen=True)
+
+
+def private_file(stack: AsyncExitStack, text: str, *, prefix: str, suffix: str) -> Path:
+    """A closed private UTF-8 file removed when *stack* closes."""
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix=prefix, suffix=suffix, delete=False) as handle:
+        handle.write(text)
+    path = Path(handle.name).absolute()
+    stack.callback(path.unlink, missing_ok=True)
+    return path
+
+
+def selection_identity(*parts: object) -> dict[str, object]:
+    """An opaque SHA-256 identity of a native selection; callers pass no credentials or environment."""
+    encoded = json.dumps(parts, sort_keys=True, default=str).encode()
+    return {"configuration_identity": hashlib.sha256(encoded).hexdigest()}
+
+
+class LifecycleCollector:
+    """Accumulate one attempt's scalar evidence until an idempotent freeze; no native payload is accepted."""
+
+    def __init__(self, *, attempt: int, started_at: float) -> None:
+        self._started_at = started_at
+        self._snapshot = AttemptLifecycle(attempt=attempt)
+        self._active = self._finalized = False
+
+    def bind(self) -> Token[LifecycleCollector | None]:
+        """Bind this attempt only; concurrent invocations inherit separate collectors."""
+        return _CURRENT.set(self)
+
+    @staticmethod
+    def reset(token: Token[LifecycleCollector | None]) -> None:
+        _CURRENT.reset(token)
+
+    def _elapsed(self) -> float:
+        return max(0.0, clock.monotonic() - self._started_at)
+
+    def _update(self, snapshot: AttemptLifecycle) -> None:
+        if not self._finalized:
+            self._snapshot = snapshot
+
+    def activate(self, backend: str) -> None:
+        self._active = True
+        self._update(replace(self._snapshot, backend=backend))
+
+    def line(self) -> None:
+        self._update(replace(self._snapshot, lines=self._snapshot.lines + 1, last_progress_s=self._elapsed()))
+
+    def active_tools(self, count: int) -> None:
+        self._update(replace(self._snapshot, active_tools=max(0, count), last_progress_s=self._elapsed()))
+
+    def terminal(self) -> None:
+        if self._snapshot.terminal_s is None:
+            self._update(replace(self._snapshot, terminal_s=self._elapsed()))
+
+    def eof(self) -> None:
+        self._update(replace(self._snapshot, stdout_eof=True))
+
+    def exited(self, returncode: int) -> None:
+        if self._snapshot.returncode is None:
+            self._update(replace(self._snapshot, returncode=returncode))
+
+    def expiry(self, stage: LifecycleStage) -> None:
+        self._update(replace(self._snapshot, expired=self._snapshot.expired or stage))
+
+    def snapshot(self) -> AttemptLifecycle | None:
+        """Current facts without freezing the attempt; None when no adapter activated it."""
+        if not self._active:
+            return None
+        return self._snapshot if self._finalized else replace(self._snapshot, elapsed_s=self._elapsed())
+
+    def finalize(self) -> AttemptLifecycle | None:
+        """Freeze without awaiting or yielding, including on cancellation/GeneratorExit."""
+        snapshot = self.snapshot()
+        if snapshot is not None:
+            self._snapshot, self._finalized = snapshot, True
+        return snapshot
+
+
+_CURRENT: ContextVar[LifecycleCollector | None] = ContextVar("backend_lifecycle", default=None)
+
+
+def current_lifecycle() -> LifecycleCollector | None:
+    """The runner-owned collector, if executing inside an attempt."""
+    return _CURRENT.get()
+
+
+def attempt_lifecycle() -> LifecycleCollector:
+    """The runner-owned collector, or an unbound one whose evidence nobody reads."""
+    return _CURRENT.get() or LifecycleCollector(attempt=0, started_at=0.0)
+
+
 class StreamStalledError(Exception):
     """The CLI produced no stdout for the idle window; one fresh subprocess may recover it."""
-
     retryable = True
     max_retries = 1
 
@@ -54,7 +169,6 @@ class StreamStalledError(Exception):
 @dataclass
 class SpawnSpec:
     """One child's argv, complete environment and input; ``merge_stderr`` reads stderr as stdout."""
-
     argv: list[str]
     env: dict[str, str]
     cwd: Path | None = None
@@ -67,7 +181,6 @@ class SpawnSpec:
 @dataclass
 class ExitStatus:
     """What the host observed when the stream ended: exit code, cleanup expiry and the stderr excerpt."""
-
     returncode: int | None
     cleanup_expired: bool
     excerpt: list[str] = field(default_factory=list)
@@ -75,36 +188,24 @@ class ExitStatus:
 
 class CliCodec(Protocol):
     """One invocation's protocol: prepared argv, line decoding and the outcome after teardown."""
-
     spec: SpawnSpec
     reap_timeout_s: float | None
     cleanup_timeout_s: float | None
 
     def line_timeout(self) -> float | None:
         """This line's read window; zero or less after a terminal deadline drains only buffered lines."""
-        ...
 
     def decode(self, line: str) -> Iterable[AgentEvent]:
         """Events for one stripped stdout line; raises to stop the invocation."""
-        ...
 
     def closing(self) -> None:
         """Revoke host authority before the process is torn down."""
-        ...
 
     def finalize(self, status: ExitStatus) -> Iterable[AgentEvent]:
         """Terminal events after exit and cleanup; raises for an unsuccessful outcome."""
-        ...
 
     def failed(self, error: Exception, status: ExitStatus) -> Iterable[AgentEvent]:
         """Diagnostics for an invocation ending in *error*, which the driver re-raises unless this raises."""
-        ...
-
-
-def selection_identity(*parts: object) -> dict[str, object]:
-    """An opaque SHA-256 identity of a native selection; callers pass no credentials or environment."""
-    encoded = json.dumps(parts, sort_keys=True, default=str).encode()
-    return {"configuration_identity": hashlib.sha256(encoded).hexdigest()}
 
 
 def process_exit_message(display: str, returncode: int, lines: list[str]) -> str:
@@ -118,7 +219,7 @@ def process_exit_message(display: str, returncode: int, lines: list[str]) -> str
 class CliProcess:
     """One spawned child: decoded stdout lines, a redacted stderr ring, reap and idempotent teardown."""
 
-    def __init__(self, cli: str, spec: SpawnSpec, lifecycle: LifecycleCollector | None) -> None:
+    def __init__(self, cli: str, spec: SpawnSpec, lifecycle: LifecycleCollector) -> None:
         self.cli, self._spec, self.lifecycle = cli, spec, lifecycle
         self.excerpt: deque[str] = deque(maxlen=_EXCERPT_LINES)
         self.proc: asyncio.subprocess.Process | None = None
@@ -197,11 +298,9 @@ class CliProcess:
         stdout, drained = self.proc.stdout, 0
         while raw := await self._readline(stdout, timeout_s := self._window(stdout, timeout_for_line(), drained)):
             drained += timeout_s is not None and timeout_s <= 0
-            if self.lifecycle is not None:
-                self.lifecycle.line()
+            self.lifecycle.line()
             yield raw.decode(errors="replace").strip()  # invalid UTF-8 becomes a malformed line, not a crash
-        if self.lifecycle is not None:
-            self.lifecycle.eof()
+        self.lifecycle.eof()
 
     async def reap(self, timeout_s: float | None) -> int:
         """The actual exit code; a TimeoutError means the child outlived the allowance."""
@@ -209,8 +308,7 @@ class CliProcess:
         async with asyncio.timeout(timeout_s):
             returncode = await observe_process_exit(self.proc)
             await self.proc.wait()
-        if self.lifecycle is not None:
-            self.lifecycle.exited(returncode)
+        self.lifecycle.exited(returncode)
         return returncode
 
     async def close(self, cleanup_timeout_s: float | None) -> bool:
@@ -228,8 +326,8 @@ class CliProcess:
                         await asyncio.gather(self._drain, return_exceptions=True)
             except TimeoutError:
                 expired = True  # recorded by the driver after the codec names any earlier expiry
-            if self.proc is not None and self.proc.returncode is not None and self.lifecycle is not None:
-                self.lifecycle.exited(self.proc.returncode)
+            if self.returncode is not None:
+                self.lifecycle.exited(self.returncode)
         self._closed.set_result(expired)
         return expired
 
@@ -243,7 +341,7 @@ class SubprocessJsonlDriver:
 
     async def run(self, codec: CliCodec) -> AsyncGenerator[AgentEvent]:
         """Spawn, decode, reap, tear down and finalize one invocation."""
-        process = CliProcess(self.cli, codec.spec, current_lifecycle())
+        process = CliProcess(self.cli, codec.spec, attempt_lifecycle())
         self._live.add(process)
         try:
             await process.start()
@@ -263,14 +361,14 @@ class SubprocessJsonlDriver:
             raise
         finally:
             codec.closing()
-            if await process.close(codec.cleanup_timeout_s) and process.lifecycle is not None:
+            if await process.close(codec.cleanup_timeout_s):
                 process.lifecycle.expiry("cleanup")
             self._live.discard(process)
 
     async def probe(self, argv: list[str], env: dict[str, str], *, cwd: Path | None,
                     timeout_s: float) -> tuple[int | None, list[str]]:
         """Run one short command such as ``--version``: its exit code (None on timeout) and nonempty lines."""
-        process = CliProcess(argv[0], SpawnSpec(argv, env, cwd), None)
+        process = CliProcess(argv[0], SpawnSpec(argv, env, cwd), LifecycleCollector(attempt=0, started_at=0.0))
         self._live.add(process)
         lines: list[str] = []
         try:
@@ -286,7 +384,7 @@ class SubprocessJsonlDriver:
 
     async def cancel(self) -> None:
         """Terminate and reap every live process of this adapter."""
-        live = [process for process in list(self._live) if process.proc is not None]
+        live = list(self._live)
         await cancel_processes([process.proc for process in live if process.proc is not None])
         with anyio.CancelScope(shield=True):
             for process in live:

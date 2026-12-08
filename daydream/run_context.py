@@ -13,7 +13,7 @@ from rich.text import Text
 from daydream import config
 from daydream.github_app import GitHubIdentity
 from daydream.hooks import Hooks
-from daydream.outage_circuit import OutageCircuit
+from daydream.retry import OutageCircuit
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator

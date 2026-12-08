@@ -15,8 +15,7 @@ import pytest
 from daydream.backends import BackendExecutionInput
 from daydream.backends.codex import CodexBackend
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamPhase
-from tests.harness.codex_replay import make_mock_process_from_fixture
-from tests.harness.process_replay import make_request
+from tests.harness.fake_cli_process import make_mock_process_from_fixture, make_request
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:

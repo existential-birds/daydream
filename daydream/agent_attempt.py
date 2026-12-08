@@ -13,37 +13,41 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 import anyio
 
 from daydream import clock
-from daydream.agent_output import AgentOutcome, OutputPolicy, Stopped, resolve_output
-from daydream.agent_stream import EventStreamScope, Observers, ToolSupervisorFailure, observed_failure
+from daydream.agent_stream import (
+    AgentOutcome,
+    AttemptOutput,
+    EventStreamScope,
+    Observers,
+    OutputPolicy,
+    Stopped,
+    ToolSupervisorFailure,
+    observed_failure,
+    resolve_output,
+)
 from daydream.artifacts.session import artifact_session_active, assert_model_cwd_clean
 from daydream.backends import (
     AgentEvent,
     AgentRequest,
     Backend,
-    ContinuationToken,
     JsonOutput,
-    RequestEvent,
-    ResultEvent,
-    TextEvent,
     TextOutput,
     ToolStartEvent,
     TurnEndEvent,
 )
-from daydream.backends.lifecycle import LifecycleCollector
+from daydream.backends.driver import LifecycleCollector
+from daydream.backends.policy import display_shell_command
 from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.evidence.recorder import accumulate, get_current_recorder
 from daydream.observability.spans import attempt_scope
-from daydream.outage_circuit import Closed, HalfOpen
-from daydream.retry import classify_failure, plan_retry_delay, retry_hint
+from daydream.retry import Closed, HalfOpen, classify_failure, plan_retry_delay, retry_hint
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import resolve_run_context
-from daydream.shell_display import display_shell_command
 from daydream.ui.stream import AgentDisplay
 
 if TYPE_CHECKING:
@@ -53,20 +57,17 @@ if TYPE_CHECKING:
     from rich.console import Console
     from rich.text import Text
 
-    from daydream.backends.lifecycle import AttemptLifecycle
     from daydream.evidence.models import DaydreamPhase
     from daydream.host_tools import HostToolBinding
     from daydream.prompt_budget import PreparedSanctionedInputs
 
 _logger = logging.getLogger(__name__)
-_COMMITTED_TURN_BYTES = 128 * 1024
 _WALL = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
 
 
 @dataclass(frozen=True)
 class Observation:
     """How one call is observed: its stage scope, progress callback and recorded system prompt."""
-
     stage_scope_id: str | None = None
     progress_callback: Callable[[Text], object] | None = None
     recorded_system_prompt: Callable[[str], str] | None = None
@@ -75,7 +76,6 @@ class Observation:
 @dataclass(frozen=True)
 class Call:
     """One logical invocation's fixed inputs; ``request`` is the template every attempt renews."""
-
     backend: Backend
     cwd: Path
     request: AgentRequest
@@ -103,49 +103,6 @@ class Call:
             self.host_tools.close_authority()
 
 
-@dataclass
-class _Output:
-    """One attempt's accumulated output; a failed attempt's partials never leak into the result."""
-
-    committed: bool
-    structured: bool
-    parts: list[str] = field(default_factory=list)
-    turn_bytes: int = 0
-    overflow: bool = False
-    completed: tuple[str, bool] = ("", False)
-    result: object = None
-    continuation: ContinuationToken | None = None
-    native_output: bool = False
-
-    def absorb(self, event: AgentEvent, *, host_tools: bool) -> None:
-        if isinstance(event, RequestEvent):
-            # A host-tool or native submission is the only output; prose never becomes it.
-            native = event.controls.native_schema is True and event.output_schema is not None
-            self.native_output = host_tools or native
-        elif isinstance(event, TextEvent) and not self.native_output:
-            self._text(event.text)
-        elif isinstance(event, TurnEndEvent) and self.structured:
-            self.completed = "".join(self.parts), self.overflow
-            self.parts, self.turn_bytes, self.overflow = [], 0, False
-        elif isinstance(event, ResultEvent):
-            self.result, self.continuation = event.structured_output, event.continuation
-
-    def _text(self, text: str) -> None:
-        # A committed turn keeps at most 128 KiB of final text; an overflow is never salvaged.
-        size = len(text.encode()) if self.committed else 0
-        if self.turn_bytes + size > _COMMITTED_TURN_BYTES:
-            self.overflow = True
-        elif text or not self.committed:
-            self.parts.append(text)
-            self.turn_bytes += size
-
-    def raw(self) -> tuple[str, bool]:
-        """The final text and whether it overflowed: the open turn, else the last completed one."""
-        if not self.structured or self.parts or self.overflow:
-            return "".join(self.parts), self.overflow and self.structured
-        return self.completed
-
-
 class AttemptLadder:
     """Run one call's attempts under its ledger and resolve the outcome."""
 
@@ -155,19 +112,16 @@ class AttemptLadder:
         self.policy = call.backend.capabilities.retry
         self.pending_refund = self.refund_point = 0
         self.last_error: BaseException | None = None
-        self.lifecycle: LifecycleCollector | None = None
+        self.lifecycle = LifecycleCollector(attempt=0, started_at=0.0)  # inactive until the first dispatch
         self.retry_class: str | None = None
         self.stop: StopRecord | None = None
         self.output = self._fresh()
 
-    def _fresh(self) -> _Output:
-        return _Output(self.call.committed, not isinstance(self.call.request.output, TextOutput))
-
-    def progress(self) -> AttemptLifecycle | None:
-        return self.lifecycle.snapshot() if self.lifecycle is not None else None
+    def _fresh(self) -> AttemptOutput:
+        return AttemptOutput(self.call.committed, not isinstance(self.call.request.output, TextOutput))
 
     def _record_stop(self, code: ReasonCode) -> StopRecord:
-        return self.call.budget.stop(code, error=self.last_error, progress=self.progress())
+        return self.call.budget.stop(code, error=self.last_error, progress=self.lifecycle.snapshot())
 
     async def run(self) -> AgentOutcome:
         budget, code = self.call.budget, None
@@ -220,7 +174,7 @@ class AttemptLadder:
         if isinstance(primary, asyncio.CancelledError) and budget.stopped is None:
             self._record_stop(ReasonCode.INTERRUPTION)
         elif isinstance(primary, Exception) and budget.stopped is None:
-            budget.fail(observed_failure(primary, self.call.host_tools), progress=self.progress())
+            budget.fail(observed_failure(primary, self.call.host_tools), progress=self.lifecycle.snapshot())
         try:
             display.finish()
         except Exception as exc:
@@ -258,7 +212,7 @@ class AttemptLadder:
     async def _attempt(self, attempt: int, remaining: int | None, display: AgentDisplay) -> ReasonCode | None:
         call = self.call
         request = self._dispatch(attempt, remaining)
-        if request is None or self.lifecycle is None:
+        if request is None:
             return _WALL
         events = call.backend.execute(call.cwd, request)
         async with (attempt_scope(attempt + 1) as sink,

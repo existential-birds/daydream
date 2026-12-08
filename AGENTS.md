@@ -108,7 +108,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `hooks.py` | The one customization seam: frozen `Hooks` passed to `runner.run` |
 | `deep/`, `packages/daydream-improve` | Orchestrators calling their steps in order; typed run state in `deep/review_state.py` and `daydream_improve/state.py`. Plugin flows subclass `run_spec.FlowMode` and register commands under the `daydream.commands` entry-point group; core never imports them |
 | `fix/`, `remote_ci/` | The fix loop behind the fix gate (`fix/loop.py`), confinement, test-and-heal, `commit_push` with one `TreeGuard`; exact-SHA remote CI as typed observations and outcomes. `fix/` never imports `deep/` |
-| `agent.py`, `agent_attempt.py`, `agent_output.py`, `retry.py` | `run_agent` and its attempt ladder, the `AgentOutcome` union and result selection, the one retry policy |
+| `agent.py`, `agent_attempt.py`, `agent_stream.py`, `retry.py` | `run_agent` and its attempt ladder, the `AgentOutcome` union and result selection, the one retry policy |
 | `committed_review*`, `review_*.py`, `system1*.py` | Explicit committed-review request/result and its typed records; `review_engine` state with `review_admission` (semantic claim revisions, mandatory fresh challenge), `review_scheduler` flat attempts, `review_enrichments` judges, `review_planning` sealing and `review_output`; optional advisory System 1 behind `review_system1_hooks` |
 | `backends/`, `packages/daydream-backend-*` | The common `Backend` / `AgentRequest` / `AgentEvent` contract, the one `SubprocessJsonlDriver`, the shared loopback host endpoint and `ToolPolicy`; out-of-tree adapters register under the `daydream.backends` entry-point group |
 | `evidence/`, `observability/` | Typed local evidence records, the attempt accumulator and usage billing; per-run tracing as a one-way `TraceSink` projection |
@@ -204,7 +204,7 @@ and the relevant contracts below.
 - No turn limits; bound invocations with the host ledger's absolute deadline and tool
   limit ([budget ledger](docs/runtime.md#budget-ledger)). Read defaults from
   `config.py` and `retry_policy_from_environment` in `retry.py`.
-- Adapters emit native events; `agent_output.py` selects final-turn output and the
+- Adapters emit native events; `agent_stream.py` selects final-turn output and the
   committed-review program admits review results through host tools. Retain
   raw events as evidence. Report transport gaps only from public evidence; never
   invent missing tool calls or invocation-wide coverage warnings.

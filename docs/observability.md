@@ -264,7 +264,7 @@ The host tears the process down before it formats that exception, so the excerpt
 stderr that a descendant kept open.
 
 Every attempt's lifecycle (`AttemptLifecycle` in
-[the lifecycle module](../daydream/backends/lifecycle.py)) is a closed, content-free
+[the lifecycle module](../daydream/backends/driver.py)) is a closed, content-free
 record: attempt number, backend, elapsed seconds, stdout line count, last progress time,
 active tools, terminal time, stdout EOF, child return code and the first expired stage
 (`preterminal_stream`, `terminal_drain`, `process_reap` or `cleanup`). Times are

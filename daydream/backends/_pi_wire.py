@@ -22,7 +22,7 @@ from pydantic import (
 )
 
 from daydream.backends import TokenUsage
-from daydream.backends.wire import Soft, Wire
+from daydream.backends.driver import Soft, Wire
 from daydream.diagnostics import has_unicode_controls
 
 _INT64_MAX = 2**63 - 1

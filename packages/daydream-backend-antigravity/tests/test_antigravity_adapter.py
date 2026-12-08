@@ -32,7 +32,7 @@ from daydream.backends import (
     UsageEvent,
     create_backend,
 )
-from daydream.backends.lifecycle import LifecycleCollector
+from daydream.backends.driver import LifecycleCollector
 from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 
 if TYPE_CHECKING:

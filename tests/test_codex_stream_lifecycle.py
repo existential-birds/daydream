@@ -29,18 +29,20 @@ from daydream.backends import (
     UsageEvent,
 )
 from daydream.backends.codex import CodexBackend, CodexError
-from daydream.backends.driver import StreamStalledError
-from daydream.backends.lifecycle import LifecycleCollector
+from daydream.backends.driver import LifecycleCollector, StreamStalledError
 from daydream.evidence.models import DaydreamPhase
 from daydream.host_tools import HostToolBinding, HostToolFatal, UnsubmittedTurn
 from daydream.process_teardown import ProcessCleanupTimeout
 from daydream.review_budget import BudgetLedger
 from tests.harness.codex_lifecycle_cli import LifecycleMode, install_codex_lifecycle_cli
-from tests.harness.codex_replay import make_mock_process
-from tests.harness.fake_cli_process import install_fake_cli_process, patch_stall_when_blocked
+from tests.harness.fake_cli_process import (
+    install_fake_cli_process,
+    make_mock_process,
+    make_request,
+    patch_stall_when_blocked,
+    wait_for_process_group_gone,
+)
 from tests.harness.fake_clock import FakeClock
-from tests.harness.process_replay import make_request
-from tests.harness.processes import wait_for_process_group_gone
 from tests.harness.trajectory import make_recorder, read_trajectory
 
 if TYPE_CHECKING:

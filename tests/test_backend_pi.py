@@ -36,9 +36,13 @@ from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_re
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
 from daydream.retry import classify_failure
 from daydream.review_budget import BudgetExhausted
-from tests.harness.fake_cli_process import FakeCliProcess, install_fake_cli_process, patch_stall_when_blocked
+from tests.harness.fake_cli_process import (
+    FakeCliProcess,
+    install_fake_cli_process,
+    patch_stall_when_blocked,
+    replay_process,
+)
 from tests.harness.pi_replay import make_mock_process, make_mock_process_from_fixture
-from tests.harness.process_replay import replay_process
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

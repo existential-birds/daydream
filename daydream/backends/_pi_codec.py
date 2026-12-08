@@ -34,8 +34,7 @@ from daydream.backends import (
     UsageEvent,
 )
 from daydream.backends._pi_wire import HEADERS, LABEL, ROUTING_HEADERS, Event, Message, StreamMeta, Usage
-from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, process_exit_message
-from daydream.backends.lifecycle import current_lifecycle
+from daydream.backends.driver import ExitStatus, SpawnSpec, StreamStalledError, current_lifecycle, process_exit_message
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.redaction import redact_structured_text, scrub_literals
 from daydream.retry import decode_retry_seconds, message_category

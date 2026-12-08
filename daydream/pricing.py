@@ -31,7 +31,6 @@ class ModelPrice:
     ``long_context_threshold`` doubles input rates and scales output by 1.5 once a
     request's complete input context exceeds it. ``introductory`` is the first day of
     this standard rate and the rate in effect before it."""
-
     input: float
     cached_input: float
     output: float
@@ -79,7 +78,6 @@ MODEL_PRICES: dict[str, ModelPrice] = {
 
 class _PriceOverride(BaseModel):
     """One ``[prices."<model>"]`` table: input/output are required and cached_input defaults to input."""
-
     model_config = ConfigDict(strict=True, allow_inf_nan=False)
     input: NonNegativeFloat
     output: NonNegativeFloat

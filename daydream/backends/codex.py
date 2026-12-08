@@ -31,21 +31,12 @@ from typing import TYPE_CHECKING
 
 import anyio
 
+from daydream import backends as core
 from daydream.backends import (
-    AgentEvent,
-    AgentRequest,
-    BackendCapabilities,
-    BackendExecutionInput,
-    CodexSettings,
-    InputTransport,
-    RequestControls,
-    RequestEvent,
+    driver,
 )
 from daydream.backends.codex_stream import CodexCodec, CodexError, CodexLifecycleError
-from daydream.backends.driver import SpawnSpec, SubprocessJsonlDriver, selection_identity
 from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint, exempt_loopback_from_proxy
-from daydream.backends.lifecycle import current_lifecycle
-from daydream.backends.wire import private_file
 from daydream.config import DEFAULT_CODEX_MODEL
 from daydream.git.models import GitError
 from daydream.git.repo import GitRepo
@@ -146,42 +137,38 @@ class DisposableCheckouts:
 
 class CodexBackend:
     """Run ``codex exec`` per invocation and translate its public JSONL stream."""
-
     # Read-only turns run in a disposable checkout that cannot read host artifact paths.
-    input_transport = InputTransport.INLINE_WHEN_READ_ONLY
+    input_transport = core.InputTransport.INLINE_WHEN_READ_ONLY
 
     def __init__(self, model: str | None, *, reasoning_effort: str | None = None,
-                 execution_input: BackendExecutionInput) -> None:
+                 execution_input: core.BackendExecutionInput) -> None:
         self.model, self.reasoning_effort = model or DEFAULT_CODEX_MODEL, reasoning_effort
         self._execution, settings = execution_input, execution_input.settings
-        self._settings = settings if isinstance(settings, CodexSettings) else CodexSettings()
-        self.capabilities = BackendCapabilities(host_tools=True, fanout_concurrency=execution_input.fanout_concurrency,
-                                                retry=execution_input.retry_policy)
-        self._driver = SubprocessJsonlDriver("codex")
+        self._settings = settings if isinstance(settings, core.CodexSettings) else core.CodexSettings()
+        self.capabilities = core.BackendCapabilities(
+            host_tools=True, fanout_concurrency=execution_input.fanout_concurrency, retry=execution_input.retry_policy)
+        self._driver = driver.SubprocessJsonlDriver("codex")
         self._checkouts = DisposableCheckouts("daydream-codex-read-only-")
 
     def bind_review_context(self, original_source: Path) -> dict[str, object]:
-        """Identify the model and effort; native authentication and user configuration stay live."""
-        del original_source
-        return selection_identity(self.model, self.reasoning_effort)
+        del original_source  # native authentication and user configuration stay live
+        return driver.selection_identity(self.model, self.reasoning_effort)
 
-    async def execute(self, cwd: Path, request: AgentRequest) -> AsyncGenerator[AgentEvent]:
+    async def execute(self, cwd: Path, request: core.AgentRequest) -> AsyncGenerator[core.AgentEvent]:
         """Yield one invocation's events; read-only preparation failures raise CodexError, never fall back."""
         binding = request.host_tools
         if binding is not None and (request.continuation is not None or not request.read_only):
             raise ValueError("Codex host tools require a fresh read-only invocation without continuation")
         if binding is None and request.instructions is not None:
             raise ValueError("Codex review instructions are served only with host tools")
-        lifecycle = current_lifecycle()
-        if lifecycle is not None:
-            lifecycle.activate("codex")
+        driver.attempt_lifecycle().activate("codex")
         async with AsyncExitStack() as stack:
             host = None
             if binding is not None and request.schema is not None:
                 binding.configure_schema(request.schema)
                 host = await stack.enter_async_context(binding.attempt(partial(McpHostEndpoint, native_owner="Codex")))
             checkout = await self._checkout(stack, cwd, request)
-            schema = None if host is not None or request.schema is None else private_file(
+            schema = None if host is not None or request.schema is None else driver.private_file(
                 stack, json.dumps(request.schema, separators=(",", ":")) + "\n", prefix="daydream-schema-",
                 suffix=".json")
             request_event, spec = await self._prepare(cwd, checkout, request, host, schema)
@@ -194,7 +181,7 @@ class CodexBackend:
             async for event in stream:
                 yield event
 
-    async def _checkout(self, stack: AsyncExitStack, cwd: Path, request: AgentRequest) -> Path | None:
+    async def _checkout(self, stack: AsyncExitStack, cwd: Path, request: core.AgentRequest) -> Path | None:
         """Hold a shared disposable checkout for a read-only turn at a worktree root."""
         if not request.read_only:
             return None
@@ -209,8 +196,8 @@ class CodexBackend:
         except (GitError, OSError) as exc:
             raise CodexError("failed to create disposable read-only checkout") from exc
 
-    async def _prepare(self, cwd: Path, checkout: Path | None, request: AgentRequest, host: McpHostEndpoint | None,
-                       schema: Path | None) -> tuple[RequestEvent, SpawnSpec]:
+    async def _prepare(self, cwd: Path, checkout: Path | None, request: core.AgentRequest, host: McpHostEndpoint | None,
+                       schema: Path | None) -> tuple[core.RequestEvent, driver.SpawnSpec]:
         prompt, instructions, environment = request.prompt, request.instructions, self._execution.child_environment()
         if checkout is not None:
             # No spelling of the caller's source path reaches the isolated child's stdin.
@@ -229,20 +216,19 @@ class CodexBackend:
             environment[_HOST_TOKEN_ENV] = host.token
             exempt_loopback_from_proxy(environment)  # a proxy must never see the callback or its secret
         argv += ["resume", resumed] if resumed is not None else []
-        controls = RequestControls(
+        controls = core.RequestControls(
             "codex", read_only=request.read_only, persist_session=request.persist_session,
             resumed=resumed is not None, native_schema=None if request.schema is None else False,
             host_tools=host is not None, isolation="clone" if checkout is not None else None)
-        event = RequestEvent(prompt, controls, system_prompt=instructions, model_name=self.model, session_id=resumed,
-                             reasoning_effort=self.reasoning_effort, output_schema=request.schema)
-        return event, SpawnSpec(argv, environment, cwd=checkout, stdin=prompt.encode())
+        event = core.RequestEvent(prompt, controls, instructions, self.model, session_id=resumed,
+                                  reasoning_effort=self.reasoning_effort, output_schema=request.schema)
+        return event, driver.SpawnSpec(argv, environment, cwd=checkout, stdin=prompt.encode())
 
     async def cancel(self) -> None:
-        """Terminate and reap every active Codex process."""
         await self._driver.cancel()
 
 
-def _resumed(request: AgentRequest) -> str | None:
+def _resumed(request: core.AgentRequest) -> str | None:
     """The thread to resume: only a persisted call resumes, since --ephemeral would still append to it."""
     token = request.continuation
     thread = token.data.get("thread_id") if token is not None and token.backend == "codex" else None

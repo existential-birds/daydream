@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 from contextlib import AsyncExitStack, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,9 +20,8 @@ from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, HookJSONOutput
 from claude_agent_sdk._version import __version__ as _sdk_version
 
 from daydream import backends as core, clock
-from daydream.backends.driver import selection_identity
+from daydream.backends.driver import attempt_lifecycle, selection_identity
 from daydream.backends.host_endpoint import HOST_SERVER, McpHostEndpoint, exempt_loopback_from_proxy
-from daydream.backends.lifecycle import current_lifecycle
 from daydream.backends.policy import Deny, ToolPolicy, evaluate_tool_call, symlink_inventory
 from daydream.config import DEFAULT_CLAUDE_MODEL, TEST_WALL_BUDGET_S
 from daydream.host_tools import MAX_RESULT_BYTES, HostToolFatal, HostToolRejected, UnsubmittedTurn
@@ -254,26 +254,24 @@ class _Invocation:
             # Host acceptance is the result (result_event); native completion settles it separately.
             self.binding.native_settled = self.binding.accepted and not message.is_error
         events = _total_usage(message, models, self.last_model, provider)
-        self.terminal = self.result_event(message.structured_output, provider, message)
+        self.terminal = replace(
+            self.result_event(message.structured_output, provider, ok=not message.is_error),
+            finish_reason=message.stop_reason or self.stop_reason or message.subtype,
+            duration_ms=message.duration_ms, duration_api_ms=message.duration_api_ms)
         if message.is_error:
             self.failure = (None if self.binding is None else self.binding.fatal_error) or ClaudeAgentError(
                 f"Claude agent run failed: {message.result or message.subtype or 'unknown error'}")
             events.append(self.terminal)
         return events
 
-    def result_event(self, structured: JsonValue, provider: str | None,
-                     message: sdk.ResultMessage | None = None) -> core.ResultEvent:
+    def result_event(self, structured: JsonValue, provider: str | None, *, ok: bool = True) -> core.ResultEvent:
         if self.binding is not None:
             structured = self.binding.accepted_result
-        ok = message is None or not message.is_error
-        token = (core.ContinuationToken(backend="claude", data={"session_id": self.session_id})
-                 if self.persisted and self.session_id and ok else None)
+        token = core.ContinuationToken(backend="claude", data={"session_id": self.session_id})
         return core.ResultEvent(
-            structured_output=structured, continuation=token, model_name=self.last_model, provider_name=provider,
-            session_id=self.session_id, finish_reason=self.stop_reason if message is None else (
-                message.stop_reason or self.stop_reason or message.subtype),
-            duration_ms=None if message is None else message.duration_ms,
-            duration_api_ms=None if message is None else message.duration_api_ms)
+            structured_output=structured, continuation=token if self.persisted and self.session_id and ok else None,
+            model_name=self.last_model, provider_name=provider, session_id=self.session_id,
+            finish_reason=self.stop_reason)
 
     async def check(self, client: ClaudeSDKClient) -> None:
         """Raise a terminal error result; a terminal host failure interrupts the conversation, not instantly."""
@@ -295,9 +293,8 @@ class _Invocation:
                 _ = [message async for message in response]
 
     def final_error(self) -> Exception | None:
-        binding = self.binding
-        if binding is None or binding.fatal_error is not None or binding.closed:
-            return None if binding is None else binding.fatal_error
+        if self.binding is None or self.binding.closed:
+            return None if self.binding is None else self.binding.fatal_error
         return UnsubmittedTurn("Claude completed its turn without an accepted structured_output submission")
 
 
@@ -389,8 +386,7 @@ class ClaudeBackend:
         """Yield SDK events; an error raises after its terminal evidence. Only Claude tokens resume."""
         self._validate(cwd, request)
         invocation = _Invocation(self, request, *self._options(cwd, request))
-        if (lifecycle := current_lifecycle()) is not None:
-            lifecycle.activate("claude")
+        attempt_lifecycle().activate("claude")
         yield invocation.request_event(self.reasoning_effort)
         async with AsyncExitStack() as attempt:
             binding = invocation.binding

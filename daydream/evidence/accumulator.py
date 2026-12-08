@@ -50,9 +50,10 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from daydream.backends.lifecycle import AttemptLifecycle, LifecycleCollector
+    from daydream.backends.driver import LifecycleCollector
     from daydream.evidence.models import DaydreamPhase
     from daydream.evidence.recorder import EvidenceRecorder
+    from daydream.review_budget import AttemptLifecycle
 
 _console = ui.create_console()
 _USAGE = (("prompt", "input_tokens"), ("completion", "output_tokens"), ("cached", "cached_tokens"),
