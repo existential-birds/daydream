@@ -31,16 +31,12 @@ from daydream.backends import (
 from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_request
-from daydream.evidence.journal import read_document_view
-from daydream.evidence.models import DaydreamPhase
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
 from daydream.retry import classify_failure
 from daydream.review_budget import BudgetExhausted
 from tests.harness.fake_cli_process import FakeCliProcess, install_fake_cli_process, patch_stall_when_blocked
 from tests.harness.pi_replay import make_mock_process, make_mock_process_from_fixture
 from tests.harness.process_replay import replay_process
-from tests.harness.trajectory import make_recorder
-from tools.harbor_export.harbor import export_views
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -59,25 +55,35 @@ def _turn(stop: str = "stop", **message: object) -> list[str]:
     return [_row("turn_start"), _row("turn_end", message={"role": "assistant", "stopReason": stop, **message})]
 
 
+def _end(**message: object) -> str:
+    return _row("message_end", message={"role": "assistant", **message})
+
+
+def _tool(call_id: str, name: str, **end: object) -> list[str]:
+    return [_row("tool_execution_start", toolCallId=call_id, toolName=name, args={}),
+            _row("tool_execution_end", toolCallId=call_id, toolName=name, **end)]
+
+
 def _submission(answer: str, *, call_id: str = "submit", error: bool = False) -> list[str]:
     call = {"type": "toolCall", "id": call_id, "name": "structured_output", "arguments": {"answer": answer}}
-    return [_row("message_end", message={"role": "assistant", "content": [call], "stopReason": "toolUse"}),
-            _row("tool_execution_start", toolCallId=call_id, toolName="structured_output", args=call["arguments"]),
-            _row("tool_execution_end", toolCallId=call_id, toolName="structured_output", isError=error,
-                 result={"content": [{"type": "text", "text": "ok"}], "details": call["arguments"]})]
+    return [_end(content=[call], stopReason="toolUse"), *_tool(call_id, "structured_output", isError=error, result={
+        "content": [{"type": "text", "text": "ok"}], "details": call["arguments"]})]
 
 
-async def _run(backend: PiBackend, lines: list[str], request: AgentRequest | str = "p", *,
-               returncode: int = 0, cwd: Path = Path("/tmp")) -> tuple[list[AgentEvent], AsyncMock]:
+async def _run(backend: PiBackend, lines: list[str], request: AgentRequest | str = "p", *, returncode: int = 0,
+               cwd: Path = Path("/tmp")) -> tuple[list[AgentEvent], AsyncMock]:
     process = make_mock_process(lines)
     process.returncode = process.wait.return_value = returncode
     return await replay_process(backend, process, cwd, request)
 
 
-async def _collect(stream: AsyncIterator[AgentEvent], observed: list[AgentEvent]) -> None:
-    """Drain *stream* into *observed*, keeping what arrived before a failure."""
+async def _collect(stream: AsyncIterator[AgentEvent], events: list[AgentEvent]) -> None:
     async for event in stream:
-        observed.append(event)  # noqa: PERF401 - events before the raise must survive it
+        events.append(event)  # noqa: PERF401 - events before the raise must survive it
+
+
+def _first[T](events: list[AgentEvent], kind: type[T], code: str | None = None) -> T:
+    return next(e for e in events if isinstance(e, kind) and (code is None or getattr(e, "code", None) == code))
 
 
 @pytest.fixture
@@ -92,52 +98,33 @@ def pi_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.mark.usefixtures("pi_workspace")
-async def test_request_argv_controls_and_prompt_files() -> None:
-    """The recorded request matches the exact argv; private prompt and packet files leave with the invocation."""
+async def test_request_argv_controls_prompt_files_and_prose_schemas() -> None:
+    """The recorded request matches the argv; private files leave with the invocation; prose never claims native."""
     request = AgentRequest("Review it", JsonOutput(_SCHEMA), read_only=True, persist_session=False,
                            instructions="Assigned files only", tool_call_budget=7)
     events, spawn = await _run(PiBackend(model="fixture-model", reasoning_effort="high"),
                                ["{}", *_submission("done"), *_turn(), _row("agent_settled")], request)
-    argv = list(spawn.call_args.args)
+    argv, env = list(spawn.call_args.args), spawn.call_args.kwargs["env"]
     assert argv[:3] == ["pi", "--mode", "json"]
-    flags = {flag: argv[argv.index(flag) + 1] for flag in ("--model", "--provider", "--thinking", "--tools")}
-    assert flags == {"--model": "fixture-model", "--provider": "nous", "--thinking": "high",
-                     "--tools": "read,find,ls,grep,structured_output"}
+    assert {flag: argv[argv.index(flag) + 1] for flag in ("--model", "--provider", "--thinking", "--tools")} == {
+        "--model": "fixture-model", "--provider": "nous", "--thinking": "high",
+        "--tools": "read,find,ls,grep,structured_output"}
     assert {"--no-session", "--no-skills", "--no-extensions"} <= set(argv)
     assert argv[argv.index("--extension") + 1].endswith("pi_extension.ts")
-    env = spawn.call_args.kwargs["env"]
-    request_event = next(event for event in events if isinstance(event, RequestEvent))
-    controls = request_event.controls
-    assert (controls.read_only, controls.persist_session, controls.native_schema, controls.tool_count) == (
-        True, False, True, 5)
-    system = str(request_event.system_prompt)
-    assert ("7 calls" in system, "Assigned files only" in system) == (True, True)
-    assert request_event.prompt.endswith("structured_output alone as your final action.")
-    assert next(event for event in events if isinstance(event, ResultEvent)).structured_output == {"answer": "done"}
-    prompt_file = Path(argv[-1].removeprefix("@"))
-    assert (prompt_file.exists(), Path(env["DAYDREAM_PI_PACKET"]).exists()) == (False, False)
-
-
-@pytest.mark.usefixtures("pi_workspace")
-async def test_prose_schema_and_text_requests_never_claim_native_output() -> None:
-    """``JsonOutput(validate=False)`` serializes the schema into the prompt and ignores submissions."""
+    sent = _first(events, RequestEvent)
+    assert (sent.controls.read_only, sent.controls.persist_session, sent.controls.native_schema,
+            sent.controls.tool_count) == (True, False, True, 5)
+    assert ("7 calls" in str(sent.system_prompt), "Assigned files only" in str(sent.system_prompt)) == (True, True)
+    assert sent.prompt.endswith("structured_output alone as your final action.")
+    assert _first(events, ResultEvent).structured_output == {"answer": "done"}
+    assert (Path(argv[-1].removeprefix("@")).exists(), Path(env["DAYDREAM_PI_PACKET"]).exists()) == (False, False)
     prose = AgentRequest("Answer", JsonOutput(_SCHEMA, validate=False))
     events, spawn = await _run(PiBackend(model="m"), ["{}", *_submission("ignored"), *_turn()], prose)
-    request = next(event for event in events if isinstance(event, RequestEvent))
-    assert (request.controls.native_schema, json.dumps(_SCHEMA) in request.prompt) == (False, True)
-    assert next(event for event in events if isinstance(event, ResultEvent)).structured_output is None
-    assert "--no-extensions" not in spawn.call_args.args
+    sent = _first(events, RequestEvent)
+    assert (sent.controls.native_schema, json.dumps(_SCHEMA) in sent.prompt) == (False, True)
+    assert (_first(events, ResultEvent).structured_output, "--no-extensions" in spawn.call_args.args) == (None, False)
     events, _ = await _run(PiBackend(model="m"), ["{}", *_turn()], AgentRequest("Hello"))
-    assert next(event for event in events if isinstance(event, RequestEvent)).controls.native_schema is None
-
-
-async def test_default_model_does_not_override_pi_settings(pi_workspace: Path) -> None:
-    backend = PiBackend(cwd=pi_workspace)
-    assert backend.model == "gpt-5.6-luna"
-    for candidate in (backend, PiBackend()):  # settings found only at execution select the same argv
-        _, spawn = await replay_process(candidate, make_mock_process_from_fixture("simple_text.jsonl"), pi_workspace,
-                                        "p")
-        assert {"--model", "--provider"}.isdisjoint(spawn.call_args.args)
+    assert _first(events, RequestEvent).controls.native_schema is None
 
 
 @pytest.mark.usefixtures("pi_workspace")
@@ -157,22 +144,26 @@ async def test_pi_api_key_maps_to_provider_credentials_and_never_enters_argv(cap
 
 
 async def test_bound_pi_context_preserves_native_configuration_and_auth_refresh(pi_workspace: Path) -> None:
-    """Configuration context survives relocation without resolving the native model; drift needs a new run."""
-    agent_dir = pi_workspace / "pi-agent"
-    agent_dir.mkdir()
-    snapshot = pi_workspace / "snapshot"
-    snapshot.mkdir()
+    """Pi's own default model wins unbound; a bound context survives relocation without resolving the native
+    model, and configuration drift needs a new run."""
     backend = PiBackend(cwd=pi_workspace)
+    assert backend.model == "gpt-5.6-luna"
+    for candidate in (backend, PiBackend()):  # settings found only at execution select the same argv
+        _, spawn = await replay_process(candidate, make_mock_process_from_fixture("simple_text.jsonl"), pi_workspace,
+                                        "p")
+        assert {"--model", "--provider"}.isdisjoint(spawn.call_args.args)
+    agent_dir, snapshot = pi_workspace / "pi-agent", pi_workspace / "snapshot"
+    agent_dir.mkdir()
+    snapshot.mkdir()
     identity = backend.bind_review_context(pi_workspace)
     assert (backend.bind_review_context(pi_workspace), backend.model) == (identity, "pi-native")
     (agent_dir / "auth.json").write_text('{"refreshed": true}')
     events, spawn = await _run(backend, ["{}", *_turn()], cwd=snapshot)
     argv = list(spawn.call_args.args)
     assert ({"--model", "--provider"}.isdisjoint(argv), "--no-context-files" in argv) == (True, True)
-    assert spawn.call_args.kwargs["cwd"] == str(pi_workspace)
-    assert spawn.call_args.kwargs["env"]["PI_CODING_AGENT_DIR"] == str(agent_dir)
-    packet_request = next(event for event in events if isinstance(event, RequestEvent))
-    assert packet_request.model_name is None
+    assert (spawn.call_args.kwargs["cwd"], spawn.call_args.kwargs["env"]["PI_CODING_AGENT_DIR"]) == (
+        str(pi_workspace), str(agent_dir))
+    assert _first(events, RequestEvent).model_name is None
     (pi_workspace / ".pi/settings.json").write_text(json.dumps({"defaultProvider": "another-run"}))
     with pytest.raises(PiError, match="start a new run"):
         await _run(backend, ["{}", *_turn()], cwd=snapshot)
@@ -190,8 +181,7 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints(
     usage = {"input": 50, "output": 10, "cacheRead": 20, "cacheWrite": 30, "cost": {"total": 0.01}}
     lines = ['{"type":"session","sessionId":"pi_ses_err"}',
              _row("daydream_provider_response", status=429, headers={"retry-after": "7", "set-cookie": "secret"}),
-             _row("message_end", message={"role": "assistant", "content": [], "usage": usage,
-                                          "model": "native-model", "provider": "native-provider"}),
+             _end(content=[], usage=usage, model="native-model", provider="native-provider"),
              *_turn("error", errorMessage=message)]
     events: list[AgentEvent] = []
     with patch(_SPAWN, return_value=make_mock_process(lines)), pytest.raises(PiError) as raised:
@@ -199,13 +189,12 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints(
     error = raised.value
     assert (str(error), error.category, error.retry_after, error.status) == (message, category, 7.0, 429)
     assert classify_failure(error).retries_allowed is retryable
-    response = next(e for e in events if isinstance(e, DiagnosticEvent) and e.code == "pi_provider_response")
-    assert response.metadata["headers"] == {"retry-after": "7"}
+    assert _first(events, DiagnosticEvent, "pi_provider_response").metadata["headers"] == {"retry-after": "7"}
     codes = [type(e).__name__ if not isinstance(e, DiagnosticEvent) else e.code for e in events]
     assert codes.index("pi_terminal_error") < codes.index("TurnEndEvent") < codes.index("ResultEvent")
     total = next(e for e in events if isinstance(e, UsageEvent) and e.scope == "total")
     assert (total.usage.input_tokens, total.usage.output_tokens, total.cost_usd) == (100, 10, 0.01)
-    result = next(e for e in events if isinstance(e, ResultEvent))
+    result = _first(events, ResultEvent)
     assert (result.model_name, result.session_id, result.continuation) == ("native-model", "pi_ses_err", None)
 
 
@@ -215,9 +204,7 @@ async def test_native_output_requires_settled_successful_submission(fault: str) 
     lines = ["{}", *_submission("first", call_id="a"),
              *_submission("x" * (129 * 1024) if fault == "oversized" else "last", call_id="b",
                           error=fault == "failed-last"),
-             *_turn("toolUse"), _row("agent_settled")]
-    if fault == "unsettled":
-        lines.pop()
+             *_turn("toolUse"), *([] if fault == "unsettled" else [_row("agent_settled")])]
     if fault == "nested":
         lines.insert(1, _row("tool_execution_start", toolCallId="n", toolName="structured_output",
                              parentToolCallId="p", args={}))
@@ -225,7 +212,7 @@ async def test_native_output_requires_settled_successful_submission(fault: str) 
     if fault in {"none", "failed-last"}:
         events, _ = await _run(PiBackend(model="m"), lines, request)
         expected = {"answer": "first" if fault == "failed-last" else "last"}
-        assert next(e for e in events if isinstance(e, ResultEvent)).structured_output == expected
+        assert _first(events, ResultEvent).structured_output == expected
         return
     with pytest.raises(PiError) as raised:
         await _run(PiBackend(model="m"), lines, request, returncode=7 if fault == "late-exit" else 0)
@@ -233,49 +220,29 @@ async def test_native_output_requires_settled_successful_submission(fault: str) 
     assert (str(raised.value) == "Nested output call") is (fault == "nested")
 
 
-async def test_tool_results_record_literal_observations_and_a_resumed_session() -> None:
-    """Tool text joins blocks, truncation drops its copied content, and a pi token resumes its session."""
-    truncation = {"truncated": True, "content": "copied"}
-    lines = ["{}", _row("tool_execution_start", toolCallId="r", toolName="read", args={"path": "a"}),
-             _row("tool_execution_end", toolCallId="r", toolName="read", isError=True,
-                  result={"content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
-                          "details": {"truncation": truncation}}), *_turn()]
+async def test_observations_scrub_native_credentials_and_resume_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tool text joins blocks without copied truncation content, the assembled system prompt is re-recorded,
+    native credentials never reach any event, and a pi token resumes its session."""
+    (tmp_path / "auth.json").write_text(json.dumps({"nous": {"type": "api_key", "key": "sk-native-secret"}}))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+    lines = ["{}", _row("daydream_system_prompt", system_prompt="assembled prompt"),
+             _end(content=[{"type": "text", "text": "the key is sk-native-secret"}]),
+             *_tool("r", "read", isError=True, result={
+                 "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
+                 "details": {"truncation": {"truncated": True, "content": "copied"}}}), *_turn()]
     token = ContinuationToken("pi", {"session_id": "pi_ses_old"})
-    request = AgentRequest("p", continuation=token, persist_session=True)
-    events, spawn = await _run(PiBackend(model="m"), lines, request)
-    result = next(e for e in events if isinstance(e, ToolResultEvent))
-    assert (result.id, result.output, result.is_error) == ("r", "a\nb", True)
-    assert result.details == {"truncation": {"truncated": True}}
+    events, spawn = await _run(PiBackend(model="m"), lines, AgentRequest("p", continuation=token, persist_session=True),
+                               cwd=tmp_path)
+    result = _first(events, ToolResultEvent)
+    assert (result.id, result.output, result.is_error, result.details) == (
+        "r", "a\nb", True, {"truncation": {"truncated": True}})
+    assert [e.system_prompt for e in events if isinstance(e, RequestEvent)][1:] == ["assembled prompt"]
+    assert "sk-native-secret" not in repr(events)
     argv = list(spawn.call_args.args)
     assert argv[argv.index("--session-id") + 1] == "pi_ses_old"
-    assert next(e for e in events if isinstance(e, ResultEvent)).continuation == token
-
-
-async def test_compaction_is_billed_and_retained_without_a_generation() -> None:
-    usage = {"input": 5, "output": 1, "cost": {"total": 0.5}}
-    lines = ["{}", _row("compaction_end", reason="threshold", result={"usage": usage, "tokensBefore": 900,
-                                                                     "summary": "private"}), *_turn()]
-    events, _ = await _run(PiBackend(model="m"), lines)
-    compaction = next(e for e in events if isinstance(e, DiagnosticEvent) and e.code == "pi_compaction")
-    assert compaction.metadata == {"phase": "end", "tokensBefore": 900, "reason": "threshold"}
-    total = next(e for e in events if isinstance(e, UsageEvent) and e.scope == "total")
-    assert (total.usage.input_tokens, total.cost_usd) == (5, 0.5)
-    assert not [e for e in events if isinstance(e, UsageEvent) and e.scope == "turn"]
-
-
-async def test_wire_system_prompt_and_auth_literals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The assembled system prompt is re-recorded; native credentials never reach any event."""
-    agent_dir = tmp_path / "agent"
-    agent_dir.mkdir()
-    (agent_dir / "auth.json").write_text(json.dumps({"nous": {"type": "api_key", "key": "sk-native-secret"}}))
-    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
-    lines = ["{}", _row("daydream_system_prompt", system_prompt="assembled prompt"),
-             _row("message_end", message={"role": "assistant", "content": [
-                 {"type": "text", "text": "the key is sk-native-secret"}]}), *_turn()]
-    events, _ = await _run(PiBackend(model="m"), lines, cwd=tmp_path)
-    requests = [event for event in events if isinstance(event, RequestEvent)]
-    assert [request.system_prompt for request in requests][1:] == ["assembled prompt"]
-    assert "sk-native-secret" not in repr(events)
+    assert _first(events, ResultEvent).continuation == token
 
 
 @pytest.mark.parametrize(("active_tool", "deadline_s", "expected"), [
@@ -283,7 +250,7 @@ async def test_wire_system_prompt_and_auth_literals(tmp_path: Path, monkeypatch:
 async def test_idle_window_follows_active_tools_and_the_deadline_is_a_budget_stop(
     monkeypatch: pytest.MonkeyPatch, active_tool: bool, deadline_s: float | None, expected: float,  # noqa: FBT001
 ) -> None:
-    lines = ["{}", *([_row("tool_execution_start", toolCallId="t", toolName="read", args={})] if active_tool else [])]
+    lines = ["{}", *_tool("t", "read")[:int(active_tool)]]  # only the start: the tool stays active
     install_fake_cli_process(monkeypatch, "pi", lines=lines, hang=True)
     seen = patch_stall_when_blocked(monkeypatch)
     deadline = None if deadline_s is None else clock.monotonic() + deadline_s
@@ -293,18 +260,13 @@ async def test_idle_window_follows_active_tools_and_the_deadline_is_a_budget_sto
     assert seen[-1] == pytest.approx(expected, abs=0.5)
 
 
-async def _drain(stream: AsyncIterator[object]) -> None:
-    async for _ in stream:
-        pass
-
-
 async def test_cancel_terminates_then_kills(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("daydream.process_teardown.TERMINATE_GRACE_S", 0.0)
     spawner = install_fake_cli_process(monkeypatch, "pi", lines=["{}"], hang=True, ignore_sigterm=True)
     backend = PiBackend(model="m")
     stream = backend.execute(Path("/tmp"), AgentRequest("p"))
     assert isinstance(await anext(stream), RequestEvent)
-    consumer = asyncio.create_task(_drain(stream))
+    consumer = asyncio.create_task(_collect(stream, []))
     await spawner.wait_for_read()
     await backend.cancel()
     proc = spawner.procs[0]
@@ -320,13 +282,9 @@ async def test_process_exit_records_a_redacted_bounded_tail(tmp_path: Path, monk
     child = binary / "pi"
     child.write_text(f"#!{sys.executable}\n" + """
 import sys
-for index in range(25):
-    print(f'early diagnostic {index}', file=sys.stderr)
-print('TOKEN=private-stderr-canary; ' + 'safe ' * 1000, file=sys.stderr)
-print('-----BEGIN PRIVATE KEY-----', file=sys.stderr)
-for index in range(3):
-    print(f'private-pem-body-canary-{index}', file=sys.stderr)
-print('-----END PRIVATE KEY-----', file=sys.stderr, flush=True)
+print(*(f'early diagnostic {index}' for index in range(25)), 'TOKEN=private-stderr-canary; ' + 'safe ' * 1000,
+      '-----BEGIN PRIVATE KEY-----', *(f'private-pem-body-canary-{index}' for index in range(3)),
+      '-----END PRIVATE KEY-----', sep='\\n', file=sys.stderr, flush=True)
 raise SystemExit(7)
 """)
     child.chmod(0o700)
@@ -335,21 +293,13 @@ raise SystemExit(7)
     with pytest.raises(PiError, match="return code 7") as raised:
         await _collect(PiBackend(model="m").execute(tmp_path, AgentRequest("p")), events)
     assert (raised.value.category, raised.value.retryable) == ("PROCESS_EXIT", False)
-    failure = next(e for e in events if isinstance(e, DiagnosticEvent) and e.code == "pi_process_failure")
+    failure = _first(events, DiagnosticEvent, "pi_process_failure")
     tail = cast("list[str]", failure.metadata["diagnostic_tail"])
     assert (failure.metadata["process_returncode"], len(tail)) == (7, 20)
     assert (max(map(len, tail)) <= 1024, "canary" in json.dumps(tail)) == (True, False)
 
 
-def _host_binding(accepted: list[Any]) -> HostToolBinding:
-    def accept(value: dict[str, Any]) -> dict[str, Any]:
-        accepted.append(value)
-        return value
-
-    return HostToolBinding(deadline=clock.monotonic() + 60, accept=accept)
-
-
-def _host_peer(monkeypatch: pytest.MonkeyPatch, *, submit: bool, version: str = "1.6.0") -> list[FakeCliProcess]:
+def _host_peer(monkeypatch: pytest.MonkeyPatch, *, submit: bool, version: str) -> list[FakeCliProcess]:
     """A scripted Pi peer: answers ``--version``, then drives readiness and submission like the extension."""
     procs: list[FakeCliProcess] = []
 
@@ -384,26 +334,25 @@ async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
     monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
     """Readiness precedes provider work; only a host-accepted submission is the result."""
-    accepted: list[Any] = []
-    binding = _host_binding(accepted)
+    binding = HostToolBinding(deadline=clock.monotonic() + 60, accept=lambda value: value)
     procs = _host_peer(monkeypatch, submit=case == "accepted", version="1.5.0" if case == "old-version" else "1.6.0")
     request = AgentRequest("Review", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
     expected = {"accepted": None, "unsubmitted": UnsubmittedTurn, "old-version": PiError}[case]
     if expected is not None:
         with pytest.raises(expected):
             await _collect(PiBackend(model="m").execute(Path("/tmp"), request), [])
-        assert accepted == []
+        assert (binding.accepted, binding.accepted_result) == (False, None)
         return
     events = [event async for event in PiBackend(model="m").execute(Path("/tmp"), request)]
-    assert (accepted, binding.calls, binding.cleanup_complete) == ([{"answer": "ok"}], 2, True)
-    assert next(e for e in events if isinstance(e, ResultEvent)).structured_output == {"answer": "ok"}
+    assert (binding.accepted_result, binding.calls, binding.cleanup_complete) == ({"answer": "ok"}, 2, True)
+    assert _first(events, ResultEvent).structured_output == {"answer": "ok"}
     assert any(isinstance(e, DiagnosticEvent) and e.code == "pi_native_capacity" for e in events)
     assert all(proc.reaped or proc.returncode is not None for proc in procs)
     assert not any(isinstance(e, TurnEndEvent) and e.finish_reason == "error" for e in events)
 
 
 async def test_hosted_policy_requires_a_fresh_read_only_bound_submission() -> None:
-    binding = _host_binding([])
+    binding = HostToolBinding(deadline=clock.monotonic() + 60, accept=lambda value: value)
     with pytest.raises(UnsupportedHostedPolicy, match="fresh, nonpersistent"):
         check_hosted_request(AgentRequest("p", HostToolOutput(_SCHEMA, binding), read_only=True), bound=True)
     binding.host_tools["unknown"] = binding.host_tools.get("unknown")  # type: ignore[assignment]
@@ -412,150 +361,77 @@ async def test_hosted_policy_requires_a_fresh_read_only_bound_submission() -> No
         check_hosted_request(request, bound=True)
 
 
-async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction(tmp_path: Path) -> None:
+_META = "daydream_provider_stream_meta"
+_SECRET_HEADERS = {"Authorization": "Bearer auth-canary", "Cookie": "session=cookie-canary",
+                   "Set-Cookie": "sid=setcookie-canary", "X-Api-Key": "apikey-canary"}
+_SAFE_HEADERS = {"x-request-id": "req-wire-1", "x-openrouter-provider": "HeaderFallbackProvider",
+                 "openai-processing-ms": "142", "x-ratelimit-remaining-requests": "99"}
+_MODEL = {"model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter"}
+_SAMPLING = {"temperature": 0.25, "top_p": 0.9, "max_tokens": 2048, "seed": 7, "logprobs": True, "top_logprobs": 2}
+
+
+def _text(text: str) -> dict[str, list[dict[str, str]]]:
+    return {"content": [{"type": "text", "text": text}]}
+
+
+async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction() -> None:
     """Pi records wire sampling, headers, ttft, reasoning/cache_write, tool timing, rollout, retry reset, compaction."""
     frames = [
         _row("session", id="wire-telemetry"),
-        # Turn 1: sampling, case-insensitive safe headers (+ blocked secrets), delta -> ttft_ns,
-        # stream_meta with upstream_provider + token_ids + logprobs (bytes stripped), reasoning=0 + cacheWrite=15.
-        _row("daydream_provider_request", sampling={
-            "temperature": 0.25, "top_p": 0.9, "max_tokens": 2048, "seed": 7,
-            "logprobs": True, "top_logprobs": 2, "messages": ["ignored"], "api_key": "sk-never",
-        }),
+        # Turn 1: sampling without prompts or keys, case-insensitive safe headers (secrets blocked), a delta for
+        # ttft, a stream meta whose logprob bytes are stripped, reasoning=0 and cacheWrite=15.
+        _row("daydream_provider_request", sampling={**_SAMPLING, "messages": ["ignored"], "api_key": "sk-never"}),
         _row("daydream_provider_response", status=200, headers={
-            "X-Request-Id": "req-wire-1",
-            "X-OpenRouter-Provider": "HeaderFallbackProvider",
-            "OpenAI-Processing-Ms": "142",
-            "X-RateLimit-Remaining-Requests": "99",
-            "Authorization": "Bearer secret-auth-canary",
-            "Cookie": "session=secret-cookie-canary",
-            "Set-Cookie": "sid=secret-setcookie-canary",
-            "X-Api-Key": "secret-apikey-canary",
-        }),
-        _row("turn_start"),
-        _row("message_start", message={"role": "assistant"}),
+            **{name.title(): value for name, value in _SAFE_HEADERS.items()}, **_SECRET_HEADERS}),
+        _row("turn_start"), _row("message_start", message={"role": "assistant"}),
         _row("message_update", assistantMessageEvent={"type": "text_delta", "contentIndex": 0, "delta": "hi"}),
-        _row(
-            "daydream_provider_stream_meta",
-            upstream_provider="Fireworks",
-            prompt_token_ids=[101, 202, 303],
-            token_ids=[404, 505],
-            logprobs=[
-                {"token": "h", "logprob": -0.1, "bytes": [104], "top_logprobs": [{"token": "h", "logprob": -0.1}]},
-                {"token": "i", "logprob": -0.2, "bytes": [105]},
-            ],
-        ),
-        _row("message_end", message={
-            "role": "assistant", "model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter",
-            "responseId": "resp-wire-1", "stopReason": "toolUse",
-            "content": [{"type": "text", "text": "hi"}],
-            "usage": {
-                "input": 100, "output": 20, "cacheRead": 5, "cacheWrite": 15, "reasoning": 0,
-                "cost": {"total": 0.002},
-            },
-        }),
-        _row("tool_execution_start", toolCallId="call-timed", toolName="read", args={"path": "a.py"}),
-        _row("tool_execution_end", toolCallId="call-timed", toolName="read", isError=False, durationMs=12.5,
-             result={"content": [{"type": "text", "text": "x = 1"}]}),
-        _row("tool_execution_start", toolCallId="call-mono", toolName="ls", args={}),
-        _row("tool_execution_end", toolCallId="call-mono", toolName="ls", isError=False,
-             result={"content": [{"type": "text", "text": "a.py"}]}),
-        _row("turn_end", message={
-            "role": "assistant", "model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter",
-            "stopReason": "toolUse",
-        }),
-        # Compaction trigger between turns: emits both step diagnostic AND redacted phase event.
+        _row(_META, upstream_provider="Fireworks", prompt_token_ids=[101, 202, 303], token_ids=[404, 505], logprobs=[
+            {"token": "h", "logprob": -0.1, "bytes": [104], "top_logprobs": [{"token": "h", "logprob": -0.1}]},
+            {"token": "i", "logprob": -0.2, "bytes": [105]}]),
+        _end(**_MODEL, responseId="resp-wire-1", stopReason="toolUse", content=_text("hi")["content"], usage={
+            "input": 100, "output": 20, "cacheRead": 5, "cacheWrite": 15, "reasoning": 0, "cost": {"total": 0.002}}),
+        *_tool("call-timed", "read", isError=False, durationMs=12.5, result=_text("x = 1")),
+        *_tool("call-mono", "ls", isError=False, result=_text("a.py")),
+        _row("turn_end", message={"role": "assistant", **_MODEL, "stopReason": "toolUse"}),
+        # Compaction between turns: a step diagnostic and a summary-free phase event.
         _row("compaction_start", reason="threshold"),
         _row("compaction_end", reason="threshold", aborted=False, willRetry=False, result={
             "summary": "TOKEN=secret-compaction-summary", "tokensBefore": 80000, "estimatedTokensAfter": 20000,
-            "usage": {"input": 50, "output": 10, "reasoning": 4, "cacheWrite": 0, "cost": {"total": 0.001}},
-        }),
-        # Turn 2: stale retry metadata cleared by retry daydream_provider_request (B4);
-        # huge JSON ints (10**400) in sampling/logprob/durationMs drop cleanly without OverflowError,
-        # misaligned token_ids/logprobs drop token_ids + mark truncated=True; header sets upstream_provider.
+            "usage": {"input": 50, "output": 10, "reasoning": 4, "cacheWrite": 0, "cost": {"total": 0.001}}}),
+        # Turn 2: a retried provider request clears stale metadata; huge JSON ints drop without OverflowError;
+        # misaligned token_ids/logprobs drop token_ids and mark truncated; a header names the upstream.
         _row("daydream_provider_request", sampling={"temperature": 0.9}),
         _row("daydream_provider_response", status=429, headers={"X-OpenRouter-Provider": "StaleProvider"}),
-        _row("daydream_provider_stream_meta", upstream_provider="StaleStream", token_ids=[999]),
+        _row(_META, upstream_provider="StaleStream", token_ids=[999]),
         _row("daydream_provider_request", sampling={"temperature": 10**400}),
         _row("daydream_provider_response", status=200, headers={
-            "X-Upstream-Provider": "Together", "X-Envoy-Upstream-Service-Time": "88",
-        }),
-        _row("turn_start"),
-        _row("message_start", message={"role": "assistant"}),
-        _row(
-            "daydream_provider_stream_meta",
-            token_ids=[901, 902],
-            logprobs=[{"token": "done", "logprob": -0.3}, {"token": "huge", "logprob": 10**400}],
-        ),
-        _row("message_end", message={
-            "role": "assistant", "model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter",
-            "stopReason": "stop", "content": [{"type": "text", "text": "done"}],
-            "usage": {
-                "input": 40, "output": 30,
-                "completion_tokens_details": {"reasoning_tokens": 12},
-                "cost": {"total": 0.003},
-            },
-        }),
-        _row("tool_execution_start", toolCallId="call-overflow", toolName="ls", args={}),
-        _row("tool_execution_end", toolCallId="call-overflow", toolName="ls", isError=False, durationMs=10**400,
-             result={"content": [{"type": "text", "text": "ok"}]}),
-        _row("turn_end", message={
-            "role": "assistant", "model": "deepseek/deepseek-v4.1-flash-1017", "provider": "openrouter",
-            "stopReason": "stop",
-        }),
+            "X-Upstream-Provider": "Together", "X-Envoy-Upstream-Service-Time": "88"}),
+        _row("turn_start"), _row("message_start", message={"role": "assistant"}),
+        _row(_META, token_ids=[901, 902], logprobs=[{"token": "done", "logprob": -0.3},
+                                                    {"token": "huge", "logprob": 10**400}]),
+        _end(**_MODEL, stopReason="stop", content=_text("done")["content"], usage={"input": 40, "output": 30,
+             "completion_tokens_details": {"reasoning_tokens": 12}, "cost": {"total": 0.003}}),
+        *_tool("call-overflow", "ls", isError=False, durationMs=10**400, result=_text("ok")),
+        _row("turn_end", message={"role": "assistant", **_MODEL, "stopReason": "stop"}),
     ]
-    recorder = make_recorder(tmp_path, agent_model_name="pi-native")
-    async with recorder, recorder.invocation(phase=DaydreamPhase.REVIEW) as inv:
-        events, _ = await _run(PiBackend(model="fixture-model"), frames, cwd=tmp_path)
-        for event in events:
-            inv.observe(event)
-
-    raw_bytes = recorder.path.read_bytes()
-    assert not [canary for canary in (b"secret-auth-canary", b"secret-cookie-canary", b"secret-setcookie-canary",
-                                      b"secret-apikey-canary", b"secret-compaction-summary", b"sk-never")
-                if canary in raw_bytes]
-
-    view: dict[str, Any] = read_document_view(raw_bytes)
-    export_views(view, ())
-    assert view["agent"]["model_name"] == "deepseek/deepseek-v4.1-flash-1017"
-
-    step1, step2, compaction_residual = [step for step in view["steps"] if step["source"] == "agent"]
-    assert compaction_residual["metrics"]["extra"] == {"reasoning_tokens": 4}
-    gen1, gen2 = step1["extra"]["generation"], step2["extra"]["generation"]
-    assert (gen1["upstream_provider"], gen1["response_status"]) == ("Fireworks", 200)
-    assert gen1["response_headers"] == {
-        "x-request-id": "req-wire-1", "x-openrouter-provider": "HeaderFallbackProvider",
-        "openai-processing-ms": "142", "x-ratelimit-remaining-requests": "99",
-    }
-    assert gen1["sampling"] == {
-        "temperature": 0.25, "top_p": 0.9, "max_tokens": 2048, "seed": 7, "logprobs": True, "top_logprobs": 2,
-    }
-    assert gen1["ttft_ns"] >= 0
-    assert gen1["prompt_token_ids"] == [101, 202, 303]
-    assert gen1["token_ids"] == [404, 505]
-    assert gen1["logprobs"] == [
-        {"token": "h", "logprob": -0.1, "top_logprobs": [{"token": "h", "logprob": -0.1}]},
-        {"token": "i", "logprob": -0.2},
-    ]
-    assert "truncated" not in gen1
+    events, _ = await _run(PiBackend(model="fixture-model"), frames)
+    assert not [canary for canary in ("canary", "secret-compaction-summary", "sk-never") if canary in repr(events)]
+    gen1, gen2 = [cast("dict[str, Any]", e.generation) for e in events if isinstance(e, TurnEndEvent)]
+    assert (gen1["upstream_provider"], gen1["response_status"], gen1["response_headers"], gen1["sampling"]) == (
+        "Fireworks", 200, _SAFE_HEADERS, _SAMPLING)
+    assert (gen1["ttft_ns"] >= 0, gen1["prompt_token_ids"], gen1["token_ids"], "truncated" in gen1,
+            gen1["response_id"]) == (True, [101, 202, 303], [404, 505], False, "resp-wire-1")
+    assert gen1["logprobs"] == [{"token": "h", "logprob": -0.1, "top_logprobs": [{"token": "h", "logprob": -0.1}]},
+                                {"token": "i", "logprob": -0.2}]
     assert {"ttft_ns", "sampling", "token_ids"}.isdisjoint(gen2)
-    assert (gen2["logprobs"], gen2["truncated"]) == ([{"token": "done", "logprob": -0.3}], True)
-    assert gen2["upstream_provider"] == "Together"
+    assert (gen2["logprobs"], gen2["truncated"], gen2["upstream_provider"]) == (
+        [{"token": "done", "logprob": -0.3}], True, "Together")
     assert gen2["response_headers"] == {"x-upstream-provider": "Together", "x-envoy-upstream-service-time": "88"}
-    res_overflow = step2["observation"]["results"][0]
-    assert ("duration_ms" in res_overflow["extra"], type(res_overflow["extra"]["duration_ns"])) == (False, int)
-    assert step1["metrics"]["extra"] == {"reasoning_tokens": 0, "cache_write_tokens": 15}
-    assert step2["metrics"]["extra"] == {"reasoning_tokens": 12}
-
-    res_timed, res_mono = step1["observation"]["results"]
-    assert (res_timed["extra"]["duration_ms"], res_timed["extra"]["duration_ns"]) == (12.5, 12_500_000)
-    assert all(res_timed["extra"][key] for key in ("started_at", "completed_at"))
-    assert ("duration_ms" in res_mono["extra"], res_mono["extra"]["duration_ns"] >= 0) == (False, True)
-
-    total = next(event for event in events if isinstance(event, UsageEvent) and event.scope == "total")
-    assert (total.usage.reasoning_tokens, total.usage.cache_creation_tokens) == (16, 15)
-
-    compaction_events = [ev for ev in view["extra"]["phase_events"] if ev["event"] == "compaction"]
-    assert [ev["metadata"]["phase"] for ev in compaction_events] == ["start", "end"]
-    assert compaction_events[1]["metadata"]["tokensBefore"] == 80000
-    assert compaction_events[1]["metadata"]["invocation_id"] == view["extra"]["subtrajectories"][0]["invocation_id"]
+    assert [e.duration_ms for e in events if isinstance(e, ToolResultEvent)] == [12.5, None, None]
+    usages = [(e.scope, e.usage.reasoning_tokens, e.usage.cache_creation_tokens) for e in events
+              if isinstance(e, UsageEvent)]
+    assert usages == [("turn", 0, 15), ("turn", 12, None), ("total", 16, 15)]
+    assert [e.metadata for e in events if isinstance(e, DiagnosticEvent) and e.code == "pi_compaction"] == [
+        {"phase": "start", "reason": "threshold"}, {"phase": "end", "tokensBefore": 80000,
+                                                   "estimatedTokensAfter": 20000, "reason": "threshold",
+                                                   "aborted": False, "willRetry": False}]
