@@ -413,7 +413,7 @@ async def test_commit_push_validates_then_rejects_a_remote_changed_by_the_pre_pu
     (git_repo / "app.py").write_text("x = 1\n")
     tree = cycle.capture()
     stale = ExecutionKey(session_id="session", argv=(sys.executable, "-c", "pass"), package=_FACTS, tree_key="old",
-                         head_sha=cycle.stable_head)
+                         head_sha=cycle.base.stable_head)
     cycle.test_evidence = TestPassed(key=stale, output_tree_key="old")
     reported: list[str] = []
     monkeypatch.setattr("daydream.ui.print_info", lambda _console, message, *_a: reported.append(message))

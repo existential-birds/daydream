@@ -41,14 +41,12 @@ from daydream.git import worktree_state as ws
 from daydream.git.github import GitHubClient
 from daydream.git.models import GitError, MissingPath, RegularPath, RepoId, RepoProvenance
 from daydream.git.repo import GitRepo
-from daydream.redaction import redact_structured_text
 from daydream.remote_ci import RemoteCIOutcome, RemoteCITarget
 from daydream.review_publish.placement import find_pr_by_number
 from daydream.run_context import resolve_run_context
 
 if TYPE_CHECKING:
     from daydream.fix.confine import FixCycle, RetainedTree
-    from daydream.fix.heal import HealResult
     from daydream.fix.loop import FixRun
     from daydream.fix.models import FixItem, TestRecipe, TestRun
     from daydream.git.models import GitPathState
@@ -82,7 +80,7 @@ def _worsened(previous: dict[str, FixVerdict], current: dict[str, FixVerdict]) -
 
 
 def _unstable(run: FixRun, reason: str, pass_number: int | None) -> int:
-    run.stabilization = reason
+    run.record.stabilization = reason
     try:
         run.record_outcomes(run.cycle.tree_key())
     except (OSError, GitError) as exc:
@@ -90,9 +88,11 @@ def _unstable(run: FixRun, reason: str, pass_number: int | None) -> int:
     return run.fail("post_test_failure", "Post-test stabilization failed", reason, round_number=pass_number)
 
 
-async def _retest(run: FixRun, heal: HealResult) -> str | None:
-    """One no-heal rerun on the changed tree, recorded with the heal loop's runs and repairs."""
+async def _retest(run: FixRun, heal: Healer, tree: RetainedTree) -> str | None:
+    """One no-heal rerun when the last run does not describe the changed tree."""
     assert run.recipe is not None
+    if _matches(heal.runs[-1], run, tree):
+        return None
     try:
         evidence = await run_suite(run.cycle.work.repo, run.recipe, session_id=run.cycle.session_id,
                                    tree_key=run.cycle.tree_key)
@@ -127,30 +127,28 @@ async def _pass(run: FixRun, pass_number: int) -> tuple[RetainedTree, bool] | st
         previous = await verify_tree(run, tree, pass_number)
     except Exception as exc:  # noqa: BLE001 - reported as the stabilization failure
         return f"final verifier failed: {exc}"
-    return "final verifier remains actionable" if _worsened(previous, run.outcomes) else (tree, mutated)
+    return "final verifier remains actionable" if _worsened(previous, run.record.outcomes) else (tree, mutated)
 
 
-async def _stabilize(run: FixRun, heal: HealResult) -> int | None:
+async def _stabilize(run: FixRun, heal: Healer, pass_number: int = 1) -> int | None:
     """A first pass that changed the tree or needs a rerun earns exactly one more; the last pass must settle."""
-    unsettled = "post-test tree did not stabilize"
-    for pass_number in (1, 2):
-        result = await _pass(run, pass_number)
-        if isinstance(result, str):
-            return _unstable(run, result, pass_number)
-        tree, mutated = result
-        if (matched := _matches(heal.runs[-1], run, tree)) and not mutated:
-            green = isinstance(heal.runs[-1], TestPassed) or heal.outcome == "ignored"
-            return _capture(run, tree, heal.runs[-1]) if green else _unstable(run, unsettled, pass_number)
-        if pass_number == 1 and not matched and (failure := await _retest(run, heal)) is not None:
-            return _unstable(run, failure, pass_number)
-    return _unstable(run, unsettled, 2)
+    result = await _pass(run, pass_number)
+    if isinstance(result, str):
+        return _unstable(run, result, pass_number)
+    tree, mutated = result
+    settled = not mutated and _matches(heal.runs[-1], run, tree)
+    if pass_number == 1 and not settled:
+        failure = await _retest(run, heal, tree)
+        return _unstable(run, failure, pass_number) if failure else await _stabilize(run, heal, 2)
+    if settled and (isinstance(heal.runs[-1], TestPassed) or heal.outcome == "ignored"):
+        return _capture(run, tree, heal.runs[-1])
+    return _unstable(run, "post-test tree did not stabilize", pass_number)
 
 
 def _capture(run: FixRun, tree: RetainedTree, evidence: TestRun) -> int | None:
-    """The finalized tree and the evidence that validated it become one commit authorization."""
     try:
         (run.dd.parent / "recommended.patch").write_bytes(tree.patch)
-        run.recommended_capture = {"capture_point": "post_test", "tree_key": tree.tree_key,
+        run.record.recommended_capture = {"capture_point": "post_test", "tree_key": tree.tree_key,
                                    "evidence_key": run.cycle.evidence_key(tree.tree_key)}
         run.record_outcomes(tree.tree_key)
     except OSError as exc:
@@ -187,7 +185,7 @@ class TreeGuard:
     def stage(cls, cycle: FixCycle, tree: RetainedTree) -> TreeGuard:
         """Validate the untouched empty index and the retained states, then stage them once."""
         repo, git = cycle.work.repo, GitRepo(cycle.work.repo)
-        if ws.snapshot_index(repo) != cycle.initial_index or cycle.initial_index.paths:
+        if ws.snapshot_index(repo) != cycle.base.initial_index or cycle.base.initial_index.paths:
             raise GitError("Index changed during the fix cycle; refusing to stage")
         expected = tuple(sorted(tree.states, key=lambda state: os.fsencode(state.path)))
         if ws.snapshot_worktree_paths(repo, tree.paths) != expected:
@@ -317,7 +315,7 @@ def _push_verdict(run: FixRun, receipt: PushReceipt, started_at: str, diagnostic
     run.write(FixArtifact.PUSH_VERDICT, {
         "session_id": run.cycle.session_id, "status": "failed" if diagnostic else "succeeded",
         **receipt.model_dump(mode="json"), "started_at": started_at, "updated_at": now_iso(),
-        "diagnostic": None if diagnostic is None else redact_structured_text(diagnostic)[:2_000]})
+        "diagnostic": remote_ci.diagnostic(diagnostic)})
 
 
 async def commit(run: FixRun) -> int | None:
@@ -326,7 +324,7 @@ async def commit(run: FixRun) -> int | None:
     assert tree is not None, "stabilization finalizes the retained tree"
     assert run.recipe is not None
     resolved = [item for item in run.findings
-                if (verdict := run.outcomes.get(item.item_uid)) is not None and not verdict.actionable]
+                if (verdict := run.record.outcomes.get(item.item_uid)) is not None and not verdict.actionable]
     try:
         for path in sorted(tree.paths):
             cycle.footprint.record(FixFootprintEvent(action="stage", path=path, origin="staging", phase="commit",
@@ -368,14 +366,14 @@ def report_ci(outcome: RemoteCIOutcome) -> None:
     """Render only normalized GitHub evidence."""
     console, evidence = agent.console, outcome.evidence
     ui.print_info(console, f"Remote CI result: {outcome.status} — {outcome.reason}")
-    groups = () if evidence is None else (
-        ("Failing", evidence.failing), ("Pending", evidence.pending), ("Missing", evidence.missing),
-        ("Advisory not green", [o.context for o in evidence.advisory if o.state != "pass"]))
-    for label, names in groups:
-        if names:
-            ui.print_warning(console, f"{label} CI: {', '.join(names)}")
-    for url in () if evidence is None else evidence.urls:
-        ui.print_info(console, f"CI details: {url}")
+    if evidence is not None:
+        for label, names in (("Failing", evidence.failing), ("Pending", evidence.pending),
+                             ("Missing", evidence.missing),
+                             ("Advisory not green", [o.context for o in evidence.advisory if o.state != "pass"])):
+            if names:
+                ui.print_warning(console, f"{label} CI: {', '.join(names)}")
+        for url in evidence.urls:
+            ui.print_info(console, f"CI details: {url}")
     if outcome.status in ("passed", "no_ci"):
         ui.print_success(console, "Exact pushed-SHA remote CI passed." if outcome.status == "passed"
                          else "Remote CI was observably not configured.")

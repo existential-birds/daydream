@@ -47,7 +47,6 @@ def _byte_order(path: str) -> bytes:
 @dataclass(frozen=True, kw_only=True)
 class FixFootprintEvent:
     """One ordered authorization or enforcement decision; ``model`` paths came from model text."""
-
     action: FixFootprintAction
     path: str
     origin: FixFootprintOrigin
@@ -66,7 +65,6 @@ class AuthorizedFixFootprint:
     The run union applies only after parallel work joins; each fix group gets the exact
     union of its own items through :meth:`group_paths`.
     """
-
     run_allowed_paths: frozenset[str] = frozenset()
     policy_revision: int = 1
     items: dict[str, FixItem] = field(default_factory=dict, repr=False)
@@ -150,27 +148,28 @@ def require_empty_index(work: WorkContext) -> ws.IndexSnapshot:
 @dataclass(frozen=True)
 class RetainedTree:
     """The authorized patch relative to HEAD plus the run-relative full tree key."""
-
     paths: frozenset[str]
     states: tuple[GitPathState, ...]
     tree_key: str
     patch: bytes
 
 
-@dataclass
-class FixCycle:
-    """One accepted fix gate's baseline, authorization and latest evidence.
-
-    The baseline is the stash-or-HEAD ``stable_ref``, HEAD, the empty index and owner-held paths.
-    """
-
-    work: WorkContext
-    session_id: str
+@dataclass(frozen=True)
+class Baseline:
+    """The tree the cycle started from: a stash-or-HEAD ref, HEAD, the empty index and owner-held paths."""
     stable_ref: str
     stable_head: str
     initial_index: ws.IndexSnapshot
     preexisting_untracked: dict[str, GitPathState]
     preexisting_gitlinks: dict[str, GitPathState]
+
+
+@dataclass
+class FixCycle:
+    """One accepted fix gate's stable baseline, authorization and latest evidence."""
+    work: WorkContext
+    session_id: str
+    base: Baseline
     footprint: AuthorizedFixFootprint
     retained: RetainedTree | None = None
     test_evidence: TestPassed | None = None
@@ -182,46 +181,51 @@ class FixCycle:
         """Snapshot the baseline and build the footprint; any failure leaves the tree untouched."""
         initial_index, git = require_empty_index(work), GitRepo(work.repo)
         head = git.head_sha()
-        return cls(work=work, session_id=session_id, stable_ref=git.stash_create() or head, stable_head=head,
-                   initial_index=initial_index,
-                   preexisting_untracked=ws.snapshot_untracked_paths(work.repo, include_runtime_artifacts=False),
-                   preexisting_gitlinks={state.path: state for state in ws.snapshot_worktree_gitlinks(work.repo)},
+        base = Baseline(stable_ref=git.stash_create() or head, stable_head=head, initial_index=initial_index,
+                        preexisting_untracked=ws.snapshot_untracked_paths(work.repo, include_runtime_artifacts=False),
+                        preexisting_gitlinks={state.path: state for state in ws.snapshot_worktree_gitlinks(work.repo)})
+        return cls(work=work, session_id=session_id, base=base,
                    footprint=AuthorizedFixFootprint.build(work.repo, reviewed, items))
 
     def tree_key(self) -> str:
         """The full run-relative delta key, including untracked additions and gitlinks."""
         return ws.tree_key(ws.snapshot_worktree_delta(
-            self.work.repo, self.stable_ref, preexisting_untracked=self.preexisting_untracked,
-            preexisting_gitlinks=tuple(self.preexisting_gitlinks.values())))
+            self.work.repo, self.base.stable_ref, preexisting_untracked=self.base.preexisting_untracked,
+            preexisting_gitlinks=tuple(self.base.preexisting_gitlinks.values())))
 
     def evidence_key(self, tree_key: str) -> dict[str, object]:
         return {"tree_key": tree_key, "policy_revision": self.footprint.policy_revision}
 
     def capture(self) -> RetainedTree:
         """Capture the authorized HEAD delta; pre-existing untracked owner files are never enrolled."""
-        changed = set(GitRepo(self.work.repo).confined_changed_paths(self.stable_head))
-        paths = frozenset((changed & self.footprint.run_allowed_paths) - set(self.preexisting_untracked))
+        changed = set(GitRepo(self.work.repo).confined_changed_paths(self.base.stable_head))
+        paths = frozenset((changed & self.footprint.run_allowed_paths) - set(self.base.preexisting_untracked))
         return RetainedTree(paths=paths, states=ws.snapshot_worktree_paths(self.work.repo, paths),
                             tree_key=self.tree_key(),
-                            patch=ws.build_recommended_patch_strict(self.work.repo, self.stable_head, paths))
+                            patch=ws.build_recommended_patch_strict(self.work.repo, self.base.stable_head, paths))
 
     def verified(self, tree_key: str) -> bool:
         """Whether the verifier already judged this tree under the current policy revision."""
         return self.verified_tree == (tree_key, self.footprint.policy_revision)
 
 
+def _approve_generated(cycle: FixCycle, path: str, event: partial[FixFootprintEvent]) -> None:
+    current = cycle.work.repo / path
+    if current.is_file() and is_generated_file(path, current.read_bytes()):
+        cycle.footprint.widen(cycle.work.repo, event(action="approve_generated", path=path, origin="generated",
+                                                     reason="new generated output approved by generated-file policy"))
+
+
 def _restore_generated(cycle: FixCycle, event: partial[FixFootprintEvent]) -> list[str]:
     """Restore edits to existing generated output and its lockfile manifests; approve new generated files."""
-    repo, ref, restores = cycle.work.repo, cycle.stable_ref, set[str]()
+    repo, ref, restores = cycle.work.repo, cycle.base.stable_ref, set[str]()
     for path in GitRepo(repo).confined_changed_paths(ref):
         if path.startswith(".daydream/") or path == REVIEW_OUTPUT_FILE:
             continue
         try:
             baseline = GitRepo(repo).show(ref, path)
         except PathAbsentError:
-            if (repo / path).is_file() and is_generated_file(path, (repo / path).read_bytes()):
-                cycle.footprint.widen(repo, event(action="approve_generated", path=path, origin="generated",
-                                                  reason="new generated output approved by generated-file policy"))
+            _approve_generated(cycle, path, event)
             continue
         if is_generated_file(path, baseline):
             restores.update((path, *related_manifest_paths(path)))
@@ -235,43 +239,43 @@ def _restore_generated(cycle: FixCycle, event: partial[FixFootprintEvent]) -> li
 
 def _residuals(cycle: FixCycle) -> tuple[set[str], set[str], set[str], set[str]]:
     """Out-of-footprint tracked and new paths, mutated protected untracked state, mutated gitlinks."""
-    repo, allowed = cycle.work.repo, cycle.footprint.run_allowed_paths
-    current_links = {state.path: state for state in ws.snapshot_worktree_paths(repo, cycle.preexisting_gitlinks)}
+    repo, allowed, base = cycle.work.repo, cycle.footprint.run_allowed_paths, cycle.base
+    current_links = {state.path: state for state in ws.snapshot_worktree_paths(repo, base.preexisting_gitlinks)}
     untracked = ws.snapshot_untracked_paths(repo, include_runtime_artifacts=False)
     # A pre-run checkout different from its superproject entry is owner state unless the run changed it.
-    unchanged_links = {path for path, state in cycle.preexisting_gitlinks.items() if current_links[path] == state}
-    tracked = set(GitRepo(repo).changed_paths(cycle.stable_ref)) - allowed - unchanged_links
-    new = set(untracked) - set(cycle.preexisting_untracked) - allowed
-    mutated = {path for path, state in cycle.preexisting_untracked.items()
+    unchanged_links = {path for path, state in base.preexisting_gitlinks.items() if current_links[path] == state}
+    tracked = set(GitRepo(repo).changed_paths(base.stable_ref)) - allowed - unchanged_links
+    new = set(untracked) - set(base.preexisting_untracked) - allowed
+    mutated = {path for path, state in base.preexisting_untracked.items()
                if (untracked[path] if path in untracked else ws.snapshot_worktree_paths(repo, [path])[0]) != state}
-    return tracked, new, mutated, set(cycle.preexisting_gitlinks) - unchanged_links - allowed
+    return tracked, new, mutated, set(base.preexisting_gitlinks) - unchanged_links - allowed
 
 
-def _reason(cycle: FixCycle, path: str, new: set[str]) -> tuple[Literal["remove", "restore"], str]:
-    if path in cycle.preexisting_untracked:
+def _reason(base: Baseline, path: str, new: set[str]) -> tuple[Literal["remove", "restore"], str]:
+    if path in base.preexisting_untracked:
         return "restore", "restored protected pre-existing untracked state"
     if path in new:
         return "remove", "removed a new untracked path outside the authorized run footprint"
-    if path in cycle.preexisting_gitlinks:
+    if path in base.preexisting_gitlinks:
         return "restore", "restored protected pre-existing gitlink checkout"
     return "restore", "restored tracked content outside the authorized run footprint"
 
 
 def _enforce_footprint(cycle: FixCycle, event: partial[FixFootprintEvent]) -> bool:
     """Restore every run-external edit while preserving authorized siblings; return whether anything moved."""
-    repo, index_before = cycle.work.repo, ws.snapshot_index(cycle.work.repo)
+    repo, base, index_before = cycle.work.repo, cycle.base, ws.snapshot_index(cycle.work.repo)
     tracked, new, mutated, links = _residuals(cycle)
     if to_restore := tracked | new | mutated | links:
         ws.restore_group_from_snapshot(repo, ws.WorktreeRollbackSnapshot(
-            ref=cycle.stable_ref, index=index_before,
-            path_states=(*ws.snapshot_commit_paths(repo, cycle.stable_ref, tracked - set(cycle.preexisting_untracked)
-                                                   - set(cycle.preexisting_gitlinks)),
-                         *(cycle.preexisting_gitlinks[path] for path in links)),
+            ref=base.stable_ref, index=index_before,
+            path_states=(*ws.snapshot_commit_paths(repo, base.stable_ref, tracked - set(base.preexisting_untracked)
+                                                   - set(base.preexisting_gitlinks)),
+                         *(base.preexisting_gitlinks[path] for path in links)),
             # A protected untracked file the run staged is restored from its own bytes, never deleted.
-            untracked={path: cycle.preexisting_untracked[path]
-                       for path in mutated | (tracked & set(cycle.preexisting_untracked))}), to_restore)
+            untracked={path: base.preexisting_untracked[path]
+                       for path in mutated | (tracked & set(base.preexisting_untracked))}), to_restore)
     for path in sorted(to_restore, key=_byte_order):
-        action, reason = _reason(cycle, path, new)
+        action, reason = _reason(base, path, new)
         cycle.footprint.record(event(action=action, path=path, reason=reason))
     if ws.snapshot_index(repo) != index_before:
         raise GitError("scope enforcement changed the repository index")
@@ -285,7 +289,7 @@ def confine(cycle: FixCycle, *, phase: str, round_number: int | None) -> bool:
     before, event = cycle.tree_key(), partial(FixFootprintEvent, origin="guard", phase=phase, round_number=round_number)
     restored = _restore_generated(cycle, event)
     moved = _enforce_footprint(cycle, event)
-    retained = set(GitRepo(cycle.work.repo).confined_changed_paths(cycle.stable_ref)) & (
-        cycle.footprint.run_allowed_paths - set(cycle.preexisting_untracked))
-    scrub_smart_quotes_changed_files(cycle.work.repo, sorted(retained), pre_fix_ref=cycle.stable_ref)
+    retained = set(GitRepo(cycle.work.repo).confined_changed_paths(cycle.base.stable_ref)) & (
+        cycle.footprint.run_allowed_paths - set(cycle.base.preexisting_untracked))
+    scrub_smart_quotes_changed_files(cycle.work.repo, sorted(retained), pre_fix_ref=cycle.base.stable_ref)
     return bool(restored) or moved or before != cycle.tree_key()

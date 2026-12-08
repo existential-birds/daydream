@@ -73,7 +73,6 @@ def scope_clause(edit: frozenset[str], read: frozenset[str]) -> str:
 
 
 def _guidance(item: FixItem) -> str:
-    """Prior-round fix-verify verdicts, else advisory recommendation verdicts."""
     if item.previous is not None:
         reason = f" Verifier reason: {item.previous.reason}." if item.previous.reason else ""
         return f"\nPrevious round fix-verify verdict: {item.previous.verdict}.{reason} Re-address it accordingly."
@@ -152,7 +151,6 @@ class FixIsolationRound:
     is restored after *all* agents join and before any group's authorized result is
     imported. Failed or cancelled groups never publish their disposable checkout.
     """
-
     def __init__(self, work: WorkContext, footprint: AuthorizedFixFootprint) -> None:
         self.work, self.footprint = work, footprint
         self._temporary = tempfile.TemporaryDirectory(prefix="daydream-fix-")
@@ -239,8 +237,6 @@ class FixIsolationRound:
 
 @dataclass(frozen=True)
 class _Group:
-    """One footprint group's isolated checkout and rollback point."""
-
     key: str
     items: list[FixItem]
     edit: frozenset[str]
@@ -256,7 +252,6 @@ class _Group:
 @dataclass
 class FanOut:
     """One round's shared dispatch state: backend, recipe, bounds and the failures it records."""
-
     backend: Backend
     footprint: AuthorizedFixFootprint
     recipe: TestRecipe

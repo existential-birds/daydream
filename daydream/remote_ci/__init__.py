@@ -40,7 +40,6 @@ _DIAGNOSTIC_CHARS = 2_000
 
 class Row(BaseModel):
     """A GitHub REST object: unknown fields ignored, known ones validated."""
-
     model_config = ConfigDict(extra="ignore", frozen=True)
 
 
@@ -121,7 +120,6 @@ class Frozen(BaseModel):
 
 class RemoteCITarget(Frozen):
     """The fixed pull request and the exact pushed commit CI must report on."""
-
     base_repository: str
     base_ref: str
     head_repository: str
@@ -150,7 +148,6 @@ class RequiredContext(Frozen):
 
 class CIObservation(Frozen):
     """The latest check run per (name, app) or newest commit status per context."""
-
     source: Literal["check_run", "status"]
     context: str
     app_id: int | None = None
@@ -206,7 +203,6 @@ def observations(checks: Sequence[Mapping[str, object]], statuses: Sequence[Mapp
 
 class CIEvidence(Frozen):
     """What one complete poll established about the pushed commit."""
-
     head_sha: str
     merge_sha: str | None
     evidence_sha: str | None
@@ -226,7 +222,6 @@ class CIEvidence(Frozen):
 
 class RemoteCIOutcome(Frozen):
     """One complete poll's verdict; only ``passed`` and ``no_ci`` are green and only ``pending`` keeps waiting."""
-
     status: CIStatus
     reason: str
     target: RemoteCITarget | None = None
@@ -236,14 +231,12 @@ class RemoteCIOutcome(Frozen):
 
 class Policy(Frozen):
     """The static branch requirements, fetched once per wait."""
-
     contexts: tuple[RequiredContext, ...] = ()
     active_workflows: int = 0
 
 
 class Poll(Frozen):
     """One complete observation poll: the live PR and the commits' observations."""
-
     pull: PullRow
     head: tuple[CIObservation, ...]
     merge: tuple[CIObservation, ...] = ()
@@ -251,7 +244,6 @@ class Poll(Frozen):
 
 class Timing(Frozen):
     """Discovery and completion spans, required stability, and where this poll sits in them."""
-
     discovery_s: float
     completion_s: float
     stable_required: int
@@ -337,11 +329,8 @@ class Limits:
 
 @dataclass
 class _Waiter:
-    """One wait's GitHub reads, poll stability and last complete outcome."""
-
     target: RemoteCITarget
     limits: Limits
-    clock: Callable[[], float]
     publish: Callable[[RemoteCIOutcome], None]
     client: GitHubClient
     started: float
@@ -395,7 +384,7 @@ class _Waiter:
         key = (poll.pull.head.sha, poll.pull.merge_commit_sha,
                tuple((o.source, o.context, o.app_id, o.raw_state) for o in (*poll.head, *poll.merge)))
         self.stable, self.last = (self.stable + 1 if key == self.last else 1), key
-        elapsed = max(0.0, self.clock() - self.started)
+        elapsed = max(0.0, self.budget.monotonic() - self.started)
         self.outcome = evaluate(self.target, policy, poll, Timing(
             discovery_s=self.limits.discovery_s, completion_s=self.limits.completion_s,
             stable_required=self.limits.stable_polls, elapsed_s=elapsed, stable_polls=self.stable))
@@ -413,7 +402,7 @@ async def wait(target: RemoteCITarget, *, auth: GitHubAuth | None, publish: Call
                sleep: Callable[[float], Awaitable[None]] = anyio.sleep) -> RemoteCIOutcome:
     """Publish every complete poll's outcome and return the first terminal one; interruption publishes cancelled."""
     limits, started = limits or Limits(), clock()
-    waiter = _Waiter(target, limits, clock, publish, GitHubClient(auth), started, GitHubRequestBudget(
+    waiter = _Waiter(target, limits, publish, GitHubClient(auth), started, GitHubRequestBudget(
         deadline=started + limits.completion_s, per_request_seconds=limits.request_s, monotonic=clock))
     try:
         policy = await waiter.policy()

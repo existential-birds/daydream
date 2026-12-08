@@ -44,7 +44,6 @@ _READ_ONLY = ("Read-only contract (MANDATORY): use Read, Grep, Glob, and Bash re
 
 class Recommendation(BaseModel):
     """One advisory verdict on a finding's recommendation."""
-
     issue_id: int
     verdict: Literal["consistent", "contradicts", "uncertain"]
     evidence: str
@@ -57,7 +56,6 @@ class _Recommendations(BaseModel):
 
 class Claim(BaseModel):
     """The verifier's wire verdict; the check fields select host-known checks, never shell text."""
-
     issue_id: int
     verdict: Literal["resolved", "unresolved", "wrong_target", "regressed"]
     path: str | None
@@ -233,8 +231,8 @@ async def verify_tree(run: FixRun, tree: RetainedTree, pass_number: int) -> dict
         verdicts = await verify_fixes(run.session.backend_for("verify"), run.session.work.repo, run.findings,
                                       patch=tree.patch.decode("utf-8", errors="replace"), pass_number=pass_number,
                                       recipe=run.recipe)
-    previous, policy = run.outcomes, run.cycle.footprint.policy_revision
-    run.outcomes = {item.item_uid: verdict if verdict.actionable else verdict.model_copy(
+    previous, policy = run.record.outcomes, run.cycle.footprint.policy_revision
+    run.record.outcomes = {item.item_uid: verdict if verdict.actionable else verdict.model_copy(
         update={"path": run.cycle.targets.get(item.item_uid)}) for item, verdict in zip(run.findings, verdicts,
                                                                                          strict=True)}
     run.cycle.verified_tree = (tree.tree_key, policy)

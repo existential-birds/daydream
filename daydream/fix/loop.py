@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from pathlib import Path
 
-    from daydream.fix.heal import HealResult
+    from daydream.fix.heal import Healer
     from daydream.fix.models import FixVerdict, PushReceipt, TestRecipe, TestRun
     from daydream.fix.verify import Recommendation
     from daydream.run_session import RunSession
@@ -41,9 +41,18 @@ FIX_ROUNDS = 3
 
 
 @dataclass
+class FixRecord:
+    """What ``fix-outcomes.json`` records beyond its evidence key."""
+    outcomes: dict[str, FixVerdict] = field(default_factory=dict)
+    recommendations: list[Recommendation] = field(default_factory=list)
+    failures: dict[str, str] = field(default_factory=dict)
+    recommended_capture: dict[str, object] | None = None
+    stabilization: str | None = None
+
+
+@dataclass
 class FixRun:
     """One accepted fix cycle's canonical findings, typed state and session-bound artifact writers."""
-
     session: RunSession
     dd: Path
     reviewed: frozenset[str]
@@ -51,11 +60,7 @@ class FixRun:
     findings: list[FixItem] = field(init=False)
     recipe: TestRecipe | None = None
     opened: FixCycle | None = None
-    outcomes: dict[str, FixVerdict] = field(default_factory=dict)
-    recommendations: list[Recommendation] = field(default_factory=list)
-    failures: dict[str, str] = field(default_factory=dict)
-    recommended_capture: dict[str, object] | None = None
-    stabilization: str | None = None
+    record: FixRecord = field(default_factory=FixRecord)
     receipt: PushReceipt | None = None
     settled: bool = False
 
@@ -80,14 +85,15 @@ class FixRun:
 
     def record_outcomes(self, tree_key: str) -> None:
         """Verdicts by uid, advisory recommendations, failures, capture and stabilization under one evidence key."""
+        record = self.record
         self.write(FixArtifact.OUTCOMES, {
             "session_id": self.session_id, "evidence_key": self.cycle.evidence_key(tree_key),
-            "outcomes": {uid: verdict.model_dump(mode="json") for uid, verdict in self.outcomes.items()},
-            "recommendations": [entry.model_dump(mode="json") for entry in self.recommendations],
-            "failures": self.failures, "recommended_capture": self.recommended_capture,
-            "stabilization": self.stabilization})
+            "outcomes": {uid: verdict.model_dump(mode="json") for uid, verdict in record.outcomes.items()},
+            "recommendations": [entry.model_dump(mode="json") for entry in record.recommendations],
+            "failures": record.failures, "recommended_capture": record.recommended_capture,
+            "stabilization": record.stabilization})
 
-    def record_tests(self, outcome: str, runs: list[TestRun], heal: HealResult | None = None) -> None:
+    def record_tests(self, outcome: str, runs: list[TestRun], heal: Healer | None = None) -> None:
         self.write(FixArtifact.TEST_VERDICT, {
             "session_id": self.session_id, "outcome": outcome, "passed": outcome == "passed",
             "runs": [run.model_dump(mode="json") for run in runs],
@@ -107,7 +113,6 @@ class FixRun:
 
 
 async def _gate(run: FixRun) -> int | None:
-    """The fix-apply gate, an empty-index preflight, command readiness, then the baseline and footprint."""
     session, work = run.session, run.session.work
     if not resolve_run_context().confirm("Apply fixes now? [y/N]", safe_default=False, console=agent.console):
         report = review_output_path_for(work.repo, session=session.artifacts,
@@ -129,7 +134,6 @@ async def _gate(run: FixRun) -> int | None:
 
 
 def _open(run: FixRun) -> int | None:
-    """Command readiness before any verifier or fixer, then the cycle's baseline and footprint."""
     session, work = run.session, run.session.work
     mode = session.spec.mode
     run.recipe = resolve_recipe(mode.test_command if isinstance(mode, FixLoopMode) else None, session.repo.test,
@@ -148,13 +152,12 @@ def _open(run: FixRun) -> int | None:
 
 
 async def _verify(run: FixRun) -> int | None:
-    """Advisory recommendation verdicts, attached to the items the fixer reads."""
     assert run.recipe is not None
     async with phase_scope(DaydreamPhase.VERIFY):
-        run.recommendations = await verify_recommendations(
+        run.record.recommendations = await verify_recommendations(
             run.session.backend_for("verify"), run.session.work.repo, run.findings,
             strategy=run.session.strategy("verification"), recipe=run.recipe)
-    verdicts = {entry.issue_id: entry for entry in run.recommendations}
+    verdicts = {entry.issue_id: entry for entry in run.record.recommendations}
     run.findings = [item if (entry := verdicts.get(item.id)) is None else item.model_copy(update={
         "verifier_verdict": entry.verdict, "evidence": entry.evidence,
         "unverified_assumptions": tuple(entry.unverified_assumptions)}) for item in run.findings]
@@ -167,7 +170,7 @@ def _round_items(run: FixRun, round_number: int) -> list[FixItem]:
     """Round one dispatches every finding; later rounds re-dispatch actionable ones, retargeted within scope."""
     cycle, dispatched = run.cycle, []
     for item in run.findings:
-        verdict = run.outcomes.get(item.item_uid)
+        verdict = run.record.outcomes.get(item.item_uid)
         if round_number > 1 and (verdict is None or not verdict.actionable):
             continue
         retarget = None if verdict is None or verdict.verdict not in ("wrong_target", "regressed") else (
@@ -186,10 +189,10 @@ async def _fix(run: FixRun, round_number: int) -> int | None:
                  group_wall_s=fix.group_max_wall_s, group_items=fix.group_max_serial_items)
     async with phase_scope(DaydreamPhase.FIX):
         try:
-            run.failures = await fix_round(run.session.work, _round_items(run, round_number), fan)
+            run.record.failures = await fix_round(run.session.work, _round_items(run, round_number), fan)
         except Exception as exc:  # noqa: BLE001 - any dispatch failure restores protected state and stops
             return run.fail("fix_failure", "Fix failed", str(exc), round_number=round_number)
-    if failed := sorted(key for key, reason in run.failures.items() if not reason.startswith(BUDGET_STOP)):
+    if failed := sorted(key for key, reason in run.record.failures.items() if not reason.startswith(BUDGET_STOP)):
         run.record_outcomes(run.cycle.tree_key())
         return run.fail("fix_failure", "Failed fix groups were restored; this run will not commit successful "
                         f"sibling-group edits: {', '.join(failed)}", round_number=round_number)
@@ -208,12 +211,12 @@ async def _fix_verify(run: FixRun, round_number: int) -> int | None:
         await verify_tree(run, run.cycle.retained, round_number)
     except Exception as exc:  # noqa: BLE001 - a verifier failure restores protected state and stops
         return run.fail("fix_verify_failure", "Fix verification failed", str(exc), round_number=round_number)
-    actionable = [verdict for verdict in run.outcomes.values() if verdict.actionable]
+    actionable = [verdict for verdict in run.record.outcomes.values() if verdict.actionable]
     if actionable and round_number < FIX_ROUNDS:
         return None
     run.settled = True
     for number, item in enumerate(run.findings, 1):
-        if (verdict := run.outcomes.get(item.item_uid)) is not None:
+        if (verdict := run.record.outcomes.get(item.item_uid)) is not None:
             ui.print_fix_complete(agent.console, number, len(run.findings), outcome=verdict.verdict)
     if any(verdict.verdict == "regressed" for verdict in actionable):
         ui.print_error(agent.console, "Fix verification failed",

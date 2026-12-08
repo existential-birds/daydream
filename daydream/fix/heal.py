@@ -41,7 +41,6 @@ _EXCERPT_CHARS = 2000
 
 class ScopeRequest(BaseModel):
     """The one structured block a repair turn may end with to ask for more edit scope."""
-
     paths: list[str]
     evidence: dict[str, str] = {}
 
@@ -54,15 +53,6 @@ class ScopeRequest(BaseModel):
             return cls.model_validate_json(body) if begin and end else None
         except ValidationError:
             return None
-
-
-@dataclass
-class HealResult:
-    """Every suite run and repair turn, and whether the retained tree may proceed."""
-
-    outcome: HealOutcome = "failed"
-    runs: list[TestRun] = field(default_factory=list)
-    repairs: list[RepairTurn] = field(default_factory=list)
 
 
 def _next_action(*, repaired: bool) -> _Action:
@@ -90,23 +80,25 @@ def classify_repair(record: RepairRecord, stop: StopRecord | None, confinement_e
 
 @dataclass
 class Healer:
-    """One fix cycle's test step: the suite, its repair backend and the handoff destination."""
-
+    """One fix cycle's test step: the suite, its repair backend, the handoff destination, and every suite run
+    and repair turn with whether the retained tree may proceed."""
     cycle: FixCycle
     recipe: TestRecipe
     backend: Backend
     items: list[FixItem]
     handoff: Path
     wall_s: float = config.DEFAULT_WALL_BUDGET_S
-    result: HealResult = field(default_factory=HealResult)
+    outcome: HealOutcome = "failed"
+    runs: list[TestRun] = field(default_factory=list)
+    repairs: list[RepairTurn] = field(default_factory=list)
 
-    async def run(self) -> HealResult:
+    async def run(self) -> Healer:
         """Test, then repair or retry until a pass, an ignore, a block, or an abort."""
         ui.print_phase_hero(agent.console, "AWAKEN", "testing the vision")
         while True:
             run = await run_suite(self.cycle.work.repo, self.recipe, session_id=self.cycle.session_id,
                                   tree_key=self.cycle.tree_key)
-            self.result.runs.append(run)
+            self.runs.append(run)
             if isinstance(run, TestBlocked):
                 ui.print_error(agent.console, "Test configuration: no execution", run.command.message)
                 return self._end("blocked")
@@ -123,16 +115,16 @@ class Healer:
         if agent.is_environmental_failure(run.output):
             ui.print_warning(agent.console, "Test failure looks environmental; skipping the heal loop.")
             return "abort"
-        action = _next_action(repaired=bool(self.result.repairs))
-        if action == "ignore" and self.result.repairs:
+        action = _next_action(repaired=bool(self.repairs))
+        if action == "ignore" and self.repairs:
             ui.print_warning(agent.console, "A repaired tree proceeds only on a passing suite; aborting.")
             return "abort"
         return await self._repair(run) if action == "repair" else action
 
     async def _repair(self, run: TestFailed) -> _Action:
         turn = await self.repair(run)
-        cut_before = any(previous.kind == "budget_cut" for previous in self.result.repairs)
-        self.result.repairs.append(turn)
+        cut_before = any(previous.kind == "budget_cut" for previous in self.repairs)
+        self.repairs.append(turn)
         match turn.kind, cut_before:
             case "aborted", _:
                 ui.print_warning(agent.console, f"Repair turn aborted ({turn.reason}); not rerunning tests.")
@@ -146,13 +138,13 @@ class Healer:
                 pass
         return "repair"
 
-    def _end(self, outcome: HealOutcome) -> HealResult:
-        self.result.outcome = outcome
-        return self.result
+    def _end(self, outcome: HealOutcome) -> Healer:
+        self.outcome = outcome
+        return self
 
-    def _abort(self, run: TestFailed) -> HealResult:
+    def _abort(self, run: TestFailed) -> Healer:
         ui.print_error(agent.console, "Tests failed", "Aborting heal loop (no further auto-retries)")
-        body = handoff_markdown(self.cycle, run, self.result.repairs)
+        body = handoff_markdown(self.cycle, run, self.repairs)
         try:
             self.handoff.parent.mkdir(parents=True, exist_ok=True)
             self.handoff.write_text(body, encoding="utf-8")
@@ -194,12 +186,12 @@ class Healer:
         requested = self._widen(ScopeRequest.parse(output), diagnostics)
         try:
             changed = tuple(path for path in git.confined_changed_paths(base)
-                            if path not in self.cycle.preexisting_untracked)
+                            if path not in self.cycle.base.preexisting_untracked)
         except (GitError, OSError) as exc:
             changed, diagnostics = (), [*diagnostics, f"changed_paths_unavailable: {exc}"]
         stop = agent.stop_of(outcome)
         return classify_repair(RepairRecord(
-            turn=len(self.result.repairs) + 1, stop_code=None if stop is None else stop.code.value,
+            turn=len(self.repairs) + 1, stop_code=None if stop is None else stop.code.value,
             backend=type(self.backend).__name__.removesuffix("Backend").lower(), model=self.backend.model,
             elapsed_s=clock.monotonic() - started, input_tree_key=before, output_tree_key=self.cycle.tree_key(),
             changed_paths=changed, requested_paths=requested, diagnostics=tuple(diagnostics),
