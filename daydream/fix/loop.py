@@ -8,7 +8,6 @@ cycle opens restores protected state before the run stops.
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, Any
 
 from daydream import agent, ui
 from daydream.artifacts.session import review_output_path_for
@@ -17,8 +16,8 @@ from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import current_session_id
 from daydream.fix import finalize
 from daydream.fix.confine import FixCycle, confine, require_empty_index
-from daydream.fix.dispatch import FanOut, fix_round
-from daydream.fix.models import FixArtifact, FixResolved, FixRetargeted, TestBlocked, UnresolvedCommand
+from daydream.fix.dispatch import BUDGET_STOP, FanOut, fix_round
+from daydream.fix.models import FixArtifact, FixItem, TestBlocked, UnresolvedCommand
 from daydream.fix.run import FixRun, step, verify_tree
 from daydream.fix.testing import resolve_recipe
 from daydream.fix.verify import verify_recommendations
@@ -26,22 +25,11 @@ from daydream.git.models import GitError
 from daydream.run_context import resolve_run_context
 from daydream.run_spec import FixLoopMode
 
-if TYPE_CHECKING:
-
-    from daydream.fix.models import FixVerdict
-
 FIX_ROUNDS = 3
-_BUDGET_PREFIX = "file_group_budget_exceeded:"
-
-
-def _blocked(run: FixRun, command: UnresolvedCommand) -> int:
-    run.record_tests("blocked", [TestBlocked(command=command, tree_key="")])
-    ui.print_error(agent.console, "Test command configuration prevents execution", command.message)
-    return 1
 
 
 async def _gate(run: FixRun) -> int | None:
-    """The fix-apply gate, then command readiness, then the cycle's baseline and footprint."""
+    """The fix-apply gate, an empty-index preflight, then command readiness, the baseline and footprint."""
     session, work = run.session, run.session.work
     if not resolve_run_context().confirm(safe_default=False, question="Apply fixes now? [y/N]", default="n",
                                          console=agent.console):
@@ -57,7 +45,7 @@ async def _gate(run: FixRun) -> int | None:
     except (OSError, GitError) as exc:
         ui.print_error(agent.console, "Fix preflight failed", str(exc))
         return 1
-    if not run.items:
+    if not run.findings:
         ui.print_success(agent.console, "No actionable items -- done.")
         return 0
     return _open(run)
@@ -70,10 +58,12 @@ def _open(run: FixRun) -> int | None:
     run.recipe = resolve_recipe(mode.test_command if isinstance(mode, FixLoopMode) else None, session.repo.test,
                                 repo=work.repo)
     if isinstance(run.recipe.command, UnresolvedCommand):
-        return _blocked(run, run.recipe.command)
+        run.record_tests("blocked", [TestBlocked(command=run.recipe.command, tree_key="")])
+        ui.print_error(agent.console, "Test command configuration prevents execution", run.recipe.command.message)
+        return 1
     try:
         run.opened = FixCycle.open(work, current_session_id() or work.run_id, reviewed=set(run.reviewed),
-                                   items=run.items)
+                                   items=run.findings)
         run.audit(run.cycle.tree_key())
     except (OSError, ValueError, GitError) as exc:
         ui.print_error(agent.console, "Fix preflight failed", str(exc))
@@ -86,38 +76,28 @@ async def _verify(run: FixRun) -> int | None:
     assert run.recipe is not None
     async with phase_scope(DaydreamPhase.VERIFY):
         run.record.recommendations = await verify_recommendations(
-            run.session.backend_for("verify"), run.session.work.repo, run.items,
+            run.session.backend_for("verify"), run.session.work.repo, run.findings,
             strategy=run.session.strategy("verification"), recipe=run.recipe)
     verdicts = {entry.issue_id: entry for entry in run.record.recommendations}
-    for item in run.items:
-        if (entry := verdicts.get(item["id"])) is not None:
-            item.update(verifier_verdict=entry.verdict, evidence=entry.evidence,
-                        unverified_assumptions=entry.unverified_assumptions)
+    run.findings = [item if (entry := verdicts.get(item.id)) is None else item.model_copy(update={
+        "verifier_verdict": entry.verdict, "evidence": entry.evidence,
+        "unverified_assumptions": tuple(entry.unverified_assumptions)}) for item in run.findings]
     run.record_outcomes(run.cycle.tree_key())
-    agent.console.print(ui.format_verdict_join(run.items))
+    agent.console.print(ui.format_verdict_join([item.model_dump() for item in run.findings]))
     return None
 
 
-def _actionable(verdict: FixVerdict) -> bool:
-    return not isinstance(verdict, FixResolved)
-
-
-def _round_items(run: FixRun, round_number: int) -> list[dict[str, Any]]:
+def _round_items(run: FixRun, round_number: int) -> list[FixItem]:
     """Round one dispatches every finding; later rounds re-dispatch actionable ones, retargeted within scope."""
     cycle, dispatched = run.cycle, []
-    for item in run.items:
-        verdict = run.record.outcomes.get(item["item_uid"])
-        if round_number > 1 and (verdict is None or not _actionable(verdict)):
+    for item in run.findings:
+        verdict = run.record.outcomes.get(item.item_uid)
+        if round_number > 1 and (verdict is None or not verdict.actionable):
             continue
-        copy = dict(item)
-        if isinstance(verdict, FixRetargeted):
-            accepted = cycle.footprint.accept_retarget(cycle.work.repo, item["item_uid"], verdict.path,
-                                                       round_number=round_number)
-            if accepted is not None:
-                copy.update(file=accepted, fix_verify_path=accepted)
-        if verdict is not None:
-            copy.update(fix_verify_verdict=verdict.verdict, fix_verify_reason=verdict.reason)
-        cycle.targets[item["item_uid"]] = copy["file"]
+        retarget = None if verdict is None or verdict.verdict not in ("wrong_target", "regressed") else (
+            cycle.footprint.accept_retarget(cycle.work.repo, item.item_uid, verdict.path, round_number=round_number))
+        copy = item.model_copy(update={"file": retarget or item.file, "previous": verdict})
+        cycle.targets[item.item_uid] = copy.file
         dispatched.append(copy)
     return dispatched
 
@@ -133,8 +113,7 @@ async def _fix(run: FixRun, round_number: int) -> int | None:
             run.record.failures = await fix_round(run.session.work, _round_items(run, round_number), fan)
         except Exception as exc:  # noqa: BLE001 - any dispatch failure restores protected state and stops
             return run.fail("fix_failure", "Fix failed", str(exc), round_number=round_number)
-    failed = sorted(key for key, reason in run.record.failures.items() if not reason.startswith(_BUDGET_PREFIX))
-    if failed:
+    if failed := sorted(key for key, reason in run.record.failures.items() if not reason.startswith(BUDGET_STOP)):
         run.record_outcomes(run.cycle.tree_key())
         return run.fail("fix_failure", "Failed fix groups were restored; this run will not commit successful "
                         f"sibling-group edits: {', '.join(failed)}", round_number=round_number)
@@ -146,12 +125,6 @@ async def _fix(run: FixRun, round_number: int) -> int | None:
     return None
 
 
-def _summary(run: FixRun) -> None:
-    for number, item in enumerate(run.items, 1):
-        if (verdict := run.record.outcomes.get(item["item_uid"])) is not None:
-            ui.print_fix_complete(agent.console, number, len(run.items), outcome=verdict.verdict)
-
-
 async def _fix_verify(run: FixRun, round_number: int) -> int | None:
     """Route the next round; a regression blocks the commit, exhausted rounds go on to the tests."""
     assert run.cycle.retained is not None, "every fix round captures its retained tree"
@@ -159,11 +132,13 @@ async def _fix_verify(run: FixRun, round_number: int) -> int | None:
         await verify_tree(run, run.cycle.retained, round_number)
     except Exception as exc:  # noqa: BLE001 - a verifier failure restores protected state and stops
         return run.fail("fix_verify_failure", "Fix verification failed", str(exc), round_number=round_number)
-    actionable = [verdict for verdict in run.record.outcomes.values() if _actionable(verdict)]
+    actionable = [verdict for verdict in run.record.outcomes.values() if verdict.actionable]
     if actionable and round_number < FIX_ROUNDS:
         return None
     run.settled = True
-    _summary(run)
+    for number, item in enumerate(run.findings, 1):
+        if (verdict := run.record.outcomes.get(item.item_uid)) is not None:
+            ui.print_fix_complete(agent.console, number, len(run.findings), outcome=verdict.verdict)
     if any(verdict.verdict == "regressed" for verdict in actionable):
         ui.print_error(agent.console, "Fix verification failed",
                        "The retained changes introduce a regression; commit and push blocked.")
@@ -186,5 +161,3 @@ async def run_fix_loop(run: FixRun) -> int:
         if run.settled:
             break
     return await finalize.finish(run)
-
-
