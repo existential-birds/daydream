@@ -9,42 +9,12 @@ timeout or retry decisions.
 from __future__ import annotations
 
 from contextvars import ContextVar, Token
-from dataclasses import asdict, dataclass, replace
-from typing import Literal, TypedDict
+from dataclasses import replace
 
 from daydream import clock
+from daydream.review_budget import AttemptLifecycle, LifecycleStage
 
-LifecycleStage = Literal["preterminal_stream", "terminal_drain", "process_reap", "cleanup"]
-
-
-class ProgressFacts(TypedDict):
-    idle_s: float | None
-    active_tools: int
-
-
-@dataclass(frozen=True)
-class AttemptLifecycle:
-    """Closed, content-free attempt evidence; absent observations remain None."""
-
-    attempt: int
-    backend: str = ""
-    elapsed_s: float = 0.0
-    lines: int = 0
-    last_progress_s: float | None = None
-    active_tools: int = 0
-    terminal_s: float | None = None
-    stdout_eof: bool = False
-    returncode: int | None = None
-    expired: LifecycleStage | None = None
-
-    def progress_facts(self) -> ProgressFacts:
-        """Whether native output was still arriving when the attempt stopped."""
-        idle = None if self.last_progress_s is None else round(max(0.0, self.elapsed_s - self.last_progress_s), 3)
-        return {"idle_s": idle, "active_tools": self.active_tools}
-
-    def to_dict(self) -> dict[str, str | bool | int | float | None]:
-        """Serialize this fixed schema, including missing observations."""
-        return asdict(self)
+__all__ = ["AttemptLifecycle", "LifecycleCollector", "LifecycleStage", "current_lifecycle"]
 
 
 class LifecycleCollector:
@@ -66,33 +36,33 @@ class LifecycleCollector:
     def _elapsed(self) -> float:
         return max(0.0, clock.monotonic() - self._started_at)
 
-    def _update(self, **values: float | int | bool | str | None) -> None:
+    def _update(self, snapshot: AttemptLifecycle) -> None:
         if not self._finalized:
-            self._snapshot = replace(self._snapshot, **values)  # type: ignore[arg-type]
+            self._snapshot = snapshot
 
     def activate(self, backend: str) -> None:
         self._active = True
-        self._update(backend=backend)
+        self._update(replace(self._snapshot, backend=backend))
 
     def line(self) -> None:
-        self._update(lines=self._snapshot.lines + 1, last_progress_s=self._elapsed())
+        self._update(replace(self._snapshot, lines=self._snapshot.lines + 1, last_progress_s=self._elapsed()))
 
     def active_tools(self, count: int) -> None:
-        self._update(active_tools=max(0, count), last_progress_s=self._elapsed())
+        self._update(replace(self._snapshot, active_tools=max(0, count), last_progress_s=self._elapsed()))
 
     def terminal(self) -> None:
         if self._snapshot.terminal_s is None:
-            self._update(terminal_s=self._elapsed())
+            self._update(replace(self._snapshot, terminal_s=self._elapsed()))
 
     def eof(self) -> None:
-        self._update(stdout_eof=True)
+        self._update(replace(self._snapshot, stdout_eof=True))
 
     def exited(self, returncode: int) -> None:
         if self._snapshot.returncode is None:
-            self._update(returncode=returncode)
+            self._update(replace(self._snapshot, returncode=returncode))
 
     def expiry(self, stage: LifecycleStage) -> None:
-        self._update(expired=self._snapshot.expired or stage)
+        self._update(replace(self._snapshot, expired=self._snapshot.expired or stage))
 
     def snapshot(self) -> AttemptLifecycle | None:
         """Current facts without freezing the attempt; None when no adapter activated it."""
