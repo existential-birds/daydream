@@ -67,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Agent budgets:** When the real-time wall backstop cancels a hung agent stream, the attempt now stops with
+  `host_wall_budget_exhaustion` instead of failing as a backend error with `UnboundLocalError`
+  ([#2102](https://github.com/existential-birds/daydream/issues/2102)).
 - **Research performance:** Record evidence lookup, harvest row appends and labeler-signal comment fetches no
   longer repeat work per finding ([#2069](https://github.com/existential-birds/daydream/issues/2069)).
 
