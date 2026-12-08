@@ -85,7 +85,7 @@ class PiStream:
         self.binding = binding = request.host_tools
         self.reap_timeout_s = self.cleanup_timeout_s = host_policy.CLEANUP_TIMEOUT_S if binding else None
         self._setup_deadline = clock.monotonic() + host_policy.SETUP_TIMEOUT_S + 2 if binding else None
-        self._deadline = request.deadline or (binding.deadline if binding else None)
+        self._deadline = request.deadline if request.deadline is not None else binding.deadline if binding else None
         self._model, self._provider, self.session_id = plan.event.model_name, plan.event.provider_name, (
             plan.event.session_id)
         self._tail: deque[str] = deque(maxlen=20)

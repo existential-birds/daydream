@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, patch
@@ -22,6 +23,7 @@ from daydream.backends import (
     DiagnosticEvent,
     HostToolOutput,
     JsonOutput,
+    PiSettings,
     RequestEvent,
     ResultEvent,
     ToolResultEvent,
@@ -282,6 +284,7 @@ async def test_process_exit_records_a_redacted_bounded_tail(tmp_path: Path, monk
     child = binary / "pi"
     child.write_text(f"#!{sys.executable}\n" + """
 import sys
+from dataclasses import replace
 print(*(f'early diagnostic {index}' for index in range(25)), 'TOKEN=private-stderr-canary; ' + 'safe ' * 1000,
       '-----BEGIN PRIVATE KEY-----', *(f'private-pem-body-canary-{index}' for index in range(3)),
       '-----END PRIVATE KEY-----', sep='\\n', file=sys.stderr, flush=True)
@@ -299,7 +302,7 @@ raise SystemExit(7)
     assert (max(map(len, tail)) <= 1024, "canary" in json.dumps(tail)) == (True, False)
 
 
-def _host_peer(monkeypatch: pytest.MonkeyPatch, *, submit: bool, version: str) -> list[FakeCliProcess]:
+def _host_peer(monkeypatch: pytest.MonkeyPatch, case: str) -> list[FakeCliProcess]:
     """A scripted Pi peer: answers ``--version``, then drives readiness and submission like the extension."""
     procs: list[FakeCliProcess] = []
 
@@ -309,8 +312,12 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, *, submit: bool, version: str) -
         async with httpx.AsyncClient(base_url=host["url"], trust_env=False,
                                      headers={"Authorization": host["authorization"]}) as client:
             ready = (await client.post("/ready", json={"schemas": packet["schemas"], "native_limits": {}})).json()
-            lines = ["{}", _row("daydream_host_tools_ready" if ready.get("ready") else "daydream_host_tools_failed")]
-            if submit:
+            assert ready["ready"] is True
+            lines = {"refused": ["{}", _row("daydream_host_tools_failed")], "fatal": [
+                "{}", _row("daydream_host_tools_ready"),
+                _row("daydream_host_tool_fatal", id="s", outcome="fatal", error="TOKEN=fatal-canary")]}.get(
+                case, ["{}", _row("daydream_host_tools_ready")])
+            if case == "accepted":
                 await client.post("/admit", json={"id": "r", "name": "read"})
                 reply = (await client.post("/call", json={"id": "s", "name": "structured_output",
                                                           "arguments": {"answer": "ok"}, "terminal": True})).json()
@@ -319,6 +326,7 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, *, submit: bool, version: str) -
 
     async def fake_exec(*argv: str, env: dict[str, str], **_kwargs: object) -> FakeCliProcess:
         assert argv[0] == "pi"
+        version = "1.5.0" if case == "old-version" else "1.6.0"
         proc = FakeCliProcess([version] if "--version" in argv else [], hang="--version" not in argv)
         procs.append(proc)
         if "--version" not in argv:
@@ -329,19 +337,21 @@ def _host_peer(monkeypatch: pytest.MonkeyPatch, *, submit: bool, version: str) -
     return procs
 
 
-@pytest.mark.parametrize("case", ["accepted", "unsubmitted", "old-version"])
+@pytest.mark.parametrize("case", ["accepted", "unsubmitted", "old-version", "refused", "fatal"])
 async def test_host_tools_admit_and_accept_through_the_shared_endpoint(
     monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
     """Readiness precedes provider work; only a host-accepted submission is the result."""
     binding = HostToolBinding(deadline=clock.monotonic() + 60, accept=lambda value: value)
-    procs = _host_peer(monkeypatch, submit=case == "accepted", version="1.5.0" if case == "old-version" else "1.6.0")
+    procs = _host_peer(monkeypatch, case)
     request = AgentRequest("Review", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
-    expected = {"accepted": None, "unsubmitted": UnsubmittedTurn, "old-version": PiError}[case]
+    expected = {"accepted": None, "unsubmitted": UnsubmittedTurn, "old-version": PiError, "refused": PiError,
+                "fatal": PiError}[case]
     if expected is not None:
+        events: list[AgentEvent] = []
         with pytest.raises(expected):
-            await _collect(PiBackend(model="m").execute(Path("/tmp"), request), [])
-        assert (binding.accepted, binding.accepted_result) == (False, None)
+            await _collect(PiBackend(model="m").execute(Path("/tmp"), request), events)
+        assert (binding.accepted, binding.accepted_result, "fatal-canary" in repr(events)) == (False, None, False)
         return
     events = [event async for event in PiBackend(model="m").execute(Path("/tmp"), request)]
     assert (binding.accepted_result, binding.calls, binding.cleanup_complete) == ({"answer": "ok"}, 2, True)
@@ -359,6 +369,31 @@ async def test_hosted_policy_requires_a_fresh_read_only_bound_submission() -> No
     request = AgentRequest("p", HostToolOutput(_SCHEMA, binding), read_only=True, persist_session=False)
     with pytest.raises(UnsupportedHostedPolicy, match="exact operator"):
         check_hosted_request(request, bound=True)
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    ("overlap", "disjoint"), ("loader", "loader overrides"), ("link", "auth.json cannot be a link"),
+    ("extensions", "without packages"), ("leftover", "remove skills"), ("drift", "changed after review binding")])
+def test_hosted_binding_requires_an_isolated_resource_free_operator_directory(
+    tmp_path: Path, fault: str, message: str,
+) -> None:
+    operator, source = tmp_path / "operator", tmp_path / "source"
+    operator.mkdir()
+    source.mkdir()
+    if fault == "link":
+        (operator / "auth.json").symlink_to(source)
+    if fault == "leftover":
+        (operator / "skills").mkdir()
+    (operator / "settings.json").write_text('{"extensions": ["x"]}' if fault == "extensions" else "{}")
+    environment = {"NODE_OPTIONS": "--require=x"} if fault == "loader" else {}
+    settings = PiSettings(provider="nous", agent_dir=source if fault == "overlap" else operator, hosted_read_only=True)
+    backend = PiBackend(model="m", execution_input=replace(
+        BackendExecutionInput.from_environment(environment, backend="pi"), settings=settings))
+    if fault == "drift":
+        backend.bind_review_context(source)
+        (operator / "settings.json").write_text('{"defaultModel": "other"}')
+    with pytest.raises(UnsupportedHostedPolicy, match=message):
+        backend.bind_review_context(source)
 
 
 _META = "daydream_provider_stream_meta"
