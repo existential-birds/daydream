@@ -306,16 +306,13 @@ def publish_review(client: GitHubClient, submission: ReviewSubmission, policy: P
 
 
 def _report(result: PublishResult, console: Console) -> None:
-    match result:
-        case PostedReview(folded=folded):
-            if folded:
-                print_warning(console, f"{folded} file-level comment(s) could not be confirmed as posted; "
-                                       "folded into the review body.")
-            print_success(console, f"Posted review: {result.review_url}")
-        case PublishFailed(reason=reason):
-            print_error(console, "PR Review Unconfirmed", reason)
-        case _:
-            pass
+    if isinstance(result, PublishFailed):
+        print_error(console, "PR Review Unconfirmed", result.reason)
+    elif isinstance(result, PostedReview):
+        if result.folded:
+            print_warning(console, f"{result.folded} file-level comment(s) could not be confirmed as posted; "
+                                   "folded into the review body.")
+        print_success(console, f"Posted review: {result.review_url}")
 
 
 def bot_login(explicit: str | None, console: Console) -> str | None:

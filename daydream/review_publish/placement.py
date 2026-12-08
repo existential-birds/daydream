@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from daydream.git.github import GitHubClient
 
 #: Max distance from a hunk boundary that still snaps onto the hunk.
-HUNK_TOLERANCE = 3
+_HUNK_TOLERANCE = 3
 _HINT_WINDOW = 5
 
 
@@ -107,14 +107,14 @@ def resolve_line(lines: Sequence[str], finding: ReviewFinding, hunks: Sequence[t
                 matches[0] if matches else None)
 
 
-def snap_to_hunk(line: int, hunks: Sequence[tuple[int, int]], tolerance: int = HUNK_TOLERANCE) -> int | None:
-    """Keep an in-hunk line; snap a nearby one to the closest boundary within ``tolerance``."""
+def snap_to_hunk(line: int, hunks: Sequence[tuple[int, int]]) -> int | None:
+    """Keep an in-hunk line; snap a nearby one to the closest boundary within ``_HUNK_TOLERANCE``."""
     best: tuple[int, int] | None = None
     for start, end in hunks:
         distance = range_distance(line, start, end)
         if distance == 0:
             return line
-        if distance <= tolerance and (best is None or distance < best[0]):
+        if distance <= _HUNK_TOLERANCE and (best is None or distance < best[0]):
             best = (distance, start if line < start else end)
     return None if best is None else best[1]
 

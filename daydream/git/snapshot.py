@@ -200,16 +200,22 @@ def _accept(git: GitRepo, base: str, head: str, revision: str, *, exclude: Seque
     immutable form, exactly as ``immutable_review_diff`` computes it."""
     _materialize(git, revision, write=write)
     paths = ["--"] if exclude is None else [*_EXCLUDES, *(f":(exclude){path}" for path in exclude)]
-    diff = decode_diff(git.run(f"--attr-source={revision}", *_DIFF, base, revision, *paths,
-                               check="isolated source diff unavailable").stdout)
-    if len(diff) > _MAX_SOURCE_BYTES:
-        raise SourceTooLargeError("review diff exceeds the supported size")
+    diff = _review_diff(git, base, revision, paths)
     files = git.paths("diff", "--name-only", base, revision, *paths)
     source_id = None if revision == head else hashlib.sha256(json.dumps(
         {"version": 2, "base": base, "revision": revision, "exclude": list(exclude or ())}).encode()).hexdigest()
     accepted = IsolatedRepo(git.root, git, base, head, revision, diff, tuple(files), source_id, _metadata(git))
     accepted.validate()
     return accepted
+
+
+def _review_diff(git: GitRepo, base: str, revision: str, paths: Sequence[str]) -> str:
+    """The bounded review diff, reading attributes from the reviewed revision itself."""
+    diff = decode_diff(git.run(f"--attr-source={revision}", *_DIFF, base, revision, *paths,
+                               check="review diff unavailable").stdout)
+    if len(diff) > _MAX_SOURCE_BYTES:
+        raise SourceTooLargeError("review diff exceeds the supported size")
+    return diff
 
 
 def _require_commits(git: GitRepo, *shas: str) -> None:
@@ -393,11 +399,7 @@ def immutable_review_diff(repo: Path, base_sha: str, head_sha: str) -> str:
         git = _init(Path(directory), head_sha)
         (Path(directory) / ".git/objects/info/alternates").write_text(f"{(common / 'objects').resolve()}\n")
         _objects(git)
-        diff = decode_diff(git.run(f"--attr-source={head_sha}", *_DIFF, base_sha, head_sha, "--",
-                                   check="immutable review diff unavailable").stdout)
-    if len(diff) > _MAX_SOURCE_BYTES:
-        raise SourceTooLargeError("immutable review diff exceeds the supported size")
-    return diff
+        return _review_diff(git, base_sha, head_sha, ["--"])
 
 
 @contextmanager

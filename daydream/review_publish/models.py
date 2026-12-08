@@ -50,7 +50,7 @@ def diagram_marker(kind: str, head_sha: str) -> str:
 
 
 def parse_diagram_markers(text: str) -> list[tuple[str, str]]:
-    return [(kind, sha) for kind, sha in DIAGRAM_MARKER_RE.findall(text)]
+    return DIAGRAM_MARKER_RE.findall(text)
 
 
 def extract_anchors(text: str, *, prefer_quoted: bool = False) -> list[str]:

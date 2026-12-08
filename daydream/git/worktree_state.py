@@ -68,10 +68,6 @@ def _key(path: str) -> bytes:
     return os.fsencode(path)
 
 
-def _repo(path: Path) -> GitRepo:
-    return GitRepo(path)
-
-
 def _write_blob(repo: GitRepo, content: bytes) -> str:
     oid = repo.run("hash-object", "-w", "--stdin", input=content, check="git hash-object failed").stdout
     return oid.decode().strip()
@@ -124,34 +120,34 @@ def _worktree_state(repo: GitRepo, path: str, *, allow_leaf_symlink: bool) -> Gi
 def snapshot_worktree_paths(repo: Path, paths: Iterable[str], *,
                             allow_leaf_symlink: bool = False) -> tuple[GitPathState, ...]:
     """Binary-safe worktree states for exact confined paths, in byte order."""
-    git = _repo(repo)
+    git = GitRepo(repo)
     return tuple(_worktree_state(git, path, allow_leaf_symlink=allow_leaf_symlink)
                  for path in sorted(set(paths), key=_key))
 
 
 def snapshot_untracked_paths(repo: Path, *, include_runtime_artifacts: bool = True) -> dict[str, GitPathState]:
-    git = _repo(repo)
+    git = GitRepo(repo)
     return {path: _worktree_state(git, path, allow_leaf_symlink=True) for path in git.untracked()
             if include_runtime_artifacts or not is_runtime_artifact(path)}
 
 
 def snapshot_ignored_owner_paths(repo: Path) -> dict[str, GitPathState]:
     """Ignored owner files (private to parent recovery), excluding generated runtime trees."""
-    git = _repo(repo)
+    git = GitRepo(repo)
     return {path: _worktree_state(git, path, allow_leaf_symlink=True) for path in git.untracked(ignored=True)
             if not _RUNTIME_DIRECTORIES.intersection(path.split("/")[:-1]) and not is_runtime_artifact(path)}
 
 
 def snapshot_worktree_gitlinks(repo: Path) -> tuple[GitPathState, ...]:
     """Every tracked gitlink's actual clean checked-out commit."""
-    entries = _repo(repo).entries("ls-files", "--stage")
+    entries = GitRepo(repo).entries("ls-files", "--stage")
     return snapshot_worktree_paths(repo, [e.path for e in entries if e.mode == "160000" and e.stage == "0"])
 
 
 def snapshot_worktree_delta(repo: Path, ref: str, *, preexisting_untracked: Mapping[str, GitPathState],
                             preexisting_gitlinks: tuple[GitPathState, ...] = ()) -> tuple[GitPathState, ...]:
     """Source delta from ``ref`` plus protected paths; runtime output never invalidates evidence."""
-    git = _repo(repo)
+    git = GitRepo(repo)
     paths = (set(git.confined_changed_paths(ref, runtime_artifacts=False)) | set(preexisting_untracked)
              | {state.path for state in preexisting_gitlinks})
     return tuple(_worktree_state(git, path, allow_leaf_symlink=path in preexisting_untracked)
@@ -163,7 +159,7 @@ def _tree_states(repo: Path, args: tuple[str, ...], paths: Iterable[str]) -> tup
     for path in unique:
         require_confined(repo, path, allow_leaf_symlink=True)
     found: dict[str, GitPathState] = {}
-    for entry in _repo(repo).entries(*args, "--", *map(literal, unique)) if unique else ():
+    for entry in GitRepo(repo).entries(*args, "--", *map(literal, unique)) if unique else ():
         if entry.path not in unique or entry.stage != "0":
             raise GitError("git returned an unexpected or unresolved tree-state entry")
         found[entry.path] = path_state(entry.path, int(entry.mode, 8), entry.oid)
@@ -180,14 +176,14 @@ def snapshot_commit_paths(repo: Path, ref: str, paths: Iterable[str]) -> tuple[G
 
 def snapshot_index(repo: Path) -> IndexSnapshot:
     """The complete index tree, without changing the worktree."""
-    git = _repo(repo)
+    git = GitRepo(repo)
     tree = git.read("write-tree", check=f"git write-tree failed in {repo}")
     paths = git.paths("diff", "--cached", "--name-only", "HEAD", "--", check=f"git diff --cached failed in {repo}")
     return IndexSnapshot(tree_sha=tree, paths=tuple(sorted(set(paths), key=_key)))
 
 
 def snapshot_raw_index(repo: Path) -> RawIndexSnapshot:
-    path = _repo(repo).git_path("index")
+    path = GitRepo(repo).git_path("index")
     try:
         return RawIndexSnapshot(path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
     except FileNotFoundError:
@@ -196,7 +192,7 @@ def snapshot_raw_index(repo: Path) -> RawIndexSnapshot:
 
 def restore_raw_index(repo: Path, snapshot: RawIndexSnapshot) -> None:
     """Restore exact bytes under Git's ordinary exclusive index lock."""
-    path = _repo(repo).git_path("index")
+    path = GitRepo(repo).git_path("index")
     lock = path.with_name(path.name + ".lock")
     try:
         descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, snapshot.mode or 0o644)
@@ -280,7 +276,7 @@ def restore_group_worktree_from_snapshot(repo: Path, snapshot: WorktreeRollbackS
         else (committed[p], isinstance(committed[p], MissingPath))
         for p in requested
     ]
-    git = _repo(repo)
+    git = GitRepo(repo)
     for state, _ in plan:
         if isinstance(state, GitlinkPath):
             _require_clean_gitlink(repo / state.path)
@@ -293,7 +289,7 @@ def restore_group_from_snapshot(repo: Path, snapshot: WorktreeRollbackSnapshot, 
     try:
         restore_group_worktree_from_snapshot(repo, snapshot, paths)
     finally:
-        _repo(repo).run("read-tree", snapshot.index.tree_sha, check=f"git read-tree failed in {repo}")
+        GitRepo(repo).run("read-tree", snapshot.index.tree_sha, check=f"git read-tree failed in {repo}")
 
 
 def restore_worktree_paths_from_ref(repo: Path, ref: str, paths: Iterable[str]) -> None:
@@ -302,14 +298,14 @@ def restore_worktree_paths_from_ref(repo: Path, ref: str, paths: Iterable[str]) 
     for state in snapshot_commit_paths(repo, ref, unique):
         require_confined(repo, state.path, allow_leaf_symlink=isinstance(state, SymlinkPath))
     if unique:
-        _repo(repo).run("restore", f"--source={ref}", "--worktree", "--no-overlay", "--", *map(literal, unique),
+        GitRepo(repo).run("restore", f"--source={ref}", "--worktree", "--no-overlay", "--", *map(literal, unique),
                         check=f"git restore --worktree failed in {repo}")
 
 
 def copy_worktree_paths(source: Path, destination: Path, paths: Iterable[str]) -> None:
     """Import exact file/type/mode states into another repository without staging them."""
     states = snapshot_worktree_paths(source, paths, allow_leaf_symlink=True)
-    src, dst = _repo(source), _repo(destination)
+    src, dst = GitRepo(source), GitRepo(destination)
     for state in states:
         require_confined(destination, state.path, allow_leaf_symlink=True)
         if isinstance(state, GitlinkPath):
@@ -325,7 +321,7 @@ def build_recommended_patch_strict(repo: Path, base_ref: str, retained_paths: It
     unique = sorted(set(retained_paths), key=_key)
     base = {state.path: state for state in snapshot_commit_paths(repo, base_ref, unique)}
     current = {state.path: state for state in snapshot_worktree_paths(repo, unique)}
-    git, chunks = _repo(repo), []
+    git, chunks = GitRepo(repo), []
     for path in unique:
         if isinstance(base[path], MissingPath) and not isinstance(current[path], MissingPath):
             proc = git.run("diff", "--no-index", "--binary", "--full-index", "--", "/dev/null", path)
