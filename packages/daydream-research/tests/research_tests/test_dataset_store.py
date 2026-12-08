@@ -308,7 +308,7 @@ def _captured_run() -> _Captured:
     envelope = run_record(outcome="interrupted", trajectories={"status": "available", "value": value})
     raw = run_record(outcome="interrupted", trajectories={"status": "available", "value": {
         **value, "documents": documents}})
-    restored = parse_run(raw)
+    restored: dict[str, Any] = parse_run(raw)
     assert restored["outcome"] == "interrupted"
     assert restored["trajectories"]["value"]["documents"] == documents
     expected = json.dumps(restored, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
@@ -508,8 +508,8 @@ async def test_commit_run_preserves_request_contexts_and_step_redaction_flags(tm
     stored = store.read_records()["runs"][0]
     root_doc, child_doc = stored["trajectories"]["value"]["documents"]
     assert "sk-store-" not in json.dumps(stored)
-    root_view = evidence_document_view(root_doc)
-    child_view = evidence_document_view(child_doc)
+    root_view: dict[str, Any] = evidence_document_view(root_doc)
+    child_view: dict[str, Any] = evidence_document_view(child_doc)
 
     assert len(root_view["extra"]["request_contexts"]) == 1
     root_req = root_view["extra"]["subtrajectories"][0]["requests"][0]
@@ -662,7 +662,7 @@ async def test_multi_fork_dedup_reduces_shard_size_and_preserves_legacy_compatib
     immutable = _sample_immutable_input()
     run_id = "run-dedup-2079"
     raws = await _record_forks(tmp_path, run_id, immutable)
-    dedup_views = [read_document_view(raw) for raw in raws]
+    dedup_views: list[dict[str, Any]] = [read_document_view(raw) for raw in raws]
     dedup_docs = [
         portable_evidence_document(raw, trajectory_id=view["trajectory_id"], session_id=run_id)
         for raw, view in zip(raws, dedup_views, strict=True)

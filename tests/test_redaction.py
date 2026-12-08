@@ -42,14 +42,19 @@ def _boom(text: str, literals: Iterable[str] = ()) -> str:
     return scrub_literals(text, literals)
 
 
-def _flags(*surfaces: str, failed: bool = False) -> dict[str, object]:
+def _flags(*surfaces: str, failed: bool = False) -> dict[str, Any]:
     flags = {**_FLAGS, "redacted": True, "redacted_surfaces": list(surfaces)}
     return {**flags, "redaction_failed": True} if failed else flags
 
 
-def _step(source: str = "agent", **fields: object) -> dict[str, object]:
+def _step(source: str = "agent", **fields: object) -> dict[str, Any]:
     """A minimal transcript step carrying the review phase flags."""
     return {"step_id": 2, "timestamp": now_iso(), "source": source, "message": "ok", "extra": dict(_FLAGS), **fields}
+
+
+def _redact(step: dict[str, Any]) -> dict[str, Any]:
+    """redact_step over a test-built step, returned as raw JSON for inspection."""
+    return redact_step(step)
 
 
 def _context(system_prompt: str | None, tools: object) -> tuple[object, ...]:
@@ -76,11 +81,11 @@ def test_redactor_fails_closed_per_text_per_leaf_and_per_container(monkeypatch: 
         patch.setattr("daydream.redaction.scrub_literals", _boom)
         # A failing policy replaces the whole text and flags the step.
         assert redact_text("OPENAI_API_KEY=sk-leaksecret123") == _FAILED
-        failed = redact_step(_step("user", message="OPENAI_API_KEY=sk-leaksecret123"))
+        failed = _redact(_step("user", message="OPENAI_API_KEY=sk-leaksecret123"))
         assert failed["message"] == _FAILED
         assert failed["extra"] == _flags("message", failed=True)
         # A failing leaf loses only itself; siblings and the caller's mapping survive.
-        step = redact_step(_step(tool_calls=[{"tool_call_id": "e", "function_name": "Edit", "arguments": arguments}]))
+        step = _redact(_step(tool_calls=[{"tool_call_id": "e", "function_name": "Edit", "arguments": arguments}]))
     assert step["tool_calls"][0]["arguments"] == {
         "edits": [
             {"path": _FAILED, "edit_type": "replace"},
@@ -259,7 +264,7 @@ def test_host_token_framing_and_code_expressions_stay_while_literals_redact() ->
     # Committed-review request context and step keep host-token parity and code unflagged (#2078).
     assert _context(framing["system"], None) == (framing["system"], None, {})
     step = _step(message=f"{_NONCE} {framing['system']}Checked `{_UNCHANGED[10]}`.", reasoning_content=_UNCHANGED[9])
-    assert redact_step(step) == step
+    assert _redact(step) == step
 
 
 @pytest.mark.parametrize("form", ["mapping", "json", "json-string"])
@@ -346,7 +351,7 @@ def test_redactor_sanitizes_http_observation_and_preserves_its_layout() -> None:
         'curl -H "Authorization: Bearer opaque-token-xyz" https://api\n'
         "Cookie: session=opaque-sentinel\nsaw Authorization: Bearer opaque-token-xyz in the log\nnext line stays"
     )
-    out = redact_step(_step(observation={"results": [{"content": content}]}))
+    out = _redact(_step(observation={"results": [{"content": content}]}))
     assert out["observation"]["results"][0]["content"] == "".join(
         f'{name}: "[REDACTED_CREDENTIAL]"\n' for name in headers
     ) + (
@@ -408,7 +413,7 @@ def test_credential_rotation_diagnostic_redacts_every_family_and_preserves_sibli
 
 def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
     """redact_step stamps canonical surfaces only when modified and isolates fail-closed leaves."""
-    assert "extra" not in redact_step({"step_id": 1, "timestamp": now_iso(), "source": "user", "message": "plain"})
+    assert "extra" not in _redact({"step_id": 1, "timestamp": now_iso(), "source": "user", "message": "plain"})
     # Missing optional subkeys and a pre-existing [REDACTION_FAILED] stay unflagged.
     clean = _step(
         message=[{"type": "text"}, {"type": "text", "text": _FAILED}],
@@ -416,14 +421,14 @@ def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: 
         tool_calls=[{"tool_call_id": "t0", "function_name": "noop"}],
         observation={"results": [{"source_call_id": "t0", "content": None}]},
     )
-    assert redact_step(clean) == clean
+    assert _redact(clean) == clean
     # Message-only redaction leaves non-text content parts untouched.
     parts = [{"type": "text", "text": "key=sk-test-secret123abc"}, {"type": "image", "source": {"path": "s.png"}}]
-    message = redact_step(_step("user", message=parts))
+    message = _redact(_step("user", message=parts))
     assert message["message"] == [{"type": "text", "text": "key=[REDACTED_API_KEY]"}, parts[1]]
     assert message["extra"] == _flags("message")
     # Native tool details are an observation surface too; surfaces keep canonical order.
-    multi = redact_step(
+    multi = _redact(
         _step(
             reasoning_content="sk-reason-secret-123",
             tool_calls=[{"arguments": {"token": "v"}}],
@@ -440,7 +445,7 @@ def test_redact_step_tracks_redaction_flags_and_canonical_surfaces(monkeypatch: 
     with monkeypatch.context() as patch:
         patch.setattr("daydream.redaction.scrub_literals", _boom)
         # A failed leaf on every surface is flagged even where the text already mentioned the marker.
-        failed = redact_step(
+        failed = _redact(
             _step(
                 message=[{"type": "text", "text": f"Prompt on {_FAILED} and a trigger"}],
                 reasoning_content="trigger",
