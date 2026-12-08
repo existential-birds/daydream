@@ -1,7 +1,8 @@
-"""Tests for trajectory phase timing events."""
+"""Phase timing events: interval union, terminal decisions, and a real fix run's scopes and invocations."""
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,11 +18,7 @@ from daydream.runner import run
 from tests.harness.execution import host_test_command
 from tests.harness.git_helpers import bare_remote, git
 from tests.harness.stub_backend import install_stub_backend
-from tests.harness.trajectory import (
-    make_recorder,
-    observe_text_and_result,
-    read_trajectory,
-)
+from tests.harness.trajectory import make_recorder, observe_text_and_result, read_trajectory, root_trajectory
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,10 +27,8 @@ if TYPE_CHECKING:
 
 
 def test_phase_wall_seconds_unions_identified_intervals_and_skips_malformed_ones() -> None:
-    """Overlapping scopes count once; duplicate, orphaned, backward, unscoped and unparsable intervals never count.
-
-    Review [-1s, 4s], [3, 6], [5, 7] and [9, 11] union to [-1, 7] + [9, 11], 10s; fix [6, 8] is its own 2s.
-    """
+    """Overlapping scopes count once; duplicate, orphaned, backward, unscoped and unparsable intervals never count:
+    review [-1s, 4s], [3, 6], [5, 7] and [9, 11] union to [-1, 7] + [9, 11], 10s; fix [6, 8] is its own 2s."""
     def event(kind: str, scope: str | None, timestamp: object, phase: str = "review",
               **extra: object) -> dict[str, Any]:
         return {"phase": phase, "event": kind, "session_id": "s", "scope_id": scope, "timestamp": timestamp, **extra}
@@ -51,13 +46,10 @@ def test_phase_wall_seconds_unions_identified_intervals_and_skips_malformed_ones
         event("phase_start", "bad-status", at(0)), event("phase_end", "bad-status", at(10), status="unknown"),
         "not an event",
     ]
-    assert phase_wall_seconds(events, "review") == 10.0
-    assert phase_wall_seconds(events, "fix") == 2.0
-    assert phase_wall_seconds(events, "verify") is None
+    assert [phase_wall_seconds(events, phase) for phase in ("review", "fix", "verify")] == [10.0, 2.0, None]
 
 
-async def test_phase_scope_id_rejects_second_or_post_close_decision(tmp_path: Path,) -> None:
-    """A phase handle accepts exactly one caller terminal decision."""
+async def test_phase_scope_id_rejects_second_or_post_close_decision(tmp_path: Path) -> None:
     rec = make_recorder(tmp_path)
     async with rec:
         async with phase_scope(DaydreamPhase.REVIEW) as handle:
@@ -68,82 +60,55 @@ async def test_phase_scope_id_rejects_second_or_post_close_decision(tmp_path: Pa
             handle.finish(LifecycleStatus.FAILED)
         async with rec.invocation(phase=DaydreamPhase.REVIEW) as inv:
             observe_text_and_result(inv, "seed")
-    events = read_trajectory(rec.path)["extra"]["phase_events"]
-    terminal = events[1]
-    assert terminal["status"] == "partial"
-    assert terminal["reason_code"] == "some_children_failed"
-
-
-# --- Real-path: deep run via runner.run ------------------------------------
-
-
-def _fix_files(prompt: str) -> list[str]:
-    """The basenames of the findings a fix prompt names, in order."""
-    return [Path(line.split("File: ", 1)[1]).name for line in prompt.splitlines() if line.strip().startswith("File: ")]
+    terminal = read_trajectory(rec.path)["extra"]["phase_events"][1]
+    assert (terminal["status"], terminal["reason_code"]) == ("partial", "some_children_failed")
 
 
 def _assert_api_fix_child(root: dict[str, Any], target: Path) -> list[dict[str, Any]]:
     """One succeeded FIX dispatch whose api.py child holds all four invocations; returns them."""
-    fix_dispatches = [step for step in root["steps"] if step.get("extra", {}).get("daydream_phase") == "fix"
-                      and "dispatch_id" in step.get("extra", {})]
-    assert len(fix_dispatches) == 1
-    dispatch = fix_dispatches[0]
-    assert {key: dispatch["extra"][key] for key in ("dispatch_status", "planned_count", "attempted_count",
-                                                     "completed_count")} == {
-        "dispatch_status": "succeeded", "planned_count": 2, "attempted_count": 2, "completed_count": 2}
-    assert [result["content"] for result in dispatch["observation"]["results"]
-    ] == ["Dispatched to fix-api.py", "Dispatched to fix-App.tsx"]
+    (dispatch,) = [step for step in root["steps"] if step.get("extra", {}).get("daydream_phase") == "fix"
+                   and "dispatch_id" in step.get("extra", {})]
+    extra = dispatch["extra"]
+    assert (extra["dispatch_status"], extra["planned_count"], extra["attempted_count"], extra["completed_count"]) == (
+        "succeeded", 2, 2, 2)
+    assert [result["content"] for result in dispatch["observation"]["results"]] == [
+        "Dispatched to fix-api.py", "Dispatched to fix-App.tsx"]
     api_ref, = dispatch["observation"]["results"][0]["subagent_trajectory_ref"]
     assert Path(api_ref["trajectory_path"]).name.startswith("fix-api-py--")
     api_child = read_trajectory(target / ".daydream" / api_ref["trajectory_path"])
     assert (api_child["trajectory_id"], api_child["session_id"]) == (api_ref["trajectory_id"], root["session_id"])
-
     api_summary, = [summary for summary in root["extra"]["subtrajectories"]
                     if summary.get("dispatch_id") == dispatch["extra"]["dispatch_id"]
                     and summary.get("descriptor") == "fix-api.py"]
     assert "invocation_id" not in api_summary
-    assert api_summary["trajectory_id"] == api_ref["trajectory_id"]
-    assert api_summary["sibling_trajectory_ref"] == api_ref["trajectory_path"]
+    assert (api_summary["trajectory_id"], api_summary["sibling_trajectory_ref"]) == (
+        api_ref["trajectory_id"], api_ref["trajectory_path"])
     assert api_summary["invocations"] == api_child["extra"]["subtrajectories"]
     api_invocations: list[dict[str, Any]] = api_summary["invocations"]
-    assert len(api_invocations) == 4
-    assert all(invocation["phase"] == "fix" for invocation in api_invocations)
-    assert all(invocation["trajectory_id"] == api_child["trajectory_id"] for invocation in api_invocations)
-    assert len({(invocation["trajectory_id"], invocation["invocation_id"]) for invocation in api_invocations}) == 4
+    assert {(invocation["phase"], invocation["trajectory_id"]) for invocation in api_invocations} == {
+        ("fix", api_child["trajectory_id"])}
+    assert len({invocation["invocation_id"] for invocation in api_invocations}) == 4
     assert all(api_child["extra"]["run_started_at"] <= invocation["started_at"] <= invocation["ended_at"]
                <= api_child["extra"]["run_ended_at"] for invocation in api_invocations)
-    assert dispatch["extra"]["dispatch_started_at"] <= api_child["extra"]["run_started_at"]
-    assert api_child["extra"]["run_ended_at"] <= dispatch["extra"]["dispatch_completed_at"]
+    assert extra["dispatch_started_at"] <= api_child["extra"]["run_started_at"]
+    assert api_child["extra"]["run_ended_at"] <= extra["dispatch_completed_at"]
     return api_invocations
 
 
-def _qualified_invocation_counts(root: dict[str, Any], target: Path, calls: int) -> dict[tuple[str, str], int]:
+def _qualified_invocation_counts(root: dict[str, Any], target: Path, calls: int) -> Counter[tuple[str, str]]:
     """Walk every sibling document once; each backend call is one invocation, counted by descriptor and phase."""
-    documents = {root["trajectory_id"]: root}
-    descriptors = {root["trajectory_id"]: "root"}
-    pending = [root]
-    wrapper_count = 0
+    documents, pending = {root["trajectory_id"]: ("root", root)}, [root]
     while pending:
-        document = pending.pop()
-        for entry in document["extra"].get("subtrajectories", []):
-            sibling_path = entry.get("sibling_trajectory_ref")
-            if sibling_path is None:
-                continue
-            wrapper_count += 1
-            child = read_trajectory(target / ".daydream" / sibling_path)
-            if child["trajectory_id"] not in documents:
-                documents[child["trajectory_id"]] = child
-                descriptors[child["trajectory_id"]] = Path(sibling_path).name.split("--", 1)[0]
+        for entry in pending.pop()["extra"].get("subtrajectories", []):
+            if sibling_path := entry.get("sibling_trajectory_ref"):
+                child = read_trajectory(target / ".daydream" / sibling_path)
+                assert child["trajectory_id"] not in documents
+                documents[child["trajectory_id"]] = (Path(sibling_path).name.split("--", 1)[0], child)
                 pending.append(child)
-    invocations = [(document_id, invocation) for document_id, document in documents.items()
+    invocations = [(descriptor, invocation) for descriptor, document in documents.values()
                    for invocation in document["extra"].get("subtrajectories", []) if "invocation_id" in invocation]
-    assert wrapper_count == len(documents) - 1 > 0
-    assert len({(document_id, invocation["invocation_id"]) for document_id, invocation in invocations}) == calls
-    counts: dict[tuple[str, str], int] = {}
-    for document_id, invocation in invocations:
-        key = (descriptors[document_id], invocation["phase"])
-        counts[key] = counts.get(key, 0) + 1
-    return counts
+    assert len({invocation["invocation_id"] for _, invocation in invocations}) == calls
+    return Counter((descriptor, invocation["phase"]) for descriptor, invocation in invocations)
 
 
 def _assert_host_test_and_verify_scopes(root: dict[str, Any]) -> None:
@@ -151,10 +116,9 @@ def _assert_host_test_and_verify_scopes(root: dict[str, Any]) -> None:
     events = root["extra"]["phase_events"]
     host_events = [event for event in events if event["phase"] == "test-execution"]
     test_events = [event for event in events if event["phase"] == "test"]
-    assert [event["event"] for event in host_events] == ["phase_start", "phase_end"]
-    assert [event["event"] for event in test_events] == ["phase_start", "phase_end"]
-    assert host_events[0]["scope_id"] == host_events[1]["scope_id"]
-    assert host_events[0]["scope_id"] != test_events[0]["scope_id"]
+    assert [event["event"] for event in host_events] == [event["event"] for event in test_events] == [
+        "phase_start", "phase_end"]
+    assert host_events[0]["scope_id"] == host_events[1]["scope_id"] != test_events[0]["scope_id"]
     assert host_events[1]["metadata"]["duration_ms"] >= 0
     assert host_events[1]["metadata"]["stop_reason"] == "completed"
     assert test_events[0]["timestamp"] <= host_events[0]["timestamp"]
@@ -166,10 +130,8 @@ def _assert_host_test_and_verify_scopes(root: dict[str, Any]) -> None:
     assert len(verify_invocations) == 2
     assert [event["event"] for event in verify_events] == ["phase_start", "phase_end"] * 2
     for start, end, invocation in zip(verify_events[::2], verify_events[1::2], verify_invocations, strict=True):
-        assert start["scope_id"] == end["scope_id"]
-        assert end["status"] == "succeeded"
-        assert start["timestamp"] <= invocation["started_at"]
-        assert invocation["ended_at"] <= end["timestamp"]
+        assert (start["scope_id"], end["status"]) == (end["scope_id"], "succeeded")
+        assert start["timestamp"] <= invocation["started_at"] <= invocation["ended_at"] <= end["timestamp"]
 
 
 async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
@@ -177,7 +139,6 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
     no_ci_remote: NoCIRemote,
 ) -> None:
     """A failed batch plus serial fallback stays one exact FIX child document."""
-
     target = multi_stack_target
     origin = bare_remote(tmp_path / "origin.git")
     no_ci_remote.connect(target, origin)
@@ -188,7 +149,6 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
         *({"title": f"Greeting defect {number}", "file": "api.py", "line": 1} for number in (1, 2, 3)),
         {"title": "Caller defect", "file": "App.tsx", "line": 1}]
     suite_dir = tmp_path / "suite"
-
     # Allow discovery/operation time beyond the independently bounded CI wait.
     with anyio.fail_after(30 + Limits().completion_s):
         exit_code = await run(make_spec(
@@ -196,36 +156,27 @@ async def test_real_fix_fallback_records_multiple_invocations_in_one_fork(
             git=PinnedPRTarget(number=no_ci_remote.pr_number), github=PinnedRepo(no_ci_remote.base_repository),
         ))
 
-    assert exit_code == 0
-    assert (suite_dir / "suite-count.txt").read_text() == "1"
-    assert backend.test_suite_calls == 0
+    assert (exit_code, (suite_dir / "suite-count.txt").read_text(), backend.test_suite_calls) == (0, "1", 0)
     assert git(origin, "rev-parse", "refs/heads/feature") == git(target, "rev-parse", "HEAD")
-    fix_calls = [call for call in backend.calls if call["prompt"].lower().startswith(("fix this issue", "fix these"))]
-    api_batch = [call for call in fix_calls if call["prompt"].startswith("Fix these 3 issue(s):")
-                 and _fix_files(call["prompt"])[0] == "api.py"]
-    api_serial = [call for call in fix_calls if call["prompt"].startswith("Fix these 1 issue(s):")
-                  and _fix_files(call["prompt"]) == ["api.py"]]
-    assert (len(api_batch), len(api_serial)) == (1, 3)
+    api_fixes = Counter(call["prompt"].split(":", 1)[0] for call in backend.calls if call["prompt"].startswith(
+        "Fix these") and next(Path(line.split("File: ", 1)[1]).name for line in call["prompt"].splitlines()
+                          if line.strip().startswith("File: ")) == "api.py")
+    assert api_fixes == {"Fix these 3 issue(s)": 1, "Fix these 1 issue(s)": 3}
 
-    root, = (read_trajectory(path) for path in (target / ".daydream" / "runs").glob("*/evidence.jsonl"))
+    root = root_trajectory(target)
     commit_end, = [event for event in root["extra"]["phase_events"]
                    if event["phase"] == "commit" and event["event"] == "phase_end"]
-    assert commit_end["metadata"]["stop_reason"] == "completed"
-    assert commit_end["metadata"]["duration_ms"] >= 0
+    assert (commit_end["metadata"]["stop_reason"], commit_end["metadata"]["duration_ms"] >= 0) == ("completed", True)
+
     fix_summaries = [summary for summary in root["extra"]["subtrajectories"] if summary["phase"] == "fix"]
     assert len(fix_summaries) == 2
-    for summary in fix_summaries:
-        assert summary["descriptor"].startswith("fix-")
-        assert summary["started_at"]
-        assert summary["ended_at"]
-        assert summary["sibling_trajectory_ref"]
-        assert "step_ids" not in summary
+    assert all(summary["descriptor"].startswith("fix-") and summary["started_at"] and summary["ended_at"]
+               and summary["sibling_trajectory_ref"] and "step_ids" not in summary for summary in fix_summaries)
     api_invocations = _assert_api_fix_child(root, target)
 
     fix_events = [event for event in root["extra"]["phase_events"] if event["phase"] == "fix"]
     assert [event["event"] for event in fix_events] == ["phase_start", "phase_end"]
-    assert fix_events[0]["scope_id"] == fix_events[1]["scope_id"]
-    assert fix_events[1]["status"] == "succeeded"
+    assert (fix_events[0]["scope_id"], fix_events[1]["status"]) == (fix_events[1]["scope_id"], "succeeded")
     assert all(fix_events[0]["timestamp"] <= invocation["started_at"] <= invocation["ended_at"]
                <= fix_events[1]["timestamp"] for invocation in api_invocations)
     # Discovery is one invocation; challenge holds the fresh challenge plus the reviewer-model confidence judge,

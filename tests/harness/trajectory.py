@@ -7,10 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
-from daydream.backends import (
-    ResultEvent,
-    TextEvent,
-)
+from daydream.backends import ResultEvent, TextEvent
 from daydream.evidence.journal import JournalWriter, TrajectoryDocumentReference, read_document_view
 from daydream.evidence.models import (
     RUN_DOCUMENT_NAME,
@@ -21,20 +18,22 @@ from daydream.evidence.models import (
     SnapshotRecord,
     StepRecord,
     SummaryRecord,
+    run_document_path,
+    siblings_directory,
 )
 from daydream.evidence.recorder import EvidenceRecorder
 from daydream.run_record.model import portable_evidence_document
+from daydream.run_record.stream import write_run_record_stream
+from tests.harness.dataset import run_record
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from daydream.evidence.accumulator import AttemptAccumulator
     from daydream.evidence.recorder import TrajectoryDocumentWriter, TrajectoryWriteCallback
 
 
 class RecorderOverrides(TypedDict, total=False):
-    """Optional ``EvidenceRecorder`` fields a test may set beyond ``make_recorder``'s defaults."""
-
     artifact_run_dir: Path | None
     document_writer: TrajectoryDocumentWriter | None
     explicit_path: bool
@@ -42,8 +41,6 @@ class RecorderOverrides(TypedDict, total=False):
 
 
 class DocumentFields(TypedDict, total=False):
-    """Optional content of one ``evidence_document``."""
-
     steps: tuple[dict[str, Any], ...]
     extra: dict[str, Any] | None
     subtrajectories: tuple[dict[str, Any], ...]
@@ -67,15 +64,10 @@ def read_trajectory(path: Path | TrajectoryDocumentReference) -> dict[str, Any]:
     return read_document_view(path.read_bytes())
 
 
-def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None = None, sealed: bool = True,
-) -> TrajectoryDocumentReference:
-    """Write a document view's content as real evidence records at *path* and reference the whole file.
-
-    The view's ``agent.model_name``, ``steps`` (numbered by position when they carry no ``step_id``),
-    ``final_metrics`` and ``extra`` become records: ``extra.phase_events`` and ``extra.subtrajectories``
-    their own records, ``extra.partial`` an aborted seal. ``extra.snapshot_at`` leaves the document
-    unsealed behind a snapshot record; otherwise it is sealed at ``extra.run_ended_at`` (default
-    ``2026-01-01T00:00:01Z``) unless *sealed* is false."""
+def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None = None,
+                   sealed: bool = True) -> TrajectoryDocumentReference:
+    """Write a document view as real evidence records; ``extra.snapshot_at`` leaves it unsealed behind a
+    snapshot, ``extra.partial`` seals it aborted, and *sealed* false leaves it unsealed."""
     extra = dict(payload.get("extra") or {})
     ended = extra.pop("run_ended_at", "2026-01-01T00:00:01Z")
     snapshot_at = extra.pop("snapshot_at", None)
@@ -104,8 +96,8 @@ def write_evidence(path: Path, payload: Mapping[str, Any], *, parent: str | None
     return TrajectoryDocumentReference(payload["trajectory_id"], path, path, size, sha256)
 
 
-def written_reference(trajectory_id: str, path: Path, private_path: Path, content: bytes,
-) -> TrajectoryDocumentReference:
+def written_reference(trajectory_id: str, path: Path, private_path: Path,
+                      content: bytes) -> TrajectoryDocumentReference:
     """Reference the exact *content* just written at *private_path*."""
     return TrajectoryDocumentReference(trajectory_id, path, private_path, len(content),
                                        hashlib.sha256(content).hexdigest())
@@ -133,110 +125,36 @@ def portable_document(trajectory_id: str, *, session_id: str, **fields: Unpack[D
                                       trajectory_id=trajectory_id, session_id=session_id)
 
 
+def run_dir_documents(run_dir: Path) -> list[bytes]:
+    """The root and sibling evidence documents written under *run_dir*."""
+    return [path.read_bytes() for path in (run_document_path(run_dir),
+                                           *sorted(siblings_directory(run_dir).glob("*.jsonl")))]
+
+
+def write_run_record(record_path: Path, session: str, documents: Iterable[bytes], *, status: str = "complete",
+                     cutoff_at: str = "2026-10-04T12:01:00Z", **record: object) -> Path:
+    """Write *documents* as one run record whose trajectories have *status*."""
+    write_run_record_stream(record_path, run_record(run_id=session, trajectories={"status": "available", "value": {
+        "root_trajectory_id": session, "status": status, "cutoff_at": cutoff_at}}, **record), [
+        portable_evidence_document(raw, trajectory_id=str(read_document_view(raw)["trajectory_id"]),
+                                   session_id=session) for raw in documents])
+    return record_path
+
+
 def root_trajectory(repo: Path) -> dict[str, Any]:
     """Reduce the single root evidence document written under ``repo/.daydream/runs``."""
-    paths = list((repo / ".daydream" / "runs").glob(f"*/{RUN_DOCUMENT_NAME}"))
-    assert len(paths) == 1
-    payload = read_trajectory(paths[0])
-    assert isinstance(payload, dict)
-    return payload
-
-
-def dispatch_encloses_children(step: dict[str, Any], target_dir: Path) -> bool:
-    children = [read_trajectory(target_dir / ".daydream" / ref["trajectory_path"])
-        for result in step["observation"]["results"]
-        for ref in result["subagent_trajectory_ref"]
-    ]
-    return bool(children) and all(step["timestamp"] <= child["extra"]["run_started_at"]
-        and step["extra"]["dispatch_completed_at"] >= child["extra"]["run_ended_at"]
-        for child in children
-    )
-
-
-def assert_dispatch_children(target_dir: Path, dispatch: dict[str, Any], phase: str, descriptors: list[str],
-) -> list[dict[str, Any]]:
-    """Assert exact counts, ordered child refs, invocation identity, and time enclosure.
-
-    Read the root and referenced child documents; return the validated children.
-    """
-    expected_count = len(descriptors)
-    assert dispatch["extra"]["planned_count"] == expected_count
-    assert dispatch["extra"]["attempted_count"] == expected_count
-    assert dispatch["extra"]["completed_count"] == expected_count
-    root = root_trajectory(target_dir)
-    results = dispatch["observation"]["results"]
-    assert [result["content"] for result in results] == [f"Dispatched to {descriptor}" for descriptor in descriptors]
-    assert all(len(result["subagent_trajectory_ref"]) == 1 for result in results)
-    refs = [result["subagent_trajectory_ref"][0] for result in results]
-    assert len({ref["trajectory_id"] for ref in refs}) == expected_count
-    assert {ref["session_id"] for ref in refs} == {root["session_id"]}
-
-    summaries = [summary
-        for summary in root["extra"]["subtrajectories"]
-        if summary.get("dispatch_id") == dispatch["extra"]["dispatch_id"]
-    ]
-    # Summaries land when each child finalizes; dispatch refs retain planned
-    # order. Bind these independent representations by document identity.
-    assert len(summaries) == expected_count
-    summaries_by_id = {summary["trajectory_id"]: summary for summary in summaries}
-    assert set(summaries_by_id) == {ref["trajectory_id"] for ref in refs}
-    assert all("invocation_id" not in summary for summary in summaries)
-
-    children: list[dict[str, Any]] = []
-    identities: set[tuple[str, str]] = set()
-    for descriptor, ref in zip(descriptors, refs, strict=True):
-        summary = summaries_by_id[ref["trajectory_id"]]
-        assert summary["descriptor"] == descriptor
-        assert Path(ref["trajectory_path"]).name.startswith(f"{descriptor}--")
-        child = read_trajectory(target_dir / ".daydream" / ref["trajectory_path"])
-        assert child["trajectory_id"] == ref["trajectory_id"]
-        assert child["session_id"] == root["session_id"]
-        assert summary["trajectory_id"] == ref["trajectory_id"]
-        assert summary["sibling_trajectory_ref"] == ref["trajectory_path"]
-        assert summary["fork_id"] == ref["trajectory_id"]
-        assert summary["phase"] == phase
-        expected_invocations = [
-            {key: value for key, value in entry.items() if key != "generation_lifecycle"}
-            for entry in child["extra"]["subtrajectories"]
-        ]
-        assert summary["invocations"] == expected_invocations
-        assert len(summary["invocations"]) == 1
-        invocation = summary["invocations"][0]
-        assert invocation["phase"] == phase
-        assert invocation["trajectory_id"] == child["trajectory_id"]
-        assert (child["extra"]["run_started_at"]
-            <= invocation["started_at"]
-            <= invocation["ended_at"]
-            <= child["extra"]["run_ended_at"]
-        )
-        identities.add((invocation["trajectory_id"], invocation["invocation_id"]))
-        children.append(child)
-
-    assert len(identities) == expected_count
-    assert dispatch_encloses_children(dispatch, target_dir)
-    return children
-
-
-def step_token_sum(traj: dict[str, Any], key: str) -> int:
-    """Sum present nonzero step metrics for comparison with recorder final totals."""
-    return sum(s["metrics"][key] for s in traj["steps"] if s.get("metrics") and s["metrics"].get(key))
+    (path,) = (repo / ".daydream" / "runs").glob(f"*/{RUN_DOCUMENT_NAME}")
+    return read_trajectory(path)
 
 
 def observe_text_and_result(inv: AttemptAccumulator, text: str = "output") -> None:
-    """Observe a TextEvent + ResultEvent to produce a minimal agent step."""
+    """Observe a TextEvent and ResultEvent: a minimal agent step."""
     inv.observe(TextEvent(text=text))
     inv.observe(ResultEvent(structured_output=None, continuation=None))
 
 
 def diff_adding(line: str, *, file: str = "app.py") -> str:
     """One-hunk unified diff that adds ``line`` to ``file``."""
-    return (
-        f"diff --git a/{file} b/{file}\n"
-        "index 1111111..2222222 100644\n"
-        f"--- a/{file}\n"
-        f"+++ b/{file}\n"
-        "@@ -1,1 +1,2 @@\n"
-        " existing\n"
-        f"+{line}\n"
-    )
+    return (f"diff --git a/{file} b/{file}\nindex 1111111..2222222 100644\n--- a/{file}\n+++ b/{file}\n"
+            f"@@ -1,1 +1,2 @@\n existing\n+{line}\n")
 

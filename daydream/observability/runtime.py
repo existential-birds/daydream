@@ -231,9 +231,9 @@ class _SafeExporter(SpanExporter):
         self.received += len(spans)
         result = SpanExportResult.FAILURE
         with diagnostic_scope(self.policy), Contained("Trace exporter raised an exception; review execution continues"):
-            result = self.exporter.export(spans)
+            if (result := self.exporter.export(spans)) != SpanExportResult.SUCCESS:
+                _logger.warning("Trace export failed; review execution continues")
         if result != SpanExportResult.SUCCESS:
-            _logger.warning("Trace export failed; review execution continues")
             self.failed += len(spans)
         return result
 
