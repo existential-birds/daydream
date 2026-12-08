@@ -6,7 +6,8 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-from daydream_research.store import LocalRecordStore, SnapshotRecords, reply_evidence_digest
+from daydream_research.observation import reply_evidence_digest
+from daydream_research.store import LocalRecordStore, SnapshotRecords
 from daydream_research.training.adjudication.judgments import effective_adjudication
 from daydream_research.training.models import record_finding_id
 from daydream_research.training.reply_classifier import classify_reply

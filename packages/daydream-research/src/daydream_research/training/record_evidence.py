@@ -8,7 +8,8 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from daydream.json_utils import canonical_json
-from daydream_research.store import SnapshotRecords, reply_evidence_digest
+from daydream_research.observation import reply_evidence_digest
+from daydream_research.store import SnapshotRecords
 from daydream_research.training.adjudication.judgments import (
     effective_adjudication,
     observation_recency,

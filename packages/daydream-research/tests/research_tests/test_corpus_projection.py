@@ -7,7 +7,8 @@ from typing import Any
 
 import jsonschema
 import pytest
-from daydream_research.store import LocalRecordStore, reply_evidence_digest, semantic_evidence_digest
+from daydream_research.observation import reply_evidence_digest, semantic_evidence_digest
+from daydream_research.store import LocalRecordStore
 from daydream_research.training.corpus import BuildFrozenCorpusConfig, build_frozen_corpus
 from daydream_research.training.models import EXCLUSION_PATH
 from daydream_research.training.projection import (

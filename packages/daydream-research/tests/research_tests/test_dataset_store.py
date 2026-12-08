@@ -11,7 +11,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from daydream_research.store import LocalRecordStore, reply_evidence_digest, semantic_evidence_digest
+from daydream_research.observation import reply_evidence_digest, semantic_evidence_digest
+from daydream_research.store import LocalRecordStore
 
 from daydream.backends import (
     RequestControls,

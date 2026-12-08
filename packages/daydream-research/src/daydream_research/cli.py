@@ -17,7 +17,8 @@ from daydream.json_utils import canonical_json
 from daydream.run_record.model import StoreError
 from daydream.ui import create_console, print_error, print_info, print_success
 from daydream_research import dataset_cli
-from daydream_research.store import LocalRecordStore, SnapshotRecords, semantic_evidence_digest
+from daydream_research.observation import semantic_evidence_digest
+from daydream_research.store import LocalRecordStore, SnapshotRecords
 
 if TYPE_CHECKING:
     from daydream.system1 import System1Config

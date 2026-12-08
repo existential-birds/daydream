@@ -24,7 +24,8 @@ from daydream.run_record.model import RUN_SCHEMA_VERSION, Identity, Record, Sha2
 from daydream.run_record.store import record_name
 from daydream.run_record.stream import parse_run
 from daydream_research.hub import DatasetHub, HfDatasetHub, HubConflict, HubError, _revision
-from daydream_research.store import LocalRecordStore, parse_observation, validate_record_targets
+from daydream_research.observation import parse_observation, validate_record_targets
+from daydream_research.store import LocalRecordStore
 
 MANIFEST_PATH = "manifest.json"
 _SCHEMAS = {"runs": [RUN_SCHEMA_VERSION], "observations": ["daydream.observation.v4"]}

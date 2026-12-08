@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from daydream_research.store import semantic_evidence_digest
+from daydream_research.observation import semantic_evidence_digest
 from daydream_research.training.corpus import build_frozen_corpus
 
 from research_tests.harness.dataset import observation

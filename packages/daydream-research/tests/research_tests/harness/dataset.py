@@ -2,7 +2,8 @@
 
 from typing import Any
 
-from daydream_research.store import LocalRecordStore, SnapshotRecords, semantic_evidence_digest
+from daydream_research.observation import semantic_evidence_digest
+from daydream_research.store import LocalRecordStore, SnapshotRecords
 
 
 def observation(observation_id: str = "judgment-1", **overrides: Any) -> dict[str, Any]:

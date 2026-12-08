@@ -6,7 +6,8 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-from daydream_research.store import LocalRecordStore, semantic_evidence_digest
+from daydream_research.observation import semantic_evidence_digest
+from daydream_research.store import LocalRecordStore
 from daydream_research.training.corpus import BuildFrozenCorpusConfig
 
 from research_tests.harness.dataset import observation

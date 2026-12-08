@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from daydream.diff_parser import parse_diff
 from daydream.review_publish.models import DAYDREAM_FOOTER_PREFIX, parse_finding_markers
-from daydream_research.store import reply_evidence_digest
+from daydream_research.observation import reply_evidence_digest
 from daydream_research.training.models import thaw_json
 from daydream_research.training.reply_classifier import (
     _user_str,
