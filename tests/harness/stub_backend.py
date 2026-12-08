@@ -162,7 +162,7 @@ class StubBackend:
             if line is None and option["source_range"] is not None:
                 line = option["source_range"]["start"]
             claims.append({"uid": "", "revision": 0, "title": claim["title"], "payload": {
-                "claim": claim.get("claim", "The changed behavior is incorrect."),
+                "claim": claim.get("claim", f"The changed behavior is incorrect ({claim['title']})."),
                 "trigger": "The changed path is exercised.", "consequence": "Callers observe the defect.",
                 "grounds": f"{claim['file']} changes this behavior.", "file": claim["file"], "line": line,
                 "severity": claim.get("severity", "medium"),

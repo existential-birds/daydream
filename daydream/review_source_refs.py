@@ -4,6 +4,7 @@ References correspond to frozen review inputs; they are never read receipts or p
 """
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from daydream.committed_review_model import (
@@ -29,7 +30,12 @@ if TYPE_CHECKING:
     from daydream.git.snapshot import IsolatedRepo
     from daydream.review_result import AnalyzedSubject
 
+MAX_REFS_BYTES = 8192
 _SUPPORTING_HINT = "choose a confined UTF-8 regular file and a range inside its lines, or remove this selector"
+
+
+class _UnfrozenWorktree(Exception):
+    """A worktree subject's new side was never frozen, so only its old side is readable."""
 
 
 class SourceResolver:
@@ -44,6 +50,11 @@ class SourceResolver:
     def resolve(self, selectors: list[AssignedSelector | SupportingSelector], *, own: frozenset[str] | None = None,
                 require_assigned: bool = True) -> list[SourceRef]:
         """Canonical references, in selector order; *own* limits assigned selectors to one target's sources."""
+        size = len(json.dumps([s.model_dump(mode="json", exclude_none=True) for s in selectors],
+                              ensure_ascii=False, separators=(",", ":")).encode())
+        if size > MAX_REFS_BYTES:
+            raise HostToolRejected(f"evidence_refs: {size} bytes exceeds {MAX_REFS_BYTES}; cite fewer or shorter "
+                                   "supporting paths")
         refs = [self._assigned(selector, own) if isinstance(selector, AssignedSelector) else self._supporting(selector)
                 for selector in selectors]
         if require_assigned and not any(isinstance(ref, AssignedRef) for ref in refs):
@@ -80,6 +91,9 @@ class SourceResolver:
             try:
                 contents = self._contents(side, path)
                 contents.decode("utf-8")
+            except _UnfrozenWorktree as exc:
+                raise HostToolRejected(f"{label}: new-side source is unavailable because the reviewed working edits "
+                                       "were not frozen; choose side old") from exc
             except (FrozenSourceRejected, PathAbsentError, UnicodeDecodeError) as exc:
                 raise HostToolRejected(f"{label}: no UTF-8 regular blob at the pinned revision; "
                                        f"{_SUPPORTING_HINT}") from exc
@@ -101,6 +115,6 @@ class SourceResolver:
         if side == "new" and isinstance(subject, WorktreeSubject):
             # The reviewed new side is the tracked worktree as the diff froze it, never HEAD's blob.
             if self.worktree_snapshot is None:
-                raise FrozenSourceRejected("new-side source of unfrozen working edits; choose side old")
+                raise _UnfrozenWorktree
             revision = self.worktree_snapshot
         return blob_bytes(read_blob(GitRepo(self.root), revision, path))[1]

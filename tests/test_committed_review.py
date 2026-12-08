@@ -478,7 +478,10 @@ async def test_committed_review_completes_through_native_host_tools(
         delivered.extend((host["instructions"], host["prompt"]) for host in rows)
         assert sorted(assignment_of(host["prompt"])["kind"] for host in rows) == ["challenge", "discovery",
                                                                                  "discovery"]
-        assert found in rows[0]["search"]
+        # Observations are per process, not in launch order: select dispatches by what they did.
+        (searched_row,) = [host for host in rows if "search" in host]
+        (retried,) = [host for host in rows if "Retry dispatch-time snapshot" in host["prompt"]]
+        assert found in searched_row["search"]
         for host in rows:
             registration = {k: v for k, v in host["overrides"].items() if k != "model_reasoning_effort"}
             assert registration.pop("mcp_servers.daydream.url").startswith("http://127.0.0.1:")
@@ -493,7 +496,7 @@ async def test_committed_review_completes_through_native_host_tools(
             assert not any(host["token"].encode() in p.read_bytes() for p in (repo / ".daydream").rglob("*")
                            if p.is_file())
         assert len({host["token"] for host in rows}) == 3
-        assert [(name, failed) for name, failed, _ in rows[1]["calls"]][:3] == [
+        assert [(name, failed) for name, failed, _ in retried["calls"]][:3] == [
             ("review_source", False), ("structured_output", True), ("structured_output", False)]
     value = result.to_dict()
     assert result.output_installed
@@ -905,7 +908,6 @@ async def test_immutable_synthetic_bundle_rejects_attested_extra_commit_history(
         assert not operator_policy.output_dir.exists()
 
 
-_LONG_LINE = "VALUE = '" + "é" * 30000 + "'\n"  # One UTF-8 line over 50 KB: unreadable by stock Pi read.
 
 
 async def _readiness(_self: PiBackend) -> None:
@@ -1070,7 +1072,7 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
     assert [post.payload["event"] for post in posts] == ["APPROVE"]
 
 
-@pytest.mark.parametrize("mode", ["complete", "caller-change", "cancelled"])
+@pytest.mark.parametrize("mode", ["complete", "caller-change", "cancelled", "partial-fallback"])
 async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, mode: str,
 ) -> None:
@@ -1107,7 +1109,7 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
         (source / "m00.py").write_bytes(b"VALUE = 2\n")
 
     reviewer = Reviewer(claimed=lambda file: file in {"m00.py", "m16.py"},
-                        hooks={"challenge": interrupt} if mode == "cancelled" else {},
+                        hooks={"challenge": interrupt} if mode in {"cancelled", "partial-fallback"} else {},
                         after={"cross_assignment": change_source} if mode == "caller-change" else {})
     install(monkeypatch, reviewer)
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", _readiness)
@@ -1122,7 +1124,13 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
         immutable_input=identity, immutable_bundle=bundle, change_summary=True, risk=True,
         operator_instructions=guidance)
     output = operator_policy.output_dir
-    if mode == "cancelled":
+    if mode == "partial-fallback":
+        # Evidence that cannot be exported degrades the interrupted record instead of dropping it.
+        def unreadable(*_args: object, **_kwargs: object) -> NoReturn:
+            raise ValueError("evidence document unreadable")
+
+        monkeypatch.setattr("daydream.dataset.portable_evidence_document", unreadable)
+    if mode in {"cancelled", "partial-fallback"}:
         running.append(asyncio.ensure_future(run_committed_review(request)))
         with pytest.raises(asyncio.CancelledError, match="caller interrupted"):
             await running[0]
@@ -1130,6 +1138,11 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
         partial = output / "run-record.jsonl.partial"
         envelope = json.loads(partial.read_bytes().splitlines()[0])
         assert (envelope["schema_version"], envelope["outcome"]) == ("daydream.run.v6", "interrupted")
+        if mode == "partial-fallback":
+            assert len(partial.read_bytes().splitlines()) == 1
+            assert envelope["trajectories"] == {"status": "failed", "value": None,
+                                                "reason": "partial_evidence_unavailable"}
+            assert envelope["completeness"]["trajectory"] == "failed"
         assert LocalRecordStore(tmp_path / "store").commit_run(partial).committed
         assert record() == before
         return

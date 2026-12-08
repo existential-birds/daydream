@@ -153,8 +153,8 @@ def _judge(review: ReviewTables, attempt: Attempt, submitted: VerdictSubmission,
         raise HostToolRejected("verdicts.grounds: retain substantive counterevidence or uncertainty")
     if (submitted.verdict == "duplicate") != (submitted.duplicate_of is not None):
         raise HostToolRejected("verdicts.duplicate_of: name the retained claim a duplicate restates, and only then")
-    target = review.claims.get(submitted.duplicate_of or "")
-    if submitted.duplicate_of is not None and (target is None or uid in {target.uid, _duplicate_of(target)}):
+    if submitted.duplicate_of is not None and (submitted.duplicate_of not in review.claims
+                                               or uid in _duplicate_chain(review, batch, submitted.duplicate_of)):
         raise HostToolRejected("verdicts.duplicate_of: name another retained claim that is not itself its duplicate")
     refs = sources.resolve(submitted.evidence_refs) if submitted.evidence_refs else claim.payload.evidence_refs
     batch.verdicts[uid] = _VERDICT.validate_python({
@@ -163,9 +163,16 @@ def _judge(review: ReviewTables, attempt: Attempt, submitted: VerdictSubmission,
         **({"duplicate_of": submitted.duplicate_of} if submitted.duplicate_of is not None else {})})
 
 
-def _duplicate_of(claim: Claim) -> str | None:
-    latest = claim.verdicts[-1] if claim.verdicts else None
-    return latest.duplicate_of if isinstance(latest, DuplicateVerdict) else None
+def _duplicate_chain(review: ReviewTables, batch: Batch, uid: str) -> set[str]:
+    """*uid* and every claim its duplicate verdicts lead to, counting this batch's verdicts as recorded."""
+    chain: set[str] = set()
+    current: str | None = uid
+    while current is not None and current not in chain:
+        chain.add(current)
+        claim = review.claims[current]
+        latest = batch.verdicts.get(current) or (claim.verdicts[-1] if claim.disposition == "duplicate" else None)
+        current = latest.duplicate_of if isinstance(latest, DuplicateVerdict) else None
+    return chain
 
 
 def _claim(review: ReviewTables, attempt: Attempt, submitted: ClaimSubmission, sources: SourceResolver, batch: Batch,
@@ -182,7 +189,8 @@ def _claim(review: ReviewTables, attempt: Attempt, submitted: ClaimSubmission, s
     if not submitted.uid:
         if submitted.revision != 0:
             raise HostToolRejected('claims: a new claim uses uid="" and revision=0')
-        if any(retained.payload == payload for retained in review.claims.values()):
+        if any(retained.payload == payload for retained in review.claims.values()) or any(
+                pending == payload for _, pending in batch.claims):
             raise HostToolRejected("claim.payload: a retained claim already states exactly this claim; omit it")
     else:
         existing = review.claims.get(submitted.uid)

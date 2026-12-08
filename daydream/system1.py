@@ -83,7 +83,8 @@ class ChoiceQuestion:
     instructions: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.criteria or not all(self.criteria):
+        keys: list[object] = list(self.criteria)  # runtime input need not honor the annotation
+        if not keys or not all(isinstance(key, str) and key for key in keys):
             raise ValueError("ChoiceQuestion requires at least one non-empty string criterion key")
 
     def to_payload(self) -> dict[str, Any]:

@@ -308,8 +308,8 @@ Every sealed result carries a `confidence` union: `{"kind": "scored", "score", "
 
 The reason is `incomplete_coverage` when `analysis_state` is not `complete`;
 `nothing_reviewed` when there is no diff or every target was host-decided, so no
-investigation ran; otherwise the scorer's result, or `scorer_unavailable` when no scorer
-produced one. A cancellation during the judge seals `scorer_failed`. A judge never fails
+investigation ran; otherwise the scorer's result, `scorer_unavailable` when no scorer can
+run, or `scorer_failed` when a scorer ran (or was cancelled) without a usable answer. A judge never fails
 the review or adds a stop.
 
 A complete review with no findings scores `5` without a judge when a scorer is available,
@@ -353,8 +353,9 @@ Scorers follow the confidence ladder: System 1 under standalone `DAYDREAM_SYSTEM
 (metadata in `settings.system1_risk`), else the non-hosted reviewer model on the `challenge`
 backend with the same allowance. The host composes `rationale` from the level's criterion
 and the diff's file and line totals. Unrated reasons take precedence in order:
-`not_requested`, `incomplete_coverage`, `nothing_reviewed`, then the result or
-`scorer_unavailable`; a cancelled judge seals `scorer_failed`. Outcome lines and the report
+`not_requested`, `incomplete_coverage`, `nothing_reviewed`, then the result,
+`scorer_unavailable` when no scorer can run, or `scorer_failed` when one ran (or was cancelled)
+without a usable answer. Outcome lines and the report
 print the risk sentence next to confidence; nothing about risk is printed when it was not
 requested.
 
@@ -538,9 +539,9 @@ judges every remaining claim. Only three opt-in gates let the host act on its ow
   the security hard-deny path guard is decided before planning as `system1_skipped`
   (`model`, `p_non_behavioral`, `p_cross_file`, `threshold`, its sources), excluded from
   batches and scale, and named in the report.
-- `DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS`: a claim above `DAYDREAM_SYSTEM1_CLAIM_REJECT_THRESHOLD`
-  with clean injection checks is rejected by a `host:system1` verdict. System 1 never
-  confirms a claim.
+- `DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS`: a self-contained claim (low needs-repo-search
+  probability) above `DAYDREAM_SYSTEM1_CLAIM_REJECT_THRESHOLD` with clean injection checks is
+  rejected by a `host:system1` verdict. System 1 never confirms a claim.
 - `DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT`: on a split review, `cross_assignment` is
   recorded `complete` with `noop: true` only when no local target is unfinished, a
   complete import-graph scan finds no cross-batch import edge, injection checks are clean
@@ -565,9 +566,9 @@ edits exist the run says so before it reviews, and the analyzed revision's `kind
 dangling `git stash create` commit, leaving files, refs and the stash list untouched, then
 diffs the pinned merge base against that snapshot: one block per path whose new side is
 the reviewed working bytes. Assigned new-side ranges, claim lines, recorded finding lines
-and fix prompts therefore count working-tree lines. Supporting selectors may read only
-the old side, the merge base; a new-side supporting selector is refused correctably
-rather than read from `HEAD`. Untracked paths are left out of the diff. If the snapshot
+and fix prompts therefore count working-tree lines. A new-side supporting selector reads
+the frozen snapshot, never `HEAD`; without a snapshot it is refused correctably with the
+remedy to choose the old side. Untracked paths are left out of the diff. If the snapshot
 cannot be taken the run stops with a Git error before review, instead of reviewing commits
 and edits in two line coordinates.
 
@@ -777,10 +778,10 @@ prose for paraphrases.
 
 The same embedding API accepts
 `CommittedReviewRequest(..., hosted_policy=policy, immutable_input=input)` with
-`daydream.immutable_review.ImmutableReviewInput.from_dict(envelope)`. The trusted
+`daydream.immutable_review.ImmutableReviewInput(envelope)`. The trusted
 host supplies schema version 1; repository configuration cannot provide identity,
 source attestation or execution authority. The canonical envelope is frozen before
-model work and retained in the sealed result's `immutable_input`, whose analyzed
+model work and retained in the sealed result's `immutable_input`; the sealed result's
 `subject` has `kind: "immutable"`.
 
 ```python
@@ -788,7 +789,7 @@ from daydream.committed_review import CommittedReviewRequest, run_committed_revi
 from daydream.git.snapshot import materialize_immutable_source
 from daydream.immutable_review import ImmutableReviewInput
 
-identity = ImmutableReviewInput.from_dict(captured_envelope)
+identity = ImmutableReviewInput(captured_envelope)
 # 1. Materialize: verify the bundle and write its head tree to an absent or empty directory.
 materialize_immutable_source(identity, frozen_bundle, source_tree, environment=policy.environment)
 # 2. Protect: optionally make source_tree read-only and lock its parents until teardown.

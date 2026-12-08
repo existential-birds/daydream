@@ -142,7 +142,7 @@ async def test_embedded_review_preserves_backend_dispatch_boundaries(
         (item,) = review.items
         assert {key: item[key] for key in ("id", "file", "line", "description", "severity")} == {
             "id": 1, "file": "README.md", "line": 1, "description": "Sample issue", "severity": "medium"}
-        assert item["item_uid"] and item["rationale"].startswith("The changed behavior is incorrect.")
+        assert item["item_uid"] and item["rationale"].startswith("The changed behavior is incorrect")
         assert not {"confidence", "lens"} & item.keys()
         assert json.loads((target / ".daydream/deep/merged-items.json").read_text())["items"] == review.items
         # The embedder's description for this head reached both assignments as a bounded preview and via review_source,

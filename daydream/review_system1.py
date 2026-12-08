@@ -1,9 +1,9 @@
-"""Committed-review System 1 target triage, pre-dispatch prefetch hints, fast-tier routing, and scorers.
+"""Committed-review System 1 target triage, pre-dispatch prefetch hints and fast-tier routing.
 
 All hints are strictly advisory, confined to repository paths, and fail open to existing
 deterministic order when System 1 is disabled, unavailable, or times out. Claim triage and
-cross-assignment gating live in :mod:`daydream.system1_triage`; rubrics in
-:mod:`daydream.system1_questions`.
+review scorers live in :mod:`daydream.system1_triage`, cross-assignment gating in
+:mod:`daydream.system1_cross`, and rubrics in :mod:`daydream.system1_questions`.
 """
 
 from __future__ import annotations

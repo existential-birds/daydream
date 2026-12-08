@@ -4,7 +4,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from daydream.deep.report_context import AUTHOR_CONTEXT, collect_report_context, render_review_context
+from daydream.deep.report_context import (
+    AUTHOR_CONTEXT,
+    MAX_REVIEW_CONTEXT_CHARS,
+    collect_report_context,
+    render_review_context,
+)
 
 
 def test_report_collection_admits_only_valid_author_context(tmp_path: Path) -> None:
@@ -43,3 +48,6 @@ def test_report_collection_bounds_existing_artifacts_and_prioritizes_test_identi
     assert {'test-verdict.json', 'remote-ci-verdict.json'} <= verification.value.keys()
     report = render_review_context(captured)
     assert 'omitted due to the report evidence budget' in report
+    # The over-budget excerpt escapes recorded text exactly once.
+    assert len(report) <= MAX_REVIEW_CONTEXT_CHARS and '&amp;' not in report and '&#10;' not in report
+    assert '&quot;existing_evidence&quot;' in report

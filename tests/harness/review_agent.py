@@ -36,7 +36,8 @@ def claim_on(target: dict[str, Any], title: str | None = None) -> dict[str, Any]
     option = next(o for o in target["source_options"] if o["side"] == "new")
     return {"uid": "", "revision": 0, "title": title or f"Zero in {target['file']}", "payload": {
         "claim": "VALUE becomes zero.", "trigger": "A caller divides by VALUE.", "consequence": "Requests fail.",
-        "grounds": "The captured change sets zero.", "file": target["file"], "line": 1, "severity": "high",
+        "grounds": "The captured change sets zero.", "file": target["file"],
+        "line": (option["source_range"] or {"start": 1})["start"], "severity": "high",
         "evidence_refs": [{key: option[key] for key in ("source_id", "basis", "source_range")}]}}
 
 

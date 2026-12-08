@@ -179,6 +179,7 @@ def test_semantic_invariants_rejected_before_write(tmp_path: Path, valid_artifac
         lambda a: a['terminal_result']['analyzed_revision'].update(kind='local', source_id='d' * 64),
         lambda a: a['terminal_result']['analyzed_revision'].update(kind='worktree'),
         lambda a: a["terminal_result"].pop("phases"),
+        lambda a: a["terminal_result"].update(analyzed_revision=None),
         lambda a: a.update(review_context={'verification': {'status': 'unknown', 'value': None},
                                            'author_reported': None}),
     ]

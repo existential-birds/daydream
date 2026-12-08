@@ -35,6 +35,7 @@ from daydream.review_result import validate_terminal_result
 if TYPE_CHECKING:
     from daydream.committed_review_model import Claim, SealedReview
     from daydream.git.repo import GitRepo
+    from daydream.review_result import AnalyzedSubject
 
 FINDINGS_SCHEMA_VERSION = 6
 IMMUTABLE_FINDINGS_SCHEMA_VERSION = 7
@@ -82,7 +83,7 @@ IMMUTABLE_FINDINGS_SCHEMA['properties'].update({
 IMMUTABLE_FINDINGS_SCHEMA['required'].append('immutable_input')
 
 
-def _validate_immutable_binding(data: dict[str, Any]) -> None:
+def _validate_immutable_binding(data: dict[str, Any], revision: AnalyzedSubject) -> None:
     """Keep captured PR provenance distinct from the locally analyzed revision."""
     immutable = data['immutable_input']
     validate_immutable_input(immutable)
@@ -90,10 +91,9 @@ def _validate_immutable_binding(data: dict[str, Any]) -> None:
     for outer, captured in (('repo', 'repository'), ('pr_number', 'pr_number'), ('head_sha', 'head_sha')):
         if data[outer] != provenance[captured]:
             raise ValueError(f'findings {outer} differs from captured provenance')
-    revision = data['terminal_result']['analyzed_revision']
     for analyzed, local in (('head_sha', 'head_sha'), ('merge_base_sha', 'comparison_base_sha'),
                             ('diff_key', 'review_diff_key')):
-        if revision[analyzed] != materialization[local]:
+        if getattr(revision, analyzed) != materialization[local]:
             raise ValueError(f'findings analyzed {analyzed} differs from immutable materialization')
 
 
@@ -106,14 +106,14 @@ def _validate_artifact(data: Any) -> None:
         validate_json_schema(data, IMMUTABLE_FINDINGS_SCHEMA if version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
                             else FINDINGS_SCHEMA)
         if data["kind"] == "review":
-            if data['terminal_result'].get('analyzed_revision', {}).get('kind') in {'local', 'worktree'}:
-                raise ValueError('working-tree findings cannot be relabeled as a committed PR artifact')
             immutable = version == IMMUTABLE_FINDINGS_SCHEMA_VERSION
+            terminal = validate_terminal_result(data["terminal_result"],
+                                                expected_head_sha=None if immutable else data["head_sha"])
+            if terminal.analyzed_revision.kind in {'local', 'worktree'}:
+                raise ValueError('working-tree findings cannot be relabeled as a committed PR artifact')
             if immutable:
-                _validate_immutable_binding(data)
-            validate_terminal_result(data["terminal_result"],
-                                     expected_head_sha=None if immutable else data["head_sha"])
-            if not data["terminal_result"]["projection_valid"] and data["findings"]:
+                _validate_immutable_binding(data, terminal.analyzed_revision)
+            if not terminal.projection_valid and data["findings"]:
                 raise ValueError("untrustworthy projection must not contain findings")
             if 'review_context' in data:
                 from daydream.review_output import ReviewContext

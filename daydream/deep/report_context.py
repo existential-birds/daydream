@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -182,11 +183,12 @@ def render_review_context(context: ReviewContext, terminal: dict[str, Any] | Non
     # Keep the outcome whole; recorded verification and author context are excerpted within the budget.
     note = "\n\nAdditional details omitted to keep report context within its publication budget.\n\n<pre>"
     budget = max(0, MAX_REVIEW_CONTEXT_CHARS - len(header) - len(note) - len("</pre>"))
-    return header[:MAX_REVIEW_CONTEXT_CHARS] + note + _excerpt(verification + "\n\n" + tail, budget) + "</pre>"
+    plain = html.unescape(re.sub(r"<[^>]*>", "", verification + "\n\n" + tail))
+    return header[:MAX_REVIEW_CONTEXT_CHARS] + note + _excerpt(plain, budget) + "</pre>"
 
 
 def _excerpt(text: str, budget: int) -> str:
-    """Escape and bound presentation text without leaving a partial HTML entity."""
+    """Escape and bound plain text without leaving a partial HTML entity."""
     escaped = html.escape(text)
     if len(escaped) <= budget:
         return escaped

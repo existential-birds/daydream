@@ -342,8 +342,9 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
     for section, kwargs in invalid:
         with pytest.raises(ValidationError):
             section(**kwargs)
-    with pytest.raises(ValueError, match="non-empty string criterion"):
-        ChoiceQuestion(criteria={"": "blank key"})
+    for criteria in ({"": "blank key"}, {1: "non-string key"}):
+        with pytest.raises(ValueError, match="non-empty string criterion"):
+            ChoiceQuestion(criteria=criteria)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="ordered criterion"):
         ScoreQuestion(criteria=[])
 
@@ -626,7 +627,7 @@ def _seed_archived_run(run_dir: Path, *, run_id: str, decomposed: bool = True) -
             claim="x is zero", trigger="call charge()", consequence="ZeroDivisionError", grounds="line 1 sets x = 0",
         ),
         "disposition": "confirmed",
-        "work_id": "work:cross" if decomposed else "work:1",
+        "attempt_id": "attempt:cross" if decomposed else "attempt:1",
     }
     rejected_claim = {
         **_claim_record(
@@ -634,22 +635,24 @@ def _seed_archived_run(run_dir: Path, *, run_id: str, decomposed: bool = True) -
             claim="Word choice", trigger="read", consequence="none", grounds="stylistic",
         ),
         "disposition": "rejected",
-        "work_id": "work:1",
+        "attempt_id": "attempt:1",
     }
     unresolved_claim = {
         "uid": f"{run_id}:claim:3",
         "title": "Unresolved",
         "disposition": "unresolved",
-        "work_id": "work:1",
+        "attempt_id": "attempt:1",
         "payload": {"file": "src/billing.py", "line": 1, "severity": "medium"},
     }
     sealed = {
         "run_id": run_id,
         "claims": [confirmed_claim, rejected_claim, unresolved_claim],
         "findings": [confirmed_claim],
-        "work": [
-            {"work_id": "work:1", "kind": "discovery", "targets": ["README.md", "src/billing.py"]},
-            {"work_id": "work:cross", "kind": "cross_assignment", "targets": []},
+        "targets": [{"target_id": "README.md", "file": "README.md"},
+                    {"target_id": "src/billing.py#0", "file": "src/billing.py"}],
+        "attempts": [
+            {"attempt_id": "attempt:1", "kind": "discovery", "targets": ["README.md", "src/billing.py#0"]},
+            {"attempt_id": "attempt:cross", "kind": "cross_assignment", "targets": []},
         ],
         "settings": {"assignment_policy": {"decomposed": decomposed}},
     }
@@ -751,9 +754,8 @@ def test_shadow_calibration_runs_store_metrics_and_cli(
     unfin_dir = _seed_archived_run(inelig_root / "unfin", run_id="unfin", decomposed=True)
     unfin_json = json.loads((unfin_dir / "deep" / "committed-review.json").read_text(encoding="utf-8"))
     unfin_json["findings"] = []
-    unfin_json["terminal_result"] = {
-        "stack_outcomes": [{"target_decisions": [{"target_id": "README.md", "status": "not_reviewed"}]}],
-    }
+    unfin_json["decisions"] = {"README.md": {"status": "not_reviewed", "reason": "budget"},
+                               "src/billing.py#0": {"status": "reviewed", "reason": "read"}}
     (unfin_dir / "deep" / "committed-review.json").write_text(json.dumps(unfin_json), encoding="utf-8")
 
     edged_dir = _seed_archived_run(inelig_root / "edged", run_id="edged", decomposed=True)

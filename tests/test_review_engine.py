@@ -193,6 +193,8 @@ async def test_one_invalid_item_refuses_the_whole_batch_and_decisions_are_final(
         with pytest.raises(HostToolRejected) as restated:
             _submit(binding, {"verdicts": [], "claims": [_claim(review), _claim(review, uid="run:claim:9",
                                                                                  revision=1)]})
+        with pytest.raises(HostToolRejected, match="already states exactly this claim"):
+            _submit(binding, {"verdicts": [], "claims": [_claim(review, claim="Twin."), _claim(review, claim="Twin.")]})
     assert "already states exactly this claim" in str(restated.value)
     assert "revise a claim assigned to this work" in str(restated.value)
 
@@ -263,6 +265,9 @@ async def test_duplicate_verdicts_name_another_retained_claim_without_cycles(rev
         for target in (second, "run:claim:404"):
             with pytest.raises(HostToolRejected, match="name another retained claim"):
                 _submit(binding, {"claims": [], "verdicts": [_verdict(two, "duplicate", duplicate_of=target)]})
+        with pytest.raises(HostToolRejected, match="name another retained claim"):
+            _submit(binding, {"claims": [], "verdicts": [_verdict(one, "duplicate", duplicate_of=second),
+                                                         _verdict(two, "duplicate", duplicate_of=first)]})
         with pytest.raises(HostToolRejected, match="at its current revision at most once"):
             _submit(binding, {"claims": [], "verdicts": [_verdict(two), _verdict(two, "rejected"),
                                                          {**_verdict(one), "revision": 2}]})

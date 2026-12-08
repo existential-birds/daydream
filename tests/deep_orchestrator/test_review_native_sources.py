@@ -115,6 +115,8 @@ def test_supporting_selectors_resolve_against_the_pinned_git_blob(
         assert 'evidence_refs' in str(rejected.value) and 'choose a confined UTF-8 regular file' in str(rejected.value)
     with pytest.raises(HostToolRejected, match='include at least one assigned source_id'):
         resolver.resolve([supporting()])
+    with pytest.raises(HostToolRejected, match='bytes exceeds 8192'):
+        resolver.resolve([contained, *(supporting('x' * 3000 + str(index)) for index in range(3))])
     # Lost storage on a real Git reread is not a model error: it ends the invocation, naming only the selector.
     real_read = read_blob
     unavailable = repo / '.git-unavailable'
@@ -162,7 +164,7 @@ def test_captured_and_working_subjects_read_only_their_own_source(tmp_path: Path
         from_capture.resolve([supporting('logo.bin')], require_assigned=False)
     fields = subject.model_dump(exclude={'kind'})
     working = analyzed_subject('worktree', **fields)
-    with pytest.raises(HostToolRejected, match='no UTF-8'):
+    with pytest.raises(HostToolRejected, match='not frozen; choose side old'):
         SourceResolver(working, repo, {}, captured=None).resolve([supporting(side='new')], require_assigned=False)
     (repo / 'api.py').write_text('A\nB\nC\nD\n')
     frozen = SourceResolver(working, repo, {}, captured=None, worktree_snapshot=GitRepo(repo).stash_create())

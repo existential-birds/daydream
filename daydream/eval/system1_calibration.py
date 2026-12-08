@@ -215,20 +215,20 @@ def load_shadow_cases_from_runs(paths: Sequence[Path]) -> ShadowDataset:
 
         policy = (sealed.get("settings") or {}).get("assignment_policy") or {}
         if policy.get("decomposed"):
-            work_items = sealed.get("work") or []
-            work_kind = {str(w.get("work_id")): str(w.get("kind")) for w in work_items if isinstance(w, Mapping)}
+            attempts = [a for a in sealed.get("attempts") or [] if isinstance(a, Mapping)]
+            attempt_kind = {str(a.get("attempt_id")): str(a.get("kind")) for a in attempts}
             target_file = {
-                str(part["target_id"]): str(part["file"])
-                for part in (sealed.get("assignments") or [])
-                if isinstance(part, Mapping) and part.get("target_id") and part.get("file")
+                str(target["target_id"]): str(target["file"])
+                for target in (sealed.get("targets") or [])
+                if isinstance(target, Mapping) and target.get("target_id") and target.get("file")
             }
             batch_files: list[list[str]] = []
             batch_excerpts: list[str] = []
-            for w in work_items:
-                if not isinstance(w, Mapping) or w.get("kind") != "discovery":
+            for attempt in attempts:
+                if attempt.get("kind") != "discovery":
                     continue
                 files_in_batch = list(dict.fromkeys(
-                    target_file.get(str(tid), str(tid)) for tid in (w.get("targets") or [])
+                    target_file.get(str(tid), str(tid)) for tid in (attempt.get("targets") or [])
                 ))
                 batch_files.append(files_in_batch)
                 combined_diff = "\n".join(diff_by_file[f] for f in files_in_batch if f in diff_by_file)
@@ -236,20 +236,17 @@ def load_shadow_cases_from_runs(paths: Sequence[Path]) -> ShadowDataset:
             local_claims = [
                 c
                 for c in (sealed.get("claims") or [])
-                if isinstance(c, Mapping) and work_kind.get(str(c.get("work_id"))) != "cross_assignment"
+                if isinstance(c, Mapping) and attempt_kind.get(str(c.get("attempt_id"))) != "cross_assignment"
             ]
             has_cross = any(
-                work_kind.get(str(item.get("work_id"))) == "cross_assignment"
+                attempt_kind.get(str(item.get("attempt_id"))) == "cross_assignment"
                 for item in sealed_findings
                 if isinstance(item, Mapping)
             )
-            stack_outcomes = (sealed.get("terminal_result") or {}).get("stack_outcomes") or []
+            decisions = sealed.get("decisions") or {}
             unfinished_targets = sum(
-                1
-                for outcome in stack_outcomes
-                if isinstance(outcome, Mapping)
-                for decision in (outcome.get("target_decisions") or [])
-                if isinstance(decision, Mapping) and decision.get("status") != "reviewed"
+                1 for decision in (decisions.values() if isinstance(decisions, Mapping) else ())
+                if isinstance(decision, Mapping) and decision.get("status") == "not_reviewed"
             )
             cross_meta = (sealed.get("settings") or {}).get("system1_cross_assignment")
             raw_edges = cross_meta.get("cross_batch_edges") if isinstance(cross_meta, Mapping) else None

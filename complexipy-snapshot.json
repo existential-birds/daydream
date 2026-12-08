@@ -622,32 +622,6 @@
     ]
   },
   {
-    "path": "daydream/observability/otlp_compat.py",
-    "file_name": "otlp_compat.py",
-    "functions": [
-      {
-        "name": "classify_http_ack",
-        "complexity": 16
-      },
-      {
-        "name": "encode_batch",
-        "complexity": 16
-      },
-      {
-        "name": "encode_json_line",
-        "complexity": 21
-      },
-      {
-        "name": "GrpcBridge::export_batch",
-        "complexity": 22
-      },
-      {
-        "name": "HttpxOtlpTransport::_attempt_loop",
-        "complexity": 22
-      }
-    ]
-  },
-  {
     "path": "daydream/observability/runtime.py",
     "file_name": "runtime.py",
     "functions": [
@@ -657,21 +631,7 @@
       },
       {
         "name": "TraceSession::configure",
-        "complexity": 19
-      }
-    ]
-  },
-  {
-    "path": "daydream/observability/spans.py",
-    "file_name": "spans.py",
-    "functions": [
-      {
-        "name": "AttemptObserver::_end_tool",
         "complexity": 17
-      },
-      {
-        "name": "AttemptObserver::finish",
-        "complexity": 24
       }
     ]
   },
@@ -962,54 +922,6 @@
       {
         "name": "sessions_from_snapshot",
         "complexity": 69
-      }
-    ]
-  },
-  {
-    "path": "daydream/trajectory/journal.py",
-    "file_name": "journal.py",
-    "functions": [
-      {
-        "name": "read_journal",
-        "complexity": 20
-      },
-      {
-        "name": "any_value",
-        "complexity": 22
-      }
-    ]
-  },
-  {
-    "path": "daydream/trajectory/recorder.py",
-    "file_name": "recorder.py",
-    "functions": [
-      {
-        "name": "EvidenceRecorder::__aexit__",
-        "complexity": 17
-      }
-    ]
-  },
-  {
-    "path": "daydream/trajectory/scopes.py",
-    "file_name": "scopes.py",
-    "functions": [
-      {
-        "name": "fork_scope",
-        "complexity": 20
-      }
-    ]
-  },
-  {
-    "path": "daydream/trajectory/view.py",
-    "file_name": "view.py",
-    "functions": [
-      {
-        "name": "_merge_request_context_extra",
-        "complexity": 21
-      },
-      {
-        "name": "reduce_journal",
-        "complexity": 60
       }
     ]
   },
