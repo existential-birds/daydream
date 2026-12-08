@@ -87,11 +87,11 @@ def rebind_source_paths(text: str, source: Path, checkout: Path) -> str:
     The helper's interpreter may live in an ignored environment under the source, which the checkout lacks.
     """
     helper = grounding.DAYDREAM_SEARCH_COMMAND
-    parts = text.split(helper)
-    for candidate in {str(source), str(source.resolve())}:
-        pattern = re.escape(candidate).replace("/", "/+") + r"(?![\w.-])"
-        parts = [re.sub(pattern, str(checkout), part) for part in parts]
-    return helper.join(parts)
+    # One pass, longest spelling first and bounded on both sides, so one spelling never rewrites inside another.
+    spellings = sorted({str(source), str(source.resolve())}, key=len, reverse=True)
+    pattern = re.compile(r"(?<![\w./-])(?:" + "|".join(re.escape(spelling).replace("/", "/+")
+                                                       for spelling in spellings) + r")(?![\w.-])")
+    return helper.join(pattern.sub(lambda _match: str(checkout), part) for part in text.split(helper))
 
 
 @dataclass
@@ -200,7 +200,7 @@ class CodexBackend:
                        schema: Path | None) -> tuple[core.RequestEvent, driver.SpawnSpec]:
         prompt, instructions, environment = request.prompt, request.instructions, self._execution.child_environment()
         if checkout is not None:
-            # No spelling of the caller's source path reaches the isolated child's stdin.
+            # Rebind every source spelling for the isolated child, except the verbatim search helper command.
             prompt = rebind_source_paths(prompt, cwd, checkout)
             instructions = instructions and rebind_source_paths(instructions, cwd, checkout)
             # The bounded macOS xcrun probe must never stall concurrent fan-out on the event loop.
