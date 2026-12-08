@@ -1,7 +1,4 @@
-"""Strict review-profile parsing and precedence: explicit path, environment, confined repository path, default.
-
-Invalid higher-precedence sources fail naming their source and field, never falling through.
-"""
+"""Strict review-profile parsing and precedence: explicit path, environment, confined repository path, default."""
 from typing import TYPE_CHECKING
 
 import pytest

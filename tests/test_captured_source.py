@@ -1,9 +1,4 @@
-"""Real Git/filesystem proofs at the accepted-source owner.
-
-Snapshot tests cover copy independence and index preservation. These cases add
-net source identity, stable acceptance and later integrity, which a copy alone
-cannot establish; source consumers exercise dispatch and coverage separately.
-"""
+"""Real Git/filesystem proofs at the accepted-source owner."""
 
 from __future__ import annotations
 

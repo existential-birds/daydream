@@ -48,11 +48,7 @@ async def test_pr_body_reaches_the_reviewer_as_bounded_untrusted_context(
     multi_stack_target: Path, monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGitHubClient,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The pinned PR's body reaches each assignment via a bounded preview + review_source; oversized text is cut.
-
-    System instructions never carry author text, assignments name only its size and digest, the first
-    message carries a bounded untrusted JSON preview marked with truncation, and review_source serves exact bytes.
-    """
+    """The pinned PR's body reaches each assignment via a bounded preview + review_source; oversized text is cut."""
     _silence(monkeypatch)
     # Exactly the bound, mostly quotes: delivered whole via review_source and truncated in the first-message preview.
     body = PR_SENTINEL.ljust(HISTORICAL_CONTEXT_MAX_BYTES, '"')

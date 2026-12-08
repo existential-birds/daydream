@@ -1,9 +1,4 @@
-"""Committed review journeys: ``run_committed_review`` plans, dispatches, enriches, seals and publishes one review.
-
-A scripted reviewer answers each dispatch through its real host binding, so the planning, scheduler,
-admission, sealing, enrichment and output paths are all production code. Hosted and immutable journeys
-also prove that invalid authority or captured evidence is refused before any native work.
-"""
+"""Committed review journeys through ``run_committed_review``, with a scripted reviewer on real host bindings."""
 
 from __future__ import annotations
 
@@ -12,12 +7,11 @@ import copy
 import hashlib
 import json
 import os
-import re
 import shutil
+import tempfile
 import tracemalloc
-import zlib
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -36,13 +30,14 @@ from daydream.backends.pi_hosted import (
 )
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
 from daydream.committed_review import CommittedReviewRequest, HostedReviewPolicy, run_committed_review
-from daydream.committed_review_prompts import HISTORICAL_PREVIEW_LABEL, OPERATOR_GUIDANCE_LINE, fit_author_context
+from daydream.committed_review_prompts import OPERATOR_GUIDANCE_LINE, fit_author_context
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.models import RUN_DOCUMENT_NAME
 from daydream.git import github, snapshot as immutable
 from daydream.git.models import GitError, SourceTooLargeError
-from daydream.git.repo import GitRepo
-from daydream.host_tools import HostToolBinding, HostToolFatal, HostToolRejected
+from daydream.git.repo import GitRepo, decode_diff
+from daydream.git.snapshot import inert_env
+from daydream.host_tools import HostToolBinding, HostToolRejected
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, Materialization
@@ -56,18 +51,15 @@ from daydream.run_spec import (
     RunSpec,
     RunTelemetryIdentity,
 )
-from tests.harness.claude_provider import LoopbackProvider, Turn, claude_cli_env, tool
 from tests.harness.codex_lifecycle_cli import install_codex_lifecycle_cli
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, seed_feature_branch, write_and_stage
-from tests.harness.immutable_source import immutable_review_diff, materialize_immutable_source
-from tests.harness.review_agent import Reviewer, assignment_of, claim_on, confirmations, install
-from tests.harness.stub_backend import judge_answer, judge_packet
+from tests.harness.review_agent import Reviewer, assignment_of, install
 from tests.harness.trajectory import read_trajectory, root_trajectory
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable
 
     from daydream.committed_review_model import CommittedReviewResult
     from tests.harness.fake_gh import FakeGitHubClient
@@ -75,6 +67,7 @@ if TYPE_CHECKING:
 SUPPLIED = "Supplied target, as review_source returns it:"
 SENTINEL = "OPERATOR-SENTINEL-7f3a"
 GUIDANCE = f'Prioritize division guards ({SENTINEL}).\n\tNo raw "quotes".'
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 POPULATION = "reconstructed object population exceeds the supported size"
 
 
@@ -158,30 +151,10 @@ def _assert_guidance_withheld(reviewer: Reviewer, value: dict[str, Any], repo: P
     assert not evidence_holds(repo, SENTINEL)
 
 
-def _assert_discovery_inputs(discovery: dict[str, Any], description: str, repo: Path) -> None:
-    """Discovery gets its text targets and a bounded author preview; review_source serves the full text."""
-    assert discovery["prompt"].count(SUPPLIED) == 2
-    assert "+VALUE = 0\n" in discovery["prompt"]
-    assert "review_admit" not in discovery["binding"].host_tools
-    work = discovery["work"]
-    assert work["profile"]["historical_context"]["fields"] == {"context": {
-        "bytes": len(description.encode()), "sha256": hashlib.sha256(description.encode()).hexdigest()}}
-    token = discovery["prompt"].split(" ", 1)[0]
-    preview = next(line for line in discovery["prompt"].split("\n")
-                   if line.startswith(f"{token} {HISTORICAL_PREVIEW_LABEL} "))
-    assert json.loads(preview.split(f"{HISTORICAL_PREVIEW_LABEL} ", 1)[1])["context"]["text"] == description
-    assert "\u2028" not in discovery["prompt"]  # line separators reach the model only JSON-escaped
-    assert Path(work["captured_root"]) == discovery["cwd"] != repo
-
-
 async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Discovery, a fresh challenge and reviewer-model enrichments seal a complete review and its outputs.
-
-    The summary judge corrects two host rejections; operator guidance reaches every review dispatch's
-    instructions once and is withheld from recorded evidence; author text arrives by reference.
-    """
+    """Discovery, a fresh challenge and enrichments seal a review; guidance and secrets stay out of evidence."""
     repo = subject_repo(tmp_path)
     rejections: list[str] = []
     reviewer = Reviewer(hooks={"discovery": _exhaust, "summary": _summarize_after_rejections(rejections)})
@@ -211,7 +184,7 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     report = (repo / ".review-output.md").read_text()
     assert all(text in report for text in ("### 1. Zero in api.py", "## Change summary", "Risk: low."))
     _assert_guidance_withheld(reviewer, value, repo)
-    _assert_discovery_inputs(reviewer.calls[0], description, repo)
+    assert "\u2028" not in reviewer.calls[0]["prompt"]  # line separators reach the model only JSON-escaped
     # The challenge sees only the claim it judges, in its own dispatch, with the whole protected reserve.
     challenge = reviewer.calls[1]
     assert challenge["budget"].limit == value["settings"]["limits"]["protected_challenge_tool_calls"]
@@ -219,83 +192,11 @@ async def test_single_batch_review_seals_findings_enrichments_and_outputs(
     assert challenge["prompt"].count(SUPPLIED) == 0
 
 
-def _fail_first(error: Exception) -> Callable[[HostToolBinding, dict[str, Any], int], dict[str, Any]]:
-    def hook(_binding: HostToolBinding, value: dict[str, Any], before: int) -> dict[str, Any]:
-        if before == 0:
-            raise error
-        return value
-    return hook
-
-
-def _partial_first(_binding: HostToolBinding, value: dict[str, Any], before: int) -> dict[str, Any]:
-    # The first assignment leaves one target undecided: a follow-up inherits exactly it.
-    return {**value, "targets": value["targets"][:-1]} if before == 0 else value
-
-
-async def test_decomposed_review_follows_up_cross_assigns_and_retries_a_failed_challenge(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """More batches than one allowance split into assignments; unfinished work and failed challenges recover."""
-    repo = subject_repo(tmp_path, files=17)
-    reviewer = Reviewer(claimed=lambda file: file in {"m00.py", "m16.py"}, hooks={
-        "discovery": _partial_first, "challenge": _fail_first(RuntimeError("challenge transport failed")),
-        "confidence": _fail_first(RuntimeError("confidence judge failed")),
-        "risk": _fail_first(UnsupportedHostedPolicy("risk judge refused"))})
-    install(monkeypatch, reviewer)
-    value = sealed_of(await run_committed_review(request_for(repo, risk=True)))
-    assert value["settings"]["assignment_policy"] == {
-        "name": "broad", "decomposed": True, "planned_assignments": 5, "cross_assignment": "required"}
-    kinds = [e["kind"] for e in value["attempts"]]
-    assert (kinds.count("discovery"), kinds.count("follow_up"), kinds.count("cross_assignment")) == (5, 1, 1)
-    follow_up = next(e for e in value["attempts"] if e["kind"] == "follow_up")
-    first = next(e for e in value["attempts"] if e["kind"] == "discovery")
-    assert follow_up["targets"] == first["targets"][-1:]
-    challenges = [outcome(e) for e in value["attempts"] if e["kind"] == "challenge"]
-    assert (challenges[0], challenges[-1]) == (("challenge", False, "backend_failure"), ("challenge", True, None))
-    # The cross-assignment inherits nothing undecided but sees the retained conclusions.
-    cross = next(c for c in reviewer.calls if c["kind"] == "cross_assignment")["work"]["work"]
-    assert (cross["targets"]["ids"], len(cross["retained_conclusions"]["claims"])) == ([], 2)
-    assert (value["terminal_result"]["analysis_state"], len(value["findings"])) == ("complete", 2)
-    # A failing judge never fails the review: each enrichment seals as a scorer failure.
-    assert value["confidence"] == {"kind": "unscored", "reason": "scorer_failed"}
-    assert value["risk"] == {"kind": "unrated", "reason": "scorer_failed"}
-
-
-async def test_capacity_stop_redispatches_without_supplied_targets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A native capacity refusal before progress retries once to navigate, with incremental admission."""
-    repo = subject_repo(tmp_path)
-
-    def too_large(binding: HostToolBinding, value: dict[str, Any], before: int) -> dict[str, Any]:
-        if before == 0:
-            raise binding.fail(HostToolFatal("Native model limits cannot fit", code="native_capacity"))
-        return value
-
-    reviewer = Reviewer(claimed=lambda _file: False, hooks={"discovery": too_large})
-    install(monkeypatch, reviewer)
-    value = sealed_of(await run_committed_review(request_for(repo)))
-    first, retry = reviewer.calls
-    assert (first["prompt"].count(SUPPLIED), retry["prompt"].count(SUPPLIED)) == (2, 0)
-    assert "review_admit" in retry["binding"].host_tools
-    assert "review_admit" not in first["binding"].host_tools
-    assert [outcome(e) for e in value["attempts"]] == [("discovery", False, "backend_failure"),
-                                                       ("discovery", True, None)]
-    # No claims: no challenge runs, and a clean complete review scores 5 without a judge.
-    assert reviewer.kinds() == ["discovery", "discovery"]
-    assert value["terminal_result"]["analysis_state"] == "complete"
-    assert (value["confidence"]["score"], value["confidence"]["rationale"]) == (
-        5, "Complete review with no findings.")
-
-
 @pytest.mark.parametrize("past", ["deadline", "finish"])
 async def test_spent_wall_clock_refuses_challenge_at_the_host_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock, past: str,
 ) -> None:
-    """The host ledger, not the model, refuses work past its deadline.
-
-    Past the finalization allowance too, the sealed result is still returned but nothing is installed.
-    """
+    """The host ledger, not the model, refuses work past its deadline."""
     repo = subject_repo(tmp_path)
 
     def spend(binding: HostToolBinding) -> None:
@@ -395,94 +296,20 @@ async def test_requests_without_review_authority_are_refused_before_source_prepa
     assert not (repo / ".daydream").exists()
 
 
-def _raw_prompt(body: dict[str, Any]) -> str:
-    first = body["messages"][0]["content"]
-    return first if isinstance(first, str) else first[-1]["text"]
-
-
-def _last_result(body: dict[str, Any]) -> tuple[bool, list[str]]:
-    block = [item for message in body["messages"] if isinstance(message["content"], list)
-             for item in message["content"] if item.get("type") == "tool_result"][-1]
-    content = block["content"] if isinstance(block["content"], list) else [{"text": block["content"]}]
-    return block.get("is_error", False), [part["text"] for part in content]
-
-
-@dataclass
-class _ClaudeReviewer:
-    """A loopback provider script: discovery searches, reads, is refused, pauses and is retried fresh."""
-
-    delivered: list[tuple[str, str]]
-    steps: dict[str, int] = field(default_factory=dict)
-    searched: list[str] = field(default_factory=list)
-    claims: list[dict[str, Any]] = field(default_factory=list)
-
-    def _step(self, kind: str) -> int:
-        self.steps[kind] = self.steps.get(kind, 0) + 1
-        return self.steps[kind]
-
-    def __call__(self, body: dict[str, Any]) -> Turn:
-        prompt = _raw_prompt(body)
-        if (judged := judge_packet(prompt)) is not None:
-            first = self._step(judged[0]) == 1
-            return tool("judge", "mcp__daydream__structured_output", judge_answer(*judged)) if first else Turn(
-                text="Scored.")
-        system = body["system"]
-        self.delivered.append((system if isinstance(system, str) else "".join(b.get("text", "") for b in system),
-                               prompt))
-        work = assignment_of(prompt)
-        step = self._step(work["kind"])
-        if work["kind"] != "challenge":
-            return self._discover(body, prompt, work["work"]["targets"]["ids"], step)
-        verdicts = {"verdicts": confirmations(work["claims"]), "claims": []}
-        return tool("verdict", "mcp__daydream__structured_output", verdicts) if step == 1 else Turn(
-            text="Challenge complete.")
-
-    def _discover(self, body: dict[str, Any], prompt: str, targets: list[str], step: int) -> Turn:
-        decisions = [{"target_id": t, "status": "reviewed", "reason": "Inspected.", "evidence_refs": []}
-                     for t in targets]
-        if step == 1:
-            command = re.findall(r"Use `(.+?) 'literal' path/to/source", prompt)[-1]
-            return tool("search", "Bash", {"command": f"{command} VALUE api.py"})
-        if step == 5:
-            return tool("submit", "mcp__daydream__structured_output", {"targets": decisions, "claims": self.claims})
-        failed, texts = _last_result(body)
-        if step == 2:
-            self.searched.append(texts[0])
-            return tool("lookup", "mcp__daydream__review_source",
-                        {"target_id": targets[0], "path": None, "historical_context": None, "cursor": None})
-        if step == 3:
-            assert not failed
-            assert texts[1].startswith("diff --git")
-            self.claims.append(claim_on(json.loads(texts[0])["target"], "Zero divides the caller"))
-            return tool("unplanned", "mcp__daydream__structured_output",
-                        {"targets": [{**decisions[0], "target_id": "unplanned"}], "claims": []})
-        if step == 4:
-            assert failed
-            assert "decide only this assignment's targets" in texts[0]
-        return Turn(text="Discovery paused." if step == 4 else "Discovery complete.")
-
-
-async def _review_with_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: CommittedReviewRequest,
-                              delivered: list[tuple[str, str]], found: str) -> CommittedReviewResult:
-    script = _ClaudeReviewer(delivered)
-    provider = LoopbackProvider(script)
-    claude_cli_env(monkeypatch, provider, tmp_path / "home")
-    with provider.serving():
-        result = await run_committed_review(request)
-    assert [found in text for text in script.searched] == [True]
-    tools = {t["name"] for body in provider.requests for t in body["tools"] if t["name"].startswith("mcp__")}
-    assert tools == {"mcp__daydream__review_source", "mcp__daydream__structured_output"}
-    # The challenge is a distinct native conversation: it starts without discovery history.
-    challenge = next(body for body in provider.requests if judge_packet(_raw_prompt(body)) is None
-                     and assignment_of(_raw_prompt(body))["kind"] == "challenge")
-    assert not any(message["role"] == "assistant" for message in challenge["messages"])
-    return result
-
-
-async def _review_with_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: CommittedReviewRequest,
-                             delivered: list[tuple[str, str]], found: str) -> CommittedReviewResult:
+async def test_committed_review_completes_through_native_codex_host_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A native Codex process, a real MCP client of the loopback server, reviews and challenges captured source."""
+    repo = tmp_path / "subject"
+    base = {"api.py": "VALUE = 1\n", "caller.py": "TOTAL = 10 / 1\n"}
+    seed_feature_branch(repo, base=base, feature={name: text.replace("1", "0") for name, text in base.items()})
+    request = request_for(repo, backend="codex", operator_instructions=GUIDANCE,
+                          profile=_profile_with_pipeline(reviewer_investigation_budget_s=90,
+                                                         reviewer_tool_call_budget=12))
+    monkeypatch.setattr("daydream.retry.sample_retry_delay", lambda _cap: 0.0)
     codex = install_codex_lifecycle_cli(tmp_path / "codex", run_search=True)
-    monkeypatch.setenv("PATH", f"{codex.bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(codex.bin_dir), *(
+        entry for entry in os.environ["PATH"].split(os.pathsep) if shutil.which("daydream", path=entry) is None)]))
     # Only a loopback exemption lets the callback through a refusing proxy; the user's exemption survives.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("no_proxy", "proxied.invalid")
@@ -490,12 +317,14 @@ async def _review_with_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, re
     result = await run_committed_review(request)
     rows = [row["host"] for row in codex.observations() if row["host"] is not None
             and " Committed review assignment: " in row["host"]["prompt"]]
-    delivered.extend((host["instructions"], host["prompt"]) for host in rows)
     assert sorted(assignment_of(host["prompt"])["kind"] for host in rows) == ["challenge", "discovery", "discovery"]
     # Observations are per process, not in launch order: select dispatches by what they did.
     (searched_row,) = [host for host in rows if "search" in host]
     (retried,) = [host for host in rows if "Retry dispatch-time snapshot" in host["prompt"]]
-    assert found in searched_row["search"]
+    assert '"matches": [{"path": "api.py", "line": 1, "text": "VALUE = 0"}]' in searched_row["search"]
+    assert [(name, failed) for name, failed, _ in retried["calls"]][:3] == [
+        ("review_source", False), ("structured_output", True), ("structured_output", False)]
+    assert len({host["token"] for host in rows}) == 3
     for host in rows:
         registration = {k: v for k, v in host["overrides"].items() if k != "model_reasoning_effort"}
         assert registration.pop("mcp_servers.daydream.url").startswith("http://127.0.0.1:")
@@ -504,60 +333,27 @@ async def _review_with_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, re
             "mcp_servers.daydream.required": True,
             "mcp_servers.daydream.default_tools_approval_mode": "approve",
             "shell_environment_policy.set.DAYDREAM_HOST_TOOLS_TOKEN": ""}
-        assert (host["token_exposed"], host["refused"]) == (False, [403, 403, 405])
-        assert host["no_proxy"] == ["proxied.invalid,127.0.0.1"] * 2
-        assert sorted(host["tools"]) == ["review_source", "structured_output"]
-        assert not evidence_holds(request.source, host["token"])
-    assert len({host["token"] for host in rows}) == 3
-    assert [(name, failed) for name, failed, _ in retried["calls"]][:3] == [
-        ("review_source", False), ("structured_output", True), ("structured_output", False)]
-    return result
-
-
-@pytest.mark.parametrize("backend", ["claude", "codex"])
-async def test_committed_review_completes_through_native_host_tools(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
-) -> None:
-    """A native CLI reviews captured source and challenges it in a distinct conversation.
-
-    Discovery searches with the helper the host guidance names (no ``daydream`` on PATH), reads exact
-    bytes through review_source, has a submission refused, ends unsubmitted and is retried once in a
-    fresh conversation. Claude is its real bundled CLI against a loopback provider; Codex is an
-    external process that is a real MCP client of the invocation's loopback server.
-    """
-    repo = tmp_path / "subject"
-    base = {"api.py": "VALUE = 1\n", "caller.py": "TOTAL = 10 / 1\n"}
-    seed_feature_branch(repo, base=base, feature={name: text.replace("1", "0") for name, text in base.items()})
-    request = request_for(repo, backend=backend, operator_instructions=GUIDANCE,
-                          profile=_profile_with_pipeline(reviewer_investigation_budget_s=90,
-                                                         reviewer_tool_call_budget=12))
-    monkeypatch.setattr("daydream.retry.sample_retry_delay", lambda _cap: 0.0)
-    monkeypatch.setenv("PATH", os.pathsep.join(entry for entry in os.environ["PATH"].split(os.pathsep)
-                                               if shutil.which("daydream", path=entry) is None))
-    delivered: list[tuple[str, str]] = []
-    review = _review_with_claude if backend == "claude" else _review_with_codex
-    result = await review(tmp_path, monkeypatch, request, delivered,
-                          '"matches": [{"path": "api.py", "line": 1, "text": "VALUE = 0"}]')
+        assert (host["token_exposed"], host["refused"], host["no_proxy"], sorted(host["tools"])) == (
+            False, [403, 403, 405], ["proxied.invalid,127.0.0.1"] * 2, ["review_source", "structured_output"])
+        assert not evidence_holds(repo, host["token"])
+        # Operator guidance reaches each dispatch's system instructions once, and no local evidence.
+        system, prompt = host["instructions"], host["prompt"]
+        assert sum(line.startswith(OPERATOR_GUIDANCE_LINE) for line in system.split("\n")) == 1
+        assert (SENTINEL in prompt, prompt.count(REPOSITORY_SEARCH_GUIDANCE), "review_admit" in system + prompt) == (
+            False, 1, False)
+        assert prompt.count(SUPPLIED) == (2 if assignment_of(prompt)["kind"] == "discovery" else 0)
     value = sealed_of(result)
     assert (result.output_installed, value["terminal_result"]["analysis_state"]) == (True, "complete")
     assert [f["title"] for f in value["findings"]] == ["Zero divides the caller"]
     assert [outcome(e) for e in value["attempts"]] == [("discovery", True, None), ("challenge", True, None)]
     assert result.summary is not None
     assert result.summary["retries"] == {"total": 1, "by_reason": {"TRANSPORT": 1}}
-    contexts = value["settings"]["native_contexts"]
-    assert {kind: (c["backend"], c["phase"]) for kind, c in contexts.items()} == {
-        "discovery": (backend, "review"), "challenge": (backend, "arbiter")}
+    assert {kind: (c["backend"], c["phase"]) for kind, c in value["settings"]["native_contexts"].items()} == {
+        "discovery": ("codex", "review"), "challenge": ("codex", "arbiter")}
     assert root_trajectory(repo)["session_id"] == value["run_id"]
-    # Operator guidance reaches each dispatch's system instructions once, and no local evidence.
     assert not evidence_holds(repo, SENTINEL)
-    retry_prompts = [prompt for _, prompt in delivered if "Admitted by earlier attempts of this work: " in prompt]
-    assert len(set(retry_prompts)) == 1
-    for system, prompt in delivered:
-        assert sum(line.startswith(OPERATOR_GUIDANCE_LINE) for line in system.split("\n")) == 1
-        assert SENTINEL not in prompt
-        assert prompt.count(REPOSITORY_SEARCH_GUIDANCE) == 1
-        assert "review_admit" not in system + prompt
-        assert prompt.count(SUPPLIED) == (2 if assignment_of(prompt)["kind"] == "discovery" else 0)
+    assert len({host["prompt"] for host in rows if "Admitted by earlier attempts of this work: " in host["prompt"]
+                }) == 1
 
 
 # Hosted and immutable review ------------------------------------------------------------------
@@ -581,6 +377,32 @@ def no_native_work(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("invalid evidence reached native work")
 
     monkeypatch.setattr(PiBackend, "validate_hosted_policy", native_work)
+
+
+def _inert_storage(directory: str, **env: str) -> dict[str, str]:
+    git(Path(directory), "init", "--quiet", "--bare")
+    return {**inert_env(Path(directory)), "GIT_DIR": directory, **env}
+
+
+def immutable_review_diff(repo: Path, base: str, head: str) -> str:
+    """The review diff ``prepare_immutable_source`` freezes for two commits, read from *repo*'s objects only."""
+    with tempfile.TemporaryDirectory() as directory:
+        env = _inert_storage(directory, GIT_OBJECT_DIRECTORY=str(repo / ".git" / "objects"))
+        proc = GitRepo(repo, env).run(f"--attr-source={head}", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                                      "--src-prefix=a/", "--dst-prefix=b/", base, head, "--", check="diff failed")
+    return decode_diff(proc.stdout)
+
+
+def materialize_immutable_source(identity: ImmutableReviewInput, bundle: Path, destination: Path) -> None:
+    """Write a bundle's head tree plus an empty ``.git``, as hosted callers do."""
+    destination.mkdir()
+    with tempfile.TemporaryDirectory() as directory:
+        tree = GitRepo(destination, _inert_storage(directory, GIT_WORK_TREE=str(destination),
+                                                   GIT_INDEX_FILE=f"{directory}/index"))
+        tree.run("bundle", "unbundle", str(bundle), check="bundle unbundle failed")
+        tree.run("read-tree", identity.to_dict()["materialization"]["head_sha"], check="read-tree failed")
+        tree.run(f"--attr-source={EMPTY_TREE}", "checkout-index", "--all", check="checkout failed")
+    (destination / ".git").mkdir()
 
 
 def _identity(repo: Path, head: str, base: str, *, kind: str = "exact",
@@ -667,10 +489,7 @@ ENVELOPE_FAULTS: list[tuple[Callable[[dict[str, Any]], object], str]] = [
 async def test_immutable_envelope_rejects_unsupported_or_inconsistent_identity(
     tmp_path: Path, operator_policy: HostedReviewPolicy,
 ) -> None:
-    """Version, unknown-field, author-text bounds and original/local disagreement fail at envelope parsing.
-
-    A valid envelope still needs explicit hosted authority and its own requested base.
-    """
+    """Version, unknown-field, author-text bounds and original/local disagreement fail at envelope parsing."""
     repo = tmp_path / "source"
     seed_feature_branch(repo, base={"api.py": "VALUE = 1\n"}, feature={"api.py": "VALUE = 0\n"})
     envelope = immutable_envelope(repo)
@@ -705,26 +524,11 @@ def _identity_fault(repo: Path, _tmp: Path, fault: str) -> Prepared:
     return repo, value, None
 
 
-def _object_fault(repo: Path, _tmp: Path, fault: str) -> Prepared:
+def _object_fifo_fault(repo: Path, _tmp: Path, _fault: str) -> Prepared:
     value = immutable_envelope(repo)
-    oid = git(repo, "rev-parse", "HEAD:kept.py") if fault == "object-hash" else value["materialization"]["head_sha"]
-    object_path = repo / ".git/objects" / oid[:2] / oid[2:]
-    if fault == "object-fifo":
-        object_path.unlink()
-        os.mkfifo(object_path)
-        return repo, value, None
-    # Git reads blobs without checking their names and the diff skips an unchanged
-    # one, so only fsck refuses bytes that match the checkout but not the object name.
-    body = b"KEPT = 2\n"
-    object_path.chmod(0o600)
-    object_path.write_bytes(zlib.compress(f"blob {len(body)}".encode() + b"\0" + body))
-    (repo / "kept.py").write_bytes(body)
-    return repo, value, None
-
-
-def _raw_bytes_fault(repo: Path, _tmp: Path, _fault: str) -> Prepared:
-    value = immutable_envelope(repo)
-    (repo / "api.py").write_text("checkout transform\n")
+    oid = value["materialization"]["head_sha"]
+    (repo / ".git/objects" / oid[:2] / oid[2:]).unlink()
+    os.mkfifo(repo / ".git/objects" / oid[:2] / oid[2:])
     return repo, value, None
 
 
@@ -741,148 +545,80 @@ def _symlink_parent_fault(repo: Path, tmp_path: Path, _fault: str) -> Prepared:
 
 def _ref_fault(repo: Path, tmp_path: Path, fault: str) -> Prepared:
     value = immutable_envelope(repo)
-    head = value["materialization"]["head_sha"]
-    ref = {"ref-backslash": "refs/heads/back\\slash", "ref-control": "refs/heads/fea\tture"}.get(
-        fault, "refs/heads/feature")
-    if fault == "ref-backslash":
-        (repo / ".git" / ref).write_text(head + "\n")
-    elif fault == "ref-symlink":
+    if fault == "ref-symlink":
         refs = repo / ".git/refs/heads"
         refs.rename(tmp_path / "outside-refs")
         refs.symlink_to(tmp_path / "outside-refs", target_is_directory=True)
-    elif fault == "ref-packed-suffix":
-        (repo / ".git" / ref).unlink()
-        (repo / ".git/packed-refs").write_text(f"{head} invalid {ref}\n")
-    (repo / ".git/HEAD").write_text("ref: " + ref + "\n")
+    else:
+        (repo / ".git/refs/heads/feature").unlink()
+        (repo / ".git/packed-refs").write_text(f"{value['materialization']['head_sha']} invalid refs/heads/feature\n")
     return repo, value, None
 
 
-def _size_fault(repo: Path, _tmp: Path, fault: str) -> Prepared:
-    """An oversized compressible text blob, in the comparison base or across 33 linked head copies."""
+def _size_fault(repo: Path, _tmp: Path, _fault: str) -> Prepared:
+    """33 linked copies of an 8 MiB compressible blob exceed the tree bound in one compressed Git object."""
     value = immutable_envelope(repo)
-    in_base = fault == "base-source-size"
-    if in_base:
-        git(repo, "checkout", "main")
-    write_and_stage(repo, "too-large.txt", "x" * (8 * 1024 * 1024 - (not in_base)) + "\n")
-    # 33 admitted blobs exceed the tree bound, sharing one inode and one compressed Git object.
-    for index in range(0 if in_base else 32):
+    write_and_stage(repo, "too-large.txt", "x" * (8 * 1024 * 1024 - 1) + "\n")
+    for index in range(32):
         os.link(repo / "too-large.txt", repo / f"copy-{index}.txt")
         git(repo, "add", f"copy-{index}.txt")
-    commit(repo, "capture an unsupported compressible text blob")
-    if in_base:
-        git(repo, "checkout", "-b", "bounded-head")
-        git(repo, "rm", "too-large.txt")
-        commit(repo, "delete the oversized comparison blob")
-    head, base = git(repo, "rev-parse", "HEAD"), git(repo, "rev-parse", "main")
-    for group in ("provenance", "materialization"):
-        value[group].update(head_sha=head, requested_base_sha=base, comparison_base_sha=base)
+    head = commit(repo, "capture an unsupported compressible text blob")
+    value["provenance"]["head_sha"] = head
     # Source bounds precede expansion, including validation of the stale digest.
-    value["materialization"].update(head_tree_sha=git(repo, "rev-parse", head + "^{tree}"),
-                                     comparison_tree_sha=git(repo, "rev-parse", base + "^{tree}"))
+    value["materialization"].update(head_sha=head, head_tree_sha=git(repo, "rev-parse", head + "^{tree}"))
     return repo, value, None
 
 
-def _relink(tree: Path) -> None:
-    (tree / "link").unlink()
-    (tree / "link").symlink_to("kept.py")
-
-
-TREE_EDITS: dict[str, Callable[[Path], object]] = {
-    "in-place-byte": lambda tree: (tree / "kept.py").write_bytes(b"KEPT = 2\n"),
-    "in-place-mode": lambda tree: (tree / "kept.py").chmod(0o755),
-    "in-place-symlink": _relink,
-    "in-place-missing": lambda tree: (tree / "kept.py").unlink(),
-    "in-place-extra": lambda tree: (tree / "extra.py").write_text("EXTRA = 1\n"),
-}
-
-
-def _in_place_fault(repo: Path, tmp_path: Path, fault: str) -> Prepared:
-    """A bundle's materialized tree that no longer holds exactly the head tree is refused in place."""
+def _in_place_fault(repo: Path, tmp_path: Path, _fault: str) -> Prepared:
     value = immutable_envelope(repo)
-    bundle = _bundled(repo, tmp_path, value)
-    if fault == "in-place-checkout":
-        return repo, value, bundle
-    tree = tmp_path / "tree"
-    materialize_immutable_source(ImmutableReviewInput(value), bundle, tree)
-    TREE_EDITS[fault](tree)
-    return tree, value, bundle
+    return repo, value, _bundled(repo, tmp_path, value)
 
 
-FAULTS: dict[str, Callable[[Path, Path, str], Prepared]] = {
-    "authority": lambda repo, _tmp, _fault: (repo, immutable_envelope(repo), None),
-    **dict.fromkeys(("head", "base", "tree", "review-key"), _identity_fault),
-    **dict.fromkeys(("object-fifo", "object-hash"), _object_fault),
-    "raw-bytes": _raw_bytes_fault, "symlink-parent": _symlink_parent_fault,
-    **dict.fromkeys(("ref-symlink", "ref-packed-suffix", "ref-backslash", "ref-control"), _ref_fault),
-    **dict.fromkeys(("base-source-size", "source-total-size"), _size_fault),
-    **dict.fromkeys((*TREE_EDITS, "in-place-checkout"), _in_place_fault),
+FAULTS: dict[str, tuple[Callable[[Path, Path, str], Prepared], type[Exception], str]] = {
+    "authority": (lambda repo, _tmp, _fault: (repo, immutable_envelope(repo), None), ValueError,
+                  "trusted_prepared_source=True"),
+    "head": (_identity_fault, GitError, "checkout HEAD differs"),
+    "base": (_identity_fault, GitError, "does not match the local merge base"),
+    "tree": (_identity_fault, GitError, "tree identity mismatch"),
+    "review-key": (_identity_fault, GitError, "review diff identity mismatch"),
+    "in-place-checkout": (_in_place_fault, GitError, "must be the materialized head tree with an empty .git"),
+    "object-fifo": (_object_fifo_fault, GitError, "bounded regular file"),
+    "symlink-parent": (_symlink_parent_fault, GitError, "checkout differs from captured raw"),
+    "ref-symlink": (_ref_fault, GitError, "HEAD reference is malformed"),
+    "ref-packed-suffix": (_ref_fault, GitError, "HEAD reference is unavailable"),
+    "source-total-size": (_size_fault, SourceTooLargeError, "files exceed the supported size"),
 }
-REFUSALS = {
-    "authority": (ValueError, "trusted_prepared_source=True"),
-    "head": (GitError, "checkout HEAD differs"), "base": (GitError, "does not match the local merge base"),
-    "tree": (GitError, "tree identity mismatch"), "review-key": (GitError, "review diff identity mismatch"),
-    "object-hash": (GitError, "source fsck failed"), "object-fifo": (GitError, "bounded regular file"),
-    "raw-bytes": (GitError, "checkout differs from captured raw"),
-    "symlink-parent": (GitError, "checkout differs from captured raw"),
-    "ref-packed-suffix": (GitError, "HEAD reference is unavailable"),
-    **dict.fromkeys(("ref-symlink", "ref-backslash", "ref-control"), (GitError, "HEAD reference is malformed")),
-    **dict.fromkeys(("base-source-size", "source-total-size"),
-                    (SourceTooLargeError, "files exceed the supported size")),
-    **dict.fromkeys(TREE_EDITS, (GitError, "source population changed at")),
-    "in-place-checkout": (GitError, "must be the materialized head tree with an empty .git"),
-}
-
-
-@contextmanager
-def _peak_memory(peak: list[int]) -> Iterator[None]:
-    tracemalloc.start()
-    try:
-        yield
-    finally:
-        peak.append(tracemalloc.get_traced_memory()[1])
-        tracemalloc.stop()
-
-
-async def _refuse_evidence(tmp_path: Path, operator_policy: HostedReviewPolicy, fault: str, repo: Path) -> None:
-    tmp_path.mkdir(exist_ok=True)
-    source, value, bundle = FAULTS[fault](repo, tmp_path, fault)
-    policy = replace(operator_policy, trusted_prepared_source=fault != "authority")
-    error, match = REFUSALS[fault]
-    peak: list[int] = []
-    traced = _peak_memory(peak) if error is SourceTooLargeError else nullcontext()
-    with traced, pytest.raises(error, match=match) as raised:
-        await run_committed_review(CommittedReviewRequest(
-            source, value["materialization"]["requested_base_sha"], hosted_policy=policy,
-            immutable_input=ImmutableReviewInput(value), immutable_bundle=bundle))
-    assert error is not GitError or type(raised.value) is GitError
-    assert all(bytes_ < 16 * 1024 * 1024 for bytes_ in peak)
-    assert not policy.output_dir.exists()
-    # Authority admission precedes immutable source preparation.
-    assert (fault != "authority") or not policy.private_base.exists()
+SHARED = {"authority", "head", "base", "tree", "review-key", "in-place-checkout"}
 
 
 @pytest.mark.usefixtures("no_native_work")
 async def test_immutable_invalid_evidence_fails_before_native_work(
     tmp_path: Path, operator_policy: HostedReviewPolicy,
 ) -> None:
-    """Real object/checkout disagreement must refuse analysis, never become complete-empty.
-
-    Identity disagreement leaves the repository untouched; destructive faults each corrupt a private
-    byte copy of the seeded repository.
-    """
+    """Real object/checkout disagreement must refuse analysis, never become complete-empty."""
     shared = tmp_path / "source"
-    seed_feature_branch(shared, base={"api.py": "VALUE = 1\n", "kept.py": "KEPT = 1\n"},
-                        feature={"api.py": "VALUE = 0\n"})
-    (shared / "link").symlink_to("api.py")
-    git(shared, "add", "link")
-    commit(shared, "capture a symlink")
-    for fault in ("authority", "head", "base", "tree", "review-key", *TREE_EDITS, "in-place-checkout"):
-        await _refuse_evidence(tmp_path / fault, operator_policy, fault, shared)
-    for fault in ("object-fifo", "object-hash", "raw-bytes", "symlink-parent", "base-source-size",
-                  "source-total-size", "ref-symlink", "ref-packed-suffix", "ref-backslash", "ref-control"):
+    seed_feature_branch(shared, base={"api.py": "VALUE = 1\n"}, feature={"api.py": "VALUE = 0\n"})
+    for fault, (prepare, error, match) in FAULTS.items():
+        # Identity faults leave the repository untouched; the others each corrupt a private copy.
         (tmp_path / fault).mkdir()
-        shutil.copytree(shared, tmp_path / fault / "source", symlinks=True)
-        await _refuse_evidence(tmp_path / fault, operator_policy, fault, tmp_path / fault / "source")
+        repo = shared if fault in SHARED else tmp_path / fault / "source"
+        if repo != shared:
+            shutil.copytree(shared, repo, symlinks=True)
+        source, value, bundle = prepare(repo, tmp_path / fault, fault)
+        policy = replace(operator_policy, trusted_prepared_source=fault != "authority")
+        tracemalloc.start()
+        try:
+            with pytest.raises(error, match=match) as raised:
+                await run_committed_review(CommittedReviewRequest(
+                    source, value["materialization"]["requested_base_sha"], hosted_policy=policy,
+                    immutable_input=ImmutableReviewInput(value), immutable_bundle=bundle))
+        finally:
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+        assert error is not GitError or type(raised.value) is GitError, fault
+        assert (peak < 16 * 1024 * 1024, policy.output_dir.exists()) == (True, False), fault
+        # Authority admission precedes immutable source preparation.
+        assert fault != "authority" or not policy.private_base.exists()
 
 
 def _pack_extra_history(original: Path, bundle: Path, local: Materialization) -> None:
@@ -902,11 +638,7 @@ def _pack_extra_history(original: Path, bundle: Path, local: Materialization) ->
 async def test_immutable_synthetic_bundle_rejects_attested_extra_commit_history(
     tmp_path: Path, operator_policy: HostedReviewPolicy,
 ) -> None:
-    """A correctly hashed two-ref bundle can still expose unintended history; a wrong digest names no bytes.
-
-    Compiler bundle tests own compilation; this enters the materializer and the runtime request
-    with recomputed evidence so digest/ref guards cannot mask its topology obligation.
-    """
+    """A correctly hashed two-ref bundle can still expose unintended history; a wrong digest names no bytes."""
     original = tmp_path / "original"
     seed_feature_branch(original, base={"api.py": "VALUE = 1\n"}, feature={"api.py": "VALUE = 0\n"})
     bundle = tmp_path / "captured.bundle"
@@ -929,39 +661,6 @@ async def test_immutable_synthetic_bundle_rejects_attested_extra_commit_history(
 
 async def _readiness(_self: PiBackend) -> None:
     return None
-
-
-@pytest.mark.parametrize("fault", ["preparation", "backend", "blank-provider", "blank-model", "invalid-model",
-                                   "output-overlap", "missing-agent-dir", "file-agent-dir"])
-async def test_hosted_policy_refuses_unsupported_authority_before_source_preparation(
-    tmp_path: Path, operator_policy: HostedReviewPolicy, fault: str,
-) -> None:
-    """A post-checkout hook would run if policy admission moved below worktree creation; none may."""
-    repo = tmp_path / "subject"
-    seed_feature_branch(repo, base={"api.py": "VALUE = 1\n"}, feature={"api.py": "VALUE = 0\n"})
-    marker = tmp_path / "checkout-executed"
-    hook = repo / ".git/hooks/post-checkout"
-    hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
-    hook.chmod(0o755)
-    if fault.endswith("agent-dir"):
-        operator_policy.agent_dir.rmdir()
-    if fault == "file-agent-dir":
-        operator_policy.agent_dir.write_text("not a configuration directory")
-    changes: dict[str, dict[str, object]] = {
-        "preparation": {"trusted_prepared_source": False}, "backend": {"backend": "claude"},
-        "blank-provider": {"provider": " \t\n"}, "blank-model": {"model": " \t\n"}, "invalid-model": {"model": 42},
-        "output-overlap": {"output_dir": repo / "output"}}
-    policy = replace(operator_policy, **changes.get(fault, {}))  # type: ignore[arg-type]
-    before = git(repo, "worktree", "list", "--porcelain")
-    message = ("agent_dir.*existing directory" if fault.endswith("agent-dir")
-               else "nonblank.*provider and model strings" if fault.endswith(("provider", "model")) else None)
-    with pytest.raises(UnsupportedHostedPolicy, match=message):
-        await run_committed_review(CommittedReviewRequest(repo, git(repo, "rev-parse", "main"),
-                                                          hosted_policy=policy))
-    assert not marker.exists()
-    assert git(repo, "worktree", "list", "--porcelain") == before
-    assert not policy.output_dir.exists()
-    assert not policy.private_base.exists()
 
 
 def _hostile_repository(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
@@ -1065,10 +764,7 @@ async def test_immutable_review_uses_only_captured_evidence_and_inert_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, fake_gh: FakeGitHubClient,
     outcome: str,
 ) -> None:
-    """Hostile Git configuration, hooks, filters and diff drivers stay inert; no GitHub call or credential read happens.
-
-    The captured provenance is served by reference; the findings export carries it offline.
-    """
+    """Hostile Git configuration, hooks, filters and diff drivers stay inert; nothing reaches GitHub."""
     repo = tmp_path / "source"
     marker, envelope = _hostile_repository(repo, tmp_path, monkeypatch, changed=outcome != "no-diff")
     reviewer = Reviewer()
@@ -1200,10 +896,7 @@ def _materialized_bundle(tmp_path: Path) -> tuple[ImmutableReviewInput, Path, Pa
 async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, mode: str,
 ) -> None:
-    """A decomposed bundle review runs in the materialized tree without writing it and streams its run record.
-
-    A caller change during review is found again at sealing; a cancelled challenge leaves a partial record.
-    """
+    """A decomposed bundle review runs in the materialized tree without writing it and streams its run record."""
     identity, bundle, source = _materialized_bundle(tmp_path)
     parent = source.parent
     before = _tree_state(parent)

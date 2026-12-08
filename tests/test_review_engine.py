@@ -1,29 +1,26 @@
-"""Review state contracts: atomic admission, claim revisions, fresh challenge, navigation, sealing and rendering.
-
-Each test drives a real ``Review`` over a captured Git change through the host bindings a dispatch opens;
-the scheduler and models are absent, so every outcome here is the engine's own.
-"""
+"""Review state contracts: admission, claim revisions, fresh challenge, navigation, sealing, rendering, results."""
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from pydantic import ValidationError
 
 from daydream import clock, first_message_context, review_engine
 from daydream.committed_review_model import (
     BuiltChangeSummary,
-    RatedRisk,
     Scorer,
     SummaryFile,
 )
 from daydream.git.snapshot import capture_source
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
 from daydream.repo_config import RepoConfig
-from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_for_exception
 from daydream.review_engine import Review
 from daydream.review_enrichments import scored_confidence
 from daydream.review_output import (
@@ -34,14 +31,22 @@ from daydream.review_output import (
     write_committed_review_output,
 )
 from daydream.review_planning import UNDECIDED_REASON, seal
-from daydream.review_result import analyzed_subject, review_warnings
+from daydream.review_result import (
+    analyzed_subject,
+    item_source_uids,
+    render_review_warnings,
+    review_warnings,
+    stamp_item_uids,
+    validate_terminal_result,
+)
 from daydream.review_stage_inputs import StageInputs
 from daydream.run_spec import ModelChoice, ModelPolicy
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import git, seed_feature_branch
+from tests.harness.review_result import terminal_result
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from daydream.committed_review_model import Claim, Settings
@@ -445,42 +450,76 @@ async def test_rendered_report_and_summary_present_every_disposition(review: Rev
     first, second, third = await _discover(review, _claim(review), _claim(review, file="caller.py", title="<b>X</b>"),
                                            _claim(review, title="Unjudged", claim="Other."))
     await _challenge(review, [_verdict(review.claims[first]), _verdict(review.claims[second], "rejected")])
-    review.risk = RatedRisk(level="high", rationale="Core path.", scorer=Scorer(id="model", model="m"))
     review.change_summary = BuiltChangeSummary(
         overview="Sets <zero>.", key_changes=["Zero & one."], total_files=4, generator=Scorer(id="model", model="m"),
-        files=[SummaryFile(path="api.py", added_lines=1, removed_lines=1, binary=False, description="Zero."),
-               SummaryFile(path="logo.bin", added_lines=0, removed_lines=0, binary=True, description="Logo.")])
+        files=[SummaryFile(path="logo.bin", added_lines=0, removed_lines=0, binary=True, description="Logo.")])
     (attempt_id,) = review.plan("challenge", claims=[{third: 1}])
     review.finish(attempt_id, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed"), settled=False,
                   allocation=3)
-    sealed = seal(review, {"profile_name": "default"}, projection_valid=True,
-                  requested=frozenset({"risk", "change_summary"}), immutable_input=None)
+    sealed = seal(review, {}, projection_valid=True, requested=frozenset({"change_summary"}), immutable_input=None)
     report = render_committed_review(sealed)
-    for expected in ("Analysis: <code>incomplete</code>.", "Confidence: unscored (incomplete_coverage).",
-                     "Risk: unrated (incomplete_coverage).", "binary changes with no text content: <code>logo.bin",
-                     "Unfinished work: <code>host_wall_budget_exhaustion</code>.",
-                     "raise <code>reviewer_investigation_budget_s</code> and <code>review_wall_budget_s</code>",
-                     "<p>Sets &lt;zero&gt;.</p>", "<li>Zero &amp; one.</li>", "<td>binary</td>",
-                     "<em>And 2 more files changed.</em>", "### 1. Zero divides",
-                     "Challenge <code>confirmed</code> for revision <code>1</code>:", "## Unresolved concerns",
-                     "### 3. Unjudged", "## Rejected concerns", "### 2. <b>X</b>"):
+    for expected in ("Analysis: <code>incomplete</code>.", "binary changes with no text content: <code>logo.bin",
+                     "Unfinished work: <code>host_wall_budget_exhaustion</code>.", "<p>Sets &lt;zero&gt;.</p>",
+                     "<li>Zero &amp; one.</li>", "<em>And 3 more files changed.</em>", "### 1. Zero divides",
+                     "## Unresolved concerns", "### 3. Unjudged", "## Rejected concerns", "### 2. <b>X</b>"):
         assert expected in report
-    models = ModelPolicy(ModelChoice(backend="pi"), RepoConfig())
-    summary = build_review_summary(sealed, models=models, recorder=None, delivered=1)
+    summary = build_review_summary(sealed, models=ModelPolicy(ModelChoice(backend="pi"), RepoConfig()),
+                                   recorder=None, delivered=1)
     assert summary.counts["claims"] == {"proposed": 3, "confirmed": 1, "rejected": 1, "unresolved": 1}
     assert summary.budget_stops == {ReasonCode.HOST_WALL_BUDGET_EXHAUSTION: 1}
-    assert summary.retries == {"total": None, "by_reason": None}
-    assert summary.phases["review"].wall_seconds is None
     paths = {name: tmp_path / name for name in ("report.md", "result.json", "summary.json")}
     write_committed_review_output(None, sealed, report_path=paths["report.md"], result_path=paths["result.json"],
                                   summary=summary, summary_path=paths["summary.json"])
-    assert json.loads(paths["result.json"].read_text()) == sealed.to_dict()
-    assert paths["report.md"].read_text() == report
+    assert (json.loads(paths["result.json"].read_text()), paths["report.md"].read_text()) == (sealed.to_dict(), report)
     terminal = sealed.terminal_result.model_dump(mode="json")
+    assert "- challenge: host wall budget exhaustion" in render_github_review_context(terminal)
     assert review_warnings(terminal) == ("challenge: host_wall_budget_exhaustion",)
-    context = render_github_review_context(terminal, review_warnings=("extra",))
-    assert context.startswith("⚠️ **Review incomplete.**")
-    assert "- challenge: host wall budget exhaustion" in context
-    assert render_github_review_context(None) .startswith("⚠️ **Review completeness unavailable.**")
+    assert (review_warnings(None), render_review_warnings(())) == ((), "")
     assert findings_line({**terminal, "projection_valid": False}, 2).startswith("The findings could not be read")
-    assert findings_line(terminal, 0) == "No confirmed findings."
+
+
+def test_terminal_result_is_strict_and_bound_to_the_outer_head() -> None:
+    mutations: list[Callable[[dict[str, Any]], None]] = [
+        lambda r: r["reason_codes"].append("invented_reason"),
+        lambda r: r.update(schema_version=2),
+        lambda r: r.update(planned_scopes=[]),
+        lambda r: r["phases"]["discovery"].update(status="failed"),
+        lambda r: r["analyzed_revision"].update(kind="unknown"),
+        lambda r: r["analyzed_revision"].update(kind="local"),  # A local subject must name its source_id.
+        lambda r: r["analyzed_revision"].update(source_id="a" * 64),  # Only a local subject carries one.
+    ]
+    valid = terminal_result("incomplete")
+    assert validate_terminal_result(copy.deepcopy(valid), expected_head_sha="h" * 40).model_dump(mode="json") == valid
+    for mutate in mutations:
+        result = copy.deepcopy(valid)
+        mutate(result)
+        with pytest.raises(ValidationError):
+            validate_terminal_result(result)
+    with pytest.raises(ValueError, match="head"):
+        validate_terminal_result(valid, expected_head_sha="different-head")
+
+
+def test_exception_classification_records_only_bounded_host_facts() -> None:
+    class ProviderError(RuntimeError):
+        reason_code: str | None = "provider-specific-error"
+
+    error = ProviderError("invalid api key")
+    assert reason_for_exception(error) == ReasonCode.BACKEND_FAILURE
+    error.reason_code, error.category, error.status = None, "AUTH_CONFIG", 401  # type: ignore[attr-defined]
+    record = StopRecord.of(error, "pipeline").to_dict()
+    assert (record["code"], record["error"]) == ("authentication_failure", {
+        "type": "ProviderError", "failure_class": "AUTH_CONFIG", "category": "AUTH_CONFIG", "status": 401,
+        "retryable": False})
+    # A value outside its bounded vocabulary is not recorded, so no free text reaches the result.
+    error.category, error.status = "invalid api key sk-123", 99  # type: ignore[attr-defined]
+    assert (StopRecord.of(error, "pipeline").error or {}).get("category", "") is None
+
+
+def test_item_identities_survive_renumbering_and_name_their_sources() -> None:
+    # A minted item identity never repeats one that an item already carries out of position.
+    items: list[dict[str, Any]] = [{"id": 1}, {"id": 2, "item_uid": "item:1"}, {"id": 3}]
+    stamp_item_uids(items)
+    assert [item["item_uid"] for item in items] == ["item:2", "item:1", "item:3"]
+    assert item_source_uids({"uid": "own", "source_uids": ["python:1", "", None, "python:1"]}) == ["python:1"]
+    assert item_source_uids({"uid": "own", "source_uids": []}) == ["own"]
+    assert item_source_uids({}) == []

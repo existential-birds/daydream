@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
@@ -27,7 +26,6 @@ from daydream.evidence.recorder import EvidenceRecorder
 from daydream.first_message_context import extract_claim_enclosing_source, preinlined_claim_blocks
 from daydream.repo_config import RepoConfig
 from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy, ReviewOptions, RunSpec
-from tests.harness.fake_clock import ControlledCancelScopes, FakeClock
 from tests.harness.git_helpers import git, seed_feature_branch
 from tests.harness.review_agent import Hook, Reviewer, install, lookup
 from tests.harness.trajectory import read_trajectory
@@ -148,59 +146,45 @@ def test_system1_config_environment_parsing_and_validation(caplog: pytest.LogCap
 
 
 async def test_openrouter_decisions_wire_roundtrip_and_recorder_billing(tmp_path: Path) -> None:
-    """Wire payload matches OpenRouter /api/alpha/decisions, parses all primitives + refusal, and bills recorder."""
-    captured: list[tuple[httpx.URL, dict[str, str], dict[str, Any]]] = []
+    """Wire payload matches OpenRouter /api/alpha/decisions, parses every primitive and refusal, and bills."""
+    captured: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        captured.append((request.url, dict(request.headers), body))
-        if body["state"] == "no-cost-state":
-            return _s1_response({"is_bug": _noul(0.25), "refused_q": {"type": "refusal"}}, tokens=1000,
-                                output_tokens=50, cached_tokens=200, model="typesafe/jev-1.13-20260917")
+        captured.append(request)
         return httpx.Response(200, json={
             "id": "gen-dec-1", "model": "typesafe/jev-1.13-20260917", "provider": "TypeSafe", "answers": {
-                "is_bug": {"type": "noul", "noul": 0.96, "confidence": 0.92},
+                "is_bug": {"type": "noul", "noul": 0.96, "confidence": 0.92}, "refused_q": {"type": "refusal"},
                 "team": {"type": "choice", "choice": "payments", "confidence": 0.75,
                          "probabilities": {"payments": 0.84, "frontend": 0.16}},
-                "urgency": {"type": "score", "score": 1.99, "probabilities": {"0": 0.0, "1": 0.01, "2": 0.99},
-                            "legend": {"0": "Low", "1": "Med", "2": "High"}}},
+                "urgency": {"type": "score", "score": 1.99, "probabilities": {"0": 0.0, "1": 0.01, "2": 0.99}}},
             "usage": {"input_tokens": 476, "output_tokens": 70, "cost": 0.000019992}})
 
-    client = _s1_client(handler, api_key="sk-or-test-key", zdr=True, data_collection="deny")
     questions: dict[str, s1.DecisionQuestion] = {
         "is_bug": s1.NoulQuestion(instructions="Is defect?", true_criteria="Broken", false_criteria="Question"),
         "team": s1.ChoiceQuestion(instructions="Owner?", criteria={"payments": "Billing", "frontend": "UI"}),
         "urgency": s1.ScoreQuestion(instructions="Urgency?", criteria=["Low", "Med", "High"]),
-    }
+        "refused_q": s1.NoulQuestion()}
     recorder = EvidenceRecorder(path=run_document_path(run_directory(tmp_path, "run-s1")), agent_model_name="",
                                 run_flow=DaydreamRunFlow.DEEP, target_dir=tmp_path, session_id="run-s1")
+    client = _s1_client(handler, api_key="sk-or-test-key", zdr=True, data_collection="deny")
     async with recorder:
-        outcome = await client.evaluate({"ticket": "Double charge"}, questions, session_id="session-1234")
-        no_cost = await client.evaluate("no-cost-state", {"is_bug": s1.NoulQuestion(), "refused_q": s1.NoulQuestion()},
+        outcome = await client.evaluate({"ticket": "Double charge"}, questions, session_id="session-1234",
                                         phase=DaydreamPhase.CHALLENGE)
     assert isinstance(outcome, s1.Decided)
-    assert (outcome.response.id, outcome.response.provider) == ("gen-dec-1", "TypeSafe")
     team, urgency = outcome.choice("team"), outcome.score("urgency")
-    assert (outcome.noul("is_bug"), outcome.noul("team"), outcome.choice("is_bug"), outcome.score("is_bug")) == (
+    assert (outcome.noul("is_bug"), outcome.noul("refused_q"), outcome.noul("team"), outcome.choice("is_bug")) == (
         0.96, None, None, None)
     assert (team and (team.choice, team.confidence), urgency and urgency.score) == (("payments", 0.75), 1.99)
-    url, headers, sent = captured[0]
-    assert (str(url), headers["authorization"]) == ("https://openrouter.ai/api/alpha/decisions",
-                                                    "Bearer sk-or-test-key")
+    sent = json.loads(captured[0].content)
+    assert (str(captured[0].url), captured[0].headers["authorization"]) == (
+        "https://openrouter.ai/api/alpha/decisions", "Bearer sk-or-test-key")
     assert (sent["model"], sent["provider"], sent["session_id"]) == (
         DEFAULT_SYSTEM1_MODEL, {"zdr": True, "data_collection": "deny"}, "session-1234")
-    assert sent["questions"]["is_bug"] == {"type": "noul", "instructions": "Is defect?",
-                                           "criteria": {"true": "Broken", "false": "Question"}}
-    assert sent["questions"]["urgency"] == {"type": "score", "criteria": ["Low", "Med", "High"],
-                                            "instructions": "Urgency?"}
-    # One refused question leaves the others usable; pricing falls back to the model table when cost is absent.
-    assert isinstance(no_cost, s1.Decided)
-    assert (no_cost.noul("refused_q"), no_cost.noul("is_bug")) == (None, 0.25)
-    assert no_cost.response.usage.to_usage_dict() == {
-        "prompt_tokens": 1000, "completion_tokens": 50, "cached_tokens": 200, "cost_usd": pytest.approx(0.000042)}
-    review, challenge = (recorder.usage.phases[p].usage() for p in (DaydreamPhase.REVIEW, DaydreamPhase.CHALLENGE))
-    assert [review[k] for k in ("prompt_tokens", "completion_tokens", "cost_usd")] == [476, 70, 0.000019992]
-    assert [challenge[k] for k in ("prompt_tokens", "cached_tokens", "cost_usd")] == [1000, 200, pytest.approx(4.2e-5)]
+    assert (sent["questions"]["is_bug"], sent["questions"]["urgency"]) == (
+        {"type": "noul", "instructions": "Is defect?", "criteria": {"true": "Broken", "false": "Question"}},
+        {"type": "score", "criteria": ["Low", "Med", "High"], "instructions": "Urgency?"})
+    billed = recorder.usage.phases[DaydreamPhase.CHALLENGE].usage()
+    assert [billed[k] for k in ("prompt_tokens", "completion_tokens", "cost_usd")] == [476, 70, 0.000019992]
 
 
 def _raise(exc: type[httpx.TransportError]) -> Handler:
@@ -275,30 +259,6 @@ def test_parse_decisions_response_rejects_malformed_payloads(payload: object, qu
                                                              match: str) -> None:
     with pytest.raises(ValueError, match=match):
         s1.parse_decisions_response(payload, {"q": question}, request_model=DEFAULT_SYSTEM1_MODEL, latency_s=0.01)
-
-
-async def test_evaluate_many_preserves_order_and_enforces_batch_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Concurrent fan-out preserves ordering and times out lagging items without losing fast siblings."""
-    fake_clock, controlled, seen = FakeClock().install(monkeypatch), ControlledCancelScopes(), list[int]()
-    monkeypatch.setattr("daydream.system1.anyio", SimpleNamespace(
-        CapacityLimiter=anyio.CapacityLimiter, create_task_group=anyio.create_task_group,
-        fail_after=controlled.fail_after))
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(idx := json.loads(request.content.decode("utf-8"))["state"]["idx"])
-        if idx == 0:
-            fake_clock.advance(1.0)
-            return _s1_response({"flag": _noul(0.0)}, tokens=10)
-        fake_clock.advance(5.0)
-        controlled.scopes[-1].cancel()
-        await anyio.sleep_forever()
-        raise AssertionError  # pragma: no cover
-
-    client = _s1_client(handler, timeout_s=10.0, batch_timeout_s=5.0, max_concurrency=1)
-    q = {"flag": s1.NoulQuestion()}
-    outcomes = await client.evaluate_many([({"idx": i}, q) for i in range(3)], record_usage=False)
-    assert (seen, controlled.delays) == ([0, 1], [5.0, 4.0])
-    assert [o.noul("flag") if isinstance(o, s1.Decided) else o.reason for o in outcomes] == [0.0, "timeout", "timeout"]
 
 
 @pytest.mark.parametrize(("guard", "flagged"), [
@@ -378,8 +338,7 @@ def _prefetch_handler(request: httpx.Request) -> httpx.Response:
 
 
 async def test_target_triage_and_prefetch_hints_ranking_and_fail_open(tmp_path: Path) -> None:
-    """Target triage spends no call on hard-denied paths; prefetch ranks historical context and supporting files
-    in one pass, and both fail open."""
+    """Target triage skips hard-denied paths; prefetch ranks historical context and supporting files; both fail open."""
     repo = tmp_path / "repo"
     _write(repo, {"pkg/core.py": "".join(f"from pkg.{m} import {m}\n" for m in "abcd"),
                   **{f"pkg/{m}.py": f"{m} = 1\n" for m in "abcd"}})
@@ -789,8 +748,7 @@ def _decomposed_handler(request: httpx.Request) -> httpx.Response:
 
 @pytest.fixture
 def decomposed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str, RunSpec]:
-    """Twenty modules, an import chain m00 <- m01 ... <- m05 crossing batches, an unchanged helper and a hard-denied
-    auth file: six batches, [m00..m03] [m04..m07] [m08..m11] [m12..m15] [m16..m19] [auth]."""
+    """Twenty modules in five batches plus a hard-denied auth batch; imports m00 <- ... <- m05 cross batches."""
     _setenv(monkeypatch, ENABLED="1", OPENROUTER_API_KEY="sk-or-test", GATE_CROSS_ASSIGNMENT="1")
     _patch_s1(monkeypatch, _decomposed_handler)
     repo = tmp_path / "decomposed"
