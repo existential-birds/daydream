@@ -115,7 +115,7 @@ These boundaries matter across subsystems; module docstrings carry finer detail:
 | `artifacts/`, `workspace.py` | Private workspace root and lock, run sessions, parking/publication/retention, and operational worktrees |
 | `git/` | The Git subprocess boundary (`GitRepo`), the one `IsolatedRepo` snapshot engine, worktree state, and the httpx `GitHubClient` |
 | `review_publish/`, `diff_parser.py`, `findings.py`, `reconcile.py` | One `ReviewFinding` model and its placements, the one unified-diff parser, the findings handoff artifact, prior-comment reconciliation and review publication |
-| `run_record/` | The typed `daydream.run.v6` wire format (`model`), streaming JSONL (`stream`), the run-shard store protocol (`store`) and local/hosted capture (`capture`, `hosted`) |
+| `run_record/` | The typed `daydream.run.v6` wire format (`model`), streaming JSONL and the run-shard store protocol (`stream`), and local/hosted capture with producer provenance (`capture`) |
 | `packages/daydream-research` | Offline record store, Hub exchange, harvest, adjudication, corpus projection and System 1 calibration; depends on core one way (import-linter enforced) |
 | `run_bundle.py` | The `--dump-artifacts` bundle of one frozen run |
 
