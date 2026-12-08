@@ -10,11 +10,15 @@ or Pi). Run a report-only review with --review against the
 intended base branch. Show me the findings and where the run evidence was saved.
 ```
 
-Daydream reviews code changes, can fix findings and run tests, and records local
+Daydream is an open-source CLI for agentic AI code review of Git changes. It
+reviews code changes, can fix findings and run tests, and records local
 [OpenTelemetry](https://opentelemetry.io/) evidence of every agent interaction for
 research toward an open-weight code-review model; benchmarks export it as
 [ATIF](https://www.harborframework.com/docs/agents/trajectory-format) trajectories.
-Its review quality is measured in public on AACR-Bench and ReviewBench in
+Read the [CLI documentation](https://daydream.tools/docs) and the interactive
+[how Daydream works](https://daydream.tools/how-it-works) walkthrough on
+[daydream.tools](https://daydream.tools); review quality is measured in public on
+AACR-Bench and ReviewBench in
 [code-review-benchmarks](https://github.com/existential-birds/code-review-benchmarks).
 
 ## Quick start
