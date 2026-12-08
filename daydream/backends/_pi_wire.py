@@ -118,14 +118,17 @@ class Usage(Wire):
     output: Soft[int] = None
     cacheRead: Soft[int] = None
     cacheWrite: Soft[int] = None
-    reasoning: Soft[U64] = Field(None, validation_alias=AliasChoices("reasoning", "reasoningTokens",
-                                                                     "reasoning_tokens"))
+    reasoning: Soft[U64] = None
+    reasoningTokens: Soft[U64] = None
+    reasoning_tokens: Soft[U64] = None
     completion_tokens_details: Annotated[Details, Obj] = Details()
     cost: Annotated[Cost, Obj] = Cost()
 
     def tokens(self) -> TokenUsage:
-        """Pi 1.6.0 ``usage.reasoning`` or a common provider spelling; input includes cache reads and writes."""
-        reasoning = self.completion_tokens_details.reasoning_tokens if self.reasoning is None else self.reasoning
+        """Pi 1.6.0 ``usage.reasoning``, else the first valid provider spelling; input includes cache reads/writes."""
+        spellings = (self.reasoning, self.reasoningTokens, self.reasoning_tokens,
+                     self.completion_tokens_details.reasoning_tokens)
+        reasoning = next((count for count in spellings if count is not None), None)
         total_input = None if self.input is None else self.input + (self.cacheRead or 0) + (self.cacheWrite or 0)
         return TokenUsage(total_input, self.output, self.cacheRead, self.cacheWrite, reasoning)
 

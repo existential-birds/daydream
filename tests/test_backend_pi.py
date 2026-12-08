@@ -34,7 +34,7 @@ from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_request
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
-from daydream.retry import classify_failure
+from daydream.retry import classify_failure, message_category
 from daydream.review_budget import BudgetExhausted
 from tests.harness.fake_cli_process import (
     FakeCliProcess,
@@ -181,6 +181,11 @@ async def test_error_turn_records_totals_then_raises_with_provider_hints() -> No
     assert (str(error), error.category, error.retry_after, error.status) == (
         "502 status code (no body)", "SERVER_ERROR", 7.0, 429)
     assert classify_failure(error).retries_allowed is True
+    # A missing model outranks its 503 and never retries; a dropped socket is transport and retries.
+    for message, category, retryable in (("model not found: gpt-5 (503)", "AUTH_CONFIG", False),
+                                         ("socket hang up", "STREAM_DROP", True)):
+        dropped = PiError(message, category=message_category(message))
+        assert (dropped.category, classify_failure(dropped).retries_allowed) == (category, retryable)
     assert _first(events, DiagnosticEvent, "pi_provider_response").metadata["headers"] == {"retry-after": "7"}
     codes = [type(e).__name__ if not isinstance(e, DiagnosticEvent) else e.code for e in events]
     assert codes.index("pi_terminal_error") < codes.index("TurnEndEvent") < codes.index("ResultEvent")
@@ -253,18 +258,34 @@ async def test_idle_window_follows_active_tools_and_the_deadline_is_a_budget_sto
 
 
 async def test_cancel_terminates_then_kills(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancel kills a running child; a child still spawning is left to its own invocation's teardown."""
     monkeypatch.setattr("daydream.process_teardown.TERMINATE_GRACE_S", 0.0)
     spawner = install_fake_cli_process(monkeypatch, "pi", lines=["{}"], hang=True, ignore_sigterm=True)
-    backend = PiBackend(model="m")
+    backend, fake_exec = PiBackend(model="m"), asyncio.create_subprocess_exec
+    spawning, release = asyncio.Event(), asyncio.Event()
     stream = backend.execute(Path("/tmp"), AgentRequest("p"))
     assert isinstance(await anext(stream), RequestEvent)
     consumer = asyncio.create_task(collect(stream, []))
     await spawner.wait_for_read()
+
+    async def gated_exec(*args: object, **kwargs: object) -> object:
+        spawning.set()
+        await release.wait()
+        return await fake_exec(*args, **kwargs)  # type: ignore[arg-type]
+    monkeypatch.setattr(_SPAWN, gated_exec)
+    late = asyncio.create_task(collect(backend.execute(Path("/tmp"), AgentRequest("p")), []))
+    await spawning.wait()
     await backend.cancel()
     proc = spawner.procs[0]
     assert (proc.terminate_calls, proc.kill_calls, proc.reaped) == (1, 1, True)
     with pytest.raises(PiError):
         await consumer
+    release.set()
+    await spawner.wait_for_read(1)
+    late.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await late
+    assert (spawner.procs[1].terminate_calls, spawner.procs[1].reaped) == (1, True)
 
 
 async def test_process_exit_records_a_redacted_bounded_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -414,7 +435,8 @@ async def test_pi_wire_telemetry_rollout_metrics_tool_timing_and_compaction() ->
             {"token": "h", "logprob": -0.1, "bytes": [104], "top_logprobs": [{"token": "h", "logprob": -0.1}]},
             {"token": "i", "logprob": -0.2, "bytes": [105]}]),
         _end(**_MODEL, responseId="resp-wire-1", stopReason="toolUse", content=_text("hi")["content"], usage={
-            "input": 100, "output": 20, "cacheRead": 5, "cacheWrite": 15, "reasoning": 0, "cost": {"total": 0.002}}),
+            "input": 100, "output": 20, "cacheRead": 5, "cacheWrite": 15, "reasoning": "bad", "reasoningTokens": 0,
+            "cost": {"total": 0.002}}),  # A malformed spelling falls back to the next one.
         *_tool("call-timed", "read", isError=False, durationMs=12.5, result=_text("x = 1")),
         *_tool("call-mono", "ls", isError=False, result=_text("a.py")),
         _row("turn_end", message={"role": "assistant", **_MODEL, "stopReason": "toolUse"}),

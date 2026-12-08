@@ -384,7 +384,8 @@ class SubprocessJsonlDriver:
 
     async def cancel(self) -> None:
         """Terminate and reap every live process of this adapter."""
-        live = list(self._live)
+        # A still-spawning process is left to its own invocation: closing it now would cache an empty close.
+        live = [process for process in list(self._live) if process.proc is not None]
         await cancel_processes([process.proc for process in live if process.proc is not None])
         with anyio.CancelScope(shield=True):
             for process in live:
