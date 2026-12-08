@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import copy
-from typing import Any
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import pytest
 
 from daydream import review_diagram
-from daydream.review_diagram import Grounder, SequenceSpec, eligible, render_sequence
+from daydream.git.models import GitError
+from daydream.review_diagram import CapturedHead, Grounder, SequenceSpec, eligible, render_sequence
 from tests.test_committed_review import GROUNDED, LAYERED, _message
+
+if TYPE_CHECKING:
+    from daydream.git.snapshot import IsolatedRepo
 
 TREE = {**LAYERED, "vendor/client.lua": "local function fetch(items)\n  return http.get(items)\nend\n"}
 
@@ -98,6 +102,21 @@ def test_caps_keep_only_participants_and_blocks_the_kept_messages_use(monkeypatc
     spec = _ground({**GROUNDED, "blocks": [emptied, *GROUNDED["blocks"]]}).spec
     assert ([p.name for p in spec.participants], [(b.kind, b.branches[0].messages) for b in spec.blocks]) == (
         ["Client", "API", "Orders"], [("opt", [1])])
+    # Earlier messages claim the participant cap, whatever order the participants were declared in.
+    monkeypatch.setattr(review_diagram, "MAX_MESSAGES", 40)
+    monkeypatch.setattr(review_diagram, "MAX_PARTICIPANTS", 3)
+    spec = _ground({**GROUNDED, "participants": GROUNDED["participants"][::-1]}).spec
+    assert ([p.name for p in spec.participants], [m.label for m in spec.messages]) == (
+        ["Orders", "API", "Client"], ["POST /orders", "place_order"])
+
+
+def test_a_capture_storage_failure_fails_the_read_instead_of_hiding_the_file() -> None:
+    class _Broken:
+        def read(self, *_: str) -> NoReturn:
+            raise GitError("frozen source blob unavailable")
+
+    with pytest.raises(GitError, match="unavailable"):
+        CapturedHead(cast("IsolatedRepo", _Broken())).read("api/handlers.py")
 
 
 def test_alt_branches_render_else_and_labels_cannot_inject_mermaid() -> None:

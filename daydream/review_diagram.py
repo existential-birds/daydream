@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Protocol
 
 from pydantic import Field
 
-from daydream.git.models import GitError, TextSource
+from daydream.git.models import FrozenSourceRejected, TextSource
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import RepoPath, is_test_path, strip_dot_slash
 from daydream.tree_sitter_index import LANGUAGE_BY_SUFFIX, Definition, index_for_path
@@ -124,9 +124,9 @@ class CapturedHead:
 
     def read(self, path: str) -> bytes | None:
         if path not in self._cache:
-            try:
+            try:  # An invalid selector is a missing file; a storage failure fails the stage, never the evidence.
                 found = self.captured.read("new", path)
-            except GitError:
+            except FrozenSourceRejected:
                 found = None
             self._cache[path] = found.content if isinstance(found, TextSource) else None
         return self._cache[path]
@@ -335,11 +335,14 @@ class _Pass:
         return block.model_copy(update={"branches": branches}) if branches else None
 
     def _assemble(self, blocks: list[Block]) -> Grounding:
-        capped = [name for name in self.accepted if name in _ends(self.kept.values())][:MAX_PARTICIPANTS]
-        indices = [i for i, m in self.kept.items() if {m.sender, m.receiver} <= set(capped)][:MAX_MESSAGES]
-        # The message cap can leave a participant silent: only those the kept messages use are drawn.
-        drawn = _ends(self.kept[i] for i in indices)
-        participants = [self.accepted[name] for name in capped if name in drawn]
+        # Messages in order admit their participants until the cap; a message needing one more is dropped.
+        indices, drawn = list[int](), set[str]()
+        for index, message in self.kept.items():
+            ends = {message.sender, message.receiver}
+            if len(indices) < MAX_MESSAGES and len(drawn | ends) <= MAX_PARTICIPANTS:
+                indices.append(index)
+                drawn |= ends
+        participants = [p for name, p in self.accepted.items() if name in drawn]
         position = {index: new for new, index in enumerate(indices)}
         spec = SequenceSpec(participants=participants, messages=[self.kept[i] for i in indices],
                             blocks=_remap(blocks, position)[:MAX_BLOCKS])
@@ -347,10 +350,6 @@ class _Pass:
                  ("TOO_FEW_PARTICIPANTS", len(participants) < MIN_PARTICIPANTS),
                  ("NO_CHANGED_INTERACTION", not self.changed.intersection(indices)))
         return Grounding(spec, self.rejected, [reason for reason, failed in floor if failed])
-
-
-def _ends(messages: Iterable[Message]) -> set[str]:
-    return {name for message in messages for name in (message.sender, message.receiver)}
 
 
 def _remap(blocks: list[Block], position: Mapping[int, int]) -> list[Block]:

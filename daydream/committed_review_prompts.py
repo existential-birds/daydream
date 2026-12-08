@@ -322,8 +322,8 @@ internal receiver the callee must be defined in one of the receiver's files. A c
 outbound call line, symbol = the client method token on it.
 - reply: placed right after the reversed call; cite a `return` line in one of the sender's files, symbol = the \
 enclosing function's name.
-- An external participant may only send the FIRST message (the entrypoint), whose evidence is the handler \
-definition line in a receiver file, or receive replies.
+- An external participant sends only the FIRST message (the entrypoint), whose evidence is the handler \
+definition line in a receiver file; it may receive calls and replies.
 - blocks (may be empty): alt (two or more branches), opt or loop (one branch). Each branch: condition text, evidence \
 {file, line} on the branch or loop statement itself, and the 0-based indices of the messages it contains; an index \
 belongs to at most one branch.
@@ -331,8 +331,9 @@ belongs to at most one branch.
 inside a changed line range. Anchor the interaction on the change, not untouched plumbing.
 
 Grounding: the host verifies every citation deterministically: the file must exist at head, the line must be in \
-range, the symbol must be on the line (a 3-line snap is tried), and a reply or branch line must be that kind of \
-statement. Unverifiable elements are dropped and a diagram left too small is omitted. You never write Mermaid, \
+range, a call's or self message's symbol must be on the line (a 3-line snap is tried), a reply's line must be a \
+`return` inside the function its symbol names, and a branch line must be a branch or loop statement. \
+Unverifiable elements are dropped and a diagram left too small is omitted. You never write Mermaid, \
 HTML or Markdown; prefer fewer fully grounded elements over a complete-looking diagram on invented evidence."""
 
 DIAGRAM_REPAIR_RULES = """\

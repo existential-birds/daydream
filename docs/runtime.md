@@ -414,8 +414,9 @@ must name a definition in its files, where only an unindexable file may prove it
 reply must follow its reversed call and cite a `return` line whose innermost enclosing
 definition is the function its symbol names (no snap); a block branch must cite a
 branch statement. When any element fails, one repair call receives the previous spec and the
-rejected elements with their reason codes. Ungrounded elements are then dropped, participants
-are capped at 10, messages at 40 and blocks at 8, and the diagram is omitted when fewer than 3
+rejected elements with their reason codes. Ungrounded elements are then dropped; surviving
+messages, in order, are kept up to 40 while their participants fit within 10 (only participants a
+kept message uses are drawn); blocks are capped at 8; and the diagram is omitted when fewer than 3
 messages or 2 participants survive or no surviving message lies in a changed hunk. The host
 renders Mermaid from what survives, dropping Mermaid syntax from labels and escaping HTML
 delimiters; the model never supplies Mermaid.
@@ -423,7 +424,7 @@ delimiters; the model never supplies Mermaid.
 Unavailable reasons take precedence in order: `not_requested`, `incomplete_review`
 (cancellation or a source-integrity failure), `not_eligible` (no model call), `ungrounded`
 (the floor failed after repair), then `generation_failed` (no usable answer, an exhausted
-ledger, Mermaid over the bound or any other stage failure). A diagram never fails the review
+ledger, a captured-storage read failure, Mermaid over the bound or any other stage failure). A diagram never fails the review
 or changes its coverage, findings or terminal result. Local reports render it in a `mermaid` block.
 
 ### Assignment policy and work
