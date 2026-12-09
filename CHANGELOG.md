@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-12-09
+
 ### Added
 
 - **Opt-in `precompiled_context`, `prior_decisions`, and stateless `one_shot` fast path on `CommittedReviewRequest`:**
@@ -4265,7 +4267,8 @@ Initial release of Daydream - an automated code review and fix loop using the Cl
 - `rich` - Terminal UI components
 - `pyfiglet` - ASCII art header generation
 
-[unreleased]: https://github.com/existential-birds/daydream/compare/v0.48.0...HEAD
+[unreleased]: https://github.com/existential-birds/daydream/compare/v0.49.0...HEAD
+[0.49.0]: https://github.com/existential-birds/daydream/compare/v0.48.0...v0.49.0
 [0.48.0]: https://github.com/existential-birds/daydream/compare/v0.47.0...v0.48.0
 [0.47.0]: https://github.com/existential-birds/daydream/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/existential-birds/daydream/compare/v0.45.0...v0.46.0
