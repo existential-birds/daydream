@@ -36,7 +36,6 @@ from daydream.host_tools import HostTool, HostToolBinding, HostToolFatal, HostTo
 from daydream.json_utils import canonical_json
 from daydream.output_schema import strict_model_schema
 from daydream.prompt_budget import SanctionedInputUnavailable
-from daydream.repository_paths import git_observed_path_is_confined
 from daydream.review_admission import NO_CONTEXT, Attempt, Batch, ReviewTables, apply_claims, apply_verdicts, validate
 from daydream.review_stage_inputs import SourceResolver
 
@@ -62,6 +61,7 @@ CLAIMS_MAX_BYTES = 512 * 1024
 LARGEST_TOOL_RESULT_BYTES = 64 * 1024
 BATCH_OUTPUT_BYTES = 32 * 1024
 SYSTEM1_REJECTION_PREFIX = "system1_fast_rejected: "
+_SOURCE_CACHE_MAX_ENTRIES = 128
 
 
 def _key(uid: str, revision: int) -> str:
@@ -159,6 +159,8 @@ class Review(ReviewTables):
         self.provenance = ClaimProvenance()
         self.navigator = Navigator(self, historical or {})
         self._checking = threading.Lock()
+        self._source_lock = threading.Lock()
+        self._source_cache: dict[tuple[Side, str, str | None], str | None] = {}
 
     def check(self) -> None:
         """The complete input check, one worker thread at a time."""
@@ -166,12 +168,20 @@ class Review(ReviewTables):
             self.inputs.revalidate()
 
     def source_text(self, side: Side, path: str) -> str | None:
-        """Frozen UTF-8 regular blob text for a confined *path* on *side*, or ``None`` if unavailable."""
-        if side == "new" and not git_observed_path_is_confined(self.root, path):
-            return None
+        """Frozen UTF-8 regular blob text for *path* on *side* (cached per snapshot), or ``None`` if unavailable."""
+        key = (side, path, self.worktree_snapshot)
+        with self._source_lock:
+            if key in self._source_cache:
+                return self._source_cache[key]
         sources = SourceResolver(self.subject, self.root, {}, captured=self.inputs.captured,
                                  worktree_snapshot=self.worktree_snapshot)
-        return sources.read_utf8(side, path)
+        text = sources.read_utf8(side, path)
+        with self._source_lock:
+            if key not in self._source_cache:
+                if len(self._source_cache) >= _SOURCE_CACHE_MAX_ENTRIES:
+                    self._source_cache.pop(next(iter(self._source_cache)))
+                self._source_cache[key] = text
+        return text
 
     def undecided(self) -> list[str]:
         return [target_id for target_id in self.targets if target_id not in self.decisions]

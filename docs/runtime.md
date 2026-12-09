@@ -461,16 +461,20 @@ is binary (Git's `Binary files … differ`, with no text hunk) is decided by the
 triage and batching, deterministic non-behavioral classification
 ([`non_behavioral.py`](../daydream/non_behavioral.py)) evaluates each non-binary file once
 against frozen `old`/`new` blobs and decides provably non-behavioral diffs as
-`host_non_behavioral` (with `category`: `lockfile`, `snapshot`, `documentation` for
-non-agent/non-CI, non-test/fixture/snapshot `.md`/`.rst` files, or `ast_equivalent` for
+`host_non_behavioral` (with `category`: `lockfile`, `snapshot`, `documentation` for an
+explicit fail-closed allowlist of `.md`/`.rst` files — standard repository docs such as
+`README.md`/`CHANGELOG.md`/`CONTRIBUTING.md` or `docs/`/`doc/` files without agent or
+prompt stem prefixes, excluding test paths and any dot-prefixed, fixture, testdata,
+snapshot, golden, mock, prompt, or template directory — or `ast_equivalent` for
 supported tree-sitter languages when both blobs parse with zero syntax errors and their
 shape- and byte-preserving CSTs match after stripping only non-directive comments and line
 continuations). Security/deployment hard-deny paths (`HARD_DENY_GLOBS` in
-[`repository_paths.py`](../daydream/repository_paths.py)), agent/CI and
-test/fixture/snapshot/golden documentation files, `.mdx`, unknown or unparsable languages,
-syntax errors, directive/doc/linter/cgo comments, renames, copies, additions, deletions,
-non-regular or executable (`100755`) files, and mode changes always fail closed to normal
-review. `host_non_behavioral` targets carry up to four
+[`repository_paths.py`](../daydream/repository_paths.py)), non-allowlisted or
+agent/prompt/test/fixture/snapshot/golden documentation files, `.mdx`, unknown or
+unparsable languages, syntax errors, recognized
+directive/doc/linter/type-checker/formatter/cgo comments, renames, copies, additions,
+deletions, non-regular or executable (`100755`) files, and mode changes always fail
+closed to normal review. `host_non_behavioral` targets carry up to four
 of their assigned sources, are excluded from System 1 triage, batches and `scale`, and are
 named in the report. Review diffs
 show bytes that are not UTF-8 as U+FFFD, so such a file is reviewed as text; a supporting

@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
-    from daydream.committed_review_model import Claim, Settings
+    from daydream.committed_review_model import Claim, Settings, Side
     from daydream.first_message_context import Navigator
     from daydream.git.snapshot import IsolatedRepo
     from daydream.review_planning import ReviewProgram
@@ -536,6 +536,11 @@ def test_item_identities_survive_renumbering_and_name_their_sources() -> None:
     ("python", b"x = 1  # type: int\n", b"x = 1\n", False),
     ("python", b"x = 1  # pyright: ignore\n", b"x = 1\n", False),
     ("python", b"x = 1  # noqa: F401\n", b"x = 1\n", False),
+    ("python", b"x = 1  # pylint: disable=unused-variable\n", b"x = 1\n", False),
+    ("python", b"x = 1  # pyre-ignore\n", b"x = 1\n", False),
+    ("python", b"import os  # isort: skip\n", b"import os\n", False),
+    ("python", b"# fmt: off\nx = 1\n", b"x = 1\n", False),
+    ("javascript", b"// @flow\nexport const x = 1;\n", b"export const x = 1;\n", False),
     ("go", b"//go:build linux\npackage p\n", b"package p\n", False),
     ("go", b"package p\n//\t+build linux\nfunc f() {}\n", b"package p\n//\t+build darwin\nfunc f() {}\n", False),
     ("go", b'package p\n/* int add(int a, int b) { return a + b; } */\nimport "C"\n',
@@ -587,7 +592,7 @@ def _seed_mixed_non_behavioral_repo(repo: Path) -> tuple[str, str]:
         "AGENTS.md": "# Rules\nold\n", ".github/docs.md": "# CI\nold\n", "requirements.txt": "pkg==1.0\n",
         "exec_script.py": "RUN = 1\n", "chmod_me.py": "FLAG = 1\n",
         "renamed_old.py": "A = 1\nB = 2\nC = 3\nD = 4\nE = 5\n",
-        "deleted.md": "# Bye\n", "config.yaml": "k: 1\n", "broken.py": "OK = 1\n", "real.py": "WORK = 1\n",
+        "docs/deleted.md": "# Bye\n", "config.yaml": "k: 1\n", "broken.py": "OK = 1\n", "real.py": "WORK = 1\n",
     }
     write_and_stage(repo, base)
     git(repo, "update-index", "--chmod=+x", "exec_script.py")
@@ -602,7 +607,7 @@ def _seed_mixed_non_behavioral_repo(repo: Path) -> tuple[str, str]:
         "auth/login.py": "# comment\nTOKEN = 1\n", "secret/tokens.py": "# comment\nTOK = 1\n",
         "tests/fixtures/comment_snapshots/inline.md": "new snap\n", "fixtures/expected.md": "new exp\n",
         "AGENTS.md": "# Rules\nnew\n", ".github/docs.md": "# CI\nnew\n", "requirements.txt": "pkg==2.0\n",
-        "exec_script.py": "# ok\nRUN = 1\n", "chmod_me.py": "# ok\nFLAG = 1\n", "added.md": "# Added\n",
+        "exec_script.py": "# ok\nRUN = 1\n", "chmod_me.py": "# ok\nFLAG = 1\n", "docs/added.md": "# Added\n",
         "config.yaml": "k: 2\n", "broken.py": "def broken(:\n", "real.py": "WORK = 2\n",
     }
     write_and_stage(repo, feature)
@@ -611,11 +616,57 @@ def _seed_mixed_non_behavioral_repo(repo: Path) -> tuple[str, str]:
     git(repo, "mv", "renamed_old.py", "renamed_new.py")
     (repo / "renamed_new.py").write_text("# comment\nA = 1\nB = 2\nC = 3\nD = 4\nE = 5\n")
     git(repo, "add", "renamed_new.py")
-    git(repo, "rm", "deleted.md")
+    git(repo, "rm", "docs/deleted.md")
     return base_sha, commit(repo, "feature")
 
 
-async def test_detect_non_behavioral_and_plan_review_fail_closed(tmp_path: Path) -> None:
+def _assert_doc_allowlist_and_source_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify doc allowlist, nested secret/ fail-closed, live-symlink isolation and source_text caching."""
+    extra = tmp_path / "extra_fail_closed"
+    denied_docs = (
+        "GEMINI.md", "CLAUDE.local.md", "AGENTS.override.md", ".gemini/guide.md", ".gemini/README.md",
+        "docs/.hidden/guide.md", "docs/prompts/system.md", "docs/templates/guide.md", "docs/claude.local.md",
+        "docs/agents.override.md", "src/custom/oracle.md", "docs/test_guide.md", "tests/README.md",
+        "fixtures/README.md", "docs/testdata/golden.rst", "docs/snapshots/out.md", "docs/__snapshots__/out.md",
+        "docs/golden/out.md", "docs/fixture/doc.rst", "docs/__fixtures__/expected.md", "docs/test_data/out.md",
+        "docs/test-data/out.rst", "docs/snapshot/out.md", "docs/goldens/out.md", "docs/__mocks__/out.md",
+    )
+    allowed_docs = ("README.md", "CHANGELOG.md", "packages/sub/README.md", "doc/overview.rst")
+    extra_head = seed_feature_branch(
+        extra,
+        base={"pkg/secret/config.py": "K = 1\n", **dict.fromkeys((*allowed_docs, *denied_docs), "a\n")},
+        feature={"pkg/secret/config.py": "# note\nK = 1\n", **dict.fromkeys((*allowed_docs, *denied_docs), "b\n")},
+    )
+    extra_base = git(extra, "rev-parse", "main")
+    extra_cap = capture_source(extra, tmp_path / "extra_cap", base_sha=extra_base, head_sha=extra_head,
+                               local=False, exclude=[])
+    extra_diff = tmp_path / "extra.patch"
+    extra_diff.write_text(extra_cap.diff)
+    extra_inputs = StageInputs.capture(extra_diff, list(extra_cap.files), extra_cap)
+    extra_subj = analyzed_subject("committed", extra_head, extra_base, "0" * 64)
+    extra_dec = detect_non_behavioral_targets(extra_inputs, extra_cap.root, extra_subj)
+    assert {tid: dec.category for tid, dec in extra_dec.items()} == dict.fromkeys(allowed_docs, "documentation")
+    # A live-worktree symlink must not drop frozen Git blobs, and repeated lookups hit the per-review cache.
+    (tmp_path / "outside.txt").write_text("escape\n")
+    (extra / "README.md").unlink()
+    (extra / "README.md").symlink_to(tmp_path / "outside.txt")
+    symlink_review = Review(StageInputs.capture(extra_diff, ["README.md"], None), "run-sym", extra_subj, root=extra)
+    read_calls: list[tuple[str, str]] = []
+    orig_read = review_stage_inputs.SourceResolver.read_utf8
+
+    def _spy_read(self: review_stage_inputs.SourceResolver, side: Side, path: str) -> str | None:
+        read_calls.append((side, path))
+        return orig_read(self, side, path)
+
+    monkeypatch.setattr(review_stage_inputs.SourceResolver, "read_utf8", _spy_read)
+    assert symlink_review.source_text("new", "README.md") == "b\n"
+    assert symlink_review.source_text("new", "README.md") == "b\n"
+    assert read_calls == [("new", "README.md")]
+
+
+async def test_detect_non_behavioral_and_plan_review_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Eligible non-behavioral targets pre-skip and leave batches/scale; unsafe or ambiguous diffs fail closed."""
     repo = tmp_path / "repo"
     base_sha, head = _seed_mixed_non_behavioral_repo(repo)
@@ -625,7 +676,7 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(tmp_path: Path)
                         "README.md": "documentation", "docs/guide.md": "documentation"}
     fail_closed = {"auth/login.py", "secret/tokens.py", "tests/fixtures/comment_snapshots/inline.md",
                    "fixtures/expected.md", "AGENTS.md", ".github/docs.md", "docs/page.mdx", "requirements.txt",
-                   "exec_script.py", "chmod_me.py", "renamed_new.py", "added.md", "deleted.md", "config.yaml",
+                   "exec_script.py", "chmod_me.py", "renamed_new.py", "docs/added.md", "docs/deleted.md", "config.yaml",
                    "broken.py", "real.py"}
     assert ("rename from renamed_old.py" in captured.diff, "old mode 100644" in captured.diff,
             len(captured.diff.encode()) > 64 * 1024) == (True, True, True)
@@ -642,7 +693,7 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(tmp_path: Path)
     # Review.source_text reads frozen UTF-8 blobs and fails closed on absence or escape.
     assert (review.source_text("old", "fmt.py"), review.source_text("new", "fmt.py")) == (
         "VALUE = 1\n", "# reformat\nVALUE =   1\n")
-    assert (review.source_text("old", "added.md"), review.source_text("new", "deleted.md"),
+    assert (review.source_text("old", "docs/added.md"), review.source_text("new", "docs/deleted.md"),
             review.source_text("new", "../escape.py")) == (None, None, None)
     # Uncaptured subjects: LocalSubject and unfrozen WorktreeSubject fail closed; Committed/frozen Worktree work.
     uncaptured = StageInputs.capture(diff_path, ["fmt.py", "real.py"], None)
@@ -652,25 +703,7 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(tmp_path: Path)
     assert detect_non_behavioral_targets(uncaptured, repo, wt_subj) == {}
     assert list(detect_non_behavioral_targets(uncaptured, repo, wt_subj, worktree_snapshot=head)) == ["fmt.py"]
     assert list(detect_non_behavioral_targets(uncaptured, repo, review.subject)) == ["fmt.py"]
-    # Nested secret/ paths and fixture/testdata/snapshot/golden docs fail closed; ordinary docs still skip.
-    extra = tmp_path / "extra_fail_closed"
-    extra_docs = ("testdata/golden.rst", "pkg/snapshots/out.md", "pkg/__snapshots__/out.md", "pkg/golden/out.md",
-                  "fixture/doc.rst", "src/__fixtures__/expected.md", "test_data/out.md", "test-data/out.rst",
-                  "pkg/snapshot/out.md", "pkg/goldens/out.md", "pkg/__mocks__/out.md")
-    extra_head = seed_feature_branch(
-        extra,
-        base={"README.md": "a\n", "pkg/secret/config.py": "K = 1\n", **dict.fromkeys(extra_docs, "a\n")},
-        feature={"README.md": "b\n", "pkg/secret/config.py": "# note\nK = 1\n", **dict.fromkeys(extra_docs, "b\n")},
-    )
-    extra_base = git(extra, "rev-parse", "main")
-    extra_cap = capture_source(extra, tmp_path / "extra_cap", base_sha=extra_base, head_sha=extra_head,
-                               local=False, exclude=[])
-    extra_diff = tmp_path / "extra.patch"
-    extra_diff.write_text(extra_cap.diff)
-    extra_inputs = StageInputs.capture(extra_diff, list(extra_cap.files), extra_cap)
-    extra_dec = detect_non_behavioral_targets(extra_inputs, extra_cap.root,
-                                              analyzed_subject("committed", extra_head, extra_base, "0" * 64))
-    assert {tid: dec.category for tid, dec in extra_dec.items()} == {"README.md": "documentation"}
+    _assert_doc_allowlist_and_source_cache(tmp_path, monkeypatch)
 
 
 async def test_all_host_non_behavioral_review_seals_complete_v3_and_renders(

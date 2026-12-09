@@ -3,9 +3,11 @@
 A target is pre-skipped only when every diff block for its file is an in-place regular
 non-executable UTF-8 text modification (mode 100644, no renames, copies, adds, deletes,
 mode changes, binary patches, or NUL bytes) outside hard-denied paths and matches one of
-four explicit categories: lockfile, snapshot, non-agent/non-test/non-fixture
-documentation, or tree-sitter AST-equivalent formatting/comment-only source edits. Any
-error or ambiguity fails closed.
+four explicit categories: lockfile, snapshot, allowlisted documentation (standard repo
+doc files or non-agent/non-prompt ``docs/`` / ``doc/`` ``.md``/``.rst`` files outside
+test, dot-prefixed, fixture, snapshot, golden, mock, prompt, and template directories),
+or tree-sitter AST-equivalent formatting/comment-only source edits. Any error or
+ambiguity fails closed.
 """
 
 from __future__ import annotations
@@ -38,16 +40,18 @@ _COMMENT_NODES = frozenset({"comment", "line_comment", "block_comment"})
 # Interior CST nodes whose exact bytes (including internal whitespace/prefixes/escapes) are semantically significant.
 _VERBATIM_INTERIOR_NODES = frozenset({"string_content", "format_specifier", "raw_string_literal", "template_chars"})
 _PRAGMA_RE = re.compile(
-    r"type:\s*\S|pyright:|mypy:|ty:\s*ignore|noqa|nosec|eslint|biome-ignore|oxlint-disable|nolint|pragma:",
+    r"type:\s*\S|pyright:|mypy:|ty:\s*ignore|pylint:|pyre-|flake8:|isort:|fmt:|ruff:|bandit:|vulture:"
+    r"|noqa|nosec|nosonar|eslint|biome-ignore|oxlint-disable|prettier-ignore|stylelint-|tslint:"
+    r"|nolint|pragma:|coverage:|lcov|gcov|codecov|doctest:",
     re.IGNORECASE,
 )
 _PYTHON_CODING_RE = re.compile(r"coding[:=]\s*[-\w.]+")
 _GO_DIRECTIVE_RE = re.compile(r"^//(?:go:|line\b|export\b|\s*\+build\b)|^/\*line\b")
 _GO_MARKERS = ("#cgo", "#include", "#define", "#ifdef", "#pragma")
 _JS_MARKERS = (
-    "/// <reference", "/// <amd-", "@ts-", "@jsx", "@vite-ignore", "@__pure__", "#__pure__",
-    "@__no_side_effects__", "#__no_side_effects__", "@jest-environment", "@vitest-environment",
-    "/* global", "webpack", "istanbul", "c8 ", "v8 ",
+    "/// <reference", "/// <amd-", "@ts-", "@jsx", "@flow", "@noflow", "@generated", "@vite-ignore",
+    "@__pure__", "#__pure__", "@__no_side_effects__", "#__no_side_effects__", "/*#", "/*@",
+    "@jest-environment", "@vitest-environment", "/* global", "webpack", "istanbul", "c8 ", "v8 ",
 )
 _RUST_DOC_PREFIXES = ("///", "//!", "/*!")
 
@@ -60,14 +64,19 @@ _LOCKFILE_NAMES = frozenset({
     "poetry.lock", "Gemfile.lock", "composer.lock", "Pipfile.lock", "bun.lock",
 })
 _DOC_SUFFIXES = frozenset({".md", ".rst"})
+_STANDARD_DOC_NAMES = frozenset({
+    "readme.md", "readme.rst", "changelog.md", "changelog.rst", "changes.md", "history.md",
+    "contributing.md", "contributing.rst", "code_of_conduct.md", "license.md", "authors.md", "notice.md",
+})
+_DOC_ROOT_DIRS = frozenset({"docs", "doc"})
 _DOC_DENIED_DIRS = frozenset({
-    ".github", ".agents", ".claude", ".codex", ".pi", ".cursor",
     "fixtures", "fixture", "__fixtures__", "testdata", "test_data", "test-data",
-    "snapshots", "snapshot", "__snapshots__", "golden", "goldens", "__mocks__",
+    "snapshots", "snapshot", "__snapshots__", "golden", "goldens", "__mocks__", "prompts", "templates",
 })
-_DOC_DENIED_NAMES = frozenset({
-    "agents.md", "claude.md", "skill.md", "system.md", "append_system.md", "copilot-instructions.md",
-})
+_DOC_DENIED_STEM_PREFIXES = (
+    "agents", "claude", "gemini", "codex", "copilot", "cursor", "skill",
+    "system", "append_system", "prompt", "memory", "soul", "rules", "instructions",
+)
 
 _LOCKFILE_REASON = "deterministic lockfile diff (regular non-executable text)"
 _SNAPSHOT_REASON = "deterministic test snapshot diff (regular non-executable text)"
@@ -168,21 +177,29 @@ def _block_is_plain_modification(path: str, block: str) -> bool:
     return minus == [f"a/{path}"] and plus == [f"b/{path}"]
 
 
+def _is_allowed_doc(path: str, posix: PurePosixPath) -> bool:
+    if posix.suffix.lower() not in _DOC_SUFFIXES or is_test_path(path):
+        return False
+    parents = tuple(part.lower() for part in posix.parts[:-1])
+    if any(part.startswith(".") or part in _DOC_DENIED_DIRS for part in parents):
+        return False
+    if posix.name.lower() in _STANDARD_DOC_NAMES:
+        return True
+    return (
+        bool(parents)
+        and parents[0] in _DOC_ROOT_DIRS
+        and not posix.stem.lower().startswith(_DOC_DENIED_STEM_PREFIXES)
+    )
+
+
 def _static_category(path: str) -> tuple[NonBehavioralCategory, str] | None:
     posix = PurePosixPath(path)
     if posix.name in _LOCKFILE_NAMES:
         return "lockfile", _LOCKFILE_REASON
-    suffix_lower = posix.suffix.lower()
-    if suffix_lower == ".snap":
+    if posix.suffix.lower() == ".snap":
         return "snapshot", _SNAPSHOT_REASON
-    if suffix_lower in _DOC_SUFFIXES:
-        parent_dirs = {part.lower() for part in posix.parts[:-1]}
-        if (
-            not is_test_path(path)
-            and posix.name.lower() not in _DOC_DENIED_NAMES
-            and not (parent_dirs & _DOC_DENIED_DIRS)
-        ):
-            return "documentation", _DOC_REASON
+    if _is_allowed_doc(path, posix):
+        return "documentation", _DOC_REASON
     return None
 
 
