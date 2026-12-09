@@ -1,3 +1,3 @@
 """Automated code review, fixes, and test verification through configurable AI backends."""
 
-__version__ = "0.48.0"
+__version__ = "0.49.0"
