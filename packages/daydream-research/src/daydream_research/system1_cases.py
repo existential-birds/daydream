@@ -22,14 +22,19 @@ from daydream.system1_triage import (
 from daydream_research.store import LocalRecordStore
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from pathlib import Path
+
+_HOST_PRE_SKIP_STATUSES = frozenset({"host_binary", "host_non_behavioral"})
 
 
 class ShadowCase(StrictModel):
     """One replayable System 1 question: the live wire state, its ground truth, and data-side eligibility.
 
-    ``gateable`` is False for hard-denied target paths and for cross-assignment boundaries with
-    unfinished targets or recorded cross-batch import edges, which live gating never skips.
+    Host-pre-skipped target files (``host_binary`` and ``host_non_behavioral``) are omitted because
+    live System 1 target triage never receives them; ``gateable`` is False for hard-denied target
+    paths and for cross-assignment boundaries with unfinished targets or recorded cross-batch import
+    edges, which live gating never skips.
     """
 
     run_id: str
@@ -66,9 +71,39 @@ def _diff_blocks_by_file(diff_text: str) -> dict[str, str]:
     return {path: "".join(parts) for path, parts in blocks.items()}
 
 
-def _target_cases(run_id: str, diff_by_file: Mapping[str, str], confirmed_files: set[str]) -> list[ShadowCase]:
+def _target_file_map(sealed: Mapping[str, Any]) -> dict[str, str]:
+    return {
+        str(target["target_id"]): str(target["file"])
+        for target in _records(sealed.get("targets"))
+        if target.get("target_id") and target.get("file")
+    }
+
+
+def _host_pre_skipped_files(sealed: Mapping[str, Any]) -> set[str]:
+    """Files whose every recorded target decision was host-pre-skipped before System 1 triage."""
+    decisions = sealed.get("decisions")
+    if not isinstance(decisions, Mapping):
+        return set()
+    target_file = _target_file_map(sealed)
+    statuses_by_file: dict[str, set[object]] = {}
+    for target_id, decision in decisions.items():
+        status = decision.get("status") if isinstance(decision, Mapping) else None
+        statuses_by_file.setdefault(target_file.get(str(target_id), str(target_id)), set()).add(status)
+    return {path for path, statuses in statuses_by_file.items() if statuses <= _HOST_PRE_SKIP_STATUSES}
+
+
+def _target_cases(
+    run_id: str,
+    diff_by_file: Mapping[str, str],
+    confirmed_files: set[str],
+    *,
+    excluded_files: Collection[str] = frozenset(),
+) -> list[ShadowCase]:
+    """Build System 1 target shadow cases, excluding binary and host-pre-skipped files."""
     cases: list[ShadowCase] = []
     for path, block in sorted(diff_by_file.items()):
+        if path in excluded_files:
+            continue
         lines = block.splitlines()
         if any(ln.startswith("Binary files ") for ln in lines) and not any(ln.startswith("@@ ") for ln in lines):
             continue
@@ -100,8 +135,7 @@ def _cross_case(run_id: str, sealed: Mapping[str, Any], diff_by_file: Mapping[st
     """Replay the decomposed run's discovery batches as the live PR-level cross-assignment state."""
     attempts = _records(sealed.get("attempts"))
     attempt_kind = {str(a.get("attempt_id")): str(a.get("kind")) for a in attempts}
-    targets = _records(sealed.get("targets"))
-    target_file = {str(t["target_id"]): str(t["file"]) for t in targets if t.get("target_id") and t.get("file")}
+    target_file = _target_file_map(sealed)
     batch_files = [
         list(dict.fromkeys(target_file.get(str(tid), str(tid)) for tid in (a.get("targets") or [])))
         for a in attempts
@@ -173,7 +207,9 @@ def _load_run(run_dir: Path) -> ShadowDataset:
     decomposed = ((sealed.get("settings") or {}).get("assignment_policy") or {}).get("decomposed")
     return ShadowDataset(
         run_ids=(run_id,),
-        targets=tuple(_target_cases(run_id, diff_by_file, confirmed_files)),
+        targets=tuple(
+            _target_cases(run_id, diff_by_file, confirmed_files, excluded_files=_host_pre_skipped_files(sealed))
+        ),
         claims=tuple(_claim_cases(run_id, _records(sealed.get("claims")), diff_by_file)),
         cross_assignments=(_cross_case(run_id, sealed, diff_by_file),) if decomposed else (),
     )

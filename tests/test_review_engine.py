@@ -577,7 +577,9 @@ def _seed_mixed_non_behavioral_repo(repo: Path) -> tuple[str, str]:
     init_repo(repo)
     base: dict[str, str | bytes] = {
         "fmt.py": "VALUE = 1\n", "uv.lock": "version = 1\n", "tests/ui.snap": "snap-1\n",
-        "docs/guide.md": "# Guide\nold\n", "docs/page.mdx": "# Page\n<Btn />\n", "auth/login.py": "TOKEN = 1\n",
+        "README.md": "# App\nold\n", "docs/guide.md": "# Guide\nold\n", "docs/page.mdx": "# Page\n<Btn />\n",
+        "auth/login.py": "TOKEN = 1\n", "secret/tokens.py": "TOK = 1\n",
+        "tests/fixtures/comment_snapshots/inline.md": "old snap\n", "fixtures/expected.md": "old exp\n",
         "AGENTS.md": "# Rules\nold\n", ".github/docs.md": "# CI\nold\n", "requirements.txt": "pkg==1.0\n",
         "exec_script.py": "RUN = 1\n", "chmod_me.py": "FLAG = 1\n",
         "renamed_old.py": "A = 1\nB = 2\nC = 3\nD = 4\nE = 5\n",
@@ -591,8 +593,10 @@ def _seed_mixed_non_behavioral_repo(repo: Path) -> tuple[str, str]:
     big_lock = "".join(f"pkg_{i:04d} = '{'x' * 55}'\n" for i in range(1100))  # >64 KiB & >1000 lines if not skipped
     feature: dict[str, str | bytes] = {
         "fmt.py": "# reformat\nVALUE =   1\n", "uv.lock": big_lock, "tests/ui.snap": "snap-2\n",
-        "docs/guide.md": "# Guide\nnew\n", "docs/page.mdx": "# Page\n<Btn onClick={run} />\n",
-        "auth/login.py": "# comment\nTOKEN = 1\n",
+        "README.md": "# App\nnew\n", "docs/guide.md": "# Guide\nnew\n",
+        "docs/page.mdx": "# Page\n<Btn onClick={run} />\n",
+        "auth/login.py": "# comment\nTOKEN = 1\n", "secret/tokens.py": "# comment\nTOK = 1\n",
+        "tests/fixtures/comment_snapshots/inline.md": "new snap\n", "fixtures/expected.md": "new exp\n",
         "AGENTS.md": "# Rules\nnew\n", ".github/docs.md": "# CI\nnew\n", "requirements.txt": "pkg==2.0\n",
         "exec_script.py": "# ok\nRUN = 1\n", "chmod_me.py": "# ok\nFLAG = 1\n", "added.md": "# Added\n",
         "config.yaml": "k: 2\n", "broken.py": "def broken(:\n", "real.py": "WORK = 2\n",
@@ -614,8 +618,9 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(tmp_path: Path)
     program, captured, diff_path, diff_key = await _plan_captured(tmp_path, repo, base_sha, head)
     review, settings = program.review, program.settings
     expected_skipped = {"fmt.py": "ast_equivalent", "part:000001": "lockfile", "tests/ui.snap": "snapshot",
-                        "docs/guide.md": "documentation"}
-    fail_closed = {"auth/login.py", "AGENTS.md", ".github/docs.md", "docs/page.mdx", "requirements.txt",
+                        "README.md": "documentation", "docs/guide.md": "documentation"}
+    fail_closed = {"auth/login.py", "secret/tokens.py", "tests/fixtures/comment_snapshots/inline.md",
+                   "fixtures/expected.md", "AGENTS.md", ".github/docs.md", "docs/page.mdx", "requirements.txt",
                    "exec_script.py", "chmod_me.py", "renamed_new.py", "added.md", "deleted.md", "config.yaml",
                    "broken.py", "real.py"}
     assert ("rename from renamed_old.py" in captured.diff, "old mode 100644" in captured.diff,
@@ -643,6 +648,26 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(tmp_path: Path)
     assert detect_non_behavioral_targets(uncaptured, repo, wt_subj) == {}
     assert list(detect_non_behavioral_targets(uncaptured, repo, wt_subj, worktree_snapshot=head)) == ["fmt.py"]
     assert list(detect_non_behavioral_targets(uncaptured, repo, review.subject)) == ["fmt.py"]
+    # Nested secret/ paths and fixture/testdata/snapshot/golden docs fail closed; ordinary docs still skip.
+    extra = tmp_path / "extra_fail_closed"
+    extra_head = seed_feature_branch(
+        extra,
+        base={"README.md": "a\n", "pkg/secret/config.py": "K = 1\n", "testdata/golden.rst": "a\n",
+              "pkg/snapshots/out.md": "a\n", "pkg/__snapshots__/out.md": "a\n", "pkg/golden/out.md": "a\n",
+              "fixture/doc.rst": "a\n"},
+        feature={"README.md": "b\n", "pkg/secret/config.py": "# note\nK = 1\n", "testdata/golden.rst": "b\n",
+                 "pkg/snapshots/out.md": "b\n", "pkg/__snapshots__/out.md": "b\n", "pkg/golden/out.md": "b\n",
+                 "fixture/doc.rst": "b\n"},
+    )
+    extra_base = git(extra, "rev-parse", "main")
+    extra_cap = capture_source(extra, tmp_path / "extra_cap", base_sha=extra_base, head_sha=extra_head,
+                               local=False, exclude=[])
+    extra_diff = tmp_path / "extra.patch"
+    extra_diff.write_text(extra_cap.diff)
+    extra_inputs = StageInputs.capture(extra_diff, list(extra_cap.files), extra_cap)
+    extra_dec = detect_non_behavioral_targets(extra_inputs, extra_cap.root,
+                                              analyzed_subject("committed", extra_head, extra_base, "0" * 64))
+    assert {tid: dec.category for tid, dec in extra_dec.items()} == {"README.md": "documentation"}
 
 
 async def test_all_host_non_behavioral_review_seals_complete_v3_and_renders(

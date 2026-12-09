@@ -3,8 +3,9 @@
 A target is pre-skipped only when every diff block for its file is an in-place regular
 non-executable UTF-8 text modification (mode 100644, no renames, copies, adds, deletes,
 mode changes, binary patches, or NUL bytes) outside hard-denied paths and matches one of
-four explicit categories: lockfile, snapshot, non-agent documentation, or tree-sitter
-AST-equivalent formatting/comment-only source edits. Any error or ambiguity fails closed.
+four explicit categories: lockfile, snapshot, non-agent/non-test/non-fixture
+documentation, or tree-sitter AST-equivalent formatting/comment-only source edits. Any
+error or ambiguity fails closed.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from typing import TYPE_CHECKING
 from daydream.committed_review_model import MAX_REFS, HostNonBehavioralDecision, NonBehavioralCategory, SourceRef
 from daydream.diff_parser import iter_diff_blocks, unquote_git_path
 from daydream.git.models import GitError, TextSource
-from daydream.repository_paths import path_is_hard_denied
+from daydream.repository_paths import is_test_path, path_is_hard_denied
 from daydream.review_stage_inputs import SourceResolver, _UnfrozenWorktree
 from daydream.tree_sitter_index import LANGUAGE_BY_SUFFIX, file_index
 
@@ -59,7 +60,10 @@ _LOCKFILE_NAMES = frozenset({
     "poetry.lock", "Gemfile.lock", "composer.lock", "Pipfile.lock", "bun.lock",
 })
 _DOC_SUFFIXES = frozenset({".md", ".rst"})
-_DOC_DENIED_DIRS = frozenset({".github", ".agents", ".claude", ".codex", ".pi", ".cursor"})
+_DOC_DENIED_DIRS = frozenset({
+    ".github", ".agents", ".claude", ".codex", ".pi", ".cursor",
+    "fixtures", "fixture", "testdata", "snapshots", "__snapshots__", "golden",
+})
 _DOC_DENIED_NAMES = frozenset({
     "agents.md", "claude.md", "skill.md", "system.md", "append_system.md", "copilot-instructions.md",
 })
@@ -172,7 +176,11 @@ def _static_category(path: str) -> tuple[NonBehavioralCategory, str] | None:
         return "snapshot", _SNAPSHOT_REASON
     if suffix_lower in _DOC_SUFFIXES:
         parent_dirs = {part.lower() for part in posix.parts[:-1]}
-        if posix.name.lower() not in _DOC_DENIED_NAMES and not (parent_dirs & _DOC_DENIED_DIRS):
+        if (
+            not is_test_path(path)
+            and posix.name.lower() not in _DOC_DENIED_NAMES
+            and not (parent_dirs & _DOC_DENIED_DIRS)
+        ):
             return "documentation", _DOC_REASON
     return None
 

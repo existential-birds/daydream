@@ -195,6 +195,39 @@ def _rewrite_review(run_dir: Path, **changes: object) -> None:
     review_path.write_text(json.dumps({**json.loads(review_path.read_text(encoding="utf-8")), **changes}))
 
 
+def _seed_preskipped_run(run_dir: Path) -> Path:
+    (run_dir / "deep").mkdir(parents=True, exist_ok=True)
+    files = ("README.md", "bin_only.dat", "fmt.py", "mixed.py", "s1_skip.py", "src/billing.py")
+    diff = "".join(f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1,1 +1,1 @@\n-a\n+b\n" for p in files)
+    (run_dir / "diff.patch").write_text(diff, encoding="utf-8")
+    sealed = {
+        "run_id": "run-preskip",
+        "targets": [
+            {"target_id": "part:000001", "file": "fmt.py"},
+            {"target_id": "part:000002", "file": "fmt.py"},
+            {"target_id": "part:000003", "file": "mixed.py"},
+            {"target_id": "part:000004", "file": "mixed.py"},
+            {"target_id": "src/billing.py", "file": "src/billing.py"},
+        ],
+        "decisions": {
+            "README.md": {"status": "host_non_behavioral", "category": "documentation"},
+            "bin_only.dat": {"status": "host_binary"},
+            "part:000001": {"status": "host_non_behavioral", "category": "ast_equivalent"},
+            "part:000002": {"status": "host_non_behavioral", "category": "ast_equivalent"},
+            "part:000003": {"status": "host_non_behavioral", "category": "ast_equivalent"},
+            "part:000004": {"status": "reviewed", "reason": ""},
+            "s1_skip.py": {"status": "system1_skipped"},
+            "src/billing.py": {"status": "reviewed", "reason": ""},
+        },
+        "claims": [],
+        "findings": [],
+        "attempts": [],
+        "settings": {"assignment_policy": {"decomposed": False}},
+    }
+    (run_dir / "deep" / "committed-review.json").write_text(json.dumps(sealed), encoding="utf-8")
+    return run_dir
+
+
 def test_shadow_inputs_load_from_archives_snapshots_and_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -228,6 +261,9 @@ def test_shadow_inputs_load_from_archives_snapshots_and_cli(
     )
     cross = load_shadow_cases_from_runs([tmp_path / "inelig"]).cross_assignments
     assert [(c.run_id, c.positive, c.gateable) for c in cross] == [("edged", False, False), ("unfin", False, False)]
+    # Host-pre-skipped files (host_non_behavioral/host_binary) are omitted; mixed, reviewed and S1-skipped files stay.
+    preskipped = load_shadow_cases_from_runs([_seed_preskipped_run(tmp_path / "preskip")]).targets
+    assert [c.state["path"] for c in preskipped] == ["mixed.py", "s1_skip.py", "src/billing.py"]
 
     store = LocalRecordStore(tmp_path / "store")
     rec = projection_run("store-run-1", dispositions=("accepted",))

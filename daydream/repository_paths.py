@@ -34,8 +34,8 @@ _TEST_DIRECTORY_NAMES = {"__tests__", "spec", "specs", "test", "tests"}
 # Security- and deployment-critical paths that automated skippers must never pre-skip (matched lowercase).
 HARD_DENY_GLOBS: tuple[str, ...] = (
     "**/auth/**", "**/authentication/**", "**/authorization/**", "**/oauth/**", "**/jwt/**", "**/rbac/**",
-    "**/acl/**", "**/crypto/**", "**/cryptography/**", "**/security/**", "**/secret*", "**/secrets/**",
-    "**/permissions/**", ".github/workflows/**", "**/dockerfile*", "**/migrations/**", "**/*.sql",
+    "**/acl/**", "**/crypto/**", "**/cryptography/**", "**/security/**", "**/secret*", "**/secret/**",
+    "**/secrets/**", "**/permissions/**", ".github/workflows/**", "**/dockerfile*", "**/migrations/**", "**/*.sql",
     "**/terraform/**", "**/*.tf", "**/k8s/**", "**/helm/**",
 )
 

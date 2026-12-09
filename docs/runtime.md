@@ -22,12 +22,14 @@ carry this terminal result, and a findings envelope refuses a `local` or `worktr
 revision instead of relabeling it as a committed PR. Unsupported schemas are rejected.
 
 Completion requires positive evidence for every required phase: every planned target
-holds a covered decision (`reviewed`, or a host binary or System 1 decision), a
-cross-assignment that was required ran and was accepted without a stop (or was recorded
-as a host no-op), and every claim is settled by a fresh-context verdict with nothing
-pending (a System 1 fast rejection also settles a claim). Valid unfinished work is `incomplete`; the analysis is `failed` when the
-projection is invalid or the review retained no evidence at all (no claim and every
-target `not_reviewed`). A finding's `file` is a path of the captured change,
+holds a covered decision (`reviewed`, `host_binary`, `host_non_behavioral`, or
+`system1_skipped`), a cross-assignment that was required ran and was accepted without a
+stop (or was recorded as a host no-op), and every claim is settled by a fresh-context
+verdict with nothing pending (a System 1 fast rejection also settles a claim). Valid
+unfinished work is `incomplete`; the analysis is `failed` when the projection is invalid
+or the review retained no model-review evidence for its reviewable targets (no claim, no
+`reviewed` target, and at least one target `not_reviewed`, recording `coverage_unknown`).
+A finding's `file` is a path of the captured change,
 so the projection check confines it as a Git-observed path (no absolute path, empty,
 `.` or `..` component, NUL or symlinked parent) and accepts any legal Git name, such as
 `[slug]` or `$userId`; the model-path grammar applies only to paths a model writes. One
@@ -460,14 +462,15 @@ triage and batching, deterministic non-behavioral classification
 ([`non_behavioral.py`](../daydream/non_behavioral.py)) evaluates each non-binary file once
 against frozen `old`/`new` blobs and decides provably non-behavioral diffs as
 `host_non_behavioral` (with `category`: `lockfile`, `snapshot`, `documentation` for
-non-agent/non-CI `.md`/`.rst` files, or `ast_equivalent` for supported tree-sitter
-languages when both blobs parse with zero syntax errors and their shape- and
-byte-preserving CSTs match after stripping only non-directive comments and line
+non-agent/non-CI, non-test/fixture/snapshot `.md`/`.rst` files, or `ast_equivalent` for
+supported tree-sitter languages when both blobs parse with zero syntax errors and their
+shape- and byte-preserving CSTs match after stripping only non-directive comments and line
 continuations). Security/deployment hard-deny paths (`HARD_DENY_GLOBS` in
-[`repository_paths.py`](../daydream/repository_paths.py)), agent/CI documentation files,
-`.mdx`, unknown or unparsable languages, syntax errors, directive/doc/linter/cgo comments,
-renames, copies, additions, deletions, non-regular or executable (`100755`) files, and mode
-changes always fail closed to normal review. `host_non_behavioral` targets carry up to four
+[`repository_paths.py`](../daydream/repository_paths.py)), agent/CI and
+test/fixture/snapshot/golden documentation files, `.mdx`, unknown or unparsable languages,
+syntax errors, directive/doc/linter/cgo comments, renames, copies, additions, deletions,
+non-regular or executable (`100755`) files, and mode changes always fail closed to normal
+review. `host_non_behavioral` targets carry up to four
 of their assigned sources, are excluded from System 1 triage, batches and `scale`, and are
 named in the report. Review diffs
 show bytes that are not UTF-8 as U+FFFD, so such a file is reviewed as text; a supporting
