@@ -570,15 +570,16 @@ is strictly lazy (`daydream/backends/__init__.py` never imports it and `httpx` l
 execute) and requires an `https` or loopback `http` endpoint with no embedded credentials,
 query, or fragment. A dispatch uses `OneShotHttpBackend` only when it is a non-incremental
 single-batch `discovery` (`config.discovery=True`, `supply=True`, at most `<= 16` and
-`max_discovery_targets` targets, diff bytes within `max_discovery_bytes`, and no
-`path_is_hard_denied` file) or a non-incremental `challenge` (`config.challenge=True`,
-`1..16` assigned claims, all pre-inlined with no `omitted_claims` marker). The one-shot
-request sends one strict `json_schema` completion with zero tools and
-`ONE_SHOT_SEARCH_GUIDANCE`, recording `daydream.run.v6` evidence (`RequestEvent`,
-`UsageEvent`, `ToolStartEvent`/`ToolResultEvent`, `DiagnosticEvent`, `TurnEndEvent`,
-`ResultEvent`). Returning a non-null `need_more_context` object or a rejected/unparsable HTTP
-response leaves undecided work unaccepted (partial submissions retain admitted items and
-release only undecided targets/claims), records
+`max_discovery_targets` targets, diff bytes within `max_discovery_bytes`, and no current or
+pre-rename (`diff_old_paths`) `path_is_hard_denied` file) or a non-incremental `challenge`
+(`config.challenge=True`, `1..16` assigned claims, all pre-inlined with no `omitted_claims`
+marker). The one-shot request sends one strict `json_schema` completion with zero tools and
+`ONE_SHOT_SEARCH_GUIDANCE`, streaming the HTTP response body up to
+`ONE_SHOT_MAX_RESPONSE_BYTES` (512 KiB) and recording `daydream.run.v6` evidence
+(`RequestEvent`, `UsageEvent`, `ToolStartEvent`/`ToolResultEvent`, `DiagnosticEvent`,
+`TurnEndEvent`, `ResultEvent`). Returning a non-null `need_more_context` object or a
+rejected/oversized/unparsable HTTP response leaves undecided work unaccepted (partial
+submissions retain admitted items and release only undecided targets/claims), records
 `AttemptRecord(route="one_shot_escalated", stop=None)`, and escalates inline to the
 multi-turn backend within the remaining batch allocation without failing completeness; tool-
 and wall-budget exhaustion, interruption, captured-source integrity failures, and

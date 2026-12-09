@@ -132,16 +132,24 @@ def _claim_cases(run_id: str, claims: Sequence[Mapping[str, Any]], diff_by_file:
     return cases
 
 
+def _discovery_batches(attempts: Sequence[Mapping[str, Any]], target_file: Mapping[str, str]) -> list[list[str]]:
+    seen_targets: set[str] = set()
+    batch_files: list[list[str]] = []
+    for attempt in attempts:
+        if attempt.get("kind") != "discovery":
+            continue
+        new_targets = [str(tid) for tid in (attempt.get("targets") or []) if str(tid) not in seen_targets]
+        if new_targets:
+            seen_targets.update(new_targets)
+            batch_files.append(list(dict.fromkeys(target_file.get(tid, tid) for tid in new_targets)))
+    return batch_files
+
+
 def _cross_case(run_id: str, sealed: Mapping[str, Any], diff_by_file: Mapping[str, str]) -> ShadowCase:
     """Replay the decomposed run's discovery batches as the live PR-level cross-assignment state."""
     attempts = _records(sealed.get("attempts"))
     attempt_kind = {str(a.get("attempt_id")): str(a.get("kind")) for a in attempts}
-    target_file = _target_file_map(sealed)
-    batch_files = [
-        list(dict.fromkeys(target_file.get(str(tid), str(tid)) for tid in (a.get("targets") or [])))
-        for a in attempts
-        if a.get("kind") == "discovery" and a.get("route") != "one_shot_escalated"
-    ]
+    batch_files = _discovery_batches(attempts, _target_file_map(sealed))
     batch_excerpts = [
         truncate_utf8_to_budget(
             "\n".join(diff_by_file[f] for f in files if f in diff_by_file), CROSS_SUMMARY_DIFF_PER_BATCH_BYTES

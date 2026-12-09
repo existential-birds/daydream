@@ -1,8 +1,7 @@
 """Stateless one-shot OpenAI-compatible HTTP backend for single-turn committed review (#2114).
 
-Sends one ``POST /chat/completions`` request with strict ``json_schema`` output and zero tools.
-When context is missing, the model returns ``need_more_context`` instead of guessing, leaving the
-host-tool binding unaccepted so the scheduler escalates cleanly without installing partial state.
+Sends one ``POST /chat/completions`` request with strict ``json_schema`` output and zero tools;
+``need_more_context`` leaves host-tool admission unaccepted so the scheduler escalates cleanly.
 Strictly lazy: ``daydream/backends/__init__.py`` never imports it and ``httpx`` loads on execute.
 """
 
@@ -44,16 +43,16 @@ if TYPE_CHECKING:
     from daydream.host_tool_state import JsonObject
 
 __all__ = [
-    "ONE_SHOT_SCHEMAS", "ONE_SHOT_SEARCH_GUIDANCE", "ContextNeed", "OneShotChallengeSubmission",
-    "OneShotConfig", "OneShotDiscoverySubmission", "OneShotHttpBackend",
+    "ONE_SHOT_MAX_RESPONSE_BYTES", "ONE_SHOT_SCHEMAS", "ONE_SHOT_SEARCH_GUIDANCE", "ContextNeed",
+    "OneShotChallengeSubmission", "OneShotConfig", "OneShotDiscoverySubmission", "OneShotHttpBackend",
 ]
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _JSON_DICT: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
+ONE_SHOT_MAX_RESPONSE_BYTES = 512 * 1024
 ONE_SHOT_SEARCH_GUIDANCE = (
-    "One-shot review mode: no shell or file-read tools are attached. Use only the supplied diff "
-    "and verified context blocks; if essential context is missing, return need_more_context "
-    "instead of guessing."
+    "One-shot review mode: no shell or file-read tools are attached. Use only the supplied diff and verified "
+    "context blocks; if essential context is missing, return need_more_context instead of guessing."
 )
 
 
@@ -82,8 +81,7 @@ def _validate_endpoint_url(endpoint_url: object) -> None:
         raise ValueError("one-shot endpoint_url must not embed credentials")
     if parsed.query or parsed.fragment or "?" in endpoint_url or "#" in endpoint_url:
         raise ValueError("one-shot endpoint_url must not include query or fragment")
-    host = parsed.hostname
-    if not host:
+    if not (host := parsed.hostname):
         raise ValueError("one-shot endpoint_url requires a non-empty hostname")
     if parsed.scheme != "https" and not (parsed.scheme == "http" and host.lower() in _LOOPBACK_HOSTS):
         raise ValueError("one-shot endpoint_url must use https or loopback http (localhost, 127.0.0.1, ::1)")
@@ -143,17 +141,13 @@ class OneShotConfig(_OneShotTransport):
         """Return explicit ``api_key`` if non-empty, else ``env[api_key_env]`` when set, else ``None``."""
         if self.api_key:
             return self.api_key
-        if self.api_key_env is not None:
-            return (os.environ if env is None else env).get(self.api_key_env) or None
-        return None
+        return ((os.environ if env is None else env).get(self.api_key_env) or None) if self.api_key_env else None
 
     def bind_identity(self) -> dict[str, object]:
         """Sanitized endpoint identity (scheme, host, port, path only), model and provider — never credentials."""
         parsed = urlsplit(self.endpoint_url)
         host = parsed.hostname or ""
-        netloc = f"[{host}]" if ":" in host else host
-        if parsed.port is not None:
-            netloc = f"{netloc}:{parsed.port}"
+        netloc = (f"[{host}]" if ":" in host else host) + ("" if parsed.port is None else f":{parsed.port}")
         return {"endpoint_url": urlunsplit((parsed.scheme, netloc, parsed.path, "", "")),
                 "model": self.model, "provider": self.provider}
 
@@ -184,8 +178,7 @@ def _nonneg_int(value: object) -> int | None:
 
 
 def _nested_int(mapping: dict[str, object], outer: str, inner: str) -> int | None:
-    sub = mapping.get(outer)
-    return _nonneg_int(sub.get(inner)) if isinstance(sub, dict) else None
+    return _nonneg_int(sub.get(inner)) if isinstance(sub := mapping.get(outer), dict) else None
 
 
 def _reject_json_constant(token: str) -> object:
@@ -196,22 +189,18 @@ def _extract_choice(payload: dict[str, object]) -> tuple[str | None, str | None]
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None, None
-    first = choices[0]
-    raw_finish = first.get("finish_reason")
-    finish_reason = raw_finish if isinstance(raw_finish, str) and raw_finish else None
-    message = first.get("message")
+    raw_finish, message = choices[0].get("finish_reason"), choices[0].get("message")
     content = message.get("content") if isinstance(message, dict) else None
-    return (content if isinstance(content, str) else None), finish_reason
+    finish = raw_finish if isinstance(raw_finish, str) and raw_finish else None
+    return (content if isinstance(content, str) else None), finish
 
 
 def _parse_submission(content: str, schema: JsonObject) -> OneShotDiscoverySubmission | OneShotChallengeSubmission:
-    decoded = json.loads(content, parse_constant=_reject_json_constant)
-    if not isinstance(decoded, dict):
+    if not isinstance(json.loads(content, parse_constant=_reject_json_constant), dict):
         raise TypeError("one-shot structured response must be a JSON object")
     props = schema.get("properties")
-    is_challenge = isinstance(props, dict) and "verdicts" in props
-    model = OneShotChallengeSubmission if is_challenge else OneShotDiscoverySubmission
-    return model.model_validate_json(content)
+    cls = OneShotChallengeSubmission if isinstance(props, dict) and "verdicts" in props else OneShotDiscoverySubmission
+    return cls.model_validate_json(content)
 
 
 def _estimate_cost(model: str, response_model: object, usage: core.TokenUsage,
@@ -220,13 +209,36 @@ def _estimate_cost(model: str, response_model: object, usage: core.TokenUsage,
         return None
     prices = effective_prices(env)
     candidates = (model, response_model) if isinstance(response_model, str) else (model,)
-    for candidate in candidates:
-        cost = compute_cost_from_totals(candidate, total_input_tokens=usage.input_tokens,
-                                        cached_input_tokens=usage.cached_tokens or 0,
-                                        output_tokens=usage.output_tokens, prices=prices)
-        if cost is not None:
-            return cost
-    return None
+    return next((c for name in candidates if (c := compute_cost_from_totals(
+        name, total_input_tokens=usage.input_tokens, cached_input_tokens=usage.cached_tokens or 0,
+        output_tokens=usage.output_tokens, prices=prices)) is not None), None)
+
+
+def _borrow_transport(transport: httpx.AsyncBaseTransport) -> httpx.AsyncBaseTransport:
+    import httpx  # noqa: PLC0415 -- keep httpx lazy until one-shot execution
+
+    class _BorrowedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return await transport.handle_async_request(request)
+        async def aclose(self) -> None:
+            return None
+    return _BorrowedTransport()
+
+
+async def _read_bounded_body(response: httpx.Response) -> bytes | str:
+    if response.status_code != 200:
+        return f"HTTP {response.status_code}"
+    too_large = f"Response exceeds {ONE_SHOT_MAX_RESPONSE_BYTES} byte limit"
+    if (raw_len := response.headers.get("content-length")) is not None:
+        with suppress(ValueError):
+            if int(raw_len) > ONE_SHOT_MAX_RESPONSE_BYTES:
+                return too_large
+    buf = bytearray()
+    async for chunk in response.aiter_bytes():
+        buf.extend(chunk)
+        if len(buf) > ONE_SHOT_MAX_RESPONSE_BYTES:
+            return too_large
+    return bytes(buf)
 
 
 class OneShotHttpBackend:
@@ -235,9 +247,8 @@ class OneShotHttpBackend:
     input_transport = core.InputTransport.DIFF_REFERENCE
 
     def __init__(self, config: OneShotConfig, *, env: Mapping[str, str] | None = None) -> None:
-        self._config = config
+        self._config, self.model = config, config.model
         self._env = None if env is None else MappingProxyType(dict(env))
-        self.model = config.model
         self.capabilities = core.BackendCapabilities(
             host_tools=True, review_instructions=True, search_guidance=ONE_SHOT_SEARCH_GUIDANCE,
             retry=RetryPolicy(attempts=0, base_delay_s=0.0, max_delay_s=0.0),
@@ -250,8 +261,7 @@ class OneShotHttpBackend:
 
     async def cancel(self) -> None:
         """Close every active HTTP client cleanly."""
-        clients = list(self._active_clients)
-        self._active_clients.clear()
+        clients, self._active_clients = list(self._active_clients), set()
         for client in clients:
             with suppress(Exception):
                 await client.aclose()
@@ -284,16 +294,14 @@ class OneShotHttpBackend:
         return headers
 
     def _usage_event(self, payload: dict[str, object], msg_id: str) -> core.UsageEvent | None:
-        raw_usage = payload.get("usage")
-        if not isinstance(raw_usage, dict):
+        if not isinstance(raw := payload.get("usage"), dict):
             return None
-        counts = (_nonneg_int(raw_usage.get("prompt_tokens")), _nonneg_int(raw_usage.get("completion_tokens")),
-                  _nested_int(raw_usage, "prompt_tokens_details", "cached_tokens"),
-                  _nested_int(raw_usage, "completion_tokens_details", "reasoning_tokens"))
-        if all(value is None for value in counts):
+        in_t, out_t = _nonneg_int(raw.get("prompt_tokens")), _nonneg_int(raw.get("completion_tokens"))
+        cached = _nested_int(raw, "prompt_tokens_details", "cached_tokens")
+        reason = _nested_int(raw, "completion_tokens_details", "reasoning_tokens")
+        if in_t is out_t is cached is reason is None:
             return None
-        usage = core.TokenUsage(input_tokens=counts[0], output_tokens=counts[1],
-                                cached_tokens=counts[2], reasoning_tokens=counts[3])
+        usage = core.TokenUsage(input_tokens=in_t, output_tokens=out_t, cached_tokens=cached, reasoning_tokens=reason)
         cost = _estimate_cost(self.model, payload.get("model"), usage, self._env)
         return core.UsageEvent(scope="total", usage=usage, cost_usd=cost,
                                cost_source="estimated" if cost is not None else None,
@@ -305,89 +313,86 @@ class OneShotHttpBackend:
     ) -> list[core.AgentEvent]:
         binding.native_settled = True
         provider = self._config.provider
-        return [
-            *([] if diagnostic is None else [diagnostic]),
-            core.TurnEndEvent(message_id=msg_id, finish_reason=finish_reason, model_name=self.model,
-                              provider_name=provider, duration_ms=duration_ms),
-            core.ResultEvent(structured_output=structured_output, continuation=None, model_name=self.model,
-                             provider_name=provider, finish_reason=finish_reason,
-                             duration_ms=duration_ms, duration_api_ms=duration_ms),
-        ]
+        return [*([] if diagnostic is None else [diagnostic]),
+                core.TurnEndEvent(message_id=msg_id, finish_reason=finish_reason, model_name=self.model,
+                                  provider_name=provider, duration_ms=duration_ms),
+                core.ResultEvent(structured_output=structured_output, continuation=None, model_name=self.model,
+                                 provider_name=provider, finish_reason=finish_reason,
+                                 duration_ms=duration_ms, duration_api_ms=duration_ms)]
 
     async def _post_completion(
         self, request: core.AgentRequest, schema: JsonObject, binding: HostToolBinding, api_key: str | None
-    ) -> tuple[dict[str, object] | None, str | None, float]:
+    ) -> tuple[dict[str, object] | str, float]:
         import httpx  # noqa: PLC0415 -- keep httpx lazy until one-shot execution
 
         remaining_s = binding.deadline - clock.monotonic()
         if remaining_s <= 0:
-            raise binding.fail(
-                HostToolFatal("Host-tool absolute deadline expired", code="deadline_expired", preacceptance=True))
+            raise binding.fail(HostToolFatal(
+                "Host-tool absolute deadline expired", code="deadline_expired", preacceptance=True))
         body: dict[str, object] = {
             "model": self.model, "temperature": 0,
             "messages": [{"role": "system", "content": request.instructions or ""},
                          {"role": "user", "content": request.prompt}],
-            "response_format": {"type": "json_schema", "json_schema": {
-                "name": "structured_output", "strict": True, "schema": schema}},
+            "response_format": {"type": "json_schema",
+                                "json_schema": {"name": "structured_output", "strict": True, "schema": schema}},
         }
-        client = httpx.AsyncClient(transport=self._config.transport, timeout=min(self._config.timeout_s, remaining_s))
+        transport = None if self._config.transport is None else _borrow_transport(self._config.transport)
+        client = httpx.AsyncClient(transport=transport, timeout=min(self._config.timeout_s, remaining_s))
         self._active_clients.add(client)
         started_ns = time.monotonic_ns()
         try:
-            response = await client.post(self._endpoint_url(), json=body, headers=self._request_headers(api_key))
+            async with client.stream("POST", self._endpoint_url(), json=body,
+                                     headers=self._request_headers(api_key)) as response:
+                raw = await _read_bounded_body(response)
         except httpx.HTTPError as exc:
             if isinstance(exc, httpx.TimeoutException) and clock.monotonic() >= binding.deadline:
                 raise binding.fail(HostToolFatal(
                     "Host-tool absolute deadline expired", code="deadline_expired", preacceptance=True)) from exc
-            elapsed = (time.monotonic_ns() - started_ns) / 1_000_000
-            return None, self._safe_error(f"{type(exc).__name__}: {exc}", api_key), elapsed
+            raw = f"{type(exc).__name__}: {exc}"
         finally:
             self._active_clients.discard(client)
             with anyio.CancelScope(shield=True), suppress(Exception):
                 await client.aclose()
         elapsed = (time.monotonic_ns() - started_ns) / 1_000_000
-        if response.status_code != 200:
-            return None, self._safe_error(f"HTTP {response.status_code}", api_key), elapsed
+        if isinstance(raw, str):
+            return self._safe_error(raw, api_key), elapsed
         try:
-            return _JSON_DICT.validate_json(response.content), None, elapsed
+            return _JSON_DICT.validate_json(raw), elapsed
         except ValidationError as exc:
-            return None, self._safe_error(f"Invalid JSON response: {exc}", api_key), elapsed
+            return self._safe_error(f"Invalid JSON response: {exc}", api_key), elapsed
 
     async def _admit_submission(
-        self, binding: HostToolBinding, submission_payload: JsonObject, *,
-        msg_id: str, finish_reason: str | None, duration_ms: float,
+        self, binding: HostToolBinding, submission_payload: JsonObject, *, msg_id: str,
+        finish_reason: str | None, duration_ms: float,
     ) -> AsyncGenerator[core.AgentEvent]:
         if binding.validate is not None:
             try:
                 await anyio.to_thread.run_sync(binding.validate)
-            except HostToolFatal as exc:
-                raise binding.fail(exc) from exc
             except Exception as exc:
-                raise binding.fail(HostToolFatal(
-                    "Captured review input is unavailable", code="input_unavailable", preacceptance=True)) from exc
+                fatal = exc if isinstance(exc, HostToolFatal) else HostToolFatal(
+                    "Captured review input is unavailable", code="input_unavailable", preacceptance=True)
+                raise binding.fail(fatal) from exc
             binding.validated = True
         call_id = f"oneshot:{uuid.uuid4().hex[:16]}"
         yield core.ToolStartEvent(id=call_id, name=NATIVE_SUBMIT, input=submission_payload)
+        admitted: JsonObject | None = None
+        diag: core.DiagnosticEvent | None = None
         try:
             binding.admit(call_id, NATIVE_SUBMIT, submission_payload, terminal=True)
             admitted = binding.submit(call_id, submission_payload)
         except (HostToolRejected, ValidationError) as exc:
             yield core.ToolResultEvent(id=call_id, output=str(exc), is_error=True)
             diag = core.DiagnosticEvent(code="one_shot_rejected", message=str(exc))
-            for ev in self._terminal_events(binding, msg_id=msg_id, finish_reason=finish_reason,
-                                            duration_ms=duration_ms, diagnostic=diag):
-                yield ev
-            return
+        else:
+            yield core.ToolResultEvent(id=call_id, output=canonical_json(admitted), is_error=False)
         finally:
             binding.validated = False
-        yield core.ToolResultEvent(id=call_id, output=canonical_json(admitted), is_error=False)
-        for ev in self._terminal_events(binding, msg_id=msg_id, finish_reason=finish_reason,
-                                        duration_ms=duration_ms, structured_output=admitted):
+        for ev in self._terminal_events(binding, msg_id=msg_id, finish_reason=finish_reason, duration_ms=duration_ms,
+                                        structured_output=admitted, diagnostic=diag):
             yield ev
 
-    def _decode_payload(
-        self, payload: dict[str, object], schema: JsonObject, *, api_key: str | None
-    ) -> tuple[JsonObject | None, core.DiagnosticEvent | None, str | None]:
+    def _decode_payload(self, payload: dict[str, object], schema: JsonObject, *, api_key: str | None
+                        ) -> tuple[JsonObject | None, core.DiagnosticEvent | None, str | None]:
         content, finish_reason = _extract_choice(payload)
         if content is None:
             return None, core.DiagnosticEvent(code="one_shot_http_error",
@@ -398,15 +403,13 @@ class OneShotHttpBackend:
             return None, core.DiagnosticEvent(code="one_shot_invalid_output",
                                               message=self._safe_error(str(exc), api_key)), finish_reason
         if (need := parsed.need_more_context) is not None:
-            diag = core.DiagnosticEvent(code="one_shot_escalated", message=need.reason,
-                                        metadata={"paths": list(need.paths), "symbols": list(need.symbols)})
-            return None, diag, finish_reason
+            return None, core.DiagnosticEvent(
+                code="one_shot_escalated", message=need.reason,
+                metadata={"paths": list(need.paths), "symbols": list(need.symbols)}), finish_reason
         return parsed.model_dump(mode="json", exclude={"need_more_context"}), None, finish_reason
 
-    async def _handle_payload(
-        self, payload: dict[str, object], schema: JsonObject, binding: HostToolBinding, *,
-        api_key: str | None, duration_ms: float,
-    ) -> AsyncGenerator[core.AgentEvent]:
+    async def _handle_payload(self, payload: dict[str, object], schema: JsonObject, binding: HostToolBinding, *,
+                              api_key: str | None, duration_ms: float) -> AsyncGenerator[core.AgentEvent]:
         msg_id = raw_id if isinstance(raw_id := payload.get("id"), str) else ""
         if (usage_event := self._usage_event(payload, msg_id)) is not None:
             yield usage_event
@@ -416,14 +419,12 @@ class OneShotHttpBackend:
                                             duration_ms=duration_ms, diagnostic=diag):
                 yield ev
             return
-        async for ev in self._admit_submission(
-            binding, submission, msg_id=msg_id, finish_reason=finish_reason, duration_ms=duration_ms
-        ):
+        async for ev in self._admit_submission(binding, submission, msg_id=msg_id, finish_reason=finish_reason,
+                                               duration_ms=duration_ms):
             yield ev
 
-    async def _execute(
-        self, request: core.AgentRequest, binding: HostToolBinding, schema: JsonObject
-    ) -> AsyncGenerator[core.AgentEvent]:
+    async def _execute(self, request: core.AgentRequest, binding: HostToolBinding, schema: JsonObject
+                       ) -> AsyncGenerator[core.AgentEvent]:
         if (lifecycle := current_lifecycle()) is not None:
             lifecycle.activate("one_shot_http")
         binding.prompt_bytes = len(f"{request.instructions or ''}{request.prompt}".encode())
@@ -431,18 +432,17 @@ class OneShotHttpBackend:
             prompt=request.prompt, system_prompt=request.instructions, model_name=self.model,
             provider_name=self._config.provider, output_schema=schema,
             controls=core.RequestControls(backend="one_shot_http", read_only=True, persist_session=False,
-                                          tool_count=0, native_schema=True, host_tools=True),
-        )
+                                          tool_count=0, native_schema=True, host_tools=True))
         api_key = self._config.resolve_api_key(self._env)
         async with binding.attempt(HostToolEndpoint) as endpoint:
             endpoint.ready = True
-            payload, error_msg, duration_ms = await self._post_completion(request, schema, binding, api_key)
-            if payload is None:
-                diag = core.DiagnosticEvent(code="one_shot_http_error",
-                                            message=error_msg or "One-shot HTTP request failed")
-                for ev in self._terminal_events(binding, msg_id="", finish_reason="error",
-                                                duration_ms=duration_ms, diagnostic=diag):
+            result, duration_ms = await self._post_completion(request, schema, binding, api_key)
+            if isinstance(result, str):
+                for ev in self._terminal_events(
+                    binding, msg_id="", finish_reason="error", duration_ms=duration_ms,
+                    diagnostic=core.DiagnosticEvent(code="one_shot_http_error", message=result),
+                ):
                     yield ev
                 return
-            async for ev in self._handle_payload(payload, schema, binding, api_key=api_key, duration_ms=duration_ms):
+            async for ev in self._handle_payload(result, schema, binding, api_key=api_key, duration_ms=duration_ms):
                 yield ev

@@ -378,12 +378,14 @@ def test_open_claims_block_target_file_and_one_hop_neighbors(
             "caller.py": "import mid\nC = mid.M\n",
             "other.py": "O = 1\n",
             "split.py": f"TOP = 1\n{middle}BOT = 1\n",
+            "split_caller.py": "import split\nS = split.TOP\n",
         },
         feature={
             "mid.py": "import dep\nM = dep.D + 1\n",
             "caller.py": "import mid\nC = mid.M + 1\n",
             "other.py": "O = 2\n",
             "split.py": f"TOP = 2\n{middle}BOT = 2\n",
+            "split_caller.py": "import split\nS = split.TOP + 1\n",
         },
     )
     base_sha = git(repo, "rev-parse", "main")
@@ -393,45 +395,36 @@ def test_open_claims_block_target_file_and_one_hop_neighbors(
     )
     split_ids = sorted(tid for tid, key in keys.items() if key.file == "split.py")
     assert len(split_ids) == 2
-    assert {"mid.py", "caller.py", "other.py"} <= set(keys)
+    assert {"mid.py", "caller.py", "other.py", "split_caller.py"} <= set(keys)
 
-    # 1. Open claim on one hunk target_id blocks only that hunk target.
-    res_target = verify_prior_decisions(
-        _prior_from_keys(keys, open_claim_targets=frozenset({split_ids[0]})),
-        snap.inputs, snap.graph, graph_complete=snap.graph_complete, profile_digest=_PROFILE_A,
-        operator_sha256=None, root=snap.captured.root, subject=snap.subject,
-    )
-    assert split_ids[0] not in res_target.admitted
-    assert {split_ids[1], "mid.py", "caller.py", "other.py"} <= set(res_target.admitted)
+    def _verify(
+        *, open_files: frozenset[str] = frozenset(), open_targets: frozenset[str] = frozenset(),
+    ) -> set[str]:
+        return set(verify_prior_decisions(
+            _prior_from_keys(keys, open_claim_files=open_files, open_claim_targets=open_targets),
+            snap.inputs, snap.graph, graph_complete=snap.graph_complete, profile_digest=_PROFILE_A,
+            operator_sha256=None, root=snap.captured.root, subject=snap.subject,
+        ).admitted)
 
-    # 2. Open claim on mid.py blocks mid.py AND its 1-hop importer caller.py.
-    res_file = verify_prior_decisions(
-        _prior_from_keys(keys, open_claim_files=frozenset({"mid.py"})),
-        snap.inputs, snap.graph, graph_complete=snap.graph_complete, profile_digest=_PROFILE_A,
-        operator_sha256=None, root=snap.captured.root, subject=snap.subject,
-    )
-    assert "mid.py" not in res_file.admitted
-    assert "caller.py" not in res_file.admitted
-    assert "other.py" in res_file.admitted
+    # 1. Open claim on one HunkTarget ID (open_claim_targets only) blocks that hunk AND its 1-hop importer.
+    admitted_hunk = _verify(open_targets=frozenset({split_ids[0]}))
+    assert not ({split_ids[0], "split_caller.py"} & admitted_hunk)
+    assert {split_ids[1], "mid.py", "caller.py", "other.py"} <= admitted_hunk
 
-    # 3. Open claim on unchanged imported file dep.py blocks mid.py (1-hop), but not caller.py (2-hop) or other.py.
-    res_imported = verify_prior_decisions(
-        _prior_from_keys(keys, open_claim_files=frozenset({"dep.py"})),
-        snap.inputs, snap.graph, graph_complete=snap.graph_complete, profile_digest=_PROFILE_A,
-        operator_sha256=None, root=snap.captured.root, subject=snap.subject,
-    )
-    assert "mid.py" not in res_imported.admitted
-    assert {"caller.py", "other.py"} <= set(res_imported.admitted)
+    # 2. Open claim on mid.py (via files OR targets only) blocks mid.py AND its 1-hop importer caller.py.
+    for admitted_mid in (_verify(open_files=frozenset({"mid.py"})), _verify(open_targets=frozenset({"mid.py"}))):
+        assert not ({"mid.py", "caller.py"} & admitted_mid)
+        assert {"other.py", "split_caller.py"} <= admitted_mid
+
+    # 3. Open claim on unchanged imported dep.py (via files OR targets only) blocks mid.py (1-hop), not caller.py.
+    for admitted_dep in (_verify(open_files=frozenset({"dep.py"})), _verify(open_targets=frozenset({"dep.py"}))):
+        assert "mid.py" not in admitted_dep
+        assert {"caller.py", "other.py", "split_caller.py"} <= admitted_dep
 
     # 4. Open claim on importer caller.py blocks caller.py AND mid.py (its imported 1-hop neighbor).
-    res_importer = verify_prior_decisions(
-        _prior_from_keys(keys, open_claim_files=frozenset({"caller.py"})),
-        snap.inputs, snap.graph, graph_complete=snap.graph_complete, profile_digest=_PROFILE_A,
-        operator_sha256=None, root=snap.captured.root, subject=snap.subject,
-    )
-    assert "caller.py" not in res_importer.admitted
-    assert "mid.py" not in res_importer.admitted
-    assert "other.py" in res_importer.admitted
+    admitted_imp = _verify(open_files=frozenset({"caller.py"}))
+    assert not ({"caller.py", "mid.py"} & admitted_imp)
+    assert "other.py" in admitted_imp
 
 
 def test_hard_denied_paths_fail_closed_even_with_exact_hashes(tmp_path: Path) -> None:

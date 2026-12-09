@@ -103,7 +103,7 @@ def _seed_archived_run(run_dir: Path, *, run_id: str, decomposed: bool = True) -
         "attempts": [
             {"attempt_id": "attempt:0", "kind": "discovery", "route": "one_shot_escalated",
              "targets": ["README.md", "src/billing.py#0"]},
-            {"attempt_id": "attempt:1", "kind": "discovery", "targets": ["README.md", "src/billing.py#0"]},
+            {"attempt_id": "attempt:1", "kind": "discovery", "targets": ["src/billing.py#0"]},
             {"attempt_id": "attempt:cross", "kind": "cross_assignment", "targets": []},
         ],
         "settings": {"assignment_policy": {"decomposed": decomposed}},
@@ -262,7 +262,9 @@ def test_shadow_inputs_load_from_archives_snapshots_and_cli(
     assert dataset.run_ids == ("run-1", "run-2")
     # Binary blocks are skipped; hard-denied auth paths load but are never gateable.
     assert (len(dataset.targets), sum(not t.gateable for t in dataset.targets), len(dataset.claims)) == (6, 2, 4)
-    assert [(c.positive, c.gateable, len(c.state["batches"])) for c in dataset.cross_assignments] == [(True, True, 1)]
+    assert [
+        (c.positive, c.gateable, [batch["files"] for batch in c.state["batches"]]) for c in dataset.cross_assignments
+    ] == [(True, True, [["README.md", "src/billing.py"]])]
 
     # Unfinished targets or recorded cross-batch import edges make a cross-assignment boundary ungateable.
     unfinished = _seed_archived_run(tmp_path / "inelig" / "unfin", run_id="unfin")

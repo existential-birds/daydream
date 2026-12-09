@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import anyio
 
 from daydream.committed_review_model import HostCachedUnchangedDecision, Settings, section
+from daydream.diff_parser import diff_old_paths
 from daydream.first_message_context import preinlined_claim_blocks
 from daydream.host_tools import HostToolBinding, HostToolFatal
 from daydream.repository_paths import path_is_hard_denied
@@ -186,13 +187,19 @@ def validate_one_shot_config(config: object) -> OneShotConfig | None:
     return config
 
 
+def _target_hard_denied(review: Review, target_id: str) -> bool:
+    return path_is_hard_denied(review.targets[target_id].file) or any(
+        path_is_hard_denied(old_path) for old_path in diff_old_paths(review.inputs.diffs[target_id])
+    )
+
+
 def _discovery_eligible(config: OneShotConfig, attempt: Attempt, review: Review, *, supply: bool) -> bool:
     if not (config.discovery and supply) or not 0 < len(attempt.targets) <= config.max_discovery_targets:
         return False
     total_bytes = sum(len(review.inputs.diffs[target_id].encode()) for target_id in attempt.targets)
     if total_bytes > config.max_discovery_bytes:
         return False
-    return not any(path_is_hard_denied(review.targets[target_id].file) for target_id in attempt.targets)
+    return not any(_target_hard_denied(review, target_id) for target_id in attempt.targets)
 
 
 def is_one_shot_eligible(

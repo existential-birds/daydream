@@ -13,6 +13,7 @@ import pytest
 from daydream import clock
 from daydream.backends import AgentRequest, DiagnosticEvent, HostToolOutput, JsonOutput, UsageEvent
 from daydream.backends.openai_compat import (
+    ONE_SHOT_MAX_RESPONSE_BYTES,
     ONE_SHOT_SCHEMAS,
     ONE_SHOT_SEARCH_GUIDANCE,
     OneShotConfig,
@@ -40,9 +41,10 @@ from daydream.review_oneshot import (
 from daydream.review_result import analyzed_subject
 from daydream.review_stage_inputs import StageInputs
 from tests.harness.fake_clock import FakeClock
-from tests.harness.git_helpers import git, seed_feature_branch
+from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from daydream.host_tool_state import JsonObject
@@ -63,6 +65,16 @@ def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     return FakeClock(monotonic_value=100.0).install(monkeypatch)
 
 
+def _review_from_repo(repo: Path, work_dir: Path) -> tuple[Review, Path]:
+    base_sha, head = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
+    captured = capture_source(repo, work_dir / "captured", base_sha=base_sha, head_sha=head, local=False, exclude=[])
+    diff_path = work_dir / "diff.patch"
+    diff_path.write_text(captured.diff, encoding="utf-8")
+    inputs = StageInputs.capture(diff_path, captured.files, captured)
+    subject = analyzed_subject("committed", head, base_sha, hashlib.sha256(captured.diff.encode()).hexdigest())
+    return Review(inputs, "run-oneshot", subject, root=captured.root), diff_path
+
+
 def _make_review(
     tmp_path: Path,
     base: dict[str, str | bytes] | None = None,
@@ -70,13 +82,56 @@ def _make_review(
 ) -> tuple[Review, Path]:
     repo = tmp_path / "subject"
     seed_feature_branch(repo, base=base or BASE, feature=feature or FEATURE)
-    base_sha, head = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
-    captured = capture_source(repo, tmp_path / "captured", base_sha=base_sha, head_sha=head, local=False, exclude=[])
-    diff_path = tmp_path / "diff.patch"
-    diff_path.write_text(captured.diff, encoding="utf-8")
-    inputs = StageInputs.capture(diff_path, captured.files, captured)
-    subject = analyzed_subject("committed", head, base_sha, hashlib.sha256(captured.diff.encode()).hexdigest())
-    return Review(inputs, "run-oneshot", subject, root=captured.root), diff_path
+    return _review_from_repo(repo, tmp_path)
+
+
+def _make_renamed_review(tmp_path: Path, old_path: str, new_path: str, content: str) -> Review:
+    repo = tmp_path / "subject"
+    init_repo(repo)
+    write_and_stage(repo, old_path, content)
+    commit(repo, "base")
+    git(repo, "checkout", "-b", "feature")
+    git(repo, "mv", old_path, new_path)
+    commit(repo, "rename")
+    review, _ = _review_from_repo(repo, tmp_path)
+    return review
+
+
+class _ReusableTransport(httpx.AsyncBaseTransport):
+    def __init__(self, handler: Callable[[httpx.Request], httpx.Response]) -> None:
+        self._handler = handler
+        self.closed = False
+        self.calls = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self.closed:
+            raise RuntimeError("shared transport was closed")
+        self.calls += 1
+        return self._handler(request)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _UnreadStream(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.read_started = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self.read_started = True
+        yield b"x" * 16
+
+
+class _OversizedStream(httpx.AsyncByteStream):
+    def __init__(self, total_chunks: int = 20, chunk_size: int = 64 * 1024) -> None:
+        self._total_chunks = total_chunks
+        self._chunk_size = chunk_size
+        self.chunks_yielded = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for _ in range(self._total_chunks):
+            self.chunks_yielded += 1
+            yield b"a" * self._chunk_size
 
 
 def _source(review: Review, file: str, side: str = "new") -> str:
@@ -233,13 +288,18 @@ async def test_eligibility_gates_for_discovery_challenge_and_other_kinds(tmp_pat
         )
         review.close(other_id)
 
-    # Hard-denied security path fails discovery eligibility
+    # Hard-denied security paths (current and pre-rename) fail discovery eligibility
     auth_review, _ = _make_review(
         tmp_path / "auth", base={"auth/login.py": "OK = True\n"}, feature={"auth/login.py": "OK = False\n"}
     )
     (auth_id,) = auth_review.plan("discovery", [("auth/login.py",)])
     assert not is_one_shot_eligible(
         cfg, auth_review.attempts[auth_id], auth_review, supply=True, incremental=False, has_omitted_claims=False
+    )
+    rename_review = _make_renamed_review(tmp_path / "rename_auth", "auth/login.py", "plain.py", "OK = True\n")
+    (rename_id,) = rename_review.plan("discovery", [("plain.py",)])
+    assert not is_one_shot_eligible(
+        cfg, rename_review.attempts[rename_id], rename_review, supply=True, incremental=False, has_omitted_claims=False
     )
 
     # Challenge eligibility requires challenge=True, non-empty claims, and zero omitted claims
@@ -359,52 +419,56 @@ async def test_discovery_one_shot_direct_admission_records_evidence_and_provenan
 async def test_challenge_one_shot_direct_admission_judges_fresh(tmp_path: Path) -> None:
     review, _ = _make_review(tmp_path)
     (disc_id,) = review.plan("discovery", [("api.py", "caller.py")])
-    disc_cfg = _config(
-        httpx.MockTransport(
-            lambda _req: _chat_response({
+
+    def _shared_handler(req: httpx.Request) -> httpx.Response:
+        schema_props = json.loads(req.content)["response_format"]["json_schema"]["schema"]["properties"]
+        if "verdicts" not in schema_props:
+            return _chat_response({
                 "targets": _reviewed("api.py", "caller.py"),
                 "claims": [_claim_payload(review)],
                 "need_more_context": None,
             })
-        ),
-        endpoint_url="https://api.example.com/v1/chat/completions",
-    )
+        claim = next(iter(review.claims.values()))
+        return _chat_response({
+            "verdicts": [{
+                "uid": claim.uid,
+                "revision": claim.revision,
+                "verdict": "confirmed",
+                "duplicate_of": None,
+                "grounds": "Verified division by zero in caller.py against api.py.",
+                "evidence_refs": [],
+            }],
+            "claims": [],
+            "need_more_context": None,
+        })
+
+    # Reusing one caller-supplied transport across consecutive attempts on the same OneShotConfig must not close it.
+    transport = _ReusableTransport(_shared_handler)
+    shared_cfg = _config(transport, endpoint_url="https://api.example.com/v1/chat/completions")
     disc_out = await run_one_shot_attempt(
-        disc_cfg, review, review.attempts[disc_id],
+        shared_cfg, review, review.attempts[disc_id],
         instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
     )
     assert disc_out.settled is True
+    assert transport.closed is False
     claim = next(iter(review.claims.values()))
 
     (chal_id,) = review.plan("challenge", claims=[{claim.uid: claim.revision}])
     assert chal_id != claim.revised_by
-    chal_cfg = _config(
-        httpx.MockTransport(
-            lambda _req: _chat_response({
-                "verdicts": [{
-                    "uid": claim.uid,
-                    "revision": claim.revision,
-                    "verdict": "confirmed",
-                    "duplicate_of": None,
-                    "grounds": "Verified division by zero in caller.py against api.py.",
-                    "evidence_refs": [],
-                }],
-                "claims": [],
-                "need_more_context": None,
-            })
-        )
-    )
     chal_out = await run_one_shot_attempt(
-        chal_cfg, review, review.attempts[chal_id],
+        shared_cfg, review, review.attempts[chal_id],
         instructions="Challenge.", prompt="Verify claim.", budget=_budget(), reserves={},
     )
 
     assert chal_out == OneShotOutcome(settled=True, escalate=False, reason=None, stop=None)
+    assert (transport.closed, transport.calls) == (False, 2)
     judged = review.claims[claim.uid]
     assert judged.disposition == "confirmed"
     assert judged.judged_fresh() is True
     assert isinstance(review.log[-1], AttemptRecord)
     assert (review.log[-1].route, review.log[-1].accepted) == ("one_shot", True)
+    await transport.aclose()
+    assert transport.closed is True
 
 
 async def test_need_more_context_escalation_is_atomic_for_discovery_and_challenge(tmp_path: Path) -> None:
@@ -497,11 +561,18 @@ async def test_operational_and_domain_failures_fail_open_to_escalation(tmp_path:
     def _read_timeout(req: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out before wall deadline", request=req)
 
+    unread_stream = _UnreadStream()
+    oversized_stream = _OversizedStream()
+
     cases = (
         ("http_500", lambda _req: httpx.Response(500, text="server error sk-test-secret-123456")),
         ("connect_error", _connect_error),
         ("read_timeout", _read_timeout),
-        ("non_json_body", lambda _req: httpx.Response(200, content=b"<html>502</html>")),
+        ("oversized_content_length", lambda _req: httpx.Response(
+            200, headers={"Content-Length": str(ONE_SHOT_MAX_RESPONSE_BYTES + 1)}, stream=unread_stream)),
+        ("oversized_stream", lambda _req: httpx.Response(200, stream=oversized_stream)),
+        ("non_json_body", lambda _req: httpx.Response(
+            200, content=b"<html>502</html>", headers={"Content-Length": "invalid"})),
         ("empty_choices", lambda _req: httpx.Response(200, json={"id": "x", "choices": [], "usage": {}})),
         ("missing_content", lambda _req: httpx.Response(200, json={"id": "x", "choices": [{"message": {}}]})),
         ("malformed_json", lambda _req: _chat_response("{not valid json")),
@@ -535,6 +606,8 @@ async def test_operational_and_domain_failures_fail_open_to_escalation(tmp_path:
         assert (review.log[-1].route, review.log[-1].accepted, review.log[-1].stop) == (
             "one_shot_escalated", False, None
         )
+    assert unread_stream.read_started is False
+    assert 1 <= oversized_stream.chunks_yielded < 20
 
     # CR/LF headers are refused; opaque api_key and bare bearer tokens in headers are scrubbed from diagnostics.
     with pytest.raises(ValueError, match="headers"):

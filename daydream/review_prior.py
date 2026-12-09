@@ -264,11 +264,20 @@ def _unique_prior_targets(targets: tuple[PriorTargetDecision, ...]) -> dict[str,
     return by_id
 
 
+def _open_neighbor_files(prior: PriorReviewDecisions, inputs: StageInputs) -> frozenset[str]:
+    return (
+        prior.open_claim_files
+        | prior.open_claim_targets
+        | {target.file for target in inputs.targets if target.target_id in prior.open_claim_targets}
+    )
+
+
 def _is_blocked_target(
     target: ReviewTarget,
     prior: PriorReviewDecisions,
     already_decided: Collection[str],
     neighbors: frozenset[str] | None,
+    open_neighbor_files: frozenset[str],
     old_paths: Collection[str] = (),
 ) -> bool:
     return (
@@ -279,7 +288,7 @@ def _is_blocked_target(
         or target.file in prior.open_claim_files
         or target.target_id in prior.open_claim_targets
         or neighbors is None
-        or bool(neighbors & prior.open_claim_files)
+        or bool(neighbors & open_neighbor_files)
     )
 
 
@@ -357,11 +366,14 @@ def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verificati
         inputs, graph, graph_complete=graph_complete, root=root, subject=subject, worktree_snapshot=worktree_snapshot,
     )
     diff_by_file = _diff_by_file(inputs)
+    open_neighbor_files = _open_neighbor_files(prior, inputs)
     admitted: dict[str, HostCachedUnchangedDecision] = {}
     for target in inputs.targets:
         key = keys.get(target.target_id)
         old_paths = diff_old_paths(diff_by_file.get(target.file, ""))
-        if _is_blocked_target(target, prior, already_decided, None if key is None else key.neighbors, old_paths):
+        if _is_blocked_target(
+            target, prior, already_decided, None if key is None else key.neighbors, open_neighbor_files, old_paths,
+        ):
             continue
         decision = _match_prior_decision(
             target,
