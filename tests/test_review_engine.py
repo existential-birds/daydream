@@ -644,8 +644,10 @@ def _assert_doc_allowlist_and_source_cache(tmp_path: Path, monkeypatch: pytest.M
     allowed_docs = ("README.md", "CHANGELOG.md", "packages/sub/README.md", "doc/overview.rst")
     extra_head = seed_feature_branch(
         extra,
-        base={"pkg/secret/config.py": "K = 1\n", **dict.fromkeys((*allowed_docs, *denied_docs), "a\n")},
-        feature={"pkg/secret/config.py": "# note\nK = 1\n", **dict.fromkeys((*allowed_docs, *denied_docs), "b\n")},
+        base={"auth.py": "A = 1\n", "pkg/secret/config.py": "K = 1\n",
+              **dict.fromkeys((*allowed_docs, *denied_docs), "a\n")},
+        feature={"auth.py": "# note\nA = 1\n", "pkg/secret/config.py": "# note\nK = 1\n",
+                 **dict.fromkeys((*allowed_docs, *denied_docs), "b\n")},
     )
     extra_base = git(extra, "rev-parse", "main")
     extra_cap = capture_source(extra, tmp_path / "extra_cap", base_sha=extra_base, head_sha=extra_head,

@@ -267,8 +267,10 @@ async def test_injection_guard_fails_closed(guard: dict[str, Any], *, flagged: b
     *((p, True) for p in ("src/auth/login.py", "auth/tokens.py", "services\\crypto\\sign.py",
                           ".github/workflows/release.yml", "Dockerfile", "deploy/Dockerfile.prod",
                           "db/migrations/0042_init.sql", "infra/main.tf", "k8s/deployment.yaml", "./secrets/keys.json",
-                          "secret/tokens.py", "pkg/secret/config.py", "/./src/Auth/x.py", "", "./")),
-    *((p, False) for p in ("README.md", "daydream/ui/panel.py", "tests/test_pricing.py", "docs/runtime.md")),
+                          "secret/tokens.py", "pkg/secret/config.py", "auth.py", "src/jwt.ts", "crypto.go",
+                          "security.py", "permissions.py", "src/auth_middleware.py", "/./src/Auth/x.py", "", "./")),
+    *((p, False) for p in ("README.md", "AUTHORS.md", "daydream/ui/panel.py", "tests/test_pricing.py",
+                           "docs/runtime.md")),
 ])
 def test_hard_deny_globs(path: str, *, denied: bool) -> None:
     assert path_is_hard_denied(path) is denied

@@ -38,6 +38,11 @@ HARD_DENY_GLOBS: tuple[str, ...] = (
     "**/secrets/**", "**/permissions/**", ".github/workflows/**", "**/dockerfile*", "**/migrations/**", "**/*.sql",
     "**/terraform/**", "**/*.tf", "**/k8s/**", "**/helm/**",
 )
+_HARD_DENY_STEM_TOKENS = frozenset({
+    "auth", "authentication", "authorization", "oauth", "jwt", "rbac", "acl",
+    "crypto", "cryptography", "security", "secret", "secrets", "permission", "permissions",
+})
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
 class InvalidRepositoryFilePath(ValueError):
@@ -150,6 +155,10 @@ def is_test_path(path: str) -> bool:
 
 
 def path_is_hard_denied(path: str) -> bool:
-    """Return True if *path* is empty or matches a security- or deployment-critical hard-deny glob."""
+    """Return True if *path* is empty or matches a security- or deployment-critical glob or filename token."""
     normalized = PurePosixPath(path.replace("\\", "/").strip().lstrip("/").lower())
-    return str(normalized) == "." or any(normalized.full_match(pattern) for pattern in HARD_DENY_GLOBS)
+    return (
+        str(normalized) == "."
+        or any(normalized.full_match(pattern) for pattern in HARD_DENY_GLOBS)
+        or bool(set(_NON_ALNUM_RE.split(normalized.stem)) & _HARD_DENY_STEM_TOKENS)
+    )
