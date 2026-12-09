@@ -101,7 +101,9 @@ def _seed_archived_run(run_dir: Path, *, run_id: str, decomposed: bool = True) -
             {"target_id": "src/billing.py#0", "file": "src/billing.py"},
         ],
         "attempts": [
-            {"attempt_id": "attempt:1", "kind": "discovery", "targets": ["README.md", "src/billing.py#0"]},
+            {"attempt_id": "attempt:0", "kind": "discovery", "route": "one_shot_escalated",
+             "targets": ["README.md", "src/billing.py#0"]},
+            {"attempt_id": "attempt:1", "kind": "discovery", "targets": ["src/billing.py#0"]},
             {"attempt_id": "attempt:cross", "kind": "cross_assignment", "targets": []},
         ],
         "settings": {"assignment_policy": {"decomposed": decomposed}},
@@ -197,7 +199,7 @@ def _rewrite_review(run_dir: Path, **changes: object) -> None:
 
 def _seed_preskipped_run(run_dir: Path) -> Path:
     (run_dir / "deep").mkdir(parents=True, exist_ok=True)
-    plain = ("README.md", "bin_only.dat", "fmt.py", "mixed.py", "s1_skip.py")
+    plain = ("README.md", "bin_only.dat", "cached.py", "fmt.py", "mixed.py", "s1_skip.py")
     early_hunk = "@@ -1,1 +1,120 @@\n-old\n" + "".join(f"+pad_{i:03d} = '{'x' * 55}'\n" for i in range(120))
     late_hunk = "@@ -500,1 +500,1 @@\n-safe()\n+late_bug()\n"
     billing_diff = (
@@ -221,6 +223,7 @@ def _seed_preskipped_run(run_dir: Path) -> Path:
         "decisions": {
             "README.md": {"status": "host_non_behavioral", "category": "documentation"},
             "bin_only.dat": {"status": "host_binary"},
+            "cached.py": {"status": "host_cached_unchanged"},
             "part:000001": {"status": "host_non_behavioral", "category": "ast_equivalent"},
             "part:000002": {"status": "host_non_behavioral", "category": "ast_equivalent"},
             "part:000003": {"status": "host_non_behavioral", "category": "ast_equivalent"},
@@ -259,7 +262,9 @@ def test_shadow_inputs_load_from_archives_snapshots_and_cli(
     assert dataset.run_ids == ("run-1", "run-2")
     # Binary blocks are skipped; hard-denied auth paths load but are never gateable.
     assert (len(dataset.targets), sum(not t.gateable for t in dataset.targets), len(dataset.claims)) == (6, 2, 4)
-    assert [(c.positive, c.gateable) for c in dataset.cross_assignments] == [(True, True)]
+    assert [
+        (c.positive, c.gateable, [batch["files"] for batch in c.state["batches"]]) for c in dataset.cross_assignments
+    ] == [(True, True, [["README.md", "src/billing.py"]])]
 
     # Unfinished targets or recorded cross-batch import edges make a cross-assignment boundary ungateable.
     unfinished = _seed_archived_run(tmp_path / "inelig" / "unfin", run_id="unfin")

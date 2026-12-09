@@ -45,7 +45,13 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from daydream.committed_review_model import ChallengeVerdict, HostNonBehavioralDecision, SealedReview, Side
+    from daydream.committed_review_model import (
+        ChallengeVerdict,
+        HostCachedUnchangedDecision,
+        HostNonBehavioralDecision,
+        SealedReview,
+        Side,
+    )
     from daydream.review_admission import EvidenceContext
     from daydream.review_budget import BudgetLedger, StopRecord
     from daydream.review_diagram import DiagramResult
@@ -125,6 +131,7 @@ class Review(ReviewTables):
         self, inputs: StageInputs, run_id: str, subject: AnalyzedSubject, *, root: Path,
         historical: Mapping[str, str] | None = None,
         non_behavioral: Mapping[str, HostNonBehavioralDecision] | None = None,
+        cached: Mapping[str, HostCachedUnchangedDecision] | None = None,
         skipped: Mapping[str, FastPath] | None = None,
     ) -> None:
         self.inputs, self.run_id, self.subject, self.root = inputs, run_id, subject, root
@@ -133,6 +140,7 @@ class Review(ReviewTables):
         self.files = {target.file for target in inputs.targets}
         self.decisions: dict[str, TargetDecision] = {}
         non_behavioral = non_behavioral or {}
+        cached = cached or {}
         skipped = skipped or {}
         for target in inputs.targets:
             refs: list[SourceRef] = list(target.source_options[:MAX_REFS])
@@ -140,6 +148,8 @@ class Review(ReviewTables):
                 self.decisions[target.target_id] = HostBinaryDecision(evidence_refs=refs)
             elif (decision := non_behavioral.get(target.target_id)) is not None:
                 self.decisions[target.target_id] = decision
+            elif (cached_decision := cached.get(target.target_id)) is not None:
+                self.decisions[target.target_id] = cached_decision
             elif (fast := skipped.get(target.target_id)) is not None:
                 self.decisions[target.target_id] = System1SkippedDecision(
                     model=fast.model, p_non_behavioral=fast.probability, p_cross_file=fast.secondary,

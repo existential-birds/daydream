@@ -235,9 +235,9 @@ layers = [
     # flows: deep review, fix loop, committed review, run capture
     "commands : committed_review : deep : fix : review_planning : run_artifacts : run_record",
     # review program, agent runner and workspace
-    "agent : agent_attempt : bot_setup : review_engine : review_enrichments : review_scheduler : review_system1 : review_system1_hooks : run_context : run_session : workspace",
+    "agent : agent_attempt : bot_setup : review_dispatch_prompt : review_engine : review_enrichments : review_oneshot : review_scheduler : review_system1 : review_system1_hooks : run_context : run_session : workspace",
     # evidence, UI, backends and review models
-    "agent_stream : artifacts : backends : committed_review_model : committed_review_prompts : evidence : findings : first_message_context : hooks : non_behavioral : observability : prompt_budget : reconcile : review_admission : review_diagram : review_enrichment_models : review_output : review_publish : review_stage_inputs : run_spec : system1 : system1_triage : ui",
+    "agent_stream : artifacts : backends : committed_review_model : committed_review_prompts : evidence : findings : first_message_context : hooks : non_behavioral : observability : prompt_budget : reconcile : review_admission : review_diagram : review_enrichment_models : review_output : review_precompiled : review_prior : review_publish : review_stage_inputs : run_spec : system1 : system1_triage : ui",
     # Git, GitHub, budgets, host tools and retry
     "diagnostics : generated_files : git : github_app : host_tool_state : host_tools : pricing : remote_ci : retry : review_budget : review_profile : review_result",
     # leaf utilities and configuration

@@ -1,0 +1,792 @@
+"""Tests for Seam 3: opt-in stateless one-shot HTTP backend and escalation fast path (#2114)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from typing import TYPE_CHECKING, Any, cast
+
+import httpx
+import pytest
+
+from daydream import clock
+from daydream.backends import AgentRequest, DiagnosticEvent, HostToolOutput, JsonOutput, UsageEvent
+from daydream.backends.openai_compat import (
+    ONE_SHOT_MAX_RESPONSE_BYTES,
+    ONE_SHOT_SCHEMAS,
+    ONE_SHOT_SEARCH_GUIDANCE,
+    OneShotConfig,
+    OneShotHttpBackend,
+)
+from daydream.committed_review_model import AttemptRecord, ReviewedDecision, Settings
+from daydream.committed_review_prompts import (
+    DispatchPromptOptions,
+    build_dispatch_instructions,
+    validate_operator_instructions,
+)
+from daydream.evidence.models import DAYDREAM_DIRNAME, DaydreamRunFlow, run_directory, run_document_path
+from daydream.evidence.recorder import EvidenceRecorder
+from daydream.git.snapshot import capture_source
+from daydream.host_tools import HostToolBinding, HostToolEndpoint
+from daydream.review_budget import BudgetLedger, ReasonCode
+from daydream.review_engine import Review
+from daydream.review_oneshot import (
+    OneShotOutcome,
+    is_one_shot_eligible,
+    record_one_shot_settings,
+    run_one_shot_attempt,
+    validate_one_shot_config,
+)
+from daydream.review_result import analyzed_subject
+from daydream.review_stage_inputs import StageInputs
+from tests.harness.fake_clock import FakeClock
+from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
+    from pathlib import Path
+
+    from daydream.host_tool_state import JsonObject
+
+BASE: dict[str, str | bytes] = {
+    "api.py": "VALUE = 1\nOTHER = 1\n",
+    "caller.py": "TOTAL = 10 / 1\n",
+}
+FEATURE: dict[str, str | bytes] = {
+    "api.py": "VALUE = 0\nOTHER = 1\n",
+    "caller.py": "TOTAL = 10 / 0\n",
+}
+_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+
+
+@pytest.fixture(autouse=True)
+def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    return FakeClock(monotonic_value=100.0).install(monkeypatch)
+
+
+def _review_from_repo(repo: Path, work_dir: Path) -> tuple[Review, Path]:
+    base_sha, head = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
+    captured = capture_source(repo, work_dir / "captured", base_sha=base_sha, head_sha=head, local=False, exclude=[])
+    diff_path = work_dir / "diff.patch"
+    diff_path.write_text(captured.diff, encoding="utf-8")
+    inputs = StageInputs.capture(diff_path, captured.files, captured)
+    subject = analyzed_subject("committed", head, base_sha, hashlib.sha256(captured.diff.encode()).hexdigest())
+    return Review(inputs, "run-oneshot", subject, root=captured.root), diff_path
+
+
+def _make_review(
+    tmp_path: Path,
+    base: dict[str, str | bytes] | None = None,
+    feature: dict[str, str | bytes] | None = None,
+) -> tuple[Review, Path]:
+    repo = tmp_path / "subject"
+    seed_feature_branch(repo, base=base or BASE, feature=feature or FEATURE)
+    return _review_from_repo(repo, tmp_path)
+
+
+def _make_renamed_review(tmp_path: Path, old_path: str, new_path: str, content: str) -> Review:
+    repo = tmp_path / "subject"
+    init_repo(repo)
+    write_and_stage(repo, old_path, content)
+    commit(repo, "base")
+    git(repo, "checkout", "-b", "feature")
+    git(repo, "mv", old_path, new_path)
+    commit(repo, "rename")
+    review, _ = _review_from_repo(repo, tmp_path)
+    return review
+
+
+class _ReusableTransport(httpx.AsyncBaseTransport):
+    def __init__(self, handler: Callable[[httpx.Request], httpx.Response]) -> None:
+        self._handler = handler
+        self.closed = False
+        self.calls = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self.closed:
+            raise RuntimeError("shared transport was closed")
+        self.calls += 1
+        return self._handler(request)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _UnreadStream(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.read_started = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self.read_started = True
+        yield b"x" * 16
+
+
+class _OversizedStream(httpx.AsyncByteStream):
+    def __init__(self, total_chunks: int = 20, chunk_size: int = 64 * 1024) -> None:
+        self._total_chunks = total_chunks
+        self._chunk_size = chunk_size
+        self.chunks_yielded = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for _ in range(self._total_chunks):
+            self.chunks_yielded += 1
+            yield b"a" * self._chunk_size
+
+
+def _source(review: Review, file: str, side: str = "new") -> str:
+    return next(opt.source_id for opt in review.targets[file].source_options if opt.side == side)
+
+
+def _chat_response(
+    content: dict[str, object] | str,
+    *,
+    status_code: int = 200,
+    usage: dict[str, object] | None = None,
+    finish_reason: str = "stop",
+    msg_id: str = "chatcmpl-oneshot-1",
+    model: str = _MODEL,
+) -> httpx.Response:
+    text = content if isinstance(content, str) else json.dumps(content)
+    body: dict[str, object] = {
+        "id": msg_id,
+        "model": model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish_reason}],
+    }
+    if usage is not None:
+        body["usage"] = usage
+    return httpx.Response(status_code, json=body)
+
+
+def _budget(limit: int = 20, wall_s: float = 60.0) -> BudgetLedger:
+    return BudgetLedger("committed:oneshot", deadline=clock.monotonic() + wall_s, limit=limit, start_floor=1)
+
+
+def _config(
+    transport: httpx.AsyncBaseTransport,
+    *,
+    endpoint_url: str = "https://api.example.com/v1",
+    api_key: str | None = "sk-test-secret-123456",
+    headers: dict[str, str] | None = None,
+) -> OneShotConfig:
+    return OneShotConfig(
+        endpoint_url=endpoint_url,
+        model=_MODEL,
+        provider="deepseek",
+        api_key=api_key,
+        headers=headers or {},
+        transport=transport,
+    )
+
+
+def _claim_payload(review: Review, *, file: str = "api.py", source_id: str | None = None) -> dict[str, Any]:
+    cited = source_id or _source(review, file)
+    return {
+        "uid": "",
+        "revision": 0,
+        "title": "Zero divisor introduced",
+        "payload": {
+            "claim": "VALUE changes to zero, triggering ZeroDivisionError in callers.",
+            "trigger": "caller.py divides by zero.",
+            "consequence": "Unhandled ZeroDivisionError at runtime.",
+            "grounds": "api.py sets VALUE = 0 on line 1.",
+            "file": file,
+            "line": 1,
+            "severity": "high",
+            "evidence_refs": [{"source_id": cited, "basis": "supplied_diff", "source_range": None}],
+        },
+    }
+
+
+def _reviewed(*targets: str) -> list[dict[str, Any]]:
+    return [{"target_id": t, "status": "reviewed", "reason": "", "evidence_refs": []} for t in targets]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"endpoint_url": "http://api.example.com/v1", "model": _MODEL},
+        {"endpoint_url": "ftp://localhost/v1", "model": _MODEL},
+        {"endpoint_url": "https://user:pass@api.example.com/v1", "model": _MODEL},
+        {"endpoint_url": "https://token@api.example.com/v1", "model": _MODEL},
+        {"endpoint_url": "https://api.example.com/v1?api_key=abc", "model": _MODEL},
+        {"endpoint_url": "https://api.example.com/v1#frag", "model": _MODEL},
+        {"endpoint_url": "https:///v1", "model": _MODEL},
+        {"endpoint_url": "https://api.example.com/v1", "model": "   "},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "provider": ""},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "timeout_s": 0.0},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "timeout_s": float("nan")},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "timeout_s": True},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "max_discovery_targets": 0},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "max_discovery_targets": True},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "max_discovery_bytes": -1},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "discovery": 1},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "challenge": 0},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "api_key_env": "  "},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "api_key": 123},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "headers": ["not-a-mapping"]},
+        {"endpoint_url": "https://api.example.com/v1", "model": _MODEL, "headers": {" ": "val"}},
+    ],
+)
+def test_one_shot_config_rejects_invalid_inputs(kwargs: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="one-shot"):
+        OneShotConfig(**kwargs)
+
+
+def test_one_shot_config_allows_https_and_loopback_and_hides_secrets() -> None:
+    for url in ("https://api.example.com/v1", "http://127.0.0.1:8080/v1", "http://localhost:9000", "http://[::1]:8000"):
+        cfg = OneShotConfig(
+            endpoint_url=url,
+            model=_MODEL,
+            provider="openai-compatible",
+            api_key="sk-super-secret-value",
+            api_key_env="FALLBACK_KEY",
+            headers={"X-Secret-Header": "hdr-secret-value"},
+        )
+        rendered = repr(cfg)
+        assert "sk-super-secret-value" not in rendered
+        assert "hdr-secret-value" not in rendered
+        assert "X-Secret-Header" not in rendered
+        assert cfg.bind_identity() == {"endpoint_url": url, "model": _MODEL, "provider": "openai-compatible"}
+        assert cfg.resolve_api_key({"FALLBACK_KEY": "env-key"}) == "sk-super-secret-value"
+
+    env_cfg = OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL, api_key="", api_key_env="MY_KEY")
+    assert env_cfg.resolve_api_key({"MY_KEY": "from-env"}) == "from-env"
+    assert env_cfg.resolve_api_key({}) is None
+    assert OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL).resolve_api_key({}) is None
+    assert validate_one_shot_config(None) is None
+    assert validate_one_shot_config(env_cfg) is env_cfg
+    with pytest.raises(ValueError, match="OneShotConfig"):
+        validate_one_shot_config("not-a-config")
+
+
+async def test_eligibility_gates_for_discovery_challenge_and_other_kinds(tmp_path: Path) -> None:
+    review, _ = _make_review(tmp_path)
+    (disc_id,) = review.plan("discovery", [("api.py", "caller.py")])
+    disc = review.attempts[disc_id]
+    cfg = OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL)
+
+    assert not is_one_shot_eligible(None, disc, review, supply=True, incremental=False, has_omitted_claims=False)
+    assert is_one_shot_eligible(cfg, disc, review, supply=True, incremental=False, has_omitted_claims=False)
+    assert not is_one_shot_eligible(cfg, disc, review, supply=False, incremental=False, has_omitted_claims=False)
+    assert not is_one_shot_eligible(cfg, disc, review, supply=True, incremental=True, has_omitted_claims=False)
+
+    disabled = OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL, discovery=False)
+    assert not is_one_shot_eligible(disabled, disc, review, supply=True, incremental=False, has_omitted_claims=False)
+
+    small_count = OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL, max_discovery_targets=1)
+    assert not is_one_shot_eligible(small_count, disc, review, supply=True, incremental=False, has_omitted_claims=False)
+
+    small_bytes = OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL, max_discovery_bytes=10)
+    assert not is_one_shot_eligible(small_bytes, disc, review, supply=True, incremental=False, has_omitted_claims=False)
+
+    review.close(disc_id)
+    for kind in ("follow_up", "cross_assignment"):
+        (other_id,) = review.plan(kind, [("api.py",)])
+        assert not is_one_shot_eligible(
+            cfg, review.attempts[other_id], review, supply=True, incremental=False, has_omitted_claims=False
+        )
+        review.close(other_id)
+
+    # Hard-denied security paths (current and pre-rename) fail discovery eligibility
+    auth_review, _ = _make_review(
+        tmp_path / "auth", base={"auth/login.py": "OK = True\n"}, feature={"auth/login.py": "OK = False\n"}
+    )
+    (auth_id,) = auth_review.plan("discovery", [("auth/login.py",)])
+    assert not is_one_shot_eligible(
+        cfg, auth_review.attempts[auth_id], auth_review, supply=True, incremental=False, has_omitted_claims=False
+    )
+    rename_review = _make_renamed_review(tmp_path / "rename_auth", "auth/login.py", "plain.py", "OK = True\n")
+    (rename_id,) = rename_review.plan("discovery", [("plain.py",)])
+    assert not is_one_shot_eligible(
+        cfg, rename_review.attempts[rename_id], rename_review, supply=True, incremental=False, has_omitted_claims=False
+    )
+
+    # Challenge eligibility requires challenge=True, non-empty claims, and zero omitted claims
+    (seed_id,) = review.plan("discovery", [("api.py", "caller.py")])
+    binding, _ = review.open(seed_id, budget=_budget(), reserves={}, incremental=False)
+    async with binding.attempt(HostToolEndpoint):
+        payload: dict[str, Any] = {"targets": _reviewed("api.py", "caller.py"), "claims": [_claim_payload(review)]}
+        binding.admit("seed-1", "structured_output", payload, terminal=True)
+        binding.submit("seed-1", payload)
+    review.close(seed_id)
+    claim = next(iter(review.claims.values()))
+    (chal_id,) = review.plan("challenge", claims=[{claim.uid: claim.revision}])
+    chal = review.attempts[chal_id]
+    no_chal = OneShotConfig(endpoint_url="https://api.example.com/v1", model=_MODEL, challenge=False)
+    assert is_one_shot_eligible(cfg, chal, review, supply=False, incremental=False, has_omitted_claims=False)
+    assert not is_one_shot_eligible(cfg, chal, review, supply=False, incremental=False, has_omitted_claims=True)
+    assert not is_one_shot_eligible(no_chal, chal, review, supply=False, incremental=False, has_omitted_claims=False)
+
+
+def _assert_discovery_evidence(
+    recorder: EvidenceRecorder, review: Review, claim_uid: str
+) -> None:
+    _, raw_doc = recorder.reference().validated("run-oneshot")
+    doc = cast("dict[str, Any]", raw_doc)
+    extra = doc["extra"]
+    contexts = extra["request_contexts"]
+    assert len(contexts) == 1
+    recorded_prompt = next(iter(contexts.values()))["system_prompt"]
+    assert "SECRET_OPERATOR_CANARY_RULE_99" not in recorded_prompt
+    assert "[withheld:" in recorded_prompt
+
+    subtrajectories = extra["subtrajectories"]
+    assert len(subtrajectories) == 1
+    invocation = subtrajectories[0]
+    assert invocation["requests"][0]["backend"] == "one_shot_http"
+    assert invocation["requests"][0]["controls"]["tool_count"] == 0
+    assert review.provenance.created[claim_uid] == (recorder.trajectory_id, invocation["invocation_id"])
+
+    agent_step = next(step for step in doc["steps"] if step["source"] == "agent")
+    assert agent_step["tool_calls"][0]["function_name"] == "structured_output"
+    tool_call_id = agent_step["tool_calls"][0]["tool_call_id"]
+    assert agent_step["observation"]["results"][0]["source_call_id"] == tool_call_id
+    assert agent_step["observation"]["results"][0]["extra"]["is_error"] is False
+    metrics = agent_step["metrics"]
+    assert (metrics["prompt_tokens"], metrics["completion_tokens"], metrics["cached_tokens"]) == (1000, 200, 400)
+    assert metrics["extra"]["reasoning_tokens"] == 40
+    # 600 uncached @ $0.30/1M + 400 cached @ $0.006/1M + 200 output @ $1.20/1M = $0.0004224
+    assert metrics["cost_usd"] == pytest.approx(0.0004224)
+
+
+async def test_discovery_one_shot_direct_admission_records_evidence_and_provenance(tmp_path: Path) -> None:
+    review, _ = _make_review(tmp_path)
+    (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
+    captured_requests: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured_requests.append((str(req.url), dict(req.headers), json.loads(req.content)))
+        return _chat_response(
+            {"targets": _reviewed("api.py", "caller.py"), "claims": [_claim_payload(review)],
+             "need_more_context": None},
+            usage={"prompt_tokens": 1000, "completion_tokens": 200,
+                   "prompt_tokens_details": {"cached_tokens": 400},
+                   "completion_tokens_details": {"reasoning_tokens": 40}},
+        )
+
+    operator = validate_operator_instructions("SECRET_OPERATOR_CANARY_RULE_99")
+    assert operator is not None
+    instructions = build_dispatch_instructions(
+        "discovery", "Check correctness.", "tok-frame-1",
+        DispatchPromptOptions(supplied=True, incremental_admission=False, focused_cross=False,
+                              advisory_hints=False, operator=operator),
+    )
+    cfg = _config(httpx.MockTransport(handler), headers={"X-Custom-Header": "ok"})
+    recorder = EvidenceRecorder(
+        path=run_document_path(run_directory(tmp_path / "evidence" / DAYDREAM_DIRNAME, "run-oneshot")),
+        run_flow=DaydreamRunFlow.COMMITTED_REVIEW, target_dir=tmp_path / "evidence", session_id="run-oneshot",
+    )
+
+    async with recorder:
+        outcome = await run_one_shot_attempt(
+            cfg, review, review.attempts[attempt_id], instructions=instructions,
+            prompt="tok-frame-1 Review api.py and caller.py", budget=_budget(),
+            reserves={"challenge_s": 30.0}, recorded_system_prompt=operator.recorded,
+        )
+
+    assert outcome == OneShotOutcome(settled=True, escalate=False, reason=None, stop=None)
+    assert len(captured_requests) == 1
+    req_url, req_headers, req_body = captured_requests[0]
+    assert (req_url, req_headers["authorization"], req_headers["x-custom-header"]) == (
+        "https://api.example.com/v1/chat/completions", "Bearer sk-test-secret-123456", "ok"
+    )
+    assert (req_body["model"], req_body["temperature"]) == (_MODEL, 0)
+    assert req_body["response_format"]["json_schema"]["schema"] == ONE_SHOT_SCHEMAS["discovery"]
+    assert ONE_SHOT_SEARCH_GUIDANCE in req_body["messages"][0]["content"]
+    assert "SECRET_OPERATOR_CANARY_RULE_99" in req_body["messages"][0]["content"]
+
+    assert isinstance(review.decisions["api.py"], ReviewedDecision)
+    assert isinstance(review.decisions["caller.py"], ReviewedDecision)
+    claim = next(iter(review.claims.values()))
+    assert claim.attempt_id == attempt_id
+    record = review.log[0]
+    assert isinstance(record, AttemptRecord)
+    assert (record.route, record.accepted, record.settled, record.cleanup_complete, record.stop) == (
+        "one_shot", True, True, True, None
+    )
+    _assert_discovery_evidence(recorder, review, claim.uid)
+
+    settings: Settings = {}
+    record_one_shot_settings(settings, cfg, outcome, "discovery")
+    assert settings["one_shot"] == {
+        "endpoint_url": "https://api.example.com/v1", "provider": "deepseek", "model": _MODEL,
+        "attempts": 1, "settled": 1, "escalations": 0,
+        "by_kind": {"discovery": {"attempts": 1, "settled": 1, "escalations": 0}},
+    }
+
+
+async def test_challenge_one_shot_direct_admission_judges_fresh(tmp_path: Path) -> None:
+    review, _ = _make_review(tmp_path)
+    (disc_id,) = review.plan("discovery", [("api.py", "caller.py")])
+
+    def _shared_handler(req: httpx.Request) -> httpx.Response:
+        schema_props = json.loads(req.content)["response_format"]["json_schema"]["schema"]["properties"]
+        if "verdicts" not in schema_props:
+            return _chat_response({
+                "targets": _reviewed("api.py", "caller.py"),
+                "claims": [_claim_payload(review)],
+                "need_more_context": None,
+            })
+        claim = next(iter(review.claims.values()))
+        return _chat_response({
+            "verdicts": [{
+                "uid": claim.uid,
+                "revision": claim.revision,
+                "verdict": "confirmed",
+                "duplicate_of": None,
+                "grounds": "Verified division by zero in caller.py against api.py.",
+                "evidence_refs": [],
+            }],
+            "claims": [],
+            "need_more_context": None,
+        })
+
+    # Reusing one caller-supplied transport across consecutive attempts on the same OneShotConfig must not close it.
+    transport = _ReusableTransport(_shared_handler)
+    shared_cfg = _config(transport, endpoint_url="https://api.example.com/v1/chat/completions")
+    disc_out = await run_one_shot_attempt(
+        shared_cfg, review, review.attempts[disc_id],
+        instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
+    )
+    assert disc_out.settled is True
+    assert transport.closed is False
+    claim = next(iter(review.claims.values()))
+
+    (chal_id,) = review.plan("challenge", claims=[{claim.uid: claim.revision}])
+    assert chal_id != claim.revised_by
+    chal_out = await run_one_shot_attempt(
+        shared_cfg, review, review.attempts[chal_id],
+        instructions="Challenge.", prompt="Verify claim.", budget=_budget(), reserves={},
+    )
+
+    assert chal_out == OneShotOutcome(settled=True, escalate=False, reason=None, stop=None)
+    assert (transport.closed, transport.calls) == (False, 2)
+    judged = review.claims[claim.uid]
+    assert judged.disposition == "confirmed"
+    assert judged.judged_fresh() is True
+    assert isinstance(review.log[-1], AttemptRecord)
+    assert (review.log[-1].route, review.log[-1].accepted) == ("one_shot", True)
+    await transport.aclose()
+    assert transport.closed is True
+
+
+async def test_need_more_context_escalation_is_atomic_for_discovery_and_challenge(tmp_path: Path) -> None:
+    review, _ = _make_review(tmp_path)
+    (disc_id,) = review.plan("discovery", [("api.py", "caller.py")])
+    # Even when targets and claims are populated alongside need_more_context, NOTHING may install.
+    disc_cfg = _config(
+        httpx.MockTransport(
+            lambda _req: _chat_response({
+                "targets": _reviewed("api.py", "caller.py"),
+                "claims": [_claim_payload(review)],
+                "need_more_context": {
+                    "reason": "Need full caller graph across untouched modules.",
+                    "paths": ["caller.py"],
+                    "symbols": ["TOTAL"],
+                },
+            })
+        )
+    )
+    disc_out = await run_one_shot_attempt(
+        disc_cfg, review, review.attempts[disc_id],
+        instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
+    )
+    assert (disc_out.settled, disc_out.escalate, disc_out.stop) == (False, True, None)
+    assert disc_out.remaining_targets == ("api.py", "caller.py")
+    assert review.decisions == {}
+    assert review.claims == {}
+    assert review.owners == {}
+    assert isinstance(review.log[-1], AttemptRecord)
+    assert (review.log[-1].route, review.log[-1].accepted, review.log[-1].stop) == ("one_shot_escalated", False, None)
+
+    # Seed one claim, then escalate challenge with verdicts populated alongside need_more_context
+    (seed_id,) = review.plan("discovery", [("api.py", "caller.py")])
+    seed_cfg = _config(
+        httpx.MockTransport(
+            lambda _req: _chat_response({
+                "targets": _reviewed("api.py", "caller.py"),
+                "claims": [_claim_payload(review)],
+                "need_more_context": None,
+            })
+        )
+    )
+    await run_one_shot_attempt(
+        seed_cfg, review, review.attempts[seed_id],
+        instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
+    )
+    claim = next(iter(review.claims.values()))
+    (chal_id,) = review.plan("challenge", claims=[{claim.uid: claim.revision}])
+    chal_cfg = _config(
+        httpx.MockTransport(
+            lambda _req: _chat_response({
+                "verdicts": [{
+                    "uid": claim.uid,
+                    "revision": claim.revision,
+                    "verdict": "rejected",
+                    "duplicate_of": None,
+                    "grounds": "Premature guess.",
+                    "evidence_refs": [],
+                }],
+                "claims": [],
+                "need_more_context": {"reason": "Need caller tests.", "paths": ["tests/test_api.py"], "symbols": []},
+            })
+        )
+    )
+    chal_out = await run_one_shot_attempt(
+        chal_cfg, review, review.attempts[chal_id],
+        instructions="Challenge.", prompt="Verify.", budget=_budget(), reserves={},
+    )
+    assert (chal_out.settled, chal_out.escalate, chal_out.stop) == (False, True, None)
+    assert chal_out.remaining_claims == {claim.uid: claim.revision}
+    assert review.claims[claim.uid].disposition == "unresolved"
+    assert review.claims[claim.uid].verdicts == []
+    assert isinstance(review.log[-1], AttemptRecord)
+    assert (review.log[-1].route, review.log[-1].accepted, review.log[-1].stop) == ("one_shot_escalated", False, None)
+
+    settings: Settings = {}
+    record_one_shot_settings(settings, disc_cfg, disc_out, "discovery")
+    record_one_shot_settings(settings, chal_cfg, chal_out, "challenge")
+    one_shot = settings["one_shot"]
+    assert isinstance(one_shot, dict)
+    assert (one_shot["attempts"], one_shot["settled"], one_shot["escalations"]) == (2, 0, 2)
+
+
+async def test_operational_and_domain_failures_fail_open_to_escalation(tmp_path: Path) -> None:
+    review, _ = _make_review(tmp_path)
+
+    def _connect_error(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused sk-test-secret-123456", request=req)
+
+    def _read_timeout(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out before wall deadline", request=req)
+
+    unread_stream = _UnreadStream()
+    oversized_stream = _OversizedStream()
+
+    cases = (
+        ("http_500", lambda _req: httpx.Response(500, text="server error sk-test-secret-123456")),
+        ("connect_error", _connect_error),
+        ("read_timeout", _read_timeout),
+        ("oversized_content_length", lambda _req: httpx.Response(
+            200, headers={"Content-Length": str(ONE_SHOT_MAX_RESPONSE_BYTES + 1)}, stream=unread_stream)),
+        ("oversized_stream", lambda _req: httpx.Response(200, stream=oversized_stream)),
+        ("non_json_body", lambda _req: httpx.Response(
+            200, content=b"<html>502</html>", headers={"Content-Length": "invalid"})),
+        ("empty_choices", lambda _req: httpx.Response(200, json={"id": "x", "choices": [], "usage": {}})),
+        ("missing_content", lambda _req: httpx.Response(200, json={"id": "x", "choices": [{"message": {}}]})),
+        ("malformed_json", lambda _req: _chat_response("{not valid json")),
+        ("non_dict_json", lambda _req: _chat_response("[1, 2]")),
+        ("nan_json", lambda _req: _chat_response('{"targets": NaN}')),
+        ("schema_error", lambda _req: _chat_response({"targets": _reviewed("api.py"), "unexpected_extra": True})),
+        ("bad_source_id", lambda _req: _chat_response({
+            "targets": _reviewed("api.py", "caller.py"),
+            "claims": [_claim_payload(review, source_id="source:99999")],
+            "need_more_context": None,
+        })),
+    )
+
+    for case, handler in cases:
+        (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
+        outcome = await run_one_shot_attempt(
+            _config(httpx.MockTransport(handler)),
+            review,
+            review.attempts[attempt_id],
+            instructions="Discover.",
+            prompt="Check.",
+            budget=_budget(),
+            reserves={},
+        )
+        assert (outcome.settled, outcome.escalate, outcome.stop) == (False, True, None), case
+        assert outcome.remaining_targets == ("api.py", "caller.py"), case
+        assert review.decisions == {}, case
+        assert review.claims == {}, case
+        assert review.owners == {}, case
+        assert isinstance(review.log[-1], AttemptRecord)
+        assert (review.log[-1].route, review.log[-1].accepted, review.log[-1].stop) == (
+            "one_shot_escalated", False, None
+        )
+    assert unread_stream.read_started is False
+    assert 1 <= oversized_stream.chunks_yielded < 20
+
+    # CR/LF headers are refused; opaque api_key and bare bearer tokens in headers are scrubbed from diagnostics.
+    with pytest.raises(ValueError, match="headers"):
+        OneShotConfig(endpoint_url="https://api.example.com/v1", model="m", headers={"X-Bad": "a\r\nb"})
+    opaque_key, opaque_hdr = "OPAQUE-KEY-98765", "OPAQUE-HDR-43210"
+
+    def _leaky_error(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"leaked {opaque_key} and {opaque_hdr}", request=req)
+
+    leaky_cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model="m", api_key=opaque_key,
+        headers={"Authorization": f"Bearer {opaque_hdr}"}, transport=httpx.MockTransport(_leaky_error),
+    )
+    scrub_binding = HostToolBinding(accept=lambda _v: {"ok": True}, deadline=clock.monotonic() + 30.0)
+    scrub_events = [ev async for ev in OneShotHttpBackend(leaky_cfg).execute(
+        tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], scrub_binding)))]
+    diags = [ev for ev in scrub_events if isinstance(ev, DiagnosticEvent)]
+    assert len(diags) == 1
+    assert opaque_key not in diags[0].message
+    assert opaque_hdr not in diags[0].message
+
+
+async def test_partial_submission_escalates_remaining_targets_only(tmp_path: Path) -> None:
+    review, _ = _make_review(tmp_path)
+    (attempt_id,) = review.plan("discovery", [("api.py", "caller.py")])
+    cfg = _config(
+        httpx.MockTransport(
+            lambda _req: _chat_response({"targets": _reviewed("api.py"), "claims": [], "need_more_context": None})
+        )
+    )
+    outcome = await run_one_shot_attempt(
+        cfg, review, review.attempts[attempt_id],
+        instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
+    )
+    assert (outcome.settled, outcome.escalate, outcome.reason) == (False, True, "partial_submission")
+    assert outcome.remaining_targets == ("caller.py",)
+    assert isinstance(review.decisions["api.py"], ReviewedDecision)
+    assert "caller.py" not in review.decisions
+    assert review.owners == {}
+
+
+async def test_hard_stops_cancellation_and_backend_guards_fail_closed(
+    tmp_path: Path, fake_clock: FakeClock
+) -> None:
+    review, diff_path = _make_review(tmp_path)
+    cfg = _config(httpx.MockTransport(lambda _req: _chat_response({"targets": [], "claims": []})))
+
+    (expired_id,) = review.plan("discovery", [("api.py",)])
+    expired_out = await run_one_shot_attempt(
+        cfg, review, review.attempts[expired_id],
+        instructions="Discover.", prompt="Check.", budget=_budget(wall_s=0.0), reserves={},
+    )
+    assert (expired_out.settled, expired_out.escalate) == (False, False)
+    assert expired_out.stop is not None
+    assert expired_out.stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+
+    # ReadTimeout right at the wall deadline fails closed as HOST_WALL_BUDGET_EXHAUSTION
+    (timeout_id,) = review.plan("discovery", [("api.py",)])
+
+    def deadline_timeout(req: httpx.Request) -> httpx.Response:
+        fake_clock.advance(10.0)
+        raise httpx.ReadTimeout("deadline hit", request=req)
+
+    timeout_out = await run_one_shot_attempt(
+        _config(httpx.MockTransport(deadline_timeout)),
+        review, review.attempts[timeout_id], instructions="Discover.", prompt="Check.",
+        budget=_budget(wall_s=5.0), reserves={},
+    )
+    assert (timeout_out.settled, timeout_out.escalate) == (False, False)
+    assert timeout_out.stop is not None
+    assert timeout_out.stop.code == ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+
+    # Cancellation records INTERRUPTION and re-raises
+    (cancel_id,) = review.plan("discovery", [("caller.py",)])
+    with pytest.raises(asyncio.CancelledError):
+        await run_one_shot_attempt(
+            _config(httpx.MockTransport(lambda _req: (_ for _ in ()).throw(asyncio.CancelledError()))),
+            review, review.attempts[cancel_id], instructions="Discover.", prompt="Check.",
+            budget=_budget(), reserves={},
+        )
+    assert isinstance(review.log[-1], AttemptRecord)
+    assert review.log[-1].stop is not None
+    assert review.log[-1].stop.code == ReasonCode.INTERRUPTION
+
+    # Mid-flight and pre-dispatch captured-source drift fail closed with input_unavailable
+    for tamper in (True, False):
+        (drift_id,) = review.plan("discovery", [("api.py",)])
+        if tamper:
+            def _tamper(_req: httpx.Request) -> httpx.Response:
+                diff_path.write_text("tampered\n", encoding="utf-8")
+                return _chat_response({"targets": _reviewed("api.py"), "claims": [], "need_more_context": None})
+            drift_cfg = _config(httpx.MockTransport(_tamper))
+        else:
+            drift_cfg = cfg
+        drift_out = await run_one_shot_attempt(
+            drift_cfg, review, review.attempts[drift_id],
+            instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
+        )
+        assert (drift_out.settled, drift_out.escalate) == (False, False)
+        assert "api.py" not in review.decisions
+        binding = review.attempts[drift_id].binding
+        assert binding is not None
+        assert binding.fatal_error is not None
+        assert binding.fatal_error.code == "input_unavailable"
+    await _assert_post_accept_fatal_fails_closed(tmp_path)
+
+
+async def _assert_post_accept_fatal_fails_closed(tmp_path: Path) -> None:
+    review_post, _ = _make_review(tmp_path / "post_accept")
+    (post_id,) = review_post.plan("discovery", [("api.py",)])
+    orig_open = review_post.open
+
+    def _failing_open(*args: object, **kwargs: object) -> tuple[HostToolBinding, JsonObject]:
+        b, s = orig_open(*args, **kwargs)  # type: ignore[arg-type]
+        replacement = HostToolBinding(
+            accept=lambda _args: (_ for _ in ()).throw(RuntimeError("post-accept crash")),
+            budget=b.budget, host_tools=b.host_tools, allowed_tools=b.allowed_tools,
+            protected_submission=b.protected_submission, validate=b.validate, reserves=b.reserves,
+        )
+        review_post.attempts[post_id].binding = replacement
+        return replacement, s
+
+    review_post.open = _failing_open  # type: ignore[method-assign]
+    post_out = await run_one_shot_attempt(
+        _config(httpx.MockTransport(
+            lambda _req: _chat_response({"targets": _reviewed("api.py"), "claims": [], "need_more_context": None})
+        )),
+        review_post, review_post.attempts[post_id],
+        instructions="Discover.", prompt="Check.", budget=_budget(), reserves={},
+    )
+    assert (post_out.settled, post_out.escalate) == (False, False)
+    assert post_out.stop is not None
+    post_binding = review_post.attempts[post_id].binding
+    assert post_binding is not None
+    post_fatal = post_binding.fatal_error
+    assert post_fatal is not None
+    assert post_fatal.preacceptance is False
+
+
+async def test_backend_guards_unknown_model_pricing_and_active_cancel(tmp_path: Path) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_handler(_req: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        return _chat_response({"targets": [], "claims": [], "need_more_context": None},
+                              model="unpriced-custom-model",
+                              usage={"prompt_tokens": 10, "completion_tokens": 5})
+
+    cfg = OneShotConfig(
+        endpoint_url="https://api.example.com/v1", model="unpriced-custom-model",
+        provider="custom", api_key=None, transport=httpx.MockTransport(slow_handler),
+    )
+    backend = OneShotHttpBackend(cfg)
+    assert backend.bind_review_context(tmp_path) == {
+        "backend": "one_shot_http", "endpoint_url": "https://api.example.com/v1",
+        "model": "unpriced-custom-model", "provider": "custom",
+    }
+    with pytest.raises(ValueError, match="host_tools"):
+        backend.execute(tmp_path, AgentRequest("hello"))
+    with pytest.raises(ValueError, match="host_tools"):
+        backend.execute(tmp_path, AgentRequest("hello", output=JsonOutput(ONE_SHOT_SCHEMAS["discovery"])))
+    binding = HostToolBinding(accept=lambda _v: {"ok": True}, deadline=clock.monotonic() + 30.0)
+    with pytest.raises(ValueError, match="host_tools"):
+        backend.execute(tmp_path, AgentRequest("hello", output=HostToolOutput({}, binding)))
+
+    stream = backend.execute(
+        tmp_path, AgentRequest("go", output=HostToolOutput(ONE_SHOT_SCHEMAS["discovery"], binding), instructions="sys")
+    )
+
+    async def consume() -> list[object]:
+        return [ev async for ev in stream]
+
+    task = asyncio.create_task(consume())
+    await started.wait()
+    await backend.cancel()
+    release.set()
+    events = await task
+    usage_events = [ev for ev in events if isinstance(ev, UsageEvent)]
+    assert len(usage_events) == 1
+    assert (usage_events[0].cost_usd, usage_events[0].cost_source) == (None, None)
+    assert binding.accepted is True

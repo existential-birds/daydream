@@ -32,6 +32,7 @@ from daydream.observability.config import resolve_observability_config
 from daydream.observability.spans import trace_run
 from daydream.repo_config import PhaseSettings, RepoConfig, load_repo_config
 from daydream.review_enrichments import RequestedOutputs
+from daydream.review_oneshot import ReviewAcceleration, validate_acceleration
 from daydream.review_output import build_review_summary, write_committed_review_output
 from daydream.review_profile import ResolvedProfile, resolve_profile
 from daydream.review_result import ImmutableReviewInput, analyzed_subject
@@ -42,15 +43,20 @@ from daydream.run_spec import ModelChoice, ModelPolicy, RunSpec, RunTelemetryIde
 from daydream.workspace import WorkContext, WorkspaceRequest, open_workspace
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from daydream.artifacts.session import ArtifactSession, ArtifactTreeSnapshot
     from daydream.artifacts.storage import PrivateWorkspaceOwner
     from daydream.backends import Backend
+    from daydream.backends.openai_compat import OneShotConfig
     from daydream.backends.pi_hosted import ResolvedHostedPhase
     from daydream.committed_review_model import Settings
     from daydream.committed_review_prompts import OperatorInstructions
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.git.snapshot import IsolatedRepo
     from daydream.review_planning import ReviewProgram
+    from daydream.review_precompiled import PrecompiledContextBlock
+    from daydream.review_prior import PriorReviewDecisions
     from daydream.review_result import AnalyzedSubject
     from daydream.run_artifacts import RunWriteCapture
     from daydream.run_session import RunSession
@@ -60,8 +66,6 @@ __all__ = ["CommittedReviewRequest", "HostedPhase", "HostedPhaseOverride", "Host
 
 @dataclass(frozen=True, kw_only=True)
 class _HostedPolicyOverrides:
-    """Optional hosted default thinking effort and per-phase Pi selection overrides."""
-
     thinking: str | None = None
     phases: Mapping[HostedPhase, HostedPhaseOverride] = field(default_factory=dict)
 
@@ -97,13 +101,19 @@ class HostedReviewPolicy(_HostedPolicyOverrides):
         resolved = pi_hosted.resolve_hosted_phases(
             provider=self.provider, model=self.model, thinking=thinking, overrides=self.phases)
         pi_hosted.check_hosted_registry(
-            self.agent_dir,
-            ((self.provider, self.model), *((spec.provider, spec.model) for spec in resolved.values())))
+            self.agent_dir, ((self.provider, self.model), *((s.provider, s.model) for s in resolved.values())))
         return thinking, resolved
 
 
+@dataclass(frozen=True, kw_only=True)
+class _CommittedAcceleration:
+    precompiled_context: Sequence[PrecompiledContextBlock] = ()
+    prior_decisions: PriorReviewDecisions | None = None
+    one_shot: OneShotConfig | None = None
+
+
 @dataclass(frozen=True)
-class CommittedReviewRequest(RequestedOutputs):
+class CommittedReviewRequest(RequestedOutputs, _CommittedAcceleration):
     """Select pinned committed or final working source; no edit or external posting authority."""
 
     source: Path
@@ -125,23 +135,26 @@ async def run_committed_review(request: CommittedReviewRequest) -> CommittedRevi
     if request.local and (request.immutable_input is not None or request.hosted_policy is not None):
         raise ValueError("local captured review requires ordinary local source, without hosted/immutable authority")
     operator = validate_operator_instructions(request.operator_instructions)
+    acceleration = validate_acceleration(request.precompiled_context, request.prior_decisions, request.one_shot)
     observability = request.spec.evidence.observability
     async with trace_run(resolve_observability_config() if observability is None else observability,
                          resolve_run_context().hooks.trace_exporters, flow="committed-review") as run:
-        result = await _review_request(request, started=started, operator=operator)
+        result = await _review_request(request, started=started, operator=operator, acceleration=acceleration)
         # As the deep flow's exit: failed analysis or uninstalled output fails the run.
         failed = not result.output_installed or result.sealed.terminal_result.analysis_state == "failed"
         run.finish(int(failed), error_type=result.output_error or "DaydreamError")
         return result
 
 
-async def _review_request(request: CommittedReviewRequest, *, started: float,
-                          operator: OperatorInstructions | None) -> CommittedReviewResult:
+async def _review_request(
+    request: CommittedReviewRequest, *, started: float, operator: OperatorInstructions | None,
+    acceleration: ReviewAcceleration,
+) -> CommittedReviewResult:
     immutable, hosted = request.immutable_input, request.hosted_policy
     if immutable is None:
         if request.immutable_bundle is not None:
             raise ValueError("immutable bundle requires a versioned immutable input")
-        return await _Run(request, started, operator).review()
+        return await _Run(request, started, operator, acceleration).review()
     if not isinstance(immutable, ImmutableReviewInput):
         raise ValueError("immutable_input requires a validated ImmutableReviewInput")  # noqa: TRY004 -- public contract
     if hosted is None:
@@ -153,7 +166,7 @@ async def _review_request(request: CommittedReviewRequest, *, started: float,
     # With a bundle, only Git storage is written here and the materialized source is reviewed in place.
     with prepare_immutable_source(source, immutable, hosted.private_base / "immutable-inputs" / str(uuid.uuid4()),
                                   bundle=request.immutable_bundle, environment=hosted.environment) as prepared:
-        return await _Run(request, started, operator, prepared, hosted_resolved).review()
+        return await _Run(request, started, operator, acceleration, prepared, hosted_resolved).review()
 
 
 @dataclass
@@ -192,16 +205,15 @@ class _Run:
     """One committed review on its own workspace, artifact session, recorder and backends."""
 
     def __init__(self, request: CommittedReviewRequest, started: float, operator: OperatorInstructions | None,
-                 prepared: IsolatedRepo | None = None,
+                 acceleration: ReviewAcceleration, prepared: IsolatedRepo | None = None,
                  hosted_resolved: tuple[str, dict[HostedPhase, ResolvedHostedPhase]] | None = None) -> None:
-        self.request, self.started, self.operator, self.prepared = request, started, operator, prepared
-        self.hosted = request.hosted_policy
-        self.source = request.source.resolve(strict=True)
+        self.request, self.started, self.operator = request, started, operator
+        self.acceleration, self.prepared = acceleration, prepared
+        self.hosted, self.source = request.hosted_policy, request.source.resolve(strict=True)
         self._hosted_resolved = (hosted_resolved if hosted_resolved is not None
                                  else None if self.hosted is None else self.hosted.resolve(self.source))
         self.backends: dict[str, Backend] = {}
         self.inputs: dict[str, BackendExecutionInput] = {}
-        # The cancellation or hosted-policy refusal that ended dispatch, raised once output is finalized.
         self.raised: asyncio.CancelledError | UnsupportedHostedPolicy | None = None
         self.models: ModelPolicy
 
@@ -338,13 +350,12 @@ class _Run:
         captured = work.captured_source
         assert captured is not None
         diff_path = session.write_review_input(work.repo, Path("committed/diff.patch"), captured.diff)
+        change = ReviewChange(diff_path, list(captured.files))
         program = await review_planning.plan_review(profile, work, self.backends, settings, ReviewPlan(
-            run_id=run_id, subject=self._subject(original, captured),
-            change=ReviewChange(diff_path, list(captured.files)),
-            started=self.started, historical_context=historical, immutable_input=request.immutable_input,
-            allowed_tools=None if hosted is None else HOSTED_PI_TOOLS,
-            requested=request.requested(),
-            system1_env=None if hosted is None else hosted.environment, operator=self.operator))
+            run_id=run_id, subject=self._subject(original, captured), change=change, started=self.started,
+            historical_context=historical, immutable_input=request.immutable_input, requested=request.requested(),
+            allowed_tools=None if hosted is None else HOSTED_PI_TOOLS, operator=self.operator,
+            system1_env=None if hosted is None else hosted.environment, acceleration=self.acceleration))
         run_session = RunSession(spec=spec, repo=repo, work=work, profile=profile, backends=BackendPool(self.models),
                                  target=target, artifacts=session, owner=owner)
         recorder = open_recorder(run_session, artifacts, DaydreamRunFlow.COMMITTED_REVIEW,

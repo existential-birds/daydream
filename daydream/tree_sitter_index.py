@@ -215,6 +215,17 @@ def _file_imports(repo_root: Path, file: str) -> tuple[str, ...] | None:
     return None if index is None else index.imports
 
 
+def direct_import_paths_for_source(file: str, source: bytes) -> list[str] | None:
+    """Candidate repository paths for every direct import of frozen *source*, or None if unsupported/unparsable."""
+    suffix = PurePosixPath(file).suffix.lower()
+    if suffix not in _CANDIDATES:
+        return None
+    index = file_index(LANGUAGE_BY_SUFFIX[suffix], source)
+    if index is None or index.tree.root_node.has_error:
+        return None
+    return [candidate for imp in index.imports for candidate in _resolve_import(imp, file)]
+
+
 def direct_import_paths(repo: Path, changed_file: str) -> list[str]:
     """Candidate repository paths for every direct import of a confined *changed_file*."""
     imports = (_file_imports(repo, changed_file) if git_observed_path_is_confined(repo, changed_file) else None) or ()

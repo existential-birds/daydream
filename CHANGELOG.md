@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Opt-in `precompiled_context`, `prior_decisions`, and stateless `one_shot` fast path on `CommittedReviewRequest`:**
+  Added three engine seams for lower-cost committed reviews while keeping the multi-turn review loop as the default:
+  1. **Bounded `precompiled_context` (`daydream/review_precompiled.py`, `daydream/review_dispatch_prompt.py`):**
+     Accepts up to 64 embedder-supplied `PrecompiledContextBlock` entries
+     (`caller`/`callee`/`interface`/`diagnostic`/`context`, up to 8 KiB per block or 2 KiB per diagnostic) anchored to
+     `(path, side, source_range)`. Validates fail-fast before capture, verifies confinement and exact frozen line
+     slices via `SourceResolver` (dropping stale/forged/out-of-range blocks fail-closed), records a content-free
+     descriptor in `settings["precompiled_context"]`, and injects deduplicated host-token-framed blocks into discovery,
+     follow-up, and challenge dispatches within a 32 KiB metadata+body budget.
+  2. **Fail-closed `prior_decisions` (`daydream/review_prior.py`, `HostCachedUnchangedDecision` in `SealedReview` v3):**
+     Accepts `PriorReviewDecisions` for incremental delta reuse and admits `status: "host_cached_unchanged"` only
+     when `graph_complete=True`, profile and operator-instruction digests match, the prior decision carried a reusable
+     status (`reviewed` or `host_cached_unchanged`), current and pre-rename paths are outside `HARD_DENY_GLOBS` and
+     open-claim neighborhoods, and exact diff and 1-hop frozen-blob neighborhood SHA-256 digests
+     (`compute_target_cache_keys`) match verbatim. Excluded from System 1 triage, batches, and `scale`, recorded in
+     `settings["prior_decisions"]`, and rendered in `render_committed_review`.
+  3. **Opt-in stateless `one_shot` fast path with inline escalation (`daydream/backends/openai_compat.py`,
+     `daydream/review_oneshot.py`):** Accepts `OneShotConfig` for eligible single-batch discovery and fully
+     pre-inlined challenge dispatches through a strictly lazy OpenAI-compatible `httpx` backend (`OneShotHttpBackend`)
+     recording full `daydream.run.v6` evidence. A structured `need_more_context` response or HTTP/schema/host-tool
+     rejection escalates atomically inline to the multi-turn backend (partial submissions retain admitted items and
+     escalate only undecided targets/claims), while tool/wall budget exhaustion, interruption, source-integrity errors,
+     and indeterminate post-acceptance host-tool fatals fail closed
+     ([docs/runtime.md](docs/runtime.md#assignment-policy-and-work),
+     [#2114](https://github.com/existential-birds/daydream/issues/2114)).
 - **BREAKING — deterministic `host_non_behavioral` pre-skip (`SealedReview` schema v3):** Added fail-closed,
   zero-LLM-call host classification (`daydream/non_behavioral.py`) before System 1 triage and batching for provably
   non-behavioral modified regular (`100644`) text files: explicit lockfiles, `*.snap` snapshots, allowlisted

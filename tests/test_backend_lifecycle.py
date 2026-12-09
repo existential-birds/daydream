@@ -62,7 +62,16 @@ with contextlib.redirect_stdout(io.StringIO()):
     else:
         raise AssertionError("--help returned")
 assert loaded() == set(), loaded()
-assert not {"daydream.system1", "daydream.review_system1"} & set(sys.modules)
+assert not {"daydream.system1", "daydream.review_system1", "daydream.backends.openai_compat"} & set(sys.modules)
+import daydream.review_oneshot as _review_oneshot
+assert _review_oneshot.validate_one_shot_config(None) is None
+assert "daydream.backends.openai_compat" not in sys.modules
+_saved_httpx = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "httpx" or k.startswith("httpx.")}
+sys.modules["httpx"] = None
+from daydream.backends.openai_compat import OneShotConfig as _OneShotConfig
+assert _OneShotConfig(endpoint_url="https://api.example.com/v1", model="m").model == "m"
+del sys.modules["httpx"]
+sys.modules.update(_saved_httpx)
 
 from daydream.backends import AgentRequest, ResultEvent, TextEvent, load_adapters
 from daydream.repo_config import RepoConfig

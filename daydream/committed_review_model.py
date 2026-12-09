@@ -17,7 +17,7 @@ from daydream.repository_paths import RepoPath
 from daydream.review_budget import StopRecord
 from daydream.review_diagram import DiagramResult
 from daydream.review_enrichment_models import ChangeSummaryResult, ConfidenceResult, RiskResult
-from daydream.review_result import AnalyzedSubject, JsonObject, TerminalResult
+from daydream.review_result import AnalyzedSubject, JsonObject, Sha256, TerminalResult
 
 type Text = Annotated[str, Field(min_length=1, max_length=4096)]
 type Identifier = Annotated[str, Field(max_length=512)]
@@ -161,6 +161,17 @@ class HostNonBehavioralDecision(StrictModel):
     evidence_refs: Refs
 
 
+class HostCachedUnchangedDecision(StrictModel):
+    """Fail-closed host reuse of a verified unchanged target from an earlier sealed review (#2114)."""
+
+    status: Literal["host_cached_unchanged"] = "host_cached_unchanged"
+    prior_run_id: Annotated[str, Field(min_length=1, max_length=512)]
+    target_diff_sha256: Sha256
+    neighborhood_sha256: Sha256
+    profile_digest: Sha256
+    evidence_refs: Refs
+
+
 class System1SkippedDecision(StrictModel):
     """Opt-in System 1 non-behavioral fast path; carries at most four of the target's sources (#2005)."""
 
@@ -173,11 +184,18 @@ class System1SkippedDecision(StrictModel):
 
 
 type TargetDecision = Annotated[
-    ReviewedDecision | NotReviewedDecision | HostBinaryDecision | HostNonBehavioralDecision | System1SkippedDecision,
+    ReviewedDecision
+    | NotReviewedDecision
+    | HostBinaryDecision
+    | HostNonBehavioralDecision
+    | HostCachedUnchangedDecision
+    | System1SkippedDecision,
     Field(discriminator="status"),
 ]
-COVERED_STATUSES = frozenset({"reviewed", "host_binary", "host_non_behavioral", "system1_skipped"})
-HOST_STATUSES = ("host_binary", "host_non_behavioral", "system1_skipped")
+COVERED_STATUSES = frozenset({
+    "reviewed", "host_binary", "host_non_behavioral", "host_cached_unchanged", "system1_skipped",
+})
+HOST_STATUSES = ("host_binary", "host_non_behavioral", "host_cached_unchanged", "system1_skipped")
 
 
 class TargetSubmission(StrictModel):
@@ -333,7 +351,7 @@ class SealedReview(StrictModel):
     schema_version: Literal[3] = 3
     run_id: str
     subject: AnalyzedSubject
-    planned_work_id: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    planned_work_id: Sha256
     targets: list[ReviewTarget]
     decisions: dict[str, TargetDecision]
     claims: list[Claim]

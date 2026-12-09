@@ -11,38 +11,32 @@ import asyncio
 import secrets
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING
 
 import anyio
 
-from daydream import agent
+from daydream import agent, review_oneshot as oneshot
 from daydream.backends import Backend, effective_fanout_concurrency
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
-from daydream.committed_review_model import Claim, section
-from daydream.committed_review_prompts import (
-    HISTORICAL_PREVIEW_LABEL,
-    DispatchPromptOptions,
-    build_dispatch_instructions,
-    instruction_json,
-)
+from daydream.committed_review_model import section
+from daydream.committed_review_prompts import instruction_json
 from daydream.config import REVIEWER_BATCHES_PER_ALLOWANCE
 from daydream.evidence.lifecycle import maybe_fork, phase_scope
 from daydream.evidence.models import DaydreamPhase
 from daydream.evidence.recorder import get_current_recorder
-from daydream.first_message_context import historical_context_preview, preinlined_claim_blocks, supplied_target_context
 from daydream.json_utils import canonical_json
 from daydream.observability.spans import record_stop
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_dispatch_prompt import compose_first_message
 from daydream.review_engine import LARGEST_TOOL_RESULT_BYTES, Review
 from daydream.review_enrichments import Enrichments
+from daydream.review_oneshot import PreparedAcceleration, ReviewAcceleration
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
-
-    from pydantic import JsonValue
 
     from daydream.committed_review_model import Settings
     from daydream.committed_review_prompts import OperatorInstructions
@@ -54,14 +48,7 @@ if TYPE_CHECKING:
 FANOUT_CEILING = 10
 MIN_WORK_CALLS = 2
 FINALIZATION_S = 120
-# Model-facing subset of settings sent in assignment.profile (omits duplicated strategies, native_contexts,
-# hosted_policy and internal system1_* telemetry).
-_ASSIGNMENT_PROFILE_KEYS = (
-    "profile_name", "profile_digest", "profile_source", "permissions", "limits",
-    "navigation", "assignment_policy", "historical_context", "operator_instructions",
-)
 type Reserves = Mapping[str, float]
-type Block = tuple[str, JsonValue, str]
 
 
 def emit_schedule_event(recorder: EvidenceRecorder | None, kind: str, name: str, metadata: JsonObject) -> None:
@@ -105,7 +92,15 @@ class ReviewChange:
 
 
 @dataclass(frozen=True, kw_only=True)
-class ReviewPlan:
+class _ReviewPlanAcceleration:
+    """Optional precompiled context, prior decisions, and one-shot fast path."""
+
+    acceleration: ReviewAcceleration = field(default_factory=ReviewAcceleration)
+    prepared: PreparedAcceleration = field(default_factory=PreparedAcceleration)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReviewPlan(_ReviewPlanAcceleration):
     """What one review covers, with which authority, beyond the profile, workspace and backends."""
 
     run_id: str
@@ -158,6 +153,13 @@ class Schedule:
         self._followed: set[str] = set()
         self._queued: dict[str, int] = {}
         self._round_tokens: dict[str, str] = {}
+        self._escalated_to: dict[str, str] = {}
+        self._preinlined: dict[str, list[tuple[JsonObject, str]]] = {}
+
+    def _resolved(self, attempt_id: str) -> str:
+        while attempt_id in self._escalated_to:
+            attempt_id = self._escalated_to[attempt_id]
+        return attempt_id
 
     @cached_property
     def diff_by_file(self) -> dict[str, str]:
@@ -186,9 +188,10 @@ class Schedule:
             ordered = self.system1.order([t for batch in self.batches for t in batch], self.review)
             (attempt_id,) = self.review.plan("discovery", [ordered])
             await self.dispatch(attempt_id, self.local, self.local_reserves)
-            if self._capacity_stopped(attempt_id):
+            if (self._capacity_stopped(self._resolved(attempt_id))
+                    and (undecided := [t for t in ordered if t not in self.review.decisions])):
                 # Supplied targets cannot fit the native model: once more without them, to navigate.
-                (attempt_id,) = self.review.plan("discovery", [ordered])
+                (attempt_id,) = self.review.plan("discovery", [undecided])
                 await self.dispatch(attempt_id, self.local, self.local_reserves, supply=False)
         await self._challenge(recorder)
         if self.system1.routes:
@@ -203,8 +206,9 @@ class Schedule:
             await self.system1.challenge_triage(review, self.diff_by_file, self.ledger, self.settings)
         while (pending := {(claim.uid, claim.revision) for claim in review.pending()}) and not self._spent():
             fresh = not pending <= attempted
-            progressed = any(review.attempts[a].progress for a in last)
-            if not (fresh or progressed or (not retried and any(review.stopped(a) is not None for a in last))):
+            progressed = any(review.attempts[self._resolved(a)].progress for a in last)
+            if not (fresh or progressed or (not retried and any(
+                    review.stopped(self._resolved(a)) is not None for a in last))):
                 return
             retried, attempted = not fresh and not progressed, attempted | pending
             last = review.plan("challenge", claims=self._challenge_groups())
@@ -321,23 +325,67 @@ class Schedule:
         if unsupported:
             raise unsupported[0]
 
+    @staticmethod
+    def _is_incremental(attempt: Attempt, *, supply: bool) -> bool:
+        return not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
+
+    async def _try_one_shot(self, attempt: Attempt, parent: BudgetLedger, reserves: Reserves, *,
+                            allocation: int | None, supply: bool) -> bool:
+        cfg, review = self.plan.prepared.one_shot, self.review
+        if (cfg is None or self._is_incremental(attempt, supply=supply)
+                or attempt.kind not in {"discovery", "challenge"}
+                or (attempt.kind == "challenge" and not (cfg.challenge and attempt.claims))):
+            return False
+        preinlined, has_omitted = await oneshot.preinlined_for_attempt(review, attempt, self.diff_by_file)
+        if not oneshot.is_one_shot_eligible(cfg, attempt, review, supply=supply, incremental=False,
+                                            has_omitted_claims=has_omitted):
+            if preinlined is not None:
+                self._preinlined[attempt.attempt_id] = preinlined
+            return False
+        budget = parent.carve(f"committed:{attempt.kind}", limit=allocation)
+        self._announce(attempt, "one_shot", budget, supply=supply)
+        token = self._round_tokens.pop(attempt.attempt_id, secrets.token_hex(16))
+        instructions, prompt = await self._first_message(
+            attempt, token, supply=supply, incremental=False, one_shot=True, preinlined=preinlined)
+        outcome = await oneshot.run_one_shot_attempt(
+            cfg, review, attempt, instructions=instructions, prompt=prompt, budget=budget, reserves=reserves,
+            recorded_system_prompt=self._recorded, env=self.plan.system1_env)
+        oneshot.record_one_shot_settings(self.settings, cfg, outcome, attempt.kind)
+        if (fallback_id := oneshot.plan_one_shot_fallback(review, attempt, outcome)) is not None:
+            self._escalated_to[attempt.attempt_id] = fallback_id
+            self._followed.add(attempt.attempt_id)
+            self._round_tokens[fallback_id] = token
+            fallback_alloc = None if allocation is None else max(0, allocation - budget.charged)
+            await self._dispatch_multi(fallback_id, parent, reserves, allocation=fallback_alloc, supply=supply)
+        return True
+
     async def dispatch(self, attempt_id: str, parent: BudgetLedger, reserves: Reserves, *,
                        allocation: int | None = None, supply: bool = True) -> None:
         """Run one attempt on its own ledger carved from ``parent``; local work gets its targets supplied."""
+        if not await self._try_one_shot(self.review.attempts[attempt_id], parent, reserves,
+                                        allocation=allocation, supply=supply):
+            await self._dispatch_multi(attempt_id, parent, reserves, allocation=allocation, supply=supply)
+
+    async def _dispatch_multi(self, attempt_id: str, parent: BudgetLedger, reserves: Reserves, *,
+                              allocation: int | None = None, supply: bool = True) -> None:
         review, attempt = self.review, self.review.attempts[attempt_id]
+        token = self._round_tokens.pop(attempt_id, secrets.token_hex(16))
+        preinlined = self._preinlined.pop(attempt_id, None)
         route, backend = self.system1.route(attempt, self.backends)
-        budget = parent.carve(f"committed:{attempt.kind}", limit=self.system1.fast_challenge_allocation(
-            allocation or remaining(parent), MIN_WORK_CALLS) if route == "challenge_fast" else allocation)
+        base_alloc = remaining(parent) if allocation is None else allocation
+        limit = (self.system1.fast_challenge_allocation(base_alloc, MIN_WORK_CALLS)
+                 if route == "challenge_fast" else allocation)
+        budget = parent.carve(f"committed:{attempt.kind}", limit=limit)
         incremental = self._announce(attempt, route, budget, supply=supply)
         binding, schema = review.open(attempt_id, budget=budget, reserves=reserves, incremental=incremental)
-        token = self._round_tokens.pop(attempt_id, secrets.token_hex(16))
         binding.retry_context = lambda: (f"\n{token} Admitted by earlier attempts of this work: "
                                          f"{instruction_json(review.admitted(attempt_id))}\n")
         stop: StopRecord | None = None
         settled = False
         try:
             await anyio.to_thread.run_sync(review.check)
-            instructions, prompt = await self._first_message(attempt, token, supply=supply, incremental=incremental)
+            instructions, prompt = await self._first_message(
+                attempt, token, supply=supply, incremental=incremental, preinlined=preinlined)
             phase = DaydreamPhase.CHALLENGE if attempt.kind == "challenge" else DaydreamPhase.REVIEW
             async with phase_scope(phase, stage=f"committed-{attempt.kind.replace('_', '-')}"):
                 stop = agent.stop_of(await agent.run_agent(
@@ -362,7 +410,7 @@ class Schedule:
 
     def _announce(self, attempt: Attempt, route: str, budget: BudgetLedger, *, supply: bool) -> bool:
         """Emit the dispatch event; review_admit is exposed when one batch may not hold the work, or without supply."""
-        incremental = not supply or len(attempt.claims if attempt.kind == "challenge" else attempt.targets) > 16
+        incremental = self._is_incremental(attempt, supply=supply)
         recorder = get_current_recorder()
         if recorder is not None:
             # Host callbacks run outside the attempt's task context, so they read this captured recorder.
@@ -383,64 +431,13 @@ class Schedule:
         self.review.finish(attempt_id, stop, settled=settled, allocation=budget.limit,
                            route=route if self.system1.routed else None)
 
-    async def _first_message(self, attempt: Attempt, token: str, *, supply: bool, incremental: bool) -> tuple[str, str]:
-        """Constant standing instructions, and a first message of host-token lines plus untrusted bytes."""
-        review, kind = self.review, attempt.kind
-        supplied = supply and kind in {"discovery", "follow_up"}
-        context = review.context(attempt.attempt_id)
-        hints, pairs = self.system1.advisory(attempt)
-        if hints is not None:
-            context["advisory_hints"] = hints
-        claims = [c for c in review.pending() if attempt.claims.get(c.uid) == c.revision]
-        profile = self._assignment_profile(incremental=incremental)
-        assignment: JsonValue = {
-            "kind": kind, "run_id": review.run_id, "analyzed_revision": review.subject.model_dump(),
-            "captured_root": str(review.root), "catalog": review.navigator.catalog(), "work": context,
-            "claims": [c.model_dump(mode="json") for c in claims], "profile": profile}
-        strategy = section(self.settings, "strategies")["challenge" if kind == "challenge" else "discovery"]
-        instructions = build_dispatch_instructions(
-            kind, str(strategy), token,
-            DispatchPromptOptions(
-                supplied=supplied, incremental_admission=incremental, focused_cross=bool(pairs),
-                advisory_hints=hints is not None or (kind == "discovery" and self.system1.hints is not None),
-                operator=self.plan.operator))
-        admit = ", admit batches with review_admit" if incremental else ""
-        prompt = (f"{token} Begin the committed review {kind} assignment. Navigate with review_source{admit} and "
-                  f"finish with structured_output.\n"
-                  f"{token} Committed review assignment: {instruction_json(assignment)}\n")
-        if supply and (preview := historical_context_preview(review.navigator.historical)) is not None:
-            prompt += f"{token} {HISTORICAL_PREVIEW_LABEL} {instruction_json(preview)}\n"
-        blocks = await self._blocks(attempt.targets if supplied else (), claims)
-        blocks.extend(("Focused cross-batch pair excerpt (untrusted repository bytes):", pair.advisory_entry(),
-                       f"{pair.excerpt_a}\n{pair.excerpt_b}") for pair in pairs)
-        for label, meta, body in blocks:
-            prompt += f"\n{token} {label}\n{token} {instruction_json(meta)}\n{body}"
-        return instructions, prompt
-
-    def _assignment_profile(self, *, incremental: bool) -> dict[str, JsonValue]:
-        """Model-facing profile slice: limits, navigation, policy and descriptors without host telemetry."""
-        profile = {key: self.settings[key] for key in _ASSIGNMENT_PROFILE_KEYS if key in self.settings}
-        if not incremental:
-            profile["navigation"] = {**section(self.settings, "navigation"), "admission_tool": None}
-        return profile
-
-    async def _blocks(self, targets: Sequence[str], claims: list[Claim]) -> list[Block]:
-        review, blocks = self.review, list[Block]()
-        supplied = await anyio.to_thread.run_sync(
-            supplied_target_context, review.root,
-            [(review.targets[t], review.inputs.diffs[t]) for t in targets], self.diff_by_file.keys())
-        for target in targets:
-            returned = review.navigator.lookup({"target_id": target, "path": None, "historical_context": None,
-                                                "cursor": None})
-            blocks.append(("Supplied target, as review_source returns it:", returned, str(returned.pop("content"))))
-            blocks.extend(("Supplied target context (untrusted repository bytes):", meta, body)
-                          for meta, body in supplied if meta["target_id"] == target)
-        preinlined = await anyio.to_thread.run_sync(
-            lambda: preinlined_claim_blocks(review.root, [c.model_dump(mode="json") for c in claims],
-                                            self.diff_by_file, read_side=review.source_text))
-        blocks.extend(("Pre-inlined claim context (untrusted repository bytes):", meta, body)
-                      for meta, body in preinlined)
-        return blocks
+    async def _first_message(self, attempt: Attempt, token: str, *, supply: bool, incremental: bool,
+                             one_shot: bool = False,
+                             preinlined: Sequence[tuple[JsonObject, str]] | None = None) -> tuple[str, str]:
+        return await compose_first_message(
+            self.review, self.settings, self.system1, attempt, token, self.diff_by_file, supply=supply,
+            incremental=incremental, one_shot=one_shot, precompiled=self.plan.prepared.precompiled,
+            operator=self.plan.operator, preinlined=preinlined)
 
 
 def _seconds(value: float | None) -> float | None:
