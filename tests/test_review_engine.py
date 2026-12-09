@@ -425,9 +425,13 @@ async def test_rendered_report_and_summary_present_every_disposition(review: Rev
     first, second, third = await _discover(review, _claim(review), _claim(review, file="caller.py", title="<b>X</b>"),
                                            _claim(review, title="Unjudged", claim="Other."))
     await _challenge(review, [_verdict(review.claims[first]), _verdict(review.claims[second], "rejected")])
+    summary_file = SummaryFile(path="logo.bin", added_lines=0, removed_lines=0, binary=True, description="Logo.")
+    with pytest.raises(ValidationError, match="total_files must cover listed files"):
+        BuiltChangeSummary(overview="X.", key_changes=["Y."], total_files=1, generator=Scorer(id="model", model="m"),
+                           files=[summary_file, summary_file])
     review.change_summary = BuiltChangeSummary(
         overview="Sets <zero>.", key_changes=["Zero & one."], total_files=4, generator=Scorer(id="model", model="m"),
-        files=[SummaryFile(path="logo.bin", added_lines=0, removed_lines=0, binary=True, description="Logo.")])
+        files=[summary_file])
     (attempt_id,) = review.plan("challenge", claims=[{third: 1}])
     review.finish(attempt_id, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed"), settled=False,
                   allocation=3)
@@ -650,14 +654,13 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(tmp_path: Path)
     assert list(detect_non_behavioral_targets(uncaptured, repo, review.subject)) == ["fmt.py"]
     # Nested secret/ paths and fixture/testdata/snapshot/golden docs fail closed; ordinary docs still skip.
     extra = tmp_path / "extra_fail_closed"
+    extra_docs = ("testdata/golden.rst", "pkg/snapshots/out.md", "pkg/__snapshots__/out.md", "pkg/golden/out.md",
+                  "fixture/doc.rst", "src/__fixtures__/expected.md", "test_data/out.md", "test-data/out.rst",
+                  "pkg/snapshot/out.md", "pkg/goldens/out.md", "pkg/__mocks__/out.md")
     extra_head = seed_feature_branch(
         extra,
-        base={"README.md": "a\n", "pkg/secret/config.py": "K = 1\n", "testdata/golden.rst": "a\n",
-              "pkg/snapshots/out.md": "a\n", "pkg/__snapshots__/out.md": "a\n", "pkg/golden/out.md": "a\n",
-              "fixture/doc.rst": "a\n"},
-        feature={"README.md": "b\n", "pkg/secret/config.py": "# note\nK = 1\n", "testdata/golden.rst": "b\n",
-                 "pkg/snapshots/out.md": "b\n", "pkg/__snapshots__/out.md": "b\n", "pkg/golden/out.md": "b\n",
-                 "fixture/doc.rst": "b\n"},
+        base={"README.md": "a\n", "pkg/secret/config.py": "K = 1\n", **dict.fromkeys(extra_docs, "a\n")},
+        feature={"README.md": "b\n", "pkg/secret/config.py": "# note\nK = 1\n", **dict.fromkeys(extra_docs, "b\n")},
     )
     extra_base = git(extra, "rev-parse", "main")
     extra_cap = capture_source(extra, tmp_path / "extra_cap", base_sha=extra_base, head_sha=extra_head,

@@ -62,7 +62,8 @@ _LOCKFILE_NAMES = frozenset({
 _DOC_SUFFIXES = frozenset({".md", ".rst"})
 _DOC_DENIED_DIRS = frozenset({
     ".github", ".agents", ".claude", ".codex", ".pi", ".cursor",
-    "fixtures", "fixture", "testdata", "snapshots", "__snapshots__", "golden",
+    "fixtures", "fixture", "__fixtures__", "testdata", "test_data", "test-data",
+    "snapshots", "snapshot", "__snapshots__", "golden", "goldens", "__mocks__",
 })
 _DOC_DENIED_NAMES = frozenset({
     "agents.md", "claude.md", "skill.md", "system.md", "append_system.md", "copilot-instructions.md",

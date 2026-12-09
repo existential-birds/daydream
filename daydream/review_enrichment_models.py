@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import RepoPath
@@ -62,6 +62,12 @@ class BuiltChangeSummary(StrictModel):
     files: Annotated[list[SummaryFile], Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_FILES)]
     total_files: Annotated[int, Field(ge=1)]
     generator: Scorer
+
+    @model_validator(mode="after")
+    def _validate_total_files(self) -> Self:
+        if self.total_files < len(self.files):
+            raise ValueError("total_files must cover listed files")
+        return self
 
     @property
     def more_files(self) -> int:
