@@ -541,6 +541,9 @@ def test_item_identities_survive_renumbering_and_name_their_sources() -> None:
     ("python", b"import os  # isort: skip\n", b"import os\n", False),
     ("python", b"# fmt: off\nx = 1\n", b"x = 1\n", False),
     ("javascript", b"// @flow\nexport const x = 1;\n", b"export const x = 1;\n", False),
+    ("javascript", b"function f() { return /*\n*/ value; }\n", b"function f() { return value; }\n", False),
+    ("typescript", b"function f() { return /*\n*/ value; }\n", b"function f() { return value; }\n", False),
+    ("go", b"package p\nfunc f() int { return /*\n*/ 1 }\n", b"package p\nfunc f() int { return 1 }\n", False),
     ("go", b"//go:build linux\npackage p\n", b"package p\n", False),
     ("go", b"package p\n//\t+build linux\nfunc f() {}\n", b"package p\n//\t+build darwin\nfunc f() {}\n", False),
     ("go", b'package p\n/* int add(int a, int b) { return a + b; } */\nimport "C"\n',
@@ -630,6 +633,7 @@ def _assert_doc_allowlist_and_source_cache(tmp_path: Path, monkeypatch: pytest.M
         "fixtures/README.md", "docs/testdata/golden.rst", "docs/snapshots/out.md", "docs/__snapshots__/out.md",
         "docs/golden/out.md", "docs/fixture/doc.rst", "docs/__fixtures__/expected.md", "docs/test_data/out.md",
         "docs/test-data/out.rst", "docs/snapshot/out.md", "docs/goldens/out.md", "docs/__mocks__/out.md",
+        "docs/mock/README.md", "docs/mocks/guide.md", "docs/prompt/guide.md", "docs/template/page.md",
     )
     allowed_docs = ("README.md", "CHANGELOG.md", "packages/sub/README.md", "doc/overview.rst")
     extra_head = seed_feature_branch(

@@ -70,8 +70,9 @@ _STANDARD_DOC_NAMES = frozenset({
 })
 _DOC_ROOT_DIRS = frozenset({"docs", "doc"})
 _DOC_DENIED_DIRS = frozenset({
-    "fixtures", "fixture", "__fixtures__", "testdata", "test_data", "test-data",
-    "snapshots", "snapshot", "__snapshots__", "golden", "goldens", "__mocks__", "prompts", "templates",
+    "fixture", "fixtures", "testdata", "test_data", "test-data",
+    "snapshot", "snapshots", "golden", "goldens",
+    "mock", "mocks", "prompt", "prompts", "template", "templates",
 })
 _DOC_DENIED_STEM_PREFIXES = (
     "agents", "claude", "gemini", "codex", "copilot", "cursor", "skill",
@@ -88,10 +89,17 @@ def _is_language_behavioral_comment(language_id: str, node: Node, text: str) -> 
         case "python":
             return node.start_point[0] <= 1 and (text.startswith("#!") or bool(_PYTHON_CODING_RE.search(text)))
         case "go":
-            return bool(_GO_DIRECTIVE_RE.search(text)) or any(marker in text for marker in _GO_MARKERS)
+            return (
+                (text.startswith("/*") and "\n" in text)
+                or bool(_GO_DIRECTIVE_RE.search(text))
+                or any(marker in text for marker in _GO_MARKERS)
+            )
         case "typescript" | "tsx" | "javascript":
             lower = text.lower()
-            return any(marker in lower for marker in _JS_MARKERS)
+            return (
+                (text.startswith("/*") and any(ch in text for ch in "\n\r\u2028\u2029"))
+                or any(marker in lower for marker in _JS_MARKERS)
+            )
         case "rust":
             return text.startswith(_RUST_DOC_PREFIXES) or (text.startswith("/**") and text != "/**/")
         case _:
@@ -181,7 +189,7 @@ def _is_allowed_doc(path: str, posix: PurePosixPath) -> bool:
     if posix.suffix.lower() not in _DOC_SUFFIXES or is_test_path(path):
         return False
     parents = tuple(part.lower() for part in posix.parts[:-1])
-    if any(part.startswith(".") or part in _DOC_DENIED_DIRS for part in parents):
+    if any(part.startswith(".") or part.strip("_") in _DOC_DENIED_DIRS for part in parents):
         return False
     if posix.name.lower() in _STANDARD_DOC_NAMES:
         return True
