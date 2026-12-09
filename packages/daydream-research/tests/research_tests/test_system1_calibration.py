@@ -197,8 +197,17 @@ def _rewrite_review(run_dir: Path, **changes: object) -> None:
 
 def _seed_preskipped_run(run_dir: Path) -> Path:
     (run_dir / "deep").mkdir(parents=True, exist_ok=True)
-    files = ("README.md", "bin_only.dat", "fmt.py", "mixed.py", "s1_skip.py", "src/billing.py")
-    diff = "".join(f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1,1 +1,1 @@\n-a\n+b\n" for p in files)
+    plain = ("README.md", "bin_only.dat", "fmt.py", "mixed.py", "s1_skip.py")
+    early_hunk = "@@ -1,1 +1,120 @@\n-old\n" + "".join(f"+pad_{i:03d} = '{'x' * 55}'\n" for i in range(120))
+    late_hunk = "@@ -500,1 +500,1 @@\n-safe()\n+late_bug()\n"
+    billing_diff = (
+        f"diff --git a/src/billing.py b/src/billing.py\n--- a/src/billing.py\n+++ b/src/billing.py\n"
+        f"{early_hunk}{late_hunk}"
+    )
+    diff = (
+        "".join(f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1,1 +1,1 @@\n-a\n+b\n" for p in plain)
+        + billing_diff
+    )
     (run_dir / "diff.patch").write_text(diff, encoding="utf-8")
     sealed = {
         "run_id": "run-preskip",
@@ -219,7 +228,16 @@ def _seed_preskipped_run(run_dir: Path) -> Path:
             "s1_skip.py": {"status": "system1_skipped"},
             "src/billing.py": {"status": "reviewed", "reason": ""},
         },
-        "claims": [],
+        "claims": [
+            {
+                **_claim_record(
+                    "run-preskip:claim:1", "src/billing.py", 500, "high", "Late hunk bug",
+                    claim="calls late_bug()", trigger="run", consequence="crash", grounds="line 500",
+                ),
+                "disposition": "confirmed",
+                "attempt_id": "attempt:1",
+            }
+        ],
         "findings": [],
         "attempts": [],
         "settings": {"assignment_policy": {"decomposed": False}},
@@ -261,9 +279,14 @@ def test_shadow_inputs_load_from_archives_snapshots_and_cli(
     )
     cross = load_shadow_cases_from_runs([tmp_path / "inelig"]).cross_assignments
     assert [(c.run_id, c.positive, c.gateable) for c in cross] == [("edged", False, False), ("unfin", False, False)]
-    # Host-pre-skipped files (host_non_behavioral/host_binary) are omitted; mixed, reviewed and S1-skipped files stay.
-    preskipped = load_shadow_cases_from_runs([_seed_preskipped_run(tmp_path / "preskip")]).targets
-    assert [c.state["path"] for c in preskipped] == ["mixed.py", "s1_skip.py", "src/billing.py"]
+    # Host-pre-skipped files are omitted; mixed/reviewed/S1-skipped stay, and claims extract their cited late hunk.
+    preskip_ds = load_shadow_cases_from_runs([_seed_preskipped_run(tmp_path / "preskip")])
+    assert (
+        [c.state["path"] for c in preskip_ds.targets],
+        "+late_bug()" in preskip_ds.claims[0].state["cited_diff"],
+        "+pad_000" in preskip_ds.claims[0].state["cited_diff"],
+        preskip_ds.claims[0].state["enclosing_source"],
+    ) == (["mixed.py", "s1_skip.py", "src/billing.py"], True, False, "")
 
     store = LocalRecordStore(tmp_path / "store")
     rec = projection_run("store-run-1", dispositions=("accepted",))

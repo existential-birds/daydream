@@ -4,10 +4,11 @@ A target is pre-skipped only when every diff block for its file is an in-place r
 non-executable UTF-8 text modification (mode 100644, no renames, copies, adds, deletes,
 mode changes, binary patches, or NUL bytes) outside hard-denied paths and matches one of
 four explicit categories: lockfile, snapshot, allowlisted documentation (standard repo
-doc files or non-agent/non-prompt ``docs/`` / ``doc/`` ``.md``/``.rst`` files outside
-test, dot-prefixed, fixture, snapshot, golden, mock, prompt, and template directories),
-or tree-sitter AST-equivalent formatting/comment-only source edits. Any error or
-ambiguity fails closed.
+doc files or ``docs/`` / ``doc/`` ``.md``/``.rst`` files excluding test paths,
+dot-prefixed directories, and the reserved agent/skill/rules/prompt/system/fixture/
+testdata/snapshot/golden/mock/template directories and stem prefixes below), or
+tree-sitter AST-equivalent formatting/comment-only source edits. Any error or ambiguity
+fails closed.
 """
 
 from __future__ import annotations
@@ -70,12 +71,13 @@ _STANDARD_DOC_NAMES = frozenset({
 })
 _DOC_ROOT_DIRS = frozenset({"docs", "doc"})
 _DOC_DENIED_DIRS = frozenset({
+    "agent", "agents", "skill", "skills", "rule", "rules",
     "fixture", "fixtures", "testdata", "test_data", "test-data",
     "snapshot", "snapshots", "golden", "goldens",
     "mock", "mocks", "prompt", "prompts", "template", "templates",
 })
 _DOC_DENIED_STEM_PREFIXES = (
-    "agents", "claude", "gemini", "codex", "copilot", "cursor", "skill",
+    "agent", "claude", "gemini", "codex", "copilot", "cursor", "skill",
     "system", "append_system", "prompt", "memory", "soul", "rules", "instructions",
 )
 

@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from daydream.diff_parser import iter_diff_blocks
+from daydream.first_message_context import claim_context
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import path_is_hard_denied
@@ -23,7 +25,6 @@ from daydream_research.store import LocalRecordStore
 
 if TYPE_CHECKING:
     from collections.abc import Collection
-    from pathlib import Path
 
 _HOST_PRE_SKIP_STATUSES = frozenset({"host_binary", "host_non_behavioral"})
 
@@ -125,7 +126,7 @@ def _claim_cases(run_id: str, claims: Sequence[Mapping[str, Any]], diff_by_file:
         if disposition not in ("confirmed", "rejected"):
             continue
         payload = claim.get("payload") or {}
-        cited_diff = diff_by_file.get(str(payload.get("file") or ""), "")
+        cited_diff, _ = claim_context(Path(), payload, diff_by_file, read_side=lambda _side, _path: None)
         state = build_claim_triage_state({"title": claim.get("title"), "payload": payload}, cited_diff=cited_diff)
         cases.append(ShadowCase(run_id=run_id, state=state, positive=disposition == "confirmed"))
     return cases

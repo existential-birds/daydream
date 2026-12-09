@@ -12,18 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING — deterministic `host_non_behavioral` pre-skip (`SealedReview` schema v3):** Added fail-closed,
   zero-LLM-call host classification (`daydream/non_behavioral.py`) before System 1 triage and batching for provably
   non-behavioral modified regular (`100644`) text files: explicit lockfiles, `*.snap` snapshots, allowlisted
-  documentation (`.md`/`.rst` standard repository docs or `docs/`/`doc/` files without agent/prompt stem prefixes,
-  excluding test paths and dot-prefixed, fixture, testdata, snapshot, golden, mock, prompt, and template
-  directories), and supported tree-sitter languages (`.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.go`, `.rs`) where both
-  frozen `old` and `new` blobs parse with zero syntax errors and have identical shape- and byte-preserving CSTs
-  after stripping only non-directive comments and line continuations. Hard-denied paths (`HARD_DENY_GLOBS`, now
-  owned by `daydream/repository_paths.py`), non-allowlisted or agent/prompt/test/fixture/snapshot/golden
-  documentation files, recognized directive/doc/linter/type-checker/formatter/cgo comments, renames, copies,
-  additions, deletions, executable files, mode changes, unknown languages, and parse errors always fail closed to
-  normal review. Added `HostNonBehavioralDecision` (`status: "host_non_behavioral"`, `category`, `reason`,
-  `evidence_refs`) to `TargetDecision`, `COVERED_STATUSES`, `HOST_STATUSES`, and `render_committed_review`, and
-  bumped `SealedReview.schema_version` and `ReviewSummary.result_schema_version` from `2` to `3`
-  ([docs/runtime.md](docs/runtime.md#assignment-policy-and-work),
+  documentation (`.md`/`.rst` standard repository docs or `docs/`/`doc/` files excluding test paths, dot-prefixed
+  directories, and the reserved agent/skill/rules/prompt/system/fixture/testdata/snapshot/golden/mock/template
+  directories and filename stem prefixes defined in `daydream/non_behavioral.py`), and supported tree-sitter
+  languages (`.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.go`, `.rs`) where both frozen `old` and `new` blobs parse with
+  zero syntax errors and have identical shape- and byte-preserving CSTs after stripping only non-directive comments
+  and line continuations. Hard-denied paths (`HARD_DENY_GLOBS`, now owned by `daydream/repository_paths.py`),
+  non-allowlisted or reserved documentation files, recognized directive/doc/linter/type-checker/formatter/cgo
+  comments, renames, copies, additions, deletions, executable files, mode changes, unknown languages, and parse
+  errors always fail closed to normal review. Added `HostNonBehavioralDecision` (`status: "host_non_behavioral"`,
+  `category`, `reason`, `evidence_refs`) to `TargetDecision`, `COVERED_STATUSES`, `HOST_STATUSES`, and
+  `render_committed_review`, and bumped `SealedReview.schema_version` and `ReviewSummary.result_schema_version` from
+  `2` to `3` ([docs/runtime.md](docs/runtime.md#assignment-policy-and-work),
   [#2113](https://github.com/existential-birds/daydream/issues/2113)).
 - **Per-phase `(provider, model, thinking)` overrides on `HostedReviewPolicy`:** Added optional `thinking` and
   `phases: Mapping[HostedPhase, HostedPhaseOverride]` (`discovery`, `discovery_fast`, `cross_assignment`, `challenge`,

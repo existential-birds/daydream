@@ -634,6 +634,8 @@ def _assert_doc_allowlist_and_source_cache(tmp_path: Path, monkeypatch: pytest.M
         "docs/golden/out.md", "docs/fixture/doc.rst", "docs/__fixtures__/expected.md", "docs/test_data/out.md",
         "docs/test-data/out.rst", "docs/snapshot/out.md", "docs/goldens/out.md", "docs/__mocks__/out.md",
         "docs/mock/README.md", "docs/mocks/guide.md", "docs/prompt/guide.md", "docs/template/page.md",
+        "docs/agents/guide.md", "docs/agent.md", "docs/agent-instructions.md", "docs/skills/foo.md",
+        "docs/rules/bar.md",
     )
     allowed_docs = ("README.md", "CHANGELOG.md", "packages/sub/README.md", "doc/overview.rst")
     extra_head = seed_feature_branch(
