@@ -1,12 +1,9 @@
 """Bounded captured context committed-review work sees: first-message excerpts and paged ``review_source``.
 
-Challenge dispatches and System 1's pre-challenge triage receive each claim's cited diff hunk(s) and
-side-aware enclosing captured source, so both see the same bytes. Discovery and follow-up work receive,
-beside each supplied target, the enclosing definition of each changed hunk, the file's import block and
-the path of its conventionally named test file. Every excerpt is untrusted repository content read from
-the frozen side or confined head tree (no model or network call) and bounded per item and per message;
-pre-inlined claim blocks coalesce identical excerpts and mark budget omissions. ``Navigator`` serves
-exact frozen target diffs and captured author text in read-only pages and never mutates review state.
+Challenge dispatches and System 1 pre-challenge triage receive each claim's cited diff hunk(s) and
+side-aware enclosing captured source; discovery/follow-up work receive enclosing definitions, imports
+and matching test paths. Excerpts are untrusted frozen/confined content bounded per item and message
+with coalesced claim blocks and budget omission markers. ``Navigator`` serves read-only pages.
 """
 
 from __future__ import annotations
@@ -20,7 +17,7 @@ from typing import TYPE_CHECKING, Literal
 
 from daydream.committed_review_model import LOOKUP_TOOL, LookupRequest
 from daydream.committed_review_prompts import instruction_json
-from daydream.diff_parser import RawDiffHunk, parse_diff, split_file_diff_hunks
+from daydream.diff_parser import RawDiffHunk, diff_old_paths, parse_diff, split_file_diff_hunks
 from daydream.host_tools import HostToolRejected
 from daydream.json_utils import canonical_json
 from daydream.prompt_budget import truncate_utf8_to_budget
@@ -57,16 +54,12 @@ type Block = tuple[JsonObject, str]
 type Span = tuple[int, int]
 type _Side = Literal["old", "new"]
 type SideReader = Callable[[_Side, str], str | None]
-type _CitedRef = tuple[_Side, str, int, int, bool]
+type _CitedRef = tuple[_Side, str, int, int, bool, str | None]
 type _CitedRange = tuple[_Side, int, int]
 
 
 def historical_context_preview(historical_fields: Mapping[str, bytes]) -> JsonObject | None:
-    """A bounded untrusted JSON preview of captured PR ``title``/``context``/``body``.
-
-    Bounds are measured on ``instruction_json``-escaped UTF-8 bytes so adversarial control-character
-    or quote-dense payloads never inflate a first message. Full bytes remain on ``review_source``.
-    """
+    """Bounded untrusted JSON preview of captured PR ``title``/``context``/``body`` (measured escaped)."""
     preview: JsonObject = {}
     remaining = HISTORICAL_PREVIEW_MAX_BYTES
     for name, cap in HISTORICAL_PREVIEW_FIELDS.items():
@@ -123,7 +116,8 @@ def _parse_one_ref(entry: object) -> _CitedRef | None:
     if side not in {"old", "new"} or not isinstance(path, str) or not path or not isinstance(sr, dict):
         return None
     start, end = _pos_int(sr.get("start")), _pos_int(sr.get("end"))
-    return ("old" if side == "old" else "new", path, start, end, entry.get("role") == "assigned") if (
+    tid = raw_tid if isinstance(raw_tid := entry.get("target_id"), str) and raw_tid else None
+    return ("old" if side == "old" else "new", path, start, end, entry.get("role") == "assigned", tid) if (
         start is not None and end is not None and end >= start) else None
 
 
@@ -131,12 +125,16 @@ def _covers_line(ref: _CitedRef, line: int | None) -> bool:
     return line is not None and ref[2] <= line <= ref[3]
 
 
-def _resolve_claim_coordinates(file_path: str, line: int | None,
-                               refs: Sequence[_CitedRef]) -> tuple[_Side, str, int | None]:
+def _is_own_old_ref(ref: _CitedRef, file_path: str, old_paths: Collection[str]) -> bool:
+    return ref[0] == "old" and ref[4] and (ref[5] == file_path or ref[1] in old_paths)
+
+
+def _resolve_claim_coordinates(file_path: str, line: int | None, refs: Sequence[_CitedRef],
+                               old_paths: Collection[str]) -> tuple[_Side, str, int | None]:
     matching = [ref for ref in refs if ref[1] == file_path]
     new_refs = [ref for ref in matching if ref[0] == "new"]
     old_refs = ([ref for ref in matching if ref[0] == "old"] if matching
-                else [ref for ref in refs if ref[0] == "old" and ref[4]])
+                else [ref for ref in refs if _is_own_old_ref(ref, file_path, old_paths)])
     covered_new = any(_covers_line(ref, line) for ref in new_refs) or (line is None and bool(new_refs))
     if old_refs and not covered_new:
         chosen = next((ref for ref in old_refs if _covers_line(ref, line)), old_refs[0])
@@ -199,13 +197,15 @@ def claim_context(repo: Path, payload: Mapping[str, object], diff_by_file: Mappi
     """The bounded cited diff hunk(s) of a claim's file and the enclosing source at its cited side and line."""
     file_path, line, raw = str(payload.get("file") or ""), _pos_int(payload.get("line")), payload.get("evidence_refs")
     refs = [r for e in raw if (r := _parse_one_ref(e)) is not None] if isinstance(raw, list) else []
-    source_side, source_path, anchor_line = _resolve_claim_coordinates(file_path, line, refs)
+    file_diff = diff_by_file.get(file_path, "")
+    old_paths = diff_old_paths(file_diff)
+    source_side, source_path, anchor_line = _resolve_claim_coordinates(file_path, line, refs, old_paths)
     cited_ranges: list[_CitedRange] = [
-        (r[0], r[2], r[3]) for r in refs if r[1] in {file_path, source_path} or (r[0] == "old" and r[4])]
+        (r[0], r[2], r[3]) for r in refs
+        if r[1] in {file_path, source_path} or _is_own_old_ref(r, file_path, old_paths)]
     if line is not None and not any(s == source_side and a <= line <= b for s, a, b in cited_ranges):
         cited_ranges.append((source_side, line, line))
-    file_diff = diff_by_file.get(file_path) or diff_by_file.get(source_path, "")
-    return (_cited_diff_excerpt(file_diff, cited_ranges),
+    return (_cited_diff_excerpt(file_diff or diff_by_file.get(source_path, ""), cited_ranges),
             extract_claim_enclosing_source(repo, source_path, anchor_line, side=source_side, read_side=read_side))
 
 
@@ -330,11 +330,7 @@ def _target_blocks(repo: Path, target: ReviewTarget, diff: str, changed_files: C
 
 def supplied_target_context(repo: Path, targets: Sequence[tuple[ReviewTarget, str]],
                             changed_files: Collection[str]) -> list[Block]:
-    """Bounded head-tree context for ``(target, diff)`` pairs, in target order.
-
-    A file in *changed_files*, the review's changed files, is never listed as a matching test. Bounds and
-    deduplication follow docs/runtime.md's supplied-target contract; target bytes are never budgeted.
-    """
+    """Bounded head-tree context for ``(target, diff)`` pairs in target order (see docs/runtime.md)."""
     def key(file: str, meta: JsonObject) -> tuple[str, str]:
         return file, instruction_json([meta["context"], meta.get("source_range")])
 

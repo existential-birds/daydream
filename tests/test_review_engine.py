@@ -549,6 +549,9 @@ def test_item_identities_survive_renumbering_and_name_their_sources() -> None:
     ("go", b'package p\n/* int add(int a, int b) { return a + b; } */\nimport "C"\n',
      b'package p\n/* int add(int a, int b) { return a - b; } */\nimport "C"\n', False),
     ("typescript", b"const x = /*#__PURE__*/ fn();\n", b"const x = fn();\n", False),
+    ("javascript", b"function f() { /* @ngInject */ return 1; }\n", b"function f() { return 1; }\n", False),
+    ("javascript", b"function f() { /* @ngNoInject */ return 1; }\n", b"function f() { return 1; }\n", False),
+    ("javascript", b"/** @type {Foo} */\nconst x = 1;\n", b"const x = 1;\n", False),
     ("typescript", b"// @jest-environment node\nexport const x = 1;\n", b"export const x = 1;\n", False),
     ("typescript", b"// biome-ignore lint: ok\nexport const x = 1;\n", b"export const x = 1;\n", False),
     ("rust", b"/// outer doc\nfn f() {}\n", b"fn f() {}\n", False),
@@ -635,7 +638,8 @@ def _assert_doc_allowlist_and_source_cache(tmp_path: Path, monkeypatch: pytest.M
         "docs/test-data/out.rst", "docs/snapshot/out.md", "docs/goldens/out.md", "docs/__mocks__/out.md",
         "docs/mock/README.md", "docs/mocks/guide.md", "docs/prompt/guide.md", "docs/template/page.md",
         "docs/agents/guide.md", "docs/agent.md", "docs/agent-instructions.md", "docs/skills/foo.md",
-        "docs/rules/bar.md",
+        "docs/rules/bar.md", "docs/system/overview.md", "docs/system/README.md", "docs/systems/guide.md",
+        "docs/rule.md",
     )
     allowed_docs = ("README.md", "CHANGELOG.md", "packages/sub/README.md", "doc/overview.rst")
     extra_head = seed_feature_branch(

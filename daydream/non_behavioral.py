@@ -49,10 +49,9 @@ _PRAGMA_RE = re.compile(
 _PYTHON_CODING_RE = re.compile(r"coding[:=]\s*[-\w.]+")
 _GO_DIRECTIVE_RE = re.compile(r"^//(?:go:|line\b|export\b|\s*\+build\b)|^/\*line\b")
 _GO_MARKERS = ("#cgo", "#include", "#define", "#ifdef", "#pragma")
-_JS_MARKERS = (
-    "/// <reference", "/// <amd-", "@ts-", "@jsx", "@flow", "@noflow", "@generated", "@vite-ignore",
-    "@__pure__", "#__pure__", "@__no_side_effects__", "#__no_side_effects__", "/*#", "/*@",
-    "@jest-environment", "@vitest-environment", "/* global", "webpack", "istanbul", "c8 ", "v8 ",
+_JS_DIRECTIVE_RE = re.compile(
+    r"(?:^|[\s/*])@[a-z_]|/\*\s*[#@]|///\s*<(?:reference|amd-)|/\*\s*global\b|webpack|istanbul|\bc8\s|\bv8\s",
+    re.IGNORECASE,
 )
 _RUST_DOC_PREFIXES = ("///", "//!", "/*!")
 
@@ -71,14 +70,14 @@ _STANDARD_DOC_NAMES = frozenset({
 })
 _DOC_ROOT_DIRS = frozenset({"docs", "doc"})
 _DOC_DENIED_DIRS = frozenset({
-    "agent", "agents", "skill", "skills", "rule", "rules",
+    "agent", "agents", "skill", "skills", "rule", "rules", "system", "systems",
     "fixture", "fixtures", "testdata", "test_data", "test-data",
     "snapshot", "snapshots", "golden", "goldens",
     "mock", "mocks", "prompt", "prompts", "template", "templates",
 })
 _DOC_DENIED_STEM_PREFIXES = (
     "agent", "claude", "gemini", "codex", "copilot", "cursor", "skill",
-    "system", "append_system", "prompt", "memory", "soul", "rules", "instructions",
+    "system", "append_system", "prompt", "memory", "soul", "rule", "instructions",
 )
 
 _LOCKFILE_REASON = "deterministic lockfile diff (regular non-executable text)"
@@ -97,10 +96,12 @@ def _is_language_behavioral_comment(language_id: str, node: Node, text: str) -> 
                 or any(marker in text for marker in _GO_MARKERS)
             )
         case "typescript" | "tsx" | "javascript":
-            lower = text.lower()
             return (
-                (text.startswith("/*") and any(ch in text for ch in "\n\r\u2028\u2029"))
-                or any(marker in lower for marker in _JS_MARKERS)
+                (text.startswith("/*") and (
+                    (text.startswith("/**") and text != "/**/")
+                    or any(ch in text for ch in "\n\r\u2028\u2029")
+                ))
+                or bool(_JS_DIRECTIVE_RE.search(text))
             )
         case "rust":
             return text.startswith(_RUST_DOC_PREFIXES) or (text.startswith("/**") and text != "/**/")

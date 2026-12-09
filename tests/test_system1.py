@@ -414,6 +414,26 @@ def _assert_claim_ref_edges(repo: Path, hdr: str, concat: str, late: str,
         {"api.py": hdr + u0_del + "@@ -111,2 +200,3 @@\n+KEEP_NEW\n"})[0]
     assert ("-OLD_HUNK" in ren_out, "+LATE_BUG = 1" in ren_out, "+KEEP_NEW" in u0_out, "-del_000" in u0_out) == (
         True, True, True, False)
+    # An unrelated file's assigned old-side ref cannot hijack source_path or hunk selection on another file.
+    unrelated_ref = [{"role": "assigned", "target_id": "gone.py", "side": "old", "path": "gone.py",
+                      "source_range": {"start": 1, "end": 3}}]
+    two_hunks = hdr + "@@ -1,3 +1,3 @@\n-EARLY_A\n+EARLY_B\n" + late
+    unrel_diff, unrel_src = claim_context(repo, {"file": "api.py", "line": None, "evidence_refs": unrelated_ref},
+                                          {"api.py": two_hunks}, read_side=read_side)
+    assert ("-EARLY_A" in unrel_diff, "+LATE_BUG = 1" in unrel_diff, "L1: line_1 = 1" in unrel_src,
+            "old_1" in unrel_src) == (True, True, True, False)
+    # A renamed file's old-side ref resolves frozen old-side source/hunk via target_id or rename-from header.
+    bare_ren = "@@ -1,3 +1,1 @@\n-old_1\n-old_2\n-old_3\n+new_1\n@@ -50,1 +50,1 @@\n-other\n+x\n"
+    ren_tid_ref = [{"role": "assigned", "target_id": "new.py", "side": "old", "path": "gone.py",
+                    "source_range": {"start": 2, "end": 3}}]
+    tid_diff, tid_src = claim_context(repo, {"file": "new.py", "line": None, "evidence_refs": ren_tid_ref},
+                                      {"new.py": bare_ren}, read_side=read_side)
+    pure_ren = "diff --git a/gone.py b/new.py\nrename from gone.py\nrename to new.py\n"
+    pure_src = claim_context(repo, {"file": "new.py", "line": None, "evidence_refs": [
+        {"role": "assigned", "side": "old", "path": "gone.py", "source_range": {"start": 2, "end": 3}}]},
+        {"new.py": pure_ren}, read_side=read_side)[1]
+    assert ("-old_2" in tid_diff, "-other" in tid_diff, "L2: old_2" in tid_src, "L2: old_2" in pure_src) == (
+        True, False, True, True)
 
 
 def test_claim_enclosing_source_and_preinlined_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

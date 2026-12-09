@@ -165,6 +165,18 @@ def split_file_diff_hunks(file_diff: str) -> tuple[str, list[RawDiffHunk]]:
     return lead, hunks
 
 
+def diff_old_paths(file_diff: str) -> set[str]:
+    """Old-side paths declared in *file_diff* block headers (``--- a/...`` and ``rename from ...``)."""
+    paths: set[str] = set()
+    for block in _BLOCK_SPLIT.split(file_diff):
+        for line in _HUNK_SPLIT.split(block, maxsplit=1)[0].splitlines():
+            if line.startswith("--- ") and (raw := unquote_git_path(line[4:].rstrip("\t"))) != "/dev/null":
+                paths.add(raw.removeprefix("a/"))
+            elif line.startswith("rename from "):
+                paths.add(unquote_git_path(line[12:].rstrip("\t")))
+    return paths
+
+
 def range_distance(line: int, start: int, end: int) -> int:
     """Zero inside an inclusive range, else the distance to its nearest boundary."""
     return 0 if start <= line <= end else start - line if line < start else line - end
