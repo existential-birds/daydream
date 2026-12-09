@@ -400,8 +400,10 @@ class Schedule:
         strategy = section(self.settings, "strategies")["challenge" if kind == "challenge" else "discovery"]
         instructions = build_dispatch_instructions(
             kind, str(strategy), token,
-            DispatchPromptOptions(supplied=supplied, incremental_admission=incremental, focused_cross=bool(pairs),
-                                  advisory_hints=hints is not None, operator=self.plan.operator))
+            DispatchPromptOptions(
+                supplied=supplied, incremental_admission=incremental, focused_cross=bool(pairs),
+                advisory_hints=hints is not None or (kind == "discovery" and self.system1.hints is not None),
+                operator=self.plan.operator))
         admit = ", admit batches with review_admit" if incremental else ""
         prompt = (f"{token} Begin the committed review {kind} assignment. Navigate with review_source{admit} and "
                   f"finish with structured_output.\n"

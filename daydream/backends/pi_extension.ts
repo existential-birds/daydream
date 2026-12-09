@@ -102,33 +102,16 @@ function scrubRootString(value: string, sourceRoot: string, rawRoot: string): st
   return out;
 }
 
-function scrubValue(value: unknown, sourceRoot: string, rawRoot: string): unknown {
-  if (typeof value === "string") return scrubRootString(value, sourceRoot, rawRoot);
-  if (Array.isArray(value)) return value.map(item => scrubValue(item, sourceRoot, rawRoot));
-  if (isRecord(value)) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = scrubValue(v, sourceRoot, rawRoot);
-    return out;
-  }
-  return value;
-}
-
 function scrubToolResult(result: any, sourceRoot: string, rawRoot: string): any {
-  if (!isRecord(result)) return result;
-  const out: Record<string, unknown> = { ...result };
-  if (Array.isArray(result.content)) {
-    out.content = result.content.map(block =>
+  // Preserve successful stock tool output verbatim so reviewed file bytes are never altered.
+  if (!isRecord(result) || result.isError !== true || !Array.isArray(result.content)) return result;
+  return {
+    ...result,
+    content: result.content.map(block =>
       isRecord(block) && block.type === "text" && typeof block.text === "string"
         ? { ...block, text: scrubRootString(block.text, sourceRoot, rawRoot) }
-        : block);
-  }
-  if ("details" in result && result.details !== undefined) {
-    out.details = scrubValue(result.details, sourceRoot, rawRoot);
-  }
-  if ("structuredContent" in result && result.structuredContent !== undefined) {
-    out.structuredContent = scrubValue(result.structuredContent, sourceRoot, rawRoot);
-  }
-  return out;
+        : block),
+  };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

@@ -121,12 +121,15 @@ dispatch is one native conversation:
   remaining capacity) and do not grow with the change (under 10 KiB with the default profile
   and no operator instructions), since Codex and Claude pass them as one command-line
   argument ([Codex](#codex-host-tools)). Parallel sibling `discovery` dispatches share a
-  fresh per-round host token so their system prompts are byte-identical for KV prefix
-  caching, while `follow_up`, `cross_assignment`, and each `challenge` attempt mint fresh
-  tokens; independent runs with the same profile share a byte-identical prefix up to the
-  final host-token line. Prompt-tail dispatch and retry allocation snapshots are prefixed
-  with the active host token. A `Limits:` paragraph states what a reviewer is held to that
-  a tool schema may not show.
+  fresh per-round host token, and those with the same dispatch options
+  (`incremental_admission`, `supplied`, `advisory_hints`, `focused_cross`, and optional
+  `operator_instructions`) produce byte-identical system prompts for KV prefix caching (with
+  `advisory_hints` enabled uniformly across sibling discovery batches whenever System 1
+  prefetch ran), while `follow_up`, `cross_assignment`, and each `challenge` attempt mint
+  fresh tokens; independent runs with the same profile and dispatch options share a
+  byte-identical prefix up to the final host-token line. Prompt-tail dispatch and retry
+  allocation snapshots are prefixed with the active host token. A `Limits:` paragraph states
+  what a reviewer is held to that a tool schema may not show.
 - The token is a random value made for that dispatch round; every line the host writes into the
   first message begins with it, and only the instructions announce it, so text a backend
   places before the message cannot claim it. One host line holds the assignment as

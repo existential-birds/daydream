@@ -781,6 +781,8 @@ async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cros
     first = next(d for d in discovery if d["attempt_id"] == "attempt:1")
     assert (first["targets"], first["advisory_hints"]) == (["m16.py", "m19.py", "m18.py", "m17.py"], {
         "supporting_files": [{"path": "m19_helper.py", "relation": "import", "relevance": 0.88}]})
+    assert (len({d["system"] for d in discovery}), "Advisory hints:" in first["system"],
+            any(d["advisory_hints"] is None for d in discovery)) == (1, True, True)
     (follow_up,) = _dispatches(reviewer, "follow_up")
     assert (follow_up["targets"], follow_up["advisory_hints"]) == (["m19.py", "m18.py", "m17.py"],
                                                                    first["advisory_hints"])
