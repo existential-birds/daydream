@@ -21,6 +21,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from daydream.agent import console
 from daydream.artifacts.storage import operational_worktree_root
+from daydream.backends import BackendExecutionInput, create_backend, pi_hosted
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
 from daydream.committed_review_model import (
     ADMIT_TOOL,
@@ -60,7 +61,7 @@ if TYPE_CHECKING:
 
     from daydream import github_app
     from daydream.artifacts.storage import PrivateWorkspaceOwner
-    from daydream.backends import Backend, BackendExecutionInput
+    from daydream.backends import Backend
     from daydream.committed_review_model import ChangeSummaryResult, ConfidenceResult, RiskResult, Settings
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.git.snapshot import IsolatedRepo
@@ -189,33 +190,44 @@ async def validate_hosted(backend: Backend) -> None:
     await backend.validate_hosted_policy()
 
 
+async def _bind_one_fast(target: tuple[str, str], spec: tuple[str, str | None, str | None], settings: Settings,
+                         source: Path, *, effective_env: Mapping[str, str],
+                         hosted_inputs: Mapping[str, BackendExecutionInput] | None) -> Backend:
+    kind, label = target
+    name, model, effort = spec
+    if hosted_inputs is not None:
+        execution, resolved = pi_hosted.resolve_hosted_fast(hosted_inputs, model, kind, effort)
+        effort = resolved.thinking
+    else:
+        resolved = None
+        try:
+            execution = BackendExecutionInput.from_environment(dict(effective_env), backend=name)
+        except ValueError:
+            raise ValueError(host_tools_refusal(kind, name)) from None
+    backend = create_backend(name, model, reasoning_effort=effort, execution_input=execution, cwd=source)
+    bind_native_context(settings, kind, label, name, backend, source)
+    if resolved is not None:
+        await validate_hosted(backend)
+        pi_hosted.record_hosted_phase(settings, kind, resolved)
+    return backend
+
+
 async def bind_optional_fast_backends(models: ModelPolicy, settings: Settings, backends: dict[str, Backend],
                                       source: Path, *, env: Mapping[str, str] | None = None,
-                                      hosted_input: BackendExecutionInput | None = None) -> None:
+                                      hosted_inputs: Mapping[str, BackendExecutionInput] | None = None) -> None:
     """Bind optional fast discovery/arbiter backends when System 1 tier routing is configured."""
     effective_env = os.environ if env is None else env
     if not system1_flag_enabled(effective_env):
         return
-    from daydream.backends import BackendExecutionInput, create_backend  # noqa: PLC0415 -- System 1 only
-    from daydream.review_system1 import resolve_fast_phase_spec  # noqa: PLC0415
+    from daydream.review_system1 import resolve_fast_phase_spec  # noqa: PLC0415 -- System 1 only
     from daydream.system1 import System1Config  # noqa: PLC0415
 
     config = System1Config.from_environment(effective_env)
     for kind, label, phase in _FAST_PHASES:
-        # resolve_fast_phase_spec already refuses a hosted non-Pi harness.
-        spec = resolve_fast_phase_spec(models, config, phase, hosted=hosted_input is not None)
-        if spec is None:
-            continue
-        name, model, effort = spec
-        try:
-            execution = hosted_input or BackendExecutionInput.from_environment(dict(effective_env), backend=name)
-        except ValueError:
-            raise ValueError(host_tools_refusal(kind, name)) from None
-        backend = create_backend(name, model, reasoning_effort=effort, execution_input=execution, cwd=source)
-        bind_native_context(settings, kind, label, name, backend, source)
-        if hosted_input is not None:
-            await validate_hosted(backend)
-        backends[kind] = backend
+        if kind not in backends and (spec := resolve_fast_phase_spec(
+                models, config, phase, hosted=hosted_inputs is not None)) is not None:
+            backends[kind] = await _bind_one_fast(
+                (kind, label), spec, settings, source, effective_env=effective_env, hosted_inputs=hosted_inputs)
 
 
 @dataclass

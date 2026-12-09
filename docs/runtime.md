@@ -298,7 +298,8 @@ evidence-derived value is `null`.
 | `counts.findings` | Sealed `confirmed` findings and the items `delivered`; a [`Hooks.filter_findings`](extensions.md#hooks) that rewrites the `deep` flow's items can make them differ, and a run that is cancelled or raises (such as an unsupported hosted policy) delivers none |
 | `budget_stops` | Count by host exhaustion code of the sealed attempt and host stops, refused dispatches included |
 | `retries` | `total` retried attempts and their count `by_reason`, the recorded [`FailureClass`](../daydream/retry.py) that admitted each |
-| `phases.review`, `phases.arbiter` | The `[phases.review]` (discovery, follow-up, cross-assignment) and `[phases.arbiter]` (challenge) work: config-resolved `backend`, `model` and `reasoning_effort`; `prompt_tokens`, `cached_tokens`, `completion_tokens` and `cost_usd`; and `wall_seconds`, the union of the phase's intervals |
+| `phases.review`, `phases.arbiter` | The `[phases.review]` (discovery, follow-up, cross-assignment) and `[phases.arbiter]` (challenge) work: config-resolved `backend`, `provider` (for hosted runs, else `null`), `model` and `reasoning_effort`; `prompt_tokens`, `cached_tokens`, `completion_tokens` and `cost_usd`; and `wall_seconds`, the union of the phase's intervals |
+| `hosted_phases` | For hosted runs (`HostedReviewPolicy`), each resolved Pi phase (`discovery`, `challenge`, plus any configured `discovery_fast`, `cross_assignment`, `challenge_fast`, `change_summary`, or `diagram` overrides and env-configured hosted fast tiers) with its exact `provider`, `model`, and `reasoning_effort`; `null` for non-hosted runs |
 
 Phase usage comes from each evidence document's per-phase [usage share](observability.md#committed-review-evidence)
 and inherits billing's semantics: it sums the dimensions observed, so a cost can be partial when
@@ -716,19 +717,31 @@ environment cannot supply hosted authority.
 | Supported hosted execution | Required value |
 |---|---|
 | Backend | Native Pi |
-| Provider / model | Operator-selected nonblank strings supported by the isolated native configuration |
+| Provider / model / thinking | Operator-selected nonblank strings supported by the isolated native configuration; optional default `thinking` (defaulting to `PI_THINKING` or `"high"`) and per-phase `phases` overrides (`HostedPhaseOverride(provider=..., model=..., thinking=...)`) for `discovery`, `discovery_fast`, `cross_assignment`, `challenge`, `challenge_fast`, `change_summary`, and `diagram` |
 | Native baseline | Official Pi 1.6.0 / Node 24.18.1 |
 | Model tools | Three exact read-only grants (policy `pi-read-only-v2`): incremental-batch review work uses `HOSTED_PI_TOOLS` (stock `read`, `find`, `ls`, `grep`; charged host `review_source` lookup and `review_admit` batches; bounded `structured_output` admission); single-batch review work uses `HOSTED_PI_SINGLE_BATCH_TOOLS` (without `review_admit`); and host-tool-less submissions such as opt-in [change summaries](#change-summary) and [diagrams](#sequence-diagram) use `HOSTED_PI_SUBMISSION_TOOLS` (without `review_source` or `review_admit`). Hosted Pi enforces an exact match for each mode. |
 | Source preparation | Explicit `trusted_prepared_source=True` operator attestation |
 
 Prepare `agent_dir` separately from target and ambient user configuration. Only
 regular operator-approved native provider configuration, authentication and inert settings
-belong there. The registry must contain the exact operator-selected provider/model
-IDs; identifiers are preserved without trimming or normalization, and implicit
-fuzzy model substitution is rejected before provider work. The hosted defaults
-and preferred example are `nous` / `deepseek/deepseek-v4.1-flash-1017`; these are
-configurable choices, not an allowlist. Invalid or blank selections are rejected
-before source preparation. Ordinary Pi defaults are unchanged.
+belong there. The registry must contain the exact operator-selected provider/model IDs for every
+configured hosted phase (`discovery`, `challenge`, and any configured `phases` override).
+Before source preparation, Daydream validates every configured phase's nonblank exact
+provider/model IDs (preserved without trimming or normalization), valid thinking level
+(`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), known phase name, and — when
+`agent_dir/models.json` is present — verbatim membership in `models[].id` or
+`modelOverrides`, rejecting implicit fuzzy model substitution before provider work.
+Omitting `thinking` or `phases` preserves the single-model hosted behavior (`PI_THINKING`
+or `"high"`, with `cross_assignment`, `change_summary`, and `diagram` reusing `discovery`).
+Explicitly configured `discovery_fast` and `challenge_fast` overrides take precedence over
+System 1 fast-tier environment variables; env-configured hosted fast tiers inherit their
+base phase's provider and are likewise validated against `models.json` (when present)
+before model work. The hosted defaults and preferred example are `nous` /
+`deepseek/deepseek-v4.1-flash-1017`; these are configurable choices, not an allowlist, and
+ordinary Pi defaults are unchanged. Every bound hosted phase passes `validate_hosted()`
+before model work (and before Git capture on non-immutable requests), and resolved
+per-phase settings are recorded in sealed `settings["hosted_policy"]["phases"]` and
+`review-summary.json` (`phases.*.provider` and `hosted_phases`).
 Resource settings/directories, system-prompt files and executable
 loader environment overrides are rejected. Native authentication and credential
 refresh remain native; Daydream never copies or changes persistent user credentials.

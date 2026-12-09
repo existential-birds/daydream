@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -18,8 +19,14 @@ from daydream import (
     system1 as s1,
     system1_triage as tri,
 )
+from daydream.backends.pi import PiBackend
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy
-from daydream.committed_review import CommittedReviewRequest, run_committed_review
+from daydream.committed_review import (
+    CommittedReviewRequest,
+    HostedPhaseOverride,
+    HostedReviewPolicy,
+    run_committed_review,
+)
 from daydream.config import DEFAULT_SYSTEM1_MODEL
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamPhase, DaydreamRunFlow, run_directory, run_document_path
 from daydream.evidence.recorder import EvidenceRecorder
@@ -821,3 +828,56 @@ async def test_committed_review_system1_all_skipped_pr_needs_no_review_work(
         6, "system1_skipped", target["source_options"][:4])
     assert (decision["p_non_behavioral"], sealed["settings"]["assignment_policy"]["planned_assignments"]) == (
         pytest.approx(0.98004), 0)
+
+
+async def test_hosted_policy_fast_phase_overrides_and_env_fallback(
+    decomposed: tuple[Path, str, RunSpec], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hosted fast overrides beat env vars, route fast/cross phases, and validate env fast fallback fail-closed."""
+    repo, base_sha, _spec = decomposed
+    agent_dir = (tmp_path / "operator").resolve()
+    agent_dir.mkdir()
+    (agent_dir / "models.json").write_text(json.dumps({"providers": {
+        "nous": {"models": [{"id": "base-m"}, {"id": "policy-fast-m"}, {"id": "cross-m"}]},
+        "openrouter": {"models": [{"id": "chal-m"}, {"id": "env-arb-fast-m"}]},
+    }}), encoding="utf-8")
+    env = {"PATH": os.environ["PATH"], "DAYDREAM_SYSTEM1_ENABLED": "1", "OPENROUTER_API_KEY": "sk-or-test",
+           "DAYDREAM_SYSTEM1_FAST_REVIEW_MODEL": "env-ignored-m",
+           "DAYDREAM_SYSTEM1_FAST_ARBITER_MODEL": "env-arb-fast-m",
+           "DAYDREAM_SYSTEM1_FAST_ARBITER_EFFORT": "minimal"}
+    profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=48)
+
+    validated: list[str] = []
+
+    async def _ready(backend: PiBackend) -> None:
+        validated.append(backend.model)
+
+    monkeypatch.setattr(PiBackend, "validate_hosted_policy", _ready)
+    reviewer = _review_agent(monkeypatch)
+    policy = HostedReviewPolicy(
+        agent_dir=agent_dir, environment=env, output_dir=(tmp_path / "out").resolve(),
+        private_base=(tmp_path / "priv").resolve(), profile=profile, trusted_prepared_source=True,
+        provider="nous", model="base-m", thinking="medium",
+        phases={"discovery_fast": HostedPhaseOverride(model="policy-fast-m", thinking="low"),
+                "cross_assignment": HostedPhaseOverride(model="cross-m", thinking="high"),
+                "challenge": HostedPhaseOverride(provider="openrouter", model="chal-m")})
+    result = await run_committed_review(CommittedReviewRequest(repo, base_sha, hosted_policy=policy))
+    sealed: dict[str, Any] = result.to_dict()
+    discovery = _dispatches(reviewer, "discovery")
+    (cross,) = _dispatches(reviewer, "cross_assignment")
+    assert ({d["backend_model"] for d in discovery}, cross["backend_model"], cross["backend_effort"]) == (
+        {"base-m", "policy-fast-m"}, "cross-m", "high")
+    assert set(validated) == {"base-m", "policy-fast-m", "cross-m", "chal-m", "env-arb-fast-m"}
+    assert sealed["settings"]["system1_routing"][cross["attempt_id"]] == "cross_assignment"
+    assert sealed["settings"]["hosted_policy"]["phases"]["challenge_fast"] == {
+        "provider": "openrouter", "model": "env-arb-fast-m", "reasoning_effort": "minimal"}
+    assert result.summary is not None
+    assert result.summary["hosted_phases"] == sealed["settings"]["hosted_policy"]["phases"]
+    # An unregistered model or invalid thinking level on an env-configured hosted fast tier fails closed.
+    before = len(reviewer.calls)
+    for key, val, match in (("DAYDREAM_SYSTEM1_FAST_ARBITER_MODEL", "unregistered-fast", "does not declare exact"),
+                            ("DAYDREAM_SYSTEM1_FAST_ARBITER_EFFORT", "turbo", "thinking level must be one of")):
+        bad_policy = replace(policy, output_dir=(tmp_path / f"out-{val}").resolve(), environment={**env, key: val})
+        with pytest.raises(UnsupportedHostedPolicy, match=match):
+            await run_committed_review(CommittedReviewRequest(repo, base_sha, hosted_policy=bad_policy))
+        assert (len(reviewer.calls), bad_policy.output_dir.exists()) == (before, False)

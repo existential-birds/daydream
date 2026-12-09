@@ -225,8 +225,8 @@ class Enrichments:
                        packet: JsonObject) -> _Judge[review_diagram.SequenceSpec, tuple[review_diagram.SequenceSpec,
                                                                                         Scorer]]:
         return _Judge(label, review_diagram.SequenceSpec, rubric, packet, lambda spec, scorer: (spec, scorer),
-                      self.backends["discovery"], phase=DaydreamPhase.REVIEW, framing=_SOURCE_FRAMING,
-                      allowance=(_DIAGRAM_CALLS, _DIAGRAM_S))
+                      self.backends.get("diagram", self.backends["discovery"]), phase=DaydreamPhase.REVIEW,
+                      framing=_SOURCE_FRAMING, allowance=(_DIAGRAM_CALLS, _DIAGRAM_S))
 
     async def _confidence(self) -> ScoredConfidence | UnscoredConfidence | None:
         review, findings = self.review, self.review.findings()
@@ -273,7 +273,8 @@ class Enrichments:
                 files=[SummaryFile(**row.model_dump(), description=described[row.path]) for row in selected])
 
         return _Judge("summary", _SummaryAnswer, _SUMMARY_RULES, _diff_packet(selected, stats, self.diff_by_file),
-                      build, self.backends["discovery"], phase=DaydreamPhase.REVIEW)
+                      build, self.backends.get("change_summary", self.backends["discovery"]),
+                      phase=DaydreamPhase.REVIEW)
 
     async def _judge[A: StrictModel, T](self, judge: _Judge[A, T], failed: T | None = None) -> T | None:
         """System 1 first when its flag enables it, else the reviewer model.

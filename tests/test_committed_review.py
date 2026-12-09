@@ -19,8 +19,8 @@ import httpx
 import pytest
 from rich.console import Console
 
-from daydream import committed_review, github_app, review_diagram
-from daydream.backends import BackendCapabilities
+from daydream import backends as daydream_backends, committed_review, github_app, review_diagram
+from daydream.backends import Backend, BackendCapabilities, BackendExecutionInput, PiSettings
 from daydream.backends.pi import PiBackend
 from daydream.backends.pi_hosted import (
     HOSTED_PI_SINGLE_BATCH_TOOLS,
@@ -28,7 +28,12 @@ from daydream.backends.pi_hosted import (
     UnsupportedHostedPolicy,
 )
 from daydream.commands.admin import ArtifactEvent, publish_findings_artifact
-from daydream.committed_review import CommittedReviewRequest, HostedReviewPolicy, run_committed_review
+from daydream.committed_review import (
+    CommittedReviewRequest,
+    HostedPhaseOverride,
+    HostedReviewPolicy,
+    run_committed_review,
+)
 from daydream.committed_review_prompts import OPERATOR_GUIDANCE_LINE, fit_author_context
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.models import RUN_DOCUMENT_NAME
@@ -924,6 +929,15 @@ def _assert_decomposed_prompt_hygiene(reviewer: Reviewer) -> None:
                if call["kind"] in {"cross_assignment", "challenge"})
 
 
+def _assert_default_hosted_phases(value: dict[str, Any], result: CommittedReviewResult,
+                                  policy: HostedReviewPolicy, reviewer: Reviewer) -> None:
+    default_phase = {"provider": policy.provider, "model": policy.model, "reasoning_effort": "high"}
+    expected = {"discovery": default_phase, "challenge": default_phase}
+    assert result.summary is not None
+    assert (value["settings"]["hosted_policy"]["phases"], result.summary["hosted_phases"],
+            {call["backend"].reasoning_effort for call in reviewer.calls}) == (expected, expected, {"high"})
+
+
 @pytest.mark.parametrize("mode", ["complete", "caller-change", "interrupted"])
 async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, mode: str,
@@ -959,10 +973,10 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
             telemetry=RunTelemetryIdentity(attempt_id="other-attempt")))
         with pytest.raises(ValueError, match="conflicting telemetry"):
             await run_committed_review(replace(request, spec=conflict))
-    value = sealed_of(await run_committed_review(request))
-    assert {Path(call["cwd"]) for call in reviewer.calls} == {source}
-    assert not list(operator_policy.private_base.rglob("*.py"))
-    assert value["settings"]["assignment_policy"]["decomposed"] is True
+    result = await run_committed_review(request)
+    value = sealed_of(result)
+    assert ({Path(call["cwd"]) for call in reviewer.calls}, list(operator_policy.private_base.rglob("*.py")),
+            value["settings"]["assignment_policy"]["decomposed"]) == ({source}, [], True)
     _assert_decomposed_prompt_hygiene(reviewer)
     assert all(call["binding"].allowed_tools == (HOSTED_PI_SUBMISSION_TOOLS if call["work"] is None
                                                  else HOSTED_PI_SINGLE_BATCH_TOOLS) for call in reviewer.calls)
@@ -974,6 +988,8 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
             {"kind": "unavailable", "reason": "incomplete_review"})
         return
     assert (value["terminal_result"]["analysis_state"], len(value["findings"])) == ("complete", 2)
+    # Omitting phase overrides preserves single-model thinking="high" across every hosted stage.
+    _assert_default_hosted_phases(value, result, operator_policy, reviewer)
     # Hosted reviews have no reviewer-model fallback for confidence or risk; the summary judge runs on Pi.
     assert value["confidence"] == {"kind": "unscored", "reason": "scorer_unavailable"}
     assert value["risk"] == {"kind": "unrated", "reason": "scorer_unavailable"}
@@ -986,3 +1002,117 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     assert not commit_run(tmp_path / "store", output / "run-record.jsonl").committed
     # Teardown removes only the private Git storage.
     assert list((operator_policy.private_base / "immutable-inputs").iterdir()) == []
+
+
+def _write_models_json(agent_dir: Path, payload: object) -> None:
+    text = payload if isinstance(payload, str) else json.dumps(payload)
+    (agent_dir / "models.json").write_text(text, encoding="utf-8")
+
+
+@pytest.mark.usefixtures("no_native_work")
+async def test_hosted_phase_overrides_reject_invalid_and_unregistered_before_source_preparation(
+    tmp_path: Path, operator_policy: HostedReviewPolicy,
+) -> None:
+    """Invalid, blank, unknown or unregistered hosted phase overrides fail closed before source preparation."""
+    source = (tmp_path / "source").resolve()
+    source.mkdir()
+    valid_registry = {"providers": {"nous": {"models": [{"id": "base-m"}, {"id": "fast-m"}]}}}
+    _write_models_json(operator_policy.agent_dir, valid_registry)
+    base = replace(operator_policy, provider="nous", model="base-m")
+    cases: list[tuple[HostedReviewPolicy, str]] = [
+        (replace(base, provider="  "), "nonblank operator-selected"),
+        (replace(base, model=""), "nonblank operator-selected"),
+        (replace(base, thinking="turbo"), "thinking level must be one of"),
+        (replace(base, environment={**base.environment, "PI_THINKING": " "}), "thinking level must be one of"),
+        (replace(base, phases=cast("Any", ["discovery"])), "phase overrides must be a mapping"),
+        (replace(base, phases=cast("Any", {"unknown_phase": HostedPhaseOverride()})), "unknown phase"),
+        (replace(base, phases=cast("Any", {"discovery": {"model": "fast-m"}})), "must be a HostedPhaseOverride"),
+        (replace(base, phases={"discovery": HostedPhaseOverride(provider=" ")}), "nonblank operator-selected"),
+        (replace(base, phases={"challenge": HostedPhaseOverride(model="")}), "nonblank operator-selected"),
+        (replace(base, phases={"change_summary": HostedPhaseOverride(thinking="invalid")}), "thinking level must be"),
+        (replace(base, phases={"discovery_fast": HostedPhaseOverride(model="missing-m")}), "does not declare exact"),
+        (replace(base, phases={"cross_assignment": HostedPhaseOverride(model=" base-m ")}), "does not declare exact"),
+        (replace(base, phases={"diagram": HostedPhaseOverride(provider="openrouter", model="base-m")}),
+         "does not declare exact"),
+    ]
+    for policy, match in cases:
+        with pytest.raises(UnsupportedHostedPolicy, match=match):
+            await run_committed_review(CommittedReviewRequest(source, "main", hosted_policy=policy))
+        assert (policy.private_base.exists(), policy.output_dir.exists()) == (False, False)
+    for bad_registry, match in (("{not json", "models.json could not be validated"),
+                                ({"providers": "nope"}, "must declare a providers object"),
+                                ({"providers": {"nous": "nope"}}, "provider entries must be JSON objects"),
+                                ({"providers": {"nous": {"models": "nope"}}}, "provider models must be a list"),
+                                ({"providers": {"nous": {"models": ["base-m"]}}}, "nonblank string id"),
+                                ({"providers": {"nous": {"models": [{"id": ""}]}}}, "nonblank string id"),
+                                ({"providers": {"nous": {"modelOverrides": []}}}, "modelOverrides must map"),
+                                ({"providers": {"nous": {"modelOverrides": {" ": {}}}}}, "nonblank string ids")):
+        _write_models_json(base.agent_dir, bad_registry)
+        with pytest.raises(UnsupportedHostedPolicy, match=match):
+            await run_committed_review(CommittedReviewRequest(source, "main", hosted_policy=base))
+    (base.agent_dir / "models.json").unlink()
+    (base.agent_dir / "models.json").symlink_to(tmp_path / "elsewhere.json")
+    with pytest.raises(UnsupportedHostedPolicy, match="cannot be a link or special file"):
+        await run_committed_review(CommittedReviewRequest(source, "main", hosted_policy=base))
+
+
+async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy,
+) -> None:
+    """Configured hosted phase overrides validate, dispatch on their own provider/model/thinking, and seal."""
+    source = (tmp_path / "repo").resolve()
+    base_files = {**{f"m{i:02d}.py": "VALUE = 1\n" for i in range(15)}, **dict.fromkeys(LAYERED, "# placeholder\n")}
+    feature_files = {**{f"m{i:02d}.py": "VALUE = 0\n" for i in range(15)}, **LAYERED}
+    seed_feature_branch(source, base=base_files, feature=feature_files)
+    _write_models_json(operator_policy.agent_dir, {"providers": {
+        "nous": {"models": [{"id": "primary-m"}, {"id": "disc-m"}]},
+        "openrouter": {"models": [{"id": "chal-m"}, {"id": "cross-m"}], "modelOverrides": {"diag-m": {}}},
+    }})
+    policy = replace(operator_policy, provider="nous", model="primary-m", thinking="medium", phases={
+        "discovery": HostedPhaseOverride(model="disc-m", thinking="high"),
+        "cross_assignment": HostedPhaseOverride(provider="openrouter", model="cross-m", thinking="xhigh"),
+        "challenge": HostedPhaseOverride(provider="openrouter", model="chal-m"),
+        "change_summary": HostedPhaseOverride(thinking="off"),
+        "diagram": HostedPhaseOverride(provider="openrouter", model="diag-m", thinking="minimal"),
+    })
+    reviewer = Reviewer(claimed=lambda file: file == "m00.py", hooks={"diagram": lambda *_: GROUNDED})
+    install(monkeypatch, reviewer)
+    validated, providers, real_create = list[Backend](), dict[Backend, str | None](), daydream_backends.create_backend
+
+    async def record_ready(backend: PiBackend) -> None:
+        validated.append(backend)
+
+    def record_create(name: str, model: str | None = None, *, reasoning_effort: str | None = None,
+                      execution_input: BackendExecutionInput | None = None, cwd: Path | None = None) -> Backend:
+        backend = real_create(name, model, reasoning_effort=reasoning_effort, execution_input=execution_input, cwd=cwd)
+        settings = None if execution_input is None else execution_input.settings
+        providers[backend] = settings.provider if isinstance(settings, PiSettings) else None
+        return backend
+
+    monkeypatch.setattr(PiBackend, "validate_hosted_policy", record_ready)
+    monkeypatch.setattr(committed_review, "create_backend", record_create)
+    result = await run_committed_review(CommittedReviewRequest(
+        source, git(source, "rev-parse", "main"), hosted_policy=policy, change_summary=True, diagram=True))
+    value = sealed_of(result)
+    dispatched = {(call["kind"], providers[call["backend"]], call["backend"].model, call["backend"].reasoning_effort)
+                  for call in reviewer.calls}
+    assert dispatched == {
+        ("discovery", "nous", "disc-m", "high"), ("cross_assignment", "openrouter", "cross-m", "xhigh"),
+        ("challenge", "openrouter", "chal-m", "medium"), ("summary", "nous", "primary-m", "off"),
+        ("diagram", "openrouter", "diag-m", "minimal")}
+    assert (set(validated), len(validated)) == (set(providers), 5)
+    expected_phases = {
+        "discovery": {"provider": "nous", "model": "disc-m", "reasoning_effort": "high"},
+        "cross_assignment": {"provider": "openrouter", "model": "cross-m", "reasoning_effort": "xhigh"},
+        "challenge": {"provider": "openrouter", "model": "chal-m", "reasoning_effort": "medium"},
+        "change_summary": {"provider": "nous", "model": "primary-m", "reasoning_effort": "off"},
+        "diagram": {"provider": "openrouter", "model": "diag-m", "reasoning_effort": "minimal"},
+    }
+    assert (value["settings"]["hosted_policy"]["thinking"], value["settings"]["hosted_policy"]["phases"]) == (
+        "medium", expected_phases)
+    assert set(expected_phases) <= set(value["settings"]["native_contexts"])
+    summary = json.loads((policy.output_dir / "review-summary.json").read_text())
+    assert (summary["hosted_phases"], summary["phases"]["review"]["provider"], summary["phases"]["review"]["model"],
+            summary["phases"]["review"]["reasoning_effort"], summary["phases"]["arbiter"]["provider"],
+            summary["phases"]["arbiter"]["model"], summary["phases"]["arbiter"]["reasoning_effort"]) == (
+        expected_phases, "nous", "disc-m", "high", "openrouter", "chal-m", "medium")

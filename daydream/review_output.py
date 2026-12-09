@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from pydantic import ConfigDict, Field
 
 import daydream
+from daydream.backends.pi_hosted import HostedPhase
 from daydream.clock import parse_iso_timestamp
 from daydream.committed_review_model import (
     AttemptRecord,
@@ -164,6 +165,7 @@ def render_committed_review(sealed: SealedReview) -> str:
 
 class _PhaseSummary(StrictModel):
     backend: str | None
+    provider: str | None = None
     model: str | None
     reasoning_effort: str | None
     prompt_tokens: _Count
@@ -171,6 +173,12 @@ class _PhaseSummary(StrictModel):
     completion_tokens: _Count
     cost_usd: Annotated[float, Field(ge=0)] | None
     wall_seconds: Annotated[float, Field(ge=0)] | None
+
+
+class _HostedPhaseSummary(StrictModel):
+    provider: Annotated[str, Field(min_length=1)]
+    model: Annotated[str, Field(min_length=1)]
+    reasoning_effort: Annotated[str, Field(min_length=1)]
 
 
 type _ContextText = Annotated[str, Field(max_length=512)]
@@ -209,6 +217,7 @@ class ReviewSummary(StrictModel):
     budget_stops: dict[ReasonCode, Annotated[int, Field(ge=1)]]
     retries: JsonObject
     phases: dict[Literal["review", "arbiter"], _PhaseSummary]
+    hosted_phases: dict[HostedPhase, _HostedPhaseSummary] | None = None
 
 
 class _PhaseEvent(StrictModel):
@@ -249,12 +258,22 @@ def phase_wall_seconds(events: Iterable[object], phase: str) -> float | None:
     return None if current is None else round(total + (current[1] - current[0]).total_seconds(), 3)
 
 
-def _phases(models: ModelPolicy, recorder: EvidenceRecorder | None) -> dict[str, object]:
+def _hosted_phases(sealed: SealedReview) -> dict[str, object] | None:
+    policy = sealed.settings.get("hosted_policy")
+    phases = policy.get("phases") if isinstance(policy, dict) else None
+    return dict(phases) if isinstance(phases, dict) else None
+
+
+def _phases(models: ModelPolicy, recorder: EvidenceRecorder | None,
+            hosted: Mapping[str, object] | None) -> dict[str, object]:
     events = [] if recorder is None else recorder.phase_event_summaries()
     resolved, phases = models.phase_settings(SUMMARY_PHASES), dict[str, object]()
+    hosted_keys = {"review": "discovery", "arbiter": "challenge"}
     for name, phase in SUMMARY_PHASES.items():
         usage = {} if recorder is None or phase not in recorder.usage.phases else recorder.usage.phases[phase].usage()
-        phases[name] = {**resolved[name], **{key: usage.get(key) for key in _USAGE},
+        spec = None if hosted is None else hosted.get(hosted_keys[name])
+        provider = spec.get("provider") if isinstance(spec, dict) else None
+        phases[name] = {**resolved[name], "provider": provider, **{key: usage.get(key) for key in _USAGE},
                         "wall_seconds": phase_wall_seconds(events, phase)}
     return phases
 
@@ -272,8 +291,10 @@ def build_review_summary(sealed: SealedReview, *, models: ModelPolicy, recorder:
         str(FailureClass(str(summary["retry_failure_class"]))) for summary in recorder.invocation_summaries()
         if summary.get("phase") in SUMMARY_PHASES.values() and "retry_failure_class" in summary)
     policy = settings.get("assignment_policy")
+    hosted = _hosted_phases(sealed)
     return ReviewSummary.model_validate({
-        "run_id": sealed.run_id, "daydream_version": daydream.__version__, "phases": _phases(models, recorder),
+        "run_id": sealed.run_id, "daydream_version": daydream.__version__,
+        "phases": _phases(models, recorder, hosted), "hosted_phases": hosted,
         "profile": {"name": settings.get("profile_name"), "source_kind": settings.get("profile_source"),
                     "digest": settings.get("profile_digest")},
         "terminal": terminal.model_dump(mode="json", include={"analysis_state", "pipeline_state", "reason_codes"}),
