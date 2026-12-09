@@ -1,12 +1,9 @@
 """Bounded captured context committed-review work sees: first-message excerpts and paged ``review_source``.
 
-Challenge dispatches and System 1's pre-challenge triage receive each claim's cited diff and enclosing
-captured source, so both see the same bytes. Discovery and follow-up work receive, beside each supplied
-target, the enclosing definition of each changed hunk, the file's import block and the path of its
-conventionally named test file. Every excerpt is untrusted repository content read from the captured
-head tree alone (no model or network call), confined to the captured root and bounded per item and
-per message; a message keeps the longest prefix of its items that fits. ``Navigator`` serves exact
-frozen target diffs and captured author text in read-only pages and never mutates review state.
+Challenge dispatches and System 1 pre-challenge triage receive each claim's cited diff hunk(s) and
+side-aware enclosing captured source; discovery/follow-up work receive enclosing definitions, imports
+and matching test paths. Excerpts are untrusted frozen/confined content bounded per item and message
+with coalesced claim blocks and budget omission markers. ``Navigator`` serves read-only pages.
 """
 
 from __future__ import annotations
@@ -16,11 +13,11 @@ import hashlib
 import json
 import re
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from daydream.committed_review_model import LOOKUP_TOOL, LookupRequest
 from daydream.committed_review_prompts import instruction_json
-from daydream.diff_parser import parse_diff
+from daydream.diff_parser import diff_old_paths, parse_diff, select_cited_hunks
 from daydream.host_tools import HostToolRejected
 from daydream.json_utils import canonical_json
 from daydream.prompt_budget import truncate_utf8_to_budget
@@ -28,7 +25,7 @@ from daydream.repository_paths import git_observed_path_is_confined
 from daydream.tree_sitter_index import LANGUAGE_BY_SUFFIX, index_for_path
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     from pydantic import JsonValue
 
@@ -51,17 +48,18 @@ CATALOG_PAGE_MAX_BYTES = 16 * 1024
 LOOKUP_PAGE_MAX_BYTES = 32 * 1024
 _CURSOR = re.compile(r"c1\.([0-9a-f]{12})\.([0-9]{1,12})")
 _CATALOG: JsonObject = {"target_id": None, "path": None, "historical_context": None}
+_OMITTED_NOTE = "Pre-inlined claim context omitted due to message byte budget; fetch via review_source."
 
 type Block = tuple[JsonObject, str]
 type Span = tuple[int, int]
+type _Side = Literal["old", "new"]
+type SideReader = Callable[[_Side, str], str | None]
+type _CitedRef = tuple[_Side, str, int, int, bool, str | None]
+type _CitedRange = tuple[_Side, int, int]
 
 
 def historical_context_preview(historical_fields: Mapping[str, bytes]) -> JsonObject | None:
-    """A bounded untrusted JSON preview of captured PR ``title``/``context``/``body``.
-
-    Bounds are measured on ``instruction_json``-escaped UTF-8 bytes so adversarial control-character
-    or quote-dense payloads never inflate a first message. Full bytes remain on ``review_source``.
-    """
+    """Bounded untrusted JSON preview of captured PR ``title``/``context``/``body`` (measured escaped)."""
     preview: JsonObject = {}
     remaining = HISTORICAL_PREVIEW_MAX_BYTES
     for name, cap in HISTORICAL_PREVIEW_FIELDS.items():
@@ -107,11 +105,53 @@ def read_confined_utf8(repo: Path, rel_path: str, *, max_bytes: int | None = Non
         return None
 
 
-def extract_claim_enclosing_source(repo: Path, file_path: str, line: int | None, *,
-                                   radius: int = CLAIM_ENCLOSING_RADIUS_LINES,
-                                   max_bytes: int = CLAIM_ENCLOSING_MAX_BYTES) -> str:
+def _pos_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else None
+
+
+def _parse_one_ref(entry: object) -> _CitedRef | None:
+    if not isinstance(entry, dict):
+        return None
+    side, path, sr = entry.get("side"), entry.get("path"), entry.get("source_range")
+    if side not in {"old", "new"} or not isinstance(path, str) or not path or not isinstance(sr, dict):
+        return None
+    start, end = _pos_int(sr.get("start")), _pos_int(sr.get("end"))
+    tid = raw_tid if isinstance(raw_tid := entry.get("target_id"), str) and raw_tid else None
+    return ("old" if side == "old" else "new", path, start, end, entry.get("role") == "assigned", tid) if (
+        start is not None and end is not None and end >= start) else None
+
+
+def _covers_line(ref: _CitedRef, line: int | None) -> bool:
+    return line is not None and ref[2] <= line <= ref[3]
+
+
+def _is_own_old_ref(ref: _CitedRef, file_path: str, old_paths: Collection[str]) -> bool:
+    return ref[0] == "old" and ref[4] and (ref[5] == file_path or ref[1] in old_paths)
+
+
+def _resolve_claim_coordinates(file_path: str, line: int | None, refs: Sequence[_CitedRef],
+                               old_paths: Collection[str]) -> tuple[_Side, str, int | None]:
+    matching = [ref for ref in refs if ref[1] == file_path]
+    new_refs = [ref for ref in matching if ref[0] == "new"]
+    old_refs = ([ref for ref in matching if ref[0] == "old"] if matching
+                else [ref for ref in refs if _is_own_old_ref(ref, file_path, old_paths)])
+    covered_new = any(_covers_line(ref, line) for ref in new_refs) or (line is None and bool(new_refs))
+    if old_refs and not covered_new:
+        chosen = next((ref for ref in old_refs if _covers_line(ref, line)), old_refs[0])
+        return "old", chosen[1], line if _covers_line(chosen, line) else chosen[2]
+    return "new", file_path, line if line is not None else (new_refs[0][2] if new_refs else None)
+
+
+def extract_claim_enclosing_source(  # noqa: PLR0913 -- preserves backward-compatible keyword options
+    repo: Path, file_path: str, line: int | None, *, radius: int = CLAIM_ENCLOSING_RADIUS_LINES,
+    max_bytes: int = CLAIM_ENCLOSING_MAX_BYTES, side: _Side = "new", read_side: SideReader | None = None,
+) -> str:
     """Read bounded line-numbered enclosing source around *line* from a confined captured file."""
-    lines = (read_confined_utf8(repo, file_path) or "").splitlines()
+    if not file_path:
+        return ""
+    text = (read_side(side, file_path) if read_side is not None
+            else read_confined_utf8(repo, file_path) if side == "new" else None)
+    lines = (text or "").splitlines()
     if not lines:
         return ""
     center = radius + 1 if line is None or line < 1 else min(line, len(lines))
@@ -119,11 +159,22 @@ def extract_claim_enclosing_source(repo: Path, file_path: str, line: int | None,
     return truncate_utf8_to_budget("\n".join(f"L{n}: {lines[n - 1]}" for n in range(start, end + 1)), max_bytes)
 
 
-def claim_context(repo: Path, payload: Mapping[str, object], diff_by_file: Mapping[str, str]) -> tuple[str, str]:
-    """The bounded cited diff of a claim's file and the enclosing source at its line."""
-    file_path, line = str(payload["file"]), payload.get("line")
-    cited_diff = truncate_utf8_to_budget(diff_by_file.get(file_path, ""), CLAIM_DIFF_EXCERPT_MAX_BYTES)
-    return cited_diff, extract_claim_enclosing_source(repo, file_path, line if isinstance(line, int) else None)
+def claim_context(repo: Path, payload: Mapping[str, object], diff_by_file: Mapping[str, str], *,
+                  read_side: SideReader | None = None) -> tuple[str, str]:
+    """The bounded cited diff hunk(s) of a claim's file and the enclosing source at its cited side and line."""
+    file_path, line, raw = str(payload.get("file") or ""), _pos_int(payload.get("line")), payload.get("evidence_refs")
+    refs = [r for e in raw if (r := _parse_one_ref(e)) is not None] if isinstance(raw, list) else []
+    file_diff = diff_by_file.get(file_path, "")
+    old_paths = diff_old_paths(file_diff)
+    source_side, source_path, anchor_line = _resolve_claim_coordinates(file_path, line, refs, old_paths)
+    cited_ranges: list[_CitedRange] = [
+        (r[0], r[2], r[3]) for r in refs
+        if r[1] in {file_path, source_path} or _is_own_old_ref(r, file_path, old_paths)]
+    if line is not None and not any(s == source_side and a <= line <= b for s, a, b in cited_ranges):
+        cited_ranges.append((source_side, line, line))
+    return (truncate_utf8_to_budget(select_cited_hunks(file_diff or diff_by_file.get(source_path, ""), cited_ranges),
+                                    CLAIM_DIFF_EXCERPT_MAX_BYTES),
+            extract_claim_enclosing_source(repo, source_path, anchor_line, side=source_side, read_side=read_side))
 
 
 def _budget_prefix(blocks: Iterable[Block], max_bytes: int) -> list[Block]:
@@ -137,20 +188,68 @@ def _budget_prefix(blocks: Iterable[Block], max_bytes: int) -> list[Block]:
     return kept
 
 
-def preinlined_claim_blocks(repo: Path, claims: Sequence[Mapping[str, object]],
-                            diff_by_file: Mapping[str, str]) -> list[Block]:
-    """``(claim identity, body)`` blocks in claim order, stopping at the first that would exceed the message budget."""
-    def blocks() -> Iterable[Block]:
-        for claim in claims:
-            payload, uid, revision = claim["payload"], claim["uid"], claim["revision"]
-            assert isinstance(payload, dict)
-            assert isinstance(uid, str)
-            assert isinstance(revision, int)
-            cited_diff, enclosing = claim_context(repo, payload, diff_by_file)
-            if cited_diff or enclosing:
-                yield {"uid": uid, "revision": revision}, f"{cited_diff}\n{enclosing}"
+def _claim_block_meta(members: Sequence[tuple[str, int]]) -> JsonObject:
+    shared: list[JsonValue] = [{"uid": uid, "revision": rev} for uid, rev in members[1:]]
+    return {"uid": members[0][0], "revision": members[0][1], **({"shared_with": shared} if shared else {})}
 
-    return _budget_prefix(blocks(), PREINLINED_CHALLENGE_MAX_BYTES)
+
+def _group_claim_bodies(repo: Path, claims: Sequence[Mapping[str, object]], diff_by_file: Mapping[str, str],
+                        read_side: SideReader | None) -> dict[str, list[tuple[str, int]]]:
+    grouped: dict[str, list[tuple[str, int]]] = {}
+    for claim in claims:
+        payload, uid, revision = claim["payload"], claim["uid"], claim["revision"]
+        assert isinstance(payload, dict)
+        assert isinstance(uid, str)
+        assert isinstance(revision, int)
+        cited_diff, enclosing = claim_context(repo, payload, diff_by_file, read_side=read_side)
+        if cited_diff or enclosing:
+            grouped.setdefault(f"{cited_diff}\n{enclosing}", []).append((uid, revision))
+    return grouped
+
+
+def _block_bytes(meta: JsonObject, body: str) -> int:
+    return len(instruction_json(meta).encode()) + len(body.encode())
+
+
+def _omission_marker(omitted: Sequence[tuple[str, int]], budget: int) -> Block | None:
+    """One omission marker block within *budget* bytes, capping shown entries when needed."""
+    entries: list[JsonValue] = [{"uid": uid, "revision": rev} for uid, rev in omitted]
+    full: JsonObject = {"omitted_claims": entries, "reason": "message_byte_budget"}
+    if _block_bytes(full, _OMITTED_NOTE) <= budget:
+        return full, _OMITTED_NOTE
+    base: JsonObject = {"omitted_claims": [], "omitted_count": len(entries), "reason": "message_byte_budget"}
+    if _block_bytes(base, _OMITTED_NOTE) > budget:
+        return None
+    shown: list[JsonValue] = []
+    for item in entries:
+        if _block_bytes({**base, "omitted_claims": [*shown, item]}, _OMITTED_NOTE) > budget:
+            break
+        shown.append(item)
+    return {**base, "omitted_claims": shown}, _OMITTED_NOTE
+
+
+def preinlined_claim_blocks(repo: Path, claims: Sequence[Mapping[str, object]], diff_by_file: Mapping[str, str], *,
+                            read_side: SideReader | None = None) -> list[Block]:
+    """Coalesced ``(claim identity, body)`` blocks in claim order, bounded across meta, body and omission marker."""
+    budget, used = PREINLINED_CHALLENGE_MAX_BYTES, 0
+    kept: list[tuple[list[tuple[str, int]], Block, int]] = []
+    omitted: list[tuple[str, int]] = []
+    for body, members in _group_claim_bodies(repo, claims, diff_by_file, read_side).items():
+        meta = _claim_block_meta(members)
+        size = _block_bytes(meta, body)
+        if omitted or used + size > budget:
+            omitted.extend(members)
+        else:
+            kept.append((members, (meta, body), size))
+            used += size
+    marker = _omission_marker(omitted, budget - used) if omitted else None
+    while omitted and marker is None and kept:
+        members, _, size = kept.pop()
+        used -= size
+        omitted = [*members, *omitted]
+        marker = _omission_marker(omitted, budget - used)
+    result = [block for _, block, _ in kept]
+    return [*result, marker] if marker is not None else result
 
 
 def conventional_test_paths(file_path: str) -> tuple[str, ...]:
@@ -228,11 +327,7 @@ def _target_blocks(repo: Path, target: ReviewTarget, diff: str, changed_files: C
 
 def supplied_target_context(repo: Path, targets: Sequence[tuple[ReviewTarget, str]],
                             changed_files: Collection[str]) -> list[Block]:
-    """Bounded head-tree context for ``(target, diff)`` pairs, in target order.
-
-    A file in *changed_files*, the review's changed files, is never listed as a matching test. Bounds and
-    deduplication follow docs/runtime.md's supplied-target contract; target bytes are never budgeted.
-    """
+    """Bounded head-tree context for ``(target, diff)`` pairs in target order (see docs/runtime.md)."""
     def key(file: str, meta: JsonObject) -> tuple[str, str]:
         return file, instruction_json([meta["context"], meta.get("source_range")])
 

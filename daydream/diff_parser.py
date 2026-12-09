@@ -10,13 +10,14 @@ import codecs
 import re
 from dataclasses import dataclass, field
 from itertools import pairwise
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
 #: ``@@ -<old_start>[,<old_count>] +<new_start>[,<new_count>] @@``
 HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_HUNK_SPLIT = re.compile(r"(?m)^(?=@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)")
 PLUS_HEADER = re.compile(r"^\+\+\+ (.+)$", re.MULTILINE)
 MINUS_HEADER = re.compile(r"^--- (.+)$", re.MULTILINE)
 _BLOCK_SPLIT = re.compile(r"^(?=diff --git )", re.MULTILINE)
@@ -132,6 +133,80 @@ def iter_diff_blocks(diff: str) -> Iterator[tuple[str, str]]:
 def changed_files(diff: str) -> list[str]:
     """Unique changed paths in diff order, including deletions, binaries and mode-only changes."""
     return list(dict.fromkeys(path for path, _block in iter_diff_blocks(diff)))
+
+
+@dataclass(frozen=True)
+class _RawDiffHunk:
+    """One raw unified-diff hunk with its block header and old/new spans (``None`` when count is 0)."""
+    header: str
+    old_span: tuple[int, int] | None
+    new_span: tuple[int, int] | None
+    old_start: int
+    new_start: int
+    text: str
+
+
+def _optional_span(start: int, raw_count: str | None) -> tuple[int, int] | None:
+    count = 1 if raw_count is None else int(raw_count)
+    return (start, start + count - 1) if count > 0 else None
+
+
+def _split_file_diff_hunks(file_diff: str) -> tuple[str, list[_RawDiffHunk]]:
+    lead, hunks = "", list[_RawDiffHunk]()
+    for block in _BLOCK_SPLIT.split(file_diff):
+        if not block:
+            continue
+        block_header, *pieces = _HUNK_SPLIT.split(block)
+        lead = lead or block_header
+        hunks.extend(_RawDiffHunk(block_header, _optional_span(int(m[1]), m[2]), _optional_span(int(m[3]), m[4]),
+                                  int(m[1]), int(m[3]), piece)
+                     for piece in pieces if (m := HUNK_HEADER.match(piece)) is not None)
+    return lead, hunks
+
+
+def _hunk_distance(hunk: _RawDiffHunk, cited: Sequence[tuple[Literal["old", "new"], int, int]]) -> tuple[int, int]:
+    scores: list[tuple[int, int]] = []
+    for side, start, end in cited:
+        span, anchor = (hunk.old_span, hunk.old_start) if side == "old" else (hunk.new_span, hunk.new_start)
+        scores.append((0, max(0, span[0] - end, start - span[1])) if span is not None
+                      else (1, max(0, anchor - end, start - anchor)))
+    return min(scores)
+
+
+def _render_hunks(hunks: Sequence[_RawDiffHunk]) -> str:
+    parts, last_header = list[str](), None
+    for hunk in hunks:
+        if hunk.header and hunk.header != last_header:
+            parts.append(hunk.header)
+            last_header = hunk.header
+        parts.append(hunk.text)
+    return "".join(parts)
+
+
+def select_cited_hunks(file_diff: str, cited_ranges: Sequence[tuple[Literal["old", "new"], int, int]]) -> str:
+    """Select and deduplicate the nearest unified-diff hunk(s) in *file_diff* for *cited_ranges*."""
+    if not file_diff:
+        return ""
+    lead, hunks = _split_file_diff_hunks(file_diff)
+    if not hunks:
+        return lead
+    if not cited_ranges:
+        return _render_hunks(hunks)
+    scored = [(hunk, _hunk_distance(hunk, cited_ranges)) for hunk in hunks]
+    best = min(dist for _, dist in scored)
+    return _render_hunks([hunk for hunk, dist in scored if dist == best])
+
+
+def diff_old_paths(file_diff: str) -> set[str]:
+    """Old-side paths declared in *file_diff* block headers (``--- a/...`` and ``rename from ...``)."""
+    paths: set[str] = set()
+    for block in _BLOCK_SPLIT.split(file_diff):
+        for line in _HUNK_SPLIT.split(block, maxsplit=1)[0].splitlines():
+            if line.startswith("--- ") and (raw := unquote_git_path(line[4:].rstrip("\t"))) != "/dev/null":
+                paths.add(raw.removeprefix("a/"))
+            elif line.startswith("rename from "):
+                paths.add(unquote_git_path(line[12:].rstrip("\t")))
+    return paths
 
 
 def range_distance(line: int, start: int, end: int) -> int:

@@ -38,6 +38,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
     from pathlib import Path
 
+    from daydream.committed_review_model import Side
+    from daydream.git.models import CapturedFile
     from daydream.git.snapshot import IsolatedRepo
     from daydream.review_result import AnalyzedSubject
 
@@ -250,12 +252,21 @@ class SourceResolver:
             self._lines[key] = contents.count(b"\n") + int(bool(contents) and not contents.endswith(b"\n"))
         return self._lines[key]
 
-    def _contents(self, side: str, path: str) -> bytes:
+    def read_utf8(self, side: Side, path: str) -> str | None:
+        """Frozen UTF-8 regular blob text at the side's pinned revision, or ``None`` if unavailable or binary."""
+        try:
+            raw = self._contents(side, path)
+            return None if b"\x00" in raw else raw.decode("utf-8")
+        except (_UnfrozenWorktree, FrozenSourceRejected, PathAbsentError, UnicodeDecodeError, GitError, OSError):
+            return None
+
+    def read_captured(self, side: str, path: str) -> CapturedFile:
+        """Read one frozen source blob without live fallback; raises ``_UnfrozenWorktree`` or ``GitError``."""
         subject = self.subject
         if self.captured is not None:
             if self.captured.revision_for(side) != source_revision(subject, side):
                 raise GitError("captured source differs from analyzed revision")
-            return blob_bytes(self.captured.read(side, path))[1]
+            return self.captured.read(side, path)
         if isinstance(subject, LocalSubject):
             raise GitError("captured working source is unavailable; restart review")
         revision = source_revision(subject, side)
@@ -264,4 +275,7 @@ class SourceResolver:
             if self.worktree_snapshot is None:
                 raise _UnfrozenWorktree
             revision = self.worktree_snapshot
-        return blob_bytes(read_blob(GitRepo(self.root), revision, path))[1]
+        return read_blob(GitRepo(self.root), revision, path)
+
+    def _contents(self, side: str, path: str) -> bytes:
+        return blob_bytes(self.read_captured(side, path))[1]

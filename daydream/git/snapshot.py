@@ -121,7 +121,7 @@ def read_blob(git: GitRepo, revision: str, path: str) -> CapturedFile:
         body.decode("utf-8")
     except UnicodeDecodeError:
         return BinarySource(oid=entry.oid, content=body)
-    return TextSource(oid=entry.oid, content=body)
+    return TextSource(oid=entry.oid, content=body, mode=entry.mode)
 
 
 @dataclass(frozen=True)

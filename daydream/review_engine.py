@@ -20,16 +20,13 @@ from daydream.committed_review_model import (
     AttemptKind,
     AttemptRecord,
     ChallengeSubmission,
-    ChangeSummaryResult,
     Claim,
-    ConfidenceResult,
     DiscoverySubmission,
     DuplicateVerdict,
     HostBinaryDecision,
     HostStop,
     LookupRequest,
     RejectedVerdict,
-    RiskResult,
     SourceRef,
     System1SkippedDecision,
     TargetDecision,
@@ -48,10 +45,11 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from daydream.committed_review_model import ChallengeVerdict, SealedReview
+    from daydream.committed_review_model import ChallengeVerdict, HostNonBehavioralDecision, SealedReview, Side
     from daydream.review_admission import EvidenceContext
     from daydream.review_budget import BudgetLedger, StopRecord
     from daydream.review_diagram import DiagramResult
+    from daydream.review_enrichment_models import ChangeSummaryResult, ConfidenceResult, RiskResult
     from daydream.review_result import AnalyzedSubject, JsonObject
     from daydream.review_stage_inputs import StageInputs
     from daydream.system1_triage import FastPath
@@ -63,6 +61,7 @@ CLAIMS_MAX_BYTES = 512 * 1024
 LARGEST_TOOL_RESULT_BYTES = 64 * 1024
 BATCH_OUTPUT_BYTES = 32 * 1024
 SYSTEM1_REJECTION_PREFIX = "system1_fast_rejected: "
+_SOURCE_CACHE_MAX_ENTRIES = 128
 
 
 def _key(uid: str, revision: int) -> str:
@@ -122,19 +121,25 @@ def hosted_findings_value(items: Sequence[JsonObject], sealed: SealedReview,
 class Review(ReviewTables):
     """Planned targets, decisions, claims and attempts of one review; see the module docstring."""
 
-    def __init__(self, inputs: StageInputs, run_id: str, subject: AnalyzedSubject, *, root: Path,
-                 historical: Mapping[str, str] | None = None,
-                 skipped: Mapping[str, FastPath] | None = None) -> None:
+    def __init__(  # noqa: PLR0913 - review state accepts optional host pre-decisions alongside subject inputs
+        self, inputs: StageInputs, run_id: str, subject: AnalyzedSubject, *, root: Path,
+        historical: Mapping[str, str] | None = None,
+        non_behavioral: Mapping[str, HostNonBehavioralDecision] | None = None,
+        skipped: Mapping[str, FastPath] | None = None,
+    ) -> None:
         self.inputs, self.run_id, self.subject, self.root = inputs, run_id, subject, root
         self.worktree_snapshot: str | None = None
         self.targets = {target.target_id: target for target in inputs.targets}
         self.files = {target.file for target in inputs.targets}
         self.decisions: dict[str, TargetDecision] = {}
+        non_behavioral = non_behavioral or {}
         skipped = skipped or {}
         for target in inputs.targets:
             refs: list[SourceRef] = list(target.source_options[:MAX_REFS])
             if target.binary:
                 self.decisions[target.target_id] = HostBinaryDecision(evidence_refs=refs)
+            elif (decision := non_behavioral.get(target.target_id)) is not None:
+                self.decisions[target.target_id] = decision
             elif (fast := skipped.get(target.target_id)) is not None:
                 self.decisions[target.target_id] = System1SkippedDecision(
                     model=fast.model, p_non_behavioral=fast.probability, p_cross_file=fast.secondary,
@@ -154,11 +159,29 @@ class Review(ReviewTables):
         self.provenance = ClaimProvenance()
         self.navigator = Navigator(self, historical or {})
         self._checking = threading.Lock()
+        self._source_lock = threading.Lock()
+        self._source_cache: dict[tuple[Side, str, str | None], str | None] = {}
 
     def check(self) -> None:
         """The complete input check, one worker thread at a time."""
         with self._checking:
             self.inputs.revalidate()
+
+    def source_text(self, side: Side, path: str) -> str | None:
+        """Frozen UTF-8 regular blob text for *path* on *side* (cached per snapshot), or ``None`` if unavailable."""
+        key = (side, path, self.worktree_snapshot)
+        with self._source_lock:
+            if key in self._source_cache:
+                return self._source_cache[key]
+        sources = SourceResolver(self.subject, self.root, {}, captured=self.inputs.captured,
+                                 worktree_snapshot=self.worktree_snapshot)
+        text = sources.read_utf8(side, path)
+        with self._source_lock:
+            if key not in self._source_cache:
+                if len(self._source_cache) >= _SOURCE_CACHE_MAX_ENTRIES:
+                    self._source_cache.pop(next(iter(self._source_cache)))
+                self._source_cache[key] = text
+        return text
 
     def undecided(self) -> list[str]:
         return [target_id for target_id in self.targets if target_id not in self.decisions]

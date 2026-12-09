@@ -17,21 +17,6 @@ from pydantic import Field, JsonValue, ValidationError
 
 from daydream import agent, clock, review_diagram
 from daydream.backends.pi_hosted import HOSTED_PI_SUBMISSION_TOOLS
-from daydream.committed_review_model import (
-    CHANGE_SUMMARY_MAX_FILES,
-    BuiltChangeSummary,
-    Bullet,
-    Claim,
-    Description,
-    Overview,
-    RatedRisk,
-    RiskLevel,
-    ScoredConfidence,
-    Scorer,
-    SummaryFile,
-    UnratedRisk,
-    UnscoredConfidence,
-)
 from daydream.committed_review_prompts import (
     DIAGRAM_REPAIR_RULES,
     DIAGRAM_SEQUENCE_RULES,
@@ -52,6 +37,20 @@ from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.repo_config import StrictModel
 from daydream.repository_paths import RepoPath
 from daydream.review_diagram import DiagramGenerator, SequenceDiagram, UnavailableDiagram
+from daydream.review_enrichment_models import (
+    CHANGE_SUMMARY_MAX_FILES,
+    BuiltChangeSummary,
+    Bullet,
+    Description,
+    Overview,
+    RatedRisk,
+    RiskLevel,
+    ScoredConfidence,
+    Scorer,
+    SummaryFile,
+    UnratedRisk,
+    UnscoredConfidence,
+)
 from daydream.review_system1_hooks import resolve_system1_client
 from daydream.severity import SEVERITY_RANK, Severity
 
@@ -59,7 +58,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from daydream.backends import Backend
-    from daydream.committed_review_model import Settings
+    from daydream.committed_review_model import Claim, Settings
     from daydream.review_budget import BudgetLedger
     from daydream.review_engine import Review
     from daydream.review_result import JsonObject

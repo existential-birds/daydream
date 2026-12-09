@@ -15,21 +15,6 @@ from pydantic import ConfigDict, Field
 import daydream
 from daydream.backends.pi_hosted import HostedPhase
 from daydream.clock import parse_iso_timestamp
-from daydream.committed_review_model import (
-    AttemptRecord,
-    BuiltChangeSummary,
-    ChangeSummaryResult,
-    Claim,
-    ConfidenceResult,
-    HostStop,
-    RatedRisk,
-    RiskResult,
-    ScoredConfidence,
-    SealedReview,
-    UnavailableChangeSummary,
-    UnratedRisk,
-    UnscoredConfidence,
-)
 from daydream.evidence.models import DaydreamPhase, LifecycleStatus
 from daydream.json_utils import atomic_write_bytes, atomic_write_json
 from daydream.redaction import redact_structured_text
@@ -37,6 +22,17 @@ from daydream.repo_config import StrictModel
 from daydream.retry import FailureClass
 from daydream.review_budget import BUDGET_REASON_CODES, ReasonCode
 from daydream.review_diagram import DiagramResult, SequenceDiagram
+from daydream.review_enrichment_models import (
+    BuiltChangeSummary,
+    ChangeSummaryResult,
+    ConfidenceResult,
+    RatedRisk,
+    RiskResult,
+    ScoredConfidence,
+    UnavailableChangeSummary,
+    UnratedRisk,
+    UnscoredConfidence,
+)
 from daydream.review_result import JsonObject, TerminalResult, validate_terminal_result
 
 if TYPE_CHECKING:
@@ -45,6 +41,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from daydream.artifacts.session import ArtifactSession
+    from daydream.committed_review_model import AttemptRecord, Claim, HostStop, SealedReview
     from daydream.evidence.recorder import EvidenceRecorder
     from daydream.run_spec import ModelPolicy
 
@@ -143,6 +140,7 @@ def render_committed_review(sealed: SealedReview) -> str:
              f"Captured head: {_code(subject.head_sha)}; merge base: {_code(subject.merge_base_sha)}.",
              f"Captured diff: {_code(subject.diff_key)}."]
     for status, label in (("host_binary", "Decided by the host as binary changes with no text content: "),
+                          ("host_non_behavioral", "Decided by the host as deterministic non-behavioral changes: "),
                           ("system1_skipped", "Triaged by host System 1 as non-behavioral changes: ")):
         if decided := dict.fromkeys(files[t] for t, d in sealed.decisions.items() if d.status == status):
             lines.append(label + ", ".join(map(_code, decided)) + ".")
@@ -209,7 +207,7 @@ class ReviewSummary(StrictModel):
 
     schema_version: Literal[1] = 1
     run_id: Annotated[str, Field(min_length=1)]
-    result_schema_version: Literal[2] = 2
+    result_schema_version: Literal[3] = 3
     daydream_version: Annotated[str, Field(min_length=1)]
     profile: dict[Literal["name", "source_kind", "digest"], str | None]
     terminal: JsonObject

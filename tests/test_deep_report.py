@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from daydream.committed_review_model import BuiltChangeSummary, Scorer, SummaryFile
 from daydream.deep.report import (
     MAX_REVIEW_CONTEXT_CHARS,
     collect_report_context,
@@ -15,6 +14,7 @@ from daydream.deep.report import (
 )
 from daydream.diff_parser import changed_files
 from daydream.findings import MAX_ARTIFACT_BYTES
+from daydream.review_enrichment_models import BuiltChangeSummary, Scorer, SummaryFile
 from daydream.review_output import ReviewContext, render_change_summary_section
 from tests.harness.review_result import terminal_result
 

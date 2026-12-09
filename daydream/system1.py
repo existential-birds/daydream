@@ -9,7 +9,6 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Literal
 
 import anyio
@@ -37,13 +36,6 @@ type _Threshold = Annotated[float, Field(gt=0.5, le=1.0)]
 type _SmallFraction = Annotated[float, Field(ge=0.0, le=0.5)]
 
 INJECTION_QUESTION_KEY = "prompt_injection_attempt"
-# Security- and deployment-critical paths that System 1 triage must never fast-skip (matched lowercase).
-HARD_DENY_GLOBS: tuple[str, ...] = (
-    "**/auth/**", "**/authentication/**", "**/authorization/**", "**/oauth/**", "**/jwt/**", "**/rbac/**",
-    "**/acl/**", "**/crypto/**", "**/cryptography/**", "**/security/**", "**/secret*", "**/secrets/**",
-    "**/permissions/**", ".github/workflows/**", "**/dockerfile*", "**/migrations/**", "**/*.sql",
-    "**/terraform/**", "**/*.tf", "**/k8s/**", "**/helm/**",
-)
 
 
 class ClientConfig(StrictModel):
@@ -311,12 +303,6 @@ def injection_detected(outcome: DecisionOutcome) -> bool:
 def usable(outcome: DecisionOutcome) -> Decided | None:
     """The outcome when it carries answers that passed the injection guard, else ``None``."""
     return outcome if isinstance(outcome, Decided) and not injection_detected(outcome) else None
-
-
-def path_is_hard_denied(path: str) -> bool:
-    """Return True if *path* is empty or matches a security- or deployment-critical hard-deny glob."""
-    normalized = PurePosixPath(path.replace("\\", "/").strip().lstrip("/").lower())
-    return str(normalized) == "." or any(normalized.full_match(pattern) for pattern in HARD_DENY_GLOBS)
 
 
 def _answer_error(question: DecisionQuestion, answer: object) -> str | None:

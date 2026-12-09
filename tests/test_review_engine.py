@@ -5,22 +5,22 @@ from __future__ import annotations
 import copy
 import hashlib
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import pytest
 from pydantic import ValidationError
 
-from daydream import clock, first_message_context, review_engine
-from daydream.committed_review_model import (
-    BuiltChangeSummary,
-    Scorer,
-    SummaryFile,
-)
+from daydream import clock, first_message_context, review_engine, review_stage_inputs
+from daydream.backends import BackendCapabilities
+from daydream.committed_review_model import HostNonBehavioralDecision
+from daydream.git.models import TextSource
 from daydream.git.snapshot import capture_source
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
+from daydream.non_behavioral import detect_non_behavioral_targets, is_ast_equivalent
 from daydream.repo_config import RepoConfig
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord, reason_for_exception
 from daydream.review_engine import Review
+from daydream.review_enrichment_models import BuiltChangeSummary, Scorer, SummaryFile
 from daydream.review_enrichments import scored_confidence
 from daydream.review_output import (
     build_review_summary,
@@ -28,7 +28,8 @@ from daydream.review_output import (
     render_committed_review,
     render_github_review_context,
 )
-from daydream.review_planning import seal
+from daydream.review_planning import plan_review, review_settings, seal
+from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_result import (
     analyzed_subject,
     item_source_uids,
@@ -37,18 +38,22 @@ from daydream.review_result import (
     stamp_item_uids,
     validate_terminal_result,
 )
+from daydream.review_scheduler import ReviewChange, ReviewPlan
 from daydream.review_stage_inputs import StageInputs
 from daydream.run_spec import ModelChoice, ModelPolicy
+from daydream.workspace import WorkContext
 from tests.harness.fake_clock import FakeClock
-from tests.harness.git_helpers import git, seed_feature_branch
+from tests.harness.git_helpers import commit, git, init_repo, seed_feature_branch, write_and_stage
 from tests.harness.review_result import terminal_result
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
-    from daydream.committed_review_model import Claim, Settings
+    from daydream.committed_review_model import Claim, Settings, Side
     from daydream.first_message_context import Navigator
+    from daydream.git.snapshot import IsolatedRepo
+    from daydream.review_planning import ReviewProgram
 
 BASE: dict[str, str | bytes] = {"api.py": "VALUE = 1\nOTHER = 1\n", "caller.py": "TOTAL = 10 / 1\n",
                                 "logo.bin": b"\x00\xff\x02"}
@@ -421,9 +426,13 @@ async def test_rendered_report_and_summary_present_every_disposition(review: Rev
     first, second, third = await _discover(review, _claim(review), _claim(review, file="caller.py", title="<b>X</b>"),
                                            _claim(review, title="Unjudged", claim="Other."))
     await _challenge(review, [_verdict(review.claims[first]), _verdict(review.claims[second], "rejected")])
+    summary_file = SummaryFile(path="logo.bin", added_lines=0, removed_lines=0, binary=True, description="Logo.")
+    with pytest.raises(ValidationError, match="total_files must cover listed files"):
+        BuiltChangeSummary(overview="X.", key_changes=["Y."], total_files=1, generator=Scorer(id="model", model="m"),
+                           files=[summary_file, summary_file])
     review.change_summary = BuiltChangeSummary(
         overview="Sets <zero>.", key_changes=["Zero & one."], total_files=4, generator=Scorer(id="model", model="m"),
-        files=[SummaryFile(path="logo.bin", added_lines=0, removed_lines=0, binary=True, description="Logo.")])
+        files=[summary_file])
     (attempt_id,) = review.plan("challenge", claims=[{third: 1}])
     review.finish(attempt_id, _stop(ReasonCode.HOST_WALL_BUDGET_EXHAUSTION, "committed"), settled=False,
                   allocation=3)
@@ -491,3 +500,263 @@ def test_item_identities_survive_renumbering_and_name_their_sources() -> None:
     assert item_source_uids({"uid": "own", "source_uids": ["python:1", "", None, "python:1"]}) == ["python:1"]
     assert item_source_uids({"uid": "own", "source_uids": []}) == ["own"]
     assert item_source_uids({}) == []
+
+
+@pytest.mark.parametrize(("language", "old", "new", "expected"), [
+    # Formatting, comments, and line continuations across all five grammars.
+    ("python", b's = "hello\\nworld"\nx = 1 + 2\n', b'# explain\ns = "hello\\nworld"\nx = 1 + \\\n    2\n', True),
+    ("python", b"", b"# comment only\n", True),
+    ("typescript", b"export const x = 1;\n", b"// note\nexport const x =\n  /* block */ 1;\n", True),
+    ("tsx", b"export const C = () => (<div>hello</div>);\n",
+     b"// note\nexport const C = () => (\n  <div>hello</div>\n);\n", True),
+    ("javascript", b"function f(a){return a+1;}\n", b"// doc\nfunction f(a) {\n  return a + 1;\n}\n", True),
+    ("go", b"package p\nfunc f() int { return 1 }\n", b"package p\n// hi\nfunc f() int {\n\t/* ok */\n\treturn 1\n}\n",
+     True),
+    ("rust", b'fn f() -> &\'static str { r#"hello"# }\n',
+     b'// hi\n/**/\nfn f() -> &\'static str {\n    /* ok */ r#"hello"#\n}\n', True),
+    # Behavioral edits, interior-node bytes (escapes, format specs, debug f-strings, Rust raw prefixes), errors.
+    ("python", b"x = 1\n", b"x = 2\n", False),
+    ("python", b"x = (1,)\n", b"x = (1)\n", False),
+    ("python", b's = "SELECT * FROM users\\n"\n', b's = "DROP TABLE users\\n"\n', False),
+    ("python", b's = b"hello\\nworld"\n', b's = b"evil\\nworld"\n', False),
+    ("python", b's = f"hello {{x}} world"\n', b's = f"evil {{x}} world"\n', False),
+    ("python", b'def f():\n    """doc1\\nline2"""\n    return 1\n',
+     b'def f():\n    """doc2\\nline3"""\n    return 1\n', False),
+    ("python", b's = f"{x:02d}"\n', b's = f"{x:03d}"\n', False),
+    ("python", b's = f"{x:>{w}}"\n', b's = f"{x:<{w}}"\n', False),
+    ("python", b's = f"{x=}"\n', b's = f"{x = }"\n', False),
+    ("rust", b'fn f() { let _ = r#"hello"#; }\n', b'fn f() { let _ = br#"hello"#; }\n', False),
+    ("rust", b'fn f() { let _ = r#"hello"#; }\n', b'fn f() { let _ = cr#"hello"#; }\n', False),
+    ("tsx", b"export const C = () => <div>hello</div>;\n", b"export const C = () => <div>hello </div>;\n", False),
+    ("python", b"x = 1\n", b"def f(:\n  pass\n", False),
+    ("python", b"x = 1\x00\n", b"x = 1\x00\n", False),
+    ("yaml", b"a: 1\n", b"a: 1\n", False),
+    # Behavioral directives, doc comments, and Go cgo preambles must never be stripped.
+    ("python", b"#!/usr/bin/env python3\nx = 1\n", b"x = 1\n", False),
+    ("python", b"# -*- coding: utf-8 -*-\nx = 1\n", b"x = 1\n", False),
+    ("python", b"x = 1  # type: int\n", b"x = 1\n", False),
+    ("python", b"x = 1  # pyright: ignore\n", b"x = 1\n", False),
+    ("python", b"x = 1  # noqa: F401\n", b"x = 1\n", False),
+    ("python", b"x = 1  # pylint: disable=unused-variable\n", b"x = 1\n", False),
+    ("python", b"x = 1  # pyre-ignore\n", b"x = 1\n", False),
+    ("python", b"import os  # isort: skip\n", b"import os\n", False),
+    ("python", b"# fmt: off\nx = 1\n", b"x = 1\n", False),
+    ("javascript", b"// @flow\nexport const x = 1;\n", b"export const x = 1;\n", False),
+    ("javascript", b"function f() { return /*\n*/ value; }\n", b"function f() { return value; }\n", False),
+    ("typescript", b"function f() { return /*\n*/ value; }\n", b"function f() { return value; }\n", False),
+    ("go", b"package p\nfunc f() int { return /*\n*/ 1 }\n", b"package p\nfunc f() int { return 1 }\n", False),
+    ("go", b"//go:build linux\npackage p\n", b"package p\n", False),
+    ("go", b"package p\n//\t+build linux\nfunc f() {}\n", b"package p\n//\t+build darwin\nfunc f() {}\n", False),
+    ("go", b'package p\n/* int add(int a, int b) { return a + b; } */\nimport "C"\n',
+     b'package p\n/* int add(int a, int b) { return a - b; } */\nimport "C"\n', False),
+    ("typescript", b"const x = /*#__PURE__*/ fn();\n", b"const x = fn();\n", False),
+    ("javascript", b"function f() { /* @ngInject */ return 1; }\n", b"function f() { return 1; }\n", False),
+    ("javascript", b"function f() { /* @ngNoInject */ return 1; }\n", b"function f() { return 1; }\n", False),
+    ("javascript", b"/** @type {Foo} */\nconst x = 1;\n", b"const x = 1;\n", False),
+    ("typescript", b"// @jest-environment node\nexport const x = 1;\n", b"export const x = 1;\n", False),
+    ("typescript", b"// biome-ignore lint: ok\nexport const x = 1;\n", b"export const x = 1;\n", False),
+    ("rust", b"/// outer doc\nfn f() {}\n", b"fn f() {}\n", False),
+    ("rust", b"/** block doc */\nfn f() {}\n", b"fn f() {}\n", False),
+])
+def test_is_ast_equivalent_across_languages_and_behavioral_comments(
+    language: str, old: bytes, new: bytes, *, expected: bool,
+) -> None:
+    assert is_ast_equivalent(language, old, new) is expected
+
+
+def test_is_ast_equivalent_handles_deep_nesting_iteratively() -> None:
+    # Depth > sys.getrecursionlimit() (1000) proves iterative traversal without RecursionError.
+    deep_old = b"x = " + b"(" * 1250 + b"1" + b")" * 1250 + b"\n"
+    deep_new = b"# ok\nx = " + b"(" * 1250 + b"1" + b")" * 1250 + b"\n"
+    assert is_ast_equivalent("python", deep_old, deep_new) is True
+
+
+async def _plan_captured(
+    tmp_path: Path, repo: Path, base_sha: str, head: str, *, backends: dict[str, Any] | None = None,
+) -> tuple[ReviewProgram, IsolatedRepo, Path, str]:
+    captured = capture_source(repo, tmp_path / "captured", base_sha=base_sha, head_sha=head, local=False, exclude=[])
+    diff_path = tmp_path / "diff.patch"
+    diff_path.write_text(captured.diff)
+    diff_key = hashlib.sha256(captured.diff.encode()).hexdigest()
+    subject = analyzed_subject("committed", head, base_sha, diff_key)
+    profile = ResolvedProfile(build_default_profile(), "default")
+    settings = review_settings(profile)
+    work = WorkContext(repo=captured.root, source=repo, base_branch="main", base_sha=base_sha, head_branch="feature",
+                       head_sha=head, run_id="run", captured_source=captured)
+    program = await plan_review(profile, work, backends or {}, settings, ReviewPlan(
+        run_id="run", subject=subject, change=ReviewChange(diff_path=diff_path, files=list(captured.files)),
+        started=100.0, system1_env={}))
+    return program, captured, diff_path, diff_key
+
+
+def _seed_mixed_non_behavioral_repo(repo: Path) -> tuple[str, str]:
+    init_repo(repo)
+    base: dict[str, str | bytes] = {
+        "fmt.py": "VALUE = 1\n", "uv.lock": "version = 1\n", "tests/ui.snap": "snap-1\n",
+        "README.md": "# App\nold\n", "docs/guide.md": "# Guide\nold\n", "docs/page.mdx": "# Page\n<Btn />\n",
+        "auth/login.py": "TOKEN = 1\n", "secret/tokens.py": "TOK = 1\n",
+        "tests/fixtures/comment_snapshots/inline.md": "old snap\n", "fixtures/expected.md": "old exp\n",
+        "AGENTS.md": "# Rules\nold\n", ".github/docs.md": "# CI\nold\n", "requirements.txt": "pkg==1.0\n",
+        "exec_script.py": "RUN = 1\n", "chmod_me.py": "FLAG = 1\n",
+        "renamed_old.py": "A = 1\nB = 2\nC = 3\nD = 4\nE = 5\n",
+        "docs/deleted.md": "# Bye\n", "config.yaml": "k: 1\n", "broken.py": "OK = 1\n", "real.py": "WORK = 1\n",
+    }
+    write_and_stage(repo, base)
+    git(repo, "update-index", "--chmod=+x", "exec_script.py")
+    (repo / "exec_script.py").chmod(0o755)
+    base_sha = commit(repo, "base")
+    git(repo, "checkout", "-b", "feature")
+    big_lock = "".join(f"pkg_{i:04d} = '{'x' * 55}'\n" for i in range(1100))  # >64 KiB & >1000 lines if not skipped
+    feature: dict[str, str | bytes] = {
+        "fmt.py": "# reformat\nVALUE =   1\n", "uv.lock": big_lock, "tests/ui.snap": "snap-2\n",
+        "README.md": "# App\nnew\n", "docs/guide.md": "# Guide\nnew\n",
+        "docs/page.mdx": "# Page\n<Btn onClick={run} />\n",
+        "auth/login.py": "# comment\nTOKEN = 1\n", "secret/tokens.py": "# comment\nTOK = 1\n",
+        "tests/fixtures/comment_snapshots/inline.md": "new snap\n", "fixtures/expected.md": "new exp\n",
+        "AGENTS.md": "# Rules\nnew\n", ".github/docs.md": "# CI\nnew\n", "requirements.txt": "pkg==2.0\n",
+        "exec_script.py": "# ok\nRUN = 1\n", "chmod_me.py": "# ok\nFLAG = 1\n", "docs/added.md": "# Added\n",
+        "config.yaml": "k: 2\n", "broken.py": "def broken(:\n", "real.py": "WORK = 2\n",
+    }
+    write_and_stage(repo, feature)
+    git(repo, "update-index", "--chmod=+x", "exec_script.py")
+    git(repo, "update-index", "--chmod=+x", "chmod_me.py")
+    git(repo, "mv", "renamed_old.py", "renamed_new.py")
+    (repo / "renamed_new.py").write_text("# comment\nA = 1\nB = 2\nC = 3\nD = 4\nE = 5\n")
+    git(repo, "add", "renamed_new.py")
+    git(repo, "rm", "docs/deleted.md")
+    return base_sha, commit(repo, "feature")
+
+
+def _assert_doc_allowlist_and_source_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify doc allowlist, nested secret/ fail-closed, live-symlink isolation and source_text caching."""
+    extra = tmp_path / "extra_fail_closed"
+    denied_docs = (
+        "GEMINI.md", "CLAUDE.local.md", "AGENTS.override.md", ".gemini/guide.md", ".gemini/README.md",
+        "docs/.hidden/guide.md", "docs/prompts/system.md", "docs/templates/guide.md", "docs/claude.local.md",
+        "docs/agents.override.md", "src/custom/oracle.md", "docs/test_guide.md", "tests/README.md",
+        "fixtures/README.md", "docs/testdata/golden.rst", "docs/snapshots/out.md", "docs/__snapshots__/out.md",
+        "docs/golden/out.md", "docs/fixture/doc.rst", "docs/__fixtures__/expected.md", "docs/test_data/out.md",
+        "docs/test-data/out.rst", "docs/snapshot/out.md", "docs/goldens/out.md", "docs/__mocks__/out.md",
+        "docs/mock/README.md", "docs/mocks/guide.md", "docs/prompt/guide.md", "docs/template/page.md",
+        "docs/agents/guide.md", "docs/agent.md", "docs/agent-instructions.md", "docs/skills/foo.md",
+        "docs/rules/bar.md", "docs/system/overview.md", "docs/system/README.md", "docs/systems/guide.md",
+        "docs/rule.md",
+    )
+    allowed_docs = ("README.md", "CHANGELOG.md", "packages/sub/README.md", "doc/overview.rst")
+    extra_head = seed_feature_branch(
+        extra,
+        base={"auth.py": "A = 1\n", "pkg/secret/config.py": "K = 1\n",
+              **dict.fromkeys((*allowed_docs, *denied_docs), "a\n")},
+        feature={"auth.py": "# note\nA = 1\n", "pkg/secret/config.py": "# note\nK = 1\n",
+                 **dict.fromkeys((*allowed_docs, *denied_docs), "b\n")},
+    )
+    extra_base = git(extra, "rev-parse", "main")
+    extra_cap = capture_source(extra, tmp_path / "extra_cap", base_sha=extra_base, head_sha=extra_head,
+                               local=False, exclude=[])
+    extra_diff = tmp_path / "extra.patch"
+    extra_diff.write_text(extra_cap.diff)
+    extra_inputs = StageInputs.capture(extra_diff, list(extra_cap.files), extra_cap)
+    extra_subj = analyzed_subject("committed", extra_head, extra_base, "0" * 64)
+    extra_dec = detect_non_behavioral_targets(extra_inputs, extra_cap.root, extra_subj)
+    assert {tid: dec.category for tid, dec in extra_dec.items()} == dict.fromkeys(allowed_docs, "documentation")
+    # A live-worktree symlink must not drop frozen Git blobs, and repeated lookups hit the per-review cache.
+    (tmp_path / "outside.txt").write_text("escape\n")
+    (extra / "README.md").unlink()
+    (extra / "README.md").symlink_to(tmp_path / "outside.txt")
+    symlink_review = Review(StageInputs.capture(extra_diff, ["README.md"], None), "run-sym", extra_subj, root=extra)
+    read_calls: list[tuple[str, str]] = []
+    orig_read = review_stage_inputs.SourceResolver.read_utf8
+
+    def _spy_read(self: review_stage_inputs.SourceResolver, side: Side, path: str) -> str | None:
+        read_calls.append((side, path))
+        return orig_read(self, side, path)
+
+    monkeypatch.setattr(review_stage_inputs.SourceResolver, "read_utf8", _spy_read)
+    assert symlink_review.source_text("new", "README.md") == "b\n"
+    assert symlink_review.source_text("new", "README.md") == "b\n"
+    assert read_calls == [("new", "README.md")]
+
+
+async def test_detect_non_behavioral_and_plan_review_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eligible non-behavioral targets pre-skip and leave batches/scale; unsafe or ambiguous diffs fail closed."""
+    repo = tmp_path / "repo"
+    base_sha, head = _seed_mixed_non_behavioral_repo(repo)
+    program, captured, diff_path, diff_key = await _plan_captured(tmp_path, repo, base_sha, head)
+    review, settings = program.review, program.settings
+    expected_skipped = {"fmt.py": "ast_equivalent", "part:000001": "lockfile", "tests/ui.snap": "snapshot",
+                        "README.md": "documentation", "docs/guide.md": "documentation"}
+    fail_closed = {"auth/login.py", "secret/tokens.py", "tests/fixtures/comment_snapshots/inline.md",
+                   "fixtures/expected.md", "AGENTS.md", ".github/docs.md", "docs/page.mdx", "requirements.txt",
+                   "exec_script.py", "chmod_me.py", "renamed_new.py", "docs/added.md", "docs/deleted.md", "config.yaml",
+                   "broken.py", "real.py"}
+    assert ("rename from renamed_old.py" in captured.diff, "old mode 100644" in captured.diff,
+            len(captured.diff.encode()) > 64 * 1024) == (True, True, True)
+    assert (settings["host_non_behavioral"], set(review.undecided())) == (expected_skipped, fail_closed)
+    for target_id, category in expected_skipped.items():
+        decision = review.decisions[target_id]
+        assert isinstance(decision, HostNonBehavioralDecision)
+        assert (decision.category, bool(decision.evidence_refs)) == (category, True)
+    # Skipping the >64 KiB lockfile keeps diff tier=1 and reduces batches to 4 -> scale=1.
+    limits = settings["limits"]
+    assert isinstance(limits, dict)
+    assert (len(program.schedule.batches), {t for b in program.schedule.batches for t in b}, limits["scale"]) == (
+        4, fail_closed, 1)
+    # Review.source_text reads frozen UTF-8 blobs and fails closed on absence or escape.
+    assert (review.source_text("old", "fmt.py"), review.source_text("new", "fmt.py")) == (
+        "VALUE = 1\n", "# reformat\nVALUE =   1\n")
+    assert (review.source_text("old", "docs/added.md"), review.source_text("new", "docs/deleted.md"),
+            review.source_text("new", "../escape.py")) == (None, None, None)
+    # Uncaptured subjects: LocalSubject and unfrozen WorktreeSubject fail closed; Committed/frozen Worktree work.
+    uncaptured = StageInputs.capture(diff_path, ["fmt.py", "real.py"], None)
+    local_subj = analyzed_subject("local", head, base_sha, diff_key, source_id="a" * 64)
+    wt_subj = analyzed_subject("worktree", head, base_sha, diff_key)
+    assert detect_non_behavioral_targets(uncaptured, repo, local_subj) == {}
+    assert detect_non_behavioral_targets(uncaptured, repo, wt_subj) == {}
+    assert list(detect_non_behavioral_targets(uncaptured, repo, wt_subj, worktree_snapshot=head)) == ["fmt.py"]
+    assert list(detect_non_behavioral_targets(uncaptured, repo, review.subject)) == ["fmt.py"]
+    assert TextSource(oid="0" * 40, content=b"x = 1\n").mode is None
+    _assert_doc_allowlist_and_source_cache(tmp_path, monkeypatch)
+
+
+async def test_all_host_non_behavioral_review_seals_complete_v3_and_renders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An all-host-non-behavioral change (including multi-hunk files) seals complete at v3 with zero model work."""
+    monkeypatch.setattr(review_stage_inputs, "TARGET_MAX_BYTES", 160)
+    middle = "".join(f"LINE_{i} = {i}\n" for i in range(25))
+    base: dict[str, str | bytes] = {
+        "fmt.py": f"TOP = 1\n{middle}BOTTOM = 2\n", "uv.lock": "v = 1\n",
+        "ui.snap": "a\n", "docs/guide.md": "# Hi\nold\n",
+    }
+    feature: dict[str, str | bytes] = {
+        "fmt.py": f"# top\nTOP =   1\n{middle}# bottom\nBOTTOM =   2\n", "uv.lock": "v = 2\n",
+        "ui.snap": "b\n", "docs/guide.md": "# Hi\nnew\n",
+    }
+    repo = tmp_path / "repo"
+    head = seed_feature_branch(repo, base=base, feature=feature)
+    base_sha = git(repo, "rev-parse", "main")
+    class _NoModelBackend:
+        model = "unused"
+        capabilities = BackendCapabilities(host_tools=True)
+
+        def execute(self, *_args: object, **_kwargs: object) -> NoReturn:
+            raise AssertionError("all-host-decided review must not dispatch to a model")
+
+    unused = _NoModelBackend()
+    program, _, _, _ = await _plan_captured(tmp_path, repo, base_sha, head,
+                                            backends={"discovery": unused, "challenge": unused})
+    fmt_targets = [t.target_id for t in program.review.inputs.targets if t.file == "fmt.py"]
+    assert (len(fmt_targets), program.review.undecided(), program.schedule.batches) == (2, [], [])
+    await program.dispatch(None)
+    sealed = program.seal()
+    assert (sealed.schema_version, sealed.terminal_result.analysis_state, sealed.terminal_result.pipeline_state,
+            sealed.terminal_result.targets["host_non_behavioral"]) == (3, "complete", "completed", len(sealed.targets))
+    report = render_committed_review(sealed)
+    assert "Decided by the host as deterministic non-behavioral changes:" in report
+    for name in ("fmt.py", "uv.lock", "ui.snap", "docs/guide.md"):
+        assert f"<code>{name}</code>" in report
+    summary = build_review_summary(sealed, models=ModelPolicy(ModelChoice(backend="pi"), RepoConfig()),
+                                   recorder=None, delivered=0)
+    assert summary.result_schema_version == 3

@@ -22,12 +22,14 @@ carry this terminal result, and a findings envelope refuses a `local` or `worktr
 revision instead of relabeling it as a committed PR. Unsupported schemas are rejected.
 
 Completion requires positive evidence for every required phase: every planned target
-holds a covered decision (`reviewed`, or a host binary or System 1 decision), a
-cross-assignment that was required ran and was accepted without a stop (or was recorded
-as a host no-op), and every claim is settled by a fresh-context verdict with nothing
-pending (a System 1 fast rejection also settles a claim). Valid unfinished work is `incomplete`; the analysis is `failed` when the
-projection is invalid or the review retained no evidence at all (no claim and every
-target `not_reviewed`). A finding's `file` is a path of the captured change,
+holds a covered decision (`reviewed`, `host_binary`, `host_non_behavioral`, or
+`system1_skipped`), a cross-assignment that was required ran and was accepted without a
+stop (or was recorded as a host no-op), and every claim is settled by a fresh-context
+verdict with nothing pending (a System 1 fast rejection also settles a claim). Valid
+unfinished work is `incomplete`; the analysis is `failed` when the projection is invalid
+or the review retained no model-review evidence for its reviewable targets (no claim, no
+`reviewed` target, and at least one target `not_reviewed`, recording `coverage_unknown`).
+A finding's `file` is a path of the captured change,
 so the projection check confines it as a Git-observed path (no absolute path, empty,
 `.` or `..` component, NUL or symlinked parent) and accepts any legal Git name, such as
 `[slug]` or `$userId`; the model-path grammar applies only to paths a model writes. One
@@ -193,8 +195,8 @@ of its own sources, and on a verdict the judged claim's evidence. A claim names 
 file, and its line must fall inside a cited `source_range` of that file. Clean `reviewed` targets accept `reason=""`, while a `not_reviewed`
 reason and claim/verdict `grounds` are never blank. At sealing every planned target holds exactly
 one typed decision: an admitted `reviewed` or `not_reviewed` decision, a host
-`not_reviewed` decision whose reason starts with `unsubmitted:`, or a host `host_binary` or
-`system1_skipped` decision (below).
+`not_reviewed` decision whose reason starts with `unsubmitted:`, or a host `host_binary`,
+`host_non_behavioral` or `system1_skipped` decision (below).
 
 Before provider work the native extension reports the selected model's
 `contextWindow`/`maxTokens` and compaction settings (Pi 1.6.0 defaults when unset, labelled
@@ -247,7 +249,7 @@ Investigation work takes the profile's `strategies."discovery.generic_fallback"`
 `strategies.challenge`; neither can disable host obligations.
 
 The sealed `committed-review.json` is one
-[`SealedReview`](../daydream/committed_review_model.py) with `schema_version: 2`: `run_id`,
+[`SealedReview`](../daydream/committed_review_model.py) with `schema_version: 3`: `run_id`,
 the analyzed `subject`, `planned_work_id` (the SHA-256 of the subject and planned
 targets), `targets`, `decisions` by target id, `claims`, `findings`, `attempts`,
 `host_stops`, `terminal_result`, [`confidence`](#review-confidence), [`risk`](#review-risk),
@@ -455,7 +457,27 @@ target per hunk (`part:NNNNNN`), and a hunk larger than a page is paged by `revi
 Each target's `source_options` are `source:N` assigned references, one per non-empty side
 range of its hunks, or one `diff`-side reference for a range-less change. A file whose diff
 is binary (Git's `Binary files … differ`, with no text hunk) is decided by the host as
-`host_binary` with its sources; no batch holds it, and the report names it. Review diffs
+`host_binary` with its sources; no batch holds it, and the report names it. Before System 1
+triage and batching, deterministic non-behavioral classification
+([`non_behavioral.py`](../daydream/non_behavioral.py)) evaluates each non-binary file once
+against frozen `old`/`new` blobs and decides provably non-behavioral diffs as
+`host_non_behavioral` (with `category`: `lockfile`, `snapshot`, `documentation` for an
+explicit fail-closed allowlist of `.md`/`.rst` files — standard repository docs such as
+`README.md`/`CHANGELOG.md`/`CONTRIBUTING.md` or `docs/`/`doc/` files excluding test
+paths, dot-prefixed directories, and the reserved
+agent/skill/rules/prompt/system/fixture/testdata/snapshot/golden/mock/template
+directories and filename stem prefixes defined in
+[`non_behavioral.py`](../daydream/non_behavioral.py) — or `ast_equivalent` for
+supported tree-sitter languages when both blobs parse with zero syntax errors and their
+shape- and byte-preserving CSTs match after stripping only non-directive comments and line
+continuations). Security/deployment hard-deny paths (`HARD_DENY_GLOBS` in
+[`repository_paths.py`](../daydream/repository_paths.py)), non-allowlisted or reserved
+documentation files, `.mdx`, unknown or unparsable languages, syntax errors, recognized
+directive/doc/linter/type-checker/formatter/cgo comments, renames, copies, additions,
+deletions, non-regular or executable (`100755`) files, and mode changes always fail
+closed to normal review. `host_non_behavioral` targets carry up to four
+of their assigned sources, are excluded from System 1 triage, batches and `scale`, and are
+named in the report. Review diffs
 show bytes that are not UTF-8 as U+FFFD, so such a file is reviewed as text; a supporting
 selector still requires a UTF-8 file. Changed canonical bytes are refused, never re-read.
 
@@ -498,11 +520,16 @@ longest prefix of its blocks within 8 KiB and the message within 32 KiB
 ([`first_message_context.py`](../daydream/first_message_context.py)), dropping context,
 never target bytes.
 
-Every challenge's first message instead pre-inlines, for its claims in order, the claim
-file's cited diff (at most 6,144 bytes) and the line-numbered enclosing captured source
-within 30 lines of the claim's line (at most 4,096 bytes), whether or not System 1 is
-configured; System 1's pre-challenge triage reads the same blocks. A message carries at
-most 32 KiB of them; later claims are read with `review_source`. Supplied bytes are
+Every challenge's first message instead pre-inlines, for its claims in order, the cited
+diff hunk(s) covering each claim's `evidence_refs` / `line` (at most 6,144 bytes,
+deduplicating repeated `diff --git` headers across hunk targets and falling back to the
+nearest hunk when needed) and the line-numbered enclosing captured source within 30 lines
+on the claim's frozen side (`old` vs. `new`, at most 4,096 bytes — never reading head bytes
+for an `old`-side claim), whether or not System 1 is configured; System 1's pre-challenge
+triage reads the same blocks with full `evidence_refs` preserved. Identical excerpts shared
+across claims are coalesced into one block (`shared_with`), and a message carries at most
+32 KiB of unique blocks; when the budget is reached, one omission marker names the
+`omitted_claims` to fetch via `review_source`. Supplied bytes are
 untrusted repository content: each header and description line begins with the dispatch
 token, the description is JSON with line separators escaped, and the instructions say a
 supplied `decided` state can be stale on a retry.

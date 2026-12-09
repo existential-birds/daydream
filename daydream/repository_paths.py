@@ -31,6 +31,18 @@ _DIRECTORY_SCOPE = re.compile(rf"(?:\./)?{REPOSITORY_FILE_PATH_SEGMENTS}/?")
 REPOSITORY_FILE_PATH_MAX_LENGTH = 4096
 type RepoPath = Annotated[str, Field(min_length=1, max_length=REPOSITORY_FILE_PATH_MAX_LENGTH)]
 _TEST_DIRECTORY_NAMES = {"__tests__", "spec", "specs", "test", "tests"}
+# Security- and deployment-critical paths that automated skippers must never pre-skip (matched lowercase).
+HARD_DENY_GLOBS: tuple[str, ...] = (
+    "**/auth/**", "**/authentication/**", "**/authorization/**", "**/oauth/**", "**/jwt/**", "**/rbac/**",
+    "**/acl/**", "**/crypto/**", "**/cryptography/**", "**/security/**", "**/secret*", "**/secret/**",
+    "**/secrets/**", "**/permission/**", "**/permissions/**", ".github/workflows/**", "**/dockerfile*",
+    "**/migrations/**", "**/*.sql", "**/terraform/**", "**/*.tf", "**/k8s/**", "**/helm/**",
+)
+_HARD_DENY_STEM_TOKENS = frozenset({
+    "auth", "authentication", "authorization", "oauth", "jwt", "rbac", "acl",
+    "crypto", "cryptography", "security", "secret", "secrets", "permission", "permissions",
+})
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
 class InvalidRepositoryFilePath(ValueError):
@@ -139,4 +151,15 @@ def is_test_path(path: str) -> bool:
         or candidate.stem.endswith(("Test", "Tests"))
         or ".test." in name
         or ".spec." in name
+    )
+
+
+def path_is_hard_denied(path: str) -> bool:
+    """Return True if *path* is empty or matches a security- or deployment-critical glob or path token."""
+    normalized = PurePosixPath(path.replace("\\", "/").strip().lstrip("/").lower())
+    segments = (*normalized.parts[:-1], normalized.stem)
+    return (
+        str(normalized) == "."
+        or any(normalized.full_match(pattern) for pattern in HARD_DENY_GLOBS)
+        or any(set(_NON_ALNUM_RE.split(segment)) & _HARD_DENY_STEM_TOKENS for segment in segments)
     )

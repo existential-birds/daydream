@@ -134,6 +134,7 @@ class TextSource(StrictModel):
     kind: Literal["text"] = "text"
     oid: str
     content: bytes
+    mode: str | None = None
 
 
 class BinarySource(StrictModel):
