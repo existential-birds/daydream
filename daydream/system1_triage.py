@@ -8,6 +8,7 @@ flag, or a fallback. Rubric wording is calibrated: change it only with a fresh s
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from itertools import combinations, islice
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -33,9 +34,10 @@ from daydream.system1 import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from pathlib import Path
 
+    from daydream.first_message_context import SideReader
     from daydream.system1 import GateThresholds
 
 @dataclass(frozen=True)
@@ -275,12 +277,14 @@ def _claim_brief(claim: ClaimView) -> dict[str, JsonValue]:
 
 async def prepare_challenge_triage(
     *, client: System1Client, repo: Path, pending_claims: Sequence[Mapping[str, object]],
-    diff_by_file: Mapping[str, str], session_id: str | None = None,
+    diff_by_file: Mapping[str, str], session_id: str | None = None, read_side: SideReader | None = None,
 ) -> ChallengeTriagePlan:
     """Evaluate pending claims and bounded same-file duplicate pairs in one parallel pass."""
     claims = [ClaimView.model_validate(claim) for claim in pending_claims]
-    contexts = await anyio.to_thread.run_sync(
-        lambda: [claim_context(repo, claim.payload.model_dump(), diff_by_file) for claim in claims])
+    contexts = await anyio.to_thread.run_sync(lambda: [
+        claim_context(repo, p if isinstance(p := raw.get("payload"), Mapping) else {},
+                      diff_by_file, read_side=read_side)
+        for raw in pending_claims])
     by_file: dict[str, list[ClaimView]] = {}
     for claim in claims:
         by_file.setdefault(claim.payload.file, []).append(claim)

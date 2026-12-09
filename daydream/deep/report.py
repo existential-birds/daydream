@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
-    from daydream.committed_review_model import ConfidenceResult, RiskResult
+    from daydream.review_enrichment_models import ConfidenceResult, RiskResult
 
 REPORT_INPUT_MAX_BYTES = 64 * 1024
 MAX_REVIEW_CONTEXT_CHARS = 20_000

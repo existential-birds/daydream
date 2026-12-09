@@ -20,16 +20,13 @@ from daydream.committed_review_model import (
     AttemptKind,
     AttemptRecord,
     ChallengeSubmission,
-    ChangeSummaryResult,
     Claim,
-    ConfidenceResult,
     DiscoverySubmission,
     DuplicateVerdict,
     HostBinaryDecision,
     HostStop,
     LookupRequest,
     RejectedVerdict,
-    RiskResult,
     SourceRef,
     System1SkippedDecision,
     TargetDecision,
@@ -39,6 +36,7 @@ from daydream.host_tools import HostTool, HostToolBinding, HostToolFatal, HostTo
 from daydream.json_utils import canonical_json
 from daydream.output_schema import strict_model_schema
 from daydream.prompt_budget import SanctionedInputUnavailable
+from daydream.repository_paths import git_observed_path_is_confined
 from daydream.review_admission import NO_CONTEXT, Attempt, Batch, ReviewTables, apply_claims, apply_verdicts, validate
 from daydream.review_stage_inputs import SourceResolver
 
@@ -48,10 +46,11 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from daydream.committed_review_model import ChallengeVerdict, SealedReview
+    from daydream.committed_review_model import ChallengeVerdict, HostNonBehavioralDecision, SealedReview, Side
     from daydream.review_admission import EvidenceContext
     from daydream.review_budget import BudgetLedger, StopRecord
     from daydream.review_diagram import DiagramResult
+    from daydream.review_enrichment_models import ChangeSummaryResult, ConfidenceResult, RiskResult
     from daydream.review_result import AnalyzedSubject, JsonObject
     from daydream.review_stage_inputs import StageInputs
     from daydream.system1_triage import FastPath
@@ -122,19 +121,25 @@ def hosted_findings_value(items: Sequence[JsonObject], sealed: SealedReview,
 class Review(ReviewTables):
     """Planned targets, decisions, claims and attempts of one review; see the module docstring."""
 
-    def __init__(self, inputs: StageInputs, run_id: str, subject: AnalyzedSubject, *, root: Path,
-                 historical: Mapping[str, str] | None = None,
-                 skipped: Mapping[str, FastPath] | None = None) -> None:
+    def __init__(  # noqa: PLR0913 - review state accepts optional host pre-decisions alongside subject inputs
+        self, inputs: StageInputs, run_id: str, subject: AnalyzedSubject, *, root: Path,
+        historical: Mapping[str, str] | None = None,
+        non_behavioral: Mapping[str, HostNonBehavioralDecision] | None = None,
+        skipped: Mapping[str, FastPath] | None = None,
+    ) -> None:
         self.inputs, self.run_id, self.subject, self.root = inputs, run_id, subject, root
         self.worktree_snapshot: str | None = None
         self.targets = {target.target_id: target for target in inputs.targets}
         self.files = {target.file for target in inputs.targets}
         self.decisions: dict[str, TargetDecision] = {}
+        non_behavioral = non_behavioral or {}
         skipped = skipped or {}
         for target in inputs.targets:
             refs: list[SourceRef] = list(target.source_options[:MAX_REFS])
             if target.binary:
                 self.decisions[target.target_id] = HostBinaryDecision(evidence_refs=refs)
+            elif (decision := non_behavioral.get(target.target_id)) is not None:
+                self.decisions[target.target_id] = decision
             elif (fast := skipped.get(target.target_id)) is not None:
                 self.decisions[target.target_id] = System1SkippedDecision(
                     model=fast.model, p_non_behavioral=fast.probability, p_cross_file=fast.secondary,
@@ -159,6 +164,14 @@ class Review(ReviewTables):
         """The complete input check, one worker thread at a time."""
         with self._checking:
             self.inputs.revalidate()
+
+    def source_text(self, side: Side, path: str) -> str | None:
+        """Frozen UTF-8 regular blob text for a confined *path* on *side*, or ``None`` if unavailable."""
+        if side == "new" and not git_observed_path_is_confined(self.root, path):
+            return None
+        sources = SourceResolver(self.subject, self.root, {}, captured=self.inputs.captured,
+                                 worktree_snapshot=self.worktree_snapshot)
+        return sources.read_utf8(side, path)
 
     def undecided(self) -> list[str]:
         return [target_id for target_id in self.targets if target_id not in self.decisions]

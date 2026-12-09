@@ -17,7 +17,7 @@ from daydream.evidence.lifecycle import phase_scope
 from daydream.evidence.models import DaydreamPhase
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from pydantic import JsonValue
 
@@ -67,10 +67,11 @@ def allocate_weighted_calls(total: int, weights: Sequence[float], *, floor: int 
 
 
 async def triage_skips(inputs: StageInputs, env: Mapping[str, str] | None, run_id: str,
-                       settings: dict[str, JsonValue]) -> System1Hooks:
-    """Triage every non-binary target before planning; strict opt-in fast-path targets are host-decided as skipped."""
+                       settings: dict[str, JsonValue], *, already_decided: Collection[str] = ()) -> System1Hooks:
+    """Triage undecided non-binary targets before planning; opt-in fast-path targets are host-decided as skipped."""
     hooks = System1Hooks(client := resolve_system1_client(env))
-    diffs = {t.target_id: (t.file, inputs.diffs[t.target_id]) for t in inputs.targets if not t.binary}
+    diffs = {t.target_id: (t.file, inputs.diffs[t.target_id]) for t in inputs.targets
+             if not t.binary and t.target_id not in already_decided}
     if client is None or not diffs:
         return hooks
     from daydream.review_system1 import triage_targets  # noqa: PLC0415 -- load only when enabled
@@ -184,7 +185,7 @@ class System1Hooks:
         async with phase_scope(DaydreamPhase.CHALLENGE, stage="system1-challenge-triage"):
             plan = self.challenge = await prepare_challenge_triage(
                 client=ready, repo=review.root, pending_claims=[c.model_dump(mode="json") for c in pending],
-                diff_by_file=diff_by_file, session_id=review.run_id)
+                diff_by_file=diff_by_file, session_id=review.run_id, read_side=review.source_text)
         review.calibrated.update({(uid, t.revision): t.calibrated_severity for uid, t in plan.triages.items()
                                   if t.calibrated_severity})
         gates, rejected = ready.config.gates, list[str]()

@@ -22,6 +22,7 @@ from daydream.evidence.recorder import get_current_recorder
 from daydream.first_message_context import conventional_test_paths, read_confined_utf8
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repo_config import PhaseSettings
+from daydream.repository_paths import path_is_hard_denied
 from daydream.system1 import (
     INJECTION_QUESTION_KEY,
     ChoiceAnswer,
@@ -37,7 +38,6 @@ from daydream.system1 import (
     System1Client,
     System1Config,
     TargetDiffs,
-    path_is_hard_denied,
     usable,
     with_injection_guard,
 )

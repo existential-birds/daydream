@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from daydream.diff_parser import iter_diff_blocks
 from daydream.prompt_budget import truncate_utf8_to_budget
 from daydream.repo_config import StrictModel
-from daydream.system1 import path_is_hard_denied
+from daydream.repository_paths import path_is_hard_denied
 from daydream.system1_triage import (
     CROSS_SUMMARY_DIFF_PER_BATCH_BYTES,
     build_claim_triage_state,

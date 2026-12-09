@@ -30,8 +30,9 @@ from daydream.committed_review import (
 from daydream.config import DEFAULT_SYSTEM1_MODEL
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamPhase, DaydreamRunFlow, run_directory, run_document_path
 from daydream.evidence.recorder import EvidenceRecorder
-from daydream.first_message_context import extract_claim_enclosing_source, preinlined_claim_blocks
+from daydream.first_message_context import claim_context, extract_claim_enclosing_source, preinlined_claim_blocks
 from daydream.repo_config import RepoConfig
+from daydream.repository_paths import path_is_hard_denied
 from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy, ReviewOptions, RunSpec
 from daydream.tree_sitter_index import build_import_graph_with_status, index_for_path
 from tests.harness.git_helpers import git, seed_feature_branch
@@ -270,7 +271,7 @@ async def test_injection_guard_fails_closed(guard: dict[str, Any], *, flagged: b
     *((p, False) for p in ("README.md", "daydream/ui/panel.py", "tests/test_pricing.py", "docs/runtime.md")),
 ])
 def test_hard_deny_globs(path: str, *, denied: bool) -> None:
-    assert s1.path_is_hard_denied(path) is denied
+    assert path_is_hard_denied(path) is denied
 
 
 # --- Target triage, prefetch hints, fast tiers and claim/cross triage units ---
@@ -392,10 +393,34 @@ def test_fast_phase_spec_precedence_and_hosted_isolation() -> None:
         spec("arbiter", hosted=True, arbiter=s1.FastPhase(backend="codex"))
 
 
+def _assert_claim_ref_edges(repo: Path, hdr: str, concat: str, late: str,
+                            read_side: first_message_context.SideReader) -> None:
+    sup_old = [{"role": "assigned", "side": "diff", "path": "api.py", "source_range": None},
+               {"role": "supporting", "side": "old", "path": "gone.py", "source_range": {"start": 1, "end": 3}}]
+    assert "L1: line_1 = 1" in claim_context(repo, {"file": "api.py", "line": None, "evidence_refs": sup_old},
+                                             {"api.py": concat}, read_side=read_side)[1]
+    both_refs = [{"role": "assigned", "side": "new", "path": "api.py", "source_range": {"start": 200, "end": 202}},
+                 {"role": "supporting", "side": "old", "path": "api.py", "source_range": {"start": 1, "end": 2}}]
+    assert "L200: line_200 = 200" in claim_context(repo, {"file": "api.py", "line": None, "evidence_refs": both_refs},
+                                                   {"api.py": concat}, read_side=read_side)[1]
+    ren_both = [{"role": "assigned", "side": "new", "path": "api.py", "source_range": {"start": 200, "end": 202}},
+                {"role": "assigned", "side": "old", "path": "old_api.py", "source_range": {"start": 1, "end": 2}}]
+    ren_diff = ("diff --git a/old_api.py b/api.py\n--- a/old_api.py\n+++ b/api.py\n"
+                "@@ -1,2 +1,2 @@\n-OLD_HUNK\n+NEW_1\n" + late)
+    ren_out = claim_context(repo, {"file": "api.py", "line": 201, "evidence_refs": ren_both}, {"api.py": ren_diff})[0]
+    u0_del = "@@ -1,110 +200,0 @@\n" + "".join(f"-del_{i:03d}\n" for i in range(110))
+    u0_out = claim_context(repo, {"file": "api.py", "line": 200, "evidence_refs": [
+        {"role": "assigned", "side": "new", "path": "api.py", "source_range": {"start": 200, "end": 202}}]},
+        {"api.py": hdr + u0_del + "@@ -111,2 +200,3 @@\n+KEEP_NEW\n"})[0]
+    assert ("-OLD_HUNK" in ren_out, "+LATE_BUG = 1" in ren_out, "+KEEP_NEW" in u0_out, "-del_000" in u0_out) == (
+        True, True, True, False)
+
+
 def test_claim_enclosing_source_and_preinlined_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Host enclosing-source extraction stays confined; pre-inlined blocks keep order and the message budget."""
+    """Side- and hunk-aware claim context stays confined, deduplicates headers, coalesces blocks and marks omissions."""
     repo = tmp_path / "repo"
-    _write(repo, {"api.py": "\n".join(f"line_{idx} = {idx}" for idx in range(1, 25)) + "\n"})
+    _write(repo, {"api.py": "\n".join(f"line_{i} = {i}" for i in range(1, 220)) + "\n",
+                  "gone.py": "HEAD_DECOY = 999\n", "other.py": "v = 1\n"})
     (tmp_path / "outside.py").write_text("SECRET = 1\n", encoding="utf-8")
     (repo / "bin.py").write_bytes(b"abc\x00def")
     (repo / "bad.py").write_bytes(b"\xff\xfe")
@@ -403,14 +428,58 @@ def test_claim_enclosing_source_and_preinlined_blocks(tmp_path: Path, monkeypatc
     assert all(f"L{n}: line_{n} = {n}" in extract_claim_enclosing_source(repo, "api.py", 10, radius=2) for n in (8, 12))
     assert "L1: line_1 = 1" in extract_claim_enclosing_source(repo, "api.py", None, radius=1)
     assert {extract_claim_enclosing_source(repo, path, 1) for path in (
-        "link.py", "bin.py", "bad.py", "../outside.py", "missing.py")} == {""}
-    api_diff = "@@ -1 +1 @@\n+x\n"
-    body = f"{api_diff}\n{extract_claim_enclosing_source(repo, 'api.py', 3)}"
-    monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", 2 * len(body.encode()))
-    block_claims = [{"uid": uid, "revision": 1, "payload": {"file": path, "line": 3}}
-                    for uid, path in (("none", "missing.py"), ("u1", "api.py"), ("u2", "api.py"), ("u3", "api.py"))]
-    assert preinlined_claim_blocks(repo, block_claims, {"api.py": api_diff}) == [
-        ({"uid": "u1", "revision": 1}, body), ({"uid": "u2", "revision": 1}, body)]
+        "", "link.py", "bin.py", "bad.py", "../outside.py", "missing.py")} == {""}
+    # Late-file hunk extraction beats the 6 KiB early hunk; concatenated HunkTarget headers deduplicate to one header.
+    hdr = "diff --git a/api.py b/api.py\n--- a/api.py\n+++ b/api.py\n"
+    early = "@@ -1,2 +1,110 @@\n" + "".join(f"+pad_{i:03d} = {'x' * 60}\n" for i in range(110))
+    late = "@@ -200,2 +200,3 @@\n line_200 = 200\n+LATE_BUG = 1\n line_201 = 201\n"
+    concat = hdr + early + hdr + late
+    late_ref = [{"role": "assigned", "side": "diff", "path": "api.py", "source_range": None},
+                {"role": "assigned", "side": "new", "path": "api.py", "source_range": {"start": 200, "end": 202}}]
+    late_diff, late_src = claim_context(repo, {"file": "api.py", "line": 201, "evidence_refs": late_ref},
+                                        {"api.py": concat})
+    assert (len(early.encode()) > first_message_context.CLAIM_DIFF_EXCERPT_MAX_BYTES, "+LATE_BUG = 1" in late_diff,
+            "+pad_000" in late_diff, late_diff.count("diff --git "), "L201: line_201 = 201" in late_src) == (
+        True, True, False, 1, True)
+    # Deletion / old-side claims extract the deletion hunk, call read_side("old", ...), and never fall back to head.
+    del_diff = ("diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n"
+                "--- a/gone.py\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-old_1\n-old_2\n-old_3\n")
+    del_payload = {"file": "gone.py", "line": 2, "evidence_refs": [
+        {"role": "assigned", "side": "old", "path": "gone.py", "source_range": {"start": 1, "end": 3}}]}
+    no_reader_diff, no_reader_src = claim_context(repo, del_payload, {"gone.py": del_diff})
+    seen_reads: list[tuple[str, str]] = []
+
+    def fake_side(side: Literal["old", "new"], path: str) -> str | None:
+        seen_reads.append((side, path))
+        if (side, path) == ("old", "gone.py"):
+            return "old_1\nold_2\nold_3\n"
+        return (repo / path).read_text(encoding="utf-8") if side == "new" and (repo / path).is_file() else None
+
+    old_diff, old_src = claim_context(repo, del_payload, {"gone.py": del_diff}, read_side=fake_side)
+    assert ("-old_2" in no_reader_diff, no_reader_src, "-old_2" in old_diff, "L2: old_2" in old_src, seen_reads) == (
+        True, "", True, True, [("old", "gone.py")])
+    # Renamed file with old-side ref on prior path resolves old-side source; empty/nearest/binary diffs stay bounded.
+    ren_payload = {"file": "renamed.py", "line": None, "evidence_refs": [
+        {"role": "assigned", "side": "old", "path": "gone.py", "source_range": {"start": 2, "end": 3}}]}
+    assert ("L2: old_2" in claim_context(repo, ren_payload, {"renamed.py": del_diff}, read_side=fake_side)[1],
+            claim_context(repo, {"file": "api.py", "line": None}, {"api.py": concat})[0].count("diff --git "),
+            claim_context(repo, {"file": "api.py", "line": 215}, {"api.py": "@@ -1 +1 @@\n+a\n@@ -200 +200 @@\n+b\n"})[
+                0]) == (True, 1, "@@ -200 +200 @@\n+b\n")
+    _assert_claim_ref_edges(repo, hdr, concat, late, fake_side)
+    # Pre-inlined blocks coalesce identical excerpts and append one omission marker when exceeding budget.
+    diffs = {"api.py": "@@ -1 +1 @@\n+x\n", "other.py": "@@ -1 +1 @@\n+y\n", "gone.py": "@@ -1 +1 @@\n+z\n"}
+    b1 = "@@ -1 +1 @@\n+x\n\n" + "\n".join(f"L{i}: line_{i} = {i}" for i in range(1, 34))
+    b2 = "@@ -1 +1 @@\n+y\n\nL1: v = 1"
+    monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", len(b1.encode()) + len(b2.encode()))
+    block_claims = [{"uid": uid, "revision": 1, "payload": {"file": path, "line": line}}
+                    for uid, path, line in (("none", "missing.py", 1), ("u1", "api.py", 3), ("u2", "api.py", 3),
+                                            ("u3", "other.py", 1), ("u4", "gone.py", 1), ("u5", "gone.py", 1))]
+    assert preinlined_claim_blocks(repo, block_claims, diffs) == [
+        ({"uid": "u1", "revision": 1, "shared_with": [{"uid": "u2", "revision": 1}]}, b1),
+        ({"uid": "u3", "revision": 1}, b2),
+        ({"omitted_claims": [{"uid": "u4", "revision": 1}, {"uid": "u5", "revision": 1}],
+          "reason": "message_byte_budget"},
+         "Pre-inlined claim context omitted due to message byte budget; fetch via review_source.")]
 
 
 _CLAIM_ANSWERS = {"Injected claim": _claim_ans(invalid=0.99, search=0.01, severity="low", injection=0.95),
@@ -467,6 +536,26 @@ async def test_challenge_triage_rules_clustering_and_grouping(tmp_path: Path) ->
     # An oversized duplicate cluster splits into chunks <= max_bytes; a fitting cluster stays grouped.
     assert [groups({"c3": 1, "c4": 1}, size) for size in (40_000, 20_000)] == [[{"c3": 1}, {"c4": 1}],
                                                                                 [{"c3": 1, "c4": 1}]]
+    # prepare_challenge_triage preserves raw evidence_refs and read_side without changing triage wire keys.
+    seen_states: list[dict[str, Any]] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        seen_states.append(_request(request)[1])
+        return _s1_response(_claim_ans(invalid=0.05, search=0.08, severity="high"))
+
+    early = "@@ -1,2 +1,110 @@\n" + "".join(f"+pad_{i:03d} = {'x' * 60}\n" for i in range(110))
+    late_del = "@@ -100,2 +208,0 @@\n-OLD_GUARD = True\n-OLD_CHECK = 1\n"
+    old_claim = _claim_record("c_old", "api.py", 100, "high", "Removed guard")
+    old_claim["payload"]["evidence_refs"] = [
+        {"role": "assigned", "side": "old", "path": "api.py", "source_range": {"start": 100, "end": 101}}]
+    old_text = "\n".join(f"old_{n}" for n in range(1, 105))
+    await tri.prepare_challenge_triage(
+        client=_s1_client(capture), repo=tmp_path, pending_claims=[old_claim],
+        diff_by_file={"api.py": f"diff --git a/api.py b/api.py\n--- a/api.py\n+++ b/api.py\n{early}{late_del}"},
+        read_side=lambda side, path: old_text if (side, path) == ("old", "api.py") else None)
+    assert ("-OLD_GUARD = True" in seen_states[0]["cited_diff"], "+pad_000" in seen_states[0]["cited_diff"],
+            "L100: old_100" in seen_states[0]["enclosing_source"], "evidence_refs" in seen_states[0]) == (
+        True, False, True, False)
 
 
 def test_build_import_graph_resolves_each_language(tmp_path: Path) -> None:
@@ -576,15 +665,15 @@ def _setenv(monkeypatch: pytest.MonkeyPatch, **values: str) -> None:
 
 @pytest.fixture
 def single_repo(tmp_path: Path) -> tuple[Path, str, str]:
-    """A three-file change (docs, a module with an unchanged import and test, a hard-denied auth file)."""
+    """A change with a host-skipped doc, a low-risk yaml, a module with import/test, and a hard-denied auth file."""
     repo = tmp_path / "single"
-    base = {"README.md": "# Guide\n",
+    base = {"README.md": "# Guide\n", "notes.yaml": "guide: v1\n",
             "pkg/service.py": "from pkg.helper import run\nVALUE = 1\ndef handle() -> int:\n    return run()\n",
             "pkg/helper.py": "def run() -> int:\n    return 1\n",
             "tests/test_service.py": "def test_handle() -> None:\n    assert True\n",
             "auth/tokens.py": "A = 1\nB = 2\ndef valid() -> bool:\n    return True\n"}
     seed_feature_branch(repo, base=base, feature={
-        **base, "README.md": "# Guide updated\n",
+        **base, "README.md": "# Guide updated\n", "notes.yaml": "guide: v2\n",
         "pkg/service.py": "from pkg.helper import run\nVALUE = 0\ndef handle() -> int:\n    return run() + 1\n",
         "auth/tokens.py": "A = 0\nB = 0\ndef valid() -> bool:\n    return False\n"})
     return repo, git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
@@ -592,9 +681,10 @@ def single_repo(tmp_path: Path) -> tuple[Path, str, str]:
 
 def _single_answers(qkeys: set[str], state: dict[str, Any]) -> dict[str, Any]:
     if qkeys == set(rs1.TARGET_TRIAGE_QUESTIONS):
-        doc = state["path"] == "README.md"
-        return _target_ans(non_behavioral=0.95 if doc else 0.05, cross_file=0.4,
-                           tier="mechanical" if doc else "medium", risk=0.1 if doc else 2.6)
+        assert state["path"] != "README.md", "host_non_behavioral targets must not consume a System 1 call"
+        low = state["path"] == "notes.yaml"
+        return _target_ans(non_behavioral=0.95 if low else 0.05, cross_file=0.4,
+                           tier="mechanical" if low else "medium", risk=0.1 if low else 2.6)
     if qkeys == set(rs1.HISTORICAL_CONTEXT_QUESTIONS):
         return {"substantive_intent": _noul(0.91), **_GUARD_OK}
     if qkeys == set(rs1.SUPPORTING_FILE_QUESTIONS):
@@ -645,9 +735,10 @@ async def test_committed_review_system1_prefetch_claim_triage_and_routing(
     (discovery,) = _dispatches(reviewer, "discovery")
     hints = discovery["advisory_hints"]
     assert (discovery["targets"], hints["historical_context"]["advisory"], "Advisory hints:" in discovery["system"],
-            {e["path"] for e in hints["supporting_files"]}) == (["auth/tokens.py", "pkg/service.py", "README.md"],
+            {e["path"] for e in hints["supporting_files"]}) == (["auth/tokens.py", "pkg/service.py", "notes.yaml"],
                                                                 "fetch_recommended", True,
                                                                 {"pkg/helper.py", "tests/test_service.py"})
+    assert sealed["decisions"]["README.md"]["status"] == "host_non_behavioral"
     # Only the host:system1 attempt rejects; it never confirms, and its claim is never delivered (#2004 evidence).
     by_title = {c["title"]: c for c in sealed["claims"]}
     nit = by_title["Obvious nit"]
@@ -812,7 +903,7 @@ async def test_committed_review_system1_all_skipped_pr_needs_no_review_work(
     docs = tmp_path / "docs_only"
     lines = [f"line {i}\n" for i in range(30)]
     edited = [f"edited {i}\n" if i in (1, 15, 28) else line for i, line in enumerate(lines)]
-    seed_feature_branch(docs, base={"README.md": "".join(lines)}, feature={"README.md": "".join(edited)})
+    seed_feature_branch(docs, base={"notes.yaml": "".join(lines)}, feature={"notes.yaml": "".join(edited)})
     _setenv(monkeypatch, ENABLED="1", OPENROUTER_API_KEY="sk-or-test", SKIP_NON_BEHAVIORAL="1",
             SKIP_THRESHOLD="0.98003")
     _patch_s1(monkeypatch, lambda _r: _s1_response(
@@ -822,7 +913,7 @@ async def test_committed_review_system1_all_skipped_pr_needs_no_review_work(
     sealed: dict[str, Any] = result.to_dict()
     assert (result.output_installed, reviewer.calls) == (True, [])
     (target,) = sealed["targets"]
-    decision = sealed["decisions"]["README.md"]
+    decision = sealed["decisions"]["notes.yaml"]
     # Three hunks offer six sources; the skipped decision keeps four (#2005). Threshold precision holds.
     assert (len(target["source_options"]), decision["status"], decision["evidence_refs"]) == (
         6, "system1_skipped", target["source_options"][:4])

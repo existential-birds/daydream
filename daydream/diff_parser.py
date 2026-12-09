@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 #: ``@@ -<old_start>[,<old_count>] +<new_start>[,<new_count>] @@``
 HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_HUNK_SPLIT = re.compile(r"(?m)^(?=@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)")
 PLUS_HEADER = re.compile(r"^\+\+\+ (.+)$", re.MULTILINE)
 MINUS_HEADER = re.compile(r"^--- (.+)$", re.MULTILINE)
 _BLOCK_SPLIT = re.compile(r"^(?=diff --git )", re.MULTILINE)
@@ -132,6 +133,36 @@ def iter_diff_blocks(diff: str) -> Iterator[tuple[str, str]]:
 def changed_files(diff: str) -> list[str]:
     """Unique changed paths in diff order, including deletions, binaries and mode-only changes."""
     return list(dict.fromkeys(path for path, _block in iter_diff_blocks(diff)))
+
+
+@dataclass(frozen=True)
+class RawDiffHunk:
+    """One raw unified-diff hunk with its block header and old/new spans (``None`` when count is 0)."""
+    header: str
+    old_span: tuple[int, int] | None
+    new_span: tuple[int, int] | None
+    old_start: int
+    new_start: int
+    text: str
+
+
+def _optional_span(start: int, raw_count: str | None) -> tuple[int, int] | None:
+    count = 1 if raw_count is None else int(raw_count)
+    return (start, start + count - 1) if count > 0 else None
+
+
+def split_file_diff_hunks(file_diff: str) -> tuple[str, list[RawDiffHunk]]:
+    """Split a file diff (normal, concatenated hunk targets, or bare headerless hunks) into lead header and hunks."""
+    lead, hunks = "", list[RawDiffHunk]()
+    for block in _BLOCK_SPLIT.split(file_diff):
+        if not block:
+            continue
+        block_header, *pieces = _HUNK_SPLIT.split(block)
+        lead = lead or block_header
+        hunks.extend(RawDiffHunk(block_header, _optional_span(int(m[1]), m[2]), _optional_span(int(m[3]), m[4]),
+                                 int(m[1]), int(m[3]), piece)
+                     for piece in pieces if (m := HUNK_HEADER.match(piece)) is not None)
+    return lead, hunks
 
 
 def range_distance(line: int, start: int, end: int) -> int:

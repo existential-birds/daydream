@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from daydream.committed_review_model import ChangeSummaryResult, ConfidenceResult, RiskResult
+    from daydream.review_enrichment_models import ChangeSummaryResult, ConfidenceResult, RiskResult
     from daydream.review_output import ReviewContext
     from daydream.review_planning import ReviewProgram
     from daydream.review_publish.models import PRInfo

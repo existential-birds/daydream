@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **BREAKING — deterministic `host_non_behavioral` pre-skip (`SealedReview` schema v3):** Added fail-closed,
+  zero-LLM-call host classification (`daydream/non_behavioral.py`) before System 1 triage and batching for provably
+  non-behavioral modified regular (`100644`) text files: explicit lockfiles, `*.snap` snapshots, non-agent/non-CI
+  documentation (`.md`, `.rst`), and supported tree-sitter languages (`.py`, `.ts`, `.tsx`, `.js`, `.jsx`,
+  `.go`, `.rs`) where both frozen `old` and `new` blobs parse with zero syntax errors and have identical
+  shape- and byte-preserving CSTs after stripping only non-directive comments and line continuations. Hard-denied paths
+  (`HARD_DENY_GLOBS`, now owned by `daydream/repository_paths.py`), directive/doc/linter/cgo comments, renames, copies,
+  additions, deletions, executable files, mode changes, unknown languages, and parse errors always fail closed to
+  normal review. Added `HostNonBehavioralDecision` (`status: "host_non_behavioral"`, `category`, `reason`,
+  `evidence_refs`) to `TargetDecision`, `COVERED_STATUSES`, `HOST_STATUSES`, and `render_committed_review`, and
+  bumped `SealedReview.schema_version` and `ReviewSummary.result_schema_version` from `2` to `3`
+  ([docs/runtime.md](docs/runtime.md#assignment-policy-and-work),
+  [#2113](https://github.com/existential-birds/daydream/issues/2113)).
 - **Per-phase `(provider, model, thinking)` overrides on `HostedReviewPolicy`:** Added optional `thinking` and
   `phases: Mapping[HostedPhase, HostedPhaseOverride]` (`discovery`, `discovery_fast`, `cross_assignment`, `challenge`,
   `challenge_fast`, `change_summary`, `diagram`) on `daydream.committed_review.HostedReviewPolicy`. Every configured
@@ -26,6 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Side- and hunk-aware `claim_context` and coalesced challenge pre-inlining:** Updated
+  `daydream/first_message_context.py` and `daydream/system1_triage.py` so challenge first messages and System 1
+  pre-challenge triage preserve `evidence_refs`, extract the actual cited diff hunk(s) (including late-file hunks,
+  concatenated `HunkTarget` diffs, deletions, and bare hunks) instead of slicing the first 6 KiB of the file diff,
+  resolve enclosing source on the claim's frozen `old` vs. `new` side via `Review.source_text`, coalesce identical
+  excerpts across claims (`shared_with`), and emit an explicit `omitted_claims` marker when the 32 KiB first-message
+  budget is reached ([docs/runtime.md](docs/runtime.md#assignment-policy-and-work),
+  [#2113](https://github.com/existential-birds/daydream/issues/2113)).
 - **Committed-review prompt-cache stability and protocol slimming:** Removed floating-point wall-clock countdowns and
   per-attempt tool-call allocations from Pi and committed-review system prompts (keeping token-framed call allocations
   in the user prompt tail and live remaining capacity in host tool results), emitted search guidance once in system

@@ -16,6 +16,7 @@ from daydream.repo_config import StrictModel
 from daydream.repository_paths import RepoPath
 from daydream.review_budget import StopRecord
 from daydream.review_diagram import DiagramResult
+from daydream.review_enrichment_models import ChangeSummaryResult, ConfidenceResult, RiskResult
 from daydream.review_result import AnalyzedSubject, JsonObject, TerminalResult
 
 type Text = Annotated[str, Field(min_length=1, max_length=4096)]
@@ -143,8 +144,20 @@ class NotReviewedDecision(StrictModel):
     attempt_id: str | None = None
 
 
+type NonBehavioralCategory = Literal["ast_equivalent", "lockfile", "snapshot", "documentation"]
+
+
 class HostBinaryDecision(StrictModel):
     status: Literal["host_binary"] = "host_binary"
+    evidence_refs: Refs
+
+
+class HostNonBehavioralDecision(StrictModel):
+    """Deterministic host pre-skip for provably non-behavioral changes (zero model calls)."""
+
+    status: Literal["host_non_behavioral"] = "host_non_behavioral"
+    category: NonBehavioralCategory
+    reason: Reason
     evidence_refs: Refs
 
 
@@ -160,11 +173,11 @@ class System1SkippedDecision(StrictModel):
 
 
 type TargetDecision = Annotated[
-    ReviewedDecision | NotReviewedDecision | HostBinaryDecision | System1SkippedDecision,
+    ReviewedDecision | NotReviewedDecision | HostBinaryDecision | HostNonBehavioralDecision | System1SkippedDecision,
     Field(discriminator="status"),
 ]
-COVERED_STATUSES = frozenset({"reviewed", "host_binary", "system1_skipped"})
-HOST_STATUSES = ("host_binary", "system1_skipped")
+COVERED_STATUSES = frozenset({"reviewed", "host_binary", "host_non_behavioral", "system1_skipped"})
+HOST_STATUSES = ("host_binary", "host_non_behavioral", "system1_skipped")
 
 
 class TargetSubmission(StrictModel):
@@ -314,81 +327,10 @@ class HostStop(StrictModel):
     cleanup_complete: bool = True
 
 
-class Scorer(StrictModel):
-    id: Literal["system1", "model"]
-    version: Literal[1] = 1
-    model: str | None
-
-
-class ScoredConfidence(StrictModel):
-    kind: Literal["scored"] = "scored"
-    score: Annotated[int, Field(ge=0, le=5)]
-    rationale: Annotated[str, Field(min_length=1, max_length=240)]
-    scorer: Scorer
-
-
-class UnscoredConfidence(StrictModel):
-    kind: Literal["unscored"] = "unscored"
-    reason: Literal["incomplete_coverage", "nothing_reviewed", "scorer_unavailable", "scorer_failed"]
-
-
-type RiskLevel = Literal["low", "medium", "high", "critical"]
-
-
-class RatedRisk(StrictModel):
-    kind: Literal["rated"] = "rated"
-    level: RiskLevel
-    rationale: Annotated[str, Field(min_length=1, max_length=240)]
-    scorer: Scorer
-
-
-class UnratedRisk(StrictModel):
-    kind: Literal["unrated"] = "unrated"
-    reason: Literal["not_requested", "incomplete_coverage", "nothing_reviewed", "scorer_unavailable",
-                    "scorer_failed"]
-
-
-CHANGE_SUMMARY_MAX_FILES = 25
-type Description = Annotated[str, Field(min_length=1, max_length=200)]
-type Bullet = Annotated[str, Field(min_length=1, max_length=240)]
-type Overview = Annotated[str, Field(min_length=1, max_length=600)]
-
-
-class SummaryFile(StrictModel):
-    path: RepoPath
-    added_lines: Annotated[int, Field(ge=0)]
-    removed_lines: Annotated[int, Field(ge=0)]
-    binary: bool
-    description: Description
-
-
-class BuiltChangeSummary(StrictModel):
-    kind: Literal["built"] = "built"
-    overview: Overview
-    key_changes: Annotated[list[Bullet], Field(min_length=1, max_length=8)]
-    files: Annotated[list[SummaryFile], Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_FILES)]
-    total_files: Annotated[int, Field(ge=1)]
-    generator: Scorer
-
-    @property
-    def more_files(self) -> int:
-        return self.total_files - len(self.files)
-
-
-class UnavailableChangeSummary(StrictModel):
-    kind: Literal["unavailable"] = "unavailable"
-    reason: Literal["not_requested", "no_changes", "incomplete_review", "generation_failed"]
-
-
-type ConfidenceResult = Annotated[ScoredConfidence | UnscoredConfidence, Field(discriminator="kind")]
-type RiskResult = Annotated[RatedRisk | UnratedRisk, Field(discriminator="kind")]
-type ChangeSummaryResult = Annotated[BuiltChangeSummary | UnavailableChangeSummary, Field(discriminator="kind")]
-
-
 class SealedReview(StrictModel):
     """The one sealed committed-review record; ``subject.kind`` names what was reviewed."""
 
-    schema_version: Literal[2] = 2
+    schema_version: Literal[3] = 3
     run_id: str
     subject: AnalyzedSubject
     planned_work_id: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]

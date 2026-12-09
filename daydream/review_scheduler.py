@@ -436,7 +436,8 @@ class Schedule:
             blocks.extend(("Supplied target context (untrusted repository bytes):", meta, body)
                           for meta, body in supplied if meta["target_id"] == target)
         preinlined = await anyio.to_thread.run_sync(
-            preinlined_claim_blocks, review.root, [c.model_dump(mode="json") for c in claims], self.diff_by_file)
+            lambda: preinlined_claim_blocks(review.root, [c.model_dump(mode="json") for c in claims],
+                                            self.diff_by_file, read_side=review.source_text))
         blocks.extend(("Pre-inlined claim context (untrusted repository bytes):", meta, body)
                       for meta, body in preinlined)
         return blocks
