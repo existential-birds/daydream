@@ -1,0 +1,380 @@
+"""Fail-closed prior-decision verification for incremental PR delta reviews (#2114).
+
+An unchanged target from an earlier sealed review is reused as ``host_cached_unchanged``
+only when the import graph is complete, profile and operator-instruction digests match,
+the target is outside hard-denied paths and open-claim neighborhoods, and its exact diff
+and 1-hop frozen-blob neighborhood digests match. Any error or ambiguity fails closed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Literal
+
+from pydantic import Field
+
+from daydream.committed_review_model import MAX_REFS, HostCachedUnchangedDecision
+from daydream.committed_review_prompts import REFUSED_TEXT_CHARS
+from daydream.diff_parser import diff_old_paths
+from daydream.git.models import BinarySource, GitError, MissingSource, TextSource, TooLargeSource
+from daydream.json_utils import canonical_json
+from daydream.repo_config import StrictModel
+from daydream.repository_paths import RepoPath, path_is_hard_denied
+from daydream.review_result import Sha256
+from daydream.review_stage_inputs import SourceResolver, _UnfrozenWorktree
+from daydream.tree_sitter_index import direct_import_paths_for_source
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Mapping
+    from pathlib import Path
+
+    from daydream.committed_review_model import ReviewTarget, Side, SourceRef
+    from daydream.git.models import CapturedFile
+    from daydream.review_result import AnalyzedSubject, JsonObject
+    from daydream.review_stage_inputs import StageInputs
+
+
+class PriorTargetDecision(StrictModel):
+    """One covered target's verified cache digests from an earlier sealed review."""
+
+    target_id: RepoPath
+    file: RepoPath
+    target_diff_sha256: Sha256
+    neighborhood_sha256: Sha256
+    status: Literal["reviewed", "host_binary", "host_non_behavioral", "system1_skipped", "host_cached_unchanged"]
+
+
+class PriorReviewDecisions(StrictModel):
+    """Prior sealed review metadata and covered targets supplied for incremental delta reuse."""
+
+    prior_run_id: Annotated[str, Field(min_length=1, max_length=512)]
+    profile_digest: Sha256
+    operator_instructions_sha256: Sha256 | None = None
+    targets: Annotated[tuple[PriorTargetDecision, ...], Field(max_length=4096)] = ()
+    open_claim_files: Annotated[frozenset[RepoPath], Field(max_length=4096)] = frozenset()
+    open_claim_targets: Annotated[frozenset[RepoPath], Field(max_length=4096)] = frozenset()
+
+
+@dataclass(frozen=True)
+class TargetCacheKey:
+    """Exact diff and 1-hop frozen-blob neighborhood digests for one review target."""
+
+    target_id: str
+    file: str
+    target_diff_sha256: str
+    neighborhood_sha256: str
+    neighbors: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class PriorVerificationResult:
+    """Outcome of verifying embedder-supplied prior decisions against the current frozen change."""
+
+    admitted: dict[str, HostCachedUnchangedDecision]
+    submitted: int
+    rejected: int
+    prior_run_id: str
+    reason: str | None = None
+
+    @property
+    def descriptor(self) -> JsonObject:
+        """Compact summary recorded in sealed settings without leaking target internals."""
+        data: JsonObject = {
+            "prior_run_id": self.prior_run_id,
+            "submitted": self.submitted,
+            "admitted": len(self.admitted),
+            "rejected": self.rejected,
+        }
+        if self.reason is not None:
+            data["reason"] = self.reason
+        return data
+
+
+def validate_prior_decisions(prior: object) -> PriorReviewDecisions | None:
+    """Pre-capture fail-fast validation of embedder-supplied prior review decisions."""
+    if prior is None:
+        return None
+    if not isinstance(prior, PriorReviewDecisions):
+        raise ValueError("prior_decisions must be a validated PriorReviewDecisions")  # noqa: TRY004 -- public contract
+    if not prior.prior_run_id.strip():
+        raise ValueError("prior_decisions.prior_run_id must be non-blank")
+    if any(ch in "\r\n\t" for ch in prior.prior_run_id) or REFUSED_TEXT_CHARS.search(prior.prior_run_id):
+        raise ValueError("prior_decisions.prior_run_id must not contain control or refused characters")
+    return prior
+
+
+class _CachedBlobReader:
+    """Per-call memoized wrapper over ``SourceResolver.read_captured``; errors fail closed as None."""
+
+    def __init__(self, resolver: SourceResolver) -> None:
+        self._resolver = resolver
+        self._cache: dict[tuple[Side, str], CapturedFile | None] = {}
+
+    def read(self, side: Side, path: str) -> CapturedFile | None:
+        key = (side, path)
+        if key not in self._cache:
+            try:
+                self._cache[key] = self._resolver.read_captured(side, path)
+            except (_UnfrozenWorktree, GitError, OSError):
+                self._cache[key] = None
+        return self._cache[key]
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _blob_state(blob: CapturedFile | None) -> str | None:
+    match blob:
+        case TextSource():
+            return f"{blob.kind}:{blob.oid}:{blob.mode or ''}"
+        case BinarySource():
+            return f"{blob.kind}:{blob.oid}"
+        case MissingSource():
+            return "missing:absent" if blob.absent else "missing:non_regular"
+        case TooLargeSource() | None:
+            return None
+
+
+def _reverse_importers(graph: Mapping[str, set[str]]) -> dict[str, set[str]]:
+    importers: dict[str, set[str]] = {}
+    for src, dsts in graph.items():
+        for dst in dsts:
+            importers.setdefault(dst, set()).add(src)
+    return importers
+
+
+def _diff_by_file(inputs: StageInputs) -> dict[str, str]:
+    parts: dict[str, list[str]] = {}
+    for target in inputs.targets:
+        parts.setdefault(target.file, []).append(inputs.diffs[target.target_id])
+    return {file: "".join(chunks) for file, chunks in parts.items()}
+
+
+def _direct_candidates(file: str, reader: _CachedBlobReader) -> list[str] | None:
+    match reader.read("new", file):
+        case TextSource(content=content):
+            return direct_import_paths_for_source(file, content)
+        case MissingSource(absent=True):
+            return []
+        case BinarySource() | MissingSource() | TooLargeSource() | None:
+            return None
+
+
+def _file_neighbors(
+    file: str,
+    graph: Mapping[str, set[str]],
+    importers: Mapping[str, set[str]],
+    reader: _CachedBlobReader,
+) -> frozenset[str] | None:
+    """Resolve 1-hop imports and importers from frozen blobs; fail closed on unreadable or unparsable files."""
+    candidates = _direct_candidates(file, reader)
+    if candidates is None:
+        return None
+    neighbors = set(graph.get(file, ())) | set(importers.get(file, ()))
+    for candidate in dict.fromkeys(candidates):
+        if candidate == file or candidate in neighbors:
+            continue
+        match reader.read("new", candidate):
+            case TextSource() | BinarySource():
+                neighbors.add(candidate)
+            case MissingSource(absent=True):
+                pass
+            case MissingSource() | TooLargeSource() | None:
+                return None
+    neighbors.discard(file)
+    return frozenset(neighbors)
+
+
+def _file_neighborhood_sha256(
+    file: str,
+    neighbors: frozenset[str],
+    diff_by_file: Mapping[str, str],
+    reader: _CachedBlobReader,
+) -> str | None:
+    """Compute the canonical SHA-256 of *file*'s old/new blobs and sorted 1-hop neighbors."""
+    old_rows: list[list[str]] = []
+    for old_path in sorted(diff_old_paths(diff_by_file.get(file, "")) | {file}):
+        old_state = _blob_state(reader.read("old", old_path))
+        if old_state is None:
+            return None
+        old_rows.append([old_path, old_state])
+    new_state = _blob_state(reader.read("new", file))
+    if new_state is None:
+        return None
+    neighbor_rows: list[list[str]] = []
+    for neighbor in sorted(neighbors):
+        neighbor_state = _blob_state(reader.read("new", neighbor))
+        if neighbor_state is None:
+            return None
+        neighbor_rows.append([neighbor, neighbor_state, _sha256(diff_by_file.get(neighbor, ""))])
+    payload = {"version": 1, "file": file, "old": old_rows, "new": new_state, "neighbors": neighbor_rows}
+    return _sha256(canonical_json(payload))
+
+
+def compute_target_cache_keys(
+    inputs: StageInputs,
+    graph: Mapping[str, set[str]],
+    *,
+    graph_complete: bool,
+    root: Path,
+    subject: AnalyzedSubject,
+    worktree_snapshot: str | None = None,
+) -> dict[str, TargetCacheKey]:
+    """Compute exact diff and 1-hop neighborhood cache keys for every target; empty when graph is incomplete."""
+    if not graph_complete:
+        return {}
+    diff_by_file = _diff_by_file(inputs)
+    importers = _reverse_importers(graph)
+    reader = _CachedBlobReader(
+        SourceResolver(subject, root, {}, captured=inputs.captured, worktree_snapshot=worktree_snapshot),
+    )
+    neighbors_by_file: dict[str, frozenset[str]] = {}
+    neighborhood_by_file: dict[str, str] = {}
+    for file in diff_by_file:
+        neighbors = _file_neighbors(file, graph, importers, reader)
+        if neighbors is None:
+            continue
+        neighbors_by_file[file] = neighbors
+        if (digest := _file_neighborhood_sha256(file, neighbors, diff_by_file, reader)) is not None:
+            neighborhood_by_file[file] = digest
+    return {
+        target.target_id: TargetCacheKey(
+            target_id=target.target_id,
+            file=target.file,
+            target_diff_sha256=_sha256(inputs.diffs[target.target_id]),
+            neighborhood_sha256=neighborhood,
+            neighbors=neighbors_by_file[target.file],
+        )
+        for target in inputs.targets
+        if (neighborhood := neighborhood_by_file.get(target.file)) is not None
+    }
+
+
+def _unique_prior_targets(targets: tuple[PriorTargetDecision, ...]) -> dict[str, PriorTargetDecision]:
+    by_id: dict[str, PriorTargetDecision] = {}
+    ambiguous: set[str] = set()
+    for entry in targets:
+        if entry.target_id in by_id or entry.target_id in ambiguous:
+            by_id.pop(entry.target_id, None)
+            ambiguous.add(entry.target_id)
+        else:
+            by_id[entry.target_id] = entry
+    return by_id
+
+
+def _is_blocked_target(
+    target: ReviewTarget,
+    prior: PriorReviewDecisions,
+    already_decided: Collection[str],
+    neighbors: frozenset[str] | None,
+    old_paths: Collection[str] = (),
+) -> bool:
+    return (
+        target.binary
+        or target.target_id in already_decided
+        or path_is_hard_denied(target.file)
+        or any(path_is_hard_denied(old_path) for old_path in old_paths)
+        or target.file in prior.open_claim_files
+        or target.target_id in prior.open_claim_targets
+        or neighbors is None
+        or bool(neighbors & prior.open_claim_files)
+    )
+
+
+_REUSABLE_PRIOR_STATUSES = frozenset({"reviewed", "host_cached_unchanged"})
+
+
+def _match_prior_decision(
+    target: ReviewTarget,
+    prior_entry: PriorTargetDecision | None,
+    key: TargetCacheKey | None,
+    *,
+    prior_run_id: str,
+    profile_digest: str,
+) -> HostCachedUnchangedDecision | None:
+    if (
+        prior_entry is None
+        or key is None
+        or prior_entry.status not in _REUSABLE_PRIOR_STATUSES
+        or prior_entry.file != target.file
+        or prior_entry.target_diff_sha256 != key.target_diff_sha256
+        or prior_entry.neighborhood_sha256 != key.neighborhood_sha256
+    ):
+        return None
+    refs: list[SourceRef] = list(target.source_options[:MAX_REFS])
+    return HostCachedUnchangedDecision(
+        prior_run_id=prior_run_id,
+        target_diff_sha256=key.target_diff_sha256,
+        neighborhood_sha256=key.neighborhood_sha256,
+        profile_digest=profile_digest,
+        evidence_refs=refs,
+    )
+
+
+def _global_rejection_reason(
+    prior: PriorReviewDecisions,
+    *,
+    graph_complete: bool,
+    profile_digest: str,
+    operator_sha256: str | None,
+) -> str | None:
+    if not graph_complete:
+        return "graph_incomplete"
+    if prior.profile_digest != profile_digest:
+        return "profile_digest_mismatch"
+    if prior.operator_instructions_sha256 != operator_sha256:
+        return "operator_instructions_mismatch"
+    return None
+
+
+def verify_prior_decisions(  # noqa: PLR0913 -- explicit keyword-only verification context
+    prior: PriorReviewDecisions,
+    inputs: StageInputs,
+    graph: Mapping[str, set[str]],
+    *,
+    graph_complete: bool,
+    profile_digest: str,
+    operator_sha256: str | None,
+    root: Path,
+    subject: AnalyzedSubject,
+    worktree_snapshot: str | None = None,
+    already_decided: Collection[str] = frozenset(),
+) -> PriorVerificationResult:
+    """Verify prior target decisions against the frozen current review; fail closed on any mismatch or risk."""
+    submitted = len(prior.targets)
+    if (
+        reason := _global_rejection_reason(
+            prior, graph_complete=graph_complete, profile_digest=profile_digest, operator_sha256=operator_sha256,
+        )
+    ) is not None:
+        return PriorVerificationResult({}, submitted, submitted, prior.prior_run_id, reason=reason)
+    by_id = _unique_prior_targets(prior.targets)
+    if not by_id:
+        return PriorVerificationResult({}, submitted, submitted, prior.prior_run_id)
+    keys = compute_target_cache_keys(
+        inputs, graph, graph_complete=graph_complete, root=root, subject=subject, worktree_snapshot=worktree_snapshot,
+    )
+    diff_by_file = _diff_by_file(inputs)
+    admitted: dict[str, HostCachedUnchangedDecision] = {}
+    for target in inputs.targets:
+        key = keys.get(target.target_id)
+        old_paths = diff_old_paths(diff_by_file.get(target.file, ""))
+        if _is_blocked_target(target, prior, already_decided, None if key is None else key.neighbors, old_paths):
+            continue
+        decision = _match_prior_decision(
+            target,
+            by_id.get(target.target_id),
+            key,
+            prior_run_id=prior.prior_run_id,
+            profile_digest=profile_digest,
+        )
+        if decision is not None:
+            admitted[target.target_id] = decision
+    return PriorVerificationResult(
+        admitted=admitted,
+        submitted=submitted,
+        rejected=max(0, submitted - len(admitted)),
+        prior_run_id=prior.prior_run_id,
+    )

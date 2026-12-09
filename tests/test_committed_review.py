@@ -34,6 +34,7 @@ from daydream.committed_review import (
     HostedReviewPolicy,
     run_committed_review,
 )
+from daydream.committed_review_model import LineRange
 from daydream.committed_review_prompts import OPERATOR_GUIDANCE_LINE, fit_author_context
 from daydream.evidence.journal import read_document_view
 from daydream.evidence.models import RUN_DOCUMENT_NAME
@@ -43,8 +44,12 @@ from daydream.git.repo import GitRepo, decode_diff
 from daydream.git.snapshot import inert_env
 from daydream.host_tools import HostToolBinding, HostToolRejected
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
+from daydream.review_output import render_committed_review
+from daydream.review_precompiled import PRECOMPILED_CONTEXT_LABEL, PrecompiledContextBlock
+from daydream.review_prior import PriorReviewDecisions, PriorTargetDecision, compute_target_cache_keys
 from daydream.review_profile import ResolvedProfile, build_default_profile
-from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput
+from daydream.review_result import HISTORICAL_CONTEXT_MAX_BYTES, ImmutableReviewInput, analyzed_subject
+from daydream.review_stage_inputs import StageInputs
 from daydream.run_record.stream import commit_run
 from daydream.run_spec import (
     EvidenceOptions,
@@ -55,6 +60,7 @@ from daydream.run_spec import (
     RunSpec,
     RunTelemetryIdentity,
 )
+from daydream.tree_sitter_index import build_import_graph_with_status
 from tests.harness.codex_lifecycle_cli import install_codex_lifecycle_cli
 from tests.harness.fake_clock import FakeClock
 from tests.harness.git_helpers import commit, git, seed_feature_branch, write_and_stage
@@ -1120,3 +1126,201 @@ async def test_hosted_phase_overrides_dispatch_and_summarize_each_stage(
             summary["phases"]["review"]["reasoning_effort"], summary["phases"]["arbiter"]["provider"],
             summary["phases"]["arbiter"]["model"], summary["phases"]["arbiter"]["reasoning_effort"]) == (
         expected_phases, "nous", "disc-m", "high", "openrouter", "chal-m", "medium")
+
+
+def _oneshot_http_response(payload: dict[str, Any]) -> httpx.Response:
+    choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": json.dumps(payload)}}
+    return httpx.Response(200, json={
+        "id": "chatcmpl-test", "model": "fast-model", "choices": [choice],
+        "usage": {"prompt_tokens": 200, "completion_tokens": 80},
+    })
+
+
+def _prior_for_snapshot(repo: Path, cap_dir: Path, profile_digest: str) -> PriorReviewDecisions:
+    from daydream.git.snapshot import capture_source  # noqa: PLC0415
+
+    base_sha, head_sha = git(repo, "rev-parse", "main"), git(repo, "rev-parse", "HEAD")
+    cap = capture_source(repo, cap_dir, base_sha=base_sha, head_sha=head_sha, local=False, exclude=[])
+    patch_file = cap_dir.with_suffix(".patch")
+    patch_file.write_text(cap.diff, encoding="utf-8")
+    inputs = StageInputs.capture(patch_file, list(cap.files), cap)
+    graph, complete = build_import_graph_with_status(list(cap.files), cap.root)
+    subject = analyzed_subject("committed", head_sha, base_sha, hashlib.sha256(cap.diff.encode()).hexdigest())
+    keys = compute_target_cache_keys(inputs, graph, graph_complete=complete, root=cap.root, subject=subject)
+    return PriorReviewDecisions(
+        prior_run_id="run-prior-e2e", profile_digest=profile_digest,
+        targets=tuple(PriorTargetDecision(
+            target_id=k.target_id, file=k.file, target_diff_sha256=k.target_diff_sha256,
+            neighborhood_sha256=k.neighborhood_sha256, status="reviewed",
+        ) for k in keys.values()),
+    )
+
+
+def _oneshot_settle_handler(seen_prompts: list[str]) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(req: httpx.Request) -> httpx.Response:
+        user_msg = json.loads(req.content.decode())["messages"][1]["content"]
+        seen_prompts.append(user_msg)
+        assignment = assignment_of(user_msg)
+        if assignment["kind"] == "discovery":
+            source_id = next(
+                json.loads(line.split(" ", 1)[1])["target"]["source_options"][0]["source_id"]
+                for line in user_msg.splitlines() if '"source_options":' in line
+            )
+            ref = {"source_id": source_id, "source_range": None, "basis": "supplied_diff"}
+            return _oneshot_http_response({
+                "targets": [{"target_id": "worker.py", "status": "reviewed", "reason": "", "evidence_refs": [ref]}],
+                "claims": [{"uid": "", "revision": 0, "title": "Division by zero", "payload": {
+                    "claim": "Divides by literal zero", "trigger": "Import worker",
+                    "consequence": "Raises ZeroDivisionError", "grounds": "20 / 0 divides by zero",
+                    "file": "worker.py", "line": 1, "severity": "high", "evidence_refs": [ref]}}],
+                "need_more_context": None,
+            })
+        claim = assignment["claims"][0]
+        return _oneshot_http_response({
+            "verdicts": [{"uid": claim["uid"], "revision": claim["revision"], "verdict": "confirmed",
+                          "grounds": "Confirmed division by zero", "duplicate_of": None, "evidence_refs": []}],
+            "claims": [], "need_more_context": None,
+        })
+    return handler
+
+
+async def test_committed_review_precompiled_prior_and_one_shot_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fail-fast validation, all-cached reuse, and mixed prior + precompiled + one-shot settling work end to end."""
+    from daydream.backends.openai_compat import OneShotConfig  # noqa: PLC0415
+
+    repo = (tmp_path / "repo").resolve()
+    base = {"isolated.py": "A = 1\n", "worker.py": "TOTAL = 10 / 1\n", "helper.py": "def ok() -> int:\n    return 1\n"}
+    seed_feature_branch(repo, base=base, feature={"isolated.py": "A = 2\n", "worker.py": "TOTAL = 10 / 0\n"})
+    profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)
+
+    for bad_fields, match in (
+        ({"precompiled_context": "not-a-sequence"}, "precompiled_context"),
+        ({"prior_decisions": "not-prior"}, "prior_decisions"),
+        ({"one_shot": "not-config"}, "one_shot config"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            await run_committed_review(request_for(repo, profile=profile, **bad_fields))
+        assert not (repo / ".daydream").exists()
+
+    prior_all = _prior_for_snapshot(repo, tmp_path / "cap1", profile.digest)
+    reviewer = Reviewer()
+    install(monkeypatch, reviewer)
+    cached_res = await run_committed_review(request_for(repo, profile=profile, prior_decisions=prior_all))
+    cached_sealed = sealed_of(cached_res)
+    assert (cached_sealed["schema_version"], cached_sealed["terminal_result"]["analysis_state"],
+            cached_sealed["terminal_result"]["targets"]["host_cached_unchanged"], reviewer.calls) == (
+        3, "complete", 2, [])
+    assert cached_sealed["settings"]["prior_decisions"] == {
+        "prior_run_id": "run-prior-e2e", "submitted": 2, "admitted": 2, "rejected": 0}
+    assert "Reused by the host from verified unchanged prior review:" in render_committed_review(cached_res.sealed)
+
+    write_and_stage(repo, "worker.py", "TOTAL = 20 / 0\n")
+    commit(repo, "edit worker")
+    seen_prompts: list[str] = []
+    prior_with_op = prior_all.model_copy(
+        update={"operator_instructions_sha256": hashlib.sha256(GUIDANCE.encode()).hexdigest()})
+    precompiled = [
+        PrecompiledContextBlock(kind="callee", path="helper.py", side="new", source_range=LineRange(start=1, end=2),
+                                target_id="worker.py", label="helper signature", body="def ok() -> int:\n    return 1"),
+        PrecompiledContextBlock(kind="callee", path="helper.py", side="new", source_range=LineRange(start=1, end=1),
+                                target_id="worker.py", label="forged body", body="FORGED-UNTRUSTED-LINE"),
+    ]
+    one_shot = OneShotConfig(
+        endpoint_url="https://api.example.test/v1", model="fast-model", provider="test-provider",
+        transport=httpx.MockTransport(_oneshot_settle_handler(seen_prompts)),
+    )
+    mixed_sealed = sealed_of(await run_committed_review(request_for(
+        repo, profile=profile, prior_decisions=prior_with_op, precompiled_context=precompiled,
+        one_shot=one_shot, operator_instructions=GUIDANCE,
+    )))
+    assert (mixed_sealed["terminal_result"]["analysis_state"],
+            mixed_sealed["terminal_result"]["targets"]["host_cached_unchanged"],
+            mixed_sealed["terminal_result"]["targets"]["reviewed"], len(mixed_sealed["findings"])) == (
+        "complete", 1, 1, 1)
+    assert ([c["kind"] for c in reviewer.calls], len(seen_prompts)) == (["confidence"], 2)
+    assert (PRECOMPILED_CONTEXT_LABEL in seen_prompts[0], "def ok() -> int:" in seen_prompts[0],
+            "FORGED-UNTRUSTED-LINE" not in seen_prompts[0],
+            PRECOMPILED_CONTEXT_LABEL in seen_prompts[1], "def ok() -> int:" in seen_prompts[1]) == (
+        True, True, True, True, True)
+    assert (mixed_sealed["settings"]["precompiled_context"]["admitted"],
+            mixed_sealed["settings"]["precompiled_context"]["dropped"],
+            mixed_sealed["settings"]["one_shot"]["settled"],
+            mixed_sealed["settings"]["one_shot"]["escalations"]) == (1, 1, 2, 0)
+    assert [(a["kind"], a["accepted"], a["route"], a["stop"]) for a in mixed_sealed["attempts"]] == [
+        ("discovery", True, "one_shot", None), ("challenge", True, "one_shot", None)]
+    assert not evidence_holds(repo, SENTINEL)
+
+
+async def test_committed_review_one_shot_need_more_context_escalates_inline_to_multiturn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One-shot need_more_context on discovery and challenge escalates inline to multi-turn and seals complete."""
+    from daydream.backends.openai_compat import OneShotConfig  # noqa: PLC0415
+
+    repo = subject_repo(tmp_path)
+    profile = _profile_with_pipeline(reviewer_investigation_budget_s=90, reviewer_tool_call_budget=40)
+    reviewer = Reviewer(claimed=lambda file: file == "caller.py")
+    install(monkeypatch, reviewer)
+
+    def escalate_handler(req: httpx.Request) -> httpx.Response:
+        assignment = assignment_of(json.loads(req.content.decode())["messages"][1]["content"])
+        need = {"reason": "Need full module context", "paths": ["api.py"], "symbols": ["VALUE"]}
+        if assignment["kind"] == "discovery":
+            return _oneshot_http_response({"targets": [], "claims": [], "need_more_context": need})
+        return _oneshot_http_response({"verdicts": [], "claims": [], "need_more_context": need})
+
+    one_shot = OneShotConfig(
+        endpoint_url="https://api.example.test/v1", model="fast-model", provider="test-provider",
+        transport=httpx.MockTransport(escalate_handler),
+    )
+    res = await run_committed_review(request_for(repo, profile=profile, one_shot=one_shot))
+    sealed = sealed_of(res)
+    assert sealed["terminal_result"]["analysis_state"] == "complete"
+    assert sealed["terminal_result"]["reason_codes"] == []
+    assert len(sealed["findings"]) == 1
+    assert [(a["kind"], a["accepted"], a["route"], a["stop"]) for a in sealed["attempts"]] == [
+        ("discovery", False, "one_shot_escalated", None),
+        ("discovery", True, None, None),
+        ("challenge", False, "one_shot_escalated", None),
+        ("challenge", True, None, None),
+    ]
+    assert sealed["settings"]["one_shot"]["attempts"] == 2
+    assert sealed["settings"]["one_shot"]["escalations"] == 2
+    assert sealed["settings"]["one_shot"]["settled"] == 0
+
+    # Partial one-shot discovery + native_capacity on inline fallback re-plans only undecided targets without crashing.
+    from daydream.host_tools import HostToolFatal  # noqa: PLC0415
+
+    cap_hit = False
+
+    def fail_first_discovery(binding: HostToolBinding, work: dict[str, Any], _idx: int) -> dict[str, Any]:
+        nonlocal cap_hit
+        if not cap_hit:
+            cap_hit = True
+            raise binding.fail(HostToolFatal("context overflow", code="native_capacity", preacceptance=True))
+        return work
+
+    cap_reviewer = Reviewer(hooks={"discovery": fail_first_discovery})
+    install(monkeypatch, cap_reviewer)
+
+    def partial_handler(req: httpx.Request) -> httpx.Response:
+        user_msg = json.loads(req.content.decode())["messages"][1]["content"]
+        src_id = next(
+            json.loads(line.split(" ", 1)[1])["target"]["source_options"][0]["source_id"]
+            for line in user_msg.splitlines() if '"target_id":"api.py"' in line and '"source_options":' in line
+        )
+        return _oneshot_http_response({
+            "targets": [{"target_id": "api.py", "status": "reviewed", "reason": "",
+                         "evidence_refs": [{"source_id": src_id, "source_range": None, "basis": "supplied_diff"}]}],
+            "claims": [], "need_more_context": None,
+        })
+
+    partial_cfg = OneShotConfig(
+        endpoint_url="https://api.example.test/v1", model="fast-model", provider="test-provider",
+        transport=httpx.MockTransport(partial_handler),
+    )
+    partial_sealed = sealed_of(await run_committed_review(request_for(repo, profile=profile, one_shot=partial_cfg)))
+    assert (partial_sealed["terminal_result"]["analysis_state"], cap_hit) == ("complete", True)
+    assert partial_sealed["terminal_result"]["targets"]["reviewed"] == 2

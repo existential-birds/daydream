@@ -34,6 +34,7 @@ from daydream.non_behavioral import detect_non_behavioral_targets
 from daydream.review_budget import ReasonCode, StopRecord, review_scale_for_diff
 from daydream.review_diagram import UnavailableDiagram
 from daydream.review_engine import SUBMISSION_MAX_BYTES, Review
+from daydream.review_oneshot import prepare_review_acceleration
 from daydream.review_profile import ResolvedProfile, build_default_profile
 from daydream.review_publish import placement
 from daydream.review_result import PhaseOutcome, TerminalResult
@@ -273,10 +274,16 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
         detect_non_behavioral_targets, inputs, work.repo, plan.subject, change.worktree_snapshot)
     if non_behavioral:
         settings["host_non_behavioral"] = {tid: dec.category for tid, dec in non_behavioral.items()}
-    system1 = await triage_skips(inputs, plan.system1_env, plan.run_id, settings, already_decided=non_behavioral.keys())
+    operator_sha = None if plan.operator is None else str(plan.operator.descriptor["sha256"])
+    cached, prepared = await anyio.to_thread.run_sync(lambda: prepare_review_acceleration(
+        plan.acceleration, inputs=inputs, graph=graph, graph_complete=graph_complete, profile_digest=profile.digest,
+        operator_sha256=operator_sha, root=work.repo, subject=plan.subject,
+        worktree_snapshot=change.worktree_snapshot, already_decided=non_behavioral.keys(), settings=settings))
+    system1 = await triage_skips(
+        inputs, plan.system1_env, plan.run_id, settings, already_decided=non_behavioral.keys() | cached.keys())
     system1.import_graph, system1.graph_complete = graph, graph_complete
     review = Review(inputs, plan.run_id, plan.subject, root=work.repo, historical=plan.historical_context,
-                    non_behavioral=non_behavioral, skipped=system1.skipped)
+                    non_behavioral=non_behavioral, cached=cached, skipped=system1.skipped)
     review.allowed_tools, review.worktree_snapshot = plan.allowed_tools, change.worktree_snapshot
     undecided = review.undecided()
     batches = inputs.batches(undecided, graph)
@@ -288,11 +295,10 @@ async def plan_review(profile: ResolvedProfile, work: WorkContext, backends: dic
     finish = plan.started + min(pipeline.reviewer_investigation_budget_s * scale + FINALIZATION_S,
                                 pipeline.review_wall_budget_s * (tier if profile.source_kind == "default" else 1))
     if review.navigator.descriptor is not None:
-        # Assignments and the sealed result carry what review_source serves, never the text itself.
         settings["historical_context"] = review.navigator.descriptor
     if plan.operator is not None:
         settings["operator_instructions"] = dict(plan.operator.descriptor)
-    schedule = Schedule(review, backends, settings, plan, system1,
+    schedule = Schedule(review, backends, settings, replace(plan, prepared=prepared), system1,
                         Window(plan.started, finish - FINALIZATION_S, tool_calls, batches))
     immutable: JsonObject | None = None if plan.immutable_input is None else json.loads(plan.immutable_input.json_text)
     return ReviewProgram(review, schedule, settings, backends, finish, immutable)

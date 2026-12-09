@@ -26,16 +26,16 @@ from daydream_research.store import LocalRecordStore
 if TYPE_CHECKING:
     from collections.abc import Collection
 
-_HOST_PRE_SKIP_STATUSES = frozenset({"host_binary", "host_non_behavioral"})
+_HOST_PRE_SKIP_STATUSES = frozenset({"host_binary", "host_non_behavioral", "host_cached_unchanged"})
 
 
 class ShadowCase(StrictModel):
     """One replayable System 1 question: the live wire state, its ground truth, and data-side eligibility.
 
-    Host-pre-skipped target files (``host_binary`` and ``host_non_behavioral``) are omitted because
-    live System 1 target triage never receives them; ``gateable`` is False for hard-denied target
-    paths and for cross-assignment boundaries with unfinished targets or recorded cross-batch import
-    edges, which live gating never skips.
+    Host-pre-skipped target files (``host_binary``, ``host_non_behavioral`` and ``host_cached_unchanged``)
+    are omitted because live System 1 target triage never receives them; ``gateable`` is False for
+    hard-denied target paths and for cross-assignment boundaries with unfinished targets or recorded
+    cross-batch import edges, which live gating never skips.
     """
 
     run_id: str
@@ -140,7 +140,7 @@ def _cross_case(run_id: str, sealed: Mapping[str, Any], diff_by_file: Mapping[st
     batch_files = [
         list(dict.fromkeys(target_file.get(str(tid), str(tid)) for tid in (a.get("targets") or [])))
         for a in attempts
-        if a.get("kind") == "discovery"
+        if a.get("kind") == "discovery" and a.get("route") != "one_shot_escalated"
     ]
     batch_excerpts = [
         truncate_utf8_to_budget(

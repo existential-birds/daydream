@@ -1,0 +1,340 @@
+"""Opt-in stateless one-shot fast path for committed-review discovery and challenge (#2114).
+
+Eligible single-batch discovery and fully pre-inlined challenge dispatches run one stateless
+structured-output request before falling back to the full multi-turn agentic backend. Any
+``need_more_context`` signal, transport/schema failure, host-tool rejection, or partial submission
+fails open to ``escalate=True`` with ``stop=None`` and releases undecided work for multi-turn
+completion. Budget exhaustion, interruption, and captured-source integrity failures fail closed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+import anyio
+
+from daydream.committed_review_model import HostCachedUnchangedDecision, Settings, section
+from daydream.first_message_context import preinlined_claim_blocks
+from daydream.host_tools import HostToolBinding, HostToolFatal
+from daydream.repository_paths import path_is_hard_denied
+from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
+from daydream.review_precompiled import (
+    PrecompiledContextBlock,
+    VerifiedPrecompiledContext,
+    prepare_precompiled_context,
+    validate_precompiled_blocks,
+)
+from daydream.review_prior import (
+    PriorReviewDecisions,
+    validate_prior_decisions,
+    verify_prior_decisions,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Collection, Mapping, Sequence
+    from pathlib import Path
+
+    from daydream.backends.openai_compat import OneShotConfig
+    from daydream.host_tool_state import JsonObject
+    from daydream.review_admission import Attempt
+    from daydream.review_engine import Review
+    from daydream.review_result import AnalyzedSubject
+    from daydream.review_stage_inputs import StageInputs
+
+__all__ = [
+    "OneShotOutcome",
+    "PreparedAcceleration",
+    "ReviewAcceleration",
+    "claims_all_preinlined",
+    "is_one_shot_eligible",
+    "plan_one_shot_fallback",
+    "preinlined_for_attempt",
+    "prepare_review_acceleration",
+    "record_one_shot_settings",
+    "run_one_shot_attempt",
+    "validate_acceleration",
+    "validate_one_shot_config",
+]
+
+_HARD_STOP_CODES = frozenset({
+    ReasonCode.INTERRUPTION,
+    ReasonCode.HOST_WALL_BUDGET_EXHAUSTION,
+    ReasonCode.HOST_TOOL_BUDGET_EXHAUSTION,
+})
+_HARD_FATAL_CODES = frozenset({"deadline_expired", "input_unavailable", "authority_closed"})
+
+
+@dataclass(frozen=True)
+class ReviewAcceleration:
+    """Validated opt-in committed-review acceleration inputs (#2114)."""
+
+    precompiled: tuple[PrecompiledContextBlock, ...] = ()
+    prior: PriorReviewDecisions | None = None
+    one_shot: OneShotConfig | None = None
+
+
+@dataclass(frozen=True)
+class PreparedAcceleration:
+    """Post-capture verified precompiled context and opt-in one-shot configuration."""
+
+    precompiled: VerifiedPrecompiledContext | None = None
+    one_shot: OneShotConfig | None = None
+
+
+def validate_acceleration(
+    precompiled: Sequence[PrecompiledContextBlock] | None,
+    prior: object,
+    one_shot: object,
+) -> ReviewAcceleration:
+    """Validate all opt-in acceleration inputs before source preparation."""
+    return ReviewAcceleration(
+        precompiled=validate_precompiled_blocks(precompiled),
+        prior=validate_prior_decisions(prior),
+        one_shot=validate_one_shot_config(one_shot),
+    )
+
+
+def prepare_review_acceleration(  # noqa: PLR0913 -- coordinates frozen precompiled + prior verification once
+    acceleration: ReviewAcceleration,
+    *,
+    inputs: StageInputs,
+    graph: Mapping[str, set[str]],
+    graph_complete: bool,
+    profile_digest: str,
+    operator_sha256: str | None,
+    root: Path,
+    subject: AnalyzedSubject,
+    worktree_snapshot: str | None,
+    already_decided: Collection[str],
+    settings: Settings,
+) -> tuple[dict[str, HostCachedUnchangedDecision], PreparedAcceleration]:
+    """Verify opt-in prior decisions and precompiled context against frozen captured blobs."""
+    cached: dict[str, HostCachedUnchangedDecision] = {}
+    if acceleration.prior is not None:
+        verified_prior = verify_prior_decisions(
+            acceleration.prior, inputs, graph, graph_complete=graph_complete,
+            profile_digest=profile_digest, operator_sha256=operator_sha256, root=root,
+            subject=subject, worktree_snapshot=worktree_snapshot, already_decided=already_decided,
+        )
+        cached = verified_prior.admitted
+        settings["prior_decisions"] = verified_prior.descriptor
+    verified_precompiled: VerifiedPrecompiledContext | None = None
+    if acceleration.precompiled:
+        verified_precompiled = prepare_precompiled_context(
+            acceleration.precompiled, root=root, subject=subject, captured=inputs.captured,
+            worktree_snapshot=worktree_snapshot, valid_targets={target.target_id for target in inputs.targets},
+        )
+        settings["precompiled_context"] = verified_precompiled.descriptor
+    return cached, PreparedAcceleration(precompiled=verified_precompiled, one_shot=acceleration.one_shot)
+
+
+def _extract_claim_pair(entry: object) -> tuple[str, int] | None:
+    if isinstance(entry, dict) and isinstance(entry.get("uid"), str) and type(entry.get("revision")) is int:
+        return str(entry["uid"]), int(entry["revision"])
+    return None
+
+
+async def preinlined_for_attempt(
+    review: Review, attempt: Attempt, diff_by_file: Mapping[str, str],
+) -> tuple[list[tuple[JsonObject, str]] | None, bool]:
+    """Compute pre-inlined challenge blocks off-loop and report whether any assigned claim was omitted."""
+    if attempt.kind != "challenge":
+        return None, False
+    claims = [c.model_dump(mode="json") for c in review.pending() if attempt.claims.get(c.uid) == c.revision]
+    preinlined = await anyio.to_thread.run_sync(
+        lambda: preinlined_claim_blocks(review.root, claims, diff_by_file, read_side=review.source_text))
+    return preinlined, not claims_all_preinlined(attempt.claims, preinlined)
+
+
+def claims_all_preinlined(claims: Mapping[str, int], preinlined: Sequence[tuple[JsonObject, str]]) -> bool:
+    """True iff every assigned ``(uid, revision)`` has a pre-inlined context block and no omission marker."""
+    if not claims:
+        return False
+    covered: set[tuple[str, int]] = set()
+    for meta, _ in preinlined:
+        if "omitted_claims" in meta:
+            return False
+        if (pair := _extract_claim_pair(meta)) is not None:
+            covered.add(pair)
+        if isinstance(shared := meta.get("shared_with"), list):
+            covered.update(pair for item in shared if (pair := _extract_claim_pair(item)) is not None)
+    return set(claims.items()) <= covered
+
+
+@dataclass(frozen=True)
+class OneShotOutcome:
+    """Result of one stateless one-shot review attempt."""
+
+    settled: bool
+    escalate: bool
+    reason: str | None
+    stop: StopRecord | None
+    remaining_targets: tuple[str, ...] = ()
+    remaining_claims: dict[str, int] = field(default_factory=dict)
+
+
+def validate_one_shot_config(config: object) -> OneShotConfig | None:
+    """Validate an optional one-shot config without loading the HTTP backend when disabled."""
+    if config is None:
+        return None
+    from daydream.backends.openai_compat import OneShotConfig as _OneShotConfig  # noqa: PLC0415
+
+    if not isinstance(config, _OneShotConfig):
+        raise ValueError("one_shot config must be a OneShotConfig")  # noqa: TRY004 -- public contract
+    return config
+
+
+def _discovery_eligible(config: OneShotConfig, attempt: Attempt, review: Review, *, supply: bool) -> bool:
+    if not (config.discovery and supply) or not 0 < len(attempt.targets) <= config.max_discovery_targets:
+        return False
+    total_bytes = sum(len(review.inputs.diffs[target_id].encode()) for target_id in attempt.targets)
+    if total_bytes > config.max_discovery_bytes:
+        return False
+    return not any(path_is_hard_denied(review.targets[target_id].file) for target_id in attempt.targets)
+
+
+def is_one_shot_eligible(
+    config: OneShotConfig | None,
+    attempt: Attempt,
+    review: Review,
+    *,
+    supply: bool,
+    incremental: bool,
+    has_omitted_claims: bool,
+) -> bool:
+    """Whether *attempt* satisfies every deterministic eligibility gate for stateless one-shot execution."""
+    if config is None or incremental:
+        return False
+    if attempt.kind == "discovery":
+        return _discovery_eligible(config, attempt, review, supply=supply)
+    if attempt.kind == "challenge":
+        return config.challenge and bool(attempt.claims) and not has_omitted_claims
+    return False
+
+
+def _hard_stop(
+    stop: StopRecord | None,
+    fatal: HostToolFatal | None,
+    budget: BudgetLedger,
+) -> StopRecord | None:
+    if stop is not None and stop.code in _HARD_STOP_CODES:
+        return stop
+    if fatal is not None and (fatal.code in _HARD_FATAL_CODES or not fatal.preacceptance):
+        return stop or budget.stopped or budget.fail(fatal)
+    return None
+
+
+def _finalize_attempt(
+    review: Review, attempt: Attempt, budget: BudgetLedger, binding: HostToolBinding, stop: StopRecord | None,
+) -> OneShotOutcome:
+    accepted, native_settled = binding.accepted, binding.native_settled
+    hard = _hard_stop(stop, binding.fatal_error, budget)
+    if hard is None and accepted and not (native_settled and binding.cleanup_complete):
+        hard = stop or budget.stop(ReasonCode.BACKEND_FAILURE)
+    if hard is not None:
+        review.close(attempt.attempt_id)
+        review.finish(attempt.attempt_id, hard, settled=native_settled, allocation=budget.limit, route="one_shot")
+        return OneShotOutcome(settled=False, escalate=False, reason=str(hard.code), stop=hard)
+    remaining_targets = tuple(target_id for target_id in attempt.targets if target_id not in review.decisions)
+    remaining_claims = {
+        uid: revision
+        for uid, revision in attempt.claims.items()
+        if review.claims[uid].revision == revision and review.claims[uid].disposition == "unresolved"
+    }
+    if accepted and not remaining_targets and not remaining_claims:
+        review.close(attempt.attempt_id)
+        review.finish(attempt.attempt_id, None, settled=True, allocation=budget.limit, route="one_shot")
+        return OneShotOutcome(settled=True, escalate=False, reason=None, stop=None)
+    review.close(attempt.attempt_id)
+    review.finish(attempt.attempt_id, None, settled=native_settled, allocation=budget.limit, route="one_shot_escalated")
+    return OneShotOutcome(
+        settled=False, escalate=True, reason="partial_submission" if accepted else "escalated", stop=None,
+        remaining_targets=remaining_targets, remaining_claims=remaining_claims,
+    )
+
+
+async def run_one_shot_attempt(  # noqa: PLR0913 -- mirrors committed-review dispatch boundary
+    config: OneShotConfig, review: Review, attempt: Attempt, *, instructions: str, prompt: str,
+    budget: BudgetLedger, reserves: Mapping[str, float],
+    recorded_system_prompt: Callable[[str], str] | None = None, env: Mapping[str, str] | None = None,
+) -> OneShotOutcome:
+    """Execute one planned attempt through the stateless one-shot HTTP backend."""
+    from daydream import agent  # noqa: PLC0415 -- keep agent/httpx lazy until one-shot runs
+    from daydream.backends.openai_compat import ONE_SHOT_SCHEMAS, OneShotHttpBackend  # noqa: PLC0415
+    from daydream.evidence.lifecycle import phase_scope  # noqa: PLC0415
+    from daydream.evidence.models import DaydreamPhase  # noqa: PLC0415
+    from daydream.evidence.recorder import get_current_recorder  # noqa: PLC0415
+    from daydream.prompt_budget import SanctionedInputUnavailable  # noqa: PLC0415
+
+    backend = OneShotHttpBackend(config, env=env)
+    schema = ONE_SHOT_SCHEMAS["challenge" if attempt.kind == "challenge" else "discovery"]
+    if (recorder := get_current_recorder()) is not None:
+        attempt.origin = lambda: (recorder.trajectory_id, recorder.active_invocation_id)
+    binding, _ = review.open(attempt.attempt_id, budget=budget, reserves=reserves, incremental=False)
+    binding.configure_schema(schema)
+    phase = DaydreamPhase.CHALLENGE if attempt.kind == "challenge" else DaydreamPhase.REVIEW
+    stage = f"committed-{attempt.kind.replace('_', '-')}-oneshot"
+    stop: StopRecord | None = None
+    try:
+        try:
+            await anyio.to_thread.run_sync(review.check)
+        except SanctionedInputUnavailable as exc:
+            raise binding.fail(HostToolFatal(
+                "Captured review input is unavailable", code="input_unavailable", preacceptance=True)) from exc
+        async with phase_scope(phase, stage=stage):
+            outcome = await agent.run_agent(
+                backend, review.root, prompt, phase=phase, output_schema=schema, read_only=True,
+                persist_session=False, budget=budget, review_system_instructions=instructions,
+                review_stage_scope_id=attempt.attempt_id, host_tools=binding,
+                recorded_system_prompt=recorded_system_prompt,
+            )
+        stop = agent.stop_of(outcome)
+    except asyncio.CancelledError:
+        stop = budget.stopped or budget.stop(ReasonCode.INTERRUPTION)
+        review.close(attempt.attempt_id)
+        review.finish(attempt.attempt_id, stop, settled=False, allocation=budget.limit, route="one_shot")
+        raise
+    except Exception as exc:  # noqa: BLE001 -- preserve fatal host stops or fail open to escalation
+        stop = budget.stopped or budget.fail(exc)
+    return _finalize_attempt(review, attempt, budget, binding, stop)
+
+
+def plan_one_shot_fallback(review: Review, attempt: Attempt, outcome: OneShotOutcome) -> str | None:
+    """Plan the inline multi-turn fallback attempt for any undecided work released by *outcome*."""
+    if not outcome.escalate:
+        return None
+    if attempt.kind == "discovery" and outcome.remaining_targets:
+        return review.plan("discovery", [outcome.remaining_targets])[0]
+    if attempt.kind == "challenge" and outcome.remaining_claims:
+        return review.plan("challenge", claims=[outcome.remaining_claims])[0]
+    return None
+
+
+def _counter(mapping: JsonObject, key: str) -> int:
+    value = mapping.get(key)
+    return value if type(value) is int else 0
+
+
+def record_one_shot_settings(
+    settings: Settings, config: OneShotConfig, outcome: OneShotOutcome, kind: str
+) -> None:
+    """Record non-secret one-shot routing identity and outcome counters in ``settings['one_shot']``."""
+    entry = section(settings, "one_shot")
+    identity = config.bind_identity()
+    entry["endpoint_url"] = str(identity["endpoint_url"])
+    entry["provider"] = str(identity["provider"])
+    entry["model"] = str(identity["model"])
+    entry["attempts"] = _counter(entry, "attempts") + 1
+    entry["settled"] = _counter(entry, "settled") + int(outcome.settled)
+    entry["escalations"] = _counter(entry, "escalations") + int(outcome.escalate)
+    raw_by_kind = entry.get("by_kind")
+    by_kind: JsonObject = raw_by_kind if isinstance(raw_by_kind, dict) else {}
+    entry["by_kind"] = by_kind
+    raw_bucket = by_kind.get(kind)
+    bucket: JsonObject = raw_bucket if isinstance(raw_bucket, dict) else {}
+    by_kind[kind] = bucket
+    bucket["attempts"] = _counter(bucket, "attempts") + 1
+    bucket["settled"] = _counter(bucket, "settled") + int(outcome.settled)
+    bucket["escalations"] = _counter(bucket, "escalations") + int(outcome.escalate)
