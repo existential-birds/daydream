@@ -1,5 +1,6 @@
 /** Daydream's Pi extension: captured-source reads, structured output, host tools, and wire diagnostics. */
-import { constants, closeSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -22,6 +23,96 @@ const MAX_TOKEN_IDS = 32768;
 const MAX_LOGPROBS = 4096;
 const MAX_TOP_LOGPROBS = 10;
 const MAX_STREAM_META_BYTES = 4 * 1024 * 1024;
+const VIRTUAL_WORKSPACE = "/workspace";
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+const isWithinRoot = (candidate: string, root: string): boolean =>
+  root.endsWith(sep) ? candidate.startsWith(root) : candidate === root || candidate.startsWith(root + sep);
+
+function nearestExistingRealpath(candidate: string): string {
+  let current = candidate;
+  for (;;) {
+    try {
+      return realpathSync(current);
+    } catch {
+      let isSymlink = false;
+      try { isSymlink = lstatSync(current).isSymbolicLink(); } catch { isSymlink = false; }
+      if (isSymlink) throw new Error("Path escapes workspace.");
+      const parent = dirname(current);
+      if (parent === current) return current;
+      current = parent;
+    }
+  }
+}
+
+function checkConfinedRealpath(candidate: string, sourceRoot: string): void {
+  const variants = new Set<string>([candidate]);
+  const amPm = candidate.replace(/ (AM|PM)\./gi, "\u202F$1.");
+  const nfd = candidate.normalize("NFD");
+  const curly = candidate.replace(/'/g, "\u2019");
+  variants.add(amPm);
+  variants.add(nfd);
+  variants.add(curly);
+  variants.add(nfd.replace(/'/g, "\u2019"));
+  for (const variant of variants) {
+    if (!isWithinRoot(nearestExistingRealpath(variant), sourceRoot)) {
+      throw new Error("Path escapes workspace.");
+    }
+  }
+}
+
+function confineToolPath(rawPath: unknown, sourceRoot: string, rawRoot: string): string {
+  if (rawPath === undefined || rawPath === null) return sourceRoot;
+  if (typeof rawPath !== "string") throw new Error("Path must be a string.");
+  const normalized = rawPath.replace(UNICODE_SPACES, " ");
+  const trimmed = normalized.startsWith("@") ? normalized.slice(1) : normalized;
+  if (!trimmed) return sourceRoot;
+  if (trimmed.includes("\0") || trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    throw new Error("Path escapes workspace.");
+  }
+  const posixTrimmed = trimmed.replace(/\\/g, "/");
+  let candidate: string;
+  if (posixTrimmed === VIRTUAL_WORKSPACE || posixTrimmed.startsWith(VIRTUAL_WORKSPACE + "/")) {
+    const rel = posixTrimmed.slice(VIRTUAL_WORKSPACE.length).replace(/^\/+/, "");
+    candidate = resolve(sourceRoot, rel || ".");
+  } else if (isAbsolute(trimmed)) {
+    const abs = resolve(trimmed);
+    if (isWithinRoot(abs, sourceRoot)) {
+      candidate = abs;
+    } else if (isWithinRoot(abs, rawRoot)) {
+      candidate = resolve(sourceRoot, relative(rawRoot, abs) || ".");
+    } else {
+      throw new Error("Path escapes workspace.");
+    }
+  } else {
+    candidate = resolve(sourceRoot, trimmed);
+  }
+  if (!isWithinRoot(candidate, sourceRoot)) throw new Error("Path escapes workspace.");
+  checkConfinedRealpath(candidate, sourceRoot);
+  // Return an absolute confined path so Pi's resolveToCwd cannot re-apply @-stripping or ~-expansion.
+  return candidate;
+}
+
+function scrubRootString(value: string, sourceRoot: string, rawRoot: string): string {
+  let out = value;
+  const roots = Array.from(new Set([sourceRoot, rawRoot].filter(Boolean))).sort((a, b) => b.length - a.length);
+  for (const root of roots) {
+    if (out.includes(root)) out = out.split(root).join(VIRTUAL_WORKSPACE);
+  }
+  return out;
+}
+
+function scrubToolResult(result: any, sourceRoot: string, rawRoot: string): any {
+  // Preserve successful stock tool output verbatim so reviewed file bytes are never altered.
+  if (!isRecord(result) || result.isError !== true || !Array.isArray(result.content)) return result;
+  return {
+    ...result,
+    content: result.content.map(block =>
+      isRecord(block) && block.type === "text" && typeof block.text === "string"
+        ? { ...block, text: scrubRootString(block.text, sourceRoot, rawRoot) }
+        : block),
+  };
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -163,18 +254,46 @@ export default async function (pi: ExtensionAPI) {
   }
   if (typeof packet.source_root === "string") {
     const sdk = await import("@earendil-works/pi-coding-agent");
-    const contextFiles = packet.hosted_read_only ? []
-      : sdk.loadProjectContextFiles({ cwd: packet.source_root, agentDir: sdk.getAgentDir() });
+    const rawRoot = resolve(packet.source_root);
+    let sourceRoot = rawRoot;
+    try { sourceRoot = realpathSync(rawRoot); } catch { failed = true; }
+    const rawContextFiles = packet.hosted_read_only || failed ? []
+      : sdk.loadProjectContextFiles({ cwd: sourceRoot, agentDir: sdk.getAgentDir() });
+    const contextFiles = rawContextFiles.map((file: any) =>
+      isRecord(file) && typeof file.path === "string"
+        ? { ...file, path: scrubRootString(file.path, sourceRoot, rawRoot) }
+        : file);
     pi.on("session_start", () => {
+      if (failed) return;
       const options = { read: { autoResizeImages: pi.getSettings().images?.autoResize ?? true } };
-      // AgentTool's four-argument execute keeps the factory's source cwd instead of the session cwd.
-      for (const tool of sdk.createReadOnlyTools(packet.source_root, options)) {
-        pi.registerTool({ ...tool, execute: (id, args, signal, onUpdate) => tool.execute(id, args, signal, onUpdate) });
+      // Confine virtual /workspace and relative paths to sourceRoot so system prompts stay cache-stable.
+      for (const tool of sdk.createReadOnlyTools(sourceRoot, options)) {
+        pi.registerTool({
+          ...tool,
+          async execute(id, args, signal, onUpdate) {
+            let nextArgs = args;
+            if (isRecord(args) && "path" in args) {
+              try {
+                const confined = confineToolPath(args.path, sourceRoot, rawRoot);
+                nextArgs = { ...args, path: confined };
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : "Path escapes workspace.";
+                return { content: [text(msg)], details: {}, isError: true };
+              }
+            }
+            try {
+              return scrubToolResult(await tool.execute(id, nextArgs, signal, onUpdate), sourceRoot, rawRoot);
+            } catch (err) {
+              const msg = scrubRootString(err instanceof Error ? err.message : String(err), sourceRoot, rawRoot);
+              throw new Error(msg);
+            }
+          },
+        });
       }
       sourceReady = true;
     });
     pi.on("before_agent_start", event => {
-      event.systemPromptOptions.cwd = packet.source_root;
+      event.systemPromptOptions.cwd = VIRTUAL_WORKSPACE;
       event.systemPromptOptions.contextFiles = contextFiles;
     });
   }

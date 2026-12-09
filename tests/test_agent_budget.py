@@ -396,19 +396,22 @@ def _pi_with_slow_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_cl
 
 
 @pytest.mark.parametrize("bounded", [False, True], ids=["unbounded", "staged-deadline"])
-async def test_pi_attempt_preamble_tracks_preparation_and_retry_spend(
+async def test_pi_retry_keeps_static_system_prompt_and_tracks_call_allocation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: FakeClock, *, bounded: bool,
 ) -> None:
-    """The shipped Pi system prompt describes enforcement, including a healthy retry."""
+    """Pi keeps --append-system-prompt byte-identical across retries and places call budgets in the user prompt."""
     patch_retry_sleep(monkeypatch, fake_clock)
     monkeypatch.setattr("daydream.retry.sample_retry_delay", lambda cap: cap)
-    backend, prepared = _pi_with_slow_input(tmp_path, monkeypatch, fake_clock, revalidation_s=3,
-                                            retry=RetryPolicy(1, 5, 5))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "settings"))
+    backend = PiBackend(model="fixture-model", execution_input=replace(
+        BackendExecutionInput.from_environment(os.environ, backend="pi"), retry_policy=RetryPolicy(1, 5, 5)))
     prompts: list[str] = []
+    user_prompts: list[str] = []
 
     async def spawn(*args: str, **_kwargs: object) -> MagicMock:
         system_arg = args[args.index("--append-system-prompt") + 1]
         prompts.append(Path(system_arg).read_text() if system_arg.startswith("/") else system_arg)
+        user_prompts.append(Path(args[-1].removeprefix("@")).read_text())
         if len(prompts) == 1:
             fake_clock.advance(20)
             return make_mock_process([json.dumps(row) for row in [
@@ -416,22 +419,17 @@ async def test_pi_attempt_preamble_tracks_preparation_and_retry_spend(
                 {"type": "turn_end", "message": {"role": "assistant", "content": [],
                  "stopReason": "error", "errorMessage": "503 Service Unavailable"}},
             ]])
-        # Healthy execution after a retry is bounded only by the deadline.
-        fake_clock.advance(100)
         return make_mock_process_from_fixture("simple_text.jsonl", PI_FIXTURES)
 
     monkeypatch.setattr("daydream.backends.driver.asyncio.create_subprocess_exec", spawn)
     outcome = await run_agent(
-        backend, tmp_path, "Assigned work", phase=DaydreamPhase.DEEP, read_only=True, sanctioned_inputs=prepared,
+        backend, tmp_path, "Assigned work", phase=DaydreamPhase.DEEP, read_only=True,
         budget=BudgetLedger("stage", deadline=1300, limit=96, start_floor=1) if bounded else None,
     )
     assert (stop_of(outcome), bool(outcome.output), len(prompts)) == (None, True, 2)
-    if bounded:
-        # Revalidation takes 3s each time; failed attempt + backoff takes another 25s.
-        assert "effective wall allowance is 297 seconds" in prompts[0]
-        assert "effective wall allowance is 269 seconds" in prompts[1]
-    else:
-        assert all("wall allowance is unbounded" in system and "1800 seconds" not in system for system in prompts)
+    assert prompts[0] == prompts[1]
+    assert all("effective wall allowance" not in system and "seconds" not in system for system in prompts)
+    assert all(("96 calls" in user) is bounded for user in user_prompts)
 
 
 async def test_sanctioned_input_preparation_expiry_never_dispatches_pi(

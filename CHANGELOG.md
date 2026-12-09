@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Reviewed pricing for `deepseek/deepseek-v4.1-flash-1017`:** Added the official DeepSeek standard rate
+  (`$0.30` input, `$0.006` cached input, `$1.20` output per 1M tokens) to `daydream.pricing.MODEL_PRICES` so cost
+  synthesis prices `deepseek/deepseek-v4.1-flash-1017` runs when provider USD usage is absent
+  ([#2111](https://github.com/existential-birds/daydream/issues/2111)).
+
+### Changed
+
+- **Committed-review prompt-cache stability and protocol slimming:** Removed floating-point wall-clock countdowns and
+  per-attempt tool-call allocations from Pi and committed-review system prompts (keeping token-framed call allocations
+  in the user prompt tail and live remaining capacity in host tool results), emitted search guidance once in system
+  instructions rather than duplicating it into the user prompt, placed the host framing token on the final
+  system-prompt line and shared a fresh per-round token across parallel sibling `discovery` dispatches, exposed a
+  constant `/workspace` virtual working directory confined to `packet.source_root` in `pi_extension.ts`, slimmed
+  `assignment.profile` to omit duplicated `strategies`, `native_contexts`, `hosted_policy`, and internal `system1_*`
+  telemetry, and documented empty `reason=""` on clean `reviewed` target decisions while enforcing non-blank `reason`
+  on `not_reviewed` and non-blank `grounds` on both claims and verdicts
+  ([docs/runtime.md](docs/runtime.md#committed-review-requestresult),
+  [#2111](https://github.com/existential-birds/daydream/issues/2111)).
+
 ## [0.48.0] - 2026-12-08
 
 ### Added

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, TypedDict, Unpack
 import anyio
 from rich.console import Console
 
-from daydream.agent_attempt import AttemptLadder, Call, Observation
+from daydream.agent_attempt import AttemptLadder, Call, Observation, host_token, serves_instructions
 from daydream.agent_stream import (
     AgentOutcome,
     Completed,
@@ -32,6 +32,7 @@ from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import agent_scope
 from daydream.prompts.grounding import REPOSITORY_SEARCH_GUIDANCE
 from daydream.redaction import redact_text
+from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.review_budget import BudgetLedger, StopRecord
 from daydream.run_context import current_run_context, resolve_run_context
 from daydream.ui import print_error
@@ -100,22 +101,34 @@ def _guidance(backend: Backend, phase: DaydreamPhase, *, read_only: bool, commit
     return (backend.capabilities.search_guidance if read_only else None) or REPOSITORY_SEARCH_GUIDANCE
 
 
+def _append_guidance(instructions: str, guidance: str) -> str:
+    """Place search guidance before any trailing host-token line so static prefixes stay cache-aligned."""
+    marker = f"\n{HOST_TOKEN_FRAMING_PREFIX}"
+    head, sep, tail = instructions.rpartition(marker)
+    if sep and "\n" not in tail.rstrip("\n"):
+        return f"{head}\n\n{guidance}{sep}{tail}"
+    return f"{instructions}\n\n{guidance}"
+
+
 def _compose(prompt: str, budget: BudgetLedger, instructions: str | None, guidance: str | None,
-             sanctioned_inputs: PreparedSanctionedInputs | None) -> tuple[str, str | None]:
-    """The dispatched prompt and system instructions: budget snapshot, search guidance, sanctioned inputs."""
+             sanctioned_inputs: PreparedSanctionedInputs | None, *,
+             serve_instructions: bool) -> tuple[str, str | None]:
+    """The dispatched prompt and system instructions: cache-stable system text, call allocation, guidance."""
     if sanctioned_inputs is not None:
         # Callers may already have rendered this suffix; move it after the budget instructions.
         prompt = prompt.removesuffix(sanctioned_inputs.render_prompt("") or "\0")
-    if instructions is not None:
-        snapshot = ("Reviewer dispatch-time snapshot: hard wall allowance: "
-                    f"{budget.remaining_s() or 0.0:g} seconds until the absolute deadline; "
-                    f"current invocation allocation: {budget.remaining_tool_calls} tool calls. "
-                    "Future-stage reserves are already excluded from this allocation; do not subtract them again. ")
+    if instructions is not None and budget.remaining_tool_calls is not None:
+        prefix = f"{token} " if (token := host_token(instructions)) else ""
+        snapshot = (f"{prefix}Reviewer dispatch-time snapshot: current invocation allocation: "
+                    f"{budget.remaining_tool_calls} tool calls. "
+                    "Future-stage reserves are already excluded from this allocation; do not subtract them again. "
+                    "Host tool results report live remaining capacity.")
         prompt += "\n\n" + snapshot
-        instructions = "\n\n".join(item for item in (instructions, snapshot) if item)
     if guidance is not None:
-        prompt += "\n\n" + guidance
-        instructions = instructions and instructions + "\n\n" + guidance
+        if instructions is not None and serve_instructions:
+            instructions = _append_guidance(instructions, guidance)
+        else:
+            prompt += "\n\n" + guidance
     return (prompt if sanctioned_inputs is None else sanctioned_inputs.render_prompt(prompt)), instructions
 
 
@@ -155,7 +168,8 @@ async def run_agent(  # noqa: PLR0913 - the phase-facing invocation surface
     if review_system_instructions is not None and budget.deadline is None:
         raise ValueError("a committed-review dispatch requires an absolute deadline")
     guidance = _guidance(backend, phase, read_only=read_only, committed=review_system_instructions is not None)
-    prompt, instructions = _compose(prompt, budget, review_system_instructions, guidance, sanctioned_inputs)
+    prompt, instructions = _compose(prompt, budget, review_system_instructions, guidance, sanctioned_inputs,
+                                    serve_instructions=serves_instructions(backend, host_tools))
     schema = None if output_schema is None else dict(output_schema)
     mode = (HostToolOutput(schema or {}, host_tools) if host_tools is not None
             else JsonOutput(schema, validate_structured_output) if schema is not None else TextOutput())

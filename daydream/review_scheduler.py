@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
@@ -38,7 +39,7 @@ from daydream.review_engine import LARGEST_TOOL_RESULT_BYTES, Review
 from daydream.review_enrichments import Enrichments
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from pydantic import JsonValue
@@ -53,6 +54,12 @@ if TYPE_CHECKING:
 FANOUT_CEILING = 10
 MIN_WORK_CALLS = 2
 FINALIZATION_S = 120
+# Model-facing subset of settings sent in assignment.profile (omits duplicated strategies, native_contexts,
+# hosted_policy and internal system1_* telemetry).
+_ASSIGNMENT_PROFILE_KEYS = (
+    "profile_name", "profile_digest", "profile_source", "permissions", "limits",
+    "navigation", "assignment_policy", "historical_context", "operator_instructions",
+)
 type Reserves = Mapping[str, float]
 type Block = tuple[str, JsonValue, str]
 
@@ -150,6 +157,7 @@ class Schedule:
         self._limiters: dict[int, anyio.CapacityLimiter] = {}
         self._followed: set[str] = set()
         self._queued: dict[str, int] = {}
+        self._round_tokens: dict[str, str] = {}
 
     @cached_property
     def diff_by_file(self) -> dict[str, str]:
@@ -270,6 +278,18 @@ class Schedule:
             self._limiters[id(backend)] = anyio.CapacityLimiter(effective_fanout_concurrency(FANOUT_CEILING, backend))
         return self._limiters[id(backend)]
 
+    @contextmanager
+    def _discovery_tokens(self, kind: str, attempt_ids: Sequence[str]) -> Iterator[None]:
+        if kind != "discovery":
+            yield
+            return
+        self._round_tokens.update(dict.fromkeys(attempt_ids, secrets.token_hex(16)))
+        try:
+            yield
+        finally:
+            for attempt_id in attempt_ids:
+                self._round_tokens.pop(attempt_id, None)
+
     async def _round(self, attempt_ids: list[str], recorder: EvidenceRecorder | None, parent: BudgetLedger,
                      reserves: Reserves) -> None:
         if len(attempt_ids) == 1:
@@ -294,9 +314,10 @@ class Schedule:
                 except UnsupportedHostedPolicy as exc:
                     unsupported.append(exc)
 
-        async with anyio.create_task_group() as group:
-            for attempt_id, allocation in zip(attempt_ids, allocations, strict=True):
-                group.start_soon(slot, attempt_id, allocation)
+        with self._discovery_tokens(kind, attempt_ids):
+            async with anyio.create_task_group() as group:
+                for attempt_id, allocation in zip(attempt_ids, allocations, strict=True):
+                    group.start_soon(slot, attempt_id, allocation)
         if unsupported:
             raise unsupported[0]
 
@@ -309,7 +330,7 @@ class Schedule:
             allocation or remaining(parent), MIN_WORK_CALLS) if route == "challenge_fast" else allocation)
         incremental = self._announce(attempt, route, budget, supply=supply)
         binding, schema = review.open(attempt_id, budget=budget, reserves=reserves, incremental=incremental)
-        token = secrets.token_hex(16)
+        token = self._round_tokens.pop(attempt_id, secrets.token_hex(16))
         binding.retry_context = lambda: (f"\n{token} Admitted by earlier attempts of this work: "
                                          f"{instruction_json(review.admitted(attempt_id))}\n")
         stop: StopRecord | None = None
@@ -371,9 +392,7 @@ class Schedule:
         if hints is not None:
             context["advisory_hints"] = hints
         claims = [c for c in review.pending() if attempt.claims.get(c.uid) == c.revision]
-        profile = dict(self.settings)
-        if not incremental:
-            profile["navigation"] = {**section(self.settings, "navigation"), "admission_tool": None}
+        profile = self._assignment_profile(incremental=incremental)
         assignment: JsonValue = {
             "kind": kind, "run_id": review.run_id, "analyzed_revision": review.subject.model_dump(),
             "captured_root": str(review.root), "catalog": review.navigator.catalog(), "work": context,
@@ -381,8 +400,10 @@ class Schedule:
         strategy = section(self.settings, "strategies")["challenge" if kind == "challenge" else "discovery"]
         instructions = build_dispatch_instructions(
             kind, str(strategy), token,
-            DispatchPromptOptions(supplied=supplied, incremental_admission=incremental, focused_cross=bool(pairs),
-                                  advisory_hints=hints is not None, operator=self.plan.operator))
+            DispatchPromptOptions(
+                supplied=supplied, incremental_admission=incremental, focused_cross=bool(pairs),
+                advisory_hints=hints is not None or (kind == "discovery" and self.system1.hints is not None),
+                operator=self.plan.operator))
         admit = ", admit batches with review_admit" if incremental else ""
         prompt = (f"{token} Begin the committed review {kind} assignment. Navigate with review_source{admit} and "
                   f"finish with structured_output.\n"
@@ -395,6 +416,13 @@ class Schedule:
         for label, meta, body in blocks:
             prompt += f"\n{token} {label}\n{token} {instruction_json(meta)}\n{body}"
         return instructions, prompt
+
+    def _assignment_profile(self, *, incremental: bool) -> dict[str, JsonValue]:
+        """Model-facing profile slice: limits, navigation, policy and descriptors without host telemetry."""
+        profile = {key: self.settings[key] for key in _ASSIGNMENT_PROFILE_KEYS if key in self.settings}
+        if not incremental:
+            profile["navigation"] = {**section(self.settings, "navigation"), "admission_tool": None}
+        return profile
 
     async def _blocks(self, targets: Sequence[str], claims: list[Claim]) -> list[Block]:
         review, blocks = self.review, list[Block]()

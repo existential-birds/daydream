@@ -170,7 +170,8 @@ HOST_STATUSES = ("host_binary", "system1_skipped")
 class TargetSubmission(StrictModel):
     target_id: RepoPath
     status: Literal["reviewed", "not_reviewed"]
-    reason: Reason
+    reason: Annotated[Reason, Field(
+        description='Use "" on a clean reviewed target; required non-blank explanation on not_reviewed.')]
     evidence_refs: Annotated[Selectors, Field(description=(
         "Use [] on a reviewed target to record up to four of its assigned sources, or [] on not_reviewed. "
         "Whenever non-empty on a reviewed target, MUST include at least one of that target's own assigned "

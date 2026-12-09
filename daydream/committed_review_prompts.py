@@ -125,9 +125,9 @@ _SUBMISSION_SINGLE_BATCH = "Submission: keep the batch under 32 KiB of arguments
 _LIMITS_COMMON = (
     "Limits: a batch holds at most 128 targets or verdicts and 128 claims in 131072 bytes of arguments, and one\n"
     "evidence_refs array 8192 bytes. reason holds at most 1024 characters, a target_id 4096, any other id 512 (a new\n"
-    "claim's uid is empty) and any other text 1 to 4096; a not_reviewed reason and verdict grounds are never\n"
-    "blank. Retained claims share one byte capacity. target_id is a catalog id: a file split into\n"
-    "parts is decided by its part ids, never by its path.\n"
+    "claim's uid is empty) and any other text 1 to 4096; use reason=\"\" on clean reviewed targets (no prose needed), "
+    "while a not_reviewed reason and claim/verdict grounds are never blank. Retained claims share one byte capacity. "
+    "target_id is a catalog id: a file split into parts is decided by its part ids, never by its path.\n"
     "A claim names a changed file. Non-empty evidence_refs on a reviewed target, challenge verdict or claim MUST\n"
     "include an assigned source_id from source_options (a target's own; supporting selectors alone are rejected); "
     "a claim's are never empty.\n"
@@ -262,7 +262,7 @@ def instruction_json(value: object) -> str:
 def build_dispatch_instructions(kind: str, strategy_text: str, token: str, options: DispatchPromptOptions) -> str:
     """Compose constant-size standing instructions for one committed-review dispatch."""
     incremental = options.incremental_admission
-    capacity = (f"Capacity: instruction allowances are dispatch-time snapshots. review_source"
+    capacity = (f"Capacity: prompt allowances are dispatch-time snapshots. review_source"
                 f"{' and review_admit' * incremental} results report\ncurrent host capacity after charging that call, "
                 "including protected reserves you cannot spend.\n")
     optional = ((_SUPPLIED_INSTRUCTIONS, options.supplied), (_PREINLINED_CHALLENGE_INSTRUCTIONS, kind == "challenge"),

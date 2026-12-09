@@ -48,6 +48,7 @@ class ModelPrice:
 
 _GPT_SOL = ModelPrice(input=5.00, cached_input=0.50, output=30.00, long_context_threshold=272_000)
 _GPT_6_1_SOL = ModelPrice(input=2.00, cached_input=0.10, output=10.00, long_context_threshold=272_000)
+_DEEPSEEK_V4_1_FLASH = ModelPrice(input=0.30, cached_input=0.006, output=1.20)
 
 # Per 1M tokens, USD. May 2026 snapshot; users override per model via ~/.daydream/prices.toml.
 # Lookup is exact-match: aliases and provider-qualified ids carry their own entries.
@@ -73,6 +74,9 @@ MODEL_PRICES: dict[str, ModelPrice] = {
     # Nous-hosted DeepSeek V4 Flash (Pi default) and OpenRouter TypeSafe Jev, keyed by their defaults.
     DEFAULT_PI_MODEL: ModelPrice(input=0.28, cached_input=0.028, output=0.42),
     DEFAULT_SYSTEM1_MODEL: ModelPrice(input=0.042, cached_input=0.042, output=0.0),
+    # https://api-docs.deepseek.com/quick_start/pricing (reviewed 2026-12-09; standard/peak rate).
+    "deepseek/deepseek-v4.1-flash-1017": _DEEPSEEK_V4_1_FLASH,
+    "deepseek-v4.1-flash-1017": _DEEPSEEK_V4_1_FLASH,
 }
 
 
