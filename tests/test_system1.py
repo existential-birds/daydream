@@ -27,6 +27,7 @@ from daydream.committed_review import (
     HostedReviewPolicy,
     run_committed_review,
 )
+from daydream.committed_review_prompts import instruction_json
 from daydream.config import DEFAULT_SYSTEM1_MODEL
 from daydream.evidence.models import RUN_DOCUMENT_NAME, DaydreamPhase, DaydreamRunFlow, run_directory, run_document_path
 from daydream.evidence.recorder import EvidenceRecorder
@@ -267,8 +268,9 @@ async def test_injection_guard_fails_closed(guard: dict[str, Any], *, flagged: b
     *((p, True) for p in ("src/auth/login.py", "auth/tokens.py", "services\\crypto\\sign.py",
                           ".github/workflows/release.yml", "Dockerfile", "deploy/Dockerfile.prod",
                           "db/migrations/0042_init.sql", "infra/main.tf", "k8s/deployment.yaml", "./secrets/keys.json",
-                          "secret/tokens.py", "pkg/secret/config.py", "auth.py", "src/jwt.ts", "crypto.go",
-                          "security.py", "permissions.py", "src/auth_middleware.py", "/./src/Auth/x.py", "", "./")),
+                          "secret/tokens.py", "pkg/secret/config.py", "permission/policy.py", "pkg/permission/check.py",
+                          "my_auth_svc/handler.py", "auth.py", "src/jwt.ts", "crypto.go", "security.py",
+                          "permissions.py", "src/auth_middleware.py", "/./src/Auth/x.py", "", "./")),
     *((p, False) for p in ("README.md", "AUTHORS.md", "daydream/ui/panel.py", "tests/test_pricing.py",
                            "docs/runtime.md")),
 ])
@@ -438,6 +440,53 @@ def _assert_claim_ref_edges(repo: Path, hdr: str, concat: str, late: str,
         True, False, True, True)
 
 
+def _assert_preinlined_blocks_budget(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pre-inlined claim blocks coalesce excerpts and bound meta + body + omission marker strictly."""
+    def wire_bytes(blocks: list[first_message_context.Block]) -> int:
+        return sum(len(instruction_json(meta).encode()) + len(body.encode()) for meta, body in blocks)
+
+    diffs = {
+        "api.py": "@@ -1 +1 @@\n+x\n",
+        "other.py": "@@ -1 +1 @@\n+" + "y" * 240 + "\n",
+        "gone.py": "@@ -1 +1 @@\n+" + "z" * 240 + "\n",
+    }
+    b1 = "@@ -1 +1 @@\n+x\n\n" + "\n".join(f"L{i}: line_{i} = {i}" for i in range(1, 34))
+    b2 = "@@ -1 +1 @@\n+" + "y" * 240 + "\n\nL1: v = 1"
+    note = "Pre-inlined claim context omitted due to message byte budget; fetch via review_source."
+    expected: list[first_message_context.Block] = [
+        ({"uid": "u1", "revision": 1, "shared_with": [{"uid": "u2", "revision": 1}]}, b1),
+        ({"uid": "u3", "revision": 1}, b2),
+        ({"omitted_claims": [{"uid": "u4", "revision": 1}, {"uid": "u5", "revision": 1}],
+          "reason": "message_byte_budget"}, note),
+    ]
+    block_claims = [{"uid": uid, "revision": 1, "payload": {"file": path, "line": line}}
+                    for uid, path, line in (("none", "missing.py", 1), ("u1", "api.py", 3), ("u2", "api.py", 3),
+                                            ("u3", "other.py", 1), ("u4", "gone.py", 1), ("u5", "gone.py", 1))]
+    budget = wire_bytes(expected)
+    monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", budget)
+    blocks = preinlined_claim_blocks(repo, block_claims, diffs)
+    assert (blocks == expected, wire_bytes(blocks) <= budget) == (True, True)
+    # Tight budget leaving too little room for the marker pops trailing kept block onto the front of omitted.
+    tight = wire_bytes(expected[:2]) + 10
+    monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", tight)
+    tight_blocks = preinlined_claim_blocks(repo, block_claims, diffs)
+    assert (len(tight_blocks), wire_bytes(tight_blocks) <= tight, tight_blocks[-1][0]["omitted_claims"]) == (
+        2, True, [{"uid": "u3", "revision": 1}, {"uid": "u4", "revision": 1}, {"uid": "u5", "revision": 1}])
+    # Many long-UID omitted claims cap shown entries and report omitted_count without exceeding budget.
+    long_claims = [{"uid": f"{'x' * 490}_{i:02d}", "revision": 1, "payload": {"file": "gone.py", "line": 1}}
+                   for i in range(20)]
+    cap_budget = wire_bytes([expected[0]]) + 800
+    monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", cap_budget)
+    capped = preinlined_claim_blocks(repo, [block_claims[1], *long_claims], diffs)
+    marker_meta = capped[-1][0]
+    shown = marker_meta["omitted_claims"]
+    assert isinstance(shown, list)
+    assert (wire_bytes(capped) <= cap_budget, marker_meta["omitted_count"], 0 < len(shown) < 20) == (True, 20, True)
+    # Budget smaller than even an empty-list marker omits the marker rather than exceeding budget.
+    monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", 50)
+    assert preinlined_claim_blocks(repo, block_claims, diffs) == []
+
+
 def test_claim_enclosing_source_and_preinlined_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Side- and hunk-aware claim context stays confined, deduplicates headers, coalesces blocks and marks omissions."""
     repo = tmp_path / "repo"
@@ -488,20 +537,7 @@ def test_claim_enclosing_source_and_preinlined_blocks(tmp_path: Path, monkeypatc
             claim_context(repo, {"file": "api.py", "line": 215}, {"api.py": "@@ -1 +1 @@\n+a\n@@ -200 +200 @@\n+b\n"})[
                 0]) == (True, 1, "@@ -200 +200 @@\n+b\n")
     _assert_claim_ref_edges(repo, hdr, concat, late, fake_side)
-    # Pre-inlined blocks coalesce identical excerpts and append one omission marker when exceeding budget.
-    diffs = {"api.py": "@@ -1 +1 @@\n+x\n", "other.py": "@@ -1 +1 @@\n+y\n", "gone.py": "@@ -1 +1 @@\n+z\n"}
-    b1 = "@@ -1 +1 @@\n+x\n\n" + "\n".join(f"L{i}: line_{i} = {i}" for i in range(1, 34))
-    b2 = "@@ -1 +1 @@\n+y\n\nL1: v = 1"
-    monkeypatch.setattr(first_message_context, "PREINLINED_CHALLENGE_MAX_BYTES", len(b1.encode()) + len(b2.encode()))
-    block_claims = [{"uid": uid, "revision": 1, "payload": {"file": path, "line": line}}
-                    for uid, path, line in (("none", "missing.py", 1), ("u1", "api.py", 3), ("u2", "api.py", 3),
-                                            ("u3", "other.py", 1), ("u4", "gone.py", 1), ("u5", "gone.py", 1))]
-    assert preinlined_claim_blocks(repo, block_claims, diffs) == [
-        ({"uid": "u1", "revision": 1, "shared_with": [{"uid": "u2", "revision": 1}]}, b1),
-        ({"uid": "u3", "revision": 1}, b2),
-        ({"omitted_claims": [{"uid": "u4", "revision": 1}, {"uid": "u5", "revision": 1}],
-          "reason": "message_byte_budget"},
-         "Pre-inlined claim context omitted due to message byte budget; fetch via review_source.")]
+    _assert_preinlined_blocks_budget(repo, monkeypatch)
 
 
 _CLAIM_ANSWERS = {"Injected claim": _claim_ans(invalid=0.99, search=0.01, severity="low", injection=0.95),

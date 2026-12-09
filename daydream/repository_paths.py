@@ -35,8 +35,8 @@ _TEST_DIRECTORY_NAMES = {"__tests__", "spec", "specs", "test", "tests"}
 HARD_DENY_GLOBS: tuple[str, ...] = (
     "**/auth/**", "**/authentication/**", "**/authorization/**", "**/oauth/**", "**/jwt/**", "**/rbac/**",
     "**/acl/**", "**/crypto/**", "**/cryptography/**", "**/security/**", "**/secret*", "**/secret/**",
-    "**/secrets/**", "**/permissions/**", ".github/workflows/**", "**/dockerfile*", "**/migrations/**", "**/*.sql",
-    "**/terraform/**", "**/*.tf", "**/k8s/**", "**/helm/**",
+    "**/secrets/**", "**/permission/**", "**/permissions/**", ".github/workflows/**", "**/dockerfile*",
+    "**/migrations/**", "**/*.sql", "**/terraform/**", "**/*.tf", "**/k8s/**", "**/helm/**",
 )
 _HARD_DENY_STEM_TOKENS = frozenset({
     "auth", "authentication", "authorization", "oauth", "jwt", "rbac", "acl",
@@ -155,10 +155,11 @@ def is_test_path(path: str) -> bool:
 
 
 def path_is_hard_denied(path: str) -> bool:
-    """Return True if *path* is empty or matches a security- or deployment-critical glob or filename token."""
+    """Return True if *path* is empty or matches a security- or deployment-critical glob or path token."""
     normalized = PurePosixPath(path.replace("\\", "/").strip().lstrip("/").lower())
+    segments = (*normalized.parts[:-1], normalized.stem)
     return (
         str(normalized) == "."
         or any(normalized.full_match(pattern) for pattern in HARD_DENY_GLOBS)
-        or bool(set(_NON_ALNUM_RE.split(normalized.stem)) & _HARD_DENY_STEM_TOKENS)
+        or any(set(_NON_ALNUM_RE.split(segment)) & _HARD_DENY_STEM_TOKENS for segment in segments)
     )

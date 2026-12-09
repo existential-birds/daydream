@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Literal
 
 from daydream.committed_review_model import LOOKUP_TOOL, LookupRequest
 from daydream.committed_review_prompts import instruction_json
-from daydream.diff_parser import RawDiffHunk, diff_old_paths, parse_diff, split_file_diff_hunks
+from daydream.diff_parser import diff_old_paths, parse_diff, select_cited_hunks
 from daydream.host_tools import HostToolRejected
 from daydream.json_utils import canonical_json
 from daydream.prompt_budget import truncate_utf8_to_budget
@@ -142,39 +142,6 @@ def _resolve_claim_coordinates(file_path: str, line: int | None, refs: Sequence[
     return "new", file_path, line if line is not None else (new_refs[0][2] if new_refs else None)
 
 
-def _hunk_distance(hunk: RawDiffHunk, cited: Sequence[_CitedRange]) -> tuple[int, int]:
-    scores: list[tuple[int, int]] = []
-    for side, start, end in cited:
-        span, anchor = (hunk.old_span, hunk.old_start) if side == "old" else (hunk.new_span, hunk.new_start)
-        scores.append((0, max(0, span[0] - end, start - span[1])) if span is not None
-                      else (1, max(0, anchor - end, start - anchor)))
-    return min(scores)
-
-
-def _render_hunks(hunks: Sequence[RawDiffHunk]) -> str:
-    parts, last_header = list[str](), None
-    for hunk in hunks:
-        if hunk.header and hunk.header != last_header:
-            parts.append(hunk.header)
-            last_header = hunk.header
-        parts.append(hunk.text)
-    return "".join(parts)
-
-
-def _cited_diff_excerpt(file_diff: str, cited_ranges: Sequence[_CitedRange], *,
-                        max_bytes: int = CLAIM_DIFF_EXCERPT_MAX_BYTES) -> str:
-    if not file_diff:
-        return ""
-    lead, hunks = split_file_diff_hunks(file_diff)
-    if not hunks:
-        return truncate_utf8_to_budget(lead, max_bytes)
-    if not cited_ranges:
-        return truncate_utf8_to_budget(_render_hunks(hunks), max_bytes)
-    scored = [(hunk, _hunk_distance(hunk, cited_ranges)) for hunk in hunks]
-    best = min(dist for _, dist in scored)
-    return truncate_utf8_to_budget(_render_hunks([hunk for hunk, dist in scored if dist == best]), max_bytes)
-
-
 def extract_claim_enclosing_source(  # noqa: PLR0913 -- preserves backward-compatible keyword options
     repo: Path, file_path: str, line: int | None, *, radius: int = CLAIM_ENCLOSING_RADIUS_LINES,
     max_bytes: int = CLAIM_ENCLOSING_MAX_BYTES, side: _Side = "new", read_side: SideReader | None = None,
@@ -205,7 +172,8 @@ def claim_context(repo: Path, payload: Mapping[str, object], diff_by_file: Mappi
         if r[1] in {file_path, source_path} or _is_own_old_ref(r, file_path, old_paths)]
     if line is not None and not any(s == source_side and a <= line <= b for s, a, b in cited_ranges):
         cited_ranges.append((source_side, line, line))
-    return (_cited_diff_excerpt(file_diff or diff_by_file.get(source_path, ""), cited_ranges),
+    return (truncate_utf8_to_budget(select_cited_hunks(file_diff or diff_by_file.get(source_path, ""), cited_ranges),
+                                    CLAIM_DIFF_EXCERPT_MAX_BYTES),
             extract_claim_enclosing_source(repo, source_path, anchor_line, side=source_side, read_side=read_side))
 
 
@@ -239,20 +207,49 @@ def _group_claim_bodies(repo: Path, claims: Sequence[Mapping[str, object]], diff
     return grouped
 
 
+def _block_bytes(meta: JsonObject, body: str) -> int:
+    return len(instruction_json(meta).encode()) + len(body.encode())
+
+
+def _omission_marker(omitted: Sequence[tuple[str, int]], budget: int) -> Block | None:
+    """One omission marker block within *budget* bytes, capping shown entries when needed."""
+    entries: list[JsonValue] = [{"uid": uid, "revision": rev} for uid, rev in omitted]
+    full: JsonObject = {"omitted_claims": entries, "reason": "message_byte_budget"}
+    if _block_bytes(full, _OMITTED_NOTE) <= budget:
+        return full, _OMITTED_NOTE
+    base: JsonObject = {"omitted_claims": [], "omitted_count": len(entries), "reason": "message_byte_budget"}
+    if _block_bytes(base, _OMITTED_NOTE) > budget:
+        return None
+    shown: list[JsonValue] = []
+    for item in entries:
+        if _block_bytes({**base, "omitted_claims": [*shown, item]}, _OMITTED_NOTE) > budget:
+            break
+        shown.append(item)
+    return {**base, "omitted_claims": shown}, _OMITTED_NOTE
+
+
 def preinlined_claim_blocks(repo: Path, claims: Sequence[Mapping[str, object]], diff_by_file: Mapping[str, str], *,
                             read_side: SideReader | None = None) -> list[Block]:
-    """Coalesced ``(claim identity, body)`` blocks in claim order, with one omission marker if budget is exceeded."""
-    kept: list[Block] = []
-    omitted: list[JsonValue] = []
-    remaining = PREINLINED_CHALLENGE_MAX_BYTES
+    """Coalesced ``(claim identity, body)`` blocks in claim order, bounded across meta, body and omission marker."""
+    budget, used = PREINLINED_CHALLENGE_MAX_BYTES, 0
+    kept: list[tuple[list[tuple[str, int]], Block, int]] = []
+    omitted: list[tuple[str, int]] = []
     for body, members in _group_claim_bodies(repo, claims, diff_by_file, read_side).items():
-        if omitted or (remaining := remaining - len(body.encode())) < 0:
-            omitted.extend({"uid": uid, "revision": rev} for uid, rev in members)
+        meta = _claim_block_meta(members)
+        size = _block_bytes(meta, body)
+        if omitted or used + size > budget:
+            omitted.extend(members)
         else:
-            kept.append((_claim_block_meta(members), body))
-    if omitted:
-        kept.append(({"omitted_claims": omitted, "reason": "message_byte_budget"}, _OMITTED_NOTE))
-    return kept
+            kept.append((members, (meta, body), size))
+            used += size
+    marker = _omission_marker(omitted, budget - used) if omitted else None
+    while omitted and marker is None and kept:
+        members, _, size = kept.pop()
+        used -= size
+        omitted = [*members, *omitted]
+        marker = _omission_marker(omitted, budget - used)
+    result = [block for _, block, _ in kept]
+    return [*result, marker] if marker is not None else result
 
 
 def conventional_test_paths(file_path: str) -> tuple[str, ...]:

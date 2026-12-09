@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from daydream import clock, first_message_context, review_engine, review_stage_inputs
 from daydream.backends import BackendCapabilities
 from daydream.committed_review_model import HostNonBehavioralDecision
+from daydream.git.models import TextSource
 from daydream.git.snapshot import capture_source
 from daydream.host_tools import HostToolBinding, HostToolEndpoint, HostToolFatal, HostToolRejected
 from daydream.non_behavioral import detect_non_behavioral_targets, is_ast_equivalent
@@ -715,6 +716,7 @@ async def test_detect_non_behavioral_and_plan_review_fail_closed(
     assert detect_non_behavioral_targets(uncaptured, repo, wt_subj) == {}
     assert list(detect_non_behavioral_targets(uncaptured, repo, wt_subj, worktree_snapshot=head)) == ["fmt.py"]
     assert list(detect_non_behavioral_targets(uncaptured, repo, review.subject)) == ["fmt.py"]
+    assert TextSource(oid="0" * 40, content=b"x = 1\n").mode is None
     _assert_doc_allowlist_and_source_cache(tmp_path, monkeypatch)
 
 
