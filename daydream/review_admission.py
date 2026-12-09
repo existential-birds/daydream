@@ -164,6 +164,8 @@ class _Validation:
 
     def claim(self, submitted: ClaimSubmission) -> None:
         proposed = submitted.payload
+        if not proposed.grounds.strip():
+            raise HostToolRejected("claim.payload.grounds: retain concrete supporting grounds")
         if proposed.file not in self.review.files:
             raise HostToolRejected("claim.payload.file: choose a file from the changed-target inventory")
         refs = self.sources.resolve(proposed.evidence_refs)

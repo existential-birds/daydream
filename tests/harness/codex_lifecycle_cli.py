@@ -145,9 +145,9 @@ class _Peer:
         self.shell("command")
         retry = "Retry dispatch-time snapshot" in self.prompt
         if _FIXTURE_CONFIG["run_search"] and not retry:
-            # As Codex's shell runs it: the helper named by the host's own copy of the guidance, the
-            # last one in the prompt, from this process's checkout and environment.
-            named = re.findall(r"Use `(.+?) 'literal' path/to/source", self.prompt)[-1]
+            # As Codex's shell runs it: the helper named by the host's own copy of the guidance in
+            # developer instructions, from this process's checkout and environment.
+            named = re.findall(r"Use `(.+?) 'literal' path/to/source", self.host["instructions"])[-1]
             self.host["search"] = subprocess.run(f"{named} VALUE {option['path']}", shell=True,
                                                  capture_output=True, text=True, check=False).stdout
         # Codex fails another server's call itself (the shape of a refused approval).

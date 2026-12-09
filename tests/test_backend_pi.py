@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from daydream import clock
+from daydream import agent, clock
 from daydream.backends import (
     AgentEvent,
     AgentRequest,
@@ -33,9 +33,13 @@ from daydream.backends import (
 from daydream.backends.driver import StreamStalledError
 from daydream.backends.pi import PiBackend, PiError
 from daydream.backends.pi_hosted import UnsupportedHostedPolicy, check_hosted_request
+from daydream.committed_review_prompts import DispatchPromptOptions, build_dispatch_instructions
+from daydream.evidence.models import DaydreamPhase
 from daydream.host_tools import HostToolBinding, UnsubmittedTurn
+from daydream.prompts.grounding import READ_ONLY_PI_SEARCH_GUIDANCE
+from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.retry import classify_failure, message_category
-from daydream.review_budget import BudgetExhausted
+from daydream.review_budget import BudgetExhausted, BudgetLedger
 from tests.harness.fake_cli_process import (
     FakeCliProcess,
     collect,
@@ -98,8 +102,7 @@ def pi_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-@pytest.mark.usefixtures("pi_workspace")
-async def test_request_argv_controls_prompt_files_and_prose_schemas() -> None:
+async def test_request_argv_controls_prompt_files_and_prose_schemas(pi_workspace: Path) -> None:
     """The recorded request matches the argv; private files leave with the invocation; prose never claims native."""
     request = AgentRequest("Review it", JsonOutput(_SCHEMA), read_only=True, persist_session=False,
                            instructions="Assigned files only", tool_call_budget=7)
@@ -115,10 +118,52 @@ async def test_request_argv_controls_prompt_files_and_prose_schemas() -> None:
     sent = _first(events, RequestEvent)
     assert (sent.controls.read_only, sent.controls.persist_session, sent.controls.native_schema,
             sent.controls.tool_count) == (True, False, True, 5)
-    assert ("7 calls" in str(sent.system_prompt), "Assigned files only" in str(sent.system_prompt)) == (True, True)
+    # System prompt stays cache-stable across deadlines and call allocations; ordinary calls put budget in prompt.
+    assert ("7 calls" in str(sent.system_prompt), "Assigned files only" in str(sent.system_prompt)) == (False, True)
     assert sent.prompt.endswith("structured_output alone as your final action.")
     assert _first(events, ResultEvent).structured_output == {"answer": "done"}
     assert (Path(argv[-1].removeprefix("@")).exists(), Path(env["DAYDREAM_PI_PACKET"]).exists()) == (False, False)
+    ordinary_events, _ = await _run(
+        PiBackend(model="fixture-model", reasoning_effort="high"),
+        ["{}", *_submission("done"), *_turn(), _row("agent_settled")],
+        AgentRequest("Review it", JsonOutput(_SCHEMA), read_only=True, persist_session=False, tool_call_budget=7))
+    ordinary = _first(ordinary_events, RequestEvent)
+    assert ("7 calls" in ordinary.prompt, "7 calls" in str(ordinary.system_prompt)) == (True, False)
+    sibling = AgentRequest("Review sibling", JsonOutput(_SCHEMA), read_only=True, persist_session=False,
+                           instructions="Assigned files only", deadline=clock.monotonic() + 600.0,
+                           tool_call_budget=11)
+    sibling_events, _ = await _run(PiBackend(model="fixture-model", reasoning_effort="high"),
+                                   ["{}", *_submission("done"), *_turn(), _row("agent_settled")], sibling)
+    assert _first(sibling_events, RequestEvent).system_prompt == sent.system_prompt
+    # Independent committed-review runs through run_agent + PiBackend share a byte-identical prefix
+    # up to the trailing host token, emit search guidance once in system instructions, and drop wall countdowns.
+    captured_systems: list[str] = []
+    captured_prompts: list[str] = []
+
+    async def capture_spawn(*spawn_args: str, **_kwargs: object) -> object:
+        captured_systems.append(Path(spawn_args[spawn_args.index("--append-system-prompt") + 1]).read_text())
+        captured_prompts.append(Path(spawn_args[-1].removeprefix("@")).read_text())
+        return make_mock_process(["{}", *_submission("done"), *_turn(), _row("agent_settled")])
+
+    opts = DispatchPromptOptions(supplied=True, incremental_admission=False, focused_cross=False, advisory_hints=False)
+    with patch(_SPAWN, side_effect=capture_spawn):
+        for token, calls, wall_s in (("a" * 32, 8, 120.0), ("b" * 32, 12, 345.5)):
+            instructions = build_dispatch_instructions("discovery", "Check correctness.", token, opts)
+            await agent.run_agent(
+                PiBackend(model="fixture-model", reasoning_effort="high"), pi_workspace,
+                f"{token} Begin discovery.", phase=DaydreamPhase.REVIEW, output_schema=_SCHEMA,
+                read_only=True, persist_session=False,
+                budget=BudgetLedger("review", deadline=clock.monotonic() + wall_s, limit=calls, start_floor=1),
+                review_system_instructions=instructions)
+    assert (captured_systems[0].partition(HOST_TOKEN_FRAMING_PREFIX)[0]
+            == captured_systems[1].partition(HOST_TOKEN_FRAMING_PREFIX)[0])
+    assert captured_systems[0].rstrip("\n").splitlines()[-1] == f"{HOST_TOKEN_FRAMING_PREFIX}{'a' * 32}"
+    assert (captured_systems[0].count(READ_ONLY_PI_SEARCH_GUIDANCE),
+            captured_prompts[0].count(READ_ONLY_PI_SEARCH_GUIDANCE),
+            "Reviewer dispatch-time snapshot" in captured_systems[0],
+            f"{'a' * 32} Reviewer dispatch-time snapshot:" in captured_prompts[0],
+            "Attempt tool-call allocation" in captured_prompts[0],
+            "hard wall allowance" in captured_systems[0] + captured_prompts[0]) == (1, 0, False, True, False, False)
     prose = AgentRequest("Answer", JsonOutput(_SCHEMA, validate=False))
     events, spawn = await _run(PiBackend(model="m"), ["{}", *_submission("ignored"), *_turn()], prose)
     sent = _first(events, RequestEvent)

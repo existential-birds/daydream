@@ -70,8 +70,8 @@ _API_KEY_ENV = {"openrouter": "OPENROUTER_API_KEY", "zai": "ZAI_API_KEY", "nous"
 _AUTH = TypeAdapter(dict[str, Soft[dict[object, JsonValue]]])
 _PREAMBLE = """\
 You are an efficient coding agent.
-Attempt dispatch-time snapshot: effective wall allowance is {wall}; {calls}
-Each call must resolve a specific unanswered question; the allowance is a ceiling, not a target.
+Each call must resolve a specific unanswered question; every allowance is a ceiling, not a target.
+Host tool results report live remaining capacity when host tools are active.
 
 WORK STRATEGY:
 - Use supplied exact file paths and diff context directly; locate unknown code with targeted grep/find/ls.
@@ -121,22 +121,21 @@ def _auth_literals(agent_dir: Path) -> frozenset[str]:
 
 
 def _texts(request: AgentRequest, *, native: bool) -> tuple[str, str]:
-    """The appended system prompt stating the actual allowances (an uncapped turn is never strict) and the prompt."""
-    wall = "unbounded" if request.deadline is None else f"{max(0.0, request.deadline - clock.monotonic()):g} seconds"
-    budget = request.tool_call_budget
-    calls = ("tool-call allocation is uncapped. Every call must earn the time it spends." if budget is None
-             else f"tool-call allocation is {budget} calls. Each call counts, including failed calls, parallel batch "
-             "members and structured submissions. Reserve one call for structured_output when native submission is "
-             "required.")
-    system = _PREAMBLE.format(wall=wall, calls=calls)
+    """Static appended system prompt (cache-stable across dispatches) and user prompt with call allocation."""
+    system = _PREAMBLE
     if request.instructions:
-        system += "\n\nBOUNDED REPOSITORY REVIEW:\n" + request.instructions + _REVIEW_SCOPE
+        # Place static scope ahead of request.instructions so any trailing host-token line stays last.
+        system += _REVIEW_SCOPE + "\n\nBOUNDED REPOSITORY REVIEW:\n" + request.instructions
+    prompt = request.prompt
+    if request.tool_call_budget is not None and not request.instructions:
+        prompt += (f"\n\nAttempt tool-call allocation: {request.tool_call_budget} calls. Each call counts, including "
+                   "failed calls, parallel batch members and structured submissions. Reserve one call for "
+                   "structured_output when native submission is required.")
     if native:
-        return system, (f"{request.prompt}\n\nSubmit the final result using structured_output alone as your "
-                        "final action.")
+        return system, f"{prompt}\n\nSubmit the final result using structured_output alone as your final action."
     if request.schema is None:
-        return system, request.prompt
-    return system, (f"{request.prompt}\n\nRespond with ONLY a single valid JSON object matching this JSON schema. Do "
+        return system, prompt
+    return system, (f"{prompt}\n\nRespond with ONLY a single valid JSON object matching this JSON schema. Do "
                     "not include any prose, explanations, or markdown fences outside the JSON.\n"
                     + json.dumps(request.schema))
 

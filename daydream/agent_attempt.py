@@ -46,6 +46,7 @@ from daydream.config import BUDGET_CLEANUP_GRACE_S
 from daydream.evidence.accumulator import accumulate
 from daydream.evidence.recorder import get_current_recorder
 from daydream.observability.spans import attempt_scope
+from daydream.redaction_filters import HOST_TOKEN_FRAMING_PREFIX
 from daydream.retry import Closed, HalfOpen, classify_failure, plan_retry_delay, retry_hint
 from daydream.review_budget import BudgetLedger, ReasonCode, StopRecord
 from daydream.run_context import resolve_run_context
@@ -64,6 +65,33 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 _WALL = ReasonCode.HOST_WALL_BUDGET_EXHAUSTION
+
+
+def serves_instructions(backend: Backend, host_tools: HostToolBinding | None) -> bool:
+    """Host-tool adapters and instruction-capable backends serve committed-review instructions as system text."""
+    return host_tools is not None or backend.capabilities.review_instructions
+
+
+def host_token(instructions: str | None) -> str | None:
+    """Extract the trailing host framing token from standing instructions, if present."""
+    if not instructions:
+        return None
+    _, sep, tail = instructions.rpartition(f"\n{HOST_TOKEN_FRAMING_PREFIX}")
+    token = tail.strip()
+    return token if sep and token and "\n" not in tail.rstrip("\n") else None
+
+
+def _retry_suffix(call: Call, remaining: int | None) -> str:
+    """Host-token-framed retry allocation note plus earlier admitted work, for a retried committed dispatch."""
+    suffix = ""
+    if remaining is not None:
+        prefix = f"{token} " if (token := host_token(call.request.instructions)) else ""
+        suffix += (f"\n\n{prefix}Retry dispatch-time snapshot (supersedes the earlier invocation allocation): "
+                   f"current invocation allocation: {remaining} tool calls. Failed-attempt calls were refunded, "
+                   "elapsed time was not; future-stage reserves remain excluded.")
+    if call.host_tools is not None and call.host_tools.retry_context is not None:
+        suffix += call.host_tools.retry_context()
+    return suffix
 
 
 @dataclass(frozen=True)
@@ -97,7 +125,7 @@ class Call:
     @property
     def instructions_served(self) -> bool:
         """Host-tool adapters serve committed-review instructions as the system prompt."""
-        return self.host_tools is not None or self.backend.capabilities.review_instructions
+        return serves_instructions(self.backend, self.host_tools)
 
     def close_authority(self) -> None:
         if self.host_tools is not None:
@@ -200,13 +228,7 @@ class AttemptLadder:
         self.lifecycle = LifecycleCollector(attempt=attempt + 1, started_at=dispatched)
         prompt, instructions = call.request.prompt, call.request.instructions if call.instructions_served else None
         if call.committed and attempt > 0:
-            update = ("\n\nRetry dispatch-time snapshot (supersedes the earlier invocation allocation): "
-                      f"current invocation allocation: {remaining} tool calls. Failed-attempt calls were refunded, "
-                      "elapsed time was not; future-stage reserves remain excluded.")
-            prompt += update
-            instructions = instructions and instructions + update
-            if call.host_tools is not None and call.host_tools.retry_context is not None:
-                prompt += call.host_tools.retry_context()
+            prompt += _retry_suffix(call, remaining)
         return replace(call.request, prompt=prompt, instructions=instructions, deadline=budget.deadline,
                        tool_call_budget=remaining)
 

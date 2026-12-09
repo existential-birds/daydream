@@ -21,6 +21,8 @@ def test_dated_and_long_context_rates_apply_to_the_usage() -> None:
     assert cost(effective_date=date(2026, 9, 1)) == cost() == pytest.approx(18.30)
     # 2M > 272k context doubles input rates and scales output by 1.5; unknown models are unpriced.
     assert cost("gpt-6.1-sol") == pytest.approx(1 * 2.00 * 2 + 1 * 0.10 * 2 + 1 * 10.00 * 1.5)
+    assert cost("deepseek/deepseek-v4.1-flash-1017") == cost("deepseek-v4.1-flash-1017") == pytest.approx(
+        1 * 0.30 + 1 * 0.006 + 1 * 1.20)
     assert cost("unknown-model") is None
 
 

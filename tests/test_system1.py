@@ -28,7 +28,7 @@ from daydream.repo_config import RepoConfig
 from daydream.run_spec import FrozenAuthorDescription, ModelChoice, ModelPolicy, ReviewOptions, RunSpec
 from daydream.tree_sitter_index import build_import_graph_with_status, index_for_path
 from tests.harness.git_helpers import git, seed_feature_branch
-from tests.harness.review_agent import Hook, Reviewer, install, lookup
+from tests.harness.review_agent import Hook, Reviewer, assignment_of, install, lookup
 from tests.harness.trajectory import read_trajectory
 from tests.test_deep_orchestrator import _profile_with_pipeline
 
@@ -790,6 +790,10 @@ async def test_committed_review_system1_decomposed_risk_order_fast_tier_and_cros
     assert (gate["action"], gate["cross_batch_edges"] >= 1, bool(cross["advisory_hints"]["coupled_batch_pairs"]),
             "Focused cross-batch pair excerpt (untrusted repository bytes):" in cross["prompt"]) == (
         "focused", True, True, True)
+    # Assignment profile omits internal system1_* telemetry rows even when System 1 wrote them into settings.
+    cross_profile = assignment_of(cross["prompt"])["profile"]
+    assert not any(key.startswith("system1_") for key in cross_profile)
+    assert {"strategies", "native_contexts"}.isdisjoint(cross_profile)
 
 
 async def test_committed_review_system1_all_skipped_pr_needs_no_review_work(

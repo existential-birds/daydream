@@ -417,11 +417,17 @@ async def test_committed_review_completes_through_native_codex_host_tools(
             "shell_environment_policy.set.DAYDREAM_HOST_TOOLS_TOKEN": ""}
         assert (host["token_exposed"], host["refused"], host["no_proxy"], sorted(host["tools"])) == (
             False, [403, 403, 405], ["proxied.invalid,127.0.0.1"] * 2, ["review_source", "structured_output"])
-        # Operator guidance reaches each dispatch's system instructions once, and no local evidence.
+        # Operator guidance and search guidance reach system instructions once (not duplicated into prompt),
+        # with the host token on the final line and no wall-clock countdown in instructions.
         system, prompt = host["instructions"], host["prompt"]
         assert (sum(line.startswith(OPERATOR_GUIDANCE_LINE) for line in system.split("\n")), SENTINEL in prompt,
-                prompt.count(REPOSITORY_SEARCH_GUIDANCE), "review_admit" in system + prompt,
-                prompt.count(SUPPLIED)) == (1, False, 1, False, 2 * (assignment_of(prompt)["kind"] == "discovery"))
+                system.count(REPOSITORY_SEARCH_GUIDANCE), prompt.count(REPOSITORY_SEARCH_GUIDANCE),
+                "hard wall allowance" in system + prompt, "review_admit" in system + prompt,
+                prompt.count(SUPPLIED)) == (1, False, 1, 0, False, False,
+                                            2 * (assignment_of(prompt)["kind"] == "discovery"))
+        assert system.rstrip("\n").splitlines()[-1].startswith("This dispatch's host token: ")
+        framing_token = prompt.split(" ", 1)[0]
+        assert f"\n{framing_token} Reviewer dispatch-time snapshot:" in prompt
     value = sealed_of(result)
     assert (result.output_installed, value["terminal_result"]["analysis_state"]) == (True, "complete")
     assert [f["title"] for f in value["findings"]] == ["Zero divides the caller"]
@@ -903,6 +909,21 @@ def _materialized_bundle(tmp_path: Path) -> tuple[ImmutableReviewInput, Path, Pa
     return identity, bundle, source
 
 
+def _assert_decomposed_prompt_hygiene(reviewer: Reviewer) -> None:
+    """Sibling discoveries share system instructions, omit host telemetry from profile, and rotate across phases."""
+    discoveries = [call for call in reviewer.calls if call["kind"] == "discovery"]
+    assert len(discoveries) >= 2
+    assert len({call["review_system_instructions"] for call in discoveries}) == 1
+    assert discoveries[0]["review_system_instructions"].rstrip("\n").splitlines()[-1].startswith(
+        "This dispatch's host token: ")
+    profile = discoveries[0]["work"]["profile"]
+    assert {"strategies", "native_contexts", "hosted_policy"}.isdisjoint(profile)
+    assert {"navigation", "limits", "assignment_policy", "historical_context", "operator_instructions"} <= set(profile)
+    discovery_token = discoveries[0]["prompt"].split(" ", 1)[0]
+    assert all(call["prompt"].split(" ", 1)[0] != discovery_token for call in reviewer.calls
+               if call["kind"] in {"cross_assignment", "challenge"})
+
+
 @pytest.mark.parametrize("mode", ["complete", "caller-change", "interrupted"])
 async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_policy: HostedReviewPolicy, mode: str,
@@ -942,6 +963,7 @@ async def test_bundle_review_reads_one_materialized_tree_and_records_the_run(
     assert {Path(call["cwd"]) for call in reviewer.calls} == {source}
     assert not list(operator_policy.private_base.rglob("*.py"))
     assert value["settings"]["assignment_policy"]["decomposed"] is True
+    _assert_decomposed_prompt_hygiene(reviewer)
     assert all(call["binding"].allowed_tools == (HOSTED_PI_SUBMISSION_TOOLS if call["work"] is None
                                                  else HOSTED_PI_SINGLE_BATCH_TOOLS) for call in reviewer.calls)
     assert not any(b"HOSTED-SENTINEL" in path.read_bytes() for path in output.rglob("*") if path.is_file())

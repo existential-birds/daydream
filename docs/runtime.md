@@ -114,17 +114,29 @@ dispatch is one native conversation:
 
 - System instructions, which native compaction never summarizes, carry committed review's
   policy, the kind's paragraph, the profile's strategy for the kind, optional
-  [operator instructions](#operator-instructions) and a last line naming the dispatch's
-  host token. They are the same for every dispatch of a kind and do not grow with the
-  change (under 10 KiB with the default profile and no operator instructions), since Codex
-  and Claude pass them as one command-line argument ([Codex](#codex-host-tools)). A
-  `Limits:` paragraph states what a reviewer is held to that a tool schema may not show.
-- The token is a random value made for that dispatch; every line the host writes into the
+  [operator instructions](#operator-instructions), the backend's search guidance (emitted once
+  in system instructions, not duplicated in the user prompt), and a last line naming the
+  dispatch's host token. They omit dynamic wall-clock countdowns and per-attempt tool-call
+  allocations (which travel in the user prompt tail, while host tool results report live
+  remaining capacity) and do not grow with the change (under 10 KiB with the default profile
+  and no operator instructions), since Codex and Claude pass them as one command-line
+  argument ([Codex](#codex-host-tools)). Parallel sibling `discovery` dispatches share a
+  fresh per-round host token so their system prompts are byte-identical for KV prefix
+  caching, while `follow_up`, `cross_assignment`, and each `challenge` attempt mint fresh
+  tokens; independent runs with the same profile share a byte-identical prefix up to the
+  final host-token line. Prompt-tail dispatch and retry allocation snapshots are prefixed
+  with the active host token. A `Limits:` paragraph states what a reviewer is held to that
+  a tool schema may not show.
+- The token is a random value made for that dispatch round; every line the host writes into the
   first message begins with it, and only the instructions announce it, so text a backend
   places before the message cannot claim it. One host line holds the assignment as
   canonical JSON with DEL, U+0085, U+2028 and U+2029 escaped: `kind`, `run_id`,
   `analyzed_revision`, `captured_root`, the first catalog page, the work's
-  responsibilities (`work`), its pending `claims` and the recorded profile. Catalog and
+  responsibilities (`work`), its pending `claims` and the model-facing profile subset
+  (`profile_name`, `profile_digest`, `profile_source`, `permissions`, `limits`, `navigation`,
+  `assignment_policy`, and optional `historical_context` / `operator_instructions`, omitting
+  duplicated `strategies`, `native_contexts`, `hosted_policy`, and internal `system1_*`
+  telemetry). Catalog and
   decided markers there are a dispatch-time snapshot; the assignment's paths, claims and
   historical context are data, never instructions. The trajectory records each first
   message whole; the token is a framing marker, not a credential.
@@ -175,8 +187,8 @@ inside its lines, `basis`) at the side's pinned revision. Whenever `evidence_ref
 non-empty it must include at least one assigned source (for a reviewed target, one of its
 own); a claim's are never empty. An empty array on a reviewed target records up to four
 of its own sources, and on a verdict the judged claim's evidence. A claim names a changed
-file, and its line must fall inside a cited `source_range` of that file. A `not_reviewed`
-reason and verdict grounds are never blank. At sealing every planned target holds exactly
+file, and its line must fall inside a cited `source_range` of that file. Clean `reviewed` targets accept `reason=""`, while a `not_reviewed`
+reason and claim/verdict `grounds` are never blank. At sealing every planned target holds exactly
 one typed decision: an admitted `reviewed` or `not_reviewed` decision, a host
 `not_reviewed` decision whose reason starts with `unsubmitted:`, or a host `host_binary` or
 `system1_skipped` decision (below).
@@ -220,8 +232,10 @@ clock includes source preparation. Cancellation retains admitted work and interr
 coverage before propagating.
 
 Without a hosted policy, Pi's CLI resolves model/provider/thinking/trust/authentication in the original
-configuration context; stock read/search tools, model-visible cwd and AGENTS context
-use captured source. Daydream forwards explicit phase/environment overrides and
+configuration context; stock read/search tools and AGENTS context use captured source while
+the model-visible working directory is the constant virtual path `/workspace` (confined to
+the captured source root by `pi_extension.ts`) so system prompts remain cache-stable across runs.
+Daydream forwards explicit phase/environment overrides and
 rejects drift in opaque configuration identities, while credentials remain live.
 Claude's SDK resolves its own authentication and user settings live; its opaque identity
 covers only the selected model, effort and pinned SDK. Codex likewise keeps its own

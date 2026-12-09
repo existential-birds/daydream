@@ -155,9 +155,10 @@ async def test_one_invalid_item_refuses_the_whole_batch_and_decisions_are_final(
         wide = {"source_id": _source(review, "api.py"), "basis": "supplied_diff",
                 "source_range": {"start": 1, "end": 9}}
         bad = {"targets": [*_reviewed("api.py"), *_reviewed("logo.bin"),
-                           *_reviewed("caller.py", evidence_refs=[foreign, wide])],
+                           *_reviewed("caller.py", evidence_refs=[foreign, wide]),
+                           {"target_id": "caller.py", "status": "not_reviewed", "reason": "   ", "evidence_refs": []}],
                "claims": [_claim(review, file="unchanged.py"), _claim(review, line=7),
-                          _claim(review, revision=3),
+                          _claim(review, revision=3), _claim(review, grounds="   "),
                           _claim(review, evidence_refs=[{"path": "../escape; touch pwned", "side": "new",
                                                          "source_range": {"start": 1, "end": 1},
                                                          "basis": "source_inspection"}]),
@@ -170,20 +171,23 @@ async def test_one_invalid_item_refuses_the_whole_batch_and_decisions_are_final(
         for expected in ("decide only this assignment's targets", "outside this target's assigned sources",
                          "choose a file from the changed-target inventory", "inside a cited source_range",
                          'a new claim uses uid="" and revision=0', "path must stay inside the repository",
-                         "source_range allowed 1..2"):
+                         "source_range allowed 1..2", "explain unfinished work",
+                         "retain concrete supporting grounds"):
             assert expected in message
         assert (review.undecided(), review.claims, (review.root / "pwned").exists()) == (
             ["api.py", "caller.py"], {}, False)
-        # The rejection reopens authority: a corrected batch installs as a whole.
-        accepted = _submit(binding, {"targets": [*_reviewed("api.py"), {
-            "target_id": "caller.py", "status": "not_reviewed", "reason": "Out of time.", "evidence_refs": []}],
+        # Rejection reopens authority: a corrected batch installs as a whole; clean reviewed targets allow reason="".
+        accepted = _submit(binding, {"targets": [
+            {"target_id": "api.py", "status": "reviewed", "reason": "", "evidence_refs": []},
+            {"target_id": "caller.py", "status": "not_reviewed", "reason": "Out of time.", "evidence_refs": []}],
             "claims": [_claim(review)]})
     assert (accepted["admitted"], accepted["progress"]) == (
         {"decisions": 2, "claims": [{"uid": "run:claim:1", "revision": 1}]},
         {"decided": 2, "total": 2, "next_undecided": [], "pending_challenge": 1})
     claim = review.claims["run:claim:1"]
-    assert (claim.item_uid, claim.id, claim.disposition, claim.attempt_id, review.decisions["caller.py"].status) == (
-        "run:item:1", 1, "unresolved", "attempt:1", "not_reviewed")
+    assert (claim.item_uid, claim.id, claim.disposition, claim.attempt_id, review.decisions["caller.py"].status,
+            review.decisions["api.py"].model_dump()["reason"]) == (
+        "run:item:1", 1, "unresolved", "attempt:1", "not_reviewed", "")
     # An empty reviewed citation records the target's own sources; a planned target is decided once.
     assert review.decisions["api.py"].model_dump()["evidence_refs"] == [
         option.model_dump() for option in review.targets["api.py"].source_options]
