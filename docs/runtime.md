@@ -724,13 +724,14 @@ environment cannot supply hosted authority.
 
 Prepare `agent_dir` separately from target and ambient user configuration. Only
 regular operator-approved native provider configuration, authentication and inert settings
-belong there. The registry must contain the exact operator-selected provider/model IDs for every
-configured hosted phase (`discovery`, `challenge`, and any configured `phases` override).
-Before source preparation, Daydream validates every configured phase's nonblank exact
-provider/model IDs (preserved without trimming or normalization), valid thinking level
-(`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), known phase name, and — when
-`agent_dir/models.json` is present — verbatim membership in `models[].id` or
-`modelOverrides`, rejecting implicit fuzzy model substitution before provider work.
+belong there. The registry must contain the exact operator-selected provider/model IDs for the
+primary policy and every configured hosted phase (`discovery`, `challenge`, and any configured
+`phases` override). Before source preparation, Daydream validates the primary and every
+configured phase's nonblank exact provider/model IDs (preserved without trimming or
+normalization), valid thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`),
+known phase name, and — when `agent_dir/models.json` is present — verbatim membership in
+`models[].id` or `modelOverrides`, rejecting implicit fuzzy model substitution before provider
+work.
 Omitting `thinking` or `phases` preserves the single-model hosted behavior (`PI_THINKING`
 or `"high"`, with `cross_assignment`, `change_summary`, and `diagram` reusing `discovery`).
 Explicitly configured `discovery_fast` and `challenge_fast` overrides take precedence over

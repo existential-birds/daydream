@@ -1034,6 +1034,10 @@ async def test_hosted_phase_overrides_reject_invalid_and_unregistered_before_sou
         (replace(base, phases={"cross_assignment": HostedPhaseOverride(model=" base-m ")}), "does not declare exact"),
         (replace(base, phases={"diagram": HostedPhaseOverride(provider="openrouter", model="base-m")}),
          "does not declare exact"),
+        (replace(base, provider="openrouter", model="unregistered-m", phases={
+            "discovery": HostedPhaseOverride(provider="nous", model="base-m"),
+            "challenge": HostedPhaseOverride(provider="nous", model="fast-m"),
+        }), "does not declare exact"),
     ]
     for policy, match in cases:
         with pytest.raises(UnsupportedHostedPolicy, match=match):

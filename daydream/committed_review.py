@@ -96,7 +96,9 @@ class HostedReviewPolicy(_HostedPolicyOverrides):
         thinking = pi_hosted.resolve_hosted_thinking(self.thinking, self.environment)
         resolved = pi_hosted.resolve_hosted_phases(
             provider=self.provider, model=self.model, thinking=thinking, overrides=self.phases)
-        pi_hosted.check_hosted_registry(self.agent_dir, ((spec.provider, spec.model) for spec in resolved.values()))
+        pi_hosted.check_hosted_registry(
+            self.agent_dir,
+            ((self.provider, self.model), *((spec.provider, spec.model) for spec in resolved.values())))
         return thinking, resolved
 
 
